@@ -175,6 +175,7 @@ def test_an_attention_v2_manager_gets_is_disagg(
     assert manager.kwargs["is_disagg"] is True
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     "branch, manager_cls",
     [("recurrent", CppMambaHybridCacheManager)]

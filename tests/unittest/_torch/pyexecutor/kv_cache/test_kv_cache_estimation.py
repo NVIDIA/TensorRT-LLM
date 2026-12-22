@@ -729,6 +729,7 @@ def test_without_adp_all_blocks_counted():
     assert c._get_token_num_for_estimation() == n_reqs * 3 * tpb
 
 
+@pytest.mark.post_merge
 def test_max_beam_width_scales_estimation_blocks():
     """Warm-up capacity uses the same configured beam width as dummy requests."""
     tpb = 64
@@ -740,7 +741,7 @@ def test_max_beam_width_scales_estimation_blocks():
         tp_size=1,
         max_beam_width=beam_width,
     )
-    # Beam search falls back to V1; exercise the V1 memory-cap path.
+    # Exercise the V1 memory cap with a multi-beam request.
     c._is_kv_cache_manager_v2 = False
 
     assert c._get_token_num_for_estimation() == 3 * beam_width * tpb

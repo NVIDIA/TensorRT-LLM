@@ -432,7 +432,9 @@ def test_sparse_attention_backend_fallback_does_not_redispatch(
     trtllm_sparse_resolver.assert_not_called()
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [True, False])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)]
+)
 def test_skip_softmax_uses_the_dense_kv_cache_manager(use_kv_cache_manager_v2: bool) -> None:
     from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -461,8 +463,15 @@ def test_only_skip_softmax_keeps_the_dense_kv_cache() -> None:
     assert "uses_dense_kv_cache" not in SkipSoftmaxAttentionConfig.model_fields
 
 
-@pytest.mark.parametrize("variable_geometry", [False, True])
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [True, False])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2,variable_geometry",
+    [
+        (True, False),
+        (True, True),
+        pytest.param(False, False, marks=pytest.mark.post_merge),
+        (False, True),
+    ],
+)
 def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     use_kv_cache_manager_v2: bool, variable_geometry: bool
 ) -> None:
@@ -501,7 +510,14 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     ("config_cls", "use_v2", "hybrid_manager_name", "model_declares_manager", "expected_name"),
     [
         ("SkipSoftmaxAttentionConfig", True, None, False, "KVCacheManagerV2"),
-        ("SkipSoftmaxAttentionConfig", False, None, False, "KVCacheManager"),
+        pytest.param(
+            "SkipSoftmaxAttentionConfig",
+            False,
+            None,
+            False,
+            "KVCacheManager",
+            marks=pytest.mark.post_merge,
+        ),
         (
             "SkipSoftmaxAttentionConfig",
             True,
@@ -524,7 +540,14 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
             "Qwen4ExpHybridCacheManager",
         ),
         ("DeepSeekSparseAttentionConfig", True, None, False, "DSACacheManagerV2"),
-        ("DeepSeekSparseAttentionConfig", False, None, False, "DSACacheManager"),
+        pytest.param(
+            "DeepSeekSparseAttentionConfig",
+            False,
+            None,
+            False,
+            "DSACacheManager",
+            marks=pytest.mark.post_merge,
+        ),
         (
             "DeepSeekSparseAttentionConfig",
             True,

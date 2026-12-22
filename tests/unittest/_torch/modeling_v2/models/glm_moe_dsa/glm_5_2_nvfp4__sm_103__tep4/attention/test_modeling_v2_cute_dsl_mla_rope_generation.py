@@ -161,6 +161,7 @@ def _assert_discriminative(args, ref, compiled, from_kb) -> None:
         )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
@@ -280,6 +281,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
         env.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("p", [1, 2, 4, 6], ids=["draft1", "mtp1", "mtp3", "mtp5"])
 def test_graph_replay_is_bitwise_eager(p) -> None:
     """The target captures this op in its decode graph, at the full batch of each MTP

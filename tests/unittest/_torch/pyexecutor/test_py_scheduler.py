@@ -589,6 +589,7 @@ class TestEncoderOutputReadinessFiltering:
 
         assert [req.request_id for req in filtered] == [1, 3]
 
+    @pytest.mark.post_merge
     def test_simple_unified_scheduler_skips_unready_context_request(self):
         scheduler = SimpleUnifiedScheduler(
             max_batch_size=8,
@@ -1989,6 +1990,7 @@ class TestPyCapacitySchedulerMaxRequests:
         assert len(fitting) == 0
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerGuaranteedNoEvict:
     """
     Tests for GuaranteedNoEvictPolicy.
@@ -2070,6 +2072,7 @@ class TestPyCapacitySchedulerGuaranteedNoEvict:
         assert len(fitting) == 2
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerMaxUtilization:
     """
     Tests for MaxUtilizationPolicy.
@@ -2132,6 +2135,7 @@ class TestPyCapacitySchedulerMaxUtilization:
         assert len(paused) == 0
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerStaticBatch:
     """
     Tests for STATIC_BATCH policy.
@@ -2171,6 +2175,7 @@ class TestPyCapacitySchedulerStaticBatch:
         assert fitting[0].request_id == 0
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerDisagg:
     """Tests for disaggregated generation init handling."""
 
@@ -2261,6 +2266,7 @@ class TestPyCapacitySchedulerStateGating:
 # ############################################################################
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerLora:
     """Tests for LoRA/PEFT integration in capacity scheduling."""
 
@@ -2334,6 +2340,7 @@ class TestPyCapacitySchedulerLora:
 # ############################################################################
 
 
+@pytest.mark.post_merge
 class TestSimpleUnifiedScheduler:
     """
     Tests for the two-stage scheduling pipeline:
@@ -2473,6 +2480,7 @@ class TestSimpleUnifiedScheduler:
 # ############################################################################
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerCrossKVCache:
     """
     Tests for cross-attention KV cache scheduling.
@@ -2510,6 +2518,7 @@ class TestPyCapacitySchedulerCrossKVCache:
         assert len(fitting) == 1
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerEncoderInit:
     """
     V1 capacity scheduler ``ENCODER_INIT`` admission across policies.
@@ -2676,6 +2685,7 @@ class TestPyCapacitySchedulerPriority:
         assert len(fitting) == 12
         assert [r.request_id for r in fitting] == list(range(12))
 
+    @pytest.mark.post_merge
     def test_doesnt_fit_priorities(self):
         """C++ ref: SimpleDoesntFitPriorities - MAX_UTILIZATION with limited blocks"""
         kv = MockKVCacheManager(num_free_blocks=7, blocks_per_request=5)
@@ -2690,6 +2700,7 @@ class TestPyCapacitySchedulerPriority:
         assert len(fitting) >= 1
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerChunked:
     """
     Tests for chunked context request capacity scheduling.
@@ -2771,6 +2782,7 @@ class TestPyCapacitySchedulerChunked:
         assert len(fitting) >= 1
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerDynamicAddition:
     """
     Tests for dynamic request addition during scheduling.
@@ -2868,6 +2880,7 @@ class TestPyCapacitySchedulerDynamicAddition:
         assert len(fitting) + len(paused) >= 2
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerKVCacheReuse:
     """
     Tests for KV cache reuse-aware scheduling.
@@ -3114,6 +3127,7 @@ class PerRequestMockPeftCacheManager(MockPeftCacheManager):
         return self._pages_by_request_id[req.py_request_id]
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerContributionRegistration:
     """
     A request must not be deferred on behalf of a contributor that was not
@@ -3221,6 +3235,7 @@ class TestPyCapacitySchedulerContributionRegistration:
         assert len(paused) == 0
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerDisaggAdvanced:
     """
     Advanced tests for disaggregated generation init scheduling.
@@ -3241,6 +3256,7 @@ class TestPyCapacitySchedulerDisaggAdvanced:
         assert len(disagg) == 2
 
 
+@pytest.mark.post_merge
 class TestPyCapacitySchedulerStaticBatchAdvanced:
     """
     Advanced tests for static batch scheduling.

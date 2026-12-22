@@ -140,6 +140,7 @@ def test_v2_managers_do_not_expose_legacy_accessors(manager_cls):
         assert not hasattr(manager_cls, name)
 
 
+@pytest.mark.post_merge
 def test_legacy_managers_keep_compatibility_accessors():
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         CppMambaHybridCacheManager,
@@ -735,16 +736,8 @@ def test_disaggregated_context_server_builds_no_replay_provider(manager_cls, sta
     assert manager.get_disagg_ignored_roles() == frozenset()
 
 
-def test_family_managers_name_their_family_mamba_metadata():
-    """The Mamba2 manager names the Mamba2 replay metadata and the GDN managers the GDN metadata;
-    the shared manager, the KDA managers (whose models name their metadata) and the V1 managers,
-    which serve both families, name none."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-        MambaCacheManager,
-        MixedMambaHybridCacheManager,
-    )
-
+def test_family_managers_name_their_family_mamba_metadata() -> None:
+    """The shared and KDA managers leave metadata selection to the model."""
     assert NemotronHybridCacheManager.mamba_metadata_cls is ReplayMamba2Metadata
     assert Qwen35HybridCacheManager.mamba_metadata_cls is GDNMambaMetadata
     assert Qwen4ExpHybridCacheManager.mamba_metadata_cls is GDNMambaMetadata
@@ -752,6 +745,19 @@ def test_family_managers_name_their_family_mamba_metadata():
         MambaHybridCacheManagerV2,
         KimiK3HybridCacheManager,
         Glm5NextCacheManager,
+    ):
+        assert getattr(object.__new__(manager_cls), "mamba_metadata_cls", None) is None
+
+
+@pytest.mark.post_merge
+def test_legacy_managers_do_not_name_family_metadata() -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        CppMambaHybridCacheManager,
+        MambaCacheManager,
+        MixedMambaHybridCacheManager,
+    )
+
+    for manager_cls in (
         MambaCacheManager,
         MixedMambaHybridCacheManager,
         CppMambaHybridCacheManager,
@@ -759,23 +765,21 @@ def test_family_managers_name_their_family_mamba_metadata():
         assert getattr(object.__new__(manager_cls), "mamba_metadata_cls", None) is None
 
 
-def test_gdn_serving_managers_choose_the_replay_partition():
-    """Every manager that serves GDN layers tells them whether a decode batch takes the
-    partitioned replay; the fused target verify commits in-layer at every batch size."""
+@pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
+def test_gdn_serving_managers_choose_the_replay_partition(use_v2: bool) -> None:
     from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         CppMambaHybridCacheManager,
         MixedMambaHybridCacheManager,
     )
 
-    # The V1 Mixed manager never receives the flag, so its GDN layers keep the unfused verify.
-    assert object.__new__(MixedMambaHybridCacheManager).gdn_fused_verify is False
-    for manager_cls in (
-        MixedMambaHybridCacheManager,
-        CppMambaHybridCacheManager,
-        Qwen35HybridCacheManager,
-        Qwen4ExpHybridCacheManager,
-    ):
+    if use_v2:
+        managers = (Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager)
+    else:
+        assert object.__new__(MixedMambaHybridCacheManager).gdn_fused_verify is False
+        managers = (MixedMambaHybridCacheManager, CppMambaHybridCacheManager)
+
+    for manager_cls in managers:
         manager = object.__new__(manager_cls)
         manager.gdn_fused_verify = False
         assert not manager.gdn_replay_partitioned(CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE - 1)
@@ -2600,6 +2604,7 @@ def test_constructor_validates_before_pool_and_binds_after_slot_capacity(monkeyp
     assert manager.ple_layer_cache(0)[0].shape == (5, 16, 6)
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("model_type", ["nemotron_hybrid", "qwen3_next", "kimi_linear"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_legacy_constructor_resolves_model_replay(monkeypatch, model_type, enabled):
@@ -2657,6 +2662,7 @@ def test_legacy_constructor_resolves_model_replay(monkeypatch, model_type, enabl
     kv_init.assert_called_once()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("requested", [False, True])
 def test_legacy_replay_explicit_override_bypasses_auto_selection(monkeypatch, requested):
     from tensorrt_llm._torch.modules.mamba import cache_manager as mamba
@@ -2675,6 +2681,7 @@ def test_legacy_replay_explicit_override_bypasses_auto_selection(monkeypatch, re
     selector.assert_not_called()
 
 
+@pytest.mark.post_merge
 def test_legacy_kda_replay_retains_cpp_manager_gate(monkeypatch):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import legacy
@@ -3079,6 +3086,7 @@ def test_unified_startup_gates_across_all_three_families(monkeypatch):
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 def test_v1_legacy_state_and_managers_expose_verify_mode_contract():
     from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
@@ -3375,6 +3383,7 @@ def test_non_spec_mamba_layer_cache_returns_plain_two_field_view(
             _ = layer_cache.uniform_verify_steps
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 def test_v1_verify_mode_does_not_call_get_replay_state_update_metadata(monkeypatch):
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
@@ -3624,6 +3633,7 @@ def test_gdn_mtp_replay_reads_linear_conv1d_bias_contract(monkeypatch, conv1d_st
     assert Qwen4ExpHybridCacheManager(model=model).gdn_mtp_replay is (not with_bias)
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "head_k_dim,head_dim,conv_kernel,expected_num_spec",

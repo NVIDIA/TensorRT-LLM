@@ -304,6 +304,7 @@ def test_initialized_libraries_supply_step_planners_and_stats(
     assert registry.step_stats_fmha_lib_classes() == ()
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_prepare_refreshes_the_plan_for_an_explicit_fmha_class(
     monkeypatch: pytest.MonkeyPatch,

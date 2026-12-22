@@ -427,7 +427,9 @@ def _executor_with_real_error_path(
 
 
 @pytest.mark.parametrize("outcome", ["complete", "error"])
-@pytest.mark.parametrize("early_terminate", [False, True])
+@pytest.mark.parametrize(
+    "early_terminate", [False, pytest.param(True, marks=pytest.mark.post_merge)]
+)
 @pytest.mark.parametrize("owners", [1, 2])
 def test_departed_context_send_frees_resources_once_after_its_last_owner(
     monkeypatch, outcome: str, early_terminate: bool, owners: int

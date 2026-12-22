@@ -1465,7 +1465,10 @@ class TestInternalApiContract:
         ):
             assert hasattr(base, meth), f"KvCacheTransceiver lost {meth}"
 
-    @pytest.mark.parametrize("manager_attr", ["KVCacheManager", "KVCacheManagerV2"])
+    @pytest.mark.parametrize(
+        "manager_attr",
+        [pytest.param("KVCacheManager", marks=pytest.mark.post_merge), "KVCacheManagerV2"],
+    )
     def test_kv_cache_manager_ctor_kwargs(self, api, manager_attr):
         import inspect
 

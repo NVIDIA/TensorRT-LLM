@@ -542,3 +542,41 @@ l0_cpu:
   - thirdparty/test_cmake_third_party.py::test_cmake_listfiles
   - thirdparty/test_git_modules.py::test_gitmodules
   - test_e2e.py::test_trtllm_serve_profile_example
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 0
+        lte: 0
+    wildcards:
+      linux_distribution_name: ubuntu*
+    terms:
+      stage: post_merge
+      backend: generic
+      orchestrator: mpi
+  tests:
+  - unittest/_torch/attention -m post_merge
+  - unittest/_torch/disaggregation -m post_merge
+  - unittest/_torch/memory -m post_merge
+  - unittest/_torch/modules/mamba/test_gdn_mtp_replay_selection.py -m post_merge
+  - unittest/_torch/pyexecutor -m post_merge
+  - unittest/_torch/speculative/hw_agnostic/test_sa.py -m post_merge
+  - unittest/disaggregated/test_chunked_transfer.py -m post_merge
+  - unittest/disaggregated/test_disagg_transfer_diagnostics_wiring.py -m post_merge
+  - unittest/executor/test_forward_error_survival.py -m post_merge
+  - unittest/executor/test_sleep_collective_rpc_guards.py -m post_merge
+  - unittest/others/test_cache_transceiver_precheck_run.py -m post_merge
+  - unittest/executor/test_base_worker.py -m post_merge ISOLATION
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 0
+        lte: 0
+    wildcards:
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: post_merge
+      backend: generic
+      orchestrator: mpi
+  tests:
+  - unittest/_torch/modeling_v2/models/kimi_k31/test_modeling_v2_runtime.py -m post_merge

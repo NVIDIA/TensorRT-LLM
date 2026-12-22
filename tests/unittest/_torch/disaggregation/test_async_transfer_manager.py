@@ -58,6 +58,7 @@ def create_mock_resource_manager(
     return resource_manager
 
 
+@pytest.mark.post_merge
 def test_start_transfer_single_request():
     """Test starting a single transfer."""
     kv_cache_manager = MagicMock()
@@ -92,6 +93,7 @@ def test_start_transfer_single_request():
     kv_cache_manager.unpin_blocks_by_id.assert_called_once()
 
 
+@pytest.mark.post_merge
 def test_start_transfer_multiple_transfers_same_request():
     """Test starting multiple transfers for the same request."""
     kv_cache_manager = MagicMock()

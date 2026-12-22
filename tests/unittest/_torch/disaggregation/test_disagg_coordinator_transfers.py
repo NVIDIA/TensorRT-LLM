@@ -1253,6 +1253,7 @@ def test_a_hanging_transfer_keeps_its_resources_until_the_transceiver_settles(
         assert h.effects.history == []
 
 
+@pytest.mark.post_merge
 def test_consecutive_sends_release_every_pinned_block_exactly_once() -> None:
     """Context requests hold their blocks only while a send is in flight. With
     several sends settling out of order across polls, one of them failing,

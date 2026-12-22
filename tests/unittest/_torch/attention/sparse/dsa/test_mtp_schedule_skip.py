@@ -146,6 +146,7 @@ def _snapshot(buffers):
     return [buf.clone() for buf in buffers]
 
 
+@pytest.mark.post_merge
 def test_schedule_is_skipped_only_inside_the_draft_loop(decode_metadata):
     metadata = decode_metadata
     # Use the resolved backend: requesting CuTe DSL can fall back to DeepGEMM.

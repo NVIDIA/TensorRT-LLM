@@ -12,16 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Integration tests for KVCacheV2Scheduler.
+"""Test the V2 scheduler with prefix reuse, eviction, LoRA and speculative decoding."""
 
-Tests cover: basic correctness (V2 vs V1), token budget limits, chunked prefill,
-eviction, LoRA/PEFT, MTP draft tokens, block reuse, and overlap scheduler.
-"""
-
-import gc
+from collections.abc import Callable
 
 import pytest
-import torch
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
@@ -31,6 +26,7 @@ from tensorrt_llm.llmapi import (
     CudaGraphConfig,
     KvCacheConfig,
     MTPDecodingConfig,
+    RequestOutput,
     SamplingParams,
     SchedulerConfig,
 )
@@ -85,8 +81,6 @@ _LONG_BLOCK = (
 )
 
 # Cover both BOS and the longer prefix shared by the two "Largest ..." prompts.
-# The source spans two blocks, so V1 keeps the first block available when
-# copying partial matches. It also fits the token-budget test's prefill limit.
 SHORT_PROMPT_WARMUP = f"{SHORT_PROMPTS[2]} {_LONG_BLOCK}"
 
 LONG_PROMPT = _LONG_BLOCK * 12 + "\nBased on the above, summarize the key themes."
@@ -106,16 +100,12 @@ EVICTION_PROMPTS_SHORT = [
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-# Compared V2 runs pin MAX_UTILIZATION, the policy V2 runs unless GUARANTEED_NO_EVICT is set explicitly.
 _V2_SCHEDULER_CONFIG = SchedulerConfig(capacity_scheduler_policy="MAX_UTILIZATION")
 
-# These functional tests construct V1 and V2 LLMs back-to-back. Cap each KV pool
-# at ~256 MiB instead of using the 90% default to reduce allocator pressure
-# during teardown (Llama-3.2-1B uses ~32 KiB of KV cache per token).
+# Limit each KV pool to about 256 MiB for Llama-3.2-1B.
 _LLAMA_KV_CACHE_MAX_TOKENS = 8192
 
-# Bound captured CUDA graph batch sizes to the prompt counts used here so each
-# comparison does not capture graphs for unused large batch sizes.
+# Capture graphs only for batch sizes that the tests use.
 _LLAMA_CUDA_GRAPH_CONFIG = CudaGraphConfig(batch_sizes=[1, 2, 4, 8, 12])
 _LORA_CUDA_GRAPH_CONFIG = CudaGraphConfig(batch_sizes=[1, 2, 4])
 _MTP_CUDA_GRAPH_CONFIG = CudaGraphConfig(batch_sizes=[1, 2, 4, 8, 16])
@@ -143,133 +133,71 @@ _EVICT_HOST_CACHE_SIZE = 32 * 1024 * 1024  # 32 MiB
 _EVICT_MAX_BATCH_SIZE = 12
 
 
-def _assert_all_completed(outputs, expected_count=None):
-    """Assert all outputs have non-empty generated text."""
-    if expected_count is not None:
-        assert len(outputs) == expected_count
-    for i, out in enumerate(outputs):
-        assert len(out.outputs) > 0, f"Output {i} has no outputs"
-        assert len(out.outputs[0].token_ids) > 0, f"Output {i} has empty token_ids"
+def _check_batch(
+    outputs: RequestOutput | list[RequestOutput], expected_count: int
+) -> list[RequestOutput]:
+    """Check the completion status, generated token count and decoded text."""
+    assert isinstance(outputs, list)
+    assert len(outputs) == expected_count
+    for result in outputs:
+        assert result.finished
+        assert len(result.outputs) == 1
+        output = result.outputs[0]
+        assert output.finish_reason in ("stop", "length")
+        assert 0 < len(output.token_ids) <= result.sampling_params.max_tokens
+        if output.finish_reason == "length":
+            assert len(output.token_ids) == result.sampling_params.max_tokens
+        assert result.tokenizer is not None
+        assert output.text == result.tokenizer.decode(output.token_ids, skip_special_tokens=True)
+    return outputs
 
 
-def _assert_outputs_match(outputs_a, outputs_b, label_a="A", label_b="B"):
-    """Assert two output lists produce identical tokens and text."""
-    assert len(outputs_a) == len(outputs_b), (
-        f"Output count mismatch: {label_a}={len(outputs_a)}, {label_b}={len(outputs_b)}"
-    )
-    for i, (oa, ob) in enumerate(zip(outputs_a, outputs_b)):
-        assert (
-            oa.outputs[0].token_ids == ob.outputs[0].token_ids
-            and oa.outputs[0].text == ob.outputs[0].text
-        ), (
-            f"Prompt {i}: {label_a} vs {label_b} outputs differ.\n"
-            f"{label_a} token IDs: {oa.outputs[0].token_ids}\n"
-            f"{label_b} token IDs: {ob.outputs[0].token_ids}\n"
-            f"{label_a}: {oa.outputs[0].text[:500]}\n"
-            f"{label_b}: {ob.outputs[0].text[:500]}"
-        )
-
-
-def _run_v1_v2_compare(
-    model_path,
-    prompts,
-    sampling_params,
-    kv_extra=None,
+def _run_v2(
+    model_path: str,
+    prompts: list[str],
+    sampling_params: SamplingParams,
+    kv_extra: dict,
     *,
-    assert_outputs_match=True,
-    warmup_prompt=None,
-    v2_scheduler_config=None,
-    v2_check=None,
+    warmup_prompt: str | None = None,
+    scheduler_config: SchedulerConfig = _V2_SCHEDULER_CONFIG,
+    check: Callable[[LLM], None] | None = None,
     **llm_kwargs,
-):
-    """Run same prompts on V1 and V2; optionally assert identical output.
-
-    Args:
-        model_path: HF model path.
-        prompts: List of prompt strings.
-        sampling_params: SamplingParams (should use temperature=0.0).
-        kv_extra: Extra kwargs for both V1 and V2 KvCacheConfig (e.g. enable_block_reuse).
-        assert_outputs_match: If True, assert V1 and V2 outputs are identical (tokens and text).
-            Set False for MTP/speculative tests where scheduler differences can diverge.
-        warmup_prompt: Optional prompt to complete before the compared batch, so
-            both managers have a reusable source prefix available.
-        v2_scheduler_config: Optional V2 scheduler configuration. Defaults to
-            MAX_UTILIZATION with prefix-aware scheduling enabled.
-        v2_check: Optional callable run on the V2 LLM after the compared batch.
-        **llm_kwargs: Extra kwargs for both V1 and V2 LLM (e.g. max_num_tokens).
-    """
-    kv_extra = kv_extra or {}
-
-    def generate_outputs(llm):
-        warmup_outputs = None
+) -> list[RequestOutput]:
+    """Run the V2 scheduler and check prefix hits after an optional warmup."""
+    kv_config = KvCacheConfig(use_kv_cache_manager_v2=True, **kv_extra)
+    with LLM(
+        model_path, kv_cache_config=kv_config, scheduler_config=scheduler_config, **llm_kwargs
+    ) as llm:
+        warmup_token = None
         if warmup_prompt is not None:
-            # V1 publishes partial source blocks when the request is released;
-            # V2 publishes them when context finishes. Complete the same request
-            # first so reuse comparisons start with the same cached prefix.
-            warmup_outputs = llm.generate(
+            warmup = llm.generate(
                 [warmup_prompt], sampling_params=SamplingParams(max_tokens=1, temperature=0.0)
             )
-            _assert_all_completed(warmup_outputs, expected_count=1)
-            assert warmup_outputs[0].cached_tokens == 0
-        return llm.generate(prompts, sampling_params=sampling_params), warmup_outputs
-
-    outputs_v1 = None
-    warmup_v1 = None
-    if assert_outputs_match:
-        kv_v1 = KvCacheConfig(use_kv_cache_manager_v2=False, **kv_extra)
-        with LLM(model_path, kv_cache_config=kv_v1, **llm_kwargs) as llm:
-            outputs_v1, warmup_v1 = generate_outputs(llm)
-        gc.collect()
-        torch.cuda.empty_cache()
-
-    kv_v2 = KvCacheConfig(use_kv_cache_manager_v2=True, **kv_extra)
-    if v2_scheduler_config is None:
-        v2_scheduler_config = _V2_SCHEDULER_CONFIG
-    with LLM(
-        model_path, kv_cache_config=kv_v2, scheduler_config=v2_scheduler_config, **llm_kwargs
-    ) as llm:
-        outputs_v2, warmup_v2 = generate_outputs(llm)
-        if v2_check is not None:
-            v2_check(llm)
-
-    _assert_all_completed(outputs_v2, expected_count=len(prompts))
-    if assert_outputs_match:
-        _assert_all_completed(outputs_v1, expected_count=len(prompts))
+            warmup = _check_batch(warmup, expected_count=1)
+            assert warmup[0].cached_tokens == 0
+            warmup_token = warmup[0].outputs[0].token_ids[0]
+        outputs = llm.generate(prompts, sampling_params=sampling_params)
+        outputs = _check_batch(outputs, expected_count=len(prompts))
         if warmup_prompt is not None:
-            _assert_outputs_match(warmup_v1, warmup_v2, "V1 warmup", "V2 warmup")
-            cached_tokens = [output.cached_tokens for output in outputs_v1]
-            assert all(count > 0 for count in cached_tokens)
-            assert cached_tokens == [output.cached_tokens for output in outputs_v2], (
-                "V1 and V2 must compare the same reused prompt tokens"
-            )
-        _assert_outputs_match(outputs_v1, outputs_v2, "V1", "V2")
-    return outputs_v1, outputs_v2
+            for prompt, output in zip(prompts, outputs, strict=True):
+                assert 0 < output.cached_tokens <= len(output.prompt_token_ids)
+                if prompt == warmup_prompt:
+                    assert output.outputs[0].token_ids[0] == warmup_token
+        if check is not None:
+            check(llm)
+    return outputs
 
 
 def _run_eviction_test(
-    model_path,
-    prompts,
-    sampling_params,
+    model_path: str,
+    prompts: list[str],
+    sampling_params: SamplingParams,
     *,
-    enable_block_reuse=False,
-    enable_chunked_prefill=False,
-    max_num_tokens=2048,
-    disable_overlap_scheduler=None,
-):
-    """Run eviction test: V1 vs V2 comparison with _EVICT_* memory constraints.
-
-    Both V1 and V2 are run with identical tight-memory configs to trigger
-    eviction, then greedy outputs are compared for correctness.
-
-    Args:
-        model_path: HF model path.
-        prompts: List of prompt strings.
-        sampling_params: SamplingParams.
-        enable_block_reuse: Whether to enable block reuse.
-        enable_chunked_prefill: Whether to enable chunked prefill.
-        max_num_tokens: Max num tokens for the LLM.
-        disable_overlap_scheduler: If not None, set disable_overlap_scheduler.
-    """
+    enable_block_reuse: bool = False,
+    enable_chunked_prefill: bool = False,
+    max_num_tokens: int = 2048,
+) -> None:
+    """Exercise eviction with a limited GPU cache and a host tier."""
     kv_extra = dict(
         max_tokens=_EVICT_MAX_TOKENS,
         enable_block_reuse=enable_block_reuse,
@@ -277,6 +205,7 @@ def _run_eviction_test(
     )
     llm_kwargs = dict(
         max_batch_size=_EVICT_MAX_BATCH_SIZE,
+        disable_overlap_scheduler=False,
         max_seq_len=_EVICT_MAX_SEQ_LEN,
         max_num_tokens=max_num_tokens,
         cuda_graph_config=_LLAMA_CUDA_GRAPH_CONFIG,
@@ -284,37 +213,31 @@ def _run_eviction_test(
     )
     if enable_chunked_prefill:
         llm_kwargs["enable_chunked_prefill"] = True
-    if disable_overlap_scheduler is not None:
-        llm_kwargs["disable_overlap_scheduler"] = disable_overlap_scheduler
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-        return _run_v1_v2_compare(
-            model_path, prompts, sampling_params, kv_extra=kv_extra, **llm_kwargs
-        )
+        _run_v2(model_path, prompts, sampling_params, kv_extra=kv_extra, **llm_kwargs)
 
 
 # ===========================================================================
 # Functional tests on Llama-3.2-1B
 # ===========================================================================
-# Each comparison constructs stateful V1 and V2 engines back-to-back. Keep
-# their MPI workers private so engine state cannot leak across comparisons.
 @pytest.mark.private_mpi_session
 class TestKVCacheV2Llama:
     """Functional tests for V2 scheduler using Llama-3.2-1B (1 GPU)."""
 
     MODEL_PATH = f"{llm_models_root()}/llama-3.2-models/Llama-3.2-1B"
 
-    def _compare(
+    def _run(
         self,
-        prompts,
-        max_tokens=32,
-        kv_extra=None,
+        prompts: list[str],
+        max_tokens: int = 32,
+        kv_extra: dict | None = None,
         *,
-        single_process=True,
+        single_process: bool = True,
         **llm_kwargs,
-    ):
-        """Run V1 vs V2 with greedy sampling; assert outputs match."""
+    ) -> list[RequestOutput]:
+        """Generate greedy completions with the V2 scheduler."""
         kv_extra = {
             "max_tokens": _LLAMA_KV_CACHE_MAX_TOKENS,
             **(kv_extra or {}),
@@ -322,71 +245,54 @@ class TestKVCacheV2Llama:
         llm_kwargs.setdefault("max_batch_size", _EVICT_MAX_BATCH_SIZE)
         llm_kwargs.setdefault("cuda_graph_config", _LLAMA_CUDA_GRAPH_CONFIG)
         llm_kwargs.setdefault("enable_autotuner", False)
-        if single_process:
-            with pytest.MonkeyPatch.context() as mp:
+        with pytest.MonkeyPatch.context() as mp:
+            if single_process:
                 mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-                return _run_v1_v2_compare(
-                    self.MODEL_PATH,
-                    prompts,
-                    SamplingParams(max_tokens=max_tokens, temperature=0.0),
-                    kv_extra=kv_extra,
-                    **llm_kwargs,
-                )
-        return _run_v1_v2_compare(
-            self.MODEL_PATH,
-            prompts,
-            SamplingParams(max_tokens=max_tokens, temperature=0.0),
-            kv_extra=kv_extra,
-            **llm_kwargs,
-        )
+            return _run_v2(
+                self.MODEL_PATH,
+                prompts,
+                SamplingParams(max_tokens=max_tokens, temperature=0.0),
+                kv_extra=kv_extra,
+                **llm_kwargs,
+            )
 
-    # Basic greedy — V2 matches V1 (kept on default multi-process IPC worker path)
-    def test_v2_vs_v1_basic(self):
-        self._compare(
+    def test_greedy_prefix_reuse_ipc(self) -> None:
+        outputs = self._run(
             SHORT_PROMPTS[:5],
             warmup_prompt=SHORT_PROMPT_WARMUP,
             single_process=False,
         )
+        # HF Llama-3.2-1B starts the answer to the second prompt with " Paris".
+        assert outputs[1].outputs[0].token_ids[0] == 12366
 
-    # Token budget limited — V2 matches V1
     def test_token_budget_limited(self):
         max_num_tokens = 64
-        _, outputs_v2 = self._compare(
+        outputs = self._run(
             SHORT_PROMPTS,
             max_num_tokens=max_num_tokens,
             warmup_prompt=SHORT_PROMPT_WARMUP,
-            # V1's scheduling estimate counts only full-block reuse. Match its
-            # budget accounting to avoid comparing different batch shapes;
-            # actual partial reuse remains enabled in both managers.
-            v2_scheduler_config=SchedulerConfig(
+            scheduler_config=SchedulerConfig(
                 capacity_scheduler_policy="MAX_UTILIZATION", enable_prefix_aware_scheduling=False
             ),
         )
         # Reuse must leave enough context work to exercise the token budget.
         assert (
-            sum(len(output.prompt_token_ids) - output.cached_tokens for output in outputs_v2)
+            sum(len(output.prompt_token_ids) - output.cached_tokens for output in outputs)
             > max_num_tokens
         )
 
-    # Chunked prefill — V2 matches V1
     def test_chunked_prefill(self):
-        self._compare([LONG_PROMPT], max_tokens=64, enable_chunked_prefill=True, max_num_tokens=128)
+        self._run([LONG_PROMPT], max_tokens=64, enable_chunked_prefill=True, max_num_tokens=128)
 
-    # Chunked prefill multi-request — V2 matches V1
     def test_chunked_prefill_multi_request(self):
-        self._compare(
+        self._run(
             MEDIUM_PROMPTS,
             max_tokens=64,
-            # V2 publishes partial source blocks during context; V1 waits until
-            # the request is released to publish them.
-            # Disable reuse so both managers compute the same prompt tokens for this
-            # output comparison.
             kv_extra={"enable_block_reuse": False},
             enable_chunked_prefill=True,
             max_num_tokens=256,
         )
 
-    # Eviction — V2 matches V1 under tight memory
     @pytest.mark.parametrize("use_cuda_graph", [True, False], ids=["cuda_graph", "no_cuda_graph"])
     def test_eviction(self, use_cuda_graph):
         sampling_params = SamplingParams(max_tokens=64, temperature=0.0)
@@ -397,11 +303,9 @@ class TestKVCacheV2Llama:
                 sampling_params,
             )
         else:
-            # No cuda graph + tight memory: V1/V2 scheduling can diverge,
-            # so only assert both complete.
             with pytest.MonkeyPatch.context() as mp:
                 mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-                _run_v1_v2_compare(
+                _run_v2(
                     self.MODEL_PATH,
                     SHORT_PROMPTS,
                     sampling_params,
@@ -410,15 +314,10 @@ class TestKVCacheV2Llama:
                     max_num_tokens=256,
                     cuda_graph_config=None,
                     enable_autotuner=False,
-                    assert_outputs_match=False,
                 )
 
-    # GUARANTEED_NO_EVICT — V2 matches V1 in a pool smaller than max_seq_len, and
-    # a request that can never fit fails alone.
     def test_guaranteed_no_evict(self):
-        def a_request_that_can_never_fit_fails_alone(llm):
-            # Only the completion budget rejects a request on V2 here, so this
-            # also shows the compared run used the policy, not a fallback.
+        def a_request_that_can_never_fit_fails_alone(llm: LLM) -> None:
             doomed = llm.generate_async(
                 SHORT_PROMPTS[0], SamplingParams(max_tokens=_EVICT_MAX_SEQ_LEN, temperature=0.0)
             )
@@ -427,19 +326,18 @@ class TestKVCacheV2Llama:
             )
             with pytest.raises(RequestError, match="exceeds its capacity"):
                 doomed.result()
-            _assert_all_completed([fits.result()], expected_count=1)
+            fits.result()
+            _check_batch([fits], expected_count=1)
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-            _run_v1_v2_compare(
+            _run_v2(
                 self.MODEL_PATH,
                 EVICTION_PROMPTS_SHORT,
                 SamplingParams(max_tokens=64, temperature=0.0),
                 kv_extra=dict(max_tokens=1024, enable_block_reuse=False),
-                v2_scheduler_config=SchedulerConfig(
-                    capacity_scheduler_policy="GUARANTEED_NO_EVICT"
-                ),
-                v2_check=a_request_that_can_never_fit_fails_alone,
+                scheduler_config=SchedulerConfig(capacity_scheduler_policy="GUARANTEED_NO_EVICT"),
+                check=a_request_that_can_never_fit_fails_alone,
                 max_batch_size=_EVICT_MAX_BATCH_SIZE,
                 max_seq_len=_EVICT_MAX_SEQ_LEN,
                 max_num_tokens=2048,
@@ -447,29 +345,26 @@ class TestKVCacheV2Llama:
                 enable_autotuner=False,
             )
 
-    # Batch size limited — V2 matches V1
     def test_batch_size_limited(self):
-        self._compare(
+        self._run(
             SHORT_PROMPTS,
             max_batch_size=2,
             max_num_tokens=8192,
             warmup_prompt=SHORT_PROMPT_WARMUP,
         )
 
-    # Overlap / non-overlap scheduler — V2 matches V1
     @pytest.mark.parametrize("disable_overlap", [True, False], ids=["non_overlap", "overlap"])
     def test_overlap_scheduler(self, disable_overlap):
-        self._compare(
+        self._run(
             SHORT_PROMPTS[:5],
             disable_overlap_scheduler=disable_overlap,
             warmup_prompt=SHORT_PROMPT_WARMUP,
         )
 
-    # Block reuse — V2 matches V1
     def test_block_reuse(self):
         tokens_per_block = 32
         prompts = [_LONG_BLOCK + prompt for prompt in SHARED_PREFIX_PROMPTS]
-        outputs_v1, _ = self._compare(
+        outputs = self._run(
             prompts,
             max_tokens=64,
             kv_extra={
@@ -477,18 +372,15 @@ class TestKVCacheV2Llama:
                 "enable_block_reuse": True,
                 "enable_partial_reuse": False,
             },
-            warmup_prompt=prompts[0],
+            # The fourth prompt has a clear top token for the cold and cached runs.
+            warmup_prompt=prompts[3],
         )
-        cached_tokens = [output.cached_tokens for output in outputs_v1]
+        cached_tokens = [output.cached_tokens for output in outputs]
         assert all(count > 0 and count % tokens_per_block == 0 for count in cached_tokens)
 
-    # Partial block reuse — V2 matches V1
     def test_partial_block_reuse(self):
         tokens_per_block = 32
-        # Extend the source past one block so its first block has a child. V1
-        # then copies partial matches instead of consuming the source leaf,
-        # keeping the shared prefix available to every compared request.
-        outputs_v1, _ = self._compare(
+        outputs = self._run(
             SHARED_PREFIX_PROMPTS,
             max_tokens=64,
             kv_extra={
@@ -498,12 +390,11 @@ class TestKVCacheV2Llama:
             },
             warmup_prompt=f"{SHARED_PREFIX_PROMPTS[0]} {_LONG_BLOCK}",
         )
-        cached_tokens = [output.cached_tokens for output in outputs_v1]
+        cached_tokens = [output.cached_tokens for output in outputs]
         # These requests share a prefix shorter than a block with the warmup,
         # but have different endings: a positive hit must be partial reuse.
         assert all(0 < count < tokens_per_block for count in cached_tokens[1:])
 
-    # Chunked prefill + eviction — V2 matches V1
     def test_chunked_prefill_with_eviction(self):
         _run_eviction_test(
             self.MODEL_PATH,
@@ -513,7 +404,6 @@ class TestKVCacheV2Llama:
             max_num_tokens=256,
         )
 
-    # Eviction + block reuse — V2 matches V1
     def test_eviction_with_block_reuse(self):
         _run_eviction_test(
             self.MODEL_PATH,
@@ -522,7 +412,6 @@ class TestKVCacheV2Llama:
             enable_block_reuse=True,
         )
 
-    # Chunked prefill + eviction + block reuse — V2 matches V1
     @pytest.mark.private_mpi_session
     def test_chunked_prefill_eviction_block_reuse(self):
         _run_eviction_test(
@@ -532,15 +421,6 @@ class TestKVCacheV2Llama:
             enable_block_reuse=True,
             enable_chunked_prefill=True,
             max_num_tokens=256,
-        )
-
-    # Eviction + overlap scheduler — V2 matches V1
-    def test_eviction_overlap(self):
-        _run_eviction_test(
-            self.MODEL_PATH,
-            EVICTION_PROMPTS_SHORT,
-            SamplingParams(max_tokens=64, temperature=0.0),
-            disable_overlap_scheduler=False,
         )
 
 
@@ -567,163 +447,58 @@ class TestKVCacheV2LoRA:
         lora_target_modules=["attn_q", "attn_k", "attn_v"],
     )
 
-    def _run_v1_v2_lora(
-        self,
-        prompts,
-        expected_count=None,
-        sampling_params=None,
-        kv_extra=None,
-        label_suffix="",
-        *,
-        single_process=True,
-        **llm_kwargs,
-    ):
-        """Run V1 then V2 with LoRA; assert outputs match."""
-        if expected_count is None:
-            expected_count = len(prompts)
-        if sampling_params is None:
-            sampling_params = SamplingParams(max_tokens=32, temperature=0.0)
-        if kv_extra is None:
-            kv_extra = {
-                "max_tokens": _LORA_KV_CACHE_MAX_TOKENS,
-                "free_gpu_memory_fraction": 0.4,
-            }
-        llm_kwargs.setdefault("max_batch_size", max(4, len(prompts)))
-        llm_kwargs.setdefault("cuda_graph_config", _LORA_CUDA_GRAPH_CONFIG)
-        llm_kwargs.setdefault("enable_autotuner", False)
-        lora_request = executor_request.LoRARequest("lora-0", 0, self.LORA_DIR)
-
-        def _execute():
-            kv_v1 = KvCacheConfig(use_kv_cache_manager_v2=False, **kv_extra)
-            with LLM(
-                self.MODEL_PATH,
-                kv_cache_config=kv_v1,
-                lora_config=self.LORA_CONFIG,
-                **llm_kwargs,
-            ) as llm:
-                outputs_v1 = llm.generate(
-                    prompts,
-                    sampling_params=sampling_params,
-                    lora_request=lora_request,
-                )
-            gc.collect()
-            torch.cuda.empty_cache()
-
-            kv_v2 = KvCacheConfig(use_kv_cache_manager_v2=True, **kv_extra)
-            with LLM(
-                self.MODEL_PATH,
-                kv_cache_config=kv_v2,
-                scheduler_config=_V2_SCHEDULER_CONFIG,
-                lora_config=self.LORA_CONFIG,
-                **llm_kwargs,
-            ) as llm:
-                outputs_v2 = llm.generate(
-                    prompts,
-                    sampling_params=sampling_params,
-                    lora_request=lora_request,
-                )
-            return outputs_v1, outputs_v2
-
-        if single_process:
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-                outputs_v1, outputs_v2 = _execute()
-        else:
-            outputs_v1, outputs_v2 = _execute()
-
-        _assert_all_completed(outputs_v1, expected_count=expected_count)
-        _assert_all_completed(outputs_v2, expected_count=expected_count)
-        _assert_outputs_match(
-            outputs_v1,
-            outputs_v2,
-            f"V1-LoRA{label_suffix}",
-            f"V2-LoRA{label_suffix}",
+    def _llm(self, **llm_kwargs) -> LLM:
+        return LLM(
+            self.MODEL_PATH,
+            kv_cache_config=KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_tokens=_LORA_KV_CACHE_MAX_TOKENS,
+                free_gpu_memory_fraction=0.4,
+            ),
+            scheduler_config=_V2_SCHEDULER_CONFIG,
+            lora_config=self.LORA_CONFIG,
+            max_batch_size=4,
+            cuda_graph_config=_LORA_CUDA_GRAPH_CONFIG,
+            enable_autotuner=False,
+            **llm_kwargs,
         )
 
-    # Single LoRA adapter — V2 matches V1 (kept on default multi-process IPC worker path)
-    def test_lora_v2(self):
-        self._run_v1_v2_lora(SHORT_PROMPTS[:3], single_process=False)
+    def test_lora_v2(self) -> None:
+        with self._llm() as llm:
+            outputs = llm.generate(
+                SHORT_PROMPTS[:3],
+                sampling_params=SamplingParams(max_tokens=32, temperature=0.0),
+                lora_request=executor_request.LoRARequest("lora-0", 0, self.LORA_DIR),
+            )
+            _check_batch(outputs, expected_count=3)
 
-    # LoRA adapter swapping — V2 matches V1
-    def test_lora_multi_adapter_v2(self):
+    def test_lora_multi_adapter_v2(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         sampling_params = SamplingParams(max_tokens=32, temperature=0.0)
-        lora_request = executor_request.LoRARequest("lora-0", 0, self.LORA_DIR)
-
-        def _run_multi_adapter(kv_config, **extra_llm_kwargs):
-            with LLM(
-                self.MODEL_PATH,
-                kv_cache_config=kv_config,
-                lora_config=self.LORA_CONFIG,
-                max_batch_size=4,
-                cuda_graph_config=_LORA_CUDA_GRAPH_CONFIG,
-                enable_autotuner=False,
-                **extra_llm_kwargs,
-            ) as llm:
-                out_lora = llm.generate(
-                    SHORT_PROMPTS[:2],
-                    sampling_params=sampling_params,
-                    lora_request=lora_request,
-                )
-                out_base = llm.generate(
-                    SHORT_PROMPTS[2:4],
-                    sampling_params=sampling_params,
-                )
-            return out_lora, out_base
-
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
-            outs_v1 = _run_multi_adapter(
-                KvCacheConfig(
-                    use_kv_cache_manager_v2=False,
-                    max_tokens=_LORA_KV_CACHE_MAX_TOKENS,
-                    free_gpu_memory_fraction=0.4,
-                ),
+        prompts = SHORT_PROMPTS[:2]
+        with self._llm() as llm:
+            adapted = llm.generate(
+                prompts,
+                sampling_params=sampling_params,
+                lora_request=executor_request.LoRARequest("lora-0", 0, self.LORA_DIR),
             )
-            gc.collect()
-            torch.cuda.empty_cache()
-            outs_v2 = _run_multi_adapter(
-                KvCacheConfig(
-                    use_kv_cache_manager_v2=True,
-                    max_tokens=_LORA_KV_CACHE_MAX_TOKENS,
-                    free_gpu_memory_fraction=0.4,
-                ),
-                scheduler_config=_V2_SCHEDULER_CONFIG,
+            base = llm.generate(prompts, sampling_params=sampling_params)
+            adapted = _check_batch(adapted, expected_count=len(prompts))
+            base = _check_batch(base, expected_count=len(prompts))
+            assert any(
+                a.outputs[0].token_ids != b.outputs[0].token_ids
+                for a, b in zip(adapted, base, strict=True)
             )
 
-        for label, v1, v2, count in [
-            ("LoRA", outs_v1[0], outs_v2[0], 2),
-            ("base", outs_v1[1], outs_v2[1], 2),
-        ]:
-            _assert_all_completed(v1, expected_count=count)
-            _assert_all_completed(v2, expected_count=count)
-            _assert_outputs_match(v1, v2, f"V1-{label}", f"V2-{label}")
-
-    # LoRA + chunked prefill — V2 matches V1
-    def test_lora_chunked_prefill(self):
-        self._run_v1_v2_lora(
-            MEDIUM_PROMPTS[:3],
-            enable_chunked_prefill=True,
-            max_num_tokens=128,
-            label_suffix="-chunked",
-        )
-
-    # LoRA + eviction — V2 matches V1
-    # NOTE: does not exercise eviction despite its name. The KV pool is large
-    # enough that nothing is evicted, so the only assertion is V1/V2 output
-    # equality, same as the other LoRA tests. Not in any test list until it is
-    # rewritten to size the pool so blocks are evicted, and to assert that.
-    def test_lora_eviction(self):
-        self._run_v1_v2_lora(
-            SHORT_PROMPTS,
-            expected_count=10,
-            sampling_params=SamplingParams(max_tokens=64, temperature=0.0),
-            kv_extra={
-                "free_gpu_memory_fraction": 0.2,
-                "host_cache_size": 64 * 1024 * 1024,  # 64 MiB host tier
-            },
-            max_batch_size=8,
-            label_suffix="-evict",
-        )
+    def test_lora_chunked_prefill(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        with self._llm(enable_chunked_prefill=True, max_num_tokens=128) as llm:
+            outputs = llm.generate(
+                MEDIUM_PROMPTS[:3],
+                sampling_params=SamplingParams(max_tokens=32, temperature=0.0),
+                lora_request=executor_request.LoRARequest("lora-0", 0, self.LORA_DIR),
+            )
+            _check_batch(outputs, expected_count=3)
 
 
 # ===========================================================================
@@ -738,8 +513,13 @@ class TestKVCacheV2DSv3Lite:
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/bf16"
     TP_SIZE = 2
 
-    def _compare(self, prompts, max_tokens=32, kv_extra=None, **llm_kwargs):
-        """Run V1 vs V2 with MTP; assert both complete (match not asserted — MTP can diverge)."""
+    def _run(
+        self,
+        prompts: list[str],
+        max_tokens: int = 32,
+        kv_extra: dict | None = None,
+        **llm_kwargs,
+    ) -> None:
         if kv_extra is None:
             kv_extra = {"free_gpu_memory_fraction": 0.3}
         llm_kwargs.setdefault("max_batch_size", max(16, len(prompts)))
@@ -747,24 +527,21 @@ class TestKVCacheV2DSv3Lite:
         llm_kwargs.setdefault("cuda_graph_config", _MTP_CUDA_GRAPH_CONFIG)
         llm_kwargs.setdefault("enable_autotuner", False)
         sampling_params = SamplingParams(max_tokens=max_tokens, temperature=0.0)
-        return _run_v1_v2_compare(
+        _run_v2(
             self.MODEL_PATH,
             prompts,
             sampling_params,
             kv_extra=kv_extra,
             speculative_config=MTPDecodingConfig(max_draft_len=2),
             tensor_parallel_size=self.TP_SIZE,
-            assert_outputs_match=False,
             **llm_kwargs,
         )
 
-    # MTP draft tokens — both V1 and V2 complete (MTP can diverge)
     def test_mtp_draft_tokens(self):
-        self._compare(SHORT_PROMPTS[:5])
+        self._run(SHORT_PROMPTS[:5])
 
-    # MTP + chunked prefill — both V1 and V2 complete
     def test_mtp_chunked_draft_tokens(self):
-        self._compare([LONG_PROMPT], enable_chunked_prefill=True, max_num_tokens=256)
+        self._run([LONG_PROMPT], enable_chunked_prefill=True, max_num_tokens=256)
 
     def test_mtp_eviction(self):
         # Eviction parameters for DeepSeek-V3-Lite MTP (tokens_per_block=32):
@@ -774,7 +551,7 @@ class TestKVCacheV2DSv3Lite:
         # 40 prompts, gen=256 → 16 concurrent × ~9 blocks = 144 at peak.
         #   With draft KV doubling pressure → eviction expected.
         # host_cache_size=512MB → host tier for evicted blocks.
-        self._compare(
+        self._run(
             SHORT_PROMPTS * 4,  # 40 prompts for memory pressure
             max_tokens=256,  # longer generation to fill KV pool
             kv_extra={

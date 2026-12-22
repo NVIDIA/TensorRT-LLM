@@ -960,6 +960,10 @@ class TestQwen3_5VL(TestModelingMultimodal):
             ),
         ]
 
+    @pytest.mark.post_merge
+    def test_all(self) -> None:
+        super().test_all()
+
     def test_construction_and_weight_loading_smoke(self):
         """Smoke test: setUp built HF + TRT-LLM models and copied HF weights
         into TRT-LLM via the weight mapper. Detailed assertions on the

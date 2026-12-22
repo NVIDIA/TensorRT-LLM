@@ -214,6 +214,7 @@ def test_a_connector_that_accepts_a_host_tier_still_needs_block_reuse() -> None:
         executor._maybe_init_kv_connector_manager()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     "manager_cls", [CppMambaHybridCacheManager, MixedMambaHybridCacheManager, MambaCacheManager]
 )
@@ -296,7 +297,9 @@ def test_v2_connector_speculative_decoding_guard(
         pytest.param(True, "capacity", 2, True, False, id="capacity-retention"),
         pytest.param(True, None, 2, True, False, id="native-grouped-retention"),
         pytest.param(True, "transfer", 1, True, False, id="single-group-retention"),
-        pytest.param(False, "transfer", 1, True, False, id="v1-retention"),
+        pytest.param(
+            False, "transfer", 1, True, False, marks=pytest.mark.post_merge, id="v1-retention"
+        ),
     ],
 )
 def test_connector_retention_request_validation(

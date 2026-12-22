@@ -372,7 +372,7 @@ def test_resolved_v2_agrees_with_the_manager_the_creator_selects(
     assert selected is (KVCacheManagerV2 if resolved else KVCacheManager)
 
 
-@pytest.mark.parametrize("use_v2", [True, False])
+@pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
 @pytest.mark.parametrize(
     "max_beam_width,enable_sleep",
     [(1, False), (4, False), (1, True)],

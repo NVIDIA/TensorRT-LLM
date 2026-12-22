@@ -442,6 +442,7 @@ def _kv_cache_manager_shell():
     return manager
 
 
+@pytest.mark.post_merge
 def test_free_resources_releases_poisoned_request_without_reuse_store():
     """A poisoned release must advance the context cursor off position 0.
 
@@ -467,6 +468,7 @@ def test_free_resources_releases_poisoned_request_without_reuse_store():
     assert positions_at_call == [1]
 
 
+@pytest.mark.post_merge
 def test_free_resources_keeps_reuse_store_for_untagged_requests():
     manager = _kv_cache_manager_shell()
     request = SimpleNamespace(py_request_id=7, context_current_position=0)

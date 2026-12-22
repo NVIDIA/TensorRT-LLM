@@ -255,6 +255,7 @@ def test_explicit_window_is_left_unchanged(monkeypatch):
     assert captured["kv_cache_config"].max_attention_window == explicit
 
 
+@pytest.mark.post_merge
 def test_v1_manager_skips_derivation(monkeypatch):
     """(c) V1 manager -> no derivation, window stays unset."""
     manager_cls, captured = _make_recording_manager(KVCacheManager)

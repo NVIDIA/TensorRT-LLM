@@ -112,6 +112,7 @@ def _rewind(reqs, tail, tokens_per_block=4):
     KVCacheManager._maybe_rewind_reused_context(mgr, list(reqs))
 
 
+@pytest.mark.post_merge
 class TestV1RewindReusedContext:
     def test_a_request_without_reuse_is_untouched(self):
         req = _V1Req(prompt_len=16, prepopulated=0)
@@ -154,6 +155,7 @@ def _v1_tail_gate(mgr, requests):
     KVCacheManager._maybe_apply_spec_recompute_tail(mgr, requests)
 
 
+@pytest.mark.post_merge
 class TestV1WindowedLayerGate:
     """The V1 rewind reattaches no pages, so it is only sound when every
     matched block of every layer is attached: a sliding-window layer detaches

@@ -218,7 +218,9 @@ def _scheduler(
     )
 
 
-@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    "use_v2", [pytest.param(False, marks=pytest.mark.post_merge), True], ids=["v1", "v2"]
+)
 @pytest.mark.parametrize("chunked", [False, True], ids=["whole", "chunked"])
 @pytest.mark.parametrize("eager", [False, True], ids=["default", "eager"])
 def test_executor_factory_enables_chunk_item_scheduling_only_for_v2(
@@ -297,7 +299,9 @@ def test_executor_factory_enables_chunk_item_scheduling_only_for_v2(
     assert output.context_requests == ([request] if use_v2 and chunked else [])
 
 
-@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    "use_v2", [pytest.param(False, marks=pytest.mark.post_merge), True], ids=["v1", "v2"]
+)
 def test_executor_releases_consumed_encoder_outputs_per_chunk_only_for_v2(use_v2):
     request = make_mm_request(1, [4, 4], interleaved=True)
     cache = TensorLRUCache(8)

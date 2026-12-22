@@ -542,6 +542,7 @@ def _drive(
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell) -> None:
     """Every configuration the entry claims, through the same driver the
@@ -570,6 +571,7 @@ def test_certified_cells(cell) -> None:
         env.shutdown()
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_production_config() -> None:
     """The production fp8 context call: the KV scaling factor omitted (what
     the GLM target passes) at H = 16 and page size 32. Four context sequences
@@ -585,6 +587,7 @@ def test_fp8_kv_production_config() -> None:
         env.shutdown()
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_explicit_unit_scale() -> None:
     """Explicit scaling factor 1.0 (a checkpoint whose k_scale/v_scale are the
     production 1.0, passed as a real tensor), then the wrong-variant controls
@@ -647,6 +650,7 @@ def test_fp8_kv_explicit_unit_scale() -> None:
         env.shutdown()
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_scale_factor_sweep() -> None:
     """KV scaling factors other than the production 1.0. 1/1.5 is not a power
     of two, so the write-side multiply is a real rescale rather than an
@@ -691,6 +695,7 @@ def test_fp8_kv_scale_factor_sweep() -> None:
             env.shutdown()
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_trailing_generation_seqs_ignored() -> None:
     """fp8 mixed batch: two context sequences followed by two generation
     sequences, all with cached prefixes. Sequence 0's new tokens fill page 3
@@ -706,6 +711,7 @@ def test_fp8_kv_trailing_generation_seqs_ignored() -> None:
         env.shutdown()
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_scale_does_not_reach_q() -> None:
     """The KV scaling factor is a write-side quantization scale for the pool
     alone. Two runs over identical inputs (same seed, same batch) at
@@ -740,6 +746,7 @@ def _single_context_call_args(env: _MlaCtxEnv, tokens: int = 8):
     return metadata, q, latent_cache
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_rejects_int8_kv_cache_quant_mode() -> None:
     """A quant_mode asking for a non-fp8 quantized KV cache is rejected, not
     silently treated as fp8 or as high precision."""
@@ -762,6 +769,7 @@ def test_fp8_kv_rejects_int8_kv_cache_quant_mode() -> None:
         env.shutdown()
 
 
+@pytest.mark.post_merge
 def test_guard_refuses_a_residual_dim_over_an_fp8_pool() -> None:
     """`residual_dim` names extra columns that exist only in an FP4 pool's row
     layout. Over this target's fp8 pool the guard refuses it before the kernel

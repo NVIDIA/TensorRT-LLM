@@ -881,7 +881,8 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "manager_cls,expected_length", [(KVCacheManager, 256), (KVCacheManagerV2, 1024)]
+    "manager_cls,expected_length",
+    [pytest.param(KVCacheManager, 256, marks=pytest.mark.post_merge), (KVCacheManagerV2, 1024)],
 )
 def test_helix_graph_warmup_uses_cache_token_units(manager_cls, expected_length: int) -> None:
     requests = Mock()

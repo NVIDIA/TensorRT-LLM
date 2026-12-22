@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 version: 0.0.1
 l0_gh200:
 - condition:
@@ -14,6 +16,10 @@ l0_gh200:
       stage: post_merge
       backend: pytorch
   tests:
+  # Start UCX in a separate process from NIXL.
+  - unittest/others/test_kv_cache_transceiver.py -k "test_kv_cache_transceiver_single_process and NIXL and mha and ctx_fp16_gen_fp16"
+  - unittest/others/test_kv_cache_transceiver.py -k "test_kv_cache_transceiver_single_process and UCX and mha and ctx_fp16_gen_fp16"
+  - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress"
   - unittest/bindings
   - llmapi/test_llm_examples.py::test_llmapi_quickstart_atexit
   - examples/visual_gen/test_visual_gen_wan.py::test_visual_gen_quickstart

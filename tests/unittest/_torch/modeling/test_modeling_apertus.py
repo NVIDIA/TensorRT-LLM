@@ -283,6 +283,7 @@ class TestApertus(unittest.TestCase):
         ],
         lambda testcase_func, param_num, param: f"{testcase_func.__name__}[{param.args[0]}]",
     )
+    @pytest.mark.post_merge
     @torch.no_grad()
     def test_apertus_allclose_to_hf(self, scenario: Scenario) -> None:
         metadata_cls = get_attention_backend(scenario.backend).Metadata
@@ -580,6 +581,7 @@ class TestApertus1p5(unittest.TestCase):
     INPUT_VOCAB_SIZE = 2048
     OUTPUT_VOCAB_SIZE = 1024
 
+    @pytest.mark.post_merge
     @torch.no_grad()
     def test_text_logits_match_hf(self):
         torch.random.manual_seed(0)
