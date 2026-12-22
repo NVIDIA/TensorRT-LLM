@@ -61,6 +61,7 @@ class MediaTokenizer(ABC):
     """Reuse rendered history after HF expands the media placeholders."""
 
     _markers: tuple[str, ...]
+    _added_token_pattern = r"<[^<>]+>|[^<>]+"
 
     def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
         self._tokenizer = tokenizer
@@ -129,14 +130,14 @@ class MediaTokenizer(ABC):
             or tokenizer.model_input_names != ["input_ids", "attention_mask"]
         ):
             return
-        # No other added token can cross either bracket of a marker.
+        # Only accept added tokens that preserve the adapter's segment boundaries.
         added = tokenizer.added_tokens_decoder.values()
         if any(
             t.normalized
             or t.single_word
             or t.lstrip
             or t.rstrip
-            or not re.fullmatch(r"<[^<>]+>|[^<>]+", t.content)
+            or not re.fullmatch(cls._added_token_pattern, t.content)
             for t in added
         ):
             return

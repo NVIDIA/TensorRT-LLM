@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import typing
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -33,6 +34,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
+
+if typing.TYPE_CHECKING:
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
+
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 
 # ---------------------------------------------------------------------------
 # MiniMax-M3 VL special tokens.
@@ -1737,6 +1745,40 @@ def load_minimax_m3_vl_state_dict(
 # ---------------------------------------------------------------------------
 
 
+class _MiniMaxMediaTokenizer(MediaTokenizer):
+    _markers = ("]~b]", MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN)
+    # Only the message token can consume the first bracket of another marker.
+    # Both the tokenizer and the cache match that message token first.
+    _added_token_pattern = r"<[a-z_:|/]+>|\]~b\]|\[e~\[|\][~!a-z]+\[|\]<\][a-z ]+\[>\["
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        from transformers import PreTrainedTokenizerFast
+
+        cls = type(processor)
+        return (
+            cls.__name__ == "MiniMaxVLProcessor"
+            and cls.__module__.endswith(".processing_minimax")
+            and type(getattr(processor, "tokenizer", None)) is PreTrainedTokenizerFast
+        )
+
+    @staticmethod
+    def _supports_output(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        post = tokenizer.backend_tokenizer.post_processor
+        # Reject templates that duplicate the input without adding special tokens.
+        identity = TemplateProcessing(single="$A", pair="$A:0 $B:1")
+        return post is None or post.__getstate__() == identity.__getstate__()
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> BatchEncoding | None:
+        if kwargs or len(prompt) < self._min_chars:
+            return None
+        from transformers import BatchEncoding
+
+        return BatchEncoding(self._encode(prompt))
+
+
 if TYPE_CHECKING:
     from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor as _InputProcessorBase
 else:
@@ -1762,6 +1804,7 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
     """
 
     supports_tokenization_cache = True
+    media_tokenizer = _MiniMaxMediaTokenizer
 
     # Opt into ``BaseMultimodalInputProcessor.call_with_token_ids`` for
     # ``prompt_token_ids`` + ``multi_modal_data`` requests (a pre-templated,
@@ -1895,6 +1938,10 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
                             "model directory whose processor loads with AutoProcessor (for "
                             "example, processor code registered through an auto_map entry)."
                         )
+                    if typing.TYPE_CHECKING:
+                        assert isinstance(self, BaseMultimodalInputProcessor)
+                    if self._prefix_token_cache is not None:
+                        self._init_media_tokenization_cache(processor)
                     self._processor = processor
         return self._processor
 

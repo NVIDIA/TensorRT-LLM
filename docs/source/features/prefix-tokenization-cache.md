@@ -104,15 +104,24 @@ fails loudly rather than silently disabling a feature you turned on.
 
 ### Media requests
 
-The same switch enables reuse for compatible Qwen2-VL, Qwen2.5-VL, Qwen3-VL and GLM-5.3-Flash processors.
-This includes Qwen3.5 and Qwen4-Exp checkpoints that use the stock Qwen3-VL processor.
-A processor that expands token IDs directly keeps its native path.
+The same switch enables reuse for these compatible media processors.
+
+- Qwen2-VL, Qwen2.5-VL and Qwen3-VL, including Qwen3.5 and Qwen4-Exp checkpoints that use the stock Qwen3-VL processor
+- Cosmos3-Edge and EXAONE 4.5 with their respective processors
+- GLM-5.3-Flash
+- Gemma 4 with the Hugging Face processor for image or audio prompts
+- Nemotron Nano VL and Nano Omni with the fast tokenizer
+- MiniMax-M3 with its checkpoint processor
+
+The installed Transformers version must support the checkpoint processor.
+For example, Transformers 5.17.0 includes the EXAONE 4.5 processor.
+Manual media expansion that operates directly on token IDs bypasses the cache.
 
 To opt in, set `media_tokenizer` on the input processor to a private `MediaTokenizer` subclass.
 Call `_init_media_tokenization_cache` when caching is enabled and the media processor is ready.
 Subclasses inherit the declaration and can set it to `None` to keep the original tokenizer without a media cache warning.
 
-Hugging Face expands the media placeholders first. The cache splits eligible prompts after isolated message and vision markers.
+The processor expands the media placeholders first. The cache splits eligible prompts after isolated message or media markers.
 The entire expanded segment must match for the processor to reuse its IDs.
 Dropping an image or editing a message preserves reuse of unchanged segments on either side.
 The processor tokenizes all distinct missing segments in one batch. It still processes the media on every request.
@@ -120,7 +129,7 @@ Unsupported tokenizers and custom text options, such as truncation, use the orig
 If a declared adapter cannot handle a checkpoint, the processor logs one warning for that checkpoint.
 
 The media processor can use a different tokenizer from the text processor.
-Each frontend keeps a separate media cache and a copy of the checkpoint tokenizer for default calls.
+Each frontend keeps a separate media cache and a copy of the checkpoint tokenizer for segment encoding.
 The media cache counts each distinct segment once. It retains at most `TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS` characters.
 The cache counts strings, int32 IDs, the lookup index and eviction history against twice this number of bytes (128 MiB by default).
 The prompt count limit applies only to the text cache. Both caches use the same minimum prompt length.

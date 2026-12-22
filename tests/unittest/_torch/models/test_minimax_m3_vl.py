@@ -2683,7 +2683,9 @@ def _serve_style_prompt(tokenizer, text: str, media: Dict[str, list]) -> dict:
     }
 
 
-def _tokenizer_only_processor(monkeypatch, auto_processor_result, *, tokenizer=None):
+def _tokenizer_only_processor(
+    monkeypatch, auto_processor_result, *, tokenizer=None, enable_tokenization_cache=False
+):
     """Construct the input processor while recording AutoProcessor loads."""
     loads = []
 
@@ -2701,8 +2703,86 @@ def _tokenizer_only_processor(monkeypatch, auto_processor_result, *, tokenizer=N
     )
     if tokenizer is None:
         tokenizer = _WordTokenizer()
-    proc = cls(model_path="/m3-model-dir", config=config, tokenizer=tokenizer)
+    proc = cls(
+        model_path="/m3-model-dir",
+        config=config,
+        tokenizer=tokenizer,
+        enable_tokenization_cache=enable_tokenization_cache,
+    )
     return proc, loads
+
+
+@pytest.mark.cpu_only
+def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, processors
+    from transformers import BatchEncoding, PreTrainedTokenizerFast
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
+    )
+    start, end = MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN
+    options = dict(
+        tokenizer_object=backend,
+        pad_token="]!p~[",
+        additional_special_tokens=["]~b]", "[e~[", start, end, "]<]image[>[", "<think>"],
+    )
+    plain = PreTrainedTokenizerFast(**options)
+
+    class MiniMaxVLProcessor(_ValidImageProcessor):
+        __module__ = "fixture.processing_minimax"
+        tokenizer = plain
+
+    off, _ = _tokenizer_only_processor(monkeypatch, MiniMaxVLProcessor(), tokenizer=plain)
+    assert off.processor.tokenizer is plain
+    proc, loads = _tokenizer_only_processor(
+        monkeypatch, MiniMaxVLProcessor(), tokenizer=plain, enable_tokenization_cache=True
+    )
+    assert not loads
+    cached = proc.processor.tokenizer
+    parts = ["system text]~b]", "user" + start, "]<]image[>[" * 3 + end, "describe"]
+    prompt = "".join(parts)
+    assert type(cached([prompt])) is BatchEncoding
+    assert list(reversed(cached._cache._segments)) == parts
+    for text in [prompt, prompt.replace("user", "edit"), "literal ]~b" + start + "e~["]:
+        assert cached([text]) == plain([text])
+    assert cached._cache.hits == 2
+    short = cached(["short"])
+    assert short == plain(["short"]) and short.encodings is not None
+    assert cached([prompt], truncation=True, max_length=3) == plain(
+        [prompt], truncation=True, max_length=3
+    )
+    assert cached._cache.requests == 4
+
+    class OtherTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    for name, module in [
+        ("Other", MiniMaxVLProcessor.__module__),
+        ("MiniMaxVLProcessor", "fixture.other"),
+    ]:
+        hf = type(name, (MiniMaxVLProcessor,), {"__module__": module})()
+        proc.media_tokenizer.install(hf)
+        assert hf.tokenizer is plain
+    hf = MiniMaxVLProcessor()
+    hf.tokenizer = OtherTokenizer(**options)
+    proc.media_tokenizer.install(hf)
+    assert type(hf.tokenizer) is OtherTokenizer
+    hf = MiniMaxVLProcessor()
+    hf.tokenizer = PreTrainedTokenizerFast(**options)
+    hf.tokenizer.backend_tokenizer.post_processor = None
+    proc.media_tokenizer.install(hf)
+    assert type(hf.tokenizer) is type(cached)
+    hf.tokenizer = PreTrainedTokenizerFast(**options)
+    hf.tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(single="$A $A")
+    proc.media_tokenizer.install(hf)
+    assert type(hf.tokenizer) is PreTrainedTokenizerFast
+    plain.add_tokens([AddedToken(start + "x", normalized=False)])
+    hf = MiniMaxVLProcessor()
+    proc.media_tokenizer.install(hf)
+    assert hf.tokenizer is plain
 
 
 @pytest.mark.cpu_only
