@@ -65,14 +65,14 @@ __device__ inline void warpReduceCorrectedSum(float (&correctedVal)[N], float (&
         }
         else
         {
-            corrected_max_exp[nn] = sumVal[nn] * expf(maxVal[nn] - warp_max);
+            corrected_max_exp[nn] = sumVal[nn] > 0.F ? sumVal[nn] * expf(maxVal[nn] - warp_max) : 0.F;
         }
         global_sum += corrected_max_exp[nn];
     }
 #pragma unroll
     for (int offset = 1; offset < WARP_SIZE; offset *= 2)
         global_sum += __shfl_xor_sync(0xffffffff, global_sum, offset);
-    auto norm = IsLse && global_sum == 0.F ? 0.F : 1.F / global_sum;
+    auto norm = global_sum == 0.F ? 0.F : 1.F / global_sum;
 #pragma unroll
     for (int nn = 0; nn < N; ++nn)
         correctedVal[nn] = corrected_max_exp[nn] * norm;
@@ -95,15 +95,8 @@ __device__ __forceinline__ float2 loadHelixNormalizer(void const* values, int in
 template <bool IsLse, typename T>
 __device__ __forceinline__ float weightedHelixValue(T value, float weight)
 {
-    // Empty LSE rows may contain arbitrary output, including NaN.
-    if constexpr (IsLse)
-    {
-        return weight == 0.F ? 0.F : static_cast<float>(value) * weight;
-    }
-    else
-    {
-        return static_cast<float>(value) * weight;
-    }
+    // Empty CP rank rows may contain arbitrary scratch output, including NaN.
+    return weight == 0.F ? 0.F : static_cast<float>(value) * weight;
 }
 
 static constexpr int MAX_CP_VAL_PER_THREAD = 8;
