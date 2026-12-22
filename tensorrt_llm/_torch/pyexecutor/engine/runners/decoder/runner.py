@@ -585,9 +585,6 @@ class DecoderRunner(ScheduledModelRunner):
             # graphs' private metadata buffers are released below.
             self._h2d_cache.clear()
         self._graphs.release(release_nccl_window_owners=release_nccl_window_owners)
-        release_arenas = getattr(self.attn_metadata, "release_graph_arenas", None)
-        if callable(release_arenas):
-            release_arenas()
 
     def wait_for_input_copy(self) -> None:
         self._inputs.wait_for_input_copy()

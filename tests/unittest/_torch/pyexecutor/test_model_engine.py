@@ -223,7 +223,6 @@ class GraphOwnerTeardownTestCase(unittest.TestCase):
         breakable_runner = Mock()
         decoder_runner = object.__new__(DecoderRunner)
         decoder_runner._host_uploader = None
-        decoder_runner._metadata = SimpleNamespace(attn_metadata=None)
         decoder_runner._graphs = object.__new__(DecoderCudaGraphs)
         decoder_runner._graphs.cuda_graph_runner = cuda_runner
         decoder_runner._graphs.breakable_cuda_graph_runner = breakable_runner

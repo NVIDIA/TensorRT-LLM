@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pinned uploads remain correct while callers recycle pageable source storage."""
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -79,7 +78,6 @@ def test_runner_teardown_finishes_upload_before_pinned_buffer_reuse() -> None:
     runner = object.__new__(DecoderRunner)
     runner._host_uploader = host_staging.HostUploader()
     runner._graphs = Mock()
-    runner._metadata = SimpleNamespace(attn_metadata=None)
     if runner._host_uploader._stream is None:
         pytest.skip("pinned staging is disabled")
     reader = torch.cuda.Stream()
