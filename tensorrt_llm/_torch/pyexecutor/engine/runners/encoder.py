@@ -765,13 +765,8 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
     def _call_can_use_cuda_graph(self) -> bool:
         """Whether this call could replay an encoder CUDA graph at all.
 
-        Multi-item batches and attention backends that cannot replay encoder
-        graphs always run eagerly, so their model inputs are not checked
-        against the declared specs. Shape only decides which bucket is used,
-        not whether the specs apply.
-
-        This describes the regular graph path. _prepare_inputs tries
-        multi-item replay separately before using the eager fallback.
+        This check applies to ordinary encoder graphs. Multi-item layouts
+        validate their declared inputs separately before graph lookup.
         """
         runner = self._encoder_cuda_graph_runner
         if not runner.enabled:
@@ -877,6 +872,10 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                         f"expected {int(dim)} per spec, got {value.shape[axis]}."
                     )
 
+        # Dense graph buffers cannot stage sparse tensors. Validate all fields first.
+        if any(model_inputs[name].layout != torch.strided for name in declared_names):
+            return False
+
         undeclared_non_tensor = sorted(undeclared_names - set(undeclared_tensor))
         if undeclared_non_tensor:
             logger.warning_once(
@@ -914,7 +913,18 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                     raise ValueError('"multi_item_part_lens" lengths must not be negative.')
                 if sum(parts) + len(parts) != length:
                     raise ValueError('"multi_item_part_lens" inconsistent with prompt length.')
-            if batch.gather_context_logits:
+            runner = self._encoder_cuda_graph_runner
+            declared_names = {spec.name for spec in runner.extra_input_specs}
+            # Check configured fields even on a capture miss or a batch-indexed call.
+            # Unrelated kwargs still pass through to the eager scorer.
+            can_replay = bool(runner.config.multi_item_seq_lens)
+            if can_replay and declared_names:
+                can_replay = self._check_cuda_graph_model_inputs(
+                    {name: model_inputs[name] for name in declared_names if name in model_inputs},
+                    num_packed_tokens=len(input_ids),
+                    batch_size=len(sequence_lengths),
+                )
+            if can_replay and batch.gather_context_logits and model_inputs.keys() == declared_names:
                 graph_inputs = self._prepare_multi_item_graph_inputs(
                     input_ids, sequence_lengths, multi_item_part_lens, model_inputs
                 )
@@ -1014,17 +1024,6 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         if key is None:
             return None
         assert metadata is not None
-
-        declared_names = {spec.name for spec in runner.extra_input_specs}
-        if declared_names:
-            # Extra kwargs can force eager execution, but declared inputs must still match.
-            self._check_cuda_graph_model_inputs(
-                {name: model_inputs[name] for name in declared_names if name in model_inputs},
-                num_packed_tokens=len(input_ids),
-                batch_size=len(seq_lens),
-            )
-        if model_inputs.keys() != declared_names:
-            return None
 
         needs_padding = tuple(seq_lens) != key.seq_lens
         # Python item boundaries are fixed at capture. Only device masks change on replay.

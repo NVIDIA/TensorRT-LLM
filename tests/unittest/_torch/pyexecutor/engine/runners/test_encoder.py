@@ -421,6 +421,7 @@ def _graph_enabled_runner(
     runner._model = _PaddingSafeScorer()
     runner._encoder_cuda_graph_runner = SimpleNamespace(
         enabled=True,
+        config=SimpleNamespace(multi_item_seq_lens=((4,),)),
         extra_input_specs=[],
         supports_metadata_type=EncoderCUDAGraphRunner.supports_metadata_type,
     )
@@ -546,17 +547,18 @@ def test_custom_scorer_requires_matching_python_item_boundaries() -> None:
     )
 
 
-def test_multi_item_graph_validates_declared_inputs_before_eager_fallback() -> None:
+@pytest.mark.parametrize("gather_context_logits", [False, True])
+def test_multi_item_graph_validates_declared_inputs_before_eager_fallback(
+    gather_context_logits: bool,
+) -> None:
     runner = _graph_enabled_runner()
     graph = runner._encoder_cuda_graph_runner
     graph.extra_input_specs = [
         EncodeExtraInputSpec(name="score_bias", shape=("batch_size",), dtype="float32")
     ]
-    graph.multi_item_graph_metadata = Mock(
-        return_value=(Mock(), encoder_module.MultiItemEncoderKey((19, 20)))
-    )
+    graph.multi_item_graph_metadata = Mock(return_value=(None, None))
     batch = PackedInputs(
-        list(range(39)), [19, 20], [[3, 5, 8], [6, 12]], gather_context_logits=True
+        list(range(39)), [19, 20], [[3, 5, 8], [6, 12]], gather_context_logits=gather_context_logits
     )
 
     with pytest.raises(ValueError, match="missing model_kwargs.*score_bias"):
@@ -564,10 +566,46 @@ def test_multi_item_graph_validates_declared_inputs_before_eager_fallback() -> N
     batch.model_inputs.update(some_flag=True, score_bias=torch.ones(2, dtype=torch.int32))
     with pytest.raises(ValueError, match="score_bias.*dtype mismatch"):
         runner._prepare_inputs(batch)
+    graph.multi_item_graph_metadata.assert_not_called()
     batch.model_inputs["score_bias"] = torch.ones(2)
     runner._prepare_inputs(batch)
     assert runner._prepare_encoder_batch.call_args.kwargs["model_inputs"] is batch.model_inputs
     assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
+
+
+@pytest.mark.parametrize("parts", [None, [[1, 1]]])
+def test_encoder_graph_declines_sparse_inputs_after_validating_all_fields(
+    parts: list[list[int]] | None,
+) -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name=name, shape=("num_tokens",), dtype="float32")
+        for name in ("bias", "scale")
+    ]
+    key = encoder_module.MultiItemEncoderKey((4,))
+    graph.multi_item_graph_metadata = Mock(return_value=(Mock(), key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+    inputs = {"bias": torch.ones(4).to_sparse(), "scale": torch.ones(3)}
+    batch = PackedInputs(
+        [11, 12, 13, 14], [4], parts, model_inputs=inputs, gather_context_logits=True
+    )
+
+    with pytest.raises(ValueError, match="scale.*length"):
+        runner._prepare_inputs(batch)
+    inputs["scale"] = torch.ones(4)
+    runner._prepare_inputs(batch)
+    runner._prepare_encoder_batch.assert_called_once()
+    assert runner._prepare_encoder_batch.call_args.kwargs["model_inputs"]["bias"] is inputs["bias"]
+    assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
+    graph.multi_item_graph_metadata.assert_not_called()
+
+    inputs["bias"] = torch.arange(8, dtype=torch.float32)[::2]
+    prepared = runner._prepare_inputs(batch)
+    if parts is None:
+        assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is True
+    else:
+        assert prepared.multi_item_graph_key == key
 
 
 def test_multi_item_batch_runs_eagerly_without_context_logits() -> None:
