@@ -593,8 +593,21 @@ class FlashAttention4(AttentionOpWrapper):
     ) -> torch.Tensor:
         """Run a non-causal split-key FA4 call, optionally writing into ``out``.
 
-        Used for short tail query blocks where splitting keys across idle SMs avoids a
-        partial trailing scheduling round.
+        Used for short tail query blocks. Splitting keys across idle SMs avoids a partial
+        trailing scheduling round.
+
+        Args:
+            q: Query tensor with shape ``[B, Sq, H, D]`` in FP16 or BF16.
+            k: Key tensor with shape ``[B, Sk, H, D]`` matching ``q.dtype``.
+            v: Value tensor with shape ``[B, Sk, H, D]`` matching ``q.dtype``.
+            softmax_scale: Attention logit scale factor.
+            seqused_k: Optional int32 valid key lengths per batch item.
+            out: Optional preallocated output tensor with shape ``[B, Sq, H, D]``.
+            num_splits: Number of split-key partitions across SMs.
+            two_cta: Whether to enable FA4's 2-CTA forward policy.
+
+        Returns:
+            Attention output tensor with shape ``[B, Sq, H, D]`` in ``q.dtype``.
         """
         if (
             q.dtype not in (torch.float16, torch.bfloat16)

@@ -202,7 +202,17 @@ def test_norm_limit_sq_bounds_certified_exponents():
 
 
 @pytest.mark.cpu_only
-def test_cache_reuses_high_water_mark_workspace_and_releases_on_cleanup():
+def test_use_polynomial_enabled_on_sm100_only():
+    assert kernel_mod._use_polynomial_for_capability((10, 0)) is True
+    assert kernel_mod._use_polynomial_for_capability((10, 3)) is False
+
+
+@pytest.mark.cpu_only
+def test_cache_reuses_high_water_mark_workspace_and_releases_on_cleanup(monkeypatch):
+    def _fail_cuda():
+        raise AssertionError("CPU workspace lookup must not query torch.cuda.current_device()")
+
+    monkeypatch.setattr(torch.cuda, "current_device", _fail_cuda)
     runtime = H3AttentionRuntime()
     cache = runtime.get_resource(H3DitAttnCuteCache)
     cpu = torch.device("cpu")
@@ -210,6 +220,7 @@ def test_cache_reuses_high_water_mark_workspace_and_releases_on_cleanup():
     f1, p1, c1 = cache.get_workspace(cpu, total_clusters=10, heads=7, norm_tiles=8)
     assert f1.shape == (22,) and p1.shape == (7, 2, 8) and c1.shape == (7,)
     assert cache.last_flags is f1 and cache.last_certified is c1
+    assert (cpu, 7) in cache.workspaces
     ptr_f1, ptr_p1 = f1.data_ptr(), p1.data_ptr()
 
     # Smaller request reuses the exact same backing buffers without growing dict entries.
@@ -218,13 +229,17 @@ def test_cache_reuses_high_water_mark_workspace_and_releases_on_cleanup():
     assert f2.shape == (10,) and p2.shape == (7, 2, 3) and c2 is c1
     assert f2.data_ptr() == ptr_f1 and p2.data_ptr() == ptr_p1
 
-    # Larger request grows the backing buffer in place under the same (dev, heads) key.
+    # Larger request grows the backing buffer in place under the same (device, heads) key.
     f3, p3, c3 = cache.get_workspace(cpu, total_clusters=20, heads=7, norm_tiles=16)
     assert len(cache.workspaces) == 1
     assert f3.shape == (42,) and p3.shape == (7, 2, 16) and c3 is c1
     assert cache.last_flags is f3
 
-    cache.tail_lengths[(0, 128)] = torch.tensor([128], dtype=torch.int32)
+    t1 = cache.get_tail_lengths(cpu, 128)
+    t2 = cache.get_tail_lengths(cpu, 128)
+    assert t1 is t2 and t1.device == cpu and t1.tolist() == [128]
+    assert (cpu, 128) in cache.tail_lengths
+
     runtime.cleanup()
     assert not cache.workspaces
     assert not cache.tail_lengths
@@ -250,6 +265,9 @@ def test_op_wrapper_signature_parity_for_is_valid_and_reference(monkeypatch):
             return True
 
     q_c, k_c, v_c, out_c = (t.as_subclass(_FakeCuda) for t in (q, k, v, out))
+    with pytest.raises(AssertionError, match="must not overlap q"):
+        h3_dit_attn_cute.is_valid(q_c, k_c, v_c, out=q_c)
+
     monkeypatch.setattr(
         "tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.dit_attn_cute.run_dit_attn_cute",
         lambda q_, k_, v_, o_, **_kw: (
@@ -269,33 +287,68 @@ def test_compile_failure_propagates_without_latching(monkeypatch):
     monkeypatch.setattr(kernel_mod, "cute_dsl_target_matches", lambda _: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 0))
-    monkeypatch.setattr(kernel_mod, "_compiled", {})
-    monkeypatch.setattr(kernel_mod, "allocate_workspace", lambda *a: (None, None, None))
-
-    q = torch.zeros((1, 16, 2, kernel_mod.D), dtype=torch.bfloat16)
-    out = torch.empty_like(q)
-
-    def _boom(*_args, **_kwargs):
-        raise RuntimeError("transient compile error")
-
-    monkeypatch.setattr(kernel_mod, "_get_compiled", _boom)
-    with pytest.raises(RuntimeError, match="transient compile error"):
-        kernel_mod.run(q, q, q, out)
-    assert kernel_mod.dit_attn_cute_available(device) is True
-
-    calls = []
     monkeypatch.setattr(
-        kernel_mod,
-        "_get_compiled",
-        lambda *_a, **_kw: lambda q_v, k_v, v_v, o_v, *_ws: (
-            o_v.fill_(1.5),
-            calls.append(tuple(q_v.shape)),
-        ),
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=None: SimpleNamespace(multi_processor_count=148),
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _d: _NullContext())
+    monkeypatch.setattr(kernel_mod, "_compiled", {})
+    monkeypatch.setattr(kernel_mod, "allocate_workspace", lambda *a: (None, None, None))
+    monkeypatch.setattr(kernel_mod, "BFloat16", object(), raising=False)
+    monkeypatch.setattr(kernel_mod, "Int32", object(), raising=False)
+    monkeypatch.setattr(kernel_mod, "Float32", object(), raising=False)
+    monkeypatch.setattr(kernel_mod, "_launch_dit_attn", object(), raising=False)
+    monkeypatch.setattr(
+        kernel_mod, "make_fake_tensor", lambda *a, **kw: ("fake", a, kw), raising=False
+    )
+    monkeypatch.setattr(
+        kernel_mod,
+        "make_fake_compact_tensor",
+        lambda *a, **kw: ("fake_compact", a, kw),
+        raising=False,
+    )
+    monkeypatch.setattr(kernel_mod, "make_fake_stream", lambda **kw: ("stream", kw), raising=False)
+
+    compile_attempts = 0
+    calls: list[tuple[int, ...]] = []
+
+    def _fake_compile(*_args, **_kwargs):
+        nonlocal compile_attempts
+        compile_attempts += 1
+        if compile_attempts == 1:
+            raise RuntimeError("transient compile error")
+        return lambda q_v, k_v, v_v, o_v, *_ws: (
+            o_v.fill_(1.5),
+            calls.append(tuple(q_v.shape)),
+        )
+
+    monkeypatch.setattr(
+        kernel_mod,
+        "cute",
+        SimpleNamespace(sym_int=lambda: "sym", compile=_fake_compile),
+    )
+
+    class _FakeCuda(torch.Tensor):
+        @property
+        def device(self):
+            return device
+
+    q = torch.zeros((1, 16, 2, kernel_mod.D), dtype=torch.bfloat16).as_subclass(_FakeCuda)
+    backing = torch.full((1, 16, 4, kernel_mod.D), -7.0, dtype=torch.bfloat16)
+    out = backing[:, :, ::2, :].as_subclass(_FakeCuda)
+
+    with pytest.raises(RuntimeError, match="transient compile error"):
+        kernel_mod.run(q, q, q, out)
+    assert len(kernel_mod._compiled) == 0
+    assert kernel_mod.dit_attn_cute_available(device) is True
+
     kernel_mod.run(q, q, q, out)
+    assert compile_attempts == 2
+    assert len(kernel_mod._compiled) == 1
     assert calls == [(16, 2, kernel_mod.D)]
-    assert float(out[0, 0, 0, 0]) == 1.5
+    assert torch.equal(out, torch.full_like(out, 1.5))
+    assert torch.equal(backing[:, :, 1::2, :], torch.full_like(backing[:, :, 1::2, :], -7.0))
 
 
 @pytest.mark.cpu_only
@@ -638,7 +691,7 @@ def test_h3_cute_adapter_forward_and_last_head_apart_match_bit_for_bit():
     )
     _assert_bf16_rounding_bounds(full[:, check_rows], ref, elem_scale)
 
-    assert runtime.find_resource(H3DitAttnCuteCache) is not None
-    runtime.cleanup()
     cache = runtime.find_resource(H3DitAttnCuteCache)
-    assert cache is not None and not cache.workspaces
+    assert cache is not None and len(cache.workspaces) == 3
+    runtime.cleanup()
+    assert not cache.workspaces

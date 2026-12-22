@@ -549,7 +549,8 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         assert exchange.ce_outputs == by_copy_engine, exchange.facts()
 
         # Dense CUTEDSL on the same wave-crossing sequence (boundary + 8): peer-write CE output
-        # with host valid_seq_len matches stock Ulysses bit for bit.
+        # with host valid_seq_len matches stock Ulysses bit for bit in eager and compiled modes,
+        # including below-threshold prefix fallback.
         cute_inner = H3CuteFMHAAttention(
             None, num_heads=local_heads, head_dim=HEAD_DIM, runtime=runtime
         )
@@ -558,15 +559,22 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
             cute_inner, group, exchange, peer_push=push, ce_output=True
         )
         cute_forward = cute_candidate.forward_push if push else cute_candidate.forward
-        for cute_kwargs in ({}, {"valid_seq_len": sequence - 3}):
+        cute_compiled = torch.compile(cute_forward)
+        for cute_kwargs in ({}, {"valid_seq_len": sequence - 3}, {"valid_seq_len": 1024}):
+            valid_keys = cute_kwargs.get("valid_seq_len", sequence)
+            cute_declined = (
+                cute_inner.last_head_apart_decline(shape, shape[:, :valid_keys]) is not None
+            )
             with torch.inference_mode():
                 expected = cute_stock.forward(q, k, v, **dict(cute_kwargs))
-                poison(exchange)
-                before = exchange.ce_outputs
-                actual = call(cute_forward, cute_kwargs)
-                assert exchange.ce_outputs == before + 1, exchange.facts()
-                assert exchange.last_ce_copies == world_size - 1, exchange.facts()
-                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                for forward in (cute_forward, cute_compiled, cute_compiled):
+                    poison(exchange)
+                    before = exchange.ce_outputs
+                    actual = call(forward, cute_kwargs)
+                    assert exchange.ce_outputs == before + (not cute_declined), exchange.facts()
+                    if not cute_declined:
+                        assert exchange.last_ce_copies == world_size - 1, exchange.facts()
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         del actual
         dist.barrier()
 

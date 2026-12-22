@@ -3,18 +3,20 @@
 
 """Blackwell SM100/SM103 CuTe-DSL 2-CTA BF16 dense self-attention kernel for MiniMax-H3.
 
-Implements non-causal BF16 ``head_dim=128`` attention with 2-CTA ``tcgen05`` cluster MMA,
-FP32 score and output accumulation, per-head Cauchy-Schwarz norm certification, guarded
-fixed-anchor softmax with packed cubic-polynomial ``exp2`` on two of eight 16-element
-chunks, and an exact adaptive online-softmax Pass-2 fallback per CTA pair whenever any valid
-row denominator leaves ``[1e-20, 1e20]`` or produces a non-finite probe.
+Implements non-causal BF16 ``head_dim=128`` attention using 2-CTA ``tcgen05`` cluster MMA
+with FP32 score and output accumulation. Pass 1 runs per-head Cauchy-Schwarz norm
+certification and guarded fixed-anchor softmax. On SM100, Pass 1 splits two of eight
+16-element chunks onto cubic-polynomial ``exp2``; SM103 uses native ``exp2``. Whenever a
+valid row denominator leaves ``[1e-20, 1e20]`` or is non-finite, Pass 2 reruns that CTA
+pair with exact online softmax.
 """
 
 from __future__ import annotations
 
 import math
 import operator
-from typing import Protocol
+from collections.abc import Callable
+from typing import Any, Protocol
 
 import torch
 
@@ -165,7 +167,15 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             Float32(llvm.extractvalue(f32, result, [1], loc=loc, ip=ip)),
         )
 
-    def _asm(ret, args, s, cons, side=False, loc=None, ip=None):
+    def _asm(
+        ret: Any,
+        args: list[Any],
+        s: str,
+        cons: str,
+        side: bool = False,
+        loc: Any = None,
+        ip: Any = None,
+    ) -> Any:
         return llvm.inline_asm(
             ret,
             args,
@@ -178,7 +188,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             ip=ip,
         )
 
-    def _ext(res, ty, n, cls, loc=None, ip=None):
+    def _ext(res: Any, ty: Any, n: int, cls: Any, loc: Any = None, ip: Any = None) -> list[Any]:
         return [cls(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(n)]
 
     @dsl_user_op
@@ -1562,15 +1572,20 @@ def dit_attn_cute_available(
     """Return True when the Blackwell SM100/SM103 CuTe-DSL 2-CTA attention kernel can run."""
     if not _CUTE_DSL_AVAILABLE or not torch.cuda.is_available():
         return False
-    if device is not None and device.type != "cuda":
-        return False
     if capability is None:
+        if not _is_supported_device(device):
+            return False
         capability = (
             torch.cuda.get_device_capability()
             if device is None
             else torch.cuda.get_device_capability(device)
         )
-    return capability in _SUPPORTED_CAPABILITIES and cute_dsl_target_matches(capability)
+    else:
+        if device is not None and device.type != "cuda":
+            return False
+        if capability not in _SUPPORTED_CAPABILITIES:
+            return False
+    return cute_dsl_target_matches(capability)
 
 
 def _device_pass2_clusters(device: torch.device) -> int:
@@ -1596,7 +1611,7 @@ def _compute_norm_limit_sq(weight_shift: int) -> float:
 
 def _use_polynomial_for_capability(capability: tuple[int, int]) -> bool:
     """Return whether Pass-1 fixed-anchor softmax splits 2 of 8 chunks onto cubic FMA."""
-    return capability == (10, 0) or capability == (10, 3)
+    return capability == (10, 0)
 
 
 def _normalize_shd_view(t: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -1634,7 +1649,7 @@ def _get_compiled(
     o_row_stride: int,
     *,
     use_polynomial: bool | None = None,
-):
+) -> Callable[..., None]:
     device_idx = device.index if device.index is not None else torch.cuda.current_device()
     capability = torch.cuda.get_device_capability(device)
     pass2_budget = _device_pass2_clusters(device)
@@ -1722,7 +1737,25 @@ def run(
     return_flags: bool = False,
     use_polynomial: bool | None = None,
 ) -> torch.Tensor | None:
-    """Execute the SM100/SM103 2-CTA CuTe-DSL BF16 attention kernel into ``out``."""
+    """Run the SM100/SM103 2-CTA CuTe-DSL BF16 attention kernel into ``out``.
+
+    Args:
+        q: BF16 query tensor with shape ``[1, Sq, H, 128]`` on CUDA.
+        k: BF16 key tensor with shape ``[1, Sk, H, 128]`` on CUDA.
+        v: BF16 value tensor with shape ``[1, Sk, H, 128]`` on CUDA.
+        out: Preallocated BF16 output tensor with shape ``[1, Sq, H, 128]``.
+            Must not overlap ``q``, ``k``, or ``v``. Non-contiguous or
+            unaligned tensors (under 32-byte alignment) copy through a
+            contiguous view.
+        workspace_provider: Optional cache supplying reusable scratch buffers.
+        return_flags: Whether to return the per-CTA Pass-2 retry flag tensor.
+        use_polynomial: Optional override for Pass-1 cubic ``exp2`` splitting.
+            Defaults to SM100 only.
+
+    Returns:
+        The int32 retry flag tensor when ``return_flags=True``, otherwise ``None``.
+        The last element records whether any CTA required Pass 2.
+    """
     q_v, q_rs = _normalize_shd_view(q)
     k_v, k_rs = _normalize_shd_view(k)
     v_v, v_rs = _normalize_shd_view(v)

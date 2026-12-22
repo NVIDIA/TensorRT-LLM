@@ -25,17 +25,37 @@ MIN_DISPATCH_SEQ_LEN = 2048
 _MIN_KEY_ROWS_TO_SPLIT = 4 * 128 + 1
 
 
+def _resolve_device(device: torch.device) -> torch.device:
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def _cluster_slots(num_sms: int) -> int:
+    return max(1, num_sms // 2)
+
+
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
+    start = t.data_ptr()
+    if t.numel() == 0:
+        return start, start
+    span = sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) + 1
+    return start, start + span * t.element_size()
+
+
 class H3DitAttnCuteCache:
     """Pipeline-owned workspace and tail-length cache for ``h3_dit_attn_cute``.
 
     Satisfies ``H3SharedResource`` so ``H3AttentionRuntime.cleanup()`` releases all retained
     GPU buffers on sleep or shutdown. Uses one grow-only contiguous workspace per
-    ``(device_index, heads)`` so varying prompt lengths do not accumulate allocations.
+    ``(device, heads)`` so varying prompt lengths do not accumulate allocations.
     """
 
     def __init__(self) -> None:
-        self.workspaces: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        self.tail_lengths: dict[tuple[int, int], torch.Tensor] = {}
+        self.workspaces: dict[
+            tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        self.tail_lengths: dict[tuple[torch.device, int], torch.Tensor] = {}
         self.last_flags: torch.Tensor | None = None
         self.last_certified: torch.Tensor | None = None
 
@@ -43,14 +63,14 @@ class H3DitAttnCuteCache:
         self, device: torch.device, total_clusters: int, heads: int, norm_tiles: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return reusable contiguous scratch views for ``(device, total_clusters, heads, norm_tiles)``."""
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        resolved = _resolve_device(device)
         flags_len = 2 * total_clusters + 2
         partials_numel = heads * 2 * norm_tiles
-        key = (dev_idx, heads)
+        key = (resolved, heads)
         ws = self.workspaces.get(key)
         if ws is None:
             flags_buf, partials_buf, certified_buf = allocate_workspace(
-                device, total_clusters, heads, norm_tiles
+                resolved, total_clusters, heads, norm_tiles
             )
             ws = (flags_buf, partials_buf.reshape(-1), certified_buf)
             self.workspaces[key] = ws
@@ -58,10 +78,10 @@ class H3DitAttnCuteCache:
             flags_buf, partials_buf, certified_buf = ws
             if flags_buf.numel() < flags_len or partials_buf.numel() < partials_numel:
                 if flags_buf.numel() < flags_len:
-                    flags_buf = torch.zeros((flags_len,), dtype=torch.int32, device=device)
+                    flags_buf = torch.zeros((flags_len,), dtype=torch.int32, device=resolved)
                 if partials_buf.numel() < partials_numel:
                     partials_buf = torch.empty(
-                        (partials_numel,), dtype=torch.float32, device=device
+                        (partials_numel,), dtype=torch.float32, device=resolved
                     )
                 ws = (flags_buf, partials_buf, certified_buf)
                 self.workspaces[key] = ws
@@ -73,11 +93,11 @@ class H3DitAttnCuteCache:
 
     def get_tail_lengths(self, device: torch.device, valid_keys: int) -> torch.Tensor:
         """Return a cached 1-element int32 tensor ``[valid_keys]`` on ``device``."""
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        key = (dev_idx, valid_keys)
+        resolved = _resolve_device(device)
+        key = (resolved, valid_keys)
         tensor = self.tail_lengths.get(key)
         if tensor is None:
-            tensor = torch.tensor([valid_keys], dtype=torch.int32, device=device)
+            tensor = torch.tensor([valid_keys], dtype=torch.int32, device=resolved)
             self.tail_lengths[key] = tensor
         return tensor
 
@@ -157,7 +177,7 @@ class H3DitAttnCute(OpWrapper):
         if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
             return "autograd is active on Q/K/V"
         num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        num_clusters = max(1, num_sms // 2)
+        num_clusters = _cluster_slots(num_sms)
         total_clusters = q.shape[2] * -(-q.shape[1] // CLUSTER_M)
         if total_clusters <= num_clusters // 2:
             return "total 2-CTA clusters do not exceed half of the device cluster budget"
@@ -188,12 +208,11 @@ class H3DitAttnCute(OpWrapper):
 
     @staticmethod
     def tail_split_rows(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> int:
-        """Return main query rows before a trailing FA4 split-key tail, or 0 for one call.
+        """Return main query rows before an FA4 split-key tail, or 0 for one call.
 
-        Each 2-CTA cluster covers ``CLUSTER_M`` (512) query rows on two SMs. When a partial
-        trailing block of at most ``PAIR_M`` (256) rows adds one full 2-CTA scheduling round
-        and ``heads`` clusters occupy at most half the device's cluster budget, splitting the
-        tail to FA4 split-key attention removes the partial wave.
+        Each 2-CTA cluster covers ``CLUSTER_M`` (512) query rows on two SMs. Split the tail
+        when a partial block up to ``PAIR_M`` (256) rows adds a scheduling round. Require
+        ``heads`` clusters to use at most half of the device cluster slots.
         """
         if not q.is_cuda or q.shape[0] != 1 or q.shape[2] != k.shape[2] or v.shape[3] != q.shape[3]:
             return 0
@@ -205,7 +224,7 @@ class H3DitAttnCute(OpWrapper):
         if k.shape[1] < _MIN_KEY_ROWS_TO_SPLIT:
             return 0
         num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        num_clusters = max(1, num_sms // 2)
+        num_clusters = _cluster_slots(num_sms)
         heads = q.shape[2]
         if 2 * heads > num_clusters:
             return 0
@@ -216,8 +235,8 @@ class H3DitAttnCute(OpWrapper):
 
     @staticmethod
     def apart_adds_a_round(heads: int, query_rows: int, num_sms: int) -> bool:
-        """Return True when attending ``heads - 1`` and ``1`` head separately adds a 2-CTA wave."""
-        num_clusters = max(1, num_sms // 2)
+        """Return True when attending ``heads - 1`` and ``1`` head separately adds a 2-CTA round."""
+        num_clusters = _cluster_slots(num_sms)
         clusters_per_head = -(-query_rows // CLUSTER_M)
         apart = -(-(heads - 1) * clusters_per_head // num_clusters) + -(
             -clusters_per_head // num_clusters
@@ -235,6 +254,20 @@ class H3DitAttnCute(OpWrapper):
         workspace_cache: H3DitAttnCuteCache | None = None,
         return_flags: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Compute non-causal BF16 self-attention using the 2-CTA CuTe-DSL kernel.
+
+        Args:
+            q: BF16 query tensor with shape ``[1, Sq, H, 128]`` on CUDA.
+            k: BF16 key tensor with shape ``[1, Sk, H, 128]`` on CUDA.
+            v: BF16 value tensor with shape ``[1, Sk, H, 128]`` on CUDA.
+            out: Optional preallocated BF16 output tensor matching ``q.shape``.
+                Must not overlap ``q``, ``k``, or ``v``.
+            workspace_cache: Optional pipeline-owned scratch buffer cache.
+            return_flags: Whether to return the Pass-2 retry flag tensor.
+
+        Returns:
+            Output tensor ``out``, or ``(out, flags)`` when ``return_flags=True``.
+        """
         if out is None:
             out = q.new_empty(q.shape)
         flags = run_dit_attn_cute(
@@ -300,6 +333,10 @@ class H3DitAttnCute(OpWrapper):
         assert abs(float(softmax_scale) - SCALE) <= 1e-6
         if out is not None:
             assert out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
+            o0, o1 = _tensor_byte_span(out)
+            for name, inp in (("q", q), ("k", k), ("v", v)):
+                i0, i1 = _tensor_byte_span(inp)
+                assert not (i0 < o1 and o0 < i1), f"out must not overlap {name}"
 
 
 h3_dit_attn_cute = H3DitAttnCute()

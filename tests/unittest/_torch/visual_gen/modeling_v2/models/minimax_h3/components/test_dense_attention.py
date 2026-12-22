@@ -779,6 +779,7 @@ def test_h3_dense_attention_padding(backend):
     ]
     mask = torch.arange(seq, device="cuda")[None, :] < torch.tensor(lengths, device="cuda")[:, None]
     v.masked_fill_(~mask[:, :, None, None], 100)
+    valid_seq_len: int | None = None
     if backend == "CUDNN":
         with pytest.raises(NotImplementedError, match="unpadded"):
             attention.forward(q, k, v, key_padding_mask=mask)
