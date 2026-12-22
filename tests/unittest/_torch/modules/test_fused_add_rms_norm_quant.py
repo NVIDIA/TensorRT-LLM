@@ -161,7 +161,8 @@ def test_fused_add_rms_norm_quant_zero_block(dtype):
     normed_fp4, residual_out, sf_out, _ = torch.ops.trtllm.fused_add_rms_norm_quant(
         hidden_states, residual, gamma, sf_scale, True, eps=1e-6
     )
-    assert torch.equal(normed_fp4.view(torch.uint8) & 0x77, torch.zeros_like(normed_fp4.view(torch.uint8)))
+    normed_fp4_bytes = normed_fp4.view(torch.uint8)
+    assert torch.equal(normed_fp4_bytes, torch.zeros_like(normed_fp4_bytes))
     assert torch.equal(residual_out, torch.zeros_like(residual_out))
     assert torch.equal(sf_out, torch.zeros_like(sf_out))
 
