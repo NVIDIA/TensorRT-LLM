@@ -2183,7 +2183,6 @@ class DFlashForCausalLM(nn.Module):
         ctx_kv_cache: Optional[torch.Tensor] = None,
         ctx_page_table: Optional[torch.Tensor] = None,
         block_placement: Optional[DraftBlockPlacement] = None,
-        enable_pdl: Optional[bool] = None,
     ) -> torch.Tensor:
         """DFlash draft forward with cross-attention over a pooled K/V buffer.
 
@@ -2199,10 +2198,6 @@ class DFlashForCausalLM(nn.Module):
             block_placement: where the block's own positions sit in the
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
-            enable_pdl: whether this call's stock TRTLLM-backend block attention
-                launchers use programmatic dependent launch; None keeps the
-                drafter's setting (`enable_attention_pdl`). Installed block
-                attention and decode merge hooks launch with their own settings
         Returns:
             [B * block_size, hidden_size] when the folded LM head exists, else
             [B * block_size, target_hidden_size]
@@ -2262,7 +2257,6 @@ class DFlashForCausalLM(nn.Module):
 
         B = noise_embedding.shape[0]
         block_size = noise_embedding.shape[1]
-        attn_pdl = self._dflash_attn_pdl if enable_pdl is None else bool(enable_pdl)
 
         hidden_states = noise_embedding  # [B, block_size, hidden]
         owned_noise = self._dflash_owned_noise  # one call only
@@ -2663,7 +2657,7 @@ class DFlashForCausalLM(nn.Module):
                         self._dflash_trtllm_gen_workspace,
                         self._dflash_trtllm_gen_counters,
                         out_flat,
-                        enable_pdl=attn_pdl,
+                        enable_pdl=self._dflash_attn_pdl,
                         merge_future_op=self._dflash_merge_future_op,
                     )
                 else:
@@ -2677,7 +2671,7 @@ class DFlashForCausalLM(nn.Module):
                         self._dflash_trtllm_gen_workspace,
                         self._dflash_trtllm_gen_counters,
                         out_flat,
-                        enable_pdl=attn_pdl,
+                        enable_pdl=self._dflash_attn_pdl,
                     )
             elif self.dflash_attention_backend == "FA4":
                 assert paged_layout is not None

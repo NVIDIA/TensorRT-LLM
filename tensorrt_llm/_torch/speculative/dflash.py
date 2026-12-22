@@ -2538,20 +2538,17 @@ class DFlashWorker(SpecWorkerBase):
     def enable_fused_prep_fold(self, fold) -> bool:
         """Install a target's fold of the generation step's context advance.
 
-        Hook contract: see SpecWorkerBase._spec_tail. Called where `enable_fused_ctx_advance`'s op is, with that op's
-        arguments and the keywords `seq_lens` (the generation rows' `attn_metadata._seq_lens_cuda`), `seq_len_value`
-        (the K + 1 tokens each generation row processed) and `query_positions` (the block's query positions). It does
-        what the fused advance does, may also store `seq_lens[:] = seq_len_value`, and returns `(context lengths,
-        seq_lens_written)`.
-
-        Early start: with the fused drafter inputs, context advance and context store installed (bound draft pool,
-        int32 accept counts), it is first called right after the step's drafter inputs with the extra keyword
-        `early=(draft_model, ctx_kv_buf)`. It may start the work there (for example on a side stream) and return
-        `(context lengths, seq_lens_written, join)`; `join()` then runs at the advance's place and nothing else does.
-        If it returns None, having started nothing, it is called again at the advance's place. An early start touches
-        none of the tensors the projection and the fused context store use, and is allowed only for a step that
-        store takes: the store derives its columns from the positions, not from the context lengths the early
-        advance moves. A store that declines after an early start raises."""
+        Hook contract: see SpecWorkerBase._spec_tail. With the fused drafter inputs, context advance and context store
+        installed (bound draft pool, int32 accept counts), it is called right after the step's drafter inputs with
+        `enable_fused_ctx_advance`'s op arguments and the keywords `seq_lens` (the generation rows'
+        `attn_metadata._seq_lens_cuda`), `seq_len_value` (the K + 1 tokens each generation row processed),
+        `query_positions` (the block's query positions) and `early=(draft_model, ctx_kv_buf)`. It does what the fused
+        advance does, may also store `seq_lens[:] = seq_len_value`, may start the work there (for example on a side
+        stream), and returns `(context lengths, seq_lens_written, join)`; `join()` then runs at the advance's place
+        and nothing else does. If it returns None, having started nothing, the fused advance runs at its place. It
+        touches none of the tensors the projection and the fused context store use, and is allowed only for a step
+        that store takes: the store derives its columns from the positions, not from the context lengths the advance
+        moves. A store that declines after the fold started raises."""
         object.__setattr__(self, "_fused_prep_fold", fold)
         return fold is not None
 
@@ -4084,32 +4081,6 @@ class DFlashWorker(SpecWorkerBase):
                 if early_fold is not None:
                     fused_num_ctx, seq_lens_written, join = early_fold
                     join()
-                elif (
-                    self._fused_prep_fold is not None
-                    and self._ctx_block_tables is not None
-                    and not self._ctx_unified_cache
-                ):
-                    folded = self._fused_prep_fold(
-                        slots,
-                        gen_rows_out,
-                        fused_counts,
-                        self._ctx_len,
-                        self._max_ctx,
-                        self._dummy_slot,
-                        self._ctx_block_counts,
-                        self._ctx_base_pages,
-                        self._ctx_block_tables,
-                        self._ctx_block_tables_read,
-                        self._ctx_page_size,
-                        block_size,
-                        seq_lens=attn_metadata._seq_lens_cuda[
-                            num_contexts : num_contexts + num_gens
-                        ],
-                        seq_len_value=total_tokens_per_req,
-                        query_positions=query_position_ids,
-                    )
-                    if folded is not None:
-                        fused_num_ctx, seq_lens_written = folded
                 if (
                     fused_num_ctx is None
                     and self._fused_ctx_advance is not None
