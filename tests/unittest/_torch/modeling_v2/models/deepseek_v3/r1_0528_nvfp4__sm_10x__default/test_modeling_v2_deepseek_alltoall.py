@@ -55,6 +55,7 @@ def _worker(case: dict) -> dict:
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
         modeling as T,
     )
+    from tensorrt_llm._torch.moe.core.cutlass.unquantized import CutlassUnquantizedMoEWeights
     from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
     from tensorrt_llm.mapping import Mapping
 
@@ -138,14 +139,21 @@ def _worker(case: dict) -> dict:
         exchange = T._experts_alltoall
     else:
         g = torch.Generator(device="cuda").manual_seed(99)
+        fc1 = (torch.randn(local, 2 * INTER, HIDDEN, device="cuda", generator=g) * 0.02).to(
+            torch.bfloat16
+        )
+        fc2 = (torch.randn(local, HIDDEN, INTER, device="cuda", generator=g) * 0.02).to(
+            torch.bfloat16
+        )
         weights = SimpleNamespace(
             router=router.t(),
             router_bias=bias,
-            fc1=(torch.randn(local, 2 * INTER, HIDDEN, device="cuda", generator=g) * 0.02).to(
-                torch.bfloat16
-            ),
-            fc2=(torch.randn(local, HIDDEN, INTER, device="cuda", generator=g) * 0.02).to(
-                torch.bfloat16
+            moe=CutlassUnquantizedMoEWeights(
+                fc1_weight=fc1,
+                fc2_weight=fc2,
+                hidden_size=HIDDEN,
+                intermediate_size_per_partition=INTER,
+                dtype=torch.bfloat16,
             ),
             eplb=None,
         )

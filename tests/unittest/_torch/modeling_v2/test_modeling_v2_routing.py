@@ -2465,6 +2465,16 @@ def test_r1_mtp_with_a_dynamic_tree_keeps_the_builtin_model(layout):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
+@pytest.mark.parametrize("layout", ["dep4", "dep16"])
+def test_r1_mtp_with_nvfp4_draft_experts_keeps_the_builtin_model(layout):
+    """The target loads BF16 MTP experts; NVFP4 draft experts keep the built-in model."""
+    spec = MTPDecodingConfig(max_draft_len=3, draft_moe_dtype="nvfp4")
+    config = _model_config(_r1_config(), spec_config=spec, **_R1_DEFAULT_LAYOUTS[layout])
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="draft_moe_dtype"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
 def test_r1_mtp_over_the_alltoall_needs_the_oss_cutlass_kernels(monkeypatch):
     """From dep16 on the MTP layer's experts run `fused_moe` over the alltoall, which a build
     without the open-source CUTLASS MoE kernels refuses."""

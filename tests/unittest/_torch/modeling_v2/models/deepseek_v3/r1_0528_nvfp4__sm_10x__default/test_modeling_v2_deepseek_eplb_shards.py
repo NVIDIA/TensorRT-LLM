@@ -886,3 +886,63 @@ def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkey
     assert calls[0][1]["weights"] is mtp.moe
     assert calls[0][1]["fc1_expert_weights"] is None
     assert calls[0][1]["fc2_expert_weights"] is None
+
+
+def test_mtp_alltoall_caps_runner_calls_at_moe_max_num_tokens(monkeypatch):
+    """MTP alltoall chunks received rows at `min(_MTP_MAX_T, model_config.moe_max_num_tokens)`."""
+    top_k = 2
+    hidden = 8
+    cfg = SimpleNamespace(
+        n_group=1, topk_group=1, num_experts_per_tok=top_k, routed_scaling_factor=1.0
+    )
+    dims = SimpleNamespace(moe_tp=1, moe_tp_rank=0, moe_ep=4, moe_ep_rank=0)
+    a2a = SimpleNamespace(max_num_tokens_per_rank=4)
+    core = SimpleNamespace(
+        model_config=SimpleNamespace(pretrained_config=cfg, moe_max_num_tokens=5),
+        dims=dims,
+        rank=0,
+        alltoall=M._Alltoall(trunk=None, mtp=a2a),
+    )
+    assert M._mtp_max_t(core) == 5
+    core.model_config.moe_max_num_tokens = M._MTP_MAX_T + 1024
+    assert M._mtp_max_t(core) == M._MTP_MAX_T
+    core.model_config.moe_max_num_tokens = 5
+
+    received_x = torch.empty((12, hidden), dtype=torch.bfloat16)
+    received_ids = torch.zeros((12, top_k), dtype=torch.int32)
+    received_w = torch.ones((12, top_k), dtype=torch.float32)
+    combine_buf = torch.empty((12, hidden), dtype=torch.bfloat16)
+    call_rows: list[int] = []
+
+    def fake_fused_moe(**kwargs):
+        call_rows.append(kwargs["input"].shape[0])
+        return [] if kwargs.get("out_tensor") is not None else [kwargs["input"]]
+
+    monkeypatch.setattr(M, "cublas_mm", lambda x, *_: x)
+    monkeypatch.setattr(
+        M,
+        "noaux_tc_op",
+        lambda logits, *_: (
+            torch.ones((logits.shape[0], top_k), dtype=torch.float32),
+            torch.zeros((logits.shape[0], top_k), dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        M,
+        "moe_alltoall_dispatch",
+        lambda *_: (received_x, None, received_ids, received_w),
+    )
+    monkeypatch.setattr(M, "moe_alltoall_combine_rows", lambda *_: combine_buf)
+    monkeypatch.setattr(M, "moe_alltoall_combine", lambda _a2a, out: out[:3])
+    monkeypatch.setattr(M, "fused_moe", fake_fused_moe)
+
+    mtp = SimpleNamespace(router=None, router_bias=None, moe=object(), eplb=None)
+    x = torch.empty((3, hidden), dtype=torch.bfloat16)
+    out = M._mtp_experts_alltoall(core, mtp, x, (3, 3, 3, 3))
+    assert out.shape == (3, hidden)
+    assert call_rows == [5, 5, 2]
+
+    call_rows.clear()
+    out_gathered = M._mtp_experts(core, mtp, torch.empty((12, hidden), dtype=torch.bfloat16))
+    assert out_gathered.shape == (12, hidden)
+    assert call_rows == [5, 5, 2]

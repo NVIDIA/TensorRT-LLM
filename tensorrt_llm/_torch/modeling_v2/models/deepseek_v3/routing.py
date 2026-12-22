@@ -310,6 +310,11 @@ def route(
                 f"speculative decoding {spec} with use_dynamic_tree at parallel layout "
                 f"{split}; the default target verifies a linear chain of draft tokens"
             )
+        if getattr(spec_config, "draft_moe_dtype", "auto") != "auto":
+            raise NoTarget(
+                f"speculative decoding {spec} with draft_moe_dtype={spec_config.draft_moe_dtype!r} "
+                f"at parallel layout {split}; the default target loads BF16 MTP experts"
+            )
         if layout not in _MTP_LAYOUTS:
             raise NoTarget(
                 f"speculative decoding {spec} at parallel layout {split}; MTP is gated "

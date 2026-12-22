@@ -1001,6 +1001,12 @@ def _mtp_shared(x: torch.Tensor, shared: UnquantizedGatedMlpWeights) -> torch.Te
     return cublas_mm(flashinfer_silu_and_mul(cublas_mm(x, shared.fc1_weight)), shared.fc2_weight)
 
 
+def _mtp_max_t(core: DeepseekV3DefaultModelingV2) -> int:
+    """Return the row cap for one MTP `fused_moe` call."""
+    limit = getattr(core.model_config, "moe_max_num_tokens", None)
+    return min(_MTP_MAX_T, limit) if limit else _MTP_MAX_T
+
+
 def _mtp_experts(
     core: DeepseekV3DefaultModelingV2,
     M: _MtpWeights,
@@ -1022,10 +1028,11 @@ def _mtp_experts(
     indices gives structurally. Its `tp_size` / `tp_rank` only decide which rank adds the
     FC2 bias, and there is none: the moe_tp split is in the weights' shapes alone."""
     cfg = core.model_config.pretrained_config
+    mtp_cap = _mtp_max_t(core)
     if M.eplb is not None:
         M.eplb.prepare()
     parts = []
-    for k, chunk in enumerate(torch.split(x, _MTP_MAX_T, 0)):
+    for k, chunk in enumerate(torch.split(x, mtp_cap, 0)):
         topk_w, topk_ids = noaux_tc_op(
             cublas_mm(chunk, M.router, None, torch.float32),
             M.router_bias,
@@ -1034,7 +1041,7 @@ def _mtp_experts(
             cfg.num_experts_per_tok,
             float(cfg.routed_scaling_factor),
         )
-        start = k * _MTP_MAX_T
+        start = k * mtp_cap
         rows = rows_within(tokens, start, start + chunk.shape[0])
         with eplb_call(M.eplb, topk_ids, rows=rows) as (slot_ids, _):
             parts.append(_mtp_runner(core, M, chunk, slot_ids, topk_w))
@@ -1132,7 +1139,7 @@ def _mtp_experts_alltoall(
             rows = moe_alltoall_combine_rows(a2a, max(sizes), chunk.shape[1])
             outs.append(
                 moe_alltoall_combine(
-                    a2a, _received_in_runner_calls(run, _MTP_MAX_T, rows, rx, rids, rw)
+                    a2a, _received_in_runner_calls(run, _mtp_max_t(core), rows, rx, rids, rw)
                 )
             )
     return outs[0] if len(outs) == 1 else torch.cat(outs, 0)
