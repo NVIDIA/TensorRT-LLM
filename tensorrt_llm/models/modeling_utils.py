@@ -22,7 +22,8 @@ import os
 import re
 from enum import IntFlag, auto
 from functools import cached_property
-from typing import TYPE_CHECKING, Dict, Generator, List, Optional, Union
+from typing import (TYPE_CHECKING, Dict, Generator, Iterable, List, Optional,
+                    Union)
 
 from pydantic import Field, PrivateAttr
 
@@ -121,6 +122,44 @@ class SpeculativeDecodingMode(IntFlag):
             return SpeculativeDecodingMode.SAVE_HIDDEN_STATES
         else:
             assert False, "Unknown speculative_decoding_mode " + args.speculative_decoding_mode
+
+
+def module_name_matches(name: str, patterns: Iterable[str]) -> bool:
+    """Check if a module name matches one of the patterns.
+
+    A name matches if the name or any ancestor (split on ``.``) matches a
+    pattern via ``fnmatch`` or a ``re:`` prefixed regex. The ancestor walk
+    means that a pattern which names a parent module (without a glob suffix)
+    also matches all of its children.
+
+    A trailing ``.*`` subtree wildcard also matches the parent node itself,
+    so a pattern like ``model.layers.1.*`` matches both ``model.layers.1``
+    and everything under it. This keeps a subtree pattern consistent
+    regardless of whether the producer wrote it as ``model.layers.1`` /
+    ``model.layers.1*`` / ``model.layers.1.*`` (modelopt mixes these forms
+    within a single checkpoint).
+
+    Args:
+        name (str): The name of the module.
+        patterns (Iterable[str]): The patterns to match against.
+
+    Returns:
+        bool: True if the name matches a pattern, False otherwise.
+    """
+    candidate = name
+    while True:
+        for pattern in patterns:
+            if pattern.startswith("re:"):
+                if re.fullmatch(pattern[3:], candidate):
+                    return True
+            elif fnmatch.fnmatchcase(candidate, pattern):
+                return True
+            elif pattern.endswith(".*") and fnmatch.fnmatchcase(
+                    candidate, pattern[:-2]):
+                return True
+        if '.' not in candidate:
+            return False
+        candidate = candidate.rsplit('.', 1)[0]
 
 
 class QuantConfig(StrictBaseModel):
@@ -245,18 +284,7 @@ class QuantConfig(StrictBaseModel):
     def is_module_excluded_from_quantization(self, name: str) -> bool:
         """Check if the module is excluded from quantization.
 
-        A module is excluded if its own name or any ancestor (split on
-        ``.``) matches an entry in ``exclude_modules`` via ``fnmatch`` or
-        a ``re:`` prefixed regex. The ancestor walk means listing a parent
-        module (without a glob suffix) implicitly excludes all of its
-        children.
-
-        A trailing ``.*`` subtree wildcard also matches the parent node
-        itself, so an entry like ``model.layers.1.*`` excludes both
-        ``model.layers.1`` and everything under it. This keeps a subtree
-        exclusion consistent regardless of whether the producer wrote it as
-        ``model.layers.1`` / ``model.layers.1*`` / ``model.layers.1.*``
-        (modelopt mixes these forms within a single checkpoint).
+        ``exclude_modules`` holds the patterns of ``module_name_matches``.
 
         Args:
             name (str): The name of the module.
@@ -266,20 +294,7 @@ class QuantConfig(StrictBaseModel):
         """
         if self.exclude_modules is None:
             return False
-        candidate = name
-        while True:
-            for exclude_module in self.exclude_modules:
-                if exclude_module.startswith("re:"):
-                    if re.fullmatch(exclude_module[3:], candidate):
-                        return True
-                elif fnmatch.fnmatchcase(candidate, exclude_module):
-                    return True
-                elif exclude_module.endswith(".*") and fnmatch.fnmatchcase(
-                        candidate, exclude_module[:-2]):
-                    return True
-            if '.' not in candidate:
-                return False
-            candidate = candidate.rsplit('.', 1)[0]
+        return module_name_matches(name, self.exclude_modules)
 
     # NOTE: this is kept for backward compatibility with external libraries (e.g., modelopt).
     # For new code, prefer directly using QuantConfig(**config) instead.
