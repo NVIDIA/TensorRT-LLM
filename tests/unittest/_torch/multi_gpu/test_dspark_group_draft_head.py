@@ -22,7 +22,6 @@ import cloudpickle
 import pytest
 import torch
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
 from tensorrt_llm._torch.models.modeling_dspark import CompactTPArgmax
@@ -31,6 +30,7 @@ from tensorrt_llm._torch.modules.embedding import LMHead
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
 from tensorrt_llm._utils import get_sm_version, mpi_allgather, mpi_rank, mpi_world_size
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -171,7 +171,7 @@ def test_group_split_draft_head_matches_replicated(world_size: int) -> None:
         pytest.skip(f"Requires {world_size} GPUs")
     if mpi_world_size() > 1:
         pytest.skip("Spawns its own worker processes")
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         max_workers=world_size, initializer=_init_worker, initargs=(sys.path,)
     ) as pool:
         results = [f.result() for f in [pool.submit(_run, world_size) for _ in range(world_size)]]

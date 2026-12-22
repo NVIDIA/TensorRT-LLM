@@ -1688,6 +1688,11 @@ repos:
         entry: ./scripts/check_pinned_memory_usage.py
         language: script
         files: ^(tensorrt_llm|triton_backend)/.*\.py$
+    -   id: mpi pool usage policy
+        name: Disallow direct MPIPoolExecutor calls in unit tests
+        entry: ./scripts/check_mpi_pool_usage.py
+        language: script
+        files: ^tests/unittest/.*\.py$
     -   id: check-requirements
         name: Check the requirement files at the repository root
         entry: python scripts/check_requirements.py
