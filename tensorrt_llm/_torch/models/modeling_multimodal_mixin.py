@@ -1732,10 +1732,14 @@ class MultimodalModelMixin:
         - `orig_input_ids`, the token IDs of the step, media placeholder IDs included. On a step
           with media, fused `inputs_embeds` replace `input_ids`. The drafter and token-dependent
           decoder paths then read these IDs, for example the DeepSeek-V4 Engram and the
-          Qwen4-exp PLE.
+          Qwen4-exp PLE. If the caller gave no `input_ids`, this method passes on the
+          `orig_input_ids` that the caller gave.
         - `lora_params`, only when the engine passed them. The engine passes them only while
           LoRA is active.
         """
+        orig_input_ids = (
+            raw_input_ids if raw_input_ids is not None else forward_kwargs.get("orig_input_ids")
+        )
         llm_kwargs = {
             "attn_metadata": attn_metadata,
             "input_ids": input_ids,
@@ -1744,7 +1748,7 @@ class MultimodalModelMixin:
             "return_context_logits": return_context_logits,
             "spec_metadata": forward_kwargs.get("spec_metadata"),
             "resource_manager": forward_kwargs.get("resource_manager"),
-            "orig_input_ids": raw_input_ids,
+            "orig_input_ids": orig_input_ids,
         }
         if forward_kwargs.get("lora_params") is not None:
             llm_kwargs["lora_params"] = forward_kwargs["lora_params"]

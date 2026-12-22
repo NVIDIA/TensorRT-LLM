@@ -1222,6 +1222,25 @@ def test_forward_passes_speculative_decoding_and_lora_arguments_to_the_language_
 
 
 @pytest.mark.cpu_only
+def test_forward_passes_on_the_callers_orig_input_ids_without_input_ids():
+    # A caller that fuses the embeddings itself gives the prompt's token IDs as `orig_input_ids`.
+    model = DummyMultimodalModel(make_embedding(), torch.tensor([99]))
+    llm = model.llm = MagicMock()
+    orig_input_ids = torch.tensor([1, 99, 2])
+
+    model.forward(
+        attn_metadata=SimpleNamespace(num_contexts=1, num_generations=0),
+        position_ids=torch.arange(3),
+        inputs_embeds=torch.zeros(3, model.embedding_dim),
+        orig_input_ids=orig_input_ids,
+    )
+
+    kwargs = llm.forward.call_args.kwargs
+    assert kwargs["input_ids"] is None
+    assert kwargs["orig_input_ids"] is orig_input_ids
+
+
+@pytest.mark.cpu_only
 def test_cast_multimodal_encoder_dtype_keeps_meta_tensors_meta():
     module = torch.nn.Linear(4, 4, device="meta")
 
