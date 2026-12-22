@@ -29,10 +29,19 @@ from tensorrt_llm._torch.models.modeling_speculative import (
     dspark_markov_chain,
     dspark_markov_step_bias,
 )
-from tensorrt_llm._torch.speculative.block_verification import block_verify, counter_uniforms
-from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative import linear_block_verify
+from tensorrt_llm._torch.speculative.block_verification import (
+    block_acceptance_thresholds,
+    block_verify,
+    counter_uniforms,
+)
+from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, DFlashWorker
 from tensorrt_llm._torch.speculative.dspark import DSparkWorker
-from tensorrt_llm._torch.speculative.interface import _RNG_SLOT_SPAN, SpecWorkerBase
+from tensorrt_llm._torch.speculative.interface import (
+    _RNG_SLOT_SPAN,
+    SpeculativeDecodingMode,
+    SpecWorkerBase,
+)
 from tensorrt_llm._torch.speculative.utils import get_spec_metadata
 from tensorrt_llm._torch.speculative.vocab_parallel import (
     _gumbel_fine,
@@ -862,3 +871,152 @@ def test_block_verify_emitted_token_follows_the_residual(
     histogram = torch.bincount(out[:, position].long().cpu(), minlength=vocab).double()
     stat, critical = chi_square(histogram, expected.double())
     assert stat < critical, f"chi-square {stat:.1f} >= {critical:.1f}"
+
+
+@_needs_cuda
+def test_linear_block_verifier_preserves_thresholds_and_draws() -> None:
+    # A small residual split across tiles can change the threshold when added to one.
+    tokens = torch.zeros((1, 8), dtype=torch.int32, device="cuda")
+    draft = torch.zeros((1, 8, 2048), device="cuda")
+    target = torch.zeros((1, 9, 2048), device="cuda")
+    draft[:, :, 0] = target[:, :, 0] = 1.0
+    target[0, 0, 0], target[0, 0, 1] = 1 - 2**-23, 2**-23
+    draft[0, 1, 0] = target[0, 1, 0] = 1 - 2**-23
+    draft[0, 1, 1:3] = 2**-24
+    target[0, 1, 1] = 2**-24 - 2**-47
+    target[0, 1, 3] = 2**-24
+    target[0, 1, 1024] = target[0, 1, -1] = 2**-48
+    target[0, 5, :2] = 0.5
+    draft[0, 5, -1] = torch.nan
+    seed = torch.tensor([-0x123456789ABCDEF], device="cuda")
+    offset = torch.tensor([(1 << 40) + 31], device="cuda")
+    uniforms = counter_uniforms(seed, offset, 8)
+    log_weights, thresholds = block_acceptance_thresholds(tokens, draft, target)
+    count, weights, log_w, h, draws = linear_block_verify._prepare(
+        tokens, draft, target, seed, offset
+    )
+    torch.testing.assert_close(
+        (draws, log_w, h), (uniforms, log_weights, thresholds), atol=0, rtol=0
+    )
+
+    def check_emission(expected: torch.Tensor) -> torch.Tensor:
+        torch.testing.assert_close(weights, expected, atol=0, rtol=0)
+        return expected.argmax(-1)
+
+    _, expected_count = block_verify(tokens, draft, target, uniforms, sample_emitted=check_emission)
+    assert torch.equal(count, expected_count)
+
+
+@_needs_cuda
+@torch.inference_mode()
+def test_single_request_edits_and_block_verification_replay() -> None:
+    """A replay can change the request slot, edit tables, draft IDs and acceptance RNG."""
+    meta = DFlashSpecMetadata(
+        max_num_requests=1,
+        num_seq_slots=2,
+        max_draft_len=8,
+        max_total_draft_tokens=8,
+        runtime_draft_len=8,
+        num_generations=1,
+        spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+        vocab_size=2048,
+        enable_penalty=True,
+        use_rejection_sampling=True,
+        rejection_sample_method="block",
+        is_all_greedy_sample=False,
+        advanced_sampling_mode=AdvancedSamplingMode.FULL,
+    )
+    meta.prepare_rejection_sampling_buffers()
+    meta.prepare_penalty_buffers()
+    meta.prepare_logit_edit_buffers()
+    meta.temperatures = torch.ones(9, device="cuda")
+    meta.top_ks = torch.full((9,), INT32_MAX, dtype=torch.int32, device="cuda")
+    meta.top_ps = torch.full((9,), 0.99, device="cuda")
+    meta.min_ps = torch.zeros(9, device="cuda")
+    meta.request_seeds = torch.tensor([17], device="cuda")
+    meta.request_offsets = torch.zeros_like(meta.request_seeds)
+    meta.batch_slot_ids.zero_()
+    meta.draft_probs.zero_()
+    meta.draft_probs[0, :, 17] = meta.draft_probs[1, :, 5] = 1.0
+    meta.draft_tokens = torch.full((8,), 17, dtype=torch.int32, device="cuda")
+    logits = torch.full((9, 2048), -torch.inf, device="cuda")
+    logits[:, 17] = 2.0
+    penalties, edits = meta.penalty_state, meta.logit_edit_state
+    edits.shift_rows[0] = False
+    counts, tail = penalties.counts.clone(), edits.tail.clone()
+    attn = types.SimpleNamespace(num_seqs=1, num_contexts=0)
+    stock, worker = _worker(), _worker()
+    worker.enable_fused_logit_edits()
+    worker.enable_fused_block_verify()
+
+    def restore() -> None:
+        penalties.counts.copy_(counts)
+        edits.tail.copy_(tail)
+
+    def accept(obj: DSparkWorker) -> tuple[torch.Tensor, torch.Tensor]:
+        restore()
+        return obj.sample_and_accept_draft_tokens(logits, attn, meta)
+
+    # Both paths must handle this block. A silent fallback would only compare stock to itself.
+    with (
+        patch.object(SpecWorkerBase, "_edit_target_logits", side_effect=AssertionError),
+        patch.object(SpecWorkerBase, "_block_verify", side_effect=AssertionError),
+    ):
+        graph, replayed = _capture(lambda: accept(worker))
+
+    for slot, expected_length in ((0, 9), (1, 2)):
+        if slot:
+            meta.batch_slot_ids.fill_(slot)
+            meta.request_seeds.fill_(-1)
+            meta.request_offsets.fill_((1 << 40) + 576)
+            meta.temperatures.fill_(0.8)
+            meta.draft_tokens.fill_(5)
+            logits[0, 17] = -torch.inf
+            logits[:, 5] = 1.0
+            logits[1:, 31] = 5.0
+            counts[slot, 17] = 2
+            penalties.active[slot] = True
+            penalties.frequency[slot] = 0.125
+            penalties.repetition[slot] = 2.0
+            edits.bias_ids[slot, 0], edits.bias_values[slot, 0] = 17, 2.0
+            # Ban a second 5 only after the first draft. Verification must emit a replacement.
+            edits.ban_tokens[slot, 0] = edits.ban_prefixes[slot, 0, -1] = 5
+            edits.ban_valid[slot, 0] = True
+        before = logits.clone()
+        restore()
+        args = (logits, meta.draft_tokens.view(1, 8), 0, 1, meta)
+        edited = worker._edit_target_logits(*args)
+        torch.testing.assert_close(edited, stock._edit_target_logits(*args), atol=0, rtol=0)
+        if slot:
+            assert edited[1, 17] == -3.25  # Bias, repetition, frequency, then row shift.
+            assert torch.isneginf(edited[1, 5])
+        expected = accept(stock)
+        assert int(expected[1]) == expected_length
+        state = penalties.counts.clone(), edits.tail.clone()
+        torch.testing.assert_close(accept(worker), expected, atol=0, rtol=0)
+        torch.testing.assert_close((penalties.counts, edits.tail), state, atol=0, rtol=0)
+        graph.replay()
+        torch.testing.assert_close(replayed, expected, atol=0, rtol=0)
+        torch.testing.assert_close((penalties.counts, edits.tail), state, atol=0, rtol=0)
+        assert torch.equal(logits, before)
+
+    # A shorter verification window must retain the general worker's layout.
+    meta.runtime_draft_len = 7
+    meta.draft_tokens = meta.draft_tokens[:7]
+    logits = logits[:8]
+    with patch.object(worker, "_single_request_edit", side_effect=AssertionError):
+        torch.testing.assert_close(accept(worker), accept(stock), atol=0, rtol=0)
+
+    # A separately rounded frequency product would cancel the presence term exactly.
+    meta.runtime_draft_len = 8
+    meta.draft_tokens = torch.full((8,), 17, dtype=torch.int32, device="cuda")
+    meta.batch_slot_ids.zero_()
+    penalties.active[0] = True
+    penalties.counts[0, 9] = 3
+    penalties.presence[0] = -0.3
+    penalties.frequency[0] = 0.1
+    scores = torch.zeros((9, 2048), device="cuda")
+    args = (scores, meta.draft_tokens.view(1, 8), 0, 1, meta)
+    torch.testing.assert_close(
+        worker._edit_target_logits(*args), stock._edit_target_logits(*args), atol=0, rtol=0
+    )
