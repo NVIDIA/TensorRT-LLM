@@ -6576,7 +6576,9 @@ def test_connector_credit_admits_another_request(chunked: bool) -> None:
             start=start, end=end
         )
         mgr.kv_connector_manager = connector
+        mgr._context_cache_policy = None
         for name in (
+            "_first_context_position",
             "_connector_reservations_enabled",
             "_connector_may_serve",
             "_prepare_connector_prefix_reservation",
