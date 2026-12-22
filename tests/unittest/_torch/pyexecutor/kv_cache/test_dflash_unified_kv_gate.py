@@ -191,6 +191,21 @@ def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
         assert call.call_args.kwargs["layer_specs"] == runtime_specs
 
 
+@pytest.mark.parametrize("tp_size", [4, 8])
+def test_mixed_draft_reshard_requires_matching_global_heads(tp_size: int) -> None:
+    target = _model_config(kv_heads=8, head_dim=128)
+    draft = _model_config(kv_heads=8, head_dim=128)
+    creator = _creator(is_disagg=True, target=target, draft=draft, tp_size=tp_size)
+    specs = creator._build_unified_dflash_layer_specs(creator._kv_cache_config)
+    assert creator._can_reshard_mixed_draft_kv(specs)
+
+    # Rounding up the per-rank head count can hide a mismatch or replication.
+    draft.pretrained_config.num_key_value_heads = 7
+    assert not creator._can_reshard_mixed_draft_kv(specs)
+    target.pretrained_config.num_key_value_heads = 7
+    assert not creator._can_reshard_mixed_draft_kv(specs)
+
+
 def test_mismatched_draft_kv_heads_unify_only_in_aggregated_serving() -> None:
     target = _model_config(kv_heads=8, head_dim=128)
     draft = _model_config(kv_heads=4, head_dim=128)

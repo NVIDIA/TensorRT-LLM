@@ -32,8 +32,9 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, prefer_pinned,
-                                 str_dtype_to_binding, torch_dtype_to_str)
+                                 is_sm_100f,
+                                 prefer_pinned, str_dtype_to_binding,
+                                 torch_dtype_to_binding, torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -109,14 +110,16 @@ from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
-                                           KVCacheLayerOwner, KVCacheLayerSpec,
-                                           KVCacheManagerV2, Role,
+                                           ContextCachePlan, KVCacheLayerOwner,
+                                           KVCacheLayerSpec, KVCacheManagerV2,
+                                           Role,
                                            _resolve_v2_max_attention_window_vec)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
                                            use_py_mamba_cache_manager)
-from .kv_cache.mamba_cache_manager.common import (resolve_mamba_layer_masks,
+from .kv_cache.mamba_cache_manager.common import (_is_disagg_context_server,
+                                                  resolve_mamba_layer_masks,
                                                   resolve_mamba_state_layout)
 from .llm_request import ExecutorResponse, LlmRequestState
 from .model_engine import ModelEngine
@@ -1454,6 +1457,110 @@ class KvCacheCreator:
         # covers, computed in configure_kv_cache_capacity and carried to the KV manager so the scheduler
         # reads it directly instead of re-deriving it from pool layout. None until reserved (or w == 0).
         self._fp8_ctx_mla_kv_len_cap = None
+        self._validate_draft_storage_dtypes()
+        if not self._is_disagg:
+            self._validate_layer_storage_dtypes()
+
+    def _validate_draft_storage_dtypes(self) -> None:
+        if self._draft_config is not None:
+            draft = _get_kv_cache_layer_specs(self._draft_config) or ()
+            if any(spec.storage_dtype is not None for spec in draft):
+                raise ValueError(
+                    "Draft KV storage must use the draft model dtype.")
+
+    def _validate_layer_storage_dtypes(self) -> None:
+        """Check explicit aggregate target storage against the unified cache."""
+        config = self._model_engine.model.model_config
+        specs = _get_kv_cache_layer_specs(config) or ()
+        if not any(spec.storage_dtype is not None for spec in specs):
+            return
+        if len(specs) != config.pretrained_config.num_hidden_layers:
+            raise ValueError(
+                "KV storage declarations must cover all target layers.")
+        if any(spec.storage_dtype not in (None, torch.float8_e4m3fn,
+                                          torch.bfloat16) for spec in specs):
+            raise ValueError(
+                "Per-layer KV storage supports only BF16 and FP8 E4M3.")
+        if (self._is_disagg
+                or self._kv_cache_manager_cls is not KVCacheManagerV2
+                or not self._should_unify_dflash_kv_cache()):
+            raise ValueError(
+                "Per-layer KV storage requires a unified aggregated V2 cache.")
+        if self._layer_spec_dtype(config,
+                                  self._model_engine.model.config.torch_dtype
+                                  ) != tensorrt_llm.bindings.DataType.BF16:
+            raise ValueError(
+                "Per-layer KV storage requires a BF16 target cache by default.")
+
+    @staticmethod
+    def _e4m3_target_layers(model_config: ModelConfig) -> frozenset[int]:
+        """Global target layer IDs with explicitly declared E4M3 page storage."""
+        layers = _get_kv_cache_layer_specs(model_config) or ()
+        ids = set()
+        for i, layer in enumerate(layers):
+            if layer.storage_dtype is None:
+                continue
+            if layer.storage_dtype != torch.float8_e4m3fn:
+                raise ValueError(
+                    f"Unsupported target KV storage dtype on layer {i}: "
+                    f"{layer.storage_dtype}")
+            if layer.attention_window is not None:
+                raise ValueError(
+                    "Per-layer E4M3 storage requires a full-attention layer")
+            ids.add(i)
+        if ids and len(
+                layers) != model_config.pretrained_config.num_hidden_layers:
+            raise ValueError(
+                "Target KV storage needs one spec per decoder layer")
+        return frozenset(ids)
+
+    def _check_target_layer_storage(self, model_config: ModelConfig,
+                                    manager_cls: type) -> None:
+        """Refuse a declaration a uniform or draft-only storage builder would ignore."""
+        if not self._is_disagg:
+            specs = _get_kv_cache_layer_specs(model_config) or ()
+            if manager_cls is not KVCacheManagerV2 and any(
+                    spec.storage_dtype is not None for spec in specs):
+                raise ValueError(
+                    "Explicit target storage requires a V2 cache manager")
+            return
+        if not self._e4m3_target_layers(model_config):
+            return
+        if (not self._is_disagg or manager_cls is not KVCacheManagerV2
+                or self._kv_cache_manager_cls is not KVCacheManagerV2
+                or self._get_embedded_draft_layer_specs()
+                or not self._should_unify_dflash_kv_cache()):
+            raise ValueError("Per-layer E4M3 KV needs the disaggregated V2 "
+                             "target and standalone drafter layer specs")
+        base_dtype = self._layer_spec_dtype(
+            model_config, self._model_engine.model.config.torch_dtype)
+        if base_dtype != tensorrt_llm.bindings.DataType.BF16:
+            raise ValueError("Per-layer E4M3 KV needs a BF16 target base dtype")
+        draft = self._get_draft_kv_model_config()
+        weights_dtype = draft.pretrained_config.torch_dtype
+        if (weights_dtype != torch.bfloat16 or self._layer_spec_dtype(
+                draft, weights_dtype) != tensorrt_llm.bindings.DataType.BF16):
+            raise ValueError(
+                "Per-layer E4M3 KV requires a BF16 drafter and BF16 draft KV")
+
+    def _can_reshard_mixed_draft_kv(
+            self, layers: tuple[KVCacheLayerSpec, ...]) -> bool:
+        """Check that target and draft views split the same global heads without replication."""
+        mapping = self._mapping
+        if mapping.pp_size != 1 or mapping.cp_size != 1:
+            return False
+        target = self._model_engine.model.model_config.pretrained_config
+        draft = self._get_draft_kv_model_config().pretrained_config
+        heads = target.num_key_value_heads
+        tp = config_utils.kv_cache_tp_size(mapping)
+        if (not isinstance(heads, int) or heads <= 0 or heads % tp
+                or draft.num_key_value_heads != heads):
+            return False
+        # Local counts alone cannot distinguish a partition from replicated heads.
+        local_heads = heads // tp
+        return bool(layers) and all(
+            layer.num_kv_heads == local_heads and layer.kv_factor == 2
+            and layer.head_dim == layers[0].head_dim for layer in layers)
 
     def _reject_unused_v2_only_fields(self, mapping: Mapping,
                                       llm_args: TorchLlmArgs) -> None:
@@ -1643,6 +1750,7 @@ class KvCacheCreator:
                                                   self._draft_kv_opt_ins,
                                                   extra_kwargs)
         if not is_draft:
+            self._check_target_layer_storage(model_config, manager_cls)
             draft_specs = self._get_embedded_draft_layer_specs()
             if draft_specs:
                 extra_kwargs["layer_specs"] = draft_specs
@@ -2873,6 +2981,9 @@ class KvCacheCreator:
                            is not None else self._kv_cache_config)
         kv_cache_manager_cls = self._get_model_kv_cache_manager_cls(
             kv_cache_config)
+        self._check_target_layer_storage(self._model_engine.model.model_config,
+                                         kv_cache_manager_cls)
+        plan = self._context_cache_plan
 
         # When using separate draft KV cache in one-model speculative decoding,
         # use layer_mask to include only target layers. The draft layers should
@@ -2949,6 +3060,23 @@ class KvCacheCreator:
                                  and self._target_guarantees_no_evict()),
             **managed_kwargs,
         )
+        e4m3_layers = (self._e4m3_target_layers(
+            self._model_engine.model.model_config)
+                       if self._is_disagg else frozenset())
+        if e4m3_layers:
+            if not isinstance(kv_cache_manager, KVCacheManagerV2):
+                raise RuntimeError(
+                    "Declared E4M3 layers require a constructed V2 cache manager"
+                )
+            with ExitStack() as rollback:
+                rollback.callback(kv_cache_manager.shutdown)
+                kv_cache_manager.prepare_e4m3_attention_pages(e4m3_layers)
+                if unified_layer_specs and not draft_specs:
+                    kv_cache_manager.draft_layers_reshard_across_tp = (
+                        self._can_reshard_mixed_draft_kv(unified_layer_specs))
+                if plan is not None:
+                    kv_cache_manager.bind_context_cache_plan(plan)
+                rollback.pop_all()
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
 
         if not self._skip_est:
@@ -3512,6 +3640,23 @@ class KvCacheCreator:
                 roles.append(Role.VALUE_BLOCK_SCALE)
         return tuple(roles)
 
+    @functools.cached_property
+    def _context_cache_plan(self) -> Optional[ContextCachePlan]:
+        model = self._model_engine.model
+        plan = runtime_hooks_of(model).context_cache_plan
+        if plan is not None and (
+                not _is_disagg_context_server(self._is_disagg)
+                or self._kv_cache_manager_cls is not KVCacheManagerV2
+                or not self._e4m3_target_layers(model.model_config)
+                or not self._should_unify_dflash_kv_cache()
+                or self._get_embedded_draft_layer_specs()
+                or not self._speculative_config.spec_dec_mode.is_dspark()):
+            raise ValueError(
+                "Context cache recovery requires a disaggregated context "
+                "worker with canonical mixed target and standalone DSpark storage"
+            )
+        return plan
+
     def _build_unified_dflash_layer_specs(
             self,
             kv_cache_config: KvCacheConfig) -> tuple[KVCacheLayerSpec, ...]:
@@ -3547,20 +3692,41 @@ class KvCacheCreator:
             target_local_ids,
         )
 
-        specs = [
-            KVCacheLayerSpec(
-                global_layer_id=layer_id,
-                owner=KVCacheLayerOwner.TARGET,
-                dtype=target_dtype,
-                num_kv_heads=target_heads,
-                head_dim=target_head_dim,
-                buffer_roles=self._layer_spec_roles(target_dtype,
-                                                    k_only=target_k_only),
-                sliding_window_size=window,
-                reuse_policy=ReusePolicy.REQUIRED,
-            ) for layer_id, window in zip(target_local_ids, target_windows)
-        ]
-        return (*specs, *draft_specs)
+        if self._is_disagg:
+            self._e4m3_target_layers(target_model_config)
+        layout = _get_kv_cache_layer_specs(target_model_config)
+        specs = []
+        for layer_id, window in zip(target_local_ids, target_windows):
+            storage_dtype = layout[layer_id].storage_dtype if layout else None
+            dtype = (target_dtype if storage_dtype is None else
+                     torch_dtype_to_binding(storage_dtype))
+            specs.append(
+                KVCacheLayerSpec(
+                    global_layer_id=layer_id,
+                    owner=KVCacheLayerOwner.TARGET,
+                    dtype=dtype,
+                    num_kv_heads=target_heads,
+                    head_dim=target_head_dim,
+                    buffer_roles=self._layer_spec_roles(dtype,
+                                                        k_only=target_k_only),
+                    sliding_window_size=window,
+                    reuse_policy=ReusePolicy.REQUIRED,
+                ))
+        layers = (*specs, *draft_specs)
+        plan = self._context_cache_plan
+        if plan is None:
+            return layers
+        optional = plan.optional_layer_ids(layers)
+        windowed = {
+            s.global_layer_id
+            for s in layers if s.sliding_window_size is not None
+        }
+        if not optional or not optional <= windowed:
+            raise ValueError(
+                "Only finite windowed layers can use optional context reuse")
+        return tuple(
+            dataclasses.replace(s, reuse_policy=ReusePolicy.OPTIONAL) if s.
+            global_layer_id in optional else s for s in layers)
 
     def _build_unified_draft_layer_specs(
             self,
