@@ -39,6 +39,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    _tokenize_text,
 )
 from tensorrt_llm.inputs.multimodal_data import serialize_item
 
@@ -2644,7 +2645,9 @@ class NemotronHMultimodalInputProcessor(
             multimodal_data["audio"] = audio_data
 
         encoder = self.tokenizer if self._media_encoder is None else self._media_encoder
-        input_ids = encoder.encode(prompt, add_special_tokens=False, return_tensors="pt")
+        input_ids = _tokenize_text(
+            encoder.encode, prompt, add_special_tokens=False, return_tensors="pt"
+        )
         if not multimodal_data:
             return input_ids[0].to(torch.int32).tolist(), {}
 

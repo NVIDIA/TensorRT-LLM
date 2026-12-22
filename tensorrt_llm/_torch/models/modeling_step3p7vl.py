@@ -36,6 +36,8 @@ from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
     MultimodalParams,
+    _call_hf_processor,
+    _tokenize_text,
 )
 from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.mapping import Mapping
@@ -1239,13 +1241,18 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         images = mm_data.get("image", []) if isinstance(mm_data, dict) else []
 
         if not images:
-            token_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
+            token_ids = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt").input_ids[
+                0
+            ]
             return token_ids.to(torch.int32).tolist(), {}
 
-        processed = self._processor(
-            text=text_prompt,
-            images=images,
-            return_tensors="pt",
+        processed = _call_hf_processor(
+            self._processor,
+            dict(
+                text=text_prompt,
+                images=images,
+                return_tensors="pt",
+            ),
         )
         input_ids = processed["input_ids"][0]
 

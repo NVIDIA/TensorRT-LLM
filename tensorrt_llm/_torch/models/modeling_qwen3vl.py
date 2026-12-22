@@ -44,7 +44,9 @@ from ...inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    _call_hf_processor,
     _compute_mm_masks,
+    _tokenize_text,
 )
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
@@ -426,7 +428,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processor_kwargs["text"] = [text]
         if normalization:
             processor_kwargs.update(do_rescale=False, do_normalize=False)
-        processed = processor(**processor_kwargs)
+        processed = _call_hf_processor(processor, processor_kwargs)
         if normalization:
             if any(
                 modality in normalization and processed[pixel_key].dtype != torch.uint8
@@ -439,7 +441,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 # the device lookup table cannot be applied. Rerun it with the host settings.
                 processor_kwargs["do_rescale"] = proc_kwargs["do_rescale"]
                 processor_kwargs.pop("do_normalize")
-                return self.processor(**processor_kwargs)
+                return _call_hf_processor(self.processor, processor_kwargs)
             processed["vision_normalization"] = normalization
         return processed
 
@@ -597,7 +599,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             )
             return layout.prompt_token_ids, params
 
-        input_ids = self.tokenizer(text_prompt, return_tensors="pt").input_ids[0]
+        input_ids = _tokenize_text(self.tokenizer, text_prompt, return_tensors="pt").input_ids[0]
 
         return _expand_prompt_token_ids_for_mm_handoff(
             input_ids,
