@@ -126,6 +126,9 @@ MS_UNCLOSED_BLOCK_TEXTS = {
     "open_invoke_private_text": f"{_MS_OPEN_INVOKE}{MS_EOM}{MS_S}assistant to=self{MS_M}"
     f"secret plans{MS_DONE}",
     "open_json_invoke": f"{_MS_OPEN_JSON_INVOKE}{MS_EOM}{_MS_SECRET}{MS_DONE}",
+    "spaces_before_recipient": f"{_MS_OPEN_BLOCK}{MS_EOM}"
+    + _MS_SECRET.replace("assistant to=", "assistant  to=")
+    + MS_DONE,
 }
 
 # Opening tags that a stream can split: (text, the text that the first delta ends with, calls).
@@ -169,14 +172,27 @@ def _musespark_quoting_end(after_closer: str) -> str:
     )
 
 
-# XML-parameter values that quote `</atem:invoke>` and then an end of a message that no
-# message header follows.
+# XML-parameter values that quote `</atem:invoke>`, and then an end of a message that no
+# message header follows or a whole header.
 MS_QUOTED_END_TEXTS = {
     "text_before_end": _musespark_quoting_end(f"b{MS_EOM}"),
     "end": _musespark_quoting_end(MS_EOM),
     "space_before_end": _musespark_quoting_end(f" {MS_EOM}"),
     "eot": _musespark_quoting_end(MS_EOT),
     "start": _musespark_quoting_end(MS_S),
+    "header": _musespark_quoting_end(f"{MS_S}assistant to=get_time{MS_M}"),
+}
+# Ends of a message that no message header follows, outside the values: after a parameter
+# and after an invoke.
+MS_STRAY_END_TEXTS = {
+    "after_parameter": (
+        f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+        f'<atem:parameter name="city">Paris</atem:parameter>\n{MS_EOM}\n</atem:invoke>\n'
+        f"</atem:function_calls>{MS_DONE}"
+    ),
+    "after_invoke": f" to=get_weather{MS_M}<atem:function_calls>\n"
+    + musespark_invoke("get_weather", city="Paris")
+    + f"{MS_S}\n</atem:function_calls>{MS_DONE}",
 }
 # XML-parameter values that quote an end of a message that no message header follows.
 MS_MESSAGE_END_VALUES = [
@@ -185,6 +201,13 @@ MS_MESSAGE_END_VALUES = [
     f"a{MS_S}b",
     f"a{MS_EOM}{MS_S}b",
     f"a{MS_EOM}{MS_S}assistant b",
+]
+# XML-parameter values that quote a whole message header, with or without an end before it.
+MS_HEADER_VALUES = [
+    f"a{MS_S}assistant to=get_time{MS_M}b",
+    f"a{MS_EOM}{MS_S}assistant to=user{MS_M}b",
+    f"a{MS_EOT}{MS_S}assistant to=self{MS_M}b",
+    f"a{MS_S}assistant{MS_M}b",
 ]
 
 
@@ -610,7 +633,7 @@ def test_musespark_long_json_argument_is_parsed_once(
 def test_musespark_self_span_in_a_parameter_value_is_argument_text(
     musespark_sample_tools: list[ChatCompletionToolsParam],
 ) -> None:
-    """Inside a block only the block's own markup counts, in the one-shot path too."""
+    """A `to=self` span quoted in a parameter value is argument text, in the one-shot path too."""
     r = MuseSparkToolParser().detect_and_parse(MS_FRAMING_IN_XML_TEXT, musespark_sample_tools)
     assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {"code": MS_FRAMING_VALUE})]
 
@@ -637,6 +660,30 @@ def test_musespark_unclosed_json_string_falls_back_to_plain_text(
     assert normal.strip() == answer
 
 
+@pytest.mark.parametrize("space", ["\u00a0", "\u3000", "\x0b"], ids=["nbsp", "ideographic", "vtab"])
+def test_musespark_json_body_padded_with_other_white_space_is_json(
+    space: str, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """A bare JSON body can have any white space before and after it.
+
+    The scan takes a body whose first character other than white space is `{`
+    for JSON. The parse strips the same white space, also kinds that JSON does
+    not allow.
+    """
+    text = (
+        f" to=get_weather{MS_M}{MS_STRICT_WEATHER.begin}{space}"
+        + '{"city": "Paris"}'
+        + f"{space}{MS_STRICT_WEATHER.end}{MS_EOT}"
+    )
+    expected = [(0, "get_weather", {"city": "Paris"})]
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    _, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [3] * (len(text) // 3)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+
+
 @pytest.mark.parametrize(
     "text", list(MS_UNCLOSED_BLOCK_TEXTS.values()), ids=list(MS_UNCLOSED_BLOCK_TEXTS)
 )
@@ -659,14 +706,43 @@ def test_musespark_end_of_message_ends_a_block_without_closer(
     assert normal.strip() == "Done."
 
 
-@pytest.mark.parametrize("text", list(MS_QUOTED_END_TEXTS.values()), ids=list(MS_QUOTED_END_TEXTS))
-def test_musespark_end_of_message_without_header_does_not_end_a_block(
+def test_musespark_parameter_tag_in_a_json_string_opens_no_value(
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
+    """A parameter tag in a JSON string opens no value.
+
+    Thus the next message still ends a block that has no closer.
+    """
+    code = "<atem:parameter name=x>"
+    text = (
+        f" to=get_weather{MS_M}{MS_STRICT_WEATHER.begin}"
+        + json.dumps({"code": code})
+        + f"{MS_EOM}{_MS_SECRET}{MS_DONE}"
+    )
+    expected = [(0, "get_weather", {"code": code})]
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    assert r.normal_text == "Done."
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [3] * (len(text) // 3)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal.strip() == "Done."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [*MS_QUOTED_END_TEXTS.values(), *MS_STRAY_END_TEXTS.values()],
+    ids=[*MS_QUOTED_END_TEXTS, *MS_STRAY_END_TEXTS],
+)
+def test_musespark_quoted_or_stray_end_of_message_does_not_end_a_block(
     text: str, musespark_sample_tools: list[ChatCompletionToolsParam]
 ) -> None:
-    """An end of a message that no message header follows does not end the block.
+    """A header in a value, or an end of a message that no header follows, does not end a block.
 
-    Here a value quotes `</atem:invoke>` and then such an end, and the value
-    goes on after them. The rest of the value does not become content.
+    Here a value quotes `</atem:invoke>` and then such framing, and the value
+    goes on after it. Or an end of a message comes after a parameter or after
+    an invoke. The rest of the block does not become content.
     """
     expected = [(0, "get_weather", {"city": "Paris"})]
     r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
@@ -679,15 +755,22 @@ def test_musespark_end_of_message_without_header_does_not_end_a_block(
     assert normal.strip() == "Done."
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (musespark_xml_code_call(f"a{MS_EOM}b"), {"code": f"a{MS_EOM}b"}),
+        (MS_STRAY_END_TEXTS["after_parameter"], {"city": "Paris"}),
+    ],
+    ids=["in_value", "after_parameter"],
+)
 def test_musespark_end_of_message_without_header_does_not_hold_the_stream(
-    musespark_sample_tools: list[ChatCompletionToolsParam],
+    text: str, expected: dict[str, Any], musespark_sample_tools: list[ChatCompletionToolsParam]
 ) -> None:
     """The stream holds an end of a message only while a message header can still follow it.
 
-    Thus the call is complete when its block closes, before the stream ends.
+    In a value, it holds none. Thus the call is complete when its block
+    closes, before the stream ends.
     """
-    value = f"a{MS_EOM}b"
-    text = musespark_xml_code_call(value)
     cut = text.index("</atem:function_calls>") + len("</atem:function_calls>")
     parser = MuseSparkToolParser()
     arguments = ""
@@ -696,14 +779,14 @@ def test_musespark_end_of_message_without_header_does_not_hold_the_stream(
             text[start : min(start + 3, cut)], musespark_sample_tools
         )
         arguments += "".join(c.parameters for c in result.calls if c.name is None)
-    assert json.loads(arguments) == {"code": value}
+    assert json.loads(arguments) == expected
 
 
-@pytest.mark.parametrize("value", MS_MESSAGE_END_VALUES)
-def test_musespark_end_of_message_without_header_in_an_xml_value_is_argument_text(
+@pytest.mark.parametrize("value", [*MS_MESSAGE_END_VALUES, *MS_HEADER_VALUES])
+def test_musespark_message_framing_in_an_xml_value_is_argument_text(
     value: str, musespark_sample_tools: list[ChatCompletionToolsParam]
 ) -> None:
-    """In an open invoke, an end of a message that no message header follows is argument text."""
+    """A value can quote an end of a message and a whole header: both stay argument text."""
     text = musespark_xml_code_call(value)
     expected = [(0, "get_weather", {"code": value})]
     r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
@@ -1109,6 +1192,41 @@ def test_musespark_text_searched_again_is_not_read_as_json(
     assert len(scanned) <= 10 * invokes
 
 
+class _SpanRecorder:
+    """Wraps a compiled pattern and records how many characters each `finditer` reads."""
+
+    def __init__(self, pattern, spans):
+        self._pattern, self._spans = pattern, spans
+
+    def finditer(self, text, pos, endpos):
+        self._spans.append(endpos - pos)
+        return self._pattern.finditer(text, pos, endpos)
+
+
+def test_musespark_headers_in_a_value_are_read_once(
+    monkeypatch: pytest.MonkeyPatch, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """The scan reads each parameter tag once, however many headers a value quotes.
+
+    A search back to the start of the invoke for each header would take time
+    quadratic in the number of headers.
+    """
+    spans = []
+    monkeypatch.setattr(_BlockScan, "_PARAM_TAG_RE", _SpanRecorder(_BlockScan._PARAM_TAG_RE, spans))
+    value = f"x{MS_S}assistant to=get_time{MS_M}" * 500
+    text = musespark_xml_code_call(value)
+    expected = [(0, "get_weather", {"code": value})]
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    assert sum(spans) <= len(text)
+    spans.clear()
+    _, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [7] * (len(text) // 7)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert sum(spans) <= len(text)
+
+
 def _stream_through_reasoning_parser(tool_parser, tools, text, chunk=4):
     """Stream `text` as the server does: reasoning parser content into the tool parser."""
     rp = MuseSparkReasoningParser()
@@ -1121,6 +1239,28 @@ def _stream_through_reasoning_parser(tool_parser, tools, text, chunk=4):
     results.append(tool_parser.finish(tools))
     normal = "".join(r.normal_text for r in results)
     return normal, [c.name for r in results for c in r.calls if c.name]
+
+
+def _stream_through_both_parsers(
+    text: str, tools: list[ChatCompletionToolsParam], chunk: int = 3
+) -> tuple[str, list[tuple[int, str, Any]]]:
+    """Stream `text` through the reasoning parser into the tool parser: (normal text, calls)."""
+    rp, tp = MuseSparkReasoningParser(), MuseSparkToolParser()
+    results = [
+        tp.parse_streaming_increment(rp.parse_delta(text[pos : pos + chunk]).content or "", tools)
+        for pos in range(0, len(text), chunk)
+    ]
+    results.append(tp.parse_streaming_increment(rp.finish().content or "", tools))
+    results.append(tp.finish(tools))
+    names, args = {}, {}
+    for r in results:
+        for c in r.calls:
+            if c.name:
+                names[c.tool_index] = c.name
+            else:
+                args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+    calls = [(i, names[i], json.loads(args[i])) for i in sorted(names)]
+    return "".join(r.normal_text for r in results), calls
 
 
 _WHITESPACE_RUN_STREAMS = {
@@ -1275,7 +1415,8 @@ EQUIV_TEXTS = [
     *MS_UNCLOSED_BLOCK_TEXTS.values(),
     *(text for text, _, _ in MS_SPLIT_TAG_TEXTS.values()),
     *MS_QUOTED_END_TEXTS.values(),
-    *(musespark_xml_code_call(value) for value in MS_MESSAGE_END_VALUES),
+    *MS_STRAY_END_TEXTS.values(),
+    *(musespark_xml_code_call(value) for value in [*MS_MESSAGE_END_VALUES, *MS_HEADER_VALUES]),
     MS_ODD_QUOTE_TEXT,
     f" to=get_time{MS_M}{MS_STRICT_TIME.begin}",
 ]
@@ -1385,22 +1526,27 @@ def test_musespark_reasoning_then_tool_parser_chain_keeps_markup_in_json_strings
         MuseSparkReasoningParser().parse(text).content, musespark_sample_tools
     )
     assert musespark_calls_as_dicts(one_shot.calls) == expected
-    rp, tp = MuseSparkReasoningParser(), MuseSparkToolParser()
-    results = []
-    for pos in range(0, len(text), 3):
-        results.append(
-            tp.parse_streaming_increment(
-                rp.parse_delta(text[pos : pos + 3]).content or "", musespark_sample_tools
-            )
-        )
-    results.append(tp.parse_streaming_increment(rp.finish().content or "", musespark_sample_tools))
-    results.append(tp.finish(musespark_sample_tools))
-    names, args = {}, {}
-    for r in results:
-        for c in r.calls:
-            if c.name:
-                names[c.tool_index] = c.name
-            else:
-                args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
-    assert [(i, names[i], json.loads(args[i])) for i in sorted(names)] == expected
-    assert "".join(r.normal_text for r in results) == ""
+    normal, calls = _stream_through_both_parsers(text, musespark_sample_tools)
+    assert calls == expected
+    assert normal == ""
+
+
+def test_musespark_reasoning_then_tool_parser_chain_keeps_a_tool_header_in_an_xml_value(
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
+    """The reasoning parser passes on the header of a tool message, also one that a value quotes.
+
+    The tool parser keeps that header in the value, as it does without the
+    reasoning parser.
+    """
+    value = f"a{MS_S}assistant to=get_time{MS_M}b"
+    text = musespark_xml_code_call(value)
+    expected = [(0, "get_weather", {"code": value})]
+    one_shot = MuseSparkToolParser().detect_and_parse(
+        MuseSparkReasoningParser().parse(text).content, musespark_sample_tools
+    )
+    assert musespark_calls_as_dicts(one_shot.calls) == expected
+    assert one_shot.normal_text == "Done."
+    normal, calls = _stream_through_both_parsers(text, musespark_sample_tools)
+    assert calls == expected
+    assert normal.strip() == "Done."

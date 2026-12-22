@@ -39,6 +39,7 @@ _BLOCK_START = "<atem:function_calls>"
 _BLOCK_END = "</atem:function_calls>"
 _INVOKE_OPEN = "<atem:invoke"
 _INVOKE_END = "</atem:invoke>"
+_PARAM_OPEN = "<atem:parameter"
 _PARAM_END = "</atem:parameter>"
 
 
@@ -120,6 +121,9 @@ class _Invoke:
     closed: bool = False
     # Whether the body is a bare JSON object. None until the first non-space character arrives.
     json_body: Optional[bool] = None
+    # How far `_BlockScan` has read the parameter tags, and whether a value is open there.
+    tags_to: int = 0
+    in_value: bool = False
 
 
 class _BlockScan:
@@ -139,7 +143,9 @@ class _BlockScan:
     and the scan searches the invoke again as plain text. Guided decoding
     always closes its strings. A quote that does not close and has no control
     character after it hides all markup after it, to the end of the response.
-    The scan searches the XML-parameter form as plain text.
+    The invoke that has the quote then gets the XML parameters of the calls
+    after it, and an answer after it is not content. In the XML-parameter
+    form, the block markup counts also in the parameter values.
 
     This rule for JSON strings applies to this parser only. The `musespark`
     reasoning parser reads the message framing before this parser does. It
@@ -152,7 +158,10 @@ class _BlockScan:
     `<|start|>assistant to=NAME<|message|>` or `<|start|>assistant<|message|>`.
     The block ends before the header, or before an `<|eom|>` or `<|eot|>`
     right before the header. Without a header after them, `<|eom|>`, `<|eot|>`
-    and `<|start|>` do not end the block, because a value can quote them.
+    and `<|start|>` do not end the block. A parameter value of the last invoke
+    can quote a whole header, so a header in it does not end the block either.
+    A value runs from `<atem:parameter` to the next `</atem:parameter>`. Thus a
+    value that does not close keeps the next message in the block.
 
     `scan` continues from where the previous call stopped, so it reads a
     streamed body only once. Only the header of a next message, which is
@@ -190,18 +199,24 @@ class _BlockScan:
     _STRING_RE = re.compile(r'["\\\x00-\x1f]')
     _NON_SPACE_RE = re.compile(r"\S")
     _MARKERS = (_BLOCK_END, _INVOKE_END, _INVOKE_OPEN, *MESSAGE_ENDS)
-    # The header of a next message. A longer recipient name does not make a header, so a
-    # header that the scan holds while it arrives stays short.
-    _MAX_RECIPIENT_LEN = 256
+    # The tags that open and close a parameter value.
+    _PARAM_TAG_RE = re.compile(re.escape(_PARAM_OPEN) + "|" + re.escape(_PARAM_END))
+    # The header of a next message. Before `to=` it takes white space, as
+    # `MuseSparkToolParser._HEADER_RE` does. A longer white-space run or recipient name does
+    # not make a header, so a header that the scan holds while it arrives stays short.
+    _MAX_PART_LEN = 256
     _HEADER_HEAD = _START + "assistant"
-    _RECIPIENT_RE = re.compile(f"(?: to={_NAME_CHAR}{{1,{_MAX_RECIPIENT_LEN}}})?")
+    _SPACE = f"\\s{{1,{_MAX_PART_LEN}}}"
+    _RECIPIENT_RE = re.compile(f"(?:{_SPACE}to={_NAME_CHAR}{{1,{_MAX_PART_LEN}}})?")
     _NEXT_HEADER_RE = re.compile(
         re.escape(_HEADER_HEAD) + _RECIPIENT_RE.pattern + re.escape(_MESSAGE)
     )
-    _NEXT_HEADER_MAX_LEN = len(_HEADER_HEAD) + len(" to=") + _MAX_RECIPIENT_LEN + len(_MESSAGE)
-    # A recipient that can still grow: ` `, ` t`, ` to`, ` to=` or ` to=NAME`.
+    _NEXT_HEADER_MAX_LEN = (
+        len(_HEADER_HEAD) + _MAX_PART_LEN + len("to=") + _MAX_PART_LEN + len(_MESSAGE)
+    )
+    # A recipient that can still grow: white space, then nothing, `t`, `to`, `to=` or `to=NAME`.
     _RECIPIENT_PART_RE = re.compile(
-        f"(?: (?:t(?:o(?:={_NAME_CHAR}{{0,{_MAX_RECIPIENT_LEN}}})?)?)?)?"
+        f"(?:{_SPACE}(?:t(?:o(?:={_NAME_CHAR}{{0,{_MAX_PART_LEN}}})?)?)?)?"
     )
 
     def __init__(self) -> None:
@@ -223,8 +238,8 @@ class _BlockScan:
         """Continue the scan over `body`, which can only have grown since the last call.
 
         Unless `final`, the scan holds a marker that can still be arriving, an opening
-        tag whose `>` has not arrived, and an end of a message whose next header can
-        still be arriving. The next call continues at it.
+        tag whose `>` has not arrived, and an end of a message outside a value whose
+        next header can still be arriving. The next call continues at it.
         """
         i = self.pos
         if self._held_tag_from is not None:
@@ -313,6 +328,8 @@ class _BlockScan:
                 continue
             i = m.end()
             if marker in self.MESSAGE_ENDS:
+                if self._in_value(body, m.start()):
+                    continue
                 starts = self._next_message_starts(body, m, final)
                 if starts is None:
                     i = m.start()
@@ -331,6 +348,20 @@ class _BlockScan:
                 self.block_end = m.start()
                 self.end_len = len(_BLOCK_END)
         self.pos = i
+
+    def _in_value(self, body: str, at: int) -> bool:
+        """Whether `at` is in a parameter value of the last invoke, if its parameters are XML.
+
+        It reads the parameter tags of the invoke from where the previous call stopped, so
+        it reads each tag once.
+        """
+        if not self.invokes or self.invokes[-1].json_body:
+            return False
+        invoke = self.invokes[-1]
+        for m in self._PARAM_TAG_RE.finditer(body, max(invoke.tags_to, invoke.start), at):
+            invoke.in_value = m.group() != _PARAM_END
+        invoke.tags_to = max(invoke.tags_to, at)
+        return invoke.in_value
 
     @classmethod
     def _may_open_marker(cls, tail: str) -> bool:
@@ -503,7 +534,8 @@ class MuseSparkToolParser(BaseToolParser):
         """
         if json_body:
             try:
-                obj = json.loads(invoke_content)
+                # The scan skips all white space before `{`, also kinds that JSON does not allow.
+                obj = json.loads(invoke_content.strip())
             except ValueError:
                 pass
             else:
@@ -559,9 +591,10 @@ class MuseSparkToolParser(BaseToolParser):
         """Split `text` into the text outside tool blocks and the scanned block bodies.
 
         `text` is read the way the streaming path reads it: a block that opens
-        inside a `to=self` message is skipped with the message, and inside a
-        block only the block's own markup counts, so a routing header or a
-        `to=self` span quoted in an argument stays argument text.
+        inside a `to=self` message is skipped with the message. Inside a block,
+        only the block's own markup and the header of a next message count. A
+        routing header or a `to=self` span quoted in an argument stays argument
+        text.
         """
         segments: List[str] = []
         blocks: List[Tuple[str, _BlockScan]] = []
