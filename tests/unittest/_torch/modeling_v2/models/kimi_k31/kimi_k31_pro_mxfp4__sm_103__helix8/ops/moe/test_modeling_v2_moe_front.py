@@ -30,6 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103_
 
 __extra_import_path__ = ["../../../../..", "../../.."]
 from _k31_utils import (  # noqa: E402 — needs the path declared above
+    mxfp8_dequant_mismatches,
     on_ranks,
     pickle_by_value,
     run_per_rank,
@@ -74,25 +75,6 @@ def _weight_mismatches(ids, weights, r_ids, r_weights) -> int:
     return int(((got - want).abs() > 1e-2).sum())
 
 
-def _dequant_mismatches(codes, scales, r_codes, r_scales) -> int:
-    """The elements of the dequantized MXFP8 latent that differ from the reference's by more than one E4M3 step.
-
-    Both sides are dequantized (element * 2^(scale - 127)). One step is 2^-3 of the reference value, and at least
-    2^-9 of the larger group scale (the step of the smallest E4M3 subnormals). A byte that differs where the BF16
-    latent rounds the other way moves a value by at most this; any larger difference is a wrong value."""
-    rows = codes.shape[0]
-    groups = LATENT // 32
-
-    def dequant(c, sf):
-        scale = torch.exp2(sf.reshape(rows, groups).float() - 127).unsqueeze(-1)
-        return c.reshape(rows, groups, 32).float() * scale, scale
-
-    got, got_scale = dequant(codes, scales)
-    want, want_scale = dequant(r_codes, r_scales)
-    tolerance = want.abs() * 2**-3 + torch.maximum(got_scale, want_scale) * 2**-9
-    return int(((got - want).abs() > tolerance).sum())
-
-
 def _rank_cell(spec: dict, seed: int) -> dict:
     import tensorrt_llm
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__helix8.ops.moe import (
@@ -126,7 +108,7 @@ def _rank_cell(spec: dict, seed: int) -> dict:
     weight_bad = _weight_mismatches(ids, weights, r_ids, r_weights)
     code_bad = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
     scale_bad = int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
-    value_bad = _dequant_mismatches(codes, scales, r_codes, r_scales)
+    value_bad = mxfp8_dequant_mismatches(codes, scales, r_codes, r_scales)
     situ_err = 0.0
     if shared_cols:
         situ_err = (shared.float() - r_shared.float()).abs().max().item() / max(
@@ -201,7 +183,7 @@ def _rank_sort_cell(spec: dict, seed: int) -> dict:
     weight_bad = _weight_mismatches(ids, weights, r_ids, r_weights)
     code_bad = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
     scale_bad = int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
-    value_bad = _dequant_mismatches(codes, scales, r_codes, r_scales)
+    value_bad = mxfp8_dequant_mismatches(codes, scales, r_codes, r_scales)
     # The runner's tables of the call's own ids, in plain PyTorch.
     e2p, p2t, total, t2e, t2l, nt = sort_reference(ids, offset, local, tile)
     g_e2p, g_p2t, g_total, g_t2e, g_t2l, g_nt = prerouted

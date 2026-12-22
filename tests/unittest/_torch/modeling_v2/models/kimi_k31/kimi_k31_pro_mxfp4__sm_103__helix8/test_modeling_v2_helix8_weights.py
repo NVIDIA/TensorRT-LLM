@@ -142,3 +142,34 @@ def test_pack_skips_a_layer_without_an_engine_indexer(packer, missing: str) -> N
         attn.mqa.indexer.wk = None
     assert weights._pack_mla_hidden_projection(attn) is False
     assert packer.order == []
+
+
+_DOWN = "language_model.model.layers.3.mlp.shared_experts.down_proj.weight"
+
+
+def _shard_down(src: torch.Tensor, param: torch.Tensor, rank: int) -> torch.Tensor:
+    return weights._shard_head_major_param(
+        _DOWN,
+        src,
+        torch.nn.Parameter(param, requires_grad=False),
+        kda_tp_size=1,
+        kda_tp_rank=0,
+        model_tp_rank=rank,
+    )
+
+
+@pytest.mark.parametrize("rank", [1, 5])
+def test_down_proj_takes_the_ranks_column_slice_of_a_divisible_split(rank: int) -> None:
+    """A checkpoint input dim of 8 columns on a parameter of 2 columns is a 4-way split: rank 5 repeats rank 1's
+    slice, because a subgroup smaller than the model's TP size repeats the shard index."""
+    src = torch.arange(3 * 8, dtype=torch.float32).reshape(3, 8)
+    got = _shard_down(src, torch.empty(3, 2), rank)
+    first = (rank % 4) * 2
+    assert torch.equal(got, src[:, first : first + 2])
+
+
+def test_down_proj_rejects_an_input_dim_the_parameter_does_not_divide() -> None:
+    """A checkpoint input dim that the parameter's does not divide has no whole-column split: the load names the
+    tensor and both dims instead of slicing a wrong width."""
+    with pytest.raises(ValueError, match=r"shared_experts\.down_proj.*8.*not divisible by.*3"):
+        _shard_down(torch.zeros(4, 8), torch.empty(4, 3), 0)

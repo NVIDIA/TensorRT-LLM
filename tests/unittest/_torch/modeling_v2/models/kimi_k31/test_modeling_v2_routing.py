@@ -1188,7 +1188,7 @@ _HELIX8_CASES = {
 
 def _helix8_deployment(monkeypatch, capability=(10, 3), moe=(4, 2), mnnvl_missing=False):
     on_gpu(monkeypatch, capability)
-    monkeypatch.setattr(routing, "_mnnvl_missing", lambda: mnnvl_missing)
+    monkeypatch.setattr(routing, "_mnnvl_missing", lambda *_: mnnvl_missing)
     return _model_config(
         _k31_config(),
         spec_config=_DFLASH2,
@@ -1201,7 +1201,7 @@ def _helix8_deployment(monkeypatch, capability=(10, 3), moe=(4, 2), mnnvl_missin
 def test_k31_helix8_picks_the_target(monkeypatch, case):
     capability, (moe_tp, moe_ep), spec_config, indexer_k_dtype, expected = case
     on_gpu(monkeypatch, capability)
-    monkeypatch.setattr(routing, "_mnnvl_missing", lambda: False)
+    monkeypatch.setattr(routing, "_mnnvl_missing", lambda *_: False)
     mapping = dict(_helix(8), moe_tp_size=moe_tp, moe_ep_size=moe_ep)
     config = _model_config(
         _k31_config(), spec_config=spec_config, indexer_k_dtype=indexer_k_dtype, **mapping
@@ -1226,6 +1226,14 @@ _HELIX8_FALLBACKS = {
         dict(kv=dict(enable_block_reuse=False), cache_transceiver_config=_DISAGG),
         True,
     ),
+    "nccl-collectives": (
+        dict(
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+            allreduce_strategy="NCCL",
+        ),
+        False,
+    ),
 }
 
 
@@ -1246,29 +1254,69 @@ def test_mnnvl_missing_is_false_without_a_cuda_device(monkeypatch):
 
 
 @pytest.mark.parametrize("supported", [True, False])
-def test_mnnvl_missing_follows_the_fabric_check(monkeypatch, supported):
+def _probe(monkeypatch, *, nvls=True, nvlink=True, fabric=True):
+    """Stand in for the multicast probes on a GPU host."""
     import torch
 
+    from tensorrt_llm import bindings
+    from tensorrt_llm._torch.distributed import peer_buffers
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: supported))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(bindings, "ipc_nvls_supported", lambda: nvls)
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: nvlink))
+    monkeypatch.setattr(peer_buffers, "device_supports_fabric", lambda ordinal: fabric)
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_mnnvl_missing_follows_the_fabric_check(monkeypatch, supported):
+    _probe(monkeypatch, nvlink=supported)
     assert routing._mnnvl_missing() is (not supported)
+
+
+def test_mnnvl_missing_without_multicast_support_on_the_devices(monkeypatch):
+    """``McastDeviceMemory`` asserts multicast support on every device, which NVLink being up does not imply."""
+    _probe(monkeypatch, nvls=False, nvlink=True)
+    assert routing._mnnvl_missing() is True
+
+
+def test_mnnvl_missing_asks_for_fabric_handles_only_across_nodes(monkeypatch):
+    """``McastDeviceMemory`` asserts fabric handle support only for a group that spans nodes."""
+    _probe(monkeypatch, fabric=False)
+    one_node = Mapping(world_size=8, gpus_per_node=8, tp_size=8)
+    two_nodes = Mapping(world_size=8, gpus_per_node=4, tp_size=8)
+    assert routing._mnnvl_missing(one_node) is False
+    assert routing._mnnvl_missing(two_nodes) is True
 
 
 def test_mnnvl_missing_when_the_probe_raises_on_a_gpu_host(monkeypatch):
     """A GPU is visible but the fabric probe raises (an NVML error): routing cannot confirm multicast, so it keeps
     the general target, which loads on any host."""
-    import torch
-
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
     def _probe_fails():
         raise RuntimeError("NVML: the fabric query failed")
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    _probe(monkeypatch)
     monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(_probe_fails))
     assert routing._mnnvl_missing() is True
+
+
+def test_k31_helix8_keeps_the_general_target_on_a_context_server(monkeypatch):
+    """The perf target turns the multimodal encoder off, so a Helix context server, which serves image prompts,
+    keeps the general target; the same deployment as a generation server takes the perf target."""
+    config = _helix8_deployment(monkeypatch)
+    args = _llm_args(
+        "require",
+        indexer_k_dtype="fp8",
+        kv=dict(enable_block_reuse=False),
+        cache_transceiver_config=_DISAGG,
+    )
+    monkeypatch.setattr(routing, "server_role", lambda: "context")
+    assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+    monkeypatch.setattr(routing, "server_role", lambda: "generation")
+    assert _qualified(modeling_v2_resolve(config, args)) == _HELIX8_TARGET
 
 
 # --- the ModelOpt NVFP4 export on sm_107: the specialized targets ---

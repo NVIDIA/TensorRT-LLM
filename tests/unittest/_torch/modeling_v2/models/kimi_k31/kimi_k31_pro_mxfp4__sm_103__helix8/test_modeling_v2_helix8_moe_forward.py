@@ -219,3 +219,54 @@ def test_drafter_config_loads_with_the_operators_trust_setting(
         modeling.dflash2_draft_config(model_config, spec_config)
     assert seen["path"] == "/drafter"
     assert seen["trust_remote_code"] is expected
+
+
+class _FrontReached(Exception):
+    """Raised by the stand-in front kernels: the call went into the front."""
+
+
+def _front_moe(monkeypatch: pytest.MonkeyPatch, budget: int) -> "modeling.K31MoE":
+    """A ``K31MoE`` built without its constructor whose front-served call for 6 rows reaches a front kernel unless
+    the MoE token budget (``moe_max_num_tokens``) stops it."""
+    moe = modeling.K31MoE.__new__(modeling.K31MoE)
+    nn.Module.__init__(moe)
+    moe._front_fold = object()
+    moe._front_shared_cols = 0
+    moe._front_tp = 8
+    moe._front_caps = ()
+    moe._front_w = object()
+    moe._front_ws = object()
+    moe.gate = SimpleNamespace(e_score_correction_bias=None, routed_scaling_factor=1.0)
+    moe.routed_experts = SimpleNamespace(
+        expert_size_per_partition=896, moe_max_num_tokens=budget, slot_start=0
+    )
+    moe.shared_expert_stream = None
+    moe._tail_for = lambda m: SimpleNamespace(pushes_shared_early=lambda rows: False)
+    moe._critical_path_stream = lambda m: None
+
+    def _reached(*args, **kwargs):
+        raise _FrontReached
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(modeling._k31_front, "runner_sort_fits", lambda *args: True)
+    monkeypatch.setattr(modeling._k31_front, "moe_front_runner_sort", _reached)
+    monkeypatch.setattr(modeling._k31_front, "moe_front", _reached)
+    return moe
+
+
+def test_front_call_over_the_moe_token_budget_goes_to_the_unfused_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Six rows against a budget of four: the routed experts would split the front's routing into chunks, so the
+    front-served call returns None before it launches a front kernel and the unfused forward chunks these rows."""
+    moe = _front_moe(monkeypatch, budget=4)
+    assert moe._front_forward(torch.ones(6, 8, dtype=torch.bfloat16)) is None
+
+
+def test_front_call_at_the_moe_token_budget_reaches_the_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    moe = _front_moe(monkeypatch, budget=6)
+    with pytest.raises(_FrontReached):
+        moe._front_forward(torch.ones(6, 8, dtype=torch.bfloat16))

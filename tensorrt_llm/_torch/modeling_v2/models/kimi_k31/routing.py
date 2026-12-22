@@ -1390,25 +1390,38 @@ def _specialized_engine_mismatch(
     )
 
 
-def _mnnvl_missing() -> bool:
-    """Whether routing keeps the general target for want of MNNVL (NVLink fabric) multicast memory, which the Helix
-    perf target's MoE front and tail allocate at model load. False only where no CUDA device is visible (the CPU
-    hosts that inspect routing cannot tell). With a GPU visible, a probe that raises counts as "cannot confirm
-    multicast": the general target loads on any host, the perf target fails at model load without multicast."""
+def _mnnvl_missing(mapping=None) -> bool:
+    """Whether routing keeps the general target for want of the multicast memory that the Helix perf target's MoE
+    front and tail allocate at model load. The probe asks for what ``McastDeviceMemory`` asserts: multicast support
+    on the devices (``ipc_nvls_supported``), NVLink up on all links, and, when the mapping spans more than one node,
+    fabric handle support on the current device. False only where no CUDA device is visible (the CPU hosts that
+    inspect routing cannot tell). With a GPU visible, a probe that raises counts as "cannot confirm multicast":
+    the general target loads on any host, the perf target fails at model load without multicast."""
     import torch
 
     if not torch.cuda.is_available():
         return False
     try:
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+        from tensorrt_llm.bindings import ipc_nvls_supported
 
-        return not MnnvlMemory.supports_mnnvl()
+        if not ipc_nvls_supported() or not MnnvlMemory.supports_mnnvl():
+            return True
+        if mapping is not None and mapping.world_size > mapping.gpus_per_node:
+            from tensorrt_llm._torch.distributed.peer_buffers import device_supports_fabric
+
+            return not device_supports_fabric(torch.cuda.current_device())
+        return False
     except Exception:
         return True
 
 
 def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
     """Why a helix8 generation server's settings rule it out, or None."""
+    # The perf target is a generation-side target: it turns the multimodal encoder off, so a Helix context
+    # server (which serves image prompts) keeps the general target.
+    if server_role() != "generation":
+        return "helix8 serves a generation server, not a context server"
     transceiver = llm_args.cache_transceiver_config
     if transceiver is None or transceiver.backend is None:
         return "helix8 serves a disaggregated generation server: set cache_transceiver_config"
@@ -1437,7 +1450,12 @@ def _helix8_perf_mismatch(
         return "helix8 serves FP8 index keys"
     if (mismatch := _helix8_mismatch(llm_args)) is not None:
         return mismatch
-    if _mnnvl_missing():
+    if llm_args.allreduce_strategy not in (None, "AUTO", "MNNVL"):
+        return (
+            "helix8 needs MNNVL MoE collectives, got "
+            f"allreduce_strategy={llm_args.allreduce_strategy}"
+        )
+    if _mnnvl_missing(mapping):
         return "the GPUs have no multicast memory"
     return None
 
