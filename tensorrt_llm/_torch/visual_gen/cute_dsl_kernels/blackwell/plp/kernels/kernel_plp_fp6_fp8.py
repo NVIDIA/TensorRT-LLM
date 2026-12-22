@@ -50,16 +50,23 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from ..constants import E4M3_MAX, PARTIAL_ROW_PITCH, SCORE_STEPS, TILE, VALUE_ROWS
 from . import tile_scheduler
 from .common import (
+    BOX_MODES,
+    MMA_TILE_MODES,
     _pack_float8_codes,
     _tmem_acquire,
     _tmem_release,
+    acquire_and_advance_busy_poll,
+    acquire_next_slot,
     cp_async_bulk_1d_global2shared,
     make_aligned_tensor,
+    select_pipeline,
     select_ternary,
-    select_ternary_pipeline,
     subgroup_sync,
     tcgen05_mma_f8f6f4,
     thread_fmax,
+    tma_partition_tiles,
+    wait_and_advance_busy_poll,
+    wait_next_slot,
 )
 from .tail_plan import TailLimits
 
@@ -243,7 +250,13 @@ def _unpack_f16x2(x: Int32):
 
 
 def _smem_desc_lo(addr: Int32) -> Int32:
-    """Low word of a K-major SW32 shared-memory descriptor (start address, LBO 16 bytes)."""
+    """Low word of a K-major SW32 shared-memory descriptor (start address, LBO 16 bytes).
+
+    A descriptor has 64 bits. Its high word is the same for all the operands of the product,
+    thus `_issue_qk_blocks` writes it as a constant. The kernel keeps only the low word of each
+    operand: a 64-bit descriptor occupies two 32-bit registers, and the product warps have few
+    registers.
+    """
     return ((addr >> 4) & Int32(16383)) | Int32(65536)
 
 
@@ -276,11 +289,13 @@ class _BlackwellRotatedAttention:
     acc_dtype = Float32
     query_stages = QUERY_STAGES
     threads_per_cta = THREADS_PER_WARP * WARPS_PER_CTA
-    # A softmax thread and a correction thread for each row of a query tile. The softmax warps
-    # of the query stages are the first warps, then the correction warps, then the others.
-    softmax_threads = TILE
-    correction_warp = QUERY_STAGES * TILE // THREADS_PER_WARP
-    mma_warp = correction_warp + TILE // THREADS_PER_WARP
+    # A group of threads has one thread for each row of a query tile. Each query stage has a
+    # group of softmax threads. One more group makes the corrections. The softmax groups are
+    # the first warps, then the correction group, then the other warps.
+    threads_per_group = TILE
+    warps_per_group = threads_per_group // THREADS_PER_WARP
+    correction_warp = QUERY_STAGES * warps_per_group
+    mma_warp = correction_warp + warps_per_group
     load_warp = mma_warp + 1
     mma_warp_b = mma_warp + 2
     # The correction warps and the warps from mma_warp on share 128 registers between them.
@@ -353,7 +368,7 @@ class _BlackwellRotatedAttention:
         self.tma_store = True
         self.last_pv_phases = ((keys - 1) % self.key_tile) // KEY_BLOCK + 1
         self.tmem_alloc_barrier = pipeline.NamedBarrier(2, self.threads_per_cta)
-        self.tmem_free_barrier = pipeline.NamedBarrier(7, self.softmax_threads)
+        self.tmem_free_barrier = pipeline.NamedBarrier(7, self.threads_per_group)
         clusters = (self.cluster_ctas, self.fallback_cluster_ctas) if multicast else (1, 1)
         self.launch_clusters = {"cluster": (clusters[0], 1, 1)}
         if self.fallback_cluster_ctas is not None:
@@ -480,7 +495,7 @@ class _BlackwellRotatedAttention:
             tmem_base: Int32
             references: cute.struct.MemRange[Float32, 2 * TILE * 2]
             output_stage: cute.struct.Align[
-                cute.struct.MemRange[cutlass.BFloat16, self.softmax_threads * OUTPUT_BOX[1]],
+                cute.struct.MemRange[cutlass.BFloat16, self.threads_per_group * OUTPUT_BOX[1]],
                 1024,
             ]
             q: cute.struct.Align[
@@ -565,7 +580,7 @@ class _BlackwellRotatedAttention:
             cute.nvgpu.cpasync.prefetch_descriptor(q_atom)
 
         single = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
-        softmax_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.softmax_threads)
+        row_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.threads_per_group)
         q_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.query_stages,
             producer_group=single,
@@ -589,14 +604,14 @@ class _BlackwellRotatedAttention:
         score0 = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=single,
-            consumer_group=softmax_group,
+            consumer_group=row_group,
             barrier_storage=s.score0_barriers.data_ptr(),
             defer_sync=True,
         )
         score1 = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=single,
-            consumer_group=softmax_group,
+            consumer_group=row_group,
             barrier_storage=s.score1_barriers.data_ptr(),
             defer_sync=True,
         )
@@ -605,7 +620,7 @@ class _BlackwellRotatedAttention:
 
         prob0 = pipeline.PipelineAsyncUmma.create(
             num_stages=1,
-            producer_group=softmax_group,
+            producer_group=row_group,
             consumer_group=single,
             barrier_storage=s.p0_barriers.data_ptr(),
             defer_sync=True,
@@ -613,7 +628,7 @@ class _BlackwellRotatedAttention:
         _, p_reader0 = prob0.make_participants()
         prob1 = pipeline.PipelineAsyncUmma.create(
             num_stages=1,
-            producer_group=softmax_group,
+            producer_group=row_group,
             consumer_group=single,
             barrier_storage=s.p1_barriers.data_ptr(),
             defer_sync=True,
@@ -621,24 +636,24 @@ class _BlackwellRotatedAttention:
         _, p_reader1 = prob1.make_participants()
         ref0 = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=softmax_group,
-            consumer_group=softmax_group,
+            producer_group=row_group,
+            consumer_group=row_group,
             barrier_storage=s.ref0_barriers.data_ptr(),
             defer_sync=True,
         )
         _, ref_reader0 = ref0.make_participants()
         ref1 = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=softmax_group,
-            consumer_group=softmax_group,
+            producer_group=row_group,
+            consumer_group=row_group,
             barrier_storage=s.ref1_barriers.data_ptr(),
             defer_sync=True,
         )
         _, ref_reader1 = ref1.make_participants()
         out_pipe = pipeline.PipelineUmmaAsync.create(
-            num_stages=2,
+            num_stages=self.query_stages,
             producer_group=single,
-            consumer_group=softmax_group,
+            consumer_group=row_group,
             barrier_storage=s.output_barriers.data_ptr(),
             defer_sync=True,
         )
@@ -646,11 +661,10 @@ class _BlackwellRotatedAttention:
         out_writer1, _ = out_pipe.make_participants()
 
         # Both softmax groups run one program; these are their ends of the pipelines above.
-        stage = warp // (self.softmax_threads // THREADS_PER_WARP)
-        first_stage = stage == 0
-        _, read_scores = select_ternary_pipeline(first_stage, score0, score1).make_participants()
-        send_prob, _ = select_ternary_pipeline(first_stage, prob0, prob1).make_participants()
-        send_ref, _ = select_ternary_pipeline(first_stage, ref0, ref1).make_participants()
+        stage = warp // self.warps_per_group
+        _, read_scores = select_pipeline(stage, score0, score1).make_participants()
+        send_prob, _ = select_pipeline(stage, prob0, prob1).make_participants()
+        send_ref, _ = select_pipeline(stage, ref0, ref1).make_participants()
 
         allocator = utils.TmemAllocator(
             s.tmem_base.ptr,
@@ -873,12 +887,8 @@ class _BlackwellRotatedAttention:
         mc_mask,
     ):
         query_tiles = cute.flat_divide(q_tensor, (TILE, TILE))
-        q_smem, q_global = cute.nvgpu.cpasync.tma_partition(
-            q_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(s_q, 0, 3),
-            cute.group_modes(qk_thr.partition_A(query_tiles), 0, 3),
+        q_smem, q_global = tma_partition_tiles(
+            q_atom, s_q, qk_thr.partition_A(query_tiles), MMA_TILE_MODES
         )
         while work.is_valid_tile:
             query_tile, (split, _), head = work.tile_idx
@@ -911,14 +921,9 @@ class _BlackwellRotatedAttention:
                 tma_bar_ptr=q1.barrier,
             )
             for i in cutlass.range(ahead, count, unroll=1):
-                if cutlass.const_expr(self.poll_kv_slots):
-                    free_slot = load_kv.try_acquire()
-                    while not free_slot:
-                        cute.arch.inline_ptx(f"nanosleep.u32 {LOAD_POLL_NS};")
-                        free_slot = load_kv.try_acquire()
-                    kv = load_kv.acquire_and_advance(free_slot)
-                else:
-                    kv = load_kv.acquire_and_advance()
+                kv = acquire_and_advance_busy_poll(
+                    load_kv, LOAD_POLL_NS if self.poll_kv_slots else None
+                )
                 self.load_slot(
                     kv_base, source + Int64(i) * self.packed_kv_slot, kv, peer, leader, mc_mask
                 )
@@ -1027,17 +1032,10 @@ class _BlackwellRotatedAttention:
         p_addr = tmem + self.probability_column[stage]
         o_addr = tmem + self.output_column[stage]
         v_base = kv_base + self.packed_v_offset
-        if cutlass.const_expr(stage == 1):
-            out_writer.advance()
         while work.is_valid_tile:
             first, count = self.key_tile_range(work.tile_idx[1][0], self.key_tiles)
             has_next = select_ternary(count > 1, 1, 0, Int32)
-            if cutlass.const_expr(stage == 0):
-                q_handle = q_reader.wait_and_advance()
-                q_reader.advance()
-            else:
-                q_reader.advance()
-                q_handle = q_reader.wait_and_advance()
+            q_handle = wait_next_slot(q_reader, stage, self.query_stages)
             query = None
             if cutlass.const_expr(not self.fp16_scores):
                 query = operands[1][None, None, None, q_handle.index]
@@ -1051,8 +1049,7 @@ class _BlackwellRotatedAttention:
                 score_writer = self.issue_qk(
                     self.tile_operands(operands, query, k_handle), score_writer, stage
                 )
-            ready = out_writer.acquire_and_advance()
-            out_writer.advance()
+            ready = acquire_next_slot(out_writer, stage, self.query_stages)
 
             for i in cutlass.range(1, count - 1, unroll=1):
                 # Score one tile ahead while the softmax warpgroup publishes the
@@ -1668,16 +1665,7 @@ class _BlackwellRotatedAttention:
             ref_handle = ref_reader.wait_and_advance()
             row_anchor, anchor_scale = reference[0], reference[1]
             ref_handle.release()
-        if cutlass.const_expr(self.output_poll_ns is None):
-            # A blocking wait suspends the warp in hardware instead of polling for the whole
-            # work tile.
-            consumed = pv_ready.wait_and_advance()
-        else:
-            ready = pv_ready.try_wait()
-            while not ready:
-                cute.arch.inline_ptx(f"nanosleep.u32 {self.output_poll_ns};")
-                ready = pv_ready.try_wait()
-            consumed = pv_ready.wait_and_advance(ready)
+        consumed = wait_and_advance_busy_poll(pv_ready, self.output_poll_ns)
         _tmem_acquire()
         sums = cute.make_tensor(accum.iterator + TILE, accum.layout)
         sum_load, _, sum_src, _, sum_shape = self.o_chunk_copies(pv_thr, sums, 2)
@@ -1780,13 +1768,7 @@ class _BlackwellRotatedAttention:
             source = cute.make_tensor(pointer, layout)
             target_rows = o_tensor[None, None, warp_head]
             target = cute.local_tile(target_rows, OUTPUT_BOX, (warp_row // OUTPUT_BOX[0], half))
-            source_part, target_part = cute.nvgpu.cpasync.tma_partition(
-                atom,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(source, 0, 2),
-                cute.group_modes(target, 0, 2),
-            )
+            source_part, target_part = tma_partition_tiles(atom, source, target, BOX_MODES)
             cute.copy(atom, source_part, target_part)
             cute.arch.cp_async_bulk_commit_group()
             # The next half reuses the same 4 KiB warp buffer.

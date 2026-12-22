@@ -142,8 +142,13 @@ from .common import (
     thread_fmax,
     _tmem_acquire,
     _tmem_release,
+    BOX_MODES,
+    MMA_TILE_MODES,
     make_aligned_tensor,
-    select_ternary_pipeline,
+    tma_partition_tiles,
+    acquire_and_advance_busy_poll,
+    wait_and_advance_busy_poll,
+    select_pipeline,
     subgroup_sync,
 )
 from .tail_plan import TailLimits
@@ -2079,27 +2084,26 @@ class BlackwellPlpAttentionForward:
         # Both softmax warpgroups run the same instructions; these are their ends of the
         # pipelines above, selected by the warpgroup's stage. Only the softmax warps use them.
         softmax_stage = warp_idx // len(self.softmax0_warp_ids)
-        first_stage = softmax_stage == 0
-        _, mma_si_consumer = select_ternary_pipeline(
-            first_stage, mma_s0_pipe, mma_s1_pipe
+        _, mma_si_consumer = select_pipeline(
+            softmax_stage, mma_s0_pipe, mma_s1_pipe
         ).make_participants()
-        pi_mma_producer, _ = select_ternary_pipeline(
-            first_stage, p0_mma_pipe, p1_mma_pipe
+        pi_mma_producer, _ = select_pipeline(
+            softmax_stage, p0_mma_pipe, p1_mma_pipe
         ).make_participants()
-        si_corr_producer, _ = select_ternary_pipeline(
-            first_stage, s0_corr_pipe, s1_corr_pipe
+        si_corr_producer, _ = select_pipeline(
+            softmax_stage, s0_corr_pipe, s1_corr_pipe
         ).make_participants()
         si_inplace_producer = None
         si_inplace_consumer = None
         if cutlass.const_expr(self.inplace_p):
-            si_inplace_producer, _ = select_ternary_pipeline(
-                first_stage, s0_p1_inplace_pipe, s1_p0_inplace_pipe
+            si_inplace_producer, _ = select_pipeline(
+                softmax_stage, s0_p1_inplace_pipe, s1_p0_inplace_pipe
             ).make_participants()
-            _, si_inplace_consumer = select_ternary_pipeline(
-                first_stage, s1_p0_inplace_pipe, s0_p1_inplace_pipe
+            _, si_inplace_consumer = select_pipeline(
+                softmax_stage, s1_p0_inplace_pipe, s0_p1_inplace_pipe
             ).make_participants()
-        si_qk_sf_inplace_producer, _ = select_ternary_pipeline(
-            first_stage, qk_sf_inplace_1_pipe, qk_sf_inplace_0_pipe
+        si_qk_sf_inplace_producer, _ = select_pipeline(
+            softmax_stage, qk_sf_inplace_1_pipe, qk_sf_inplace_0_pipe
         ).make_participants()
         qk_gate_0 = qk_sf_inplace_0_consumer
         qk_gate_1 = qk_sf_inplace_1_consumer
@@ -2281,33 +2285,21 @@ class BlackwellPlpAttentionForward:
                 partial_slot, packed_query_head = curr_block_coord[1]
                 first_kv, kv_tiles = self.key_tile_range(partial_slot, all_kv_tiles)
                 gQ = cute.flat_divide(mQ4, cute.select(self.qk_mma_tiler, mode=[0, 2]))
-                tQsQ, tQgQ_all = cute.nvgpu.cpasync.tma_partition(
-                    tma_atom_q,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(sQ, 0, 3),
-                    cute.group_modes(qk_thr_mma.partition_A(gQ), 0, 3),
+                tQsQ, tQgQ_all = tma_partition_tiles(
+                    tma_atom_q, sQ, qk_thr_mma.partition_A(gQ), MMA_TILE_MODES
                 )
                 tQgQ = tQgQ_all[None, None, 0, curr_block_coord[2]]
                 if cutlass.const_expr(self.bias_product):
                     gSeed = cute.flat_divide(mQSeed, cute.select(self.bias_tiler, mode=[0, 2]))
-                    tSDsSD, tSDgSD_all = cute.nvgpu.cpasync.tma_partition(
-                        tma_atom_seed,
-                        0,
-                        cute.make_layout(1),
-                        cute.group_modes(sSeed, 0, 3),
-                        cute.group_modes(bias_thr_mma.partition_A(gSeed), 0, 3),
+                    tSDsSD, tSDgSD_all = tma_partition_tiles(
+                        tma_atom_seed, sSeed, bias_thr_mma.partition_A(gSeed), MMA_TILE_MODES
                     )
                     tSDgSD = tSDgSD_all[None, None, 0, curr_block_coord[2]]
                 gQSF = cute.local_tile(
                     mQSF, cute.select(self.qk_mma_tiler, mode=[0, 2]), (None, None, None)
                 )
-                tQsQSF, tQgQSF_all = cute.nvgpu.cpasync.tma_partition(
-                    tma_atom_q_sf,
-                    0,
-                    cute.make_layout(1),
-                    cute.group_modes(sQSF, 0, 3),
-                    cute.group_modes(qk_thr_mma.partition_A(gQSF), 0, 3),
+                tQsQSF, tQgQSF_all = tma_partition_tiles(
+                    tma_atom_q_sf, sQSF, qk_thr_mma.partition_A(gQSF), MMA_TILE_MODES
                 )
                 tQsQSF = cute.filter_zeros(tQsQSF)
                 tQgQSF_all = cute.filter_zeros(tQgQSF_all)
@@ -2366,11 +2358,7 @@ class BlackwellPlpAttentionForward:
                 for kv_coord in cutlass.range(1, kv_tiles, 1, unroll=1):
                     # The ring runs a few tiles ahead of the products: poll for a free slot
                     # with a short sleep instead of waking on every barrier event.
-                    slot_free = load_kv_producer.try_acquire()
-                    while not slot_free:
-                        cute.arch.inline_ptx(f"nanosleep.u32 {LOAD_POLL_NS};")
-                        slot_free = load_kv_producer.try_acquire()
-                    k_handle = load_kv_producer.acquire_and_advance(slot_free)
+                    k_handle = acquire_and_advance_busy_poll(load_kv_producer, LOAD_POLL_NS)
                     src_slot = self.key_tile_slot(first_kv + kv_coord, prime)
                     self.load_packed_slot(
                         kv_base,
@@ -2913,20 +2901,12 @@ class BlackwellPlpAttentionForward:
         atom_q, mQ4, atom_sf, mQSF = query_tail_atoms
         tile_shape = cute.select(self.qk_mma_tiler, mode=[0, 2])
         gQ = cute.flat_divide(mQ4, tile_shape)
-        sQ_tiles, gQ_tiles = cute.nvgpu.cpasync.tma_partition(
-            atom_q,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sQ, 0, 3),
-            cute.group_modes(qk_thr_mma.partition_A(gQ), 0, 3),
+        sQ_tiles, gQ_tiles = tma_partition_tiles(
+            atom_q, sQ, qk_thr_mma.partition_A(gQ), MMA_TILE_MODES
         )
         gSF = cute.local_tile(mQSF, tile_shape, (None, None, None))
-        sSF_tiles, gSF_tiles = cute.nvgpu.cpasync.tma_partition(
-            atom_sf,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sQSF, 0, 3),
-            cute.group_modes(qk_thr_mma.partition_A(gSF), 0, 3),
+        sSF_tiles, gSF_tiles = tma_partition_tiles(
+            atom_sf, sQSF, qk_thr_mma.partition_A(gSF), MMA_TILE_MODES
         )
         return (
             atom_q,
@@ -5067,13 +5047,7 @@ class BlackwellPlpAttentionForward:
             source = cute.make_tensor(pointer, layout)
             target_rows = o_tensor[None, None, warp_head]
             target = cute.local_tile(target_rows, (32, 64), (warp_row // 32, half))
-            source_part, target_part = cute.nvgpu.cpasync.tma_partition(
-                atom,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(source, 0, 2),
-                cute.group_modes(target, 0, 2),
-            )
+            source_part, target_part = tma_partition_tiles(atom, source, target, BOX_MODES)
             cute.copy(atom, source_part, target_part)
             cute.arch.cp_async_bulk_commit_group()
             # The next half reuses the same 4 KiB warp buffer.
@@ -5134,11 +5108,7 @@ class BlackwellPlpAttentionForward:
 
         # The correction warps wait here for the last PV product of the work tile: they
         # poll with a sleep instead of waking on every barrier event of the CTA.
-        oi_ready = mma_corr_consumer.try_wait()
-        while not oi_ready:
-            cute.arch.inline_ptx(f"nanosleep.u32 {EPILOG_POLL_NS};")
-            oi_ready = mma_corr_consumer.try_wait()
-        oi_handle = mma_corr_consumer.wait_and_advance(oi_ready)
+        oi_handle = wait_and_advance_busy_poll(mma_corr_consumer, EPILOG_POLL_NS)
         if cutlass.const_expr(self.bias_in_values):
             _tmem_acquire()
         if cutlass.const_expr(self.shared_s):
@@ -5456,21 +5426,11 @@ def _pack_gathered_kv(
             v_layout.outer,
         )
         k_gmem = cute.flat_divide(k_tensor, (TILE, 2 * TILE))
-        k_smem, k_gmem = cute.nvgpu.cpasync.tma_partition(
-            k_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(k_smem, 0, 3),
-            cute.group_modes(k_mma.get_slice(0).partition_B(k_gmem), 0, 3),
+        k_smem, k_gmem = tma_partition_tiles(
+            k_atom, k_smem, k_mma.get_slice(0).partition_B(k_gmem), MMA_TILE_MODES
         )
         v_gmem = cute.flat_divide(v_tensor, (VALUE_ROWS, TILE))
-        v_smem, v_gmem = cute.nvgpu.cpasync.tma_partition(
-            v_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(v_smem, 0, 3),
-            cute.group_modes(v_gmem, 0, 2),
-        )
+        v_smem, v_gmem = tma_partition_tiles(v_atom, v_smem, v_gmem, MMA_TILE_MODES, BOX_MODES)
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive_and_expect_tx(barrier, PACKED_KV_SLOT)
         cute.copy(k_atom, k_gmem[None, tile, 0, (head, batch)], k_smem, tma_bar_ptr=barrier)
