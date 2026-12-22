@@ -1426,6 +1426,23 @@ class ModelingV2ErgoMixedGlobalKV(ModelingV2ErgoBreakablePrefill):
     def _build_decoder(model_config: ModelConfig) -> _StagedCore:
         return _StagedCore(model_config, mixed_global=True)
 
+    def _build_dspark(self, model_config: ModelConfig, spec_config) -> None:
+        super()._build_dspark(model_config, spec_config)
+        mapping = model_config.mapping
+        if (
+            model_config.max_batch_size == 1
+            and mapping.tp_size == 16
+            and not mapping.enable_attention_dp
+            and spec_config.max_draft_len == 8
+        ):
+            if spec_config.enable_penalty:
+                self.spec_worker.enable_fused_logit_edits()
+            if (
+                spec_config.use_rejection_sampling
+                and spec_config.rejection_sample_method == "block"
+            ):
+                self.spec_worker.enable_fused_block_verify()
+
 
 class ModelingV2ErgoMxfp4Sm103Paged(ModelingV2ErgoMxfp4Sm103Default):
     """Worker with native BF16 sliding/draft pools and unit-scale paged E4M3 global KV."""

@@ -108,6 +108,20 @@ def _is_distribution(probs: torch.Tensor, keepdim: bool = False) -> torch.Tensor
     return (low >= 0) & (high <= 1)
 
 
+def _draft_log_ratios(
+    draft_tokens: torch.Tensor, draft_probs: torch.Tensor, target_probs: torch.Tensor
+) -> torch.Tensor:
+    num_drafts = draft_tokens.shape[1]
+    vocab_size = target_probs.shape[-1]
+    tokens = draft_tokens.long().clamp(0, vocab_size - 1).unsqueeze(-1)
+    p_x = target_probs[:, :num_drafts].gather(-1, tokens).squeeze(-1).float()
+    q_x = draft_probs.gather(-1, tokens).squeeze(-1).float()
+    # A draft its own proposal gives no mass to was not drawn from it; such a
+    # draft (and a non-finite ratio) must never be accepted.
+    log_ratio = torch.where(q_x > 0, p_x.log() - q_x.log(), torch.full_like(q_x, float("-inf")))
+    return torch.nan_to_num(log_ratio, nan=float("-inf"))
+
+
 def block_acceptance_thresholds(
     draft_tokens: torch.Tensor, draft_probs: torch.Tensor, target_probs: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -123,15 +137,7 @@ def block_acceptance_thresholds(
         and ``h[:, j] = h_j`` in the notation of the module docstring.
     """
     num_drafts = draft_tokens.shape[1]
-    vocab_size = target_probs.shape[-1]
-    tokens = draft_tokens.long().clamp(0, vocab_size - 1).unsqueeze(-1)
-    p_x = target_probs[:, :num_drafts].gather(-1, tokens).squeeze(-1).float()
-    q_x = draft_probs.gather(-1, tokens).squeeze(-1).float()
-    # A draft its own proposal gives no mass to was not drawn from it; such a
-    # draft (and a non-finite ratio) must never be accepted.
-    log_ratio = torch.where(q_x > 0, p_x.log() - q_x.log(), torch.full_like(q_x, float("-inf")))
-    log_ratio = torch.nan_to_num(log_ratio, nan=float("-inf"))
-
+    log_ratio = _draft_log_ratios(draft_tokens, draft_probs, target_probs)
     log_w = torch.empty_like(log_ratio)
     running = torch.zeros_like(log_ratio[:, 0])
     for j in range(num_drafts):

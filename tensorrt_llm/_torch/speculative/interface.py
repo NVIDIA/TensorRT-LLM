@@ -3601,6 +3601,14 @@ class SpecWorkerBase(nn.Module, ABC):
         if edit_state is not None:
             logit_edits.apply_bad_words(edited, edit_state, row_slots,
                                         intra_tokens, intra_valid)
+        return self._shift_edited_logits(edited, edit_state, row_slots)
+
+    @staticmethod
+    def _shift_edited_logits(
+        edited: torch.Tensor,
+        edit_state: Optional[logit_edits.LogitEditState],
+        row_slots: torch.Tensor,
+    ) -> torch.Tensor:
         # The samplers divide by the temperature before normalizing. Below 1, that
         # overflows a logit near float32 max to inf, and the softmax turns NaN. So rows
         # sampled below 1, greedy ones included, are shifted by their maximum. The shift
@@ -4541,19 +4549,10 @@ class SpecWorkerBase(nn.Module, ABC):
                 return False
         return True
 
-    def _block_verify(
-            self, spec_metadata: SpecMetadata, draft_tokens: torch.Tensor,
-            draft_probs: torch.Tensor, target_probs: torch.Tensor,
-            seed: torch.Tensor,
-            offset: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Block verification of the gen subset (``rejection_sampling_one_model`` contract).
-
-        The acceptance uniforms (``counter_uniforms``) and the emitted token
-        (seeded sampler on the residual) are both keyed by the request's
-        acceptance-slot RNG state, identical on every rank.
-        """
-        num_drafts = draft_tokens.shape[1]
-        uniforms = counter_uniforms(seed, offset, num_drafts)
+    def _block_emission_sampler(
+            self, spec_metadata: SpecMetadata, seed: torch.Tensor,
+            offset: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Sample the residual using the request's acceptance-slot RNG state."""
 
         def sample_emitted(weights: torch.Tensor) -> torch.Tensor:
             mode = spec_metadata.advanced_sampling_mode
@@ -4568,6 +4567,24 @@ class SpecWorkerBase(nn.Module, ABC):
                                             seed=seed,
                                             offset=offset)
 
+        return sample_emitted
+
+    def _block_verify(
+            self, spec_metadata: SpecMetadata, draft_tokens: torch.Tensor,
+            draft_probs: torch.Tensor, target_probs: torch.Tensor,
+            seed: torch.Tensor,
+            offset: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Block verification of the gen subset (``rejection_sampling_one_model`` contract).
+
+        The acceptance uniforms (``counter_uniforms``) and the emitted token
+        (seeded sampler on the residual) are both keyed by the request's
+        acceptance-slot RNG state, identical on every rank.
+        """
+        num_drafts = draft_tokens.shape[1]
+        uniforms = counter_uniforms(seed, offset, num_drafts)
+
+        sample_emitted = self._block_emission_sampler(spec_metadata, seed,
+                                                      offset)
         return block_verify(draft_tokens,
                             draft_probs,
                             target_probs,

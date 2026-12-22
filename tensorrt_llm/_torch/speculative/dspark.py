@@ -56,7 +56,9 @@ from .vocab_parallel import markov_sampled_chain, tp_pair_exchange
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DSparkDecodingConfig
     from ..pyexecutor.llm_request import LlmRequest
+    from ..pyexecutor.sampler.penalties import PenaltyState
     from .group_sharded_sampling import GroupShardedVerify
+    from .logit_edits import LogitEditState
     from .sharded_sampling import VocabShardedSampler
 
 # Verify rows per rank up to which a group shares the LM head; the replicated head wins above it.
@@ -2429,6 +2431,57 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     :class:`DSv4DSparkWorker`.
     """
 
+    _single_request_edit: (
+        Callable[
+            [
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                "PenaltyState | None",
+                "LogitEditState | None",
+            ],
+            torch.Tensor | None,
+        ]
+        | None
+    ) = None
+
+    def enable_fused_logit_edits(self) -> None:
+        """Bind the linear verification editor for this worker at load."""
+        from .fused_logit_edits import edit_single_request
+
+        self._single_request_edit = edit_single_request
+
+    def _edit_target_logits(
+        self,
+        logits: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        num_contexts: int,
+        batch_size: int,
+        spec_metadata: SpecMetadata,
+    ) -> torch.Tensor:
+        edit = self._single_request_edit
+        if (
+            edit is not None
+            and num_contexts == 0
+            and batch_size == 1
+            and logits.is_cuda
+            and draft_tokens.shape == (1, 8)
+            and isinstance(spec_metadata, SpecMetadata)
+            and spec_metadata.enable_penalty
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and spec_metadata.batch_slot_ids is not None
+        ):
+            slots = spec_metadata.batch_slot_ids
+            state = spec_metadata.logit_edit_state
+            edited = edit(logits, draft_tokens, slots, spec_metadata.penalty_state, state)
+            if edited is not None:
+                return self._shift_edited_logits(edited, state, slots[:1])
+        return super()._edit_target_logits(
+            logits, draft_tokens, num_contexts, batch_size, spec_metadata
+        )
+
     # Whether this worker draws sampled drafts through an installed ancestral block or glue
     # override (enable_ancestral_override); off unless the model opts in.
     _ancestral_override_enabled = False
@@ -2838,6 +2891,52 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         if not getattr(draft_model, "has_markov_head", False):
             return gen_logits
         return self._apply_dspark_markov_bias(draft_model, gen_logits, inputs["first_prev_tokens"])
+
+    _single_block_verify: (
+        Callable[
+            [
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                Callable[[torch.Tensor], torch.Tensor],
+            ],
+            tuple[torch.Tensor, torch.Tensor] | None,
+        ]
+        | None
+    ) = None
+
+    def enable_fused_block_verify(self) -> None:
+        """Bind the verifier for single-request linear decode blocks at load."""
+        from .linear_block_verify import verify_single_block
+
+        self._single_block_verify = verify_single_block
+
+    def _block_verify(
+        self,
+        spec_metadata: SpecMetadata,
+        draft_tokens: torch.Tensor,
+        draft_probs: torch.Tensor,
+        target_probs: torch.Tensor,
+        seed: torch.Tensor,
+        offset: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        verify = self._single_block_verify
+        if (
+            verify is not None
+            and spec_metadata.advanced_sampling_mode.is_fused
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+        ):
+            sample_emitted = self._block_emission_sampler(spec_metadata, seed, offset)
+            result = verify(draft_tokens, draft_probs, target_probs, seed, offset, sample_emitted)
+            if result is not None:
+                return result
+        return super()._block_verify(
+            spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset
+        )
 
     def _apply_dspark_markov_bias(
         self,

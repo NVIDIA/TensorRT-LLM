@@ -1,0 +1,179 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Verify a single linear draft block. The caller retains the emitted-token sampler."""
+
+from collections.abc import Callable
+
+import torch
+import triton
+import triton.language as tl
+
+from .block_verification import _draft_log_ratios
+
+
+@triton.jit
+def _mix_u32(x):
+    # Unsigned arithmetic wraps after each product, including the high-bit multiplier.
+    x = (x ^ (x >> 16)) * tl.full((), 0x7FEB352D, tl.uint32)
+    x = (x ^ (x >> 15)) * tl.full((), 0x846CA68B, tl.uint32)
+    return x ^ (x >> 16)
+
+
+@triton.jit
+def _prefix_draws(log_ratios, seed_ptr, offset_ptr, log_weights, uniforms):
+    j = tl.arange(0, 8)
+    seed = tl.load(seed_ptr)
+    offset = tl.load(offset_ptr)
+    key = _mix_u32(seed.to(tl.uint32) ^ tl.full((), 0x5BD1E995, tl.uint32))
+    key = _mix_u32(key ^ (seed >> 32).to(tl.uint32))
+    key = _mix_u32(key ^ offset.to(tl.uint32))
+    key = _mix_u32(key ^ (offset >> 32).to(tl.uint32))
+    bits = _mix_u32(_mix_u32(key ^ j.to(tl.uint32)))
+    tl.store(uniforms + j, (bits.to(tl.float64) + 0.5) * 2.3283064365386963e-10)
+
+    running = tl.full((), 0.0, tl.float32)
+    for pos in tl.static_range(8):
+        total = running + tl.load(log_ratios + pos)
+        running = tl.where(total > 0.0, 0.0, total)
+        tl.store(log_weights + pos, running)
+
+
+@triton.jit
+def _residuals(target, draft, weights, rows, invalid, vocab: tl.constexpr, tile: tl.constexpr):
+    row = tl.program_id(1)
+    block = tl.program_id(0)
+    col = block * tile + tl.arange(0, tile)
+    idx = row * vocab + col
+    p = tl.load(target + idx, mask=col < vocab, other=0.0)
+    q = tl.load(draft + idx, mask=col < vocab, other=0.0)
+    prev = tl.load(weights + row - 1, mask=row > 0, other=1.0)
+    # The product rounds to FP32 before the subtraction. Keep NaNs through the clamp.
+    r = prev * p - q
+    tl.store(rows + idx, tl.where(r < 0.0, 0.0, r), mask=col < vocab)
+    bad = (q < 0.0) | (q > 1.0) | (q != q)
+    tl.store(invalid + row * tl.num_programs(0) + block, tl.max(bad.to(tl.int32), 0))
+
+
+@triton.jit
+def _select(
+    mass, invalid, weights, uniforms, count, use_residual, thresholds, splits: tl.constexpr
+):
+    j = tl.arange(0, 8)
+    cols = tl.arange(0, splits)
+    bad = tl.max(tl.load(invalid + j[:, None] * splits + cols[None, :]), 1)
+    w = tl.load(weights + j)
+    # Each preceding threshold uses this row's validity. The last threshold is w[-1].
+    next_row = (j + 1) % 8
+    valid = tl.gather(bad, next_row, axis=0) == 0
+    m = tl.load(mass + next_row)
+    denom = (m + 1.0) - w
+    take = valid & (denom > 0.0)
+    quotient = tl.div_rn(m, tl.where(take, denom, 1.0))
+    h = tl.where(take, quotient, (valid & (denom == 0.0)).to(tl.float32))
+    h = tl.where(j == 7, w, h)
+    tl.store(thresholds + j, h)
+    length = tl.max(tl.where(tl.load(uniforms + j) <= h.to(tl.float64), j + 1, 0), 0)
+    keep = (j == length) & (bad == 0) & (tl.load(mass + j) > 0.0)
+    tl.store(count, length + 1)
+    tl.store(use_residual, tl.max(keep.to(tl.int32), 0))
+
+
+@triton.jit
+def _emission(target, rows, count, use_residual, out, vocab: tl.constexpr, tile: tl.constexpr):
+    row = tl.load(count) - 1
+    take = tl.load(use_residual) != 0
+    col = tl.program_id(0) * tile + tl.arange(0, tile)
+    # The bonus slot has no proposal row.
+    idx = row * vocab + col
+    src = tl.where(take, rows, target)
+    tl.store(out + col, tl.load(src + idx, mask=col < vocab, other=0.0), mask=col < vocab)
+
+
+@triton.jit
+def _place(tokens, emitted, count, accepted, vocab: tl.constexpr):
+    i = tl.arange(0, 16)
+    length = tl.load(count) - 1
+    token = tl.minimum(tl.maximum(tl.load(emitted).to(tl.int64), 0), vocab - 1).to(tl.int32)
+    prefix = tl.load(tokens + i, mask=i < 8, other=-1)
+    out = tl.where(i < length, prefix, tl.where(i == length, token, -1))
+    tl.store(accepted + i, out, mask=i < 9)
+
+
+def _prepare(
+    tokens: torch.Tensor,
+    draft: torch.Tensor,
+    target: torch.Tensor,
+    seed: torch.Tensor,
+    offset: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    vocab = target.shape[-1]
+    tile = 1024
+    splits = triton.cdiv(vocab, tile)
+    options = dict(enable_fp_fusion=False, enable_reflect_ftz=False)
+    ratios = _draft_log_ratios(tokens, draft, target)
+    log_w = torch.empty_like(ratios)
+    uniforms = ratios.new_empty((1, 8), dtype=torch.float64)
+    _prefix_draws[(1,)](ratios, seed, offset, log_w, uniforms, num_warps=1, **options)
+    w = log_w.exp()
+    rows = target.new_empty((8, 1, vocab))
+    invalid = target.new_empty((8, splits), dtype=torch.int32)
+    _residuals[(splits, 8)](target, draft, w, rows, invalid, vocab, tile, **options)
+    # Each [1,V] reduction must use ATen's original sum order near an acceptance boundary.
+    mass = torch.cat([r.sum(-1) for r in rows.unbind(0)])
+    count = tokens.new_empty((1,))
+    take = tokens.new_empty((1,))
+    thresholds = torch.empty_like(w)
+    _select[(1,)](mass, invalid, w, uniforms, count, take, thresholds, splits, **options)
+    emission = target.new_empty((1, vocab))
+    _emission[(splits,)](target, rows, count, take, emission, vocab, tile)
+    return count, emission, log_w, thresholds, uniforms
+
+
+def verify_single_block(
+    tokens: torch.Tensor,
+    draft: torch.Tensor,
+    target: torch.Tensor,
+    seed: torch.Tensor,
+    offset: torch.Tensor,
+    sample_emitted: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return tokens and counts for one eight-token block or decline unsupported layouts."""
+    if (
+        not target.is_cuda
+        or target.ndim != 3
+        or target.shape[:2] != (1, 9)
+        or target.dtype != torch.float32
+        or not target.is_contiguous()
+    ):
+        return None
+    vocab = target.shape[-1]
+    # Each position uses a full set of tiles for the validity reduction.
+    if not 1024 <= vocab <= 262144 or vocab & (vocab - 1):
+        return None
+    for tensor, shape, dtype in (
+        (tokens, (1, 8), torch.int32),
+        (draft, (1, 8, vocab), torch.float32),
+        (seed, (1,), torch.int64),
+        (offset, (1,), torch.int64),
+    ):
+        if tensor.shape != shape or tensor.device != target.device or tensor.dtype != dtype:
+            return None
+        if not tensor.is_contiguous():
+            return None
+    count, emission, _, _, _ = _prepare(tokens, draft, target, seed, offset)
+    emitted = sample_emitted(emission)
+    accepted = tokens.new_empty((1, 9))
+    _place[(1,)](tokens, emitted, count, accepted, target.shape[-1], num_warps=1)
+    return accepted, count
