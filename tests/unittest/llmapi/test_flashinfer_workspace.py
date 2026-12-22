@@ -39,6 +39,7 @@ _AMBIENT_FLASHINFER_ENV_VARS = (
     _FLASHINFER_ISOLATION_ENV,
     _FLASHINFER_MANAGED_ENV,
     "TRTLLM_CACHE_DIR",
+    "TRTLLM_KERNEL_CACHE_DIR",
 )
 pytestmark = pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
 

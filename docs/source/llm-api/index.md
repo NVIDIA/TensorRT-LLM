@@ -373,6 +373,66 @@ and GPU, even when that value was set explicitly. Other explicit values are
 preserved. Set `TRTLLM_DEEP_GEMM_CACHE_PER_PROCESS=0` to preserve and share the
 unified path.
 
+### Reusable Kernel Cache
+
+Set `TRTLLM_KERNEL_CACHE_DIR` before importing TensorRT-LLM to keep the JIT
+kernels that TensorRT-LLM processes build in one directory, which later
+processes, including those of other TensorRT-LLM versions, reuse. It holds only
+the caches whose keys cover what a kernel was built from:
+
+| Environment variable | Path under `TRTLLM_KERNEL_CACHE_DIR` |
+|----------------------|--------------------------------------|
+| `TRTLLM_CUTE_DSL_CACHE_DIR` | `trtllm_cute_dsl` |
+| `TRITON_CACHE_DIR` | `triton` |
+| `TORCHINDUCTOR_CACHE_DIR` | `inductor` |
+| `FLASHINFER_WORKSPACE_BASE` | `flashinfer`, and `flashinfer/rank-N` in `trtllm-llmapi-launch` ranks and MPI workers |
+| `CUDA_CACHE_PATH` | `cuda` |
+| `TRTLLM_GEN_JIT_CACHE_DIR` | `trtllm_gen/<digest>` |
+| `DG_JIT_CACHE_DIR` | `deep_gemm/<digest>` |
+
+The keys of the TRTLLM-Gen and DeepGEMM caches do not cover all of their
+headers, so `<digest>` names the headers of the installed wheel, from the
+SHA-256 values in its `RECORD`. Without a `RECORD`, as after a source or
+editable install, these two caches are left out. An individually configured
+variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
+caches, such as the AutoTuner's, whose results apply only to the setup that
+tuned them.
+
+The `tensorrt_llm.kernel_cache` commands share the directory between jobs
+through a store directory:
+
+```bash
+python3 -m tensorrt_llm.kernel_cache load --store /path/to/store --dir /tmp/kernel_cache
+export TRTLLM_KERNEL_CACHE_DIR=/tmp/kernel_cache
+# ... run TensorRT-LLM ...
+python3 -m tensorrt_llm.kernel_cache store --store /path/to/store --dir /tmp/kernel_cache \
+    --name 42-my-run --scope my-job --node-index 0
+```
+
+The store keeps one pool of kernels for all the jobs that use it, whatever they
+run and on whichever node, as the units that one build makes, such as a Triton
+kernel's directory. `load` copies every unit that suits the node, checking the
+SHA-256 of each file, and prints `warm:<name>`, where `<name>` is the newest run
+that added units; with none, it leaves the directory empty and prints `cold`.
+`store` adds the units that the pool lacks, each file once by its SHA-256, and
+lists which units of the pool the job read, apart from the records that `load`
+reads; it removes nothing. Run `store` once every process that uses the directory
+has exited, since a process that still runs can leave a file half written.
+`prune` removes the units that no job added or read
+in the last 10 days (`--keep-days`), for every GPU and library version, at most
+once an hour. Nothing else removes units, so run `prune` from a job of its own,
+such as one after each run of the jobs that store. Units are kept apart by GPU
+architecture and Python ABI, and each cache's units also by what its own keys
+leave out: the CUDA version, the GPU driver for the CUDA cache, and the versions
+of the JIT libraries that build them (PyTorch, Triton, FlashInfer, TVM FFI and
+the CuTe DSL). `quarantine --name <run>` keeps later loads from using the units
+that the jobs of a run added, for instance after a failure that they may have
+caused. Give every job the same `--dir`, since some caches record absolute
+paths. The pool contains executable GPU code: `load` refuses files that another
+user owns or can write to, and only trusted users may write to the store.
+`python3 -I <path of tensorrt_llm/kernel_cache.py>` runs the same commands
+without importing TensorRT-LLM.
+
 ### Launcher process ownership
 
 The rank-0 `trtllm-llmapi-launch` shell starts a small Python guard for the MPI
@@ -490,7 +550,9 @@ process-unique temporary workspace that is removed, artifacts included, when
 the process exits.
 
 An explicitly configured `FLASHINFER_WORKSPACE_BASE` takes precedence in both
-launch modes, while setting `TRTLLM_CACHE_DIR` does not. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
+launch modes, while setting `TRTLLM_KERNEL_CACHE_DIR` or `TRTLLM_CACHE_DIR` does
+not: the slots are then under its `flashinfer` directory, that of
+`TRTLLM_KERNEL_CACHE_DIR` first. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
 unchanged to every rank and is the way to share downloaded artifacts between
 ranks; populate it before the multi-rank launch, either by installing the
 `flashinfer-cubin` package matching `flashinfer-python` or with a single-rank

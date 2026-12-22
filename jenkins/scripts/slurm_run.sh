@@ -114,6 +114,11 @@ env | sort | sed -E 's/^([^=]*(TOKEN|SECRET|PASSWORD|CREDENTIALS)[^=]*)=.*/\1=<r
 
 echo "Full Command: $pytestCommand"
 
+# JIT kernels that earlier runs added to the store, which slurm_install.sh loaded (a no-op unless
+# the launch script names a store).
+source "$llmSrcNode/jenkins/scripts/slurm_kernel_cache.sh"
+kernel_cache_init
+
 # For single-node test runs or disaggregated benchmark/server runs, clear all
 # environment variables related to Slurm and MPI. This prevents test processes
 # (e.g., pytest) from incorrectly initializing MPI when running under a
@@ -188,6 +193,7 @@ slurm_wait_all_ranks
 if [ "$_sync_ntasks" -gt 1 ]; then
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
 fi
+kernel_cache_export
 
 # The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
 # size available to the CBTS coordinator without exposing MPI runtime state.
@@ -233,6 +239,7 @@ if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
         --drain-spool "$jobWorkspace" || true
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"post_pytest_drain\",\"start_ms\":${_drain_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"pytest_exit_code\":${pytest_exit_code}}}"
 fi
+kernel_cache_finish "$pytest_exit_code"
 
 # Only single-task pytest failures are eligible for a TOT waive check. The refresh
 # also verifies report completeness; this file carries the compute-node GPU SM.
