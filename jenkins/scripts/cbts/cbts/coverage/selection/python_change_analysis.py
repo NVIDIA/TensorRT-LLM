@@ -2196,12 +2196,14 @@ def analyze_python_changes(
                 new_import_bindings.update(added_locals - old_bound_names)
                 handled_import_from_delta = True
             continue
-        if isinstance(node, ast.ImportFrom) and (
-            old_module_nodes is not None or line in deleted_lines
-        ):
-            replacement = _import_from_replacement(
-                node, deleted_lines.get(line, []), old_module_nodes
-            )
+        if isinstance(node, ast.ImportFrom):
+            # Each statement is visited once. Deletions can anchor on any of its lines.
+            deleted = [
+                text
+                for anchor in range(node.lineno, (node.end_lineno or node.lineno) + 1)
+                for text in deleted_lines.get(anchor, [])
+            ]
+            replacement = _import_from_replacement(node, deleted, old_module_nodes)
             if replacement is None:
                 return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
             changed_locals, old_targets, new_targets, added_locals = replacement
