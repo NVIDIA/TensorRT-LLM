@@ -2381,8 +2381,8 @@ def test_trtllm_gen_moe_dummy_topk_bias_does_not_collapse_experts(
 
 def test_trtllm_gen_moe_auto_distribution_switches_at_load_threshold(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """Default `auto` dummy distribution uses balanced round-robin in
-    [16, 512] tokens/expert and deterministic random routing outside it."""
+    """Default `auto` uses balanced round-robin in [16, 512] tokens/expert for
+    ungrouped routing (>= 16 for grouped precomputed top-k) and random outside."""
     from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
         FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
@@ -2642,6 +2642,44 @@ def test_trtllm_gen_moe_nearest_pow2_bucket_mapping_and_guards() -> None:
     assert [split_rule(x) for x in (180, 192, 200, 201, 250, 256, 384)
             ] == [192, 192, 192, 201, 201, 256, 384]
 
+    # Every mapped bucket must be present in gen_tuning_buckets across runners
+    # and modes, including non-power-of-2 max_profile_bucket bounds.
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        _get_moe_num_tokens_buckets, _map_moe_num_tokens_to_bucket)
+    sample_counts = (0, 1, 7, 8, 15, 64, 128, 156, 157, 192, 200, 201, 256, 384,
+                     512, 768, 1024, 1536, 2048, 3072, 4096, 5500, 6144, 8192,
+                     16384, 32768, 65536)
+    for cls in runners:
+        for ep_size in (1, 4):
+            for use_dp in (False, True):
+                for tune_max in (8192, 32768):
+                    spec = cls.get_dynamic_tensor_specs(
+                        ep_size=ep_size,
+                        tune_max_num_tokens=tune_max,
+                        use_dp=use_dp)[0]
+                    buckets = set(spec.gen_tuning_buckets)
+                    for x in sample_counts:
+                        assert spec.map_to_tuning_buckets(x) in buckets, (
+                            cls.__name__, ep_size, use_dp, tune_max, x)
+    fp4_spec = FP4BlockScaleMoERunner.get_dynamic_tensor_specs(
+        ep_size=1,
+        tune_max_num_tokens=32768,
+        use_dp=False,
+        decode_tuning=True,
+        split_rows=(200, ))[0]
+    fp4_buckets = set(fp4_spec.gen_tuning_buckets)
+    for x in sample_counts:
+        assert fp4_spec.map_to_tuning_buckets(x) in fp4_buckets, x
+    buckets_6144 = set(_get_moe_num_tokens_buckets(6144))
+    assert 6144 in buckets_6144
+    for x in (128, 157, 192, 4096, 5017, 6143, 6144):
+        assert _map_moe_num_tokens_to_bucket(
+            x,
+            ep_size=1,
+            use_dp=False,
+            tune_max_num_tokens=6144,
+            max_profile_bucket=6144) in buckets_6144, x
+
 
 def test_trtllm_gen_moe_dummy_routing_logits_replaces_constraint_resized_buckets(
 ) -> None:
@@ -2852,8 +2890,8 @@ def test_trtllm_gen_moe_auto_dummy_routing_logits_balances_ep_shards(
                                    rtol=0,
                                    atol=0)
 
-    for dist, expected_tag in (("auto", "auto_v2"), ("balanced", "balanced"),
-                               ("random", "random")):
+    for dist, expected_tag in (("auto", "auto_v2"), ("balanced", "balanced_v2"),
+                               ("random", "random_v2")):
         monkeypatch.setattr(trtllm_gen_custom_ops,
                             "_dummy_distribution",
                             lambda d=dist: d)
@@ -3010,12 +3048,16 @@ def test_trtllm_gen_moe_tactics_file_keeps_routing_configurations_apart(
 
 
 @_needs_trtllm_gen_moe
-def test_trtllm_gen_moe_auto_routing_key_retunes_stale_pre_fix_cache(
+def test_trtllm_gen_moe_routing_key_version_retunes_unversioned_cache(
         tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A saved cache populated with pre-fix 'auto' keys does not bypass
-    retuning under the updated auto policy."""
+    """An unversioned cache entry misses under the versioned routing key,
+    retunes, writes the versioned tag, and hits on reload."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+
     tuner = AutoTuner.get()
     path = str(tmp_path / "tactics_upgrade.json")
+    version = getattr(trtllm_gen_custom_ops, "_ROUTING_KEY_VERSION", "v2")
+    versioned_tag = f"'auto_{version}'"
 
     try:
         assert _profile_fp8_block_scale_moe_cache(tuner,
@@ -3023,21 +3065,17 @@ def test_trtllm_gen_moe_auto_routing_key_retunes_stale_pre_fix_cache(
                                                   monkeypatch,
                                                   distribution="auto") > 0
 
-        # Rewrite the cache file to simulate a pre-fix saved cache keyed on 'auto'.
         raw = pathlib.Path(path).read_text(encoding="utf-8")
-        stale_raw = raw.replace("'auto_v2'", "'auto'")
-        assert "'auto_v2'" not in stale_raw
-        pathlib.Path(path).write_text(stale_raw, encoding="utf-8")
+        pathlib.Path(path).write_text(raw.replace(versioned_tag, "'auto'"),
+                                      encoding="utf-8")
 
-        # Loading the stale 'auto' cache must miss and retune (before this fix,
-        # main hits the stale cache with 0 profiled configs and fails here).
         assert _profile_fp8_block_scale_moe_cache(tuner,
                                                   path,
                                                   monkeypatch,
                                                   distribution="auto") > 0
-        assert "'auto_v2'" in pathlib.Path(path).read_text(encoding="utf-8")
+        assert versioned_tag in raw
+        assert versioned_tag in pathlib.Path(path).read_text(encoding="utf-8")
 
-        # Subsequent run with the updated cache hits cleanly without retuning.
         assert _profile_fp8_block_scale_moe_cache(tuner,
                                                   path,
                                                   monkeypatch,

@@ -56,13 +56,13 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #   experts, so only ~1/ep_size of slots hit local experts. m_local per
 #   local expert = `num_tokens * top_k / num_experts`.
 #
-#   auto (default) — uses deterministic balanced round-robin routing in the
-#   intermediate tile-boundary regime (16 <= m_local <= 512 for ungrouped
-#   precomputed top-k and ungrouped routing_logits; m_local >= 16 for grouped
-#   precomputed top-k) so single-draw binomial outliers do not flip tile
-#   boundaries (32/64/128/256) or skew EP shards. Uses deterministic
-#   per-bucket random routing below 16 tokens/expert, above 512 tokens/expert
-#   for ungrouped routing, and for grouped routing_logits.
+#   auto (default) — selects round-robin or seeded random routing by load.
+#   For ungrouped routing, auto uses balanced round-robin in [16, 512]
+#   tokens/expert on both precomputed top-k and routing_logits paths.
+#   Outside [16, 512], ungrouped auto uses seeded random routing.
+#   For grouped routing, auto uses balanced round-robin at >= 16 tokens/expert
+#   on precomputed top-k and seeded random routing on routing_logits.
+#   Explicit balanced shapes precomputed top-k only; routing_logits stays random.
 #
 # The same `use_dp` flag also drives `_map_moe_num_tokens_to_bucket` in each
 # runner's `get_dynamic_tensor_specs`. The autotuner sees `x` = the kernel
@@ -79,18 +79,19 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #   3. For FP4 block-scale with decode_tuning: keep counts below 8, round
 #      counts up to 128 down to a multiple of 8.
 #   4. Otherwise map into the half-octave ladder above 128 (powers of 2 plus
-#      1.5 * 2^k midpoints: 192, 384, 768, 1536, 3072, 6144): floor for <= 128
-#      (and for pure-EP use_dp=False with ep_size > 1, where C++
-#      computeSelectedTileN scales by local_num_experts), or nearest ladder
-#      bucket (geometric midpoint) above 128 when no `split_rows` cutoff lies
-#      inside [a, c). Finally apply any ascending `split_rows` boundaries
-#      (`b <= r < deflated -> r + 1`) so rows above a native-kernel row cutoff
-#      are tuned separately on cubins.
+#      1.5 * 2^k midpoints: 192, 384, 768, 1536, 3072, 6144).
+#      Floor counts <= 128 and pure-EP counts (use_dp=False, ep_size > 1).
+#      Above 128, pick the nearest ladder bucket by geometric midpoint when no
+#      `split_rows` cutoff lies inside [a, c).
+#      Apply ascending `split_rows` cutoffs (`b <= r < deflated -> r + 1`) so
+#      rows past a native cutoff tune separately.
 _AUTO = "auto"
-_AUTO_ROUTING_KEY = "auto_v2"
+_ROUTING_KEY_VERSION = "v2"
 _BALANCED = "balanced"
 _RANDOM = "random"
 _AUTO_BALANCED_MIN_TOKENS_PER_EXPERT = 16
+# Shared heuristic: 2x the largest supported tile width (256 on FP4/MxE4m3;
+# FP8/BF16 cap at 128, other runners at 64).
 _AUTO_BALANCED_MAX_TOKENS_PER_EXPERT = 512
 
 
@@ -107,7 +108,7 @@ def _get_moe_num_tokens_buckets(
     pow2 = list(get_last_power_of_2_num_tokens_buckets(max_profile_bucket))
     midpoints = [
         b + b // 2 for b in pow2
-        if b >= 128 and (b + b // 2) < max_profile_bucket
+        if b >= 128 and (b + b // 2) <= max_profile_bucket
     ]
     return tuple(sorted(set(pow2) | set(midpoints)))
 
@@ -162,8 +163,9 @@ def _routing_key(num_experts: int, use_dp: bool, routing_method_type: int,
     # where the op's own calls get its int value.
     groups = tuple(None if group is None else int(group)
                    for group in (n_group, topk_group))
-    dist = _dummy_distribution()
-    dist_key = _AUTO_ROUTING_KEY if dist == _AUTO else dist
+    # Bump _ROUTING_KEY_VERSION whenever the bucket ladder or a dummy generator
+    # changes so caches saved under an earlier policy miss and retune.
+    dist_key = f"{_dummy_distribution()}_{_ROUTING_KEY_VERSION}"
     return (int(num_experts), bool(use_dp), int(routing_method_type), *groups,
             dist_key)
 
@@ -301,6 +303,8 @@ def prepare_dummy_topk_and_hook(
         slots = num_tokens * k_fill
         if slots < _AUTO_BALANCED_MIN_TOKENS_PER_EXPERT * n_target:
             return False
+        # Keep grouped precomputed routing balanced above 512; ungrouped
+        # prefill above 512 returns to seeded random routing.
         if (not is_grouped_routing
                 and slots > _AUTO_BALANCED_MAX_TOKENS_PER_EXPERT * n_target):
             return False
@@ -363,7 +367,8 @@ def prepare_dummy_topk_and_hook(
             k_fill = min(top_k, n_target)
             if _auto_uses_balanced(num_tokens, n_target, k_fill):
                 return make_balanced_dummy_topk(num_tokens, device)
-        # Random regime (explicit `random`, or `auto` outside [16, 512]):
+        # Random regime (explicit `random`, `auto` at m_local < 16, or
+        # ungrouped `auto` at m_local > 512):
         # `is_local` decides whether the dummy topk targets only local experts
         # (DEP) or spans all experts (pure EP). The local path bypasses
         # `routing_method.apply` and does a plain `torch.topk` on per-rank
@@ -440,8 +445,9 @@ def prepare_dummy_topk_and_hook(
                                                     top_k, device)
             gen = torch.Generator(device=device)
             gen.manual_seed(num_tokens)
-            # Base logits in [-6, -4] and selected logits in [4, 6] avoid ties
-            # and saturate sigmoid cleanly without overflowing fp16/bf16.
+            # Place every selected logit in [4, 6] above every base logit in
+            # [-6, -4]; this leaves a ~0.96 sigmoid margin over
+            # e_score_correction_bias without overflowing fp16/bf16.
             logits = (torch.rand(num_tokens,
                                  num_experts,
                                  dtype=dtype,
