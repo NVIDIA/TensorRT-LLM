@@ -311,6 +311,8 @@ class mHC(nn.Module):
         # writes must be complete before the next launch.
         torch.cuda.current_stream().synchronize()
 
+    # A later weight reload must be able to update this storage outside inference mode.
+    @torch.inference_mode(False)
     @torch.no_grad()
     def _build_tc_state(self) -> bool:
         """Build the tcgen05 coefficient kernel's weight and counters; False where it cannot run."""
@@ -714,6 +716,20 @@ class mHC(nn.Module):
             and v2.MhcCoefficientTcV2Kernel.supports(self.hidden_size)
         )
 
+    def _tc_launcher(self, num_tokens: int, capturing: bool) -> Optional[Callable]:
+        """Prefer V2 where eligible. During capture, select only a compiled kernel."""
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+        from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+        if self._use_tc_v2(num_tokens) and (
+            not capturing
+            or tc.compiled(self.hidden_size, self.sinkhorn_iters, v2.MhcCoefficientTcV2Kernel)
+        ):
+            return v2.mhc_coefficients_tc_v2
+        if not capturing or tc.compiled(self.hidden_size, self.sinkhorn_iters):
+            return tc.mhc_coefficients_tc
+        return None
+
     def tune_split_coefficients(self, max_tokens: int) -> None:
         """Profile grid caps if the largest decode graph (``max_tokens`` rows) can use both."""
         if self._coeff_counters is None or self.replicated:
@@ -750,17 +766,7 @@ class mHC(nn.Module):
             if self._tc_weight is not None or (not capturing and self._build_tc_state()):
                 if num_tokens > self._tc_max_rows:
                     return False
-                if not capturing:
-                    return True
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
-
-                cls = (
-                    v2.MhcCoefficientTcV2Kernel
-                    if self._use_tc_v2(num_tokens)
-                    else tc.MhcCoefficientTcKernel
-                )
-                return tc.compiled(self.hidden_size, self.sinkhorn_iters, cls)
+                return not capturing or self._tc_launcher(num_tokens, capturing) is not None
             if num_tokens > MMA_SYNC_MAX_TOKENS:
                 return False
         if self._coeff_counters is None:
@@ -932,11 +938,12 @@ class mHC(nn.Module):
                 return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
             # Without the tcgen05 weight (another architecture or hidden size) these rows take the
             # mma.sync kernel up to MMA_SYNC_MAX_TOKENS rows, else the bigfuse path below.
-            if self.tc_rows(m):
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
-                from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
-
-                launch = v2.mhc_coefficients_tc_v2 if self._use_tc_v2(m) else tc.mhc_coefficients_tc
+            launch = (
+                self._tc_launcher(m, torch.cuda.is_current_stream_capturing())
+                if self.tc_rows(m)
+                else None
+            )
+            if launch is not None:
                 pre, post, comb = launch(
                     residual.view(m, n, self.hidden_size),
                     self._tc_weight,
