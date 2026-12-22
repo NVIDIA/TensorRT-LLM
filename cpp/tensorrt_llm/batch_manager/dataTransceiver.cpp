@@ -1540,7 +1540,10 @@ public:
         }
         for (auto&& [processInfo, asyncResource] : mInstanceToAsyncResource)
         {
-            asyncResource->mTerminate = true;
+            {
+                std::scoped_lock lock(asyncResource->mMtxForQueue);
+                asyncResource->mTerminate = true;
+            }
             asyncResource->mCVforQueue.notify_all();
         }
         for (auto&& future : mRequestFutures)
