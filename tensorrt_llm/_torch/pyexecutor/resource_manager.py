@@ -1440,6 +1440,19 @@ class KVCacheManager(BaseResourceManager):
                            "recompute tail.")
             self._spec_recompute_tail = 0
             return
+        if (self.max_num_tokens is not None
+                and self.max_num_tokens < self.tokens_per_block):
+            # fit_token_budget cannot trim a context chunk below one KV block,
+            # so a rewound cache-hit request cannot be shrunk back under
+            # max_num_tokens.
+            logger.warning(
+                "context_recompute_tail requires max_num_tokens (%s) >= "
+                "tokens_per_block (%s): fit_token_budget cannot trim a "
+                "rewound cache-hit request below one block. Disabling the "
+                "spec recompute tail.", self.max_num_tokens,
+                self.tokens_per_block)
+            self._spec_recompute_tail = 0
+            return
         self._maybe_rewind_reused_context(batch_llm_requests)
 
     def _maybe_rewind_reused_context(

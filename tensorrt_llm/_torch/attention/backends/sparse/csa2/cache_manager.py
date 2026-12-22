@@ -363,6 +363,7 @@ class CSA2CacheManager(KVCacheManagerV2):
     requires_embedded_dspark_kv_match = True
     describes_own_target_layers = True
     _supports_defer_decode_resize = True
+    _encoder_replay_enabled: bool = False
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -724,6 +725,10 @@ class CSA2CacheManager(KVCacheManagerV2):
         if isinstance(plan, EncoderCheckpoint):
             return 0
         return plan.num_tokens if isinstance(plan, EncoderReplay) else None
+
+    @property
+    def has_context_recovery(self) -> bool:
+        return self._encoder_replay_enabled and self.enable_block_reuse
 
     def try_commit_blocks(self, request: LlmRequest) -> None:
         if self._encoder_replay_enabled and request.is_generation_only_request:

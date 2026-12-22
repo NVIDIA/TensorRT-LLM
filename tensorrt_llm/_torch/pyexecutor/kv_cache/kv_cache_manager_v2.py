@@ -9673,6 +9673,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """Pending recovery rows fixed at resume; None keeps ordinary budgeting."""
         return None
 
+    @property
+    def has_context_recovery(self) -> bool:
+        """Whether ``prepare_context`` can attach recovery rows to a first chunk."""
+        return (
+            self.enable_block_reuse
+            and type(self).context_replay_tokens is not KVCacheManagerV2.context_replay_tokens
+        )
+
     def context_reuse_claim_limit(self, req: LlmRequest) -> int | None:
         """Reuse-claim cap for ``req``, or None when uncapped.
 

@@ -77,6 +77,14 @@ static SizeType32 reuse_adjusted_compute(SizeType32 chunkSize, SizeType32 reusab
     return std::max<SizeType32>(0, contextRemaining - reusable);
 }
 
+static SizeType32 contextComputeTokens(LlmRequest const& llmReq, SizeType32 chunkSize)
+{
+    SizeType32 const contextRemaining = llmReq.getContextRemainingLength();
+    SizeType32 const reusable
+        = llmReq.isFirstContextChunk() ? std::min(llmReq.getEstimatedReusableTokens(), contextRemaining) : 0;
+    return reuse_adjusted_compute(chunkSize, reusable, contextRemaining);
+}
+
 MicroBatchScheduler::MicroBatchScheduler(std::optional<batch_scheduler::ContextChunkingConfig> ctxChunkConfig,
     std::optional<SizeType32> maxContextLength, LlmRequestState noScheduleUntilState,
     LlmRequestState noScheduleAfterState)
@@ -95,11 +103,7 @@ void MicroBatchScheduler::fitDraftTokens(RequestVector& contextsToBeChunked,
     SizeType32 numCtxTokens{0};
     for (auto const& llmReq : contextsToBeChunked)
     {
-        SizeType32 const chunkSize = llmReq->getContextChunkSize();
-        SizeType32 const contextRemaining = llmReq->getContextRemainingLength();
-        SizeType32 const reusable
-            = llmReq->isFirstContextChunk() ? std::min(llmReq->getEstimatedReusableTokens(), contextRemaining) : 0;
-        numCtxTokens += reuse_adjusted_compute(chunkSize, reusable, contextRemaining);
+        numCtxTokens += contextComputeTokens(*llmReq, llmReq->getContextChunkSize());
     }
 
     // Discard draft tokens that won't fit into the existing chunk unit, max
@@ -117,13 +121,8 @@ void MicroBatchScheduler::fitDraftTokens(RequestVector& contextsToBeChunked,
             if (maxContextLength)
             {
                 // How much compute space is remaining before reaching maxContextLength?
-                SizeType32 const contextRemaining = llmReq->getContextRemainingLength();
-                SizeType32 const reusable = llmReq->isFirstContextChunk()
-                    ? std::min(llmReq->getEstimatedReusableTokens(), contextRemaining)
-                    : 0;
-                SizeType32 const reqCompute
-                    = reuse_adjusted_compute(llmReq->getContextChunkSize(), reusable, contextRemaining);
-                SizeType32 remainingContextLength = maxContextLength.value() - reqCompute;
+                SizeType32 const reqCompute = contextComputeTokens(*llmReq, llmReq->getContextChunkSize());
+                SizeType32 const remainingContextLength = maxContextLength.value() - reqCompute;
                 remainingSpaceForDraftTokens = std::min(remainingSpaceForDraftTokens, remainingContextLength);
             }
             remainingSpaceForDraftTokens = std::max(SizeType32{0}, remainingSpaceForDraftTokens);
@@ -153,7 +152,8 @@ void MicroBatchScheduler::fitDraftTokens(RequestVector& contextsToBeChunked,
 //
 // Budget accounting is compute-aware: tokens covered by the reusable KV-cache prefix
 // (getEstimatedReusableTokens) are served from cache and do not consume forward-pass
-// capacity. Only tokens beyond that prefix count against ctxTokensCapacity.
+// capacity. Only tokens beyond that prefix count against ctxTokensCapacity and
+// maxContextLength.
 // The reusable prefix is only considered on the very first chunk of a request
 // (isFirstContextChunk), since subsequent chunks start past the cached prefix.
 //

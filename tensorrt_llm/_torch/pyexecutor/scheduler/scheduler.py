@@ -263,6 +263,8 @@ class ScheduledRequests:
     """Requests that must release resources and restart from context."""
     failed_requests: RequestList
     """Requests that must fail through the executor's request error path."""
+    rejected_requests: list[tuple[LlmRequest, str]]
+    """Per-request scheduler rejections (request, error message) drained from the scheduler."""
     added_inflight_req_ids: list[int]
     """Request ids this batch inserted into the executor's inflight set.
 
@@ -291,6 +293,7 @@ class ScheduledRequests:
         self.paused_requests: RequestList = []
         self.recompute_paused_requests: RequestList = []
         self.failed_requests: RequestList = []
+        self.rejected_requests: list[tuple[LlmRequest, str]] = []
         self.added_inflight_req_ids: list[int] = []
         # Widths before input preparation advances each request to the next step.
         self.gate_draft_lens: dict[int, int] | None = None
@@ -431,11 +434,8 @@ class RequestScheduler(ABC):
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
         """Requests the scheduler could not schedule, which the executor must
         fail one by one, with their error messages: requests whose KV pages a
-        failed remote cache level took, and requests whose completion no longer
-        fits the KV cache.
-
-        Only the KV cache manager V2 scheduler reports these; the default has
-        none.
+        failed remote cache level took, requests whose completion no longer
+        fits the KV cache, or unschedulable small-budget chunked contexts.
         """
         return []
 
@@ -513,6 +513,8 @@ class SerializableSchedulerOutput:
     """Request ids of recompute-paused requests."""
     failed_requests: list[int] = dataclasses.field(default_factory=list)
     """Requests whose resource admission stalled past the scheduler limit."""
+    rejected_requests: list[tuple[int, str]] = dataclasses.field(default_factory=list)
+    """Per-request scheduler rejections (request_id, error message) from the scheduling rank."""
 
     @classmethod
     def from_scheduler_result(
@@ -542,6 +544,9 @@ class SerializableSchedulerOutput:
                 req.request_id for req in scheduled_requests.recompute_paused_requests
             ],
             failed_requests=[req.request_id for req in scheduled_requests.failed_requests],
+            rejected_requests=[
+                (req.request_id, msg) for req, msg in scheduled_requests.rejected_requests
+            ],
         )
 
     def to_scheduler_result(
@@ -570,6 +575,11 @@ class SerializableSchedulerOutput:
         ]
         scheduled_requests.failed_requests = [
             id_to_request[req_id] for req_id in self.failed_requests
+        ]
+        scheduled_requests.rejected_requests = [
+            (req, msg)
+            for req_id, msg in self.rejected_requests
+            if (req := id_to_request.get(req_id)) is not None
         ]
         fitting_disagg_gen_init_requests = [
             id_to_request[req_id] for req_id in self.fitting_disagg_gen_init_requests
@@ -640,6 +650,9 @@ class BindCapacityScheduler(CapacityScheduler):
 
 
 class MicroBatchScheduler(ABC):
+    max_num_tokens: Optional[int] = None
+    chunk_unit_size: Optional[int] = None
+
     @abstractmethod
     def schedule(
         self, active_requests: RequestList, inflight_request_ids: set[int]
@@ -667,6 +680,9 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         self.max_batch_size = max_batch_size
         self.max_num_tokens = max_num_tokens
         self.ctx_chunk_config = ctx_chunk_config
+        self.chunk_unit_size: Optional[int] = (
+            ctx_chunk_config[1] if ctx_chunk_config is not None else None
+        )
         self.no_schedule_until_state = no_schedule_until_state
         self.no_schedule_after_state = no_schedule_after_state
 
@@ -700,56 +716,29 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         return encoder_requests, context_requests, list(generation_requests)
 
 
-def _get_chunk_unit_size(ctx_chunk_config: Any) -> Optional[int]:
-    if ctx_chunk_config is None:
-        return None
-    if isinstance(ctx_chunk_config, tuple) and len(ctx_chunk_config) >= 2:
-        unit_size = ctx_chunk_config[1]
-    else:
-        unit_size = getattr(ctx_chunk_config, "chunk_unit_size", None)
-    return unit_size if isinstance(unit_size, int) else None
-
-
 def _filter_unschedulable_chunked_contexts(
     fitting_requests: RequestList,
     inflight_request_ids: set[int],
     micro_batch_scheduler: MicroBatchScheduler,
 ) -> tuple[RequestList, list[tuple[LlmRequest, str]]]:
     """Drop context requests that cannot advance when max_num_tokens < chunk_unit_size."""
-    max_num_tokens = getattr(micro_batch_scheduler, "max_num_tokens", None)
-    chunk_unit_size = _get_chunk_unit_size(getattr(micro_batch_scheduler, "ctx_chunk_config", None))
+    if not isinstance(micro_batch_scheduler, (BindMicroBatchScheduler, PyMicroBatchScheduler)):
+        return fitting_requests, []
+    max_num_tokens = micro_batch_scheduler.max_num_tokens
+    chunk_unit_size = micro_batch_scheduler.chunk_unit_size
     if (
-        not isinstance(max_num_tokens, int)
+        max_num_tokens is None
         or chunk_unit_size is None
         or chunk_unit_size <= 0
         or max_num_tokens >= chunk_unit_size
     ):
         return fitting_requests, []
 
-    until_state = getattr(
-        micro_batch_scheduler, "no_schedule_until_state", LlmRequestState.CONTEXT_INIT
-    )
-    after_state = getattr(
-        micro_batch_scheduler, "no_schedule_after_state", LlmRequestState.GENERATION_TO_COMPLETE
-    )
-    context_init_value = LlmRequestState.CONTEXT_INIT.value
-    if not (until_state.value <= context_init_value < after_state.value):
-        return fitting_requests, []
-
     kept: list[LlmRequest] = []
     rejected: list[tuple[LlmRequest, str]] = []
     for req in fitting_requests:
-        if (
-            req.request_id not in inflight_request_ids
-            and req.is_context_init_state
-            and not is_decoder_context_request_waiting_for_encoder_output(req)
-        ):
-            remaining = req.context_remaining_length
-            reusable = min(
-                req.estimated_reusable_tokens if req.is_first_context_chunk else 0,
-                remaining,
-            )
-            compute_cost = _reuse_adjusted_compute(remaining, reusable, remaining)
+        if req.request_id not in inflight_request_ids and req.is_context_init_state:
+            compute_cost = _context_compute_tokens(req, req.context_remaining_length)
             if compute_cost > max_num_tokens:
                 error_msg = (
                     f"Chunked context request {req.request_id} requires {compute_cost} "
@@ -1600,6 +1589,15 @@ def _reuse_adjusted_compute(chunk_size: int, reusable: int, context_remaining: i
     return max(0, context_remaining - reusable)
 
 
+def _context_compute_tokens(req: LlmRequest, chunk_size: int) -> int:
+    context_remaining = req.context_remaining_length
+    reusable = min(
+        req.estimated_reusable_tokens if req.is_first_context_chunk else 0,
+        context_remaining,
+    )
+    return _reuse_adjusted_compute(chunk_size, reusable, context_remaining)
+
+
 class PyMicroBatchScheduler(MicroBatchScheduler):
     def __init__(
         self,
@@ -1613,6 +1611,9 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
         self.max_batch_size = max_batch_size
         self.max_num_tokens = max_num_tokens
         self.ctx_chunk_config = ctx_chunk_config
+        self.chunk_unit_size: Optional[int] = (
+            ctx_chunk_config.chunk_unit_size if ctx_chunk_config is not None else None
+        )
         self.max_context_length = max_num_tokens
         if ctx_chunk_config is not None:
             _check_forced_chunk_context_limit(
@@ -1910,8 +1911,8 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
         additional unit_size worth of tokens, until the compute budget (capacity) is exhausted
         or no request can make further progress.
 
-        capacity is a compute-token budget (non-reusable only). Tokens covered by the reusable
-        KV-cache prefix are not charged against it.
+        capacity and max_context_length are compute-token budgets (non-reusable only).
+        Tokens covered by the reusable KV-cache prefix are not charged against them.
         """
         num_compute_tokens = 0
         num_tokens_single_loop = 1
@@ -2053,15 +2054,7 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
         # min(chunk_size, P - reusable), where P = context_remaining_length
         # (the full prompt length on the first context chunk).
         num_ctx_tokens = sum(
-            _reuse_adjusted_compute(
-                req.context_chunk_size,
-                min(
-                    req.estimated_reusable_tokens if req.is_first_context_chunk else 0,
-                    req.context_remaining_length,
-                ),
-                req.context_remaining_length,
-            )
-            for req in requests
+            _context_compute_tokens(req, req.context_chunk_size) for req in requests
         )
 
         for req in requests:
@@ -2070,13 +2063,7 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
                 remaining_space = 0 if remainder == 0 else unit_size - remainder
 
                 if self.max_context_length is not None:
-                    reusable = min(
-                        req.estimated_reusable_tokens if req.is_first_context_chunk else 0,
-                        req.context_remaining_length,
-                    )
-                    req_compute = _reuse_adjusted_compute(
-                        req.context_chunk_size, reusable, req.context_remaining_length
-                    )
+                    req_compute = _context_compute_tokens(req, req.context_chunk_size)
                     remaining_context_len = self.max_context_length - req_compute
                     remaining_space = min(remaining_space, remaining_context_len)
 

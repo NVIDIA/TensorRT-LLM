@@ -6104,6 +6104,26 @@ class PyExecutor:
                     self.disagg.revert_deferred_gen_init(
                         local_disagg_candidates,
                         fitting_disagg_gen_init_requests)
+                    local_rejected = list(
+                        self.scheduler.take_lost_kv_requests())
+                    if local_rejected:
+                        scheduled_ids = {
+                            req.request_id
+                            for req in scheduled_batch.all_requests()
+                        } | {
+                            req.request_id
+                            for req in fitting_disagg_gen_init_requests
+                        }
+                        for req, error_msg in local_rejected:
+                            if req.request_id in scheduled_ids:
+                                raise RuntimeError(
+                                    f"PP rank {self.dist.rank} rejected "
+                                    f"request {req.request_id} that the "
+                                    f"scheduling rank scheduled: {error_msg}")
+                    for req, error_msg in scheduled_batch.rejected_requests:
+                        self._handle_errors(error_msg,
+                                            requests=[req],
+                                            charge_budget=False)
 
                 self._fail_scheduler_requests(scheduled_batch)
 
@@ -13298,7 +13318,8 @@ class PyExecutor:
         # to recompute them here, and under GUARANTEED_NO_EVICT those that can never fit. Neither is an executor
         # error, so neither is charged to the error budget. A wrapping scheduler (e.g. MultimodalScheduler) forwards
         # them from the scheduler it wraps.
-        for request, error_msg in self.scheduler.take_lost_kv_requests():
+        rejected_requests = list(self.scheduler.take_lost_kv_requests())
+        for request, error_msg in rejected_requests:
             self._handle_errors(error_msg,
                                 requests=[request],
                                 charge_budget=False)
@@ -13435,6 +13456,7 @@ class PyExecutor:
                     num_displaced -= 1
             scheduled_requests.paused_in_place_ids = frozenset(retained_ids)
         scheduled_requests.failed_requests = scheduler_output.failed_requests
+        scheduled_requests.rejected_requests = rejected_requests
 
         self._maybe_record_hang_diagnostic_phase("scheduled",
                                                  scheduled_requests)

@@ -1785,7 +1785,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ):
                     uncount(req)
                     continue
-                if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
+                if self._small_budget_waits(req, budget, token_cap) or (
+                    scheduled_ctx and self._first_chunk_waits_for_budget(req, budget)
+                ):
                     uncount(req)
                     continue
                 if req.py_request_id in preempted_ids:
@@ -1826,7 +1828,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if (
                     contributed_blocks is not None
                     and req.state_value == self._context_init_state_value
-                    and self._should_probe_first_new_block(budget, req)
+                    and (
+                        bool(contributed_blocks) or self._should_probe_first_new_block(budget, req)
+                    )
                     and self.kv_cache_manager.context_reuse_claim_limit(req) != 0
                 ):
                     first_new_block = self.kv_cache_manager.probe_first_new_block_key(req)
@@ -2717,9 +2721,12 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _reject_request(self, req: LlmRequest, message: str) -> None:
         """Hand *req* to the executor to fail alone (``take_lost_kv_requests``); other requests keep scheduling.
 
-        Lock-step peers reject the same request: its completion capacity follows from the GPU quota, which
-        ``KVCacheManagerV2`` min-reduces across ranks at construction, and from padding allocations those peers make
-        alike. A failed remote cache level, by contrast, is seen by one rank only (``_on_lost_kv_cache``).
+        Lock-step TP/CP peers reject the same request from shared sizing inputs
+        (and completion capacity min-reduced across ranks); under pipeline
+        parallelism, the scheduling rank propagates drained rejections to
+        receiving PP ranks via ``SerializableSchedulerOutput``. Under attention
+        DP, only the rank that holds ``req`` decides. A failed remote cache
+        level, by contrast, is seen by one rank only (``_on_lost_kv_cache``).
         """
         logger.error(f"[V2Scheduler] Failing request {req.py_request_id}: {message}")
         if all(rejected is not req for rejected, _ in self._lost_kv_requests):
@@ -2835,6 +2842,35 @@ class KVCacheV2Scheduler(RequestScheduler):
             and self.chunk_unit_size > 0
             and self.max_num_tokens < self.chunk_unit_size
         )
+
+    def _small_budget_waits(
+        self, req: LlmRequest, budget: BudgetTracker, token_cap: Optional[int]
+    ) -> bool:
+        if (
+            not self._is_small_budget_chunking()
+            or not self.chunking_enabled
+            or self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
+            or not self.enable_prefix_aware_scheduling
+            or self.kv_cache_manager.kv_connector_manager is not None
+            or (
+                self.kv_cache_manager.enable_block_reuse
+                and self.kv_cache_manager.has_context_recovery is True
+            )
+            or self.draft_kv_cache_manager is not None
+            or req.state_value != self._context_init_state_value
+            or not req.is_first_context_chunk
+            or self._holds_context_cache(req)
+        ):
+            return False
+        remaining = budget.remaining_tokens
+        if remaining is None:
+            return False
+        if token_cap is not None:
+            remaining = min(remaining, token_cap)
+        if remaining >= self.max_num_tokens or req.context_remaining_length <= remaining:
+            return False
+        uncached = self._uncached_tokens(req, local_only=True)
+        return remaining < uncached <= self.max_num_tokens
 
     def _should_probe_first_new_block(self, budget: BudgetTracker, req: LlmRequest) -> bool:
         remaining = budget.remaining_tokens
@@ -3141,7 +3177,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = min(chunk_size, sizing_budget)
         oop_gate_budget_chunk = chunk_size
 
-        # Round down to the largest legal endpoint at or below chunk_size.
+        # Round down to a chunk_unit_size multiple unless the chunk ends at the
+        # prompt end or a snapshot point; below chunk_unit_size, take the
+        # largest snapshot endpoint within the budget.
         chunk_size = self._fit_context_chunk_size(
             req,
             force_chunk,
@@ -3179,9 +3217,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                             prefix_aware_charge=prefix_aware_charge,
                         ),
                     )
-            # Out of token budget rather than out of pages, so releasing pages
-            # would not help; the next iteration gets a fresh budget. Not
-            # suspended either, to avoid pathological suspend/resume cycles.
+            # Out of token budget rather than out of pages (or rejected above
+            # when no step fits even the full budget), so releasing pages would
+            # not help; deferred requests retry on the next iteration's fresh
+            # budget without suspending.
             return ScheduleAction.SKIP, 0, False
 
         # A pre-grown chunk was MM-aligned from this same position when it was

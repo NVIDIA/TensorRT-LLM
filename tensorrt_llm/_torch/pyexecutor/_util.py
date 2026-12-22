@@ -1918,6 +1918,20 @@ class KvCacheCreator:
         # chunking is enabled. Only the SM100+ path bounds cached-KV staging.
         if get_sm_version() < 100:
             return None
+        # Multi-chunk profiling requires max_num_tokens >= chunk_unit_size so a
+        # non-final chunk can advance; otherwise fall back to the bounded dummy.
+        chunk_unit_size = getattr(self, "_tokens_per_block", None)
+        kv_cache_config = getattr(self, "_kv_cache_config", None)
+        max_attention_window = getattr(kv_cache_config, "max_attention_window",
+                                       None)
+        max_seq_len = getattr(self, "_max_seq_len", None)
+        if (chunk_unit_size is not None and max_attention_window
+                and max_seq_len is not None
+                and max_seq_len > min(max_attention_window)):
+            chunk_unit_size = max(256, chunk_unit_size)
+        if (chunk_unit_size is not None
+                and self._max_num_tokens < chunk_unit_size):
+            return None
 
         kv_chunk_tokens = (features.chunk_size *
                            features.chunked_prefill_buffer_batch_size)

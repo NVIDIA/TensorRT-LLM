@@ -160,10 +160,11 @@ class TestV1WindowedLayerGate:
     out-of-window blocks, and a rewound cursor would read and write through
     their placeholder slots."""
 
-    def _mgr(self, *, windows, tail=4, chunked=True):
+    def _mgr(self, *, windows, tail=4, chunked=True, max_num_tokens=16):
         return SimpleNamespace(
             _spec_recompute_tail=tail,
             tokens_per_block=4,
+            max_num_tokens=max_num_tokens,
             is_draft=False,
             enable_chunked_prefill=chunked,
             max_attention_window_vec=windows,
@@ -195,6 +196,12 @@ class TestV1WindowedLayerGate:
         mgr = self._mgr(windows=[16])
         mgr.is_draft = True
         _v1_tail_gate(mgr, [_V1Req(prompt_len=16, prepopulated=16)])
+        mgr._maybe_rewind_reused_context.assert_not_called()
+
+    def test_small_token_budget_below_block_size_disables_the_tail(self):
+        mgr = self._mgr(windows=[16], max_num_tokens=2)
+        _v1_tail_gate(mgr, [_V1Req(prompt_len=16, prepopulated=16)])
+        assert mgr._spec_recompute_tail == 0
         mgr._maybe_rewind_reused_context.assert_not_called()
 
 

@@ -3955,6 +3955,7 @@ def test_each_pp_rank_schedules_once_per_iteration(
     executor.inflight_req_ids = set()
     executor.kv_cache_manager = Mock()
     executor.scheduler = Mock()
+    executor.scheduler.take_lost_kv_requests.return_value = []
     executor.scheduler.schedule_request.return_value = types.SimpleNamespace(
         failed_requests=[], fitting_disagg_gen_init_requests=[]
     )
@@ -3977,6 +3978,35 @@ def test_each_pp_rank_schedules_once_per_iteration(
     assert executor._pp_rank_schedules() is schedules_batch
     executor.scheduler.schedule_request.assert_called_once()
     assert executor._pp_retry_until_can_schedule.called is not schedules_batch
+
+
+def test_schedule_preserves_drained_rejected_requests():
+    executor = _make_batch_wait_executor(timeout_iters=0, ratio=0.0)
+    rejected_req = Mock(request_id=7, py_request_id=7)
+    executor.active_requests = [rejected_req]
+    executor.ctx_decoder_batcher = None
+    executor._handle_errors = Mock()
+    executor._encoder_requests_in_arrival_order = lambda reqs: reqs
+    executor._fit_encoder_requests_to_encoder_step = lambda reqs: reqs
+    executor.scheduler.schedule_request.return_value = types.SimpleNamespace(
+        encoder_requests=[],
+        context_requests=[],
+        generation_requests=[],
+        paused_requests=[],
+        fitting_disagg_gen_init_requests=[],
+        num_fitting_requests=0,
+        scheduled_mm_encoder_items=None,
+        recompute_paused_requests=[],
+        failed_requests=[],
+    )
+    executor.scheduler.take_lost_kv_requests.return_value = [(rejected_req, "too large")]
+
+    scheduled, _, _ = PyExecutor._schedule(executor)
+
+    assert scheduled.rejected_requests == [(rejected_req, "too large")]
+    executor._handle_errors.assert_called_once_with(
+        "too large", requests=[rejected_req], charge_budget=False
+    )
 
 
 def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
@@ -4015,6 +4045,7 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor.inflight_req_ids = set()
     executor.kv_cache_manager = Mock()
     executor.scheduler = Mock()
+    executor.scheduler.take_lost_kv_requests.return_value = []
 
     canonical = _make_disagg_transfer_request(1, 32)
     local_canonical = _make_disagg_transfer_request(1, 32)
