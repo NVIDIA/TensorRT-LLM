@@ -6309,47 +6309,53 @@ def test_engine_error_response_and_postproc_terminal_and_retirement_avoid_spurio
         assert not getattr(p6f, "_deferred_abort_ids", set())
 
         # Transient OSError during _abort_all_requests in pre_shutdown must not
-        # abort the shutdown loop or skip remaining active and deferred cancels.
-        p6g = front_decode_cls()
-        attempts6g: list[int] = []
+        # abort the shutdown loop or skip remaining active and deferred cancels,
+        # including when _abort_all_requests is transparently wrapped.
+        for wrap_abort in (False, True):
+            p6g = front_decode_cls()
+            attempts6g: list[int] = []
 
-        def _send6g(req: Any, **_kw: Any) -> bool:
-            attempts6g.append(req.id)
-            if len(attempts6g) == 1:
-                raise OSError("transient transport error")
-            return True
+            def _send6g(req: Any, _attempts: list[int] = attempts6g, **_kw: Any) -> bool:
+                _attempts.append(req.id)
+                if len(_attempts) == 1:
+                    raise OSError("transient transport error")
+                return True
 
-        p6g.__dict__.update(
-            _is_supervised=False,
-            _engine_dead=False,
-            _fatal_error=None,
-            _request_transport_closed=False,
-            _request_shutdown_deadline=None,
-            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
-            _thinking_lock=threading.Lock(),
-            _admission_lock=threading.Lock(),
-            _results={
-                i: SimpleNamespace(
-                    request_id=i,
-                    _aborted=False,
-                    abort=lambda i=i: p6g.abort_request(i),
-                )
-                for i in (1, 2)
-            },
-            _thinking_requests={},
-            _deferred_abort_ids={3},
-            _request_sender=None,
-            _frontend_postproc_pool=None,
-            _serve_engine_wire_mode="off",
-            _frontend_id=0,
-            _wire_decode_logged_handles=None,
-            doing_shutdown=False,
-            _wait_inflight_submits=lambda: None,
-            _send_request=_send6g,
-        )
-        p6g.pre_shutdown()
-        assert attempts6g == [1, 2, 1, 3]
-        assert not getattr(p6g, "_deferred_abort_ids", set())
+            p6g.__dict__.update(
+                _is_supervised=False,
+                _engine_dead=False,
+                _fatal_error=None,
+                _request_transport_closed=False,
+                _request_shutdown_deadline=None,
+                _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+                _thinking_lock=threading.Lock(),
+                _admission_lock=threading.Lock(),
+                _results={
+                    i: SimpleNamespace(
+                        request_id=i,
+                        _aborted=False,
+                        abort=lambda i=i, p=p6g: p.abort_request(i),
+                    )
+                    for i in (1, 2)
+                },
+                _thinking_requests={},
+                _deferred_abort_ids={3},
+                _request_sender=None,
+                _frontend_postproc_pool=None,
+                _serve_engine_wire_mode="off",
+                _frontend_id=0,
+                _wire_decode_logged_handles=None,
+                doing_shutdown=False,
+                _wait_inflight_submits=lambda: None,
+                _send_request=_send6g,
+            )
+            if wrap_abort:
+                orig_abort_all = p6g._abort_all_requests
+                p6g._abort_all_requests = lambda _orig=orig_abort_all: _orig()
+            p6g.pre_shutdown()
+            assert attempts6g == [1, 2, 1, 3]
+            assert not getattr(p6g, "_deferred_abort_ids", set())
+            assert not getattr(p6g, "_defer_abort_transport_errors", False)
 
         # Transient queue saturation (sent is False) during pre_shutdown's
         # deferred flush retries within the shutdown deadline until accepted.

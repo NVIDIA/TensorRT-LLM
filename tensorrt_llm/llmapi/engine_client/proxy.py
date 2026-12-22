@@ -3531,6 +3531,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             except RequestSendCancelled:
                 break
             except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+                if not getattr(self, "_defer_abort_transport_errors", False):
+                    raise
                 self._record_deferred_abort_id(key)
                 logger.debug(
                     f"Unable to abort request {key} during shutdown: {exc}")
@@ -6249,7 +6251,12 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # frontend owns the engine lifecycle (see the class docstring).
         aborted_ids: set[int] = set()
         if getattr(self, "_results", None):
-            aborted_ids = self._abort_all_requests() or set()
+            prev_defer = getattr(self, "_defer_abort_transport_errors", False)
+            self._defer_abort_transport_errors = True
+            try:
+                aborted_ids = self._abort_all_requests() or set()
+            finally:
+                self._defer_abort_transport_errors = prev_defer
         with self._get_admission_lock():
             with (thinking_lock
                   if thinking_lock is not None else contextlib.nullcontext()):
