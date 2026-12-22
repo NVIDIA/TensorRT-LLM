@@ -17,6 +17,7 @@ import torch
 from _torch.pyexecutor.engine_test_utils import _make_request_stub
 
 import tensorrt_llm._torch.pyexecutor.cuda_graph_runner as cuda_graph_runner_module
+from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttentionMetadata
 from tensorrt_llm._torch.attention.backends.fp4_mla.graph_resolvers import (
     PackedSplitDecisions,
     kv_regime_variant,
@@ -30,11 +31,13 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     EncoderCUDAGraphRunnerConfig,
     GraphVariant,
     KeyType,
+    MultiItemCaptureSkip,
     MultiItemEncoderKey,
     SampleType,
     _restore_spec_decode_capture_state,
     _save_spec_decode_capture_state,
 )
+from tensorrt_llm._torch.pyexecutor.engine.runners.encoder import EncoderRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
@@ -580,14 +583,23 @@ def test_encoder_capture_discards_warmup_and_capture_outputs(
     assert discarded == [capture_inputs] * (runner.WARMUP_STEPS + 1)
 
 
-def test_multi_item_capture_rejects_unsupported_warmup_outputs() -> None:
+def _multi_item_runner() -> EncoderCUDAGraphRunner:
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.enabled = True
+    runner.config = SimpleNamespace(multi_item_seq_lens=((4,), (5,)))
+    runner.memory_pool = (1, 2)
+    runner._get_capture_stream = Mock(return_value=object())
     runner.is_warmup_only = False
     runner.padding_enabled = False
     runner.extra_input_specs = []
     runner.graph_metadata = {}
     runner.graphs = {}
     runner.graph_outputs = {}
+    return runner
+
+
+def test_multi_item_capture_rejects_unsupported_warmup_outputs() -> None:
+    runner = _multi_item_runner()
     key = MultiItemEncoderKey((4,))
     nested = torch.nested.nested_tensor([torch.ones(1), torch.ones(2)])
     with patch("torch.cuda.CUDAGraph") as graph:
@@ -595,15 +607,78 @@ def test_multi_item_capture_rejects_unsupported_warmup_outputs() -> None:
             {},
             {"logits": torch.tensor(0.0)},
             {"logits": torch.ones(3, 2)},
-            {"logits": torch.ones(4, 2), "aux": nested},
+            {"logits": nested},
         ):
             assert (
-                runner.capture(key, Mock(return_value=output), {"attn_metadata": object()}) is None
+                runner.capture(key, Mock(return_value=output), {"attn_metadata": object()})
+                is MultiItemCaptureSkip.NO_TOKEN_LOGITS
             )
             assert key not in runner.graphs
             assert key not in runner.graph_metadata
             assert key not in runner.graph_outputs
         graph.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["no_logits", "aux", "nested_aux", "capture_aux"])
+def test_multi_item_startup_skips_incompatible_layout(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _multi_item_runner()
+    encoder = object.__new__(EncoderRunner)
+    encoder._config = SimpleNamespace(max_seq_len=5, without_logits=False)
+    encoder._encoder_cuda_graph_runner = runner
+
+    def make_metadata(**kwargs) -> FlashInferAttentionMetadata:
+        metadata = object.__new__(FlashInferAttentionMetadata)
+        metadata.prepare_multi_item_cuda_graph = Mock()
+        return metadata
+
+    encoder._create_attention_metadata = make_metadata
+    encoder._stage_encoder_tokens = lambda ids, *_: {"input_ids": torch.tensor(ids)}
+    calls = []
+
+    def score(input_ids, **kwargs):
+        rows = len(input_ids)
+        calls.append(rows)
+        output = {"logits": torch.ones(rows, 2)}
+        if rows == 4:
+            if case == "no_logits":
+                return {}
+            if case == "aux" or (case == "capture_aux" and len(calls) > runner.WARMUP_STEPS):
+                output["aux"] = MultiItemEncoderKey((rows,))  # A dataclass cannot be retained.
+            if case == "nested_aux":
+                output["aux"] = torch.nested.nested_tensor([torch.ones(1), torch.ones(2)])
+        return output
+
+    def retain(output):
+        assert not runner.graphs and not runner.graph_outputs and not runner.graph_metadata
+        assert output.keys() == {"logits"} and output["logits"].shape[0] == 5
+        return output
+
+    encoder._model_caller = score
+    graph = MagicMock()
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", graph)
+    monkeypatch.setattr(cuda_graph_runner_module, "make_weak_ref", retain)
+    monkeypatch.setattr(
+        cuda_graph_runner_module, "discard_nccl_window_tensor_outputs", contextlib.nullcontext
+    )
+    monkeypatch.setattr(
+        cuda_graph_runner_module,
+        "nccl_window_graph_capture",
+        lambda *a, **kw: contextlib.nullcontext(),
+    )
+    encoder._capture_multi_item_cuda_graphs()
+
+    assert runner.multi_item_graph_metadata([4]) == (None, None)
+    if case == "no_logits":
+        assert calls == [4] * runner.WARMUP_STEPS
+        graph.assert_not_called()
+        return
+    key = MultiItemEncoderKey((5,))
+    assert set(runner.graphs) == set(runner.graph_metadata) == set(runner.graph_outputs) == {key}
+    assert graph.call_count == (2 if case == "capture_aux" else 1)
+    assert runner.replay(key, {})["logits"].shape == (5, 2)
+    runner.graphs[key].replay.assert_called_once()
 
 
 def test_multi_item_upload_waits_before_overwriting_host_shadow() -> None:

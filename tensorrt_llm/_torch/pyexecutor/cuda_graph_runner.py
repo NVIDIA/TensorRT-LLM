@@ -5,6 +5,7 @@ import bisect
 import contextlib
 import os
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
                     NamedTuple, Optional, Sequence, Tuple, TypeAlias)
 
@@ -2690,6 +2691,29 @@ class MultiItemEncoderKey:
 EncoderGraphKey: TypeAlias = EncoderKeyType | MultiItemEncoderKey
 
 
+class MultiItemCaptureSkip(Enum):
+    """Scope of eager fallback during multi-item graph startup."""
+
+    NO_TOKEN_LOGITS = auto()
+    LAYOUT = auto()
+
+
+def _multi_item_output_fallback(
+    key: MultiItemEncoderKey,
+    output: Any,
+) -> Optional[MultiItemCaptureSkip]:
+    logits = output.get("logits") if isinstance(output, dict) else None
+    if (not isinstance(logits, torch.Tensor) or logits.is_nested
+            or logits.ndim == 0 or logits.shape[0] != sum(key.seq_lens)):
+        logger.warning("Multi-item encoder CUDA graphs require dense "
+                       "per-token logits. Run the model eagerly.")
+        return MultiItemCaptureSkip.NO_TOKEN_LOGITS
+    # Only logits have a defined lifetime and row mapping after replay.
+    if len(output) != 1 or logits.layout != torch.strided:
+        return MultiItemCaptureSkip.LAYOUT
+    return None
+
+
 def _encoder_graph_workflow_metadata(
         runner: "EncoderCUDAGraphRunner", key: EncoderGraphKey,
         inputs: dict[str, Any], operation: str) -> dict[str, MetadataValue]:
@@ -3818,22 +3842,14 @@ class EncoderCUDAGraphRunner:
                         output = forward_fn(capture_inputs)
 
             if isinstance(key, MultiItemEncoderKey):
-                logits = output.get("logits") if isinstance(output,
-                                                            dict) else None
-                if (not isinstance(logits, torch.Tensor)
-                        or self._contains_nested_tensor(output)
-                        or logits.ndim == 0
-                        or logits.shape[0] != sum(key.seq_lens)):
-                    logger.warning(
-                        "Multi-item encoder CUDA graphs require dense per-token logits; "
-                        "falling back to eager.")
-                    return None
-                del logits
+                fallback = _multi_item_output_fallback(key, output)
+                if fallback is not None:
+                    return fallback
 
-            self.graph_metadata[key] = {
-                "attn_metadata": capture_inputs["attn_metadata"]
-            }
+            metadata = {"attn_metadata": capture_inputs["attn_metadata"]}
             if self.is_warmup_only:
+                if not isinstance(key, MultiItemEncoderKey):
+                    self.graph_metadata[key] = metadata
                 return output
 
             graph = torch.cuda.CUDAGraph()
@@ -3850,13 +3866,17 @@ class EncoderCUDAGraphRunner:
                         capture_h2d()
                     output = forward_fn(capture_inputs)
 
-        if self._contains_nested_tensor(output):
+        if isinstance(key, MultiItemEncoderKey):
+            if _multi_item_output_fallback(key, output) is not None:
+                return MultiItemCaptureSkip.LAYOUT
+        elif self._contains_nested_tensor(output):
             raise TypeError(
                 "Encoder CUDA graph does not support nested tensor outputs. "
                 "Disable encoder CUDA graphs for models with ragged outputs.")
-        self.graphs[key] = graph
         graph_output = make_weak_ref(output)
+        self.graph_metadata[key] = metadata
         self.graph_outputs[key] = graph_output
+        self.graphs[key] = graph
         self.memory_pool = graph.pool()
         return graph_output
 
