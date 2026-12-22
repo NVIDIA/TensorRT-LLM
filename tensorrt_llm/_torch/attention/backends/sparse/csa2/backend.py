@@ -28,7 +28,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..params import csa2_indexer_logits_budget
 from .compute import CSA2ComputeCapabilities
-from .indexer import CSA2Indexer
+from .indexer import CSA2Indexer, full_prefill_workspace_bytes
 from .metadata import CSA2TrtllmMetadata, decode_capacity
 from .params import (
     CSA2BackendForwardArgs,
@@ -187,6 +187,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
             )
         if not owners:
             return reserve
+        # The profiling KV pool can clamp its sequence length below the serving limit.
+        serving_length = max(max_seq_len, getattr(model_config, "max_seq_len", None) or 0)
+        reserve += full_prefill_workspace_bytes(
+            layout, max_num_tokens, serving_length, model_config, mapping
+        )
         max_positions = max(1, max_seq_len // min(layout.compress_ratios[i] for i in owners))
         pages = max(1, (max_positions + 63) // 64)
         num_sms = torch.cuda.get_device_properties(

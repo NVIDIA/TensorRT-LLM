@@ -11436,20 +11436,20 @@ class KVCacheManagerV2(BaseResourceManager):
         chunk_end = min(local_end + req.context_chunk_size, req.prompt_len)
         if offered_end <= local_end or offered_end < chunk_end:
             return True
-        end = self._shifted_chunk_end(req, offered_end)
-        if end <= offered_end:
+        ends = self._shifted_chunk_ends(req, offered_end, load_async=offer.load_async)
+        if not ends:
             return True
-        target = self._served_prefix_capacity(req, end)
         pre_cap = kv_cache.capacity
-        if target <= pre_cap:
-            return True
-        grown = kv_cache.resize(target)
-        if not grown:
-            return False
-        if req.py_ctx_pre_resize_cap is None:
-            # As in `_resize_for_served_prefix`: a revert must undo this growth.
-            req.py_ctx_pre_resize_cap = pre_cap
-        return True
+        for end in ends:
+            target = self._served_prefix_capacity(req, end)
+            if target <= pre_cap:
+                return True
+            if kv_cache.resize(target):
+                if req.py_ctx_pre_resize_cap is None:
+                    # As in `_resize_for_served_prefix`: a revert must undo this growth.
+                    req.py_ctx_pre_resize_cap = pre_cap
+                return True
+        return False
 
     def _connector_may_serve(self, req: LlmRequest) -> bool:
         """Whether the connector is allowed to serve a prefix for ``req``."""
@@ -11564,7 +11564,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         position = local_end
         if offered_end > local_end:
-            fitted = self._reserve_connector_prefix(req, kv_cache, local_end, offered_end)
+            fitted = self._reserve_connector_prefix(
+                req, kv_cache, local_end, offered_end, load_async=load_async
+            )
             if fitted is not None:
                 position, chunk_size = fitted
                 self._mark_connector_prefix_populated(req, position, chunk_size)
@@ -11648,7 +11650,13 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache.record_connector_reuse(start, end)
 
     def _reserve_connector_prefix(
-        self, req: LlmRequest, kv_cache, local_end: int, offered_end: int
+        self,
+        req: LlmRequest,
+        kv_cache,
+        local_end: int,
+        offered_end: int,
+        *,
+        load_async: bool = False,
     ) -> Optional[Tuple[int, int]]:
         """Fit ``[local_end, offered_end)`` into this iteration's allocation.
 
@@ -11671,9 +11679,10 @@ class KVCacheManagerV2(BaseResourceManager):
             # exactly leaves the forward pass nothing to compute unless the
             # window moves. With an admission-time answer,
             # `cover_admission_offer` has normally grown the pages already.
-            candidates.append(
-                (offered_end, self._shifted_chunk_end(req, offered_end, require_ready_mm=True))
-            )
+            for shifted_end in self._shifted_chunk_ends(
+                req, offered_end, require_ready_mm=True, load_async=load_async
+            ):
+                candidates.append((offered_end, shifted_end))
             # Fall back to the largest whole-block prefix the pages that already
             # exist can hold while still leaving a chunk to compute. Whole
             # blocks because that is the granularity a connector transfers in.
@@ -11683,7 +11692,9 @@ class KVCacheManagerV2(BaseResourceManager):
         for position, end in candidates:
             if position <= local_end or end <= position:
                 continue
-            if not self._is_connector_window_valid(req, position, end, scheduler_chunk):
+            if not self._is_connector_window_valid(
+                req, position, end, scheduler_chunk, load_async=load_async
+            ):
                 continue
             if self._resize_for_served_prefix(req, kv_cache, position, end):
                 return position, end - position
@@ -11691,14 +11702,28 @@ class KVCacheManagerV2(BaseResourceManager):
 
     @staticmethod
     def _is_connector_window_valid(
-        req: LlmRequest, position: int, end: int, max_tokens: int
+        req: LlmRequest,
+        position: int,
+        end: int,
+        max_tokens: int,
+        *,
+        load_async: bool = False,
     ) -> bool:
         """Return whether ``[position, end)`` fits the sized chunk bound ``max_tokens``,
-        preserves bidirectional MM runs, and uses only ready MM encoder items."""
+        preserves bidirectional MM runs, and uses only ready MM encoder items.
+
+        An asynchronous load parks the request before the forward pass, so only
+        the loaded prefix boundary ``position`` must stay outside bidirectional
+        MM runs; the resumed forward chunk is sized on a later scheduling pass.
+        """
         if end - position > max_tokens:
             return False
         runs = get_mm_bidirectional_runs(req)
-        if runs and (mm_boundary_splits_run(runs, position) or mm_boundary_splits_run(runs, end)):
+        if runs and mm_boundary_splits_run(runs, position):
+            return False
+        if load_async and runs:
+            return True
+        if runs and mm_boundary_splits_run(runs, end):
             return False
         state = getattr(req, "py_mm_encoder_state", None)
         if state is not None and not all(
@@ -11707,8 +11732,33 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
         return True
 
+    def _shifted_chunk_ends(
+        self,
+        req: LlmRequest,
+        offered_end: int,
+        *,
+        require_ready_mm: bool = False,
+        load_async: bool = False,
+    ) -> list[int]:
+        """Candidate shifted ends past ``offered_end``, shared by admission and commit."""
+        ends: list[int] = []
+        primary = self._shifted_chunk_end(req, offered_end, require_ready_mm=require_ready_mm)
+        if primary > offered_end:
+            ends.append(primary)
+        if load_async:
+            runs = get_mm_bidirectional_runs(req)
+            if runs and not mm_boundary_splits_run(runs, offered_end):
+                min_end = min(offered_end + 1, req.prompt_len)
+                if min_end > offered_end and min_end not in ends:
+                    ends.append(min_end)
+        return ends
+
     def _shifted_chunk_end(
-        self, req: LlmRequest, offered_end: int, *, require_ready_mm: bool = False
+        self,
+        req: LlmRequest,
+        offered_end: int,
+        *,
+        require_ready_mm: bool = False,
     ) -> int:
         """End of the scheduled chunk once a served prefix moves its start to `offered_end`.
 

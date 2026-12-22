@@ -20,6 +20,7 @@ These tests allocate device memory pools.
 """
 
 import gc
+from collections import OrderedDict
 from collections.abc import Iterable
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -39,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import valid_page
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
+    LlmRequestState,
     MultimodalEncoderRequestState,
     SamplingConfig,
     is_mm_context_chunk_ready,
@@ -51,6 +53,7 @@ from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
+    ContextSchedulingPolicy,
     KvCacheConfig,
     KvCacheConnectorAdmissionConfig,
 )
@@ -387,7 +390,7 @@ def test_a_chunked_offer_beyond_the_chunk_grows_and_shifts(manager, connector):
 
 
 def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
-    manager, connector
+    manager, connector, monkeypatch
 ) -> None:
     """A post-selection connector shift must keep the final window within the
     sized chunk length, preserve bidirectional MM runs, and use only
@@ -400,8 +403,15 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
         runs: list[tuple[int, int]],
         item_ready: list[bool] | None = None,
         item_lengths: list[int] | None = None,
+        token_offset: int = 0,
     ) -> LlmRequest:
-        req = make_request(request_id=request_id, prompt_len=prompt_len)
+        req = LlmRequest(
+            request_id=request_id,
+            max_new_tokens=4,
+            input_tokens=list(range(token_offset, token_offset + prompt_len)),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
         mask = torch.zeros(prompt_len, dtype=torch.int64)
         for start_pos, end_pos in runs:
             mask[start_pos:end_pos] = 1
@@ -435,6 +445,21 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
         assert not any(run_start < start < run_end for run_start, run_end in runs)
         assert not any(run_start < end < run_end for run_start, run_end in runs)
         assert is_mm_context_chunk_ready(req)
+
+    def leave_free_blocks(num_free: int):
+        blocker = manager.impl.create_kv_cache()
+        available_blocks = manager.get_num_free_blocks()
+        assert blocker.resume(manager._stream.cuda_stream)
+        for num_blocks in range(1, available_blocks + 2):
+            if not blocker.resize(num_blocks * TOKENS_PER_BLOCK):
+                break
+        else:
+            blocker.close()
+            pytest.fail("The blocker did not exhaust the resolved KV pool")
+        held_blocks = num_blocks - 1
+        assert held_blocks > num_free
+        assert blocker.resize((held_blocks - num_free) * TOKENS_PER_BLOCK)
+        return blocker
 
     # 1. Offer ending inside a ready run [80, 144): must not split the run or
     # exceed the 64-token scheduling charge.
@@ -676,20 +701,9 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
             ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
             connector_admission=KvCacheConnectorAdmissionConfig(),
         )
-        blocker = manager.impl.create_kv_cache()
+        blocker = leave_free_blocks(7)
         scheduled_pressure: list[LlmRequest] = []
         try:
-            available_blocks = manager.get_num_free_blocks()
-            assert blocker.resume(manager._stream.cuda_stream)
-            for num_blocks in range(1, available_blocks + 2):
-                if not blocker.resize(num_blocks * TOKENS_PER_BLOCK):
-                    break
-            else:
-                pytest.fail("The blocker did not exhaust the resolved KV pool")
-            held_blocks = num_blocks - 1
-            assert held_blocks > 7
-            assert blocker.resize((held_blocks - 7) * TOKENS_PER_BLOCK)
-
             connector.num_matched = 160
             adm_ready = make_mm_request(28, 224, [(80, 152), (160, 192)], item_ready=[False, False])
             competitor = LlmRequest(
@@ -739,6 +753,295 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
         manager.free_resources(adm_still_unready)
     finally:
         connector.admission_query_capable = False
+
+    # 6d. Store-aware shortest-uncached-first with real asynchronous connector
+    # parking (`take_scheduled_requests_pending_load` / `get_finished`): even
+    # when a stale ranking probe (32 tokens) causes `_ctx_fill_chunk` to shrink
+    # the first chunk to one block and the actual lookup offers 192 tokens
+    # before run `[192, 232)`, `_reserve_connector_prefix(..., load_async=True)`
+    # honors all 192 tokens, parks the request, and after `get_finished` resumes
+    # it to select the final suffix `[192, 248)` (while still rejecting a
+    # run-splitting async offer).
+    monkeypatch.setenv("TLLM_CTX_SRPT_STORE_AWARE", "1")
+
+    class _AsyncProbeScheduler(KvCacheConnectorScheduler):
+        supports_attention_dp = True
+        supports_admission_query = True
+        loads_async = True
+
+        def __init__(self) -> None:
+            super().__init__(None)
+            self.probe_tokens = 32
+            self.offer_tokens = 192
+            self.offers_by_id: dict[int, int] = {}
+
+        def build_connector_meta(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
+            return scheduler_output
+
+        def probe_num_matched_tokens(self, request: LlmRequest, num_computed_tokens: int) -> int:
+            return self.probe_tokens if request.request_id == 31 else 0
+
+        def get_num_new_matched_tokens(
+            self, request: LlmRequest, num_computed_tokens: int
+        ) -> tuple[int, bool]:
+            if request.request_id in self.offers_by_id:
+                return self.offers_by_id[request.request_id], True
+            if request.request_id in (31, 33, 34, 37):
+                return self.offer_tokens, True
+            return 0, False
+
+        def update_state_after_alloc(self, request: LlmRequest, block_ids: list[int]) -> None:
+            pass
+
+        def request_finished(self, request: LlmRequest, cache_block_ids: list[int]) -> bool:
+            return False
+
+    class _AsyncFinishWorker(KvCacheConnectorWorker):
+        supports_attention_dp = True
+
+        def __init__(self) -> None:
+            super().__init__(None)
+
+        def register_kv_caches(self, kv_cache_tensor: torch.Tensor) -> None:
+            pass
+
+        def start_load_kv(self, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def wait_for_layer_load(self, layer_idx: int, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def save_kv_layer(self, layer_idx: int, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def wait_for_save(self, stream: torch.cuda.Stream) -> None:
+            pass
+
+        def get_finished(
+            self, finished_gen_req_ids: list[int], started_loading_req_ids: list[int]
+        ) -> tuple[list[int], list[int]]:
+            return [], list(started_loading_req_ids)
+
+    async_probe_sched = _AsyncProbeScheduler()
+    real_async_connector = KvCacheConnectorManager(
+        _AsyncFinishWorker(),
+        async_probe_sched,
+        enable_attention_dp=True,
+        supports_admission_query=True,
+    )
+    manager.kv_connector_manager = real_async_connector
+    srpt_scheduled: list[LlmRequest] = []
+    try:
+        srpt_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=64,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        )
+        async_req = make_mm_request(31, 248, [(72, 160), (192, 232)], item_ready=[True, True])
+        bystander = LlmRequest(
+            request_id=32,
+            max_new_tokens=4,
+            input_tokens=list(range(2000, 2256)),
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        out = srpt_sched.schedule_request([bystander, async_req], set())
+        srpt_scheduled = list(out.context_requests)
+        assert async_req in out.context_requests
+        assert async_req.context_chunk_size == TOKENS_PER_BLOCK
+        batch = run(manager, async_req)
+        assert async_req.py_num_connector_matched_tokens == 192
+        assert async_req.context_current_position == 192
+        assert manager.kv_cache_map[31].history_length == 192
+        manager.report_batch_to_connector(batch)
+        real_async_connector.take_scheduled_requests_pending_load(batch)
+        assert async_req not in batch.context_requests
+        assert async_req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        real_async_connector.get_finished()
+        assert async_req.state == LlmRequestState.CONTEXT_INIT
+
+        out2 = srpt_sched.schedule_request([async_req], set())
+        assert out2.context_requests == [async_req]
+        assert srpt_sched.take_lost_kv_requests() == []
+        assert async_req.context_current_position == 192
+        assert async_req.context_chunk_size == 56
+        assert async_req.is_last_context_chunk
+
+        # A run-splitting async offer (128 inside [72, 160)) must still be rejected.
+        async_probe_sched.offer_tokens = 128
+        split_async_req = make_mm_request(33, 248, [(72, 160), (192, 232)], item_ready=[True, True])
+        assert schedule(manager, split_async_req, num_tokens=TOKENS_PER_BLOCK)
+        split_async_req.context_chunk_size = TOKENS_PER_BLOCK
+        split_batch = run(manager, split_async_req)
+        srpt_scheduled.append(split_async_req)
+        assert split_async_req.py_num_connector_matched_tokens == 0
+        assert split_async_req.context_current_position == 0
+        manager.report_batch_to_connector(split_batch)
+        real_async_connector.take_scheduled_requests_pending_load(split_batch)
+        real_async_connector.get_finished()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Commit-time readiness clamping under 12-page KV pressure with two
+        # async requests: req 39 has a 192-token hit followed by pending image
+        # [224, 256), so clamping to [192, 224) (7 pages, not 8) leaves 5 pages
+        # for req 40's 128-token hit covering oversized [40, 120).
+        async_probe_sched.offers_by_id = {39: 192, 40: 128}
+        commit_pair_blocker = leave_free_blocks(12)
+        try:
+            commit_req1 = make_mm_request(
+                39, 320, [(80, 176), (224, 256)], item_ready=[True, False]
+            )
+            commit_req2 = make_mm_request(
+                40, 224, [(40, 120), (128, 192)], item_ready=[True, True], token_offset=5000
+            )
+            assert schedule(manager, commit_req1, num_tokens=64)
+            commit_req1.context_chunk_size = 64
+            assert schedule(manager, commit_req2, num_tokens=32)
+            commit_req2.context_chunk_size = 32
+            srpt_scheduled.extend([commit_req1, commit_req2])
+            commit_batch = run(manager, commit_req1, commit_req2)
+            assert commit_req1.py_num_connector_matched_tokens == 192
+            assert commit_req2.py_num_connector_matched_tokens == 128
+            assert manager.kv_cache_map[39].capacity <= 224
+            manager.report_batch_to_connector(commit_batch)
+            real_async_connector.take_scheduled_requests_pending_load(commit_batch)
+            real_async_connector.get_finished()
+        finally:
+            async_probe_sched.offers_by_id.clear()
+            commit_pair_blocker.close()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Admission-time queries are disabled under attention DP; switch to a
+        # single-rank non-ADP real connector for the admission-time subcases.
+        from tensorrt_llm._torch.pyexecutor.connectors import kv_cache_connector as connector_module
+
+        monkeypatch.setattr(connector_module, "mpi_rank", lambda: 0)
+        monkeypatch.setattr(connector_module, "mpi_world_size", lambda: 1)
+        monkeypatch.setattr(connector_module, "mpi_broadcast", lambda value, root: value)
+        monkeypatch.setattr(connector_module, "mpi_allgather", lambda value: [value])
+        real_adm_connector = KvCacheConnectorManager(
+            _AsyncFinishWorker(),
+            async_probe_sched,
+            enable_attention_dp=False,
+            supports_admission_query=True,
+        )
+        manager.kv_connector_manager = real_adm_connector
+        assert manager.connector_admission_query_enabled()
+
+        # Admission-time 7-page KV pressure with a pending image [224, 256)
+        # ending at 256: `cover_admission_offer` must fall back to the 1-token
+        # suffix (capacity 193, 7 pages) before a 32-token bystander can take
+        # a page, retaining all 192 cached tokens and resuming [192, 256).
+        async_probe_sched.offer_tokens = 192
+        adm_async_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=128,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            connector_admission=KvCacheConnectorAdmissionConfig(),
+        )
+        pressure_blocker = leave_free_blocks(7)
+        try:
+            tight_async_req = make_mm_request(
+                34, 320, [(80, 176), (224, 256)], item_ready=[True, False]
+            )
+            bystander32 = LlmRequest(
+                request_id=38,
+                max_new_tokens=4,
+                input_tokens=list(range(3000, 3032)),
+                sampling_config=SamplingConfig(1),
+                is_streaming=False,
+            )
+            out_adm = adm_async_sched.schedule_request([tight_async_req, bystander32], set())
+            srpt_scheduled.extend(out_adm.context_requests)
+            assert out_adm.context_requests == [tight_async_req]
+            assert 192 < manager.kv_cache_map[34].capacity <= 224
+            tight_batch = run(manager, tight_async_req)
+            assert tight_async_req.py_num_connector_matched_tokens == 192
+            assert tight_async_req.context_current_position == 192
+            assert 192 < manager.kv_cache_map[34].capacity <= 224
+            assert manager.kv_cache_map[34].history_length == 192
+            manager.report_batch_to_connector(tight_batch)
+            real_adm_connector.take_scheduled_requests_pending_load(tight_batch)
+            assert tight_async_req not in tight_batch.context_requests
+            assert tight_async_req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            real_adm_connector.get_finished()
+            assert tight_async_req.state == LlmRequestState.CONTEXT_INIT
+        finally:
+            pressure_blocker.close()
+        tight_async_req.py_mm_encoder_state.item_ready[1] = True
+        out_tight = srpt_sched.schedule_request([tight_async_req], set())
+        assert out_tight.context_requests == [tight_async_req]
+        assert srpt_sched.take_lost_kv_requests() == []
+        assert tight_async_req.context_current_position == 192
+        assert tight_async_req.context_chunk_size == 64
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Two async bidirectional requests sharing 8 pages: req 35 has no
+        # forward window after its 64-token hit ([64, 144)), so booking the
+        # 1-token placeholder (65 -> 3 pages, not 128 -> 4 pages) leaves 5
+        # pages for req 36's 128-token hit covering oversized [40, 120).
+        async_probe_sched.offers_by_id = {35: 64, 36: 128}
+        pair_blocker = leave_free_blocks(8)
+        try:
+            pair_req1 = make_mm_request(35, 248, [(64, 144)], item_ready=[True])
+            pair_req2 = make_mm_request(
+                36, 224, [(40, 120), (128, 192)], item_ready=[True, True], token_offset=4000
+            )
+            out_pair = adm_async_sched.schedule_request([pair_req1, pair_req2], set())
+            srpt_scheduled.extend(out_pair.context_requests)
+            assert out_pair.context_requests == [pair_req1, pair_req2]
+            assert manager.kv_cache_map[35].capacity == 65
+            pair_batch = run(manager, pair_req1, pair_req2)
+            assert pair_req1.py_num_connector_matched_tokens == 64
+            assert pair_req2.py_num_connector_matched_tokens == 128
+            manager.report_batch_to_connector(pair_batch)
+            real_adm_connector.take_scheduled_requests_pending_load(pair_batch)
+            real_adm_connector.get_finished()
+        finally:
+            async_probe_sched.offers_by_id.clear()
+            pair_blocker.close()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        srpt_scheduled.clear()
+
+        # Causal MM request (`mm_bidirectional_blocks=False`) under 7-page KV
+        # pressure with pending image [224, 256): keep commit-time readiness
+        # clamping so [192, 224) fits in 7 pages and honors all 192 tokens.
+        async_probe_sched.offer_tokens = 192
+        causal_blocker = leave_free_blocks(7)
+        try:
+            causal_req = make_mm_request(37, 320, [(80, 176), (224, 256)], item_ready=[True, False])
+            causal_req.py_multimodal_data["mm_bidirectional_blocks"] = False
+            assert schedule(manager, causal_req, num_tokens=64)
+            causal_req.context_chunk_size = 64
+            srpt_scheduled.append(causal_req)
+            causal_batch = run(manager, causal_req)
+            assert causal_req.py_num_connector_matched_tokens == 192
+            assert causal_req.context_current_position == 192
+            assert manager.kv_cache_map[37].capacity == 224
+            manager.report_batch_to_connector(causal_batch)
+            real_adm_connector.take_scheduled_requests_pending_load(causal_batch)
+            real_adm_connector.get_finished()
+        finally:
+            causal_blocker.close()
+    finally:
+        real_async_connector.get_finished()
+        if manager.kv_connector_manager is not real_async_connector:
+            manager.kv_connector_manager.get_finished()
+        for req in srpt_scheduled:
+            manager.free_resources(req)
+        manager.kv_connector_manager = connector
 
     # 7. Warm local KV cache match ending inside a bidirectional MM run must
     # rematch down to a safe block boundary (updating the real cache's
@@ -1743,6 +2046,7 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
     store_scheduler._chunk_tail_breaks_draft_kv = False
     store_scheduler._attention_dp = False
     store_scheduler._requests = {}
+    store_scheduler._probe_chains = OrderedDict()
     store_scheduler._worker = SimpleNamespace(
         _chain=None, take_submitted_saves=lambda: submitted.pop(0) if submitted else set()
     )
