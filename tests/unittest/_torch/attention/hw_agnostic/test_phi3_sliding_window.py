@@ -12,6 +12,7 @@ from tensorrt_llm._torch.models.modeling_phi3 import (
     Phi3DecoderLayer,
     RopeParams,
 )
+from tensorrt_llm._torch.pyexecutor.py_executor_creator import _validate_phi3_cache_window
 
 pytestmark = pytest.mark.cpu_only
 
@@ -63,3 +64,19 @@ def test_phi3_sliding_window(window, overrides, expected):
     assert layer.self_attn.call_args.kwargs["attention_window_size"] == expected
     assert layer.self_attn.call_args.kwargs["lora_params"] is sentinel.lora_params
     assert "attention_window_size" not in layer.mlp.call_args.kwargs
+
+
+@pytest.mark.parametrize("windows", [[1024], [2047, 1024]])
+def test_phi3_rejects_short_kv_cache_window(windows):
+    config = SimpleNamespace(
+        architectures=["Phi3ForCausalLM"],
+        sliding_window=2047,
+        max_position_embeddings=4096,
+        num_hidden_layers=2,
+    )
+    cache = SimpleNamespace(max_attention_window=windows)
+    with pytest.raises(ValueError, match="max_attention_window.*2047"):
+        _validate_phi3_cache_window(config, cache, 4096)
+
+    # A shorter runtime sequence limit bounds how much history decode can need.
+    _validate_phi3_cache_window(config, cache, 1024)

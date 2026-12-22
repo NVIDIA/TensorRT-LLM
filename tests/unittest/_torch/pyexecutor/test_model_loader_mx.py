@@ -1033,8 +1033,8 @@ def _bf16_dense_runtime_config(**overrides: object) -> PostTransformRuntimeConfi
         "tied_word_embeddings": False,
         "rope_type": "default",
         "rope_fusion": True,
-        # Llama, Qwen, and Phi3 attention modules expose no window state, so their
-        # real tiny models realize `None`; Mistral tests override this to `"none"`.
+        # Llama and Qwen attention modules expose no window state, so their
+        # real tiny models realize `None`; Mistral and Phi3 expose a window state.
         "sliding_window": None,
     }
     values.update(overrides)
@@ -3718,10 +3718,9 @@ def test_phi3_dense_profile_qualifies_full_staged_lifecycle() -> None:
         loads_draft_weights=False,
     )
     assert decision.transform_abi_id == PHI3_DENSE_POST_TRANSFORM_LAYOUT_ABI_V1
-    assert (
-        PostTransformRuntimeConfig.from_model_config(producer.model_config, model=producer)
-        == _bf16_dense_runtime_config()
-    )
+    assert PostTransformRuntimeConfig.from_model_config(
+        producer.model_config, model=producer
+    ) == _bf16_dense_runtime_config(sliding_window="none")
     assert _phi3_layout_state(producer) == {
         "attention_type": modeling_phi3_mod.Phi3Attention.__name__,
         "qkv_weight_mode": WeightMode.FUSED_QKV_LINEAR,
@@ -3773,6 +3772,7 @@ def test_phi3_dense_profile_qualifies_tp2_rank_lifecycle(
         tp_size=2,
         moe_tp_size=2,
         attention_tp_size=2,
+        sliding_window="none",
     )
     assert _phi3_layout_state(producer)["qkv_weight_shape"] == (16, 16)
     assert _phi3_layout_state(producer)["gate_up_weight_shape"] == (32, 16)
@@ -3790,12 +3790,8 @@ def test_phi3_dense_profile_rejects_unregistered_subclass_root() -> None:
     assert decision.reason is PostTransformQualificationReason.ROOT_MODEL_CLASS_NOT_REGISTERED
 
 
-def test_phi3_dense_profile_realizes_configured_window_as_full_attention() -> None:
-    """A configured `sliding_window` still realizes full attention and qualifies.
-
-    Phi-3 4k checkpoints configure `sliding_window`, but the Phi3 root runs full
-    attention, so their realized runtime matches the qualified profile.
-    """
+def test_phi3_dense_profile_qualifies_uniform_sliding_window() -> None:
+    """All Phi3 layers use the same configured window."""
     model = _tiny_phi3_model(sliding_window=8)
 
     decision = mx_loading_mod.qualify_post_transform_profile(
@@ -3805,10 +3801,9 @@ def test_phi3_dense_profile_realizes_configured_window_as_full_attention() -> No
     )
 
     assert model.config.sliding_window == 8
-    assert (
-        PostTransformRuntimeConfig.from_model_config(model.model_config, model=model)
-        == _bf16_dense_runtime_config()
-    )
+    assert PostTransformRuntimeConfig.from_model_config(
+        model.model_config, model=model
+    ) == _bf16_dense_runtime_config(sliding_window="uniform")
     assert decision.qualified
     assert decision.profile is not None
     assert decision.profile.profile_id == "phi3-for-causal-lm-bf16-target-v1"
