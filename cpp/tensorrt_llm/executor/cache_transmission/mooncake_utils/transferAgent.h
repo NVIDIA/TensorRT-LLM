@@ -42,7 +42,7 @@ public:
     TransferState wait(int64_t timeout_ms = -1) const override;
 
 private:
-    void freeBatchLocked() const noexcept;
+    bool freeBatchLocked() const noexcept;
 
     transfer_engine_t mEngine;
     uint64_t mBatchId;

@@ -57,13 +57,38 @@ MooncakeTransferStatus::~MooncakeTransferStatus()
     }
 }
 
-void MooncakeTransferStatus::freeBatchLocked() const noexcept
+bool MooncakeTransferStatus::freeBatchLocked() const noexcept
 {
-    if (!mBatchFreed)
+    if (mBatchFreed)
     {
-        freeBatchID(mEngine, mBatchId);
-        mBatchFreed = true;
+        return true;
     }
+    int const rc = freeBatchID(mEngine, mBatchId);
+    if (rc == 0)
+    {
+        mBatchFreed = true;
+        return true;
+    }
+#ifdef BATCH_CLEANUP_DEFERRED
+    if (rc == BATCH_CLEANUP_DEFERRED)
+    {
+        mBatchFreed = true;
+        return true;
+    }
+#endif
+    // Mooncake returns Status::Code::kBatchBusy (4) while callbacks/slices are
+    // still unwinding; keep mBatchFreed false so callers continue polling.
+    constexpr int kMooncakeBatchBusy = 4;
+    if (rc == kMooncakeBatchBusy)
+    {
+        TLLM_LOG_DEBUG("freeBatchID returned BatchBusy (%d) for batch %llu; keeping batch open for retry", rc,
+            static_cast<unsigned long long>(mBatchId));
+        return false;
+    }
+    TLLM_LOG_WARNING(
+        "freeBatchID failed for batch %llu with code %d", static_cast<unsigned long long>(mBatchId), rc);
+    mBatchFreed = true;
+    return true;
 }
 
 TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
@@ -96,8 +121,11 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
                             static_cast<unsigned long long>(mBatchId), index, rc);
                     }
                 }
-                else if (status.status == STATUS_PENDING || status.status == STATUS_WAITING)
+                else if (status.status == STATUS_PENDING || status.status == STATUS_WAITING
+                    || status.status == STATUS_TIMEOUT)
                 {
+                    // With MC_SLICE_TIMEOUT, Mooncake can report STATUS_TIMEOUT while RDMA slices
+                    // are still in flight; treat it as pending until terminal or timeout_ms expires.
                     has_pending = true;
                 }
                 else if (status.status != STATUS_COMPLETED)
@@ -120,11 +148,13 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
             // kFAILURE or kSUCCESS so callers never reuse buffers during active DMA.
             if (!has_pending)
             {
-                mTerminalState = has_failed ? TransferState::kFAILURE : TransferState::kSUCCESS;
-                freeBatchLocked();
-                TLLM_LOG_DEBUG("Batch ID %llu freed in wait() with state %u", static_cast<unsigned long long>(mBatchId),
-                    static_cast<unsigned>(mTerminalState));
-                return mTerminalState;
+                if (freeBatchLocked())
+                {
+                    mTerminalState = has_failed ? TransferState::kFAILURE : TransferState::kSUCCESS;
+                    TLLM_LOG_DEBUG("Batch ID %llu freed in wait() with state %u",
+                        static_cast<unsigned long long>(mBatchId), static_cast<unsigned>(mTerminalState));
+                    return mTerminalState;
+                }
             }
         }
 
@@ -163,10 +193,12 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
             TLLM_LOG_ERROR("Failed to get transfer status for batch %llu, task %zu: error code %d",
                 static_cast<unsigned long long>(mBatchId), index, rc);
         }
-        else if (status.status == STATUS_PENDING || status.status == STATUS_WAITING)
+        else if (status.status == STATUS_PENDING || status.status == STATUS_WAITING
+            || status.status == STATUS_TIMEOUT)
         {
             TLLM_LOG_DEBUG(
-                "Transfer is pending for batch %llu, task %zu", static_cast<unsigned long long>(mBatchId), index);
+                "Transfer is pending for batch %llu, task %zu (status %d)", static_cast<unsigned long long>(mBatchId),
+                index, status.status);
             return false;
         }
         else if (status.status != STATUS_COMPLETED)
@@ -178,8 +210,11 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
     }
 
     // All tasks have reached a terminal state; free the batch regardless of success or failure.
+    if (!freeBatchLocked())
+    {
+        return false;
+    }
     mTerminalState = has_failed ? TransferState::kFAILURE : TransferState::kSUCCESS;
-    freeBatchLocked();
     TLLM_LOG_DEBUG("Batch ID %llu freed in isCompleted(), future calls will return true directly",
         static_cast<unsigned long long>(mBatchId));
     // Currently, we cannot distinguish between failed and completed from return value.
