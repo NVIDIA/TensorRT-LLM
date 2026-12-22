@@ -1404,14 +1404,15 @@ def _kda_2fp4_replay_layout(
     }
 
 
-def apply_kda_2fp4_state_layout(manager: MambaHybridCacheManagerV2) -> None:
-    """Store the manager's recurrent states as packed 2FP4 checkpoints.
-
-    Must run before the V2 pools are configured. Every SSM slot then holds one
-    ``STATE_BYTES_PER_HEAD`` payload per head instead of an FP32/BF16 state.
-    """
+def _kda_2fp4_ssm_plane(heads: int) -> TensorPlane:
+    """Each local head stores one packed checkpoint, including its scales."""
     from .kda_2fp4 import STATE_BYTES_PER_HEAD
 
+    return TensorPlane(MambaRole.SSM_STATE, (heads, 1, STATE_BYTES_PER_HEAD), torch.uint8)
+
+
+def apply_kda_2fp4_state_layout(manager: MambaHybridCacheManagerV2) -> None:
+    """Set the physical checkpoint layout before the manager declares its pools."""
     context = manager._state_layout
     if not context.mamba_pp_layers:
         return
@@ -1422,13 +1423,12 @@ def apply_kda_2fp4_state_layout(manager: MambaHybridCacheManagerV2) -> None:
         raise ValueError("KDA 2FP4 replay requires BF16 activations and Conv4.")
     if context.conv_state_layout != "q_k_v" or context.n_groups_per_rank != heads:
         raise ValueError("KDA 2FP4 replay requires equal Q/K/V heads.")
-    manager.ssm_state_shape = [heads, 1, STATE_BYTES_PER_HEAD]
-    manager.ssm_state_dtype = torch.uint8
-    manager.ssm_bytes = heads * STATE_BYTES_PER_HEAD
+    plane = _kda_2fp4_ssm_plane(heads)
+    manager.ssm_state_shape = list(plane.shape)
+    manager.ssm_state_dtype = plane.dtype
+    manager.ssm_bytes = plane.page_bytes
     manager._state_layout = replace(
-        context,
-        ssm_state_shape=tuple(manager.ssm_state_shape),
-        ssm_state_dtype=manager.ssm_state_dtype,
+        context, ssm_state_shape=plane.shape, ssm_state_dtype=plane.dtype
     )
 
 
@@ -1955,10 +1955,9 @@ def kda_2fp4_states_bytes_per_layer(
     params: RecurrentStateSpec | MambaKVCacheParams, mapping: Mapping
 ) -> int:
     """One KDA layer's Conv state and packed 2FP4 checkpoints on this rank."""
-    from .kda_2fp4 import STATE_BYTES_PER_HEAD
-
     geometry = _resolve_base_geometry_from_source(params, mapping, conv_state_layout="q_k_v")
-    return geometry.conv_bytes + geometry.effective_ssm_logical_shape[0] * STATE_BYTES_PER_HEAD
+    plane = _kda_2fp4_ssm_plane(geometry.effective_ssm_logical_shape[0])
+    return geometry.conv_bytes + plane.page_bytes
 
 
 def uses_kda_mtp_replay(model: torch.nn.Module) -> bool:
@@ -2992,7 +2991,11 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         if draft_layer_specs and spec_config is not None:
             draft_scratch_tokens = spec_config.max_draft_len + 1
         if not cls._replay_shares_state_slot:
-            kwargs["checkpoint_provider"] = cls._checkpoint_regions
+            kwargs["checkpoint_provider"] = (
+                cls._packed_checkpoint_regions
+                if kwargs["kv_cache_config"].mamba_state_config.kda_2fp4_replay
+                else cls._checkpoint_regions
+            )
         slope, intercept = super().get_cache_size_per_token(
             model_config, mapping, draft_scratch_tokens=draft_scratch_tokens, **kwargs
         )
@@ -3064,15 +3067,30 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         if RECURRENT_STATE_REGION not in self.region_layout:
             super()._setup_states()
             return
-        layers = self.region_layout.region(RECURRENT_STATE_REGION).layers
+        layer_ids = self.region_layout.region(RECURRENT_STATE_REGION).layer_ids
         self.all_ssm_states = [
-            self.get_region_buffer(RECURRENT_STATE_REGION, layer.model_layer, MambaRole.SSM_STATE)
-            for layer in layers
+            self.get_region_buffer(RECURRENT_STATE_REGION, layer_id, MambaRole.SSM_STATE)
+            for layer_id in layer_ids
         ]
         self.all_conv_states = [
-            self.get_region_buffer(RECURRENT_STATE_REGION, layer.model_layer, MambaRole.CONV_STATE)
-            for layer in layers
+            self.get_region_buffer(RECURRENT_STATE_REGION, layer_id, MambaRole.CONV_STATE)
+            for layer_id in layer_ids
         ]
+
+    @classmethod
+    def _packed_checkpoint_regions(
+        cls, geometry: MambaBaseGeometry, offsets: dict[int, int]
+    ) -> tuple[Region, ...]:
+        """Estimate checkpoints with the same physical plane that the 2FP4 kernels access."""
+        logical_shape = geometry.effective_ssm_logical_shape
+        plane = _kda_2fp4_ssm_plane(logical_shape[0])
+        packed = replace(
+            geometry,
+            ssm_logical_shape=logical_shape,
+            ssm_state_shape=plane.shape,
+            ssm_state_dtype=plane.dtype,
+        )
+        return cls._checkpoint_regions(packed, offsets)
 
     @staticmethod
     def _checkpoint_regions(

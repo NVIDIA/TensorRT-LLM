@@ -1248,6 +1248,7 @@ def test_k3_mla_regions_keep_every_buffer_layout(monkeypatch, fp8_layers: str) -
             )
         try:
             snapshots[mla_regions] = _buffer_layout_snapshot(manager)
+            assert manager._has_windowed_layer_groups
             windows[mla_regions] = {
                 key: manager.impl.get_group_life_cycle(
                     manager.impl.get_buffer_group_id(LayerId(manager.layer_offsets[key[0]]), key[1])
@@ -1272,6 +1273,9 @@ def test_k3_mla_regions_keep_every_buffer_layout(monkeypatch, fp8_layers: str) -
                     MLA_HP_RING_REGION,
                 ]
                 hp_group = manager.get_region_group_ids(MLA_HP_RING_REGION)[0]
+                assert manager.region_layout.layer_ids(MLA_HP_RING_REGION) == (
+                    manager.region_layout.layer_ids(FP4_MLA_LATENT_REGION)
+                )
                 assert (
                     manager.impl.get_group_life_cycle(hp_group).window_size
                     == manager.fp4_mla_layout.fp4_mla_hp_pool_size

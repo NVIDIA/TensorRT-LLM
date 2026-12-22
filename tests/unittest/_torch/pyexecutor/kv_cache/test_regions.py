@@ -220,6 +220,27 @@ def test_storing_finds_regions_by_their_declared_planes():
     assert layout.storing(KEY) == ()
 
 
+def test_layer_coverage_follows_the_declaration_through_compaction() -> None:
+    """Two regions can cover the same layer and keep different plane order and membership."""
+    layout = RegionLayout(regions=(_recurrent(layers=(3, 1)), _replay(layers=(1,))))
+    assert not layout.owners
+    assert layout.region("recurrent").layer_ids == (3, 1)
+    assert layout.layer_ids() == (1, 3)
+    assert layout.layer_ids("replay") == (1,)
+    assert layout.roles("recurrent", 1) == (SSM, CONV)
+    assert layout.roles("replay", 1) == (HISTORY, COUNT)
+    assert layout.roles("replay", 3) == ()
+
+    compact = layout.renumbered([1, 3])
+    layers = [SsmLayerConfig(layer_id=LayerId(i), buffers=[]) for i in (0, 1)]
+    _, native = lay_out_regions(compact.regions, layers)
+    assert native.region("recurrent").layer_ids == (1, 0)
+    assert native.layer_ids() == (0, 1)
+    assert native.layer_ids("replay") == (0,)
+    assert native.roles("replay", 0) == (HISTORY, COUNT)
+    assert native.owner(0, HISTORY) == native.region("replay")
+
+
 def test_lay_out_rejects_what_it_cannot_store():
     with pytest.raises(ValueError, match="unique"):
         lay_out_regions([_replay(), _replay()], _layers())

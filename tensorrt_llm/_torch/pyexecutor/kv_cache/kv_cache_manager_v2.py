@@ -5587,12 +5587,6 @@ class KVCacheManagerV2(BaseResourceManager):
         life_cycle = self.group_life_cycles[group]
         return life_cycle.window_size if isinstance(life_cycle, AttnLifeCycle) else None
 
-    def _has_windowed_layer_group(self) -> bool:
-        return any(
-            self.layer_group_window_size(group) is not None
-            for group in range(len(self.group_life_cycles))
-        )
-
     def _get_event_window_sizes_by_layer_group(
         self, attention_only: bool = False
     ) -> Dict[int, int]:
@@ -7055,11 +7049,7 @@ class KVCacheManagerV2(BaseResourceManager):
         A layer a declared region covers stays even with no buffers of its own:
         the region's buffers sit on it once laid out.
         """
-        region_layers = {
-            region_layer.model_layer
-            for region in self.region_layout.regions
-            for region_layer in region.layers
-        }
+        region_layers = set(self.region_layout.layer_ids())
         if config.layers and all(
             all(buffer.size != 0 for buffer in layer.buffers)
             and (layer.buffers or int(layer.layer_id) in region_layers)
@@ -11365,7 +11355,15 @@ class KVCacheManagerV2(BaseResourceManager):
     @cached_property
     def _has_windowed_layer_groups(self) -> bool:
         """Whether any layer group has a sliding window, mixed-precision tail groups included."""
-        return self._has_windowed_layer_group()
+        if self.region_layout.regions:
+            # One layer can host full history and a window in separate groups.
+            return any(
+                self.layer_group_window_size(group) is not None
+                for group in range(len(self.group_life_cycles))
+            )
+        return any(
+            getattr(layer, "sliding_window_size", None) for layer in self.impl.init_config.layers
+        )
 
     def cover_admission_offer(self, req: LlmRequest) -> bool:
         """Grow the allocation to the window this pass's admission answer moves the chunk to.

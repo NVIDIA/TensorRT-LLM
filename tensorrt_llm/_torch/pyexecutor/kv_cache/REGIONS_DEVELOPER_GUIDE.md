@@ -31,6 +31,28 @@ With 128-token blocks and a 19-token ring, a hit at token 256 needs both blocks 
 The hit also needs the second HP page and the KDA checkpoint at 256.
 The first HP page can be absent. The reader initializes its own replay slot.
 
+## Layer coverage and storage ownership
+
+The model backend selects the layers on each rank and groups their planes by lifecycle.
+Keep kernel constraints such as packing, strides and shared slot indices in that backend.
+Use the same physical shapes and data types for the budget, the allocation and the kernel views.
+
+| Phase | Owner | Source of layer and buffer information |
+|---|---|---|
+| Declaration | Model or attention backend | [`Region.layers`](regions.py) specifies the local layers and their planes. `Region.layer_ids` preserves declaration order for kernel views. |
+| Coordination | Backend assembling the regions | `RegionLayout.layer_ids(name)` returns sorted local IDs. Omit the name for the union. `roles(name, layer_id)` returns the declared roles. |
+| Native configuration | Cache manager | [`lay_out_regions()`](regions.py) validates each layer and role against existing layer buffers. It records each region buffer's owner. |
+| Execution | Shared runtime | Resolve each group by layer and role with `get_buffer_group_id()`. Read the group's window from `get_group_life_cycle()`. |
+
+Layer buffers and regions can coexist in one manager. Give each local layer and role pair one owner.
+An empty layer configuration identifies the layer and its kind for native validation.
+One layer can host several regions. For example, the FP4 latent keeps full history while the HP ring has a window.
+Use group lifecycles when a decision depends on the windows in a mixed layout.
+
+Query the declared layer IDs before storage allocation. After layer compaction, use the renumbered layout for all buffer lookups.
+For example, compacting local layers `[1, 3]` maps a region's declared order `[3, 1]` to `[1, 0]`.
+The sorted set of covered layers is then `[0, 1]`. Bind the kernel views in declaration order.
+
 ## Adding a region
 
 The model or backend resolves local layer IDs, tensor dimensions and data types before the provider declares storage.
@@ -137,20 +159,21 @@ managers compose the provider through the generic hooks above and the recurrent-
 | GDN | `GDNReplayRegion` (`modules/fla/replay_region.py`) | `Qwen35HybridCacheManager`, `Qwen4ExpHybridCacheManager` | `GDNMambaMetadata` (`modules/fla/gdn_metadata.py`) |
 | KDA | `KDAReplayRegion` (`modules/kimi_kda/replay_region.py`) | `KimiK3HybridCacheManager`, `Glm5NextCacheManager` | `KimiK3MambaMetadata` |
 
-Every provider follows the same contract:
+The family selects storage according to the lifetime of its replay data.
 
 | Case | Storage |
 |---|---|
-| Own slots (Mamba2, GDN Triton / CuTe / fused verify, KDA including Kimi K3 draft records) | `replay_state` (`REQUEST`, `NEVER`) over the local recurrent layers, `fixed_slot_count = ceil(IndexMapper capacity / max_util_for_resume)` |
+| Private request slots (Mamba2, GDN Triton / CuTe / fused verify, KDA fused and MTP replay) | `replay_state` (`REQUEST`, `NEVER`) over the local recurrent layers, `fixed_slot_count = ceil(IndexMapper capacity / max_util_for_resume)` |
+| KDA 2FP4 live rows | [`KDA2Fp4LiveHistory`](../../modules/kimi_kda/replay_region.py) reserves rows outside the pools. Suspension commits pending history into the checkpoint and releases the row. |
 | Shared slots (GDN FlashInfer ring, GLM5Next draft records, Kimi K3 SM107 and K3.1 replay, `K3UllCacheManager` checkpoints) | `shared_buffers()` adds the replay buffers to the layer's `SsmLayerConfig`. They use the recurrent state's slot index and lifecycle. |
 | Disaggregated context server | The manager omits the replay provider. Only Kimi K3 managers with independent replay slots declare `recurrent_state` on ranks with local KDA layers. |
 
-The provider binds the replay views (`bind_replay_pool`) before the state's `bind()`, keeps each
-request's replay slot (the manager's `replay_layer_group_id`, `get_replay_state_indices` and
-`cuda_replay_state_indices` delegate to it), resets a replay slot a generation request acquires for
-the first time, and hands the generation rows' replay slots to the state's `update`. Its `prepare`
-runs after the manager's state-index upload on every step, because a replay page can move while the
-recurrent-state slot stays. The family's metadata copies the replay slots into a static buffer the
+For pooled replay, the provider calls `bind_replay_pool` before the state's `bind()`.
+The manager delegates `replay_layer_group_id`, `get_replay_state_indices` and `cuda_replay_state_indices` to the provider.
+The provider resets each new generation slot and passes the generation rows' replay slots to the state's `update()`.
+Its `prepare()` runs every step, even when the manager skips the state-index upload.
+A replay page can move while the recurrent slot stays fixed.
+The family's metadata copies the replay slots into a static buffer the
 kernels read (`replay_state_indices`), or aliases `state_indices` when the replay buffers share the
 recurrent-state slots. Before the manager exists, the manager's `_estimate_fixed_region_bytes()`
 reserves the provider's fixed pool. Replay buffers are never transferred between disaggregated
@@ -259,9 +282,21 @@ The hybrid manager counts layer buffers and variable checkpoint regions in `_mam
 It charges fixed pools separately. Kimi commits checkpoints during prefill.
 The matrix and convolution history suffice to resume the prompt. Each reader initializes its private replay state.
 
+### Packed 2FP4 checkpoints
+
+The [KDA backend](../../modules/kimi_kda/cache_manager.py) uses `_kda_2fp4_ssm_plane()` for estimation and allocation.
+The SSM plane stores `[local_heads, 1, STATE_BYTES_PER_HEAD]` bytes as `uint8`. The convolution plane keeps its BF16 layout.
+Each live slot and each retained checkpoint costs the sum of these planes across the declared layers.
+
+The estimator budgets live history and batch buffers once through `_estimate_reserved_device_bytes()`.
+The generation worker reserves these bytes through `_get_reserved_device_bytes()` before it sizes the pools.
+A context worker needs only the checkpoint. A prefix hit or a transfer starts with empty history.
+Independent replay indices identify rows in the live table even when `replay_layer_group_id` is `None`.
+Use `uses_replay_slots` to determine whether the kernels need separate indices.
+
 ## The KDA replay region
 
-`KDAReplayRegion` declares `replay_state` only for independent slots, using the geometry from `KDAReplayState`.
+For fused and MTP replay with independent slots, `KDAReplayRegion` declares `replay_state` using the geometry from `KDAReplayState`.
 Kimi K3 and GLM5Next compose this provider in their model-specific cache managers and register it
 through `_region_providers()`. The provider declares the planes and capacity. The manager binds the replay views after native pool allocation.
 
@@ -384,7 +419,9 @@ counts their 374 blocks together.
 ## Testing a region
 
 - Compare the estimator's bytes with the allocated planes, including padding and any fixed pool.
+- Check the cost of live slots and retained checkpoints separately from history that a worker reserves once.
 - Check that each local layer and role has one owner after layer compaction.
+- Check that a window on one region remains visible when another region on the same layer keeps full history.
 - Exercise a rank that omits the region when the model supports that layout.
 - Check that suspension preserves values even if the physical slot changes on resume.
 - For required regions, remove one checkpoint and verify fallback to the previous common endpoint.

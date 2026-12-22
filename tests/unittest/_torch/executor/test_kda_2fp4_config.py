@@ -14,8 +14,10 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     kda_2fp4_states_bytes_per_layer,
 )
 from tensorrt_llm._torch.modules.kimi_kda.kda_2fp4 import HISTORY_SIZE, STATE_BYTES_PER_HEAD
+from tensorrt_llm._torch.modules.kimi_kda.recurrent_region import RECURRENT_STATE_REGION
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
+from tensorrt_llm._torch.pyexecutor.kv_cache.checkpoint import PeriodicCheckpoint
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm.llmapi.llm_args import (
@@ -91,6 +93,32 @@ def test_2fp4_configuration_and_physical_budget() -> None:
     conv_bytes = (3 * 4 * 128 // 2) * 3 * torch.bfloat16.itemsize
     assert actual == conv_bytes + 2 * STATE_BYTES_PER_HEAD
     assert params.get_states_bytes_per_layer(mapping) > actual
+
+
+def test_2fp4_region_budget_counts_packed_checkpoints_and_reserves_history_once() -> None:
+    """One request and one dummy need live slots. Only the request retains two checkpoints."""
+    model = _model_config()
+    mapping = Mapping(world_size=2, tp_size=2)
+    config = _cache_config(enable_block_reuse=True)
+    manager = KimiK3HybridCacheManager
+    history = manager._estimate_reserved_device_bytes(
+        model, mapping, max_batch_size=1, kv_cache_config=config
+    )
+    assert history > 0
+    with patch.object(manager, "_estimate_attention_cache_cost", return_value=(0, 0, 0)):
+        slope, fixed = manager.get_cache_size_per_token(
+            model,
+            mapping,
+            max_batch_size=1,
+            max_seq_len=64,
+            tokens_per_block=32,
+            kv_cache_config=config,
+            checkpoint_policies={RECURRENT_STATE_REGION: PeriodicCheckpoint(32)},
+        )
+    # Both KDA layers have two local heads and three BF16 convolution histories.
+    conv_bytes = 3 * 2 * 128 * 3 * torch.bfloat16.itemsize
+    slot_bytes = 2 * (2 * STATE_BYTES_PER_HEAD + conv_bytes)
+    assert (slope, fixed) == (0, 4 * slot_bytes + history)
 
 
 @pytest.mark.parametrize(
@@ -202,14 +230,21 @@ def test_2fp4_pp_history_rows(
     mgr.is_disagg = disagg
     mgr._num_reserved_dummy_slots = 1
     mgr.mamba_pp_layers = [0]
+    mgr.layer_offsets = {0: 0}
     mgr._state_layout = SimpleNamespace(
         mamba_pp_layers=(0,),
         ssm_state_shape=(4, 1, STATE_BYTES_PER_HEAD),
+        ssm_state_dtype=torch.uint8,
         conv_state_shape=(3 * 4 * 128, 3),
+        conv_state_dtype=torch.bfloat16,
         max_batch_size=2,
     )
     mgr._kda_replay = KDA2Fp4ReplayState(None)
-    mgr._region_providers()
+    mgr._declare_regions()
+    if manager == "kimi_k3":
+        (checkpoint,) = mgr.region_layout.regions
+        assert checkpoint.name == RECURRENT_STATE_REGION
+        assert checkpoint.bytes_per_slot() == 4 * STATE_BYTES_PER_HEAD + 3 * 4 * 128 * 3 * 2
     live = mgr._kda_replay_region
     assert isinstance(live, KDA2Fp4LiveHistory)
     live.bind(None, {}, (), batch_capacity=2, device=torch.device("cpu"))
