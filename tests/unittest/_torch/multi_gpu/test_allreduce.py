@@ -94,7 +94,7 @@ def _run_twoshot_fallback_warning(_):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2,
                     reason="Requires at least 2 GPUs for this test")
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(180, method="thread")
 def test_twoshot_fallback_warning_once():
     if not (torch.cuda.can_device_access_peer(0, 1)
             and torch.cuda.can_device_access_peer(1, 0)):
