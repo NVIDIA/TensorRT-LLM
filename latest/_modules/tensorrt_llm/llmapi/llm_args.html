@@ -418,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -902,6 +902,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/watermarking.html">Text Watermarking</a></li>
@@ -914,6 +915,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -8336,6 +8338,18 @@ window.runMermaid = runMermaid;</script>
 <span class="k">class</span><span class="w"> </span><span class="nc">MambaStateConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Configuration for reusable Mamba recurrent-state snapshots."""</span>
 
+    <span class="n">kda_2fp4_replay</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Enable native NVFP4 KDA replay for one-token decode "</span>
+        <span class="s2">"or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 "</span>
+        <span class="s2">"values with E4M3 block scales. Prefill reads and writes the packed "</span>
+        <span class="s2">"checkpoint; decode uses native NVFP4 checkpoint projections and "</span>
+        <span class="s2">"BF16 K/U plus FP32 cumulative-G history of length 16. Requires "</span>
+        <span class="s2">"Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), "</span>
+        <span class="s2">"SM100/SM103, and KV cache manager V2. Disabled by default."</span><span class="p">)</span>
+
     <span class="n">periodic_snapshot_interval</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
@@ -9602,6 +9616,20 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
+<div class="viewcode-block" id="KvCacheConfig.validate_kda_2fp4_replay">
+<a class="viewcode-back" href="../../../llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.validate_kda_2fp4_replay">[docs]</a>
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_kda_2fp4_replay</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'KvCacheConfig'</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">kda_2fp4_replay</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">use_kv_cache_manager_v2</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"KDA 2FP4 replay requires KV cache manager V2."</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_kv_pool_rebalance</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"KDA 2FP4 replay requires enable_kv_pool_rebalance=False."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
+
+
 <div class="viewcode-block" id="KvCacheConfig.validate_mamba_snapshot_offsets">
 <a class="viewcode-back" href="../../../llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.validate_mamba_snapshot_offsets">[docs]</a>
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
@@ -9979,7 +10007,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="sd">    Dense DWDP (enable_dense) also shards the replicated dense weights of the</span>
 <span class="sd">    MoE decoder layers, over the DWDP group or, without expert DWDP</span>
-<span class="sd">    (enable_experts=False), over the attention-DP ranks of one instance.</span>
+<span class="sd">    (enable_experts=False), over the attention-DP or Ulysses context-parallel ranks of one instance.</span>
 <span class="sd">    """</span>
     <span class="n">enable_experts</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
@@ -9987,9 +10015,10 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"Expert DWDP: each worker of the DWDP group stores a range of the "</span>
         <span class="s2">"routed experts and prefetches the others from its peers. Set it to "</span>
         <span class="s2">"False, with enable_dense, for dense DWDP alone on one attention-DP "</span>
-        <span class="s2">"instance (enable_attention_dp with tensor_parallel_size &gt; 1), whose "</span>
-        <span class="s2">"dense weights are then sharded over the instance's attention-DP "</span>
-        <span class="s2">"ranks; the expert DWDP fields (dwdp_size, num_groups, "</span>
+        <span class="s2">"instance (enable_attention_dp with tensor_parallel_size &gt; 1) or one "</span>
+        <span class="s2">"Ulysses context-parallel instance (context_parallel_size &gt; 1 at "</span>
+        <span class="s2">"tensor_parallel_size 1), whose dense weights are then sharded over "</span>
+        <span class="s2">"those ranks; the expert DWDP fields (dwdp_size, num_groups, "</span>
         <span class="s2">"num_experts_per_worker, num_prefetch_experts, contention_opt, "</span>
         <span class="s2">"num_prefetch_slots) must then keep their defaults."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
@@ -9999,21 +10028,16 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"Dense DWDP: row-shard the replicated dense weights of the MoE decoder "</span>
         <span class="s2">"layers (attention, shared expert, router and the other dense weights "</span>
         <span class="s2">"of the MoE block) over the DWDP group, or without expert DWDP over the "</span>
-        <span class="s2">"attention-DP ranks of the instance, and gather each layer into small "</span>
-        <span class="s2">"staging slots two layers ahead of its use, which frees most of them "</span>
-        <span class="s2">"for the KV cache. Only for models whose decoder layers provide dense "</span>
-        <span class="s2">"DWDP roots (Kimi-K3), on context servers: trtllm-serve refuses it on a "</span>
-        <span class="s2">"generation server (--server_role GENERATION, TRTLLM_DISAGG_ROLE="</span>
-        <span class="s2">"generation, or a generation server of a disaggregated MPI launch) and "</span>
-        <span class="s2">"warns on any other server without the context role, so launch "</span>
-        <span class="s2">"context servers with --server_role CONTEXT (gRPC servers: "</span>
-        <span class="s2">"TRTLLM_DISAGG_ROLE=context). Every server of the DWDP group must set "</span>
-        <span class="s2">"the same value. It needs eager execution "</span>
-        <span class="s2">"(no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA "</span>
-        <span class="s2">"or speculative config, locality domains off, pipeline and context "</span>
-        <span class="s2">"parallel size 1 and FABRIC peer handles; with expert DWDP also tensor "</span>
-        <span class="s2">"parallel size 1 and disable_overlap_scheduler=True, without it "</span>
-        <span class="s2">"enable_attention_dp with tensor_parallel_size &gt; 1."</span><span class="p">,</span>
+        <span class="s2">"attention-DP or Ulysses context-parallel ranks of the instance, and "</span>
+        <span class="s2">"gather each layer into small staging slots two layers ahead of its "</span>
+        <span class="s2">"use, which frees most of them for the KV cache. Only for models whose "</span>
+        <span class="s2">"decoder provides dense DWDP roots (Kimi-K3), on context servers "</span>
+        <span class="s2">"(trtllm-serve refuses it on generation servers and warns without "</span>
+        <span class="s2">"--server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of "</span>
+        <span class="s2">"the group must set the same value. Requires eager execution (no CUDA "</span>
+        <span class="s2">"graphs, torch.compile or prefill CUDA graphs), no sleep or LoRA, no "</span>
+        <span class="s2">"speculative config except DSpark with context_kv_only=True, locality "</span>
+        <span class="s2">"domains off, pipeline_parallel_size=1 and FABRIC peer handles."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
     <span class="n">copy_mode</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Literal</span><span class="p">[</span><span class="s2">"per_slice"</span><span class="p">,</span> <span class="s2">"batched"</span><span class="p">,</span> <span class="s2">"gather"</span><span class="p">]]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
@@ -10174,7 +10198,9 @@ window.runMermaid = runMermaid;</script>
     <span class="s2">"runs either with expert DWDP (dwdp_config.enable_experts=True, "</span>
     <span class="s2">"dwdp_size &gt; 1, tensor_parallel_size=1, disable_overlap_scheduler=True) or "</span>
     <span class="s2">"without it on an attention-DP instance (dwdp_config.enable_experts=False, "</span>
-    <span class="s2">"enable_attention_dp=True, tensor_parallel_size &gt; 1)"</span><span class="p">)</span>
+    <span class="s2">"enable_attention_dp=True, tensor_parallel_size &gt; 1) or a Ulysses CP "</span>
+    <span class="s2">"instance (dwdp_config.enable_experts=False, context_parallel_size &gt; 1, "</span>
+    <span class="s2">"tensor_parallel_size=1)"</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_validate_dense_dwdp_launch</span><span class="p">(</span><span class="n">args</span><span class="p">:</span> <span class="s1">'TorchLlmArgs'</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -10183,10 +10209,9 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    With expert DWDP the dense rows are sharded over the DWDP group, with</span>
 <span class="sd">    tensor parallel size 1 and the overlap scheduler off, as expert DWDP runs.</span>
 <span class="sd">    Without it every rank of an attention-DP instance (tensor parallel size</span>
-<span class="sd">    &gt; 1) holds the same dense weights, so the rows are sharded over the</span>
-<span class="sd">    attention-DP group, and the overlap scheduler may stay on. Any other</span>
-<span class="sd">    launch is rejected with a message that names both modes, including expert</span>
-<span class="sd">    DWDP over an attention-DP instance. In both modes:</span>
+<span class="sd">    &gt; 1) or Ulysses CP instance (cp_config.cp_type=ULYSSES, tensor parallel</span>
+<span class="sd">    size 1) holds the same dense weights, so the rows are sharded over that</span>
+<span class="sd">    group and the overlap scheduler may stay on. In both modes:</span>
 
 <span class="sd">    * no ``cuda_graph_config`` or ``torch_compile_config``, and prefill CUDA</span>
 <span class="sd">      graphs disabled: the per-layer hooks need eager single-stream execution,</span>
@@ -10194,13 +10219,14 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">      reads with stream events in every forward;</span>
 <span class="sd">    * no ``sleep_config``: the moved weights live in the staging slots and the</span>
 <span class="sd">      row store, outside the memory pools that sleep and wake-up manage;</span>
-<span class="sd">    * no ``lora_config`` or ``speculative_config``: they read layer weights</span>
-<span class="sd">      outside the layer's read window;</span>
+<span class="sd">    * no ``lora_config``, and no ``speculative_config`` except a DSpark drafter</span>
+<span class="sd">      with ``context_kv_only=True``: other speculative configs read layer</span>
+<span class="sd">      weights outside the layer's read window, while ``context_kv_only`` folds</span>
+<span class="sd">      draft projection into target prefill hidden-state capture;</span>
 <span class="sd">    * ``enable_locality_domains`` off: locality domains make ``Linear`` and</span>
 <span class="sd">      ``MLA`` keep ``_locality_domain_*`` shard copies of their weights, which</span>
 <span class="sd">      dense DWDP does not move, so they would stay replicated;</span>
-<span class="sd">    * pipeline and context parallel size 1: every rank of the group holds</span>
-<span class="sd">      every layer.</span>
+<span class="sd">    * pipeline parallel size 1: every rank of the group holds every layer.</span>
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">reject_mode</span><span class="p">(</span><span class="n">actual</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">NoReturn</span><span class="p">:</span>
@@ -10216,11 +10242,28 @@ window.runMermaid = runMermaid;</script>
             <span class="s2">"dwdp_config.enable_dense=False."</span><span class="p">)</span>
 
     <span class="n">tp_size</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">tensor_parallel_size</span>
+    <span class="n">cp_size</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">context_parallel_size</span>
     <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">dwdp_config</span><span class="o">.</span><span class="n">enable_experts</span><span class="p">:</span>
         <span class="k">if</span> <span class="n">tp_size</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
             <span class="n">reject_mode</span><span class="p">(</span><span class="sa">f</span><span class="s2">"expert DWDP with tensor_parallel_size=</span><span class="si">{</span><span class="n">tp_size</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">args</span><span class="o">.</span><span class="n">disable_overlap_scheduler</span><span class="p">:</span>
             <span class="n">reject_mode</span><span class="p">(</span><span class="s2">"expert DWDP with disable_overlap_scheduler=False"</span><span class="p">)</span>
+    <span class="k">elif</span> <span class="n">cp_size</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="n">cp_type</span> <span class="o">=</span> <span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span>
+                   <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">cp_type</span> <span class="o">!=</span> <span class="n">CpType</span><span class="o">.</span><span class="n">ULYSSES</span><span class="p">:</span>
+            <span class="n">reject</span><span class="p">(</span><span class="s2">"cp_config.cp_type=ULYSSES with context_parallel_size &gt; 1"</span><span class="p">,</span>
+                   <span class="sa">f</span><span class="s2">"cp_config.cp_type=</span><span class="si">{</span><span class="n">cp_type</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">enable_attention_dp</span><span class="p">:</span>
+            <span class="n">reject</span><span class="p">(</span>
+                <span class="s2">"enable_attention_dp=False with Ulysses context parallelism "</span>
+                <span class="s2">"(the dense group is the context-parallel group)"</span><span class="p">,</span>
+                <span class="s2">"enable_attention_dp=True"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">tp_size</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="n">reject</span><span class="p">(</span><span class="s2">"tensor_parallel_size=1 with Ulysses context parallelism"</span><span class="p">,</span>
+                   <span class="sa">f</span><span class="s2">"tensor_parallel_size=</span><span class="si">{</span><span class="n">tp_size</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="k">elif</span> <span class="n">cp_size</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="n">reject</span><span class="p">(</span><span class="s2">"context_parallel_size &gt;= 1"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"context_parallel_size=</span><span class="si">{</span><span class="n">cp_size</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
     <span class="k">else</span><span class="p">:</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">args</span><span class="o">.</span><span class="n">enable_attention_dp</span><span class="p">:</span>
             <span class="n">reject_mode</span><span class="p">(</span><span class="s2">"no expert DWDP and enable_attention_dp=False"</span><span class="p">)</span>
@@ -10234,15 +10277,23 @@ window.runMermaid = runMermaid;</script>
         <span class="n">reject</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"prefill_cuda_graph_backend='</span><span class="si">{</span><span class="n">PrefillCudaGraphBackend</span><span class="o">.</span><span class="n">DISABLED</span><span class="si">}</span><span class="s2">'"</span><span class="p">,</span>
             <span class="sa">f</span><span class="s2">"prefill_cuda_graph_backend='</span><span class="si">{</span><span class="n">prefill_graphs</span><span class="si">}</span><span class="s2">'"</span><span class="p">)</span>
-    <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"sleep_config"</span><span class="p">,</span> <span class="s2">"lora_config"</span><span class="p">,</span> <span class="s2">"speculative_config"</span><span class="p">):</span>
+    <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"sleep_config"</span><span class="p">,</span> <span class="s2">"lora_config"</span><span class="p">):</span>
         <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">args</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">reject</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">=None"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> is set"</span><span class="p">)</span>
+    <span class="n">spec</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">speculative_config</span>
+    <span class="k">if</span> <span class="n">spec</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">)</span>
+                                 <span class="ow">and</span> <span class="n">spec</span><span class="o">.</span><span class="n">context_kv_only</span><span class="p">):</span>
+        <span class="n">reject</span><span class="p">(</span>
+            <span class="s2">"speculative_config=None or a DSpark drafter with "</span>
+            <span class="s2">"context_kv_only=True"</span><span class="p">,</span>
+            <span class="sa">f</span><span class="s2">"speculative_config is a </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">spec</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">"</span> <span class="o">+</span>
+            <span class="p">(</span><span class="s2">" with context_kv_only=False"</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span>
+                <span class="n">spec</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">)</span> <span class="k">else</span> <span class="s2">""</span><span class="p">))</span>
     <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">enable_locality_domains</span><span class="p">:</span>
         <span class="n">reject</span><span class="p">(</span><span class="s2">"enable_locality_domains=False"</span><span class="p">,</span> <span class="s2">"enable_locality_domains=True"</span><span class="p">)</span>
-    <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"pipeline_parallel_size"</span><span class="p">,</span> <span class="s2">"context_parallel_size"</span><span class="p">):</span>
-        <span class="n">size</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">args</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">size</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="n">reject</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">=1"</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">=</span><span class="si">{</span><span class="n">size</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">pipeline_parallel_size</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="n">reject</span><span class="p">(</span><span class="s2">"pipeline_parallel_size=1"</span><span class="p">,</span>
+               <span class="sa">f</span><span class="s2">"pipeline_parallel_size=</span><span class="si">{</span><span class="n">args</span><span class="o">.</span><span class="n">pipeline_parallel_size</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">BaseLlmArgs</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
@@ -10547,7 +10598,7 @@ window.runMermaid = runMermaid;</script>
             <span class="s1">'kimi_k2'</span><span class="p">,</span> <span class="s1">'kimi_k25'</span><span class="p">,</span> <span class="s1">'k-exaone'</span><span class="p">,</span> <span class="s1">'beam_harmony_text'</span><span class="p">,</span>
             <span class="s1">'deepseek_v4'</span><span class="p">,</span> <span class="s1">'deepseek_v41'</span><span class="p">,</span> <span class="s1">'glm'</span><span class="p">,</span> <span class="s1">'glm45'</span><span class="p">,</span> <span class="s1">'glm47'</span><span class="p">,</span>
             <span class="s1">'glm_moe_dsa'</span><span class="p">,</span> <span class="s1">'inkling'</span><span class="p">,</span> <span class="s1">'kimi_k3'</span><span class="p">,</span> <span class="s1">'kimi_k31'</span><span class="p">,</span> <span class="s1">'minimax_m3'</span><span class="p">,</span>
-            <span class="s1">'mistral_large_4'</span><span class="p">,</span> <span class="s1">'musespark'</span><span class="p">,</span> <span class="s1">'nemotron-v3'</span><span class="p">,</span> <span class="s1">'qwen4'</span><span class="p">))</span>
+            <span class="s1">'mistral_large_4'</span><span class="p">,</span> <span class="s1">'musespark'</span><span class="p">,</span> <span class="s1">'nemotron-v3'</span><span class="p">,</span> <span class="s1">'qwen4'</span><span class="p">,</span> <span class="s1">'ergo'</span><span class="p">))</span>
 
     <span class="c1"># TODO[Superjomn]: To deprecate this config.</span>
     <span class="n">decoding_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">object</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
@@ -11445,6 +11496,17 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. The output is identical to tokenizing the whole prompt."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
 
+    <span class="n">enable_tokenization_cache_split_encode</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"With enable_tokenization_cache, the cache cuts the text that it tokenizes before occurrences of the "</span>
+        <span class="s2">"tokenizer's BOS token. The fast tokenizer encodes the pieces in parallel in one call. This helps only "</span>
+        <span class="s2">"when a prompt contains the BOS token many times. Each piece but the last holds at least one eighth of "</span>
+        <span class="s2">"the text. At startup, the cache checks a probe string against the tokenizer's own call. It checks the "</span>
+        <span class="s2">"first prompt the same way. If either check fails, the cache tokenizes whole texts. Only the LLM's input "</span>
+        <span class="s2">"processor applies this option; the disaggregated router and trtllm-render do not."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+
     <span class="n">prompt_token_cache_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PromptTokenCacheConfig</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
@@ -11969,6 +12031,28 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"kv_cache_config.defer_generation_only_release is used only "</span>
                 <span class="s2">"by the overlap scheduler loop, which needs "</span>
                 <span class="s2">"disable_overlap_scheduler=False and pipeline_parallel_size=1."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
+
+
+<div class="viewcode-block" id="TorchLlmArgs.validate_kda_2fp4_speculation">
+<a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_kda_2fp4_speculation">[docs]</a>
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_kda_2fp4_speculation</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'TorchLlmArgs'</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""KDA 2FP4 replay verifies a linear DSpark chain of one width per step."""</span>
+        <span class="n">spec</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_config</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">kda_2fp4_replay</span> <span class="ow">or</span> <span class="n">spec</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"KDA 2FP4 speculative decoding currently supports DSpark only"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="mi">2</span> <span class="o">&lt;=</span> <span class="n">spec</span><span class="o">.</span><span class="n">tokens_per_gen_step</span> <span class="o">&lt;=</span> <span class="mi">8</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"KDA 2FP4 DSpark requires 1..7 draft tokens"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">spec</span><span class="o">.</span><span class="n">enable_confidence_scheduling</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"KDA 2FP4 DSpark does not support "</span>
+                <span class="s2">"speculative_config.enable_confidence_scheduling: its "</span>
+                <span class="s2">"verification needs one draft width for every request of a step"</span>
+            <span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -13681,9 +13765,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -814,7 +816,8 @@ conversations sharing a long system preamble are told apart without
 comparing the preamble.</p></li>
 <li><p>The router of a disaggregated server uses the same cache for its routing
 token ids when its <code class="docutils literal notranslate"><span class="pre">context_servers</span></code> / <code class="docutils literal notranslate"><span class="pre">generation_servers</span></code> section sets
-<code class="docutils literal notranslate"><span class="pre">enable_tokenization_cache</span></code>. The candidate scan runs outside the cache lock.</p></li>
+<code class="docutils literal notranslate"><span class="pre">enable_tokenization_cache</span></code>. The candidate scan runs outside the cache lock.
+The router’s cache does not apply <code class="docutils literal notranslate"><span class="pre">enable_tokenization_cache_split_encode</span></code>.</p></li>
 <li><p>An unexpected exception inside the cache disables it, with a warning, and the
 request is tokenized normally. A cache problem never fails a request.</p></li>
 <li><p>The cache logs its configuration at startup and, every 1000 cache-eligible
@@ -824,6 +827,56 @@ prompts were routed to another frontend and how many were tokenized locally
 because routing failed (see below), and its occupancy, so a cache that is
 enabled but never hitting is visible in the server log.</p></li>
 </ul>
+</section>
+<section id="split-encode">
+<h2>Split encode<a class="headerlink" href="#split-encode" title="Link to this heading">#</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">enable_tokenization_cache_split_encode:</span> <span class="pre">true</span></code> (prototype, off by default) makes the
+cache tokenize the text it encodes in pieces. It needs
+<code class="docutils literal notranslate"><span class="pre">enable_tokenization_cache</span></code>; without the cache, the LLM logs a warning and
+ignores the option.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">enable_tokenization_cache</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="nt">enable_tokenization_cache_split_encode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p>The cache cuts the text before occurrences of the tokenizer’s BOS token.
+Every piece but the last holds at least one eighth of the text, so a text
+has at most 8 pieces.</p></li>
+<li><p>The fast tokenizer’s backend encodes the pieces in parallel in one call. The
+ids and offsets equal those of the whole text. A text that stays one piece is
+tokenized by the tokenizer’s own call.</p></li>
+<li><p>It helps only when prompts contain the BOS token many times, for example a
+chat template that writes BOS before every message. Many templates write BOS
+once or not at all. Their prompts stay one piece, and the option has no
+effect.</p></li>
+<li><p>It lowers the latency of one long text that the cache cannot splice. On an
+agentic multi-turn load with long prompts, the frontend input-processor stage
+took 26.2 ms instead of 40.8 ms. End-to-end throughput and TTFT moved by less
+than the run-to-run variation.</p></li>
+<li><p>The cache encodes the pieces on its own copy of the tokenizer’s backend.
+Truncation, padding or special-token state that other callers leave on the
+shared tokenizer does not reach the pieces.</p></li>
+<li><p>Only the LLM’s input processor applies the option. The router of a
+disaggregated server and <code class="docutils literal notranslate"><span class="pre">trtllm-render</span></code> tokenize whole texts.</p></li>
+</ul>
+<p>The cache logs a warning and tokenizes whole texts when any of these holds:</p>
+<ul class="simple">
+<li><p>the tokenizer has no fast backend, or no BOS token;</p></li>
+<li><p>the tokenizer’s class overrides a method of the Hugging Face fast
+tokenizer’s call, such as <code class="docutils literal notranslate"><span class="pre">_encode_plus</span></code> or <code class="docutils literal notranslate"><span class="pre">tokenize</span></code>, or a subclass of
+<code class="docutils literal notranslate"><span class="pre">TransformersTokenizer</span></code> wraps it and overrides <code class="docutils literal notranslate"><span class="pre">__call__</span></code>;</p></li>
+<li><p>the BOS token is not an added token or is normalized;</p></li>
+<li><p>any added token strips whitespace (<code class="docutils literal notranslate"><span class="pre">lstrip</span></code> or <code class="docutils literal notranslate"><span class="pre">rstrip</span></code>) or matches single
+words only;</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">split_special_tokens</span></code> is on;</p></li>
+<li><p>another added token can match across a cut;</p></li>
+<li><p>the tokenizer cannot be copied;</p></li>
+<li><p>a probe string, cut before every BOS token, encodes differently in pieces
+than whole;</p></li>
+<li><p>the first prompt encodes differently in pieces than whole.</p></li>
+</ul>
+<p>With the option on, the periodic <code class="docutils literal notranslate"><span class="pre">INFO</span></code> line also reports how many texts the
+cache cut into two or more pieces. It says “no text was cut” when none were.</p>
 </section>
 <section id="multiple-serving-frontends">
 <h2>Multiple serving frontends<a class="headerlink" href="#multiple-serving-frontends" title="Link to this heading">#</a></h2>
@@ -1002,6 +1055,7 @@ as one added token that does not strip its neighbours.</p></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#overview">Overview</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#enabling-the-cache">Enabling the cache</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scope-and-safety">Scope and safety</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#split-encode">Split encode</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#multiple-serving-frontends">Multiple serving frontends</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#measured-effect">Measured effect</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#node-shared-prompt-token-cache">Node-shared prompt token cache</a></li>
@@ -1096,9 +1150,9 @@ as one added token that does not strip its neighbours.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

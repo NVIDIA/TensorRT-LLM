@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -760,7 +762,7 @@ SPDX-License-Identifier: Apache-2.0
 <li><p><strong>Guided decoding is supported</strong> with the <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code> backend (<code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code>), including JSON-schema constrained output.</p></li>
 <li><p><strong>Speculative decoding is supported</strong> with a DFlash2 drafter and with model-free suffix-automaton (SA) drafting; see <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a> below.</p></li>
 <li><p><strong>Agentic workloads</strong> (long multi-turn sessions, up to the full 1M-token context) have two curated recipes; see <a class="reference internal" href="#agentic-workloads">Agentic Workloads</a> below.</p></li>
-<li><p><strong>Disaggregated serving:</strong> the KV cache manager v2 keeps disaggregated serving on the NIXL backend with the Python transceiver runtime, which are the defaults (<code class="docutils literal notranslate"><span class="pre">cache_transceiver_config:</span> <span class="pre">{backend:</span> <span class="pre">NIXL,</span> <span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON}</span></code>); other transceiver configurations are refused at startup. Some disaggregated configurations additionally require adjusting the attention-kernel library selection with <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS=-fallback</span></code> in the server environment (this removes the fallback attention library from the default selection order). On GB300 (<code class="docutils literal notranslate"><span class="pre">SM103</span></code>, aarch64) also set <code class="docutils literal notranslate"><span class="pre">UCX_TLS=cuda_copy,cuda_ipc,sm,self,tcp</span></code> in every worker environment: with the default UCX transport list, NIXL memory registration fails at startup (<code class="docutils literal notranslate"><span class="pre">registerMem:</span> <span class="pre">registration</span> <span class="pre">failed</span> <span class="pre">for</span> <span class="pre">the</span> <span class="pre">specified</span> <span class="pre">or</span> <span class="pre">all</span> <span class="pre">potential</span> <span class="pre">backends</span></code>).</p></li>
+<li><p><strong>Disaggregated serving:</strong> the KV cache manager v2 keeps disaggregated serving on the NIXL backend with the Python transceiver runtime, which are the defaults (<code class="docutils literal notranslate"><span class="pre">cache_transceiver_config:</span> <span class="pre">{backend:</span> <span class="pre">NIXL,</span> <span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON}</span></code>); other transceiver configurations are refused at startup. On GB300 (<code class="docutils literal notranslate"><span class="pre">SM103</span></code>, aarch64) also set <code class="docutils literal notranslate"><span class="pre">UCX_TLS=cuda_copy,cuda_ipc,sm,self,tcp</span></code> in every worker environment: with the default UCX transport list, NIXL memory registration fails at startup (<code class="docutils literal notranslate"><span class="pre">registerMem:</span> <span class="pre">registration</span> <span class="pre">failed</span> <span class="pre">for</span> <span class="pre">the</span> <span class="pre">specified</span> <span class="pre">or</span> <span class="pre">all</span> <span class="pre">potential</span> <span class="pre">backends</span></code>).</p></li>
 </ul>
 </section>
 <section id="deployment-steps">
@@ -774,7 +776,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc9.dev202612220007<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -1311,7 +1313,6 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
 <li><p><strong>Startup fails with a paged-context FMHA error naming head dimension 64 on <code class="docutils literal notranslate"><span class="pre">SM103</span></code>:</strong> chunked prefill, KV-cache block reuse, and speculative decoding require the FP8 KV cache for this model on <code class="docutils literal notranslate"><span class="pre">SM103</span></code> (<code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code>); a 16-bit KV cache in that combination is refused by design. Either keep the FP8 KV cache (recommended) or disable chunked prefill, block reuse, and speculative decoding.</p></li>
 <li><p><strong>CUDA out-of-memory errors:</strong> Reduce <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>, <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, or <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>. With DFlash2 and the default <code class="docutils literal notranslate"><span class="pre">VANILLA</span></code> drafter backend, see the batch sizes for B200 in <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>; <code class="docutils literal notranslate"><span class="pre">attention_backend:</span> <span class="pre">TRTLLM</span></code> keeps the drafter’s context in the KV cache instead.</p></li>
 <li><p><strong>The server stops making progress (0 % GPU utilization) with speculative decoding:</strong> if the configuration also sets <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code>, remove it unless requests need structured output (see <a class="reference internal" href="#speculative-decoding">Speculative Decoding</a>).</p></li>
-<li><p><strong>Disaggregated serving produces attention-kernel errors:</strong> Set <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS=-fallback</span></code> in the server environment for the affected configuration.</p></li>
 <li><p><strong>Startup refuses the cache transceiver configuration:</strong> keep the defaults (<code class="docutils literal notranslate"><span class="pre">backend:</span> <span class="pre">NIXL</span></code>, <code class="docutils literal notranslate"><span class="pre">transceiver_runtime:</span> <span class="pre">PYTHON</span></code>); the model needs the KV cache manager v2, and disaggregated serving supports it only on that route.</p></li>
 <li><p><strong>Model fails to load:</strong> Make sure the checkpoint path is a complete Hugging Face-format Muse Spark Open checkpoint with its tokenizer and processor files.</p></li>
 <li><p><strong>Tool calls or reasoning content not parsed:</strong> Pass <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">musespark</span></code> and <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">musespark</span></code> on the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> command line; <code class="docutils literal notranslate"><span class="pre">auto</span></code> resolves to <code class="docutils literal notranslate"><span class="pre">musespark</span></code> only for a local checkpoint directory.</p></li>
@@ -1506,9 +1507,9 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

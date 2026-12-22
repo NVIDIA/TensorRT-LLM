@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -883,7 +885,7 @@
        │     (candidates below are skipped when not divisible)
        │
        ├─ NVLINK_TWO_SIDED     needs MNNVL
-       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NCCL Device API and GIN between LSA teams
+       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NVLink P2P between EP ranks on one host (AUTO only; else ALLGATHER), NCCL Device API and GIN between LSA teams
        ├─ DEEPEP               needs BF16 activations
        ├─ DEEPEPLOWLATENCY     needs BF16 activations, top_k &lt;= 16
        │
@@ -891,6 +893,7 @@
 </pre></div>
 </div>
 <p>NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as <code class="docutils literal notranslate"><span class="pre">NCCL</span> <span class="pre">EP</span> <span class="pre">disabled:</span> <span class="pre">...</span></code>. A communicator initialization or capability-query error aborts AUTO selection; set <code class="docutils literal notranslate"><span class="pre">TRTLLM_FORCE_COMM_METHOD</span></code> to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.</p>
+<p>In <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> mode, NCCL EP also requires NVLink P2P between every pair of EP ranks sharing an NCCL host key (<code class="docutils literal notranslate"><span class="pre">NCCL_HOSTID</span></code> from the process environment if set, else hostname plus kernel boot ID). When any colocated pair lacks NVLink P2P, or when NVML fails or cannot see a colocated peer’s GPU (for example across containers that share a hostname and boot ID but isolate GPUs), <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> logs <code class="docutils literal notranslate"><span class="pre">NCCL</span> <span class="pre">EP</span> <span class="pre">disabled</span> <span class="pre">for</span> <span class="pre">AUTO</span> <span class="pre">selection:</span> <span class="pre">...</span></code> at INFO and selects <code class="docutils literal notranslate"><span class="pre">ALLGATHER</span></code> directly without falling through to DeepEP. A collective error during this check aborts <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> selection. Setting <code class="docutils literal notranslate"><span class="pre">TRTLLM_FORCE_COMM_METHOD=NCCL_EP</span></code> skips the colocated NVLink P2P check.</p>
 <p>To override the default, set <code class="docutils literal notranslate"><span class="pre">TRTLLM_FORCE_COMM_METHOD</span></code> on every rank:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">TRTLLM_FORCE_COMM_METHOD</span><span class="o">=</span>DEEPEPLOWLATENCY<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>trtllm-serve<span class="w"> </span>&lt;model&gt;<span class="w"> </span>--tp_size<span class="w"> </span><span class="m">16</span><span class="w"> </span>--ep_size<span class="w"> </span><span class="m">16</span><span class="w"> </span>--enable_attention_dp<span class="w"> </span><span class="se">\</span>
@@ -1987,9 +1990,9 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

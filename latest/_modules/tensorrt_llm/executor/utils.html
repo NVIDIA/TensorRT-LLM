@@ -418,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -902,6 +902,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/watermarking.html">Text Watermarking</a></li>
@@ -914,6 +915,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1082,14 +1084,18 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">concurrent.futures</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">ctypes</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">hashlib</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">secrets</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">tempfile</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">threading</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">traceback</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">concurrent.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">ProcessPoolExecutor</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">field</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">http</span><span class="w"> </span><span class="kn">import</span> <span class="n">HTTPStatus</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">queue</span><span class="w"> </span><span class="kn">import</span> <span class="n">Empty</span><span class="p">,</span> <span class="n">Queue</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">NamedTuple</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span>
                     <span class="n">Union</span><span class="p">)</span>
@@ -1419,6 +1425,9 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># full mode gathers the other ranks' reports over its own communicator.</span>
 <span class="n">_MULTI_RANK_ALLOWED_METHODS</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">({</span>
     <span class="s2">"get_memory_report"</span><span class="p">,</span> <span class="s2">"get_memory_status"</span><span class="p">,</span> <span class="s2">"sleep"</span><span class="p">,</span> <span class="s2">"wakeup"</span><span class="p">,</span>
+    <span class="s2">"forward_hot_reload_install"</span><span class="p">,</span> <span class="s2">"forward_hot_reload_restore"</span><span class="p">,</span>
+    <span class="s2">"forward_hot_reload_status"</span><span class="p">,</span> <span class="s2">"forward_hot_reload_hold"</span><span class="p">,</span>
+    <span class="s2">"forward_hot_reload_release"</span><span class="p">,</span> <span class="s2">"forward_hot_reload_fence"</span><span class="p">,</span>
     <span class="s2">"checkpoint_profile"</span><span class="p">,</span> <span class="s2">"checkpoint_step"</span><span class="p">,</span> <span class="s2">"checkpoint_fail_closed"</span>
 <span class="p">})</span>
 
@@ -1505,6 +1514,156 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span> <span class="kc">False</span>
 
 
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">kw_only</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">SupervisedWorkerConfig</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Limit the MPI broadcast to worker settings without owner credentials."""</span>
+
+    <span class="n">bounded_send_timeout_ms</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1000</span>
+    <span class="n">sndhwm</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">128</span>
+    <span class="n">rcvhwm</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">128</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">__post_init__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">limit</span> <span class="ow">in</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">bounded_send_timeout_ms</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">sndhwm</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">rcvhwm</span><span class="p">):</span>
+            <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">limit</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">int</span> <span class="ow">or</span> <span class="ow">not</span> <span class="mi">0</span> <span class="o">&lt;</span> <span class="n">limit</span> <span class="o">&lt;</span> <span class="mi">2</span><span class="o">**</span><span class="mi">31</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"Send timeout and queue limits must be positive int32 values"</span>
+                <span class="p">)</span>
+
+
+<span class="n">_MAX_IPC_SOCKET_PATH_BYTES</span> <span class="o">=</span> <span class="mi">107</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_validate_ipc_socket_paths</span><span class="p">(</span><span class="n">endpoints</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="k">for</span> <span class="n">addr</span> <span class="ow">in</span> <span class="n">endpoints</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">addr</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"ipc://"</span><span class="p">):</span>
+            <span class="n">path_bytes</span> <span class="o">=</span> <span class="n">addr</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="s2">"ipc://"</span><span class="p">):]</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">path_bytes</span><span class="p">)</span> <span class="o">&gt;</span> <span class="n">_MAX_IPC_SOCKET_PATH_BYTES</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"Supervised IPC socket path exceeds Linux 107-byte limit"</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">supervised_request_shm_token</span><span class="p">(</span><span class="n">engine_epoch</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Derive a per-engine SHM token for supervised frontend request payloads."""</span>
+    <span class="n">digest</span> <span class="o">=</span> <span class="n">hashlib</span><span class="o">.</span><span class="n">sha256</span><span class="p">(</span><span class="n">engine_epoch</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span><span class="o">.</span><span class="n">hexdigest</span><span class="p">()[:</span><span class="mi">16</span><span class="p">]</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"req_</span><span class="si">{</span><span class="n">digest</span><span class="si">}</span><span class="s2">"</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">supervised_dead_marker_name</span><span class="p">(</span><span class="n">engine_epoch</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Derive a per-engine dead-marker filename from the full engine epoch."""</span>
+    <span class="n">digest</span> <span class="o">=</span> <span class="n">hashlib</span><span class="o">.</span><span class="n">sha256</span><span class="p">(</span><span class="n">engine_epoch</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span><span class="o">.</span><span class="n">hexdigest</span><span class="p">()[:</span><span class="mi">16</span><span class="p">]</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"engine_dead-</span><span class="si">{</span><span class="n">digest</span><span class="si">}</span><span class="s2">"</span>
+
+
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">SupervisedEngineConfig</span><span class="p">(</span><span class="n">SupervisedWorkerConfig</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Define the fixed lanes and credentials for one engine instance."""</span>
+
+    <span class="n">ipc_dir</span><span class="p">:</span> <span class="nb">str</span>
+    <span class="n">request_addr</span><span class="p">:</span> <span class="nb">str</span>
+    <span class="n">result_addrs</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span>
+    <span class="n">control_addr</span><span class="p">:</span> <span class="nb">str</span>
+    <span class="n">hmac_key</span><span class="p">:</span> <span class="nb">bytes</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+    <span class="n">rpc_hmac_key</span><span class="p">:</span> <span class="nb">bytes</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+    <span class="n">owner_shutdown_addr</span><span class="p">:</span> <span class="nb">str</span>
+    <span class="n">owner_hmac_key</span><span class="p">:</span> <span class="nb">bytes</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+    <span class="n">engine_epoch</span><span class="p">:</span> <span class="nb">str</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">__post_init__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">__post_init__</span><span class="p">()</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">result_addrs</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span><span class="mi">1</span> <span class="o">&lt;=</span> <span class="nb">len</span><span class="p">(</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">result_addrs</span><span class="p">)</span> <span class="o">&lt;=</span> <span class="n">MAX_NUM_FRONTENDS</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Invalid number of supervised result lanes"</span><span class="p">)</span>
+        <span class="n">keys</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">hmac_key</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">rpc_hmac_key</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">owner_hmac_key</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">all</span><span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">)</span> <span class="ow">and</span> <span class="n">k</span>
+                   <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="n">keys</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">len</span><span class="p">(</span><span class="nb">set</span><span class="p">(</span><span class="n">keys</span><span class="p">))</span> <span class="o">!=</span> <span class="mi">3</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"Data, RPC and owner keys must be distinct and nonempty"</span><span class="p">)</span>
+        <span class="n">endpoints</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">request_addr</span><span class="p">,</span> <span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">result_addrs</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">control_addr</span><span class="p">,</span>
+                     <span class="bp">self</span><span class="o">.</span><span class="n">owner_shutdown_addr</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">ipc_dir</span> <span class="ow">or</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">engine_epoch</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">all</span><span class="p">(</span>
+                <span class="nb">isinstance</span><span class="p">(</span><span class="n">addr</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="ow">and</span> <span class="n">addr</span> <span class="k">for</span> <span class="n">addr</span> <span class="ow">in</span> <span class="n">endpoints</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Missing supervised engine endpoint or epoch"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="nb">set</span><span class="p">(</span><span class="n">endpoints</span><span class="p">))</span> <span class="o">!=</span> <span class="nb">len</span><span class="p">(</span><span class="n">endpoints</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Supervised engine endpoints must be distinct"</span><span class="p">)</span>
+        <span class="n">_validate_ipc_socket_paths</span><span class="p">(</span><span class="n">endpoints</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">Path</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ipc_dir</span><span class="p">)</span><span class="o">.</span><span class="n">is_absolute</span><span class="p">():</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Supervised ipc_dir must be an absolute path"</span><span class="p">)</span>
+        <span class="n">ipc_root</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ipc_dir</span><span class="p">)</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">addr</span> <span class="ow">in</span> <span class="n">endpoints</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">addr</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"ipc://"</span><span class="p">):</span>
+                <span class="n">sock_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">addr</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="s2">"ipc://"</span><span class="p">):])</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">sock_path</span><span class="o">.</span><span class="n">is_absolute</span><span class="p">():</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="s2">"Supervised IPC endpoints must use absolute paths"</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">sock_path</span><span class="o">.</span><span class="n">parent</span><span class="o">.</span><span class="n">resolve</span><span class="p">()</span> <span class="o">!=</span> <span class="n">ipc_root</span><span class="p">:</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="s2">"Supervised IPC endpoints must reside in ipc_dir"</span><span class="p">)</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">allocate</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span>
+                 <span class="n">num_lanes</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1</span><span class="p">,</span>
+                 <span class="n">ipc_dir</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+                 <span class="o">**</span><span class="n">limits</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"SupervisedEngineConfig"</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Allocate endpoints in a private directory for this instance."""</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">num_lanes</span>
+                <span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">int</span> <span class="ow">or</span> <span class="ow">not</span> <span class="mi">1</span> <span class="o">&lt;=</span> <span class="n">num_lanes</span> <span class="o">&lt;=</span> <span class="n">MAX_NUM_FRONTENDS</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Invalid number of supervised result lanes"</span><span class="p">)</span>
+        <span class="n">SupervisedWorkerConfig</span><span class="p">(</span><span class="o">**</span><span class="n">limits</span><span class="p">)</span>
+        <span class="n">created_temp</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="k">if</span> <span class="n">ipc_dir</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">root</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">tempfile</span><span class="o">.</span><span class="n">mkdtemp</span><span class="p">(</span><span class="n">prefix</span><span class="o">=</span><span class="s2">"eng-"</span><span class="p">))</span><span class="o">.</span><span class="n">absolute</span><span class="p">()</span>
+            <span class="n">created_temp</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">root</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">ipc_dir</span><span class="p">)</span><span class="o">.</span><span class="n">absolute</span><span class="p">()</span>
+        <span class="n">prefix</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"ipc://</span><span class="si">{</span><span class="n">root</span><span class="si">}</span><span class="s2">"</span>
+        <span class="n">engine_epoch</span> <span class="o">=</span> <span class="n">secrets</span><span class="o">.</span><span class="n">token_hex</span><span class="p">(</span><span class="mi">16</span><span class="p">)</span>
+        <span class="n">suffix</span> <span class="o">=</span> <span class="n">engine_epoch</span><span class="p">[:</span><span class="mi">12</span><span class="p">]</span>
+        <span class="n">request_addr</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">prefix</span><span class="si">}</span><span class="s2">/request-</span><span class="si">{</span><span class="n">suffix</span><span class="si">}</span><span class="s2">"</span>
+        <span class="n">result_addrs</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">prefix</span><span class="si">}</span><span class="s2">/r</span><span class="si">{</span><span class="n">i</span><span class="si">}</span><span class="s2">-</span><span class="si">{</span><span class="n">secrets</span><span class="o">.</span><span class="n">token_hex</span><span class="p">(</span><span class="mi">8</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+                             <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_lanes</span><span class="p">))</span>
+        <span class="n">control_addr</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">prefix</span><span class="si">}</span><span class="s2">/control-</span><span class="si">{</span><span class="n">suffix</span><span class="si">}</span><span class="s2">"</span>
+        <span class="n">owner_shutdown_addr</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">prefix</span><span class="si">}</span><span class="s2">/owner-</span><span class="si">{</span><span class="n">suffix</span><span class="si">}</span><span class="s2">"</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">root</span><span class="o">.</span><span class="n">exists</span><span class="p">()</span> <span class="ow">and</span> <span class="p">(</span><span class="n">root</span><span class="o">.</span><span class="n">stat</span><span class="p">()</span><span class="o">.</span><span class="n">st_mode</span> <span class="o">&amp;</span> <span class="mo">0o077</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Supervised IPC directory must be private"</span><span class="p">)</span>
+            <span class="n">_validate_ipc_socket_paths</span><span class="p">((</span><span class="n">request_addr</span><span class="p">,</span> <span class="o">*</span><span class="n">result_addrs</span><span class="p">,</span>
+                                        <span class="n">control_addr</span><span class="p">,</span> <span class="n">owner_shutdown_addr</span><span class="p">))</span>
+            <span class="n">root</span><span class="o">.</span><span class="n">mkdir</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="mo">0o700</span><span class="p">,</span> <span class="n">parents</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">exist_ok</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">root</span><span class="o">.</span><span class="n">stat</span><span class="p">()</span><span class="o">.</span><span class="n">st_mode</span> <span class="o">&amp;</span> <span class="mo">0o077</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Supervised IPC directory must be private"</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">Exception</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">created_temp</span><span class="p">:</span>
+                <span class="k">try</span><span class="p">:</span>
+                    <span class="n">root</span><span class="o">.</span><span class="n">rmdir</span><span class="p">()</span>
+                <span class="k">except</span> <span class="ne">OSError</span><span class="p">:</span>
+                    <span class="k">pass</span>
+            <span class="k">raise</span>
+        <span class="k">return</span> <span class="bp">cls</span><span class="p">(</span><span class="n">ipc_dir</span><span class="o">=</span><span class="nb">str</span><span class="p">(</span><span class="n">root</span><span class="p">),</span>
+                   <span class="n">request_addr</span><span class="o">=</span><span class="n">request_addr</span><span class="p">,</span>
+                   <span class="n">result_addrs</span><span class="o">=</span><span class="n">result_addrs</span><span class="p">,</span>
+                   <span class="n">control_addr</span><span class="o">=</span><span class="n">control_addr</span><span class="p">,</span>
+                   <span class="n">hmac_key</span><span class="o">=</span><span class="n">secrets</span><span class="o">.</span><span class="n">token_bytes</span><span class="p">(</span><span class="mi">32</span><span class="p">),</span>
+                   <span class="n">rpc_hmac_key</span><span class="o">=</span><span class="n">secrets</span><span class="o">.</span><span class="n">token_bytes</span><span class="p">(</span><span class="mi">32</span><span class="p">),</span>
+                   <span class="n">owner_shutdown_addr</span><span class="o">=</span><span class="n">owner_shutdown_addr</span><span class="p">,</span>
+                   <span class="n">owner_hmac_key</span><span class="o">=</span><span class="n">secrets</span><span class="o">.</span><span class="n">token_bytes</span><span class="p">(</span><span class="mi">32</span><span class="p">),</span>
+                   <span class="n">engine_epoch</span><span class="o">=</span><span class="n">engine_epoch</span><span class="p">,</span>
+                   <span class="o">**</span><span class="n">limits</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">worker_queues</span><span class="p">(</span>
+            <span class="bp">self</span><span class="p">,</span> <span class="n">status_addr</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span>
+                                     <span class="n">Optional</span><span class="p">[</span><span class="nb">bytes</span><span class="p">]])</span> <span class="o">-&gt;</span> <span class="s2">"WorkerCommIpcAddrs"</span><span class="p">:</span>
+        <span class="n">lanes</span> <span class="o">=</span> <span class="p">[(</span><span class="n">addr</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">hmac_key</span><span class="p">)</span> <span class="k">for</span> <span class="n">addr</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">result_addrs</span><span class="p">]</span>
+        <span class="k">return</span> <span class="n">WorkerCommIpcAddrs</span><span class="p">(</span>
+            <span class="n">request_queue_addr</span><span class="o">=</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">request_addr</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">hmac_key</span><span class="p">),</span>
+            <span class="n">worker_init_status_queue_addr</span><span class="o">=</span><span class="n">status_addr</span><span class="p">,</span>
+            <span class="n">result_queue_addr</span><span class="o">=</span><span class="n">lanes</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span>
+            <span class="n">frontend_result_queue_addrs</span><span class="o">=</span><span class="n">lanes</span><span class="p">,</span>
+            <span class="n">supervised_config</span><span class="o">=</span><span class="n">SupervisedWorkerConfig</span><span class="p">(</span>
+                <span class="n">bounded_send_timeout_ms</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">bounded_send_timeout_ms</span><span class="p">,</span>
+                <span class="n">sndhwm</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">sndhwm</span><span class="p">,</span>
+                <span class="n">rcvhwm</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">rcvhwm</span><span class="p">))</span>
+
+
 <span class="k">class</span><span class="w"> </span><span class="nc">WorkerCommIpcAddrs</span><span class="p">(</span><span class="n">NamedTuple</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">''' IPC addresses (str) and HMAC keys (bytes) for communication with the worker processes. '''</span>
     <span class="n">request_queue_addr</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bytes</span><span class="p">]]</span>
@@ -1516,6 +1675,7 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># these lanes; result_queue_addr then aliases lane 0 (the launcher).</span>
     <span class="n">frontend_result_queue_addrs</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span>
                                                      <span class="n">Optional</span><span class="p">[</span><span class="nb">bytes</span><span class="p">]]]]</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">supervised_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">SupervisedWorkerConfig</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="c1"># Worker -&gt; proxy ack channel for synchronous control requests</span>
     <span class="c1"># (currently: StartProfileRequest, StopProfileRequest). Lets the</span>
     <span class="c1"># HTTP /start_profile and /stop_profile handlers wait for the worker</span>
@@ -1722,9 +1882,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

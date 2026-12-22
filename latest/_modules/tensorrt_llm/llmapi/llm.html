@@ -418,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -902,6 +902,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/watermarking.html">Text Watermarking</a></li>
@@ -914,6 +915,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1104,7 +1106,8 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.multimodal</span><span class="w"> </span><span class="kn">import</span> <span class="n">MultimodalParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.multimodal_data</span><span class="w"> </span><span class="kn">import</span> <span class="n">MEDIA_MODALITIES</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.registry</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">BaseMultimodalInputProcessor</span><span class="p">,</span>
-                                          <span class="n">InputProcessor</span><span class="p">,</span> <span class="n">_mm_data_to_counts</span><span class="p">)</span>
+                                          <span class="n">InputProcessor</span><span class="p">,</span> <span class="n">_mm_data_to_counts</span><span class="p">,</span>
+                                          <span class="n">enable_cache_split_encode</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.kv_hints</span><span class="w"> </span><span class="kn">import</span> <span class="n">KvHintsInput</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">tracing</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.metrics.enums</span><span class="w"> </span><span class="kn">import</span> <span class="n">MetricNames</span>
@@ -1113,6 +1116,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.._startup_errors</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">classify_startup_error</span><span class="p">,</span> <span class="n">log_startup_error</span><span class="p">,</span>
                                <span class="n">mark_llm_initialized</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.._utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">nvtx_range_debug</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.._whisper_logits</span><span class="w"> </span><span class="kn">import</span> <span class="n">_WhisperSuppressTokensLogitsProcessor</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..bindings</span><span class="w"> </span><span class="kn">import</span> <span class="n">steady_clock_now</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..conversation_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConversationParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..disaggregated_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">DisaggregatedParams</span>
@@ -1136,7 +1140,7 @@ window.runMermaid = runMermaid;</script>
                                     <span class="n">multimodal_run_spans</span><span class="p">,</span> <span class="n">remap_prompt_embeds</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..logger</span><span class="w"> </span><span class="kn">import</span> <span class="n">logger</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..mapping</span><span class="w"> </span><span class="kn">import</span> <span class="n">CpType</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">..sampling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">LogitsProcessor</span><span class="p">,</span> <span class="n">SamplingParams</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..sampling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">SamplingParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..scheduling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">SchedulingParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.engine_client.postprocessor_hook</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">PostProcessorHook</span><span class="p">,</span>
                                                <span class="n">load_post_processor_hook</span><span class="p">)</span>
@@ -1146,7 +1150,8 @@ window.runMermaid = runMermaid;</script>
                        <span class="n">MoeConfig</span><span class="p">,</span> <span class="n">RuntimeMemoryStatus</span><span class="p">,</span> <span class="n">TorchLlmArgs</span><span class="p">,</span>
                        <span class="n">validate_token_encoder_bucket_config</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.llm_utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">CachedModelLoader</span><span class="p">,</span> <span class="n">KvCacheRetentionConfig</span><span class="p">,</span> <span class="n">ModelLoader</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">.thinking_budget</span><span class="w"> </span><span class="kn">import</span> <span class="n">add_thinking_budget_logits_processor</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.thinking_budget</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">add_thinking_budget_logits_processor</span><span class="p">,</span>
+                              <span class="n">split_thinking_budget_processor</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.tokenizer</span><span class="w"> </span><span class="kn">import</span> <span class="n">TokenizerBase</span>
 <span class="c1"># TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">append_docstring</span><span class="p">,</span> <span class="n">exception_handler</span><span class="p">,</span> <span class="n">logger_debug</span><span class="p">,</span>
@@ -1280,154 +1285,10 @@ window.runMermaid = runMermaid;</script>
     <span class="n">prompt</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
 
 
-<span class="k">class</span><span class="w"> </span><span class="nc">_WhisperSuppressTokensLogitsProcessor</span><span class="p">(</span><span class="n">LogitsProcessor</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Apply Whisper suppress-token lists from the HF generation config.</span>
-
-<span class="sd">    ``suppress_token_ids`` are masked at every generation step;</span>
-<span class="sd">    ``begin_suppress_token_ids`` only when sampling the first token after the</span>
-<span class="sd">    decoder prompt. The prompt length is captured from the first callback</span>
-<span class="sd">    (which runs before the first sampled token, when ``token_ids`` holds</span>
-<span class="sd">    exactly the prompt) so variable-length decoder prompts need no plumbing.</span>
-<span class="sd">    """</span>
-
-    <span class="c1"># Cap on tracked request ids so a SamplingParams object reused across many</span>
-    <span class="c1"># generate() calls does not grow the map unboundedly. Far above any</span>
-    <span class="c1"># realistic number of in-flight requests, so pruning (oldest closed-window</span>
-    <span class="c1"># entries first) never touches an active sequence in practice.</span>
-    <span class="n">_MAX_TRACKED_REQUESTS</span> <span class="o">=</span> <span class="mi">16384</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">suppress_token_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
-                 <span class="n">begin_suppress_token_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="c1"># Read-only tuples: the device index caches below are keyed on device</span>
-        <span class="c1"># alone, which is only sound if the ids they were built from cannot</span>
-        <span class="c1"># change. Exposing them through properties with no setter makes both</span>
-        <span class="c1"># in-place mutation and rebinding fail loudly instead of silently</span>
-        <span class="c1"># leaving the caches masking a stale set of tokens.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_suppress_token_ids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
-            <span class="nb">int</span><span class="p">(</span><span class="n">t</span><span class="p">)</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">suppress_token_ids</span> <span class="ow">or</span> <span class="p">[])</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_begin_suppress_token_ids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
-            <span class="nb">int</span><span class="p">(</span><span class="n">t</span><span class="p">)</span> <span class="k">for</span> <span class="n">t</span> <span class="ow">in</span> <span class="n">begin_suppress_token_ids</span> <span class="ow">or</span> <span class="p">[])</span>
-        <span class="c1"># req_id -&gt; prompt length while the begin-suppress window is open, then</span>
-        <span class="c1"># None once it closes. Don't delete the entry: a missing key would be</span>
-        <span class="c1"># re-captured at the current length, re-arming begin-suppression</span>
-        <span class="c1"># mid-sequence.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{}</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_reset_index_caches</span><span class="p">()</span>
-
-    <span class="nd">@property</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">suppress_token_ids</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Tokens masked at every generation step."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_suppress_token_ids</span>
-
-    <span class="nd">@property</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">begin_suppress_token_ids</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Tokens masked only when sampling the first token after the prompt."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_begin_suppress_token_ids</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_reset_index_caches</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="c1"># Indexing logits with a Python sequence rebuilds a CPU index tensor and</span>
-        <span class="c1"># blocking-copies it to the device on every call - once per request per</span>
-        <span class="c1"># decode step - which serializes the decode loop. Cache the index as a</span>
-        <span class="c1"># device tensor instead; one entry per device the processor is used on.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_suppress_idx</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_begin_suppress_idx</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">__getstate__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
-        <span class="c1"># The index caches are derived device state, not configuration. This</span>
-        <span class="c1"># object is reachable from SamplingParams.logits_processor, which callers</span>
-        <span class="c1"># deep-copy per request (evaluate/interface.py), so carrying them along</span>
-        <span class="c1"># would give every copy its own device allocation and make a warmed</span>
-        <span class="c1"># processor expensive to copy and impossible to unpickle off-device.</span>
-        <span class="n">state</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">copy</span><span class="p">()</span>
-        <span class="n">state</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"_suppress_idx"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="n">state</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"_begin_suppress_idx"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">state</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">__setstate__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">state</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">state</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_reset_index_caches</span><span class="p">()</span>
-
-    <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">_cached_index</span><span class="p">(</span><span class="n">cache</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
-                                  <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">token_ids</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span>
-                      <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-        <span class="n">index</span> <span class="o">=</span> <span class="n">cache</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">device</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">index</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="c1"># setdefault publishes atomically: tensor construction releases the</span>
-            <span class="c1"># GIL, so two threads can race here, and the loser must go on to use</span>
-            <span class="c1"># the same tensor the winner stored rather than its own copy.</span>
-            <span class="n">index</span> <span class="o">=</span> <span class="n">cache</span><span class="o">.</span><span class="n">setdefault</span><span class="p">(</span>
-                <span class="n">device</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">token_ids</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span>
-                                     <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">))</span>
-        <span class="k">return</span> <span class="n">index</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">req_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-        <span class="n">logits</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">token_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">]],</span>
-        <span class="n">stream_ptr</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
-        <span class="n">client_id</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="k">del</span> <span class="n">client_id</span>
-        <span class="k">if</span> <span class="n">stream_ptr</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_apply</span><span class="p">(</span><span class="n">req_id</span><span class="p">,</span> <span class="n">token_ids</span><span class="p">,</span> <span class="n">logits</span><span class="p">)</span>
-            <span class="k">return</span>
-        <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">stream</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">ExternalStream</span><span class="p">(</span><span class="n">stream_ptr</span><span class="p">)):</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_apply</span><span class="p">(</span><span class="n">req_id</span><span class="p">,</span> <span class="n">token_ids</span><span class="p">,</span> <span class="n">logits</span><span class="p">)</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_apply</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">req_id</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">token_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">]],</span>
-               <span class="n">logits</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="k">if</span> <span class="n">req_id</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_prune_closed_entries</span><span class="p">()</span>
-            <span class="c1"># First callback runs before the first sampled token, when the</span>
-            <span class="c1"># sequence holds exactly the decoder prompt.</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">[</span><span class="n">req_id</span><span class="p">]</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">token_ids</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
-        <span class="n">prompt_len</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">[</span><span class="n">req_id</span><span class="p">]</span>
-        <span class="k">for</span> <span class="n">beam_idx</span><span class="p">,</span> <span class="n">beam_token_ids</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">token_ids</span><span class="p">):</span>
-            <span class="n">target</span> <span class="o">=</span> <span class="n">logits</span>
-            <span class="k">if</span> <span class="n">logits</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="nb">len</span><span class="p">(</span><span class="n">token_ids</span><span class="p">):</span>
-                <span class="n">target</span> <span class="o">=</span> <span class="n">logits</span><span class="p">[</span><span class="n">beam_idx</span><span class="p">]</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">suppress_token_ids</span><span class="p">:</span>
-                <span class="n">target</span><span class="o">.</span><span class="n">index_fill_</span><span class="p">(</span>
-                    <span class="o">-</span><span class="mi">1</span><span class="p">,</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_cached_index</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_suppress_idx</span><span class="p">,</span>
-                                       <span class="bp">self</span><span class="o">.</span><span class="n">suppress_token_ids</span><span class="p">,</span> <span class="n">target</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
-                    <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">))</span>
-            <span class="k">if</span> <span class="p">(</span><span class="n">prompt_len</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">begin_suppress_token_ids</span>
-                    <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">beam_token_ids</span><span class="p">)</span> <span class="o">==</span> <span class="n">prompt_len</span><span class="p">):</span>
-                <span class="n">target</span><span class="o">.</span><span class="n">index_fill_</span><span class="p">(</span>
-                    <span class="o">-</span><span class="mi">1</span><span class="p">,</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_cached_index</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_begin_suppress_idx</span><span class="p">,</span>
-                                       <span class="bp">self</span><span class="o">.</span><span class="n">begin_suppress_token_ids</span><span class="p">,</span>
-                                       <span class="n">target</span><span class="o">.</span><span class="n">device</span><span class="p">),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">))</span>
-        <span class="k">if</span> <span class="n">prompt_len</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">token_ids</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span> <span class="o">&gt;</span> <span class="n">prompt_len</span><span class="p">:</span>
-            <span class="c1"># Begin-suppress window closed; keep the entry as a tombstone.</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">[</span><span class="n">req_id</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_prune_closed_entries</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Evict the oldest closed-window entries once the map is at capacity.</span>
-
-<span class="sd">        Only ``None`` tombstones are eligible: evicting an entry whose window</span>
-<span class="sd">        is still open (or a tombstone of a still-active request) would let the</span>
-<span class="sd">        next callback re-capture the prompt length mid-sequence and re-arm</span>
-<span class="sd">        begin-suppression at the wrong position.</span>
-<span class="sd">        """</span>
-        <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">)</span> <span class="o">&lt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">_MAX_TRACKED_REQUESTS</span><span class="p">:</span>
-            <span class="k">return</span>
-        <span class="n">excess</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">)</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">_MAX_TRACKED_REQUESTS</span> <span class="o">+</span> <span class="mi">1</span>
-        <span class="n">stale</span> <span class="o">=</span> <span class="p">[</span>
-            <span class="n">rid</span> <span class="k">for</span> <span class="n">rid</span><span class="p">,</span> <span class="n">prompt_len</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
-            <span class="k">if</span> <span class="n">prompt_len</span> <span class="ow">is</span> <span class="kc">None</span>
-        <span class="p">]</span>
-        <span class="k">for</span> <span class="n">rid</span> <span class="ow">in</span> <span class="n">stale</span><span class="p">[:</span><span class="n">excess</span><span class="p">]:</span>
-            <span class="k">del</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_len_by_req</span><span class="p">[</span><span class="n">rid</span><span class="p">]</span>
-
-
 <span class="k">def</span><span class="w"> </span><span class="nf">_contains_whisper_suppress_tokens_logits_processor</span><span class="p">(</span><span class="n">processor</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">processor</span><span class="p">,</span> <span class="n">_WhisperSuppressTokensLogitsProcessor</span><span class="p">):</span>
         <span class="k">return</span> <span class="kc">True</span>
-    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">processor</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">processor</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
         <span class="k">return</span> <span class="nb">any</span><span class="p">(</span>
             <span class="n">_contains_whisper_suppress_tokens_logits_processor</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
             <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">processor</span><span class="p">)</span>
@@ -1437,18 +1298,6 @@ window.runMermaid = runMermaid;</script>
             <span class="n">_contains_whisper_suppress_tokens_logits_processor</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
             <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">processors</span><span class="p">)</span>
     <span class="k">return</span> <span class="kc">False</span>
-
-
-<span class="k">def</span><span class="w"> </span><span class="nf">_append_logits_processor</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">:</span> <span class="n">SamplingParams</span><span class="p">,</span>
-                             <span class="n">processor</span><span class="p">:</span> <span class="n">LogitsProcessor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Attach a logits processor without clobbering user-provided ones."""</span>
-    <span class="n">existing</span> <span class="o">=</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span>
-    <span class="k">if</span> <span class="n">existing</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="n">processor</span>
-    <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">existing</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
-        <span class="n">existing</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">processor</span><span class="p">)</span>
-    <span class="k">else</span><span class="p">:</span>
-        <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="p">[</span><span class="n">existing</span><span class="p">,</span> <span class="n">processor</span><span class="p">]</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_multimodal_params_have_encoder_features</span><span class="p">(</span>
@@ -1630,6 +1479,7 @@ window.runMermaid = runMermaid;</script>
 <span class="w">    </span><span class="sd">"""The base class for all LLM classes.</span>
 <span class="sd">    """</span>
 
+    <span class="n">_supervised_attach_info</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">_is_attached_frontend</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">_is_remote_engine_frontend</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">_tokenizer_dir</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
@@ -1679,13 +1529,17 @@ window.runMermaid = runMermaid;</script>
             <span class="c1"># via torch.cuda.device_count() on CPU-only remote frontends.</span>
             <span class="n">attach_env</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">getenv</span><span class="p">(</span><span class="s2">"TLLM_EXECUTOR_ATTACH_INFO"</span><span class="p">)</span>
             <span class="n">endpoint_env</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">getenv</span><span class="p">(</span><span class="s2">"TLLM_ENGINE_ENDPOINT"</span><span class="p">)</span>
+            <span class="n">supervised</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"_supervised_attach_info"</span><span class="p">,</span>
+                                 <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="n">supervised</span> <span class="ow">and</span> <span class="p">(</span><span class="n">attach_env</span> <span class="ow">or</span> <span class="n">endpoint_env</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Conflicting supervised attach settings"</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">attach_env</span> <span class="ow">and</span> <span class="n">endpoint_env</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot "</span>
                     <span class="s2">"be set at the same time."</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span> <span class="o">=</span> <span class="n">endpoint_env</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_is_attached_frontend</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span>
-                <span class="n">attach_env</span><span class="p">)</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_is_attached_frontend</span> <span class="o">=</span> <span class="p">(</span><span class="nb">bool</span><span class="p">(</span><span class="n">attach_env</span><span class="p">)</span> <span class="ow">or</span> <span class="n">supervised</span>
+                                          <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span><span class="p">:</span>
                 <span class="kn">from</span><span class="w"> </span><span class="nn">.engine_client._endpoint_config</span><span class="w"> </span><span class="kn">import</span> \
                     <span class="n">validate_engine_endpoint</span>
@@ -1702,8 +1556,8 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">if</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"gen_prompt_tail_tokens"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"gen_prompt_tail_tokens is not supported "</span>
                                      <span class="s2">"with TLLM_ENGINE_ENDPOINT."</span><span class="p">)</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span> <span class="ow">and</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span>
-                    <span class="s2">"gpus_per_node"</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span>
+                    <span class="ow">or</span> <span class="n">supervised</span><span class="p">)</span> <span class="ow">and</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"gpus_per_node"</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="c1"># Always set it to the whole parallel world so validation never probes</span>
                 <span class="c1"># GPUs; invalid sizes are still rejected by the args validators.</span>
                 <span class="k">try</span><span class="p">:</span>
@@ -3176,7 +3030,7 @@ window.runMermaid = runMermaid;</script>
                     <span class="p">)</span>
                 <span class="n">sampling_params</span><span class="o">.</span><span class="n">_setup_word_ids</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_configure_bart_decoder_prefix</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_add_whisper_suppress_tokens_logits_processor</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_apply_whisper_token_suppression</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
             <span class="n">add_thinking_budget_logits_processor</span><span class="p">(</span>
                 <span class="n">sampling_params</span><span class="p">,</span>
                 <span class="n">reasoning_parser</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">reasoning_parser</span><span class="p">,</span>
@@ -3227,7 +3081,7 @@ window.runMermaid = runMermaid;</script>
 
         <span class="n">sampling_params</span><span class="o">.</span><span class="n">_decoder_output_token_prefix</span> <span class="o">=</span> <span class="p">(</span><span class="n">forced_bos_token_id</span><span class="p">,</span> <span class="p">)</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_add_whisper_suppress_tokens_logits_processor</span><span class="p">(</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_apply_whisper_token_suppression</span><span class="p">(</span>
             <span class="bp">self</span><span class="p">,</span> <span class="n">sampling_params</span><span class="p">:</span> <span class="n">SamplingParams</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">backend</span> <span class="o">!=</span> <span class="s2">"pytorch"</span><span class="p">:</span>
             <span class="k">return</span>
@@ -3249,9 +3103,13 @@ window.runMermaid = runMermaid;</script>
 
         <span class="n">processor</span> <span class="o">=</span> <span class="n">_WhisperSuppressTokensLogitsProcessor</span><span class="p">(</span>
             <span class="n">suppress_token_ids</span><span class="o">=</span><span class="n">suppress_token_ids</span><span class="p">,</span>
-            <span class="n">begin_suppress_token_ids</span><span class="o">=</span><span class="n">begin_suppress_token_ids</span><span class="p">,</span>
-        <span class="p">)</span>
-        <span class="n">_append_logits_processor</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">,</span> <span class="n">processor</span><span class="p">)</span>
+            <span class="n">begin_suppress_token_ids</span><span class="o">=</span><span class="n">begin_suppress_token_ids</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">existing</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="n">processor</span>
+        <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">existing</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+            <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="p">[</span><span class="o">*</span><span class="n">existing</span><span class="p">,</span> <span class="n">processor</span><span class="p">]</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="p">[</span><span class="n">existing</span><span class="p">,</span> <span class="n">processor</span><span class="p">]</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_check_one_model_speculative_sampling</span><span class="p">(</span>
             <span class="bp">self</span><span class="p">,</span> <span class="n">sampling_params</span><span class="p">:</span> <span class="n">SamplingParams</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -3277,6 +3135,25 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># is short enough that both leave it alone.</span>
         <span class="kn">from</span><span class="w"> </span><span class="nn">.._torch.speculative</span><span class="w"> </span><span class="kn">import</span> <span class="n">spec_sampler_base</span>
 
+        <span class="n">executor</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"_executor"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">wire_mode</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">executor</span><span class="p">,</span> <span class="s2">"_serve_engine_wire_mode"</span><span class="p">,</span> <span class="s2">"off"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">wire_mode</span> <span class="o">==</span> <span class="s2">"strict"</span><span class="p">:</span>
+            <span class="n">budget</span><span class="p">,</span> <span class="n">callbacks</span> <span class="o">=</span> <span class="n">split_thinking_budget_processor</span><span class="p">(</span>
+                <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">budget</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">callbacks</span><span class="p">:</span>
+                <span class="c1"># The proxy enforces the budget on the generated tokens and</span>
+                <span class="c1"># requests simple generation logprobs when ranking best_of &gt; n.</span>
+                <span class="n">sampling_params</span> <span class="o">=</span> <span class="n">copy</span><span class="o">.</span><span class="n">copy</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
+                <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="kc">None</span>
+                <span class="n">candidates</span> <span class="o">=</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">best_of</span> <span class="ow">or</span> <span class="mi">1</span>
+                <span class="n">budget_limit</span> <span class="o">=</span> <span class="n">budget</span><span class="o">.</span><span class="n">thinking_token_budget</span>
+                <span class="k">if</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">budget_limit</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span>
+                        <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">budget_limit</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span>
+                        <span class="ow">and</span> <span class="n">budget_limit</span> <span class="o">&gt;=</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">candidates</span> <span class="o">&gt;</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">n</span>
+                        <span class="ow">and</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">logprobs</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">):</span>
+                    <span class="n">sampling_params</span><span class="o">.</span><span class="n">logprobs</span> <span class="o">=</span> <span class="mi">0</span>
+                    <span class="n">sampling_params</span><span class="o">.</span><span class="n">logprobs_simple_format</span> <span class="o">=</span> <span class="kc">True</span>
+
         <span class="n">mode</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">,</span> <span class="s2">"advanced_sampling_mode"</span><span class="p">,</span>
                        <span class="kc">None</span><span class="p">)</span>
         <span class="n">reason</span> <span class="o">=</span> <span class="n">spec_sampler_base</span><span class="o">.</span><span class="n">one_model_sampling_rejection_reason</span><span class="p">(</span>
@@ -3286,6 +3163,8 @@ window.runMermaid = runMermaid;</script>
             <span class="n">logit_edits_unsupported_reason</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">),</span>
             <span class="n">target_logprobs_unsupported</span><span class="o">=</span><span class="n">spec_sampler_base</span><span class="o">.</span>
             <span class="n">target_logprobs_unsupported_reason</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">reason</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">_begin_suppress_token_ids</span><span class="p">:</span>
+            <span class="n">reason</span> <span class="o">=</span> <span class="n">spec_sampler_base</span><span class="o">.</span><span class="n">UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG</span>
         <span class="k">if</span> <span class="n">reason</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">raise</span> <span class="n">RequestRejectedError</span><span class="p">(</span><span class="n">reason</span><span class="p">)</span>
 
@@ -3645,6 +3524,8 @@ window.runMermaid = runMermaid;</script>
                  <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">_usage_lifecycle_active</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_supervised_attach_info</span> <span class="o">=</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"_supervised_attach_info"</span><span class="p">,</span>
+                                                  <span class="kc">None</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_usage_lifecycle_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
         <span class="n">telemetry_config</span> <span class="o">=</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"telemetry_config"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_usage_attempt_tracked</span> <span class="o">=</span> <span class="kc">False</span>
@@ -3939,6 +3820,10 @@ window.runMermaid = runMermaid;</script>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">bucket_config_error</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_build_model</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_supervised_attach_info</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="p">,</span> <span class="s2">"encode_only"</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">True</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"encode_only=True is not supported with "</span>
+                             <span class="s2">"supervised attach info."</span><span class="p">)</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">_build_model</span><span class="p">()</span>
         <span class="c1"># Tokenizer and config loading should be after calling model_loader(), since model_loader() may download the model from HF hub.</span>
         <span class="c1"># It should also be before bindings ExecutorConfig, which may depend on tokenizer info.</span>
@@ -3978,6 +3863,8 @@ window.runMermaid = runMermaid;</script>
             <span class="n">prompt_token_cache_config</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">prompt_token_cache_config</span><span class="p">,</span>
             <span class="o">**</span><span class="n">input_processor_kwargs</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_tokenizer</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="o">.</span><span class="n">tokenizer</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">enable_tokenization_cache_split_encode</span><span class="p">:</span>
+            <span class="n">enable_cache_split_encode</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="p">)</span>
 
         <span class="c1"># Resolve encode_only mode (opt-in only)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_encode_only</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">encode_only</span> <span class="ow">is</span> <span class="kc">True</span><span class="p">)</span>
@@ -4015,7 +3902,10 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># Create the standard executor for generate()/generate_async()</span>
         <span class="c1"># TODO: revisit gather_context_logits</span>
         <span class="n">return_logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">gather_generation_logits</span>
-        <span class="n">remote_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="n">remote_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_supervised_attach_info</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">remote_kwargs</span><span class="p">[</span>
+                <span class="s2">"_supervised_attach_info"</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_supervised_attach_info</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_unresolved_tokenizer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">remote_kwargs</span><span class="p">[</span><span class="s2">"unresolved_tokenizer"</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_unresolved_tokenizer</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_generation_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -4026,8 +3916,9 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">_executor</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_executor_cls</span><span class="o">.</span><span class="n">create</span><span class="p">(</span>
             <span class="n">model_world_size</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">parallel_config</span><span class="o">.</span><span class="n">world_size</span><span class="p">,</span>
             <span class="n">mpi_session</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">mpi_session</span><span class="p">,</span>
-            <span class="n">reuse_mpi_comm</span><span class="o">=</span><span class="n">external_mpi_comm_available</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">parallel_config</span><span class="o">.</span><span class="n">world_size</span><span class="p">),</span>
+            <span class="n">reuse_mpi_comm</span><span class="o">=</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_supervised_attach_info</span> <span class="ow">is</span> <span class="kc">None</span>
+                            <span class="ow">and</span> <span class="n">external_mpi_comm_available</span><span class="p">(</span>
+                                <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">parallel_config</span><span class="o">.</span><span class="n">world_size</span><span class="p">)),</span>
             <span class="n">return_logits</span><span class="o">=</span><span class="n">return_logits</span><span class="p">,</span>
             <span class="n">postproc_worker_config</span><span class="o">=</span><span class="n">PostprocWorkerConfig</span><span class="p">(</span>
                 <span class="n">num_postprocess_workers</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">num_postprocess_workers</span><span class="p">,</span>
@@ -4202,9 +4093,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

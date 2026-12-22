@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -752,7 +754,7 @@
 <span class="linenos">33</span>    <span class="n">main</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/llm-api/README.md">README</a>.</p>
+<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/examples/llm-api/README.md">README</a>.</p>
 </section>
 <section id="model-input">
 <h2>Model Input<a class="headerlink" href="#model-input" title="Link to this heading">#</a></h2>
@@ -1154,14 +1156,28 @@ Entries run as compiled code, so only trusted users may write to the directory. 
 killed while it writes an entry leaves a <code class="docutils literal notranslate"><span class="pre">.tmp.&lt;pid&gt;.&lt;hex&gt;</span></code> file, which the cache never reads
 and which can be deleted.</p>
 <p>The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup; per-rank isolation is
-enabled only for the exceptions described below. The
-configured values are forwarded to dynamically spawned MPI workers.</p>
+TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
+and JIT-share isolation mechanisms described below. The configured values are
+forwarded to dynamically spawned MPI workers.</p>
+<p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_LOCAL_CACHE_DIR=&lt;path&gt;</span></code> before importing TensorRT-LLM to isolate
+<code class="docutils literal notranslate"><span class="pre">TRITON_CACHE_DIR</span></code> and <code class="docutils literal notranslate"><span class="pre">TORCHINDUCTOR_CACHE_DIR</span></code> per worker on node-local disk.
+Each worker claims an exclusive <code class="docutils literal notranslate"><span class="pre">flock</span></code>-protected <code class="docutils literal notranslate"><span class="pre">worker-&lt;N&gt;/{triton,inductor}</span></code>
+slot under <code class="docutils literal notranslate"><span class="pre">&lt;path&gt;</span></code> (or <code class="docutils literal notranslate"><span class="pre">&lt;path&gt;/trtllm_local_cache_&lt;uid&gt;</span></code> when <code class="docutils literal notranslate"><span class="pre">&lt;path&gt;</span></code> is a
+sticky directory such as <code class="docutils literal notranslate"><span class="pre">/tmp</span></code>). Slots are reused across launches once earlier
+workers exit, and compiler subprocesses inherit the resolved paths. Explicit
+<code class="docutils literal notranslate"><span class="pre">TRITON_CACHE_DIR</span></code> and <code class="docutils literal notranslate"><span class="pre">TORCHINDUCTOR_CACHE_DIR</span></code> settings take precedence; when
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> is also set, the other unified caches continue to resolve
+under <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code>. The local root must be owned by the user, not group-
+or world-writable (<code class="docutils literal notranslate"><span class="pre">0700</span></code>, created automatically when absent or under a sticky
+directory), on an executable mount, and under trusted ancestors; otherwise
+TensorRT-LLM warns and falls back to the default or <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> paths.
+Spawned MPI pool and Ray workers drop the parent’s auto-managed paths so each
+worker claims its own local slot while preserving explicit overrides.</p>
 <p>Configuring <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_CACHE_DIR</span></code>, either directly or through
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code>, also defaults <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_JIT_DUMP_CUBIN</span></code> to <code class="docutils literal notranslate"><span class="pre">1</span></code> so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
 still takes precedence. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
 for details.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code> to a directory that every process of a launch can see
 (on a multi-node launch, a shared file system; use a fresh directory per
@@ -1610,9 +1626,9 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

@@ -63,7 +63,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -80,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -553,6 +553,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
@@ -565,6 +566,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -805,19 +807,13 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/M
 </section>
 <section id="feature-support-notes">
 <h2>Feature Support Notes<a class="headerlink" href="#feature-support-notes" title="Link to this heading">#</a></h2>
-<ul>
+<ul class="simple">
 <li><p><strong>Block-sparse attention is required.</strong> MiniMax-M3 runs on the block-sparse attention backend, which must be selected via <code class="docutils literal notranslate"><span class="pre">sparse_attention_config.algorithm:</span> <span class="pre">minimax_m3</span></code> in the YAML configuration. There is no dense fallback for the sparse layers.</p></li>
 <li><p><strong>Weight and KV precision.</strong> BF16, MXFP8, and mixed MXFP8/NVFP4 checkpoints are supported. On SM100/SM103, the MSA backend supports FP8 and NVFP4 KV cache. NVFP4 storage is used in sparse target layers; dense target layers and the shared Eagle3 draft layer use FP8. The curated BF16-KV YAML remains a separate starting configuration.</p></li>
 <li><p><strong>KV cache reuse on generation workers.</strong> With KV cache manager V2 and MSA, set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse:</span> <span class="pre">true</span></code> on the generation worker to reuse received prompt blocks, including with sparse KV offload. This is for text-only deployments: the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> handoff from the context worker does not carry the hashes of image and video inputs, so keep reuse disabled on the generation worker when serving image or video inputs. Reuse covers main K/V, NVFP4 scales, and index keys. Offloaded generation history is not published to the reuse tree. The offload configuration keeps reuse disabled on the context worker. Leave <code class="docutils literal notranslate"><span class="pre">FORCE_DETERMINISTIC</span></code> unset or set it to <code class="docutils literal notranslate"><span class="pre">0</span></code>; <code class="docutils literal notranslate"><span class="pre">1</span></code> disables block reuse.</p></li>
 <li><p><strong>Sparse KV offload.</strong> MSA generation workers can keep sparse main K/V history and NVFP4 block scales in host memory with <code class="docutils literal notranslate"><span class="pre">sparse_attention_config.enable_kv_cache_offload:</span> <span class="pre">true</span></code>. Dense layers and index keys remain on the GPU. This requires disaggregated single-token generation, KV cache manager V2, 128-token pages, pipeline parallel size 1, and no beam search or speculative decoding. Keep offload disabled on the context worker and use the same KV dtype on both workers. See the <a class="reference internal" href="../features/sparse-attention.html#minimax-m3-block-sparse-gqa"><span class="std std-ref">M3 offload configuration</span></a> for GPU cache and host history sizing.</p></li>
 <li><p><strong>Eagle3.</strong> The MSA path supports one shared GQA draft layer with linear Eagle3 drafting. Other MTP and tree-drafting configurations are unsupported. Keep NVFP4 KV and piecewise CUDA graph qualification separate: the existing PCG accuracy cases use FP8 KV.</p></li>
-<li><p><strong>Rubin (SM107) Eagle3 draft layer.</strong> On SM107 the shared Eagle3 draft layer runs at 128-token pages through FlashInfer’s TRTLLM-Gen FMHA, the only FMHA with kernels for that page size there: keep <code class="docutils literal notranslate"><span class="pre">flashinfer_trtllm_gen</span></code> enabled in <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS</span></code>. <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code> downloads those kernels on first use. On nodes without internet access, or to keep the download off the serving path, pre-populate the cubin directory and serve offline:</p>
-<ol class="arabic simple">
-<li><p>On one node with internet access, start the server with the production configuration (same tensor-parallel size and KV cache dtype: the kernels depend on the per-rank head layout and KV dtype), <code class="docutils literal notranslate"><span class="pre">FLASHINFER_CUBIN_DIR</span></code> set to an empty directory, and serve one Eagle3 request with a long prompt (a context and a generation step at 128-token pages).</p></li>
-<li><p>Copy that directory to each serving node, set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_CUBIN_DIR</span></code> to it and <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code>; see <a class="reference internal" href="../llm-api/index.html#flashinfer-jit-workspaces-for-mpi-workers"><span class="std std-ref">FlashInfer JIT workspaces for MPI workers</span></a>.</p></li>
-</ol>
-<p>For the FP8 KV draft layer at TP2 (16 query heads and 1 KV head per rank, head size 128) the directory holds, under <code class="docutils literal notranslate"><span class="pre">&lt;artifact</span> <span class="pre">hash&gt;/fmha/trtllm-gen/</span></code>, <code class="docutils literal notranslate"><span class="pre">include/flashInferMetaInfo.h</span></code>, <code class="docutils literal notranslate"><span class="pre">checksums.txt</span></code> and 10 cubins: the <code class="docutils literal notranslate"><span class="pre">fmhaSm107aKernel_QkvE4m3OBfloat16H128PagedKvCausalPaged</span></code> context kernel <code class="docutils literal notranslate"><span class="pre">VarSeqQ256Kv128PersistentContext</span></code> and three generation kernels (<code class="docutils literal notranslate"><span class="pre">MultiCtasKvCgaVarSeqQ64Kv256StaticGroupedKeepsAbForGen</span></code>, <code class="docutils literal notranslate"><span class="pre">MultiCtasKvVarSeqQ64Kv256StaticGroupedKeepsAbForGen</span></code>, <code class="docutils literal notranslate"><span class="pre">VarSeqQ64Kv256PersistentGroupedKeepsAbForGen</span></code>), plus six <code class="docutils literal notranslate"><span class="pre">fmhaSm100fKernel_QkvE4m3OBfloat16H128PagedKvCausalPaged</span></code> generation kernels (<code class="docutils literal notranslate"><span class="pre">Q16</span></code> and <code class="docutils literal notranslate"><span class="pre">Q32</span></code> variants).</p>
-</li>
+<li><p><strong>Rubin (SM107) Eagle3 draft layer.</strong> On SM107 the shared Eagle3 draft layer runs at 128-token pages through the native <code class="docutils literal notranslate"><span class="pre">trtllm_gen</span></code> FMHA library, the only FMHA with kernels for that page size there: keep <code class="docutils literal notranslate"><span class="pre">trtllm_gen</span></code> enabled in <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS</span></code>. TensorRT-LLM compiles those kernels with NVRTC; the TRTLLM-Gen JIT warmup compiles the context kernels before serving starts.</p></li>
 <li><p><strong>Use matching builds for disaggregated context and generation workers.</strong> The Triton unquantized main KV cache uses HND physical storage. Builds using the previous NHD storage are not compatible for KV transfer; upgrade both workers together.</p></li>
 <li><p><strong>Size <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> for the active attention paths.</strong> On SM100/SM103, supported dense layers with unquantized KV cache in the Triton configuration use native paged attention and do not gather historical KV or expand GQA heads into temporary tensors. The SDPA dense fallback still allocates those buffers when TRTLLM-Gen is unavailable, disabled, ordered after the C++ fallback in <code class="docutils literal notranslate"><span class="pre">TLLM_FMHA_LIBS</span></code>, or the Triton configuration uses FP8/NVFP4 KV. FP8 KV retains SDPA to preserve its existing Q precision. The Triton sparse decode path separately has per-query FP32 temporary buffers that grow with the attended KV length. Keep <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> bounded for paths with these allocations: checkpoint defaults (1M for MXFP8, 512K for BF16) can cause OOM or CUDA graph capture failures. The curated YAML sets <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> just above ISL+OSL (<code class="docutils literal notranslate"><span class="pre">2068</span></code> for the 1k/1k benchmark); longer-context workloads may require a lower <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>. MSA retains its own dense/sparse kernels and cache layout.</p></li>
 <li><p><strong>Parallelism.</strong> MoE experts run with expert parallelism. The attention layers support both Tensor-Expert Parallelism (TEP) and Data-Expert Parallelism (DEP, via <code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">true</span></code>). The overlap scheduler is enabled by default.</p></li>
@@ -870,7 +866,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/M
 <span class="nt">reasoning_parser</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">minimax_m3</span>
 </pre></div>
 </div>
-<p>For max throughput, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/configs/curated/minimax-m3.1-flash-throughput.yaml"><code class="docutils literal notranslate"><span class="pre">minimax-m3.1-flash-throughput.yaml</span></code></a> runs the DEP8 target (attention data parallel, MegaMoE expert-parallel MoE) on 2 nodes of 4 GPUs with the same drafter. Launch it with one MPI rank per GPU, for example <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--mpi=pmix</span> <span class="pre">-N</span> <span class="pre">2</span> <span class="pre">--ntasks-per-node</span> <span class="pre">4</span> <span class="pre">trtllm-llmapi-launch</span> <span class="pre">trtllm-serve</span> <span class="pre">MiniMaxAI/MiniMax-M3.1-Flash</span> <span class="pre">--config</span> <span class="pre">minimax-m3.1-flash-throughput.yaml</span></code>.</p>
+<p>For max throughput, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/examples/configs/curated/minimax-m3.1-flash-throughput.yaml"><code class="docutils literal notranslate"><span class="pre">minimax-m3.1-flash-throughput.yaml</span></code></a> runs the DEP8 target (attention data parallel, MegaMoE expert-parallel MoE) on 2 nodes of 4 GPUs with the same drafter. Launch it with one MPI rank per GPU, for example <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--mpi=pmix</span> <span class="pre">-N</span> <span class="pre">2</span> <span class="pre">--ntasks-per-node</span> <span class="pre">4</span> <span class="pre">trtllm-llmapi-launch</span> <span class="pre">trtllm-serve</span> <span class="pre">MiniMaxAI/MiniMax-M3.1-Flash</span> <span class="pre">--config</span> <span class="pre">minimax-m3.1-flash-throughput.yaml</span></code>.</p>
 <p><code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> is the number of draft tokens per step, up to the drafter’s native block of 7. Launch the server with the same command as in <a class="reference internal" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a>, pointing <code class="docutils literal notranslate"><span class="pre">$MODEL</span></code> at <code class="docutils literal notranslate"><span class="pre">/models/MiniMax-M3.1-Flash</span></code> and <code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code> at this file.</p>
 </section>
 <section id="thinking-mode-and-reasoning-parsing">
@@ -908,7 +904,7 @@ in place so CUDA-graph replay retains valid addresses.</p>
 <section id="container-image">
 <h3>Container Image<a class="headerlink" href="#container-image" title="Link to this heading">#</a></h3>
 <p>The TensorRT LLM NVIDIA NGC image is used as the Slurm container:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc9.dev202612220007
 </pre></div>
 </div>
 <p>Note:</p>
@@ -978,7 +974,7 @@ MiniMax-M3’s automatic backend selection and uses the requested policy.</p>
 srun<span class="w"> </span>-N<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--ntasks<span class="w"> </span><span class="m">8</span><span class="w"> </span>--ntasks-per-node<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--mpi<span class="o">=</span>pmix<span class="w"> </span>--gres<span class="o">=</span>gpu:4<span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc9.dev202612220007<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-mounts<span class="o">=</span>/models:/models,/workspace:/workspace,<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span>:<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-workdir<span class="w"> </span>/workspace<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>bash<span class="w"> </span>-c<span class="w"> </span><span class="s2">"trtllm-llmapi-launch \</span>
@@ -1402,9 +1398,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

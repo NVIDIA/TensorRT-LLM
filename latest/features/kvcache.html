@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1144,7 +1146,7 @@ snapshots the recurrent state at the fork. The deprecated
 provides the routing format version and token-ID offset. The extension can accompany
 video and audio keys as well as image keys; the OpenEngine capability flag advertises
 only the currently validated image-routing support. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
 for capability requirements and consumer handling.</p>
 </section>
 <section id="deepseek-v4-1-swa-cache-dtype">
@@ -1311,11 +1313,18 @@ free on each node, and is published short when it does not fit; with
 <code class="docutils literal notranslate"><span class="pre">compact_host_memory:</span> <span class="pre">true</span></code> a node that refuses a chunk first gets
 reclaim-and-compact passes (one donor per node at a time), otherwise that is left
 to the job prolog. Every rank that shares a directory must use the same
-transport. Both move pages through a pinned host staging ring. A NIXL batch is
-waited for on the scheduling thread (up to <code class="docutils literal notranslate"><span class="pre">transfer_timeout_s</span></code>), so offloading
-to a NIXL level under host-memory pressure adds that wait to the step that
-evicts; fabric copies are queued on the caller’s stream. The cost of the NIXL wait
-on decode step time has not been measured.</p>
+transport.</p>
+<p>With the default lossless codec, TensorRT LLM copies KV pages directly between
+the GPU or host tier and mapped fabric memory. TensorRT LLM batches independent
+copies on the migration stream. It submits individual copies on legacy streams
+or if CUDA reports an unsupported operation or an invalid batch.</p>
+<p>Custom codecs use a pinned host staging buffer for encoding and decoding.
+Transfers between different fabric clients use this buffer to isolate read and
+write failures. The <code class="docutils literal notranslate"><span class="pre">staging_buffer_size</span></code> setting applies only when the manager
+allocates a staging buffer.</p>
+<p>NIXL transfers also use the staging buffer. In synchronous mode, the scheduling
+thread waits for each NIXL batch for up to <code class="docutils literal notranslate"><span class="pre">transfer_timeout_s</span></code>.
+This wait adds to the eviction time under host memory pressure.</p>
 <p><strong>Sizing.</strong> The donors’ published memory must cover the claims. A claimant splits
 <code class="docutils literal notranslate"><span class="pre">level.size</span></code> across layer groups (by the hot tier’s split, or <code class="docutils literal notranslate"><span class="pre">level.pool_ratio</span></code>)
 and rounds each up to whole chunks, so it can claim slightly more than
@@ -1828,9 +1837,9 @@ dropped before reaching the executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

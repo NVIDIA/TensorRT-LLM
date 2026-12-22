@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-447 captured fields.
+449 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -123,6 +123,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `enable_return_routed_experts` | `bool` | `value` |  |
 | `enable_speculative_beam_history_d2h` | `bool` | `value` |  |
 | `enable_tokenization_cache` | `bool` | `value` |  |
+| `enable_tokenization_cache_split_encode` | `bool` | `value` |  |
 | `encode_only` | `bool` | `value` |  |
 | `encoder_cuda_graph_config.batch_sizes` | `list[int]\|none` | `value` |  |
 | `encoder_cuda_graph_config.enable_padding` | `bool` | `value` |  |
@@ -201,6 +202,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.mamba_ssm_cache_dtype` | `literal` | `categorical` | `auto`, `float16`, `bfloat16`, `float32`, `int8` |
 | `kv_cache_config.mamba_ssm_philox_rounds` | `int` | `value` |  |
 | `kv_cache_config.mamba_ssm_stochastic_rounding` | `bool` | `value` |  |
+| `kv_cache_config.mamba_state_config.kda_2fp4_replay` | `bool` | `value` |  |
 | `kv_cache_config.mamba_state_config.periodic_snapshot_interval` | `int` | `value` |  |
 | `kv_cache_config.max_attention_window` | `list[int]\|none` | `value` |  |
 | `kv_cache_config.max_gpu_total_bytes` | `int` | `value` |  |
@@ -334,7 +336,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `ray_placement_config.defer_workers_init` | `bool` | `value` |  |
 | `ray_placement_config.per_worker_gpu_share` | `float\|none` | `value` |  |
 | `ray_placement_config.placement_bundle_indices` | `list[list[int]]\|none` | `value` |  |
-| `reasoning_parser` | `allowlist\|none` | `categorical` | `auto`, `deepseek-r1`, `poolside_v1`, `laguna`, `qwen3`, `qwen3_5`, `minimax_m2`, `minimax_m2_append_think`, `nano-v3`, `gemma4`, `kimi_k2`, `kimi_k25`, `k-exaone`, `beam_harmony_text`, `deepseek_v4`, `deepseek_v41`, `glm`, `glm45`, `glm47`, `glm_moe_dsa`, `inkling`, `kimi_k3`, `kimi_k31`, `minimax_m3`, `mistral_large_4`, `musespark`, `nemotron-v3`, `qwen4` |
+| `reasoning_parser` | `allowlist\|none` | `categorical` | `auto`, `deepseek-r1`, `poolside_v1`, `laguna`, `qwen3`, `qwen3_5`, `minimax_m2`, `minimax_m2_append_think`, `nano-v3`, `gemma4`, `kimi_k2`, `kimi_k25`, `k-exaone`, `beam_harmony_text`, `deepseek_v4`, `deepseek_v41`, `glm`, `glm45`, `glm47`, `glm_moe_dsa`, `inkling`, `kimi_k3`, `kimi_k31`, `minimax_m3`, `mistral_large_4`, `musespark`, `nemotron-v3`, `qwen4`, `ergo` |
 | `reorder_policy_config.policy_args.agent_inflight_seq_num` | `int` | `value` |  |
 | `reorder_policy_config.policy_args.agent_percentage` | `float` | `value` |  |
 | `reorder_policy_config.policy_name` | `literal\|none` | `categorical` | `AgentTree` |

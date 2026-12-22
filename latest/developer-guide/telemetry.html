@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -715,9 +717,9 @@
 Sphinx docs build by rendering the committed telemetry manifest
 (<code class="docutils literal notranslate"><span class="pre">tensorrt_llm/usage/llm_args_golden_manifest.json</span></code>).</p>
 <p>Start with the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/README.md">Telemetry Data Collection section in the root README</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/README.md">Telemetry Data Collection section in the root README</a>
 for the user-facing collection and opt-out overview, and the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tensorrt_llm/usage/schemas/README.md">telemetry schema reference</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/tensorrt_llm/usage/schemas/README.md">telemetry schema reference</a>
 for the wire schema.</p>
 <p><strong>No PII or free-form fields are captured.</strong> LLM API configuration capture is
 automatic for <code class="docutils literal notranslate"><span class="pre">bool</span></code>, <code class="docutils literal notranslate"><span class="pre">int</span></code>, finite <code class="docutils literal notranslate"><span class="pre">float</span></code>, <code class="docutils literal notranslate"><span class="pre">Literal</span></code>, <code class="docutils literal notranslate"><span class="pre">Enum</span></code>, supported unions,
@@ -737,7 +739,7 @@ requires the exact enum type <code class="docutils literal notranslate"><span cl
 unset or when the safety sanitizer rejects the runtime value.</p>
 <section id="torchllmargs">
 <h3><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code><a class="headerlink" href="#torchllmargs" title="Link to this heading">#</a></h3>
-<p>447 captured fields.</p>
+<p>449 captured fields.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Captured key</p></th>
@@ -1182,392 +1184,402 @@ unset or when the safety sanitizer rejects the runtime value.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encode_only</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">enable_tokenization_cache_split_encode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.batch_sizes</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encode_only</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.batch_sizes</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">list[int]|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.enable_padding</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.enable_padding</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.extra_model_inputs.shape</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.extra_model_inputs.shape</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">list[tuple[int|literal]]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">num_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">batch_size</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.max_batch_size</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.max_batch_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.max_num_token</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.max_num_token</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.max_seq_len</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.max_seq_len</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.mode</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">encode</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.num_tokens</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.num_tokens</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">list[int]|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.seq_lens</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_cuda_graph_config.seq_lens</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">list[int]|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_max_batch_size</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_max_batch_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_max_num_tokens</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">encoder_max_num_tokens</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">force_dynamic_quantization</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">force_dynamic_quantization</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">garbage_collection_gen0_threshold</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">garbage_collection_gen0_threshold</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">gather_generation_logits</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gather_generation_logits</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gen_prompt_tail_tokens</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">gen_prompt_tail_tokens</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">generation_config</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">generation_config</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">trtllm</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gms_config.mode</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">gms_config.mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">rw</span></code>, <code class="docutils literal notranslate"><span class="pre">ro</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">gpus_per_node</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">gpus_per_node</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">xgrammar</span></code>, <code class="docutils literal notranslate"><span class="pre">llguidance</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">guided_decoding_rank_split</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">guided_decoding_rank_split</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">iter_perf_stats_interval</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">iter_perf_stats_interval</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">iter_stats_max_iterations</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">iter_stats_max_iterations</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.algorithm</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.algorithm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">quantization_for_cold_page</span></code>, <code class="docutils literal notranslate"><span class="pre">triattention</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.beta</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.beta</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.budget</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.budget</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.eviction_mode</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.eviction_mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">union</span></code>, <code class="docutils literal notranslate"><span class="pre">per_head</span></code>, <code class="docutils literal notranslate"><span class="pre">per_layer_perhead</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.mixed_precision_first_n</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.mixed_precision_first_n</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.mixed_precision_last_n</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.mixed_precision_last_n</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.normalize_scores</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.normalize_scores</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.nvfp4_residual_dim</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.nvfp4_residual_dim</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code>, <code class="docutils literal notranslate"><span class="pre">64</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.quant</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.quant</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">nvfp4</span></code>, <code class="docutils literal notranslate"><span class="pre">turboquant</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.skip_rope_quantization</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.skip_rope_quantization</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.turboquant_bits</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config.turboquant_bits</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.attention_dp_events_gather_period_ms</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.attention_dp_events_gather_period_ms</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.avg_seq_len</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.avg_seq_len</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.drop_extended_turns</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.drop_extended_turns</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.enable_branch_snapshot</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.enable_branch_snapshot</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.max_num_turns</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.max_num_turns</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.policy</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.policy</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">all_reusable</span></code>, <code class="docutils literal notranslate"><span class="pre">per_request</span></code>, <code class="docutils literal notranslate"><span class="pre">per_conversation</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.cold_tier_offload_min_priority</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.cold_tier_offload_min_priority</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.copy_on_partial_reuse</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.copy_on_partial_reuse</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.cross_kv_cache_fraction</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.cross_kv_cache_fraction</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.defer_generation_only_release</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.defer_generation_only_release</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_cache_size</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_cache_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_io_threads</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_io_threads</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_keep_copy_after_restore</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_keep_copy_after_restore</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_prefetch_num_reqs</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_prefetch_num_reqs</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_protected_copy_fraction</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_protected_copy_fraction</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_write_through</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.disk_write_through</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">allowlist</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">float16</span></code>, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, <code class="docutils literal notranslate"><span class="pre">float32</span></code>, <code class="docutils literal notranslate"><span class="pre">fp8</span></code>, <code class="docutils literal notranslate"><span class="pre">fp8_ds_mla</span></code>, <code class="docutils literal notranslate"><span class="pre">nvfp4</span></code>, <code class="docutils literal notranslate"><span class="pre">mixed_nvfp4_fp8</span></code>, <code class="docutils literal notranslate"><span class="pre">mixed_nvfp4_float16</span></code>, <code class="docutils literal notranslate"><span class="pre">mixed_nvfp4_bfloat16</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_disagg_completion_reservation</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_disagg_completion_reservation</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_kv_pool_rebalance</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_kv_pool_rebalance</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_partial_reuse</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_partial_reuse</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_swa_scratch_reuse</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_swa_scratch_reuse</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.event_buffer_max_size</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.event_buffer_max_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.fp8_context_mla_kv_len_cap</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.fp8_context_mla_kv_len_cap</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.host_cache_bind_to_gpu_numa_node</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.host_cache_bind_to_gpu_numa_node</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.host_cache_size</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.host_cache_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.iteration_stats_interval</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.iteration_stats_interval</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_cache_event_hash_algo</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_cache_event_hash_algo</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">v1_block_key</span></code>, <code class="docutils literal notranslate"><span class="pre">v2_sha256</span></code>, <code class="docutils literal notranslate"><span class="pre">v2_sha256_64</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.buffer_steps</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.buffer_steps</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.enable_kv_cache_events</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.enable_kv_cache_events</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.hwm</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.hwm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.max_queue_size</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.max_queue_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.publisher</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_events_config.publisher</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">null</span></code>, <code class="docutils literal notranslate"><span class="pre">zmq</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.check_interval</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.check_interval</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.cooldown_secs</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.cooldown_secs</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.min_sampled_kv_caches</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.min_sampled_kv_caches</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.moving_average_decay</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.moving_average_decay</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.ratio_tolerance</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.ratio_tolerance</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.target_ratio_update_interval</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.kv_pool_rebalance_config.target_ratio_update_interval</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_cache_dtype</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_cache_dtype</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">float16</span></code>, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, <code class="docutils literal notranslate"><span class="pre">float32</span></code>, <code class="docutils literal notranslate"><span class="pre">int8</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_philox_rounds</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_philox_rounds</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_stochastic_rounding</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_stochastic_rounding</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_state_config.kda_2fp4_replay</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
@@ -2240,7 +2252,7 @@ unset or when the safety sanitizer rejects the runtime value.</p>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">reasoning_parser</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">allowlist|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek-r1</span></code>, <code class="docutils literal notranslate"><span class="pre">poolside_v1</span></code>, <code class="docutils literal notranslate"><span class="pre">laguna</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen3</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen3_5</span></code>, <code class="docutils literal notranslate"><span class="pre">minimax_m2</span></code>, <code class="docutils literal notranslate"><span class="pre">minimax_m2_append_think</span></code>, <code class="docutils literal notranslate"><span class="pre">nano-v3</span></code>, <code class="docutils literal notranslate"><span class="pre">gemma4</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k2</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k25</span></code>, <code class="docutils literal notranslate"><span class="pre">k-exaone</span></code>, <code class="docutils literal notranslate"><span class="pre">beam_harmony_text</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek_v4</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek_v41</span></code>, <code class="docutils literal notranslate"><span class="pre">glm</span></code>, <code class="docutils literal notranslate"><span class="pre">glm45</span></code>, <code class="docutils literal notranslate"><span class="pre">glm47</span></code>, <code class="docutils literal notranslate"><span class="pre">glm_moe_dsa</span></code>, <code class="docutils literal notranslate"><span class="pre">inkling</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k3</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k31</span></code>, <code class="docutils literal notranslate"><span class="pre">minimax_m3</span></code>, <code class="docutils literal notranslate"><span class="pre">mistral_large_4</span></code>, <code class="docutils literal notranslate"><span class="pre">musespark</span></code>, <code class="docutils literal notranslate"><span class="pre">nemotron-v3</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen4</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek-r1</span></code>, <code class="docutils literal notranslate"><span class="pre">poolside_v1</span></code>, <code class="docutils literal notranslate"><span class="pre">laguna</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen3</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen3_5</span></code>, <code class="docutils literal notranslate"><span class="pre">minimax_m2</span></code>, <code class="docutils literal notranslate"><span class="pre">minimax_m2_append_think</span></code>, <code class="docutils literal notranslate"><span class="pre">nano-v3</span></code>, <code class="docutils literal notranslate"><span class="pre">gemma4</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k2</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k25</span></code>, <code class="docutils literal notranslate"><span class="pre">k-exaone</span></code>, <code class="docutils literal notranslate"><span class="pre">beam_harmony_text</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek_v4</span></code>, <code class="docutils literal notranslate"><span class="pre">deepseek_v41</span></code>, <code class="docutils literal notranslate"><span class="pre">glm</span></code>, <code class="docutils literal notranslate"><span class="pre">glm45</span></code>, <code class="docutils literal notranslate"><span class="pre">glm47</span></code>, <code class="docutils literal notranslate"><span class="pre">glm_moe_dsa</span></code>, <code class="docutils literal notranslate"><span class="pre">inkling</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k3</span></code>, <code class="docutils literal notranslate"><span class="pre">kimi_k31</span></code>, <code class="docutils literal notranslate"><span class="pre">minimax_m3</span></code>, <code class="docutils literal notranslate"><span class="pre">mistral_large_4</span></code>, <code class="docutils literal notranslate"><span class="pre">musespark</span></code>, <code class="docutils literal notranslate"><span class="pre">nemotron-v3</span></code>, <code class="docutils literal notranslate"><span class="pre">qwen4</span></code>, <code class="docutils literal notranslate"><span class="pre">ergo</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">reorder_policy_config.policy_args.agent_inflight_seq_num</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
@@ -3133,9 +3145,9 @@ unset or when the safety sanitizer rejects the runtime value.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

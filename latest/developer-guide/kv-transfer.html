@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -712,7 +714,7 @@
   <section class="tex2jax_ignore mathjax_ignore" id="kv-transfer">
 <span id="introduction-to-kv-cache-transmission"></span><h1>Introduction to KV Cache Transmission<a class="headerlink" href="#kv-transfer" title="Link to this heading">#</a></h1>
 <p>This article provides a general overview of the components used for device-to-device transmission of KV cache, which is relied upon by disaggregated serving. It is intended as a reference for users who wish to understand the internal implementation or develop extended functionalities. For configuring a deployment, see <a class="reference internal" href="../features/disagg-serving.html"><span class="std std-doc">Disaggregated Serving</span></a> instead.</p>
-<p>The implementation described here is the Python transceiver, which lives under <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tensorrt_llm/_torch/disaggregation"><code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/disaggregation/</span></code></a>. <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.transceiver_runtime</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">PYTHON</span></code>, which selects it. <code class="docutils literal notranslate"><span class="pre">CPP</span></code> or <code class="docutils literal notranslate"><span class="pre">None</span></code>, or <code class="docutils literal notranslate"><span class="pre">auto</span></code> when it falls back, selects the older C++ transceiver (<code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/batch_manager/cacheTransceiver.cpp</span></code> and friends). That C++ implementation is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period; new work should target the Python path.</p>
+<p>The implementation described here is the Python transceiver, which lives under <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/tensorrt_llm/_torch/disaggregation"><code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/disaggregation/</span></code></a>. <code class="docutils literal notranslate"><span class="pre">cache_transceiver_config.transceiver_runtime</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">PYTHON</span></code>, which selects it. <code class="docutils literal notranslate"><span class="pre">CPP</span></code> or <code class="docutils literal notranslate"><span class="pre">None</span></code>, or <code class="docutils literal notranslate"><span class="pre">auto</span></code> when it falls back, selects the older C++ transceiver (<code class="docutils literal notranslate"><span class="pre">cpp/tensorrt_llm/batch_manager/cacheTransceiver.cpp</span></code> and friends). That C++ implementation is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period; new work should target the Python path.</p>
 <section id="table-of-contents">
 <h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading">#</a></h2>
 <ul class="simple">
@@ -951,9 +953,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

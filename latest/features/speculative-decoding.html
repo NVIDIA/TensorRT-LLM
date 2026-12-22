@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -902,6 +904,26 @@ as for any DFlash draft.</p></li>
 startup or at load time with an error that names it. Only plain DFlash drafts
 can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
 drafts reject such a config.</p>
+<p>When the draft is narrower than the target and runs on one GPU,
+TensorRT LLM folds <code class="docutils literal notranslate"><span class="pre">output_adapter</span></code> into the LM head. This needs a BF16 draft
+and an unquantized BF16 target LM head without a bias or LoRA. At load time,
+TensorRT LLM multiplies the two weights into a folded head of shape
+<code class="docutils literal notranslate"><span class="pre">[vocab_size,</span> <span class="pre">hidden_size]</span></code>. The folded head is a separate tensor in GPU
+memory, next to the target’s LM head. The draft logits then come from one GEMM
+that reads <code class="docutils literal notranslate"><span class="pre">hidden_size</span></code> instead of <code class="docutils literal notranslate"><span class="pre">target_hidden_size</span></code> values for each
+vocabulary entry. For example, Qwen3-8B has a vocabulary of 151936 and a
+hidden size of 4096. For a draft with <code class="docutils literal notranslate"><span class="pre">hidden_size</span></code> 2048, the folded head uses
+about 620 MB. Each draft step reads it instead of the 1.24 GB target head.
+The fold changes the BF16 rounding of the draft logits, so the draft tokens
+and the output can change. The target still verifies each draft token. Other
+configurations, and <code class="docutils literal notranslate"><span class="pre">TRTLLM_DFLASH_FOLD_LM_HEAD=0</span></code>, keep the two GEMMs. At
+load time, an info log line tells whether TensorRT LLM folds <code class="docutils literal notranslate"><span class="pre">output_adapter</span></code>.
+If it does not, the line gives the reason.</p>
+<p>The folded head decreases the GPU memory that is available for the KV cache.
+In the Qwen3-8B example, with the default <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code> of 0.9,
+the KV cache gets about 560 MB less. A disaggregated context server does not
+read the folded head. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_DFLASH_FOLD_LM_HEAD=0</span></code> on such a server, or
+when the KV cache is too small for your batch size.</p>
 </section>
 <section id="dflash-draft-kv-cache">
 <h4>DFlash draft KV cache<a class="headerlink" href="#dflash-draft-kv-cache" title="Link to this heading">#</a></h4>
@@ -1509,9 +1531,9 @@ draft tokens, including non-speculative models).</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

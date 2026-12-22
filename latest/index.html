@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -77,7 +77,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="_static/searchtools.js"></script>
@@ -550,6 +550,7 @@
 <li class="toctree-l1"><a class="reference internal" href="features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/watermarking.html">Text Watermarking</a></li>
@@ -562,6 +563,7 @@
 <li class="toctree-l1"><a class="reference internal" href="features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -765,7 +767,7 @@
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="models/supported-models.html#visual-generation-models">Visual Generation Models</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="models/supported-models.html#id107">Supported Models</a></li>
+<li class="toctree-l2"><a class="reference internal" href="models/supported-models.html#id110">Supported Models</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="models/visual-generation.html">Visual Generation (Beta)</a><ul>
@@ -963,6 +965,11 @@
 <li class="toctree-l2"><a class="reference internal" href="features/quantization.html#quick-links">Quick Links</a></li>
 </ul>
 </li>
+<li class="toctree-l1"><a class="reference internal" href="features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="features/kda-2fp4-replay.html#dspark-decoding">DSpark decoding</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/kda-2fp4-replay.html#disaggregated-serving">Disaggregated serving</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="features/sampling.html">Sampling</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/sampling.html#general-usage">General usage</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/sampling.html#advanced-sampling-mode-speculative-decoding">Advanced sampling mode (speculative decoding)</a></li>
@@ -1055,6 +1062,13 @@
 <li class="toctree-l2"><a class="reference internal" href="features/sleep-wakeup.html#implementation-overview">Implementation overview</a></li>
 </ul>
 </li>
+<li class="toctree-l1"><a class="reference internal" href="features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="features/forward-hot-reload.html#trust-model-and-scope">Trust Model and Scope</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/forward-hot-reload.html#startup-configuration">Startup Configuration</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/forward-hot-reload.html#adapter-state-ownership-and-candidate-contract">Adapter, State Ownership, and Candidate Contract</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/forward-hot-reload.html#examples-and-verification">Examples and Verification</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="features/memory-monitor.html">GPU Memory Monitor (Prototype)</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/memory-monitor.html#modes">Modes</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/memory-monitor.html#asking-for-a-report">Asking for a report</a></li>
@@ -1113,6 +1127,7 @@
 <li class="toctree-l2"><a class="reference internal" href="features/prefix-tokenization-cache.html#overview">Overview</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prefix-tokenization-cache.html#enabling-the-cache">Enabling the cache</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prefix-tokenization-cache.html#scope-and-safety">Scope and safety</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/prefix-tokenization-cache.html#split-encode">Split encode</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prefix-tokenization-cache.html#multiple-serving-frontends">Multiple serving frontends</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prefix-tokenization-cache.html#measured-effect">Measured effect</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prefix-tokenization-cache.html#node-shared-prompt-token-cache">Node-shared prompt token cache</a></li>
@@ -1886,9 +1901,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

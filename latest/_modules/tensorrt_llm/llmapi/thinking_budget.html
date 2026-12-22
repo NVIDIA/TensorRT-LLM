@@ -418,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -902,6 +902,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/watermarking.html">Text Watermarking</a></li>
@@ -914,6 +915,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1067,6 +1069,7 @@ window.runMermaid = runMermaid;</script>
 <span></span><span class="c1"># SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved.</span>
 <span class="c1"># SPDX-License-Identifier: Apache-2.0</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Sequence</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -1208,6 +1211,27 @@ window.runMermaid = runMermaid;</script>
             <span class="n">processor</span><span class="p">(</span><span class="n">req_id</span><span class="p">,</span> <span class="n">logits</span><span class="p">,</span> <span class="n">token_ids</span><span class="p">,</span> <span class="n">stream_ptr</span><span class="p">,</span> <span class="n">client_id</span><span class="p">)</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">split_thinking_budget_processor</span><span class="p">(</span>
+    <span class="n">processors</span><span class="p">:</span> <span class="n">LogitsProcessor</span> <span class="o">|</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">LogitsProcessor</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">ThinkingBudgetLogitsProcessor</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">list</span><span class="p">[</span><span class="n">LogitsProcessor</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""Extract the built-in budget from a callback list or legacy chain."""</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">processors</span><span class="p">,</span> <span class="n">_ChainedLogitsProcessor</span><span class="p">):</span>
+        <span class="n">processors</span> <span class="o">=</span> <span class="n">processors</span><span class="o">.</span><span class="n">processors</span>
+    <span class="n">items</span> <span class="o">=</span> <span class="n">processors</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">processors</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">))</span> <span class="k">else</span> <span class="p">[</span><span class="n">processors</span><span class="p">]</span>
+    <span class="n">budget</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">remaining</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">processor</span> <span class="ow">in</span> <span class="n">items</span><span class="p">:</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">processor</span><span class="p">)</span> <span class="ow">is</span> <span class="n">ThinkingBudgetLogitsProcessor</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">budget</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"At most one ThinkingBudgetLogitsProcessor may be configured per request"</span>
+                <span class="p">)</span>
+            <span class="n">budget</span> <span class="o">=</span> <span class="n">processor</span>
+        <span class="k">elif</span> <span class="n">processor</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">remaining</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">processor</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">budget</span><span class="p">,</span> <span class="n">remaining</span>
+
+
 <div class="viewcode-block" id="add_thinking_budget_logits_processor">
 <a class="viewcode-back" href="../../../llm-api/reference/add_thinking_budget_logits_processor.html#tensorrt_llm.llmapi.add_thinking_budget_logits_processor">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">add_thinking_budget_logits_processor</span><span class="p">(</span>
@@ -1260,9 +1284,9 @@ window.runMermaid = runMermaid;</script>
     <span class="k">if</span> <span class="n">existing</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="n">processor</span>
     <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">existing</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
-        <span class="n">existing</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">processor</span><span class="p">)</span>
+        <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="p">[</span><span class="o">*</span><span class="n">existing</span><span class="p">,</span> <span class="n">processor</span><span class="p">]</span>
     <span class="k">else</span><span class="p">:</span>
-        <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="n">_ChainedLogitsProcessor</span><span class="p">([</span><span class="n">existing</span><span class="p">,</span> <span class="n">processor</span><span class="p">])</span></div>
+        <span class="n">sampling_params</span><span class="o">.</span><span class="n">logits_processor</span> <span class="o">=</span> <span class="p">[</span><span class="n">existing</span><span class="p">,</span> <span class="n">processor</span><span class="p">]</span></div>
 
 
 
@@ -1411,9 +1435,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

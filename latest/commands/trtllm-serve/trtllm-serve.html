@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -551,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/watermarking.html">Text Watermarking</a></li>
@@ -563,6 +564,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1325,15 +1327,27 @@ rejected, and a key sent as <cite>null</cite> counts as absent.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>The embedding parts of one request share a byte limit,
-<code class="docutils literal notranslate"><span class="pre">TRTLLM_MM_EMBEDS_MAX_BYTES</span></code> (default 256 MiB), checked against their
-base64 length before anything is decoded. It applies to <code class="docutils literal notranslate"><span class="pre">image_embeds</span></code>
-and <code class="docutils literal notranslate"><span class="pre">video_embeds</span></code> alike, and counts every embeddings part the request
-carries, resent conversation history included. Each part counts as at
-least 64 KiB, so the default limit admits at most 4,096 embeddings parts
-per request. Both take float16, bfloat16 or float32
-tensors; cast float64 embeddings before sending them. Tensors holding NaN,
-Inf or values outside +-1024 are rejected. The bound catches malformed
-input; it does not make embeddings from untrusted clients safe. On a model
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_MM_EMBEDS_MAX_BYTES</span></code> (default 256 MiB). Every server built on
+<code class="docutils literal notranslate"><span class="pre">OpenAIServer</span></code> reads it at startup, VisualGen and embedding servers
+included, so a bad value stops the launch. The <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span>
+<span class="pre">disaggregated</span></code> frontend and the <code class="docutils literal notranslate"><span class="pre">--grpc</span></code> servers do not read it. Like <code class="docutils literal notranslate"><span class="pre">TRTLLM_PROMPT_EMBEDS_MAX_BYTES</span></code>, it counts
+decoded bytes. The server checks the base64 length, less an allowance for
+line breaks, before it decodes anything. Then it counts each decoded
+payload again. The limit applies to <code class="docutils literal notranslate"><span class="pre">image_embeds</span></code> and <code class="docutils literal notranslate"><span class="pre">video_embeds</span></code>
+alike. It counts every embeddings part of the request, resent conversation
+history included. Each part counts as at least 64 KiB, so the default
+limit admits at most 4,096 embeddings parts per request. For scale, take
+15 seconds of video at 4 fps on a Qwen3.5 model with hidden size 5120.
+Assume the <code class="docutils literal notranslate"><span class="pre">[4,</span> <span class="pre">34,</span> <span class="pre">60]</span></code> grid of the example above for each 8 frames.
+That is 510 rows per temporal patch, or 15,300 bfloat16 rows: 149 MiB
+decoded and 199 MiB of base64. The default admits one such clip per
+request.
+Unlike <code class="docutils literal notranslate"><span class="pre">prompt_embeds</span></code>, these parts need no server flag. Only the byte
+limit and the value bound below apply to them, and neither makes them
+safe from untrusted clients. Image and video embeddings take float16,
+bfloat16 or float32 tensors; cast float64 embeddings before sending them.
+Tensors holding NaN, Inf or values outside +-1024 are rejected. The bound
+catches malformed input. On a model
 served in float16, rows crafted within the bound can still overflow. The
 server then fails that request with a non-finite logits error, and the
 other requests continue. Completions and non-streaming chat return the
@@ -2676,7 +2690,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for reasoning models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | qwen4 | qwen3_5 | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | beam_harmony_text | kimi_k31 | mistral_large_4 | musespark | inkling</p>
+<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | qwen4 | qwen3_5 | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | beam_harmony_text | kimi_k31 | mistral_large_4 | musespark | inkling | ergo</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2687,7 +2701,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for tool models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | qwen3 | qwen3_coder | qwen4 | kimi_k2 | kimi_k3 | deepseek_v3 | deepseek_v31 | deepseek_v32 | deepseek_v4 | deepseek_v41 | gemma4 | inkling | glm4 | glm47 | minimax_m2 | minimax_m3 | mistral_large_4 | musespark | poolside_v1</p>
+<dd class="field-odd"><p>auto | qwen3 | qwen3_coder | qwen4 | kimi_k2 | kimi_k3 | deepseek_v3 | deepseek_v31 | deepseek_v32 | deepseek_v4 | deepseek_v41 | gemma4 | inkling | glm4 | glm47 | minimax_m2 | minimax_m3 | mistral_large_4 | musespark | poolside_v1 | ergo</p>
 </dd>
 </dl>
 </dd></dl>
@@ -3064,9 +3078,9 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       

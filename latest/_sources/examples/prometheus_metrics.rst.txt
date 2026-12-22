@@ -2,7 +2,7 @@ Prometheus Metrics
 ==================
 Refer to the `trtllm-serve documentation <https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve.html>`_ for starting a server.
 
-Source https://github.com/NVIDIA/TensorRT-LLM/blob/7222c8345248b9b10692c3427571eb36381708c4/examples/serve/prometheus_metrics.py.
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/6708dbd2c850b5b1db62ec358a3616a249918f81/examples/serve/prometheus_metrics.py.
 
 .. literalinclude:: ../../../examples/serve/prometheus_metrics.py
     :lines: 2-165

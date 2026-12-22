@@ -418,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -902,6 +902,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/kda-2fp4-replay.html">KDA 2FP4 checkpoint replay</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling.html">Sampling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sampling-shared-prefix-attention.html">Shared-Prefix Attention for n-Sample Requests (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/watermarking.html">Text Watermarking</a></li>
@@ -914,6 +915,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/checkpoint-lifecycle.html">Experimental Resident Checkpoint Lifecycle</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/model-express.html">ModelExpress (MX) Checkpoint Loading</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/sleep-wakeup.html">Runtime Memory Checkpointing (Prototype)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/forward-hot-reload.html">Forward Hot Reload (Experimental)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/memory-monitor.html">GPU Memory Monitor (Prototype)</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/ray-orchestrator.html">Ray Orchestrator</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/torch_compile_and_piecewise_cuda_graph.html">Torch Compile &amp; Prefill CUDA Graph</a></li>
@@ -1078,8 +1080,9 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">traceback</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections</span><span class="w"> </span><span class="kn">import</span> <span class="n">deque</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Mapping</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">concurrent.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">CancelledError</span><span class="p">,</span> <span class="n">Future</span><span class="p">,</span> <span class="n">ThreadPoolExecutor</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">concurrent.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">CancelledError</span><span class="p">,</span> <span class="n">Future</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">concurrent.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">wait</span> <span class="k">as</span> <span class="n">futures_wait</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">queue</span><span class="w"> </span><span class="kn">import</span> <span class="n">SimpleQueue</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">NamedTuple</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">TypeVar</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">zmq</span>
@@ -1384,15 +1387,109 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">is_comm_session</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
         <span class="k">return</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="p">(</span><span class="n">MpiCommSession</span><span class="p">,</span> <span class="n">RemoteMpiCommSessionClient</span><span class="p">))</span>
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_is_abandoned</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span>
+            <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+            <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">))</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_abandon_cond</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Condition</span><span class="p">:</span>
+        <span class="n">cond</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandon_cond'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">cond</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">with</span> <span class="n">_SESSION_SYNC_INIT_LOCK</span><span class="p">:</span>
+                <span class="n">cond</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandon_cond'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">cond</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">cond</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Condition</span><span class="p">()</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_abandon_cond</span> <span class="o">=</span> <span class="n">cond</span>
+        <span class="k">return</span> <span class="n">cond</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_notify_abandoned</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">cond</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandon_cond'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">cond</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">with</span> <span class="n">cond</span><span class="p">:</span>
+                <span class="n">cond</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_abort_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">:</span>
+        <span class="n">lock</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abort_lock'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">lock</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">with</span> <span class="n">_SESSION_SYNC_INIT_LOCK</span><span class="p">:</span>
+                <span class="n">lock</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abort_lock'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">lock</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_abort_lock</span> <span class="o">=</span> <span class="n">lock</span>
+        <span class="k">return</span> <span class="n">lock</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_shutdown_owned_executor</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">resource</span><span class="p">,</span> <span class="n">wait</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">wait</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_abandoned</span><span class="p">():</span>
+            <span class="n">claim_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+            <span class="n">claimed</span> <span class="o">=</span> <span class="kc">False</span>
+
+            <span class="k">def</span><span class="w"> </span><span class="nf">_claim</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+                <span class="k">nonlocal</span> <span class="n">claimed</span>
+                <span class="k">with</span> <span class="n">claim_lock</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="n">claimed</span><span class="p">:</span>
+                        <span class="k">return</span> <span class="kc">False</span>
+                    <span class="n">claimed</span> <span class="o">=</span> <span class="kc">True</span>
+                    <span class="k">return</span> <span class="kc">True</span>
+
+            <span class="k">def</span><span class="w"> </span><span class="nf">_join</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">_claim</span><span class="p">():</span>
+                    <span class="n">resource</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+
+            <span class="k">try</span><span class="p">:</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_run_interruptible_join</span><span class="p">(</span><span class="n">_join</span><span class="p">):</span>
+                    <span class="k">return</span>
+            <span class="k">except</span> <span class="ne">BaseException</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">_claim</span><span class="p">():</span>
+                    <span class="n">resource</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+                <span class="k">raise</span>
+            <span class="k">if</span> <span class="n">_claim</span><span class="p">():</span>
+                <span class="n">resource</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+            <span class="k">return</span>
+        <span class="n">resource</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_run_interruptible_join</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">fn</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[],</span> <span class="kc">None</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_abandoned</span><span class="p">():</span>
+            <span class="k">return</span> <span class="kc">False</span>
+        <span class="n">cond</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_abandon_cond</span><span class="p">()</span>
+        <span class="n">finished</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="n">err_box</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+
+        <span class="k">def</span><span class="w"> </span><span class="nf">_runner</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">nonlocal</span> <span class="n">finished</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">fn</span><span class="p">()</span>
+            <span class="k">except</span> <span class="ne">BaseException</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+                <span class="n">err_box</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">exc</span><span class="p">)</span>
+            <span class="k">finally</span><span class="p">:</span>
+                <span class="k">with</span> <span class="n">cond</span><span class="p">:</span>
+                    <span class="n">finished</span> <span class="o">=</span> <span class="kc">True</span>
+                    <span class="n">cond</span><span class="o">.</span><span class="n">notify_all</span><span class="p">()</span>
+
+        <span class="n">t</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">(</span><span class="n">target</span><span class="o">=</span><span class="n">_runner</span><span class="p">,</span> <span class="n">name</span><span class="o">=</span><span class="s2">"MpiSessionJoin"</span><span class="p">,</span> <span class="n">daemon</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+        <span class="n">t</span><span class="o">.</span><span class="n">start</span><span class="p">()</span>
+        <span class="k">with</span> <span class="n">cond</span><span class="p">:</span>
+            <span class="k">while</span> <span class="ow">not</span> <span class="n">finished</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_abandoned</span><span class="p">():</span>
+                <span class="n">cond</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">finished</span><span class="p">:</span>
+            <span class="n">t</span><span class="o">.</span><span class="n">join</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">err_box</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_abandoned</span><span class="p">():</span>
+                <span class="k">raise</span> <span class="n">err_box</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+        <span class="k">return</span> <span class="n">finished</span>
+
     <span class="k">def</span><span class="w"> </span><span class="nf">_abort_on_timeout</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">fut</span><span class="p">:</span> <span class="n">Future</span><span class="p">,</span> <span class="n">timeout</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">reason</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
         <span class="k">try</span><span class="p">:</span>
             <span class="n">fut</span><span class="o">.</span><span class="n">result</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="n">timeout</span><span class="p">)</span>
         <span class="k">except</span> <span class="ne">TimeoutError</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">fut</span><span class="o">.</span><span class="n">done</span><span class="p">()</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_abandoned</span><span class="p">():</span>
+                <span class="k">return</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">critical</span><span class="p">(</span><span class="sa">f</span><span class="s2">"MpiSession shutdown timeout after </span><span class="si">{</span><span class="n">timeout</span><span class="si">}</span><span class="s2">s; "</span>
                             <span class="s2">"calling MPI_Abort to force-kill stuck ranks..."</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">reason</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Reason to shutdown: </span><span class="si">{</span><span class="n">reason</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">abort</span><span class="p">()</span>
+            <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_abort_lock</span><span class="p">():</span>
+                <span class="k">if</span> <span class="n">fut</span><span class="o">.</span><span class="n">done</span><span class="p">()</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_abandoned</span><span class="p">():</span>
+                    <span class="k">return</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">abort</span><span class="p">()</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">critical</span><span class="p">(</span><span class="s2">"MpiSession MPI_Abort returned"</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">shutdown_abort</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">grace</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mi">60</span><span class="p">,</span> <span class="n">reason</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
@@ -1410,10 +1507,14 @@ window.runMermaid = runMermaid;</script>
                                   <span class="n">name</span><span class="o">=</span><span class="s2">"MpiSessionTimeoutKiller"</span><span class="p">,</span>
                                   <span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="n">fut</span><span class="p">,</span> <span class="n">grace</span><span class="p">,</span> <span class="n">reason</span><span class="p">))</span>
         <span class="n">killer</span><span class="o">.</span><span class="n">start</span><span class="p">()</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">shutdown</span><span class="p">()</span>
-        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"MpiSession.shutdown_abort: workers exited cleanly"</span><span class="p">)</span>
-        <span class="n">fut</span><span class="o">.</span><span class="n">set_result</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
-        <span class="n">killer</span><span class="o">.</span><span class="n">join</span><span class="p">()</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">shutdown</span><span class="p">()</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"MpiSession.shutdown_abort: workers exited cleanly"</span><span class="p">)</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_abort_lock</span><span class="p">():</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">fut</span><span class="o">.</span><span class="n">done</span><span class="p">():</span>
+                    <span class="n">fut</span><span class="o">.</span><span class="n">set_result</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
+            <span class="n">killer</span><span class="o">.</span><span class="n">join</span><span class="p">()</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">release_exit_joins</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Mark the worker world dead and release anything that would join it.</span>
@@ -1430,21 +1531,8 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">mpi_pool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Let interpreter exit proceed despite a wedged pool manager thread.</span>
-
-<span class="sd">    When the worker world dies abruptly, the ``MPIPoolExecutor`` manager</span>
-<span class="sd">    thread stays blocked in an MPI call forever, and process exit hangs on</span>
-<span class="sd">    it twice: mpi4py's exit hook joins every registered manager thread, and</span>
-<span class="sd">    CPython joins every non-daemon thread. Deregister the thread from both;</span>
-<span class="sd">    it is reaped with the process.</span>
-
-<span class="sd">    Best-effort: the touched names are private to mpi4py (``THREADS_QUEUES``</span>
-<span class="sd">    in ``_lib``/3.x and ``_core``/4.x) and CPython</span>
-<span class="sd">    (``threading._shutdown_locks``, 3.9-3.12). Where a name is absent, that</span>
-<span class="sd">    mechanism is left alone and exit may still block on it.</span>
-<span class="sd">    """</span>
-    <span class="n">thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">mpi_pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s1">'thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_abandon_mpi_thread</span><span class="p">(</span><span class="n">thread</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Deregister a wedged MPI pool manager thread from exit hooks."""</span>
     <span class="k">if</span> <span class="n">thread</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">return</span>
     <span class="c1"># mpi4py's own exit hook (joins all registered manager threads).</span>
@@ -1464,6 +1552,61 @@ window.runMermaid = runMermaid;</script>
             <span class="n">shutdown_locks</span><span class="o">.</span><span class="n">discard</span><span class="p">(</span><span class="n">tstate_lock</span><span class="p">)</span>
         <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>  <span class="c1"># noqa: BLE001 - best-effort cleanup</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"_shutdown_locks cleanup failed (ignored): </span><span class="si">{</span><span class="n">e</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">mpi_pool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Let interpreter exit proceed despite a wedged pool manager thread.</span>
+
+<span class="sd">    When the worker world dies abruptly, the ``MPIPoolExecutor`` manager</span>
+<span class="sd">    thread stays blocked in an MPI call forever, and process exit hangs on</span>
+<span class="sd">    it twice: mpi4py's exit hook joins every registered manager thread, and</span>
+<span class="sd">    CPython joins every non-daemon thread. Deregister the thread from both;</span>
+<span class="sd">    it is reaped with the process.</span>
+
+<span class="sd">    Best-effort: the touched names are private to mpi4py (``THREADS_QUEUES``</span>
+<span class="sd">    in ``_lib``/3.x and ``_core``/4.x) and CPython</span>
+<span class="sd">    (``threading._shutdown_locks``, 3.9-3.12). Where a name is absent, that</span>
+<span class="sd">    mechanism is left alone and exit may still block on it.</span>
+<span class="sd">    """</span>
+    <span class="n">_abandon_mpi_thread</span><span class="p">(</span>
+        <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">mpi_pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s1">'thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_abandon_thread_pool_threads</span><span class="p">(</span><span class="n">executor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Deregister ThreadPoolExecutor worker threads from CPython's exit hooks.</span>
+
+<span class="sd">    When rank 0's dispatcher worker is blocked inside a collective on a dead</span>
+<span class="sd">    communicator, ``shutdown(wait=False)`` cannot interrupt it and</span>
+<span class="sd">    ``concurrent.futures.thread._python_exit`` would otherwise join it forever</span>
+<span class="sd">    at interpreter shutdown. Deregistering the thread from ``_threads_queues``</span>
+<span class="sd">    (and ``threading._shutdown_locks``) lets process exit proceed without</span>
+<span class="sd">    closing a shared executor.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">executor</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span>
+    <span class="n">raw_threads</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">executor</span><span class="p">,</span> <span class="s1">'_threads'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">raw_threads</span><span class="p">,</span> <span class="p">(</span><span class="nb">set</span><span class="p">,</span> <span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+        <span class="k">return</span>
+    <span class="n">threads</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">3</span><span class="p">):</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">threads</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">raw_threads</span><span class="p">)</span>
+            <span class="k">break</span>
+        <span class="k">except</span> <span class="ne">RuntimeError</span><span class="p">:</span>
+            <span class="k">continue</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">threads</span><span class="p">:</span>
+        <span class="k">return</span>
+    <span class="n">cft</span> <span class="o">=</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'concurrent.futures.thread'</span><span class="p">)</span>
+    <span class="n">threads_queues</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">cft</span><span class="p">,</span> <span class="s1">'_threads_queues'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">cft</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="k">for</span> <span class="n">thread</span> <span class="ow">in</span> <span class="n">threads</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">threads_queues</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">threads_queues</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">thread</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>  <span class="c1"># noqa: BLE001 - best-effort cleanup</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"concurrent.futures _threads_queues cleanup failed (ignored): </span><span class="si">{</span><span class="n">e</span><span class="si">!r}</span><span class="s2">"</span>
+                <span class="p">)</span>
+        <span class="n">_abandon_mpi_thread</span><span class="p">(</span><span class="n">thread</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_process_start_time</span><span class="p">(</span><span class="n">pid</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bytes</span><span class="p">]:</span>
@@ -1547,7 +1690,8 @@ window.runMermaid = runMermaid;</script>
     <span class="k">return</span> <span class="n">task</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_run_on_each_rank</span><span class="p">(</span><span class="n">task</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">T</span><span class="p">],</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">T</span><span class="p">:</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_run_on_each_rank</span><span class="p">(</span><span class="n">task</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">T</span><span class="p">],</span> <span class="n">args</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span>
+                      <span class="n">kwargs</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">T</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""``MpiCommSession`` counterpart of ``_run_on_each_worker``.</span>
 
 <span class="sd">    Runs on every rank of the session communicator, rank 0 included, so the</span>
@@ -1558,6 +1702,79 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    """</span>
     <span class="n">_utils</span><span class="o">.</span><span class="n">comm</span><span class="o">.</span><span class="n">Barrier</span><span class="p">()</span>
     <span class="k">return</span> <span class="n">task</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">_Rank0Executor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Single-worker daemon executor for rank 0 tasks.</span>
+
+<span class="sd">    Using a daemon thread means CPython never blocks interpreter exit on a</span>
+<span class="sd">    rank-0 worker wedged inside an MPI collective on a dead communicator (on</span>
+<span class="sd">    any Python version, including 3.14+ where non-daemon shutdown handles live</span>
+<span class="sd">    in C). Healthy callers still synchronize via ``shutdown(wait=True)`` (owned</span>
+<span class="sd">    pools) or ``_wait_rank0_futures()`` (shared pools).</span>
+<span class="sd">    """</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">thread_name_prefix</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"MpiCommSessionRank0"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_thread_name_prefix</span> <span class="o">=</span> <span class="n">thread_name_prefix</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_queue</span><span class="p">:</span> <span class="n">SimpleQueue</span> <span class="o">=</span> <span class="n">SimpleQueue</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_thread</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_sentinel_sent</span> <span class="o">=</span> <span class="kc">False</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_ensure_started_locked</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"cannot schedule new futures after shutdown"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_thread</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">thread</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Thread</span><span class="p">(</span>
+                <span class="n">target</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_run</span><span class="p">,</span>
+                <span class="n">name</span><span class="o">=</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">_thread_name_prefix</span><span class="si">}</span><span class="s2">_0"</span><span class="p">,</span>
+                <span class="n">daemon</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+            <span class="p">)</span>
+            <span class="n">thread</span><span class="o">.</span><span class="n">start</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_thread</span> <span class="o">=</span> <span class="n">thread</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">ensure_started</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_ensure_started_locked</span><span class="p">()</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">submit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">fn</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">T</span><span class="p">],</span> <span class="o">/</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Future</span><span class="p">[</span><span class="n">T</span><span class="p">]:</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_ensure_started_locked</span><span class="p">()</span>
+            <span class="n">fut</span><span class="p">:</span> <span class="n">Future</span><span class="p">[</span><span class="n">T</span><span class="p">]</span> <span class="o">=</span> <span class="n">Future</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_queue</span><span class="o">.</span><span class="n">put</span><span class="p">((</span><span class="n">fut</span><span class="p">,</span> <span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="p">))</span>
+            <span class="k">return</span> <span class="n">fut</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_run</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">while</span> <span class="kc">True</span><span class="p">:</span>
+            <span class="n">item</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_queue</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">item</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">return</span>
+            <span class="n">fut</span><span class="p">,</span> <span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span> <span class="o">=</span> <span class="n">item</span>
+            <span class="n">item</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">fut</span><span class="o">.</span><span class="n">set_running_or_notify_cancel</span><span class="p">():</span>
+                <span class="k">del</span> <span class="n">fut</span><span class="p">,</span> <span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span>
+                <span class="k">continue</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">result</span> <span class="o">=</span> <span class="n">fn</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+            <span class="k">except</span> <span class="ne">BaseException</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+                <span class="n">fut</span><span class="o">.</span><span class="n">set_exception</span><span class="p">(</span><span class="n">exc</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">fut</span><span class="o">.</span><span class="n">set_result</span><span class="p">(</span><span class="n">result</span><span class="p">)</span>
+                <span class="k">del</span> <span class="n">result</span>
+            <span class="k">finally</span><span class="p">:</span>
+                <span class="k">del</span> <span class="n">fut</span><span class="p">,</span> <span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">shutdown</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">wait</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown</span> <span class="o">=</span> <span class="kc">True</span>
+            <span class="n">thread</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_thread</span>
+            <span class="k">if</span> <span class="n">thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sentinel_sent</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_sentinel_sent</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_queue</span><span class="o">.</span><span class="n">put</span><span class="p">(</span><span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">wait</span> <span class="ow">and</span> <span class="n">thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">threading</span><span class="o">.</span><span class="n">current_thread</span><span class="p">(</span>
+        <span class="p">):</span>
+            <span class="n">thread</span><span class="o">.</span><span class="n">join</span><span class="p">()</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">_Rank0Dispatcher</span><span class="p">:</span>
@@ -1573,14 +1790,16 @@ window.runMermaid = runMermaid;</script>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">executor</span> <span class="o">=</span> <span class="n">ThreadPoolExecutor</span><span class="p">(</span>
-            <span class="n">max_workers</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">thread_name_prefix</span><span class="o">=</span><span class="s2">"MpiCommSessionRank0"</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">executor</span> <span class="o">=</span> <span class="n">_Rank0Executor</span><span class="p">(</span><span class="n">thread_name_prefix</span><span class="o">=</span><span class="s2">"MpiCommSessionRank0"</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_worker_identity</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bytes</span><span class="p">]]:</span>
 <span class="w">    </span><span class="sd">"""Runs inside a pool worker; module-level so it is picklable."""</span>
     <span class="n">pid</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">getpid</span><span class="p">()</span>
     <span class="k">return</span> <span class="n">pid</span><span class="p">,</span> <span class="n">_process_start_time</span><span class="p">(</span><span class="n">pid</span><span class="p">)</span>
+
+
+<span class="n">_SESSION_SYNC_INIT_LOCK</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">MpiPoolSession</span><span class="p">(</span><span class="n">MpiSession</span><span class="p">):</span>
@@ -1620,14 +1839,47 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">env_overrides</span><span class="p">)</span> <span class="k">if</span> <span class="n">env_overrides</span> <span class="k">else</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span> <span class="o">=</span> <span class="n">mpi_info</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_worker_identities</span><span class="p">:</span> <span class="n">Tuple</span> <span class="o">=</span> <span class="p">()</span>
-        <span class="c1"># Keeps the copies of one submission contiguous in the pool's queue.</span>
+        <span class="c1"># Keeps the copies of one submission contiguous in the pool's queue</span>
+        <span class="c1"># and prevents destructive shutdown from splitting a multi-rank submit.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_submit_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutting_down</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_error</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">MPIPoolExecutor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">MPIPoolExecutor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_start_mpi_pool</span><span class="p">()</span>
         <span class="k">if</span> <span class="n">wait_shutdown</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_worker_identities</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_worker_identities</span><span class="p">()</span>
         <span class="k">if</span> <span class="n">ENABLE_MULTI_DEVICE</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">comm</span> <span class="o">=</span> <span class="n">mpi4py</span><span class="o">.</span><span class="n">MPI</span><span class="o">.</span><span class="n">COMM_WORLD</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_submit_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">:</span>
+        <span class="n">lock</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_submit_lock'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">lock</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">with</span> <span class="n">_SESSION_SYNC_INIT_LOCK</span><span class="p">:</span>
+                <span class="n">lock</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_submit_lock'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">lock</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_submit_lock</span> <span class="o">=</span> <span class="n">lock</span>
+        <span class="k">return</span> <span class="n">lock</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_shutdown_done</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">:</span>
+        <span class="n">done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">done</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_done</span> <span class="o">=</span> <span class="n">done</span>
+        <span class="k">return</span> <span class="n">done</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_shutdown_wait_done</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">:</span>
+        <span class="n">done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">done</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_done</span> <span class="o">=</span> <span class="n">done</span>
+        <span class="k">return</span> <span class="n">done</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">get_comm</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">comm</span>
@@ -1642,11 +1894,18 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            One future per worker, in arbitrary order.</span>
 <span class="sd">        """</span>
-        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_submit_lock</span><span class="p">:</span>
-            <span class="k">return</span> <span class="p">[</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">_run_on_each_worker</span><span class="p">,</span> <span class="n">task</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-                <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="p">)</span>
-            <span class="p">]</span>
+        <span class="k">with</span> <span class="n">MpiPoolSession</span><span class="o">.</span><span class="n">_get_submit_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutting_down'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"MpiPoolSession is already shut down"</span><span class="p">)</span>
+            <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="k">return</span> <span class="p">[</span>
+                    <span class="n">pool</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">_run_on_each_worker</span><span class="p">,</span> <span class="n">task</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+                    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="p">)</span>
+                <span class="p">]</span>
+            <span class="k">finally</span><span class="p">:</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                    <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">submit_sync</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">task</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">T</span><span class="p">],</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">List</span><span class="p">[</span><span class="n">T</span><span class="p">]:</span>
 <span class="w">        </span><span class="sd">"""See ``MpiSession.submit_sync``.</span>
@@ -1658,19 +1917,124 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="p">[</span><span class="n">future</span><span class="o">.</span><span class="n">result</span><span class="p">()</span> <span class="k">for</span> <span class="n">future</span> <span class="ow">in</span> <span class="n">futures</span><span class="p">]</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">shutdown</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">wait</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
+        <span class="n">submit_lock</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_submit_lock</span><span class="p">()</span>
+        <span class="n">pool</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">with</span> <span class="n">submit_lock</span><span class="p">:</span>
+            <span class="n">shutdown_done</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_shutdown_done</span><span class="p">()</span>
+            <span class="n">wait_done</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_shutdown_wait_done</span><span class="p">()</span>
+            <span class="n">pool_dead</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutting_down'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="n">is_owner</span> <span class="o">=</span> <span class="kc">False</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">return</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutting_down</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool</span> <span class="o">=</span> <span class="n">pool</span>
+                <span class="n">pool_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s1">'thread'</span><span class="p">,</span>
+                                      <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">pool_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="n">pool_thread</span>
+                <span class="n">is_owner</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">if</span> <span class="n">pool_dead</span><span class="p">:</span>
+                    <span class="c1"># A dead pool can never be joined; never block on it, no matter</span>
+                    <span class="c1"># what the caller asked for. Re-checked under submit_lock so a</span>
+                    <span class="c1"># concurrent release_exit_joins() while waiting for submit() is</span>
+                    <span class="c1"># never missed, and re-deregister in case the first submit()</span>
+                    <span class="c1"># lazily created the pool manager thread after release_exit_joins().</span>
+                    <span class="n">wait</span> <span class="o">=</span> <span class="kc">False</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">True</span>
+                    <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+                    <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+                    <span class="n">_abandon_mpi_thread</span><span class="p">(</span><span class="n">pool_thread</span><span class="p">)</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">wait</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">pool_dead</span>
+                <span class="k">if</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="n">is_owner</span> <span class="ow">and</span> <span class="n">pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="k">try</span><span class="p">:</span>
+                    <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"MpiPoolSession.shutdown: joining </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="si">}</span><span class="s2"> worker(s) "</span>
+                        <span class="sa">f</span><span class="s2">"(wait=</span><span class="si">{</span><span class="n">wait</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
+                    <span class="n">pool_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+                                          <span class="s1">'thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">pool_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="n">pool_thread</span>
+                    <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                        <span class="n">wait</span> <span class="o">=</span> <span class="kc">False</span>
+                        <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+                        <span class="n">_abandon_mpi_thread</span><span class="p">(</span>
+                            <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool_thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_owned_executor</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span> <span class="n">wait</span><span class="o">=</span><span class="n">wait</span><span class="p">)</span>
+                    <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"MpiPoolSession.shutdown: done"</span><span class="p">)</span>
+                <span class="k">finally</span><span class="p">:</span>
+                    <span class="k">with</span> <span class="n">submit_lock</span><span class="p">:</span>
+                        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">is</span> <span class="n">pool</span><span class="p">:</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="o">=</span> <span class="kc">None</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">wait</span> <span class="ow">and</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_wait_shutdown'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+                        <span class="ow">and</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)):</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_wait_workers_exit</span><span class="p">()</span>
+            <span class="k">except</span> <span class="ne">BaseException</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_error</span> <span class="o">=</span> <span class="n">exc</span>
+                <span class="k">if</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span> <span class="o">=</span> <span class="n">exc</span>
+                <span class="k">raise</span>
+            <span class="k">finally</span><span class="p">:</span>
+                <span class="n">shutdown_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+                <span class="k">if</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+                    <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+            <span class="k">return</span>
+
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">wait</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+            <span class="k">return</span>
+        <span class="n">shutdown_done</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>
         <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
-            <span class="c1"># A dead pool can never be joined; never block on it, no matter</span>
-            <span class="c1"># what the caller asked for.</span>
-            <span class="n">wait</span> <span class="o">=</span> <span class="kc">False</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"MpiPoolSession.shutdown: joining </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="si">}</span><span class="s2"> worker(s) "</span>
-                <span class="sa">f</span><span class="s2">"(wait=</span><span class="si">{</span><span class="n">wait</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="n">wait</span><span class="p">)</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"MpiPoolSession.shutdown: done"</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wait_shutdown</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_wait_workers_exit</span><span class="p">()</span>
+            <span class="k">return</span>
+        <span class="k">with</span> <span class="n">submit_lock</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="k">return</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_claimed'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">saved_pool</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="kc">False</span>
+                <span class="n">saved_pool</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+            <span class="n">wait_done</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="k">return</span>
+            <span class="n">wait_err</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">wait_err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="n">wait_err</span>
+            <span class="k">return</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">shutdown_err</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">shutdown_err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span> <span class="o">=</span> <span class="n">shutdown_err</span>
+                <span class="k">raise</span> <span class="n">shutdown_err</span>
+            <span class="k">if</span> <span class="n">saved_pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span>
+                                                      <span class="kc">False</span><span class="p">):</span>
+                <span class="n">pool_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">saved_pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+                                      <span class="s1">'thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">pool_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="n">pool_thread</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                    <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">saved_pool</span><span class="p">)</span>
+                    <span class="n">_abandon_mpi_thread</span><span class="p">(</span>
+                        <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool_thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+                    <span class="k">return</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_run_interruptible_join</span><span class="p">(</span>
+                    <span class="k">lambda</span><span class="p">:</span> <span class="n">saved_pool</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span>
+                <span class="k">if</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_wait_shutdown'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+                        <span class="ow">and</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)):</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_wait_workers_exit</span><span class="p">()</span>
+        <span class="k">except</span> <span class="ne">BaseException</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span> <span class="o">=</span> <span class="n">exc</span>
+            <span class="k">raise</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_collect_worker_identities</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""(pid, start_time) of every worker, recorded right after spawn.</span>
@@ -1744,6 +2108,8 @@ window.runMermaid = runMermaid;</script>
             <span class="k">if</span> <span class="n">start</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="k">continue</span>
             <span class="k">while</span> <span class="n">_process_start_time</span><span class="p">(</span><span class="n">pid</span><span class="p">)</span> <span class="o">==</span> <span class="n">start</span><span class="p">:</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_pool_dead'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                    <span class="k">return</span>
                 <span class="k">if</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="n">deadline</span><span class="p">:</span>
                     <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
                         <span class="sa">f</span><span class="s2">"MpiPoolSession.shutdown: worker pid </span><span class="si">{</span><span class="n">pid</span><span class="si">}</span><span class="s2"> still "</span>
@@ -1764,9 +2130,24 @@ window.runMermaid = runMermaid;</script>
             <span class="s2">"MPI pool manager thread died (worker spawn failed?)"</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">release_exit_joins</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_pool_dead</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="c1"># Publish _pool_dead BEFORE inspecting mpi_pool so concurrent submit()</span>
+        <span class="c1"># (in its finally) and shutdown() (under _submit_lock) can never miss a</span>
+        <span class="c1"># lazily spawned manager thread regardless of thread interleaving.</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_abort_lock</span><span class="p">():</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_pool_dead</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_notify_abandoned</span><span class="p">()</span>
+        <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+        <span class="n">saved_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool_thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">saved_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">_abandon_mpi_thread</span><span class="p">(</span><span class="n">saved_thread</span><span class="p">)</span>
+        <span class="n">done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">done</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+        <span class="n">wait_done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">wait_done</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">abort</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">get_comm</span><span class="p">()</span><span class="o">.</span><span class="n">Abort</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
@@ -1778,6 +2159,11 @@ window.runMermaid = runMermaid;</script>
             <span class="n">key</span><span class="p">:</span> <span class="n">value</span>
             <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">_is_forwarded_env</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
         <span class="p">}</span>
+        <span class="c1"># Drop parent-managed per-worker local cache paths so each spawned MPI</span>
+        <span class="c1"># worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping</span>
+        <span class="c1"># explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.</span>
+        <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._local_cache</span><span class="w"> </span><span class="kn">import</span> <span class="n">strip_managed_env</span>
+        <span class="n">strip_managed_env</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
         <span class="n">workspace_managed</span> <span class="o">=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_MANAGED_ENV</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"1"</span>
         <span class="c1"># Apply explicit worker overrides after removing the parent's generated settings.</span>
         <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
@@ -1828,6 +2214,9 @@ window.runMermaid = runMermaid;</script>
                                         <span class="n">mpi_info</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__del__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="k">if</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+            <span class="k">return</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">shutdown_abort</span><span class="p">()</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">__reduce__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
@@ -1851,6 +2240,18 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># Shared by every session on the same mpi_pool.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">_Rank0Dispatcher</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_futures</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="n">Future</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutting_down</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_abandoned</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_error</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_dispatcher</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">_Rank0Dispatcher</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_rank0_futures</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">Future</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
 
         <span class="k">if</span> <span class="n">n_workers</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
@@ -1900,18 +2301,33 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            One future per rank, in arbitrary order.</span>
 <span class="sd">        """</span>
-        <span class="k">assert</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">,</span> <span class="s1">'MPI session not started'</span>
         <span class="n">dispatcher</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span>
+        <span class="k">if</span> <span class="n">dispatcher</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutting_down'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"MpiCommSession is already shut down"</span><span class="p">)</span>
         <span class="k">with</span> <span class="n">dispatcher</span><span class="o">.</span><span class="n">lock</span><span class="p">:</span>
-            <span class="n">worker_futures</span> <span class="o">=</span> <span class="p">[</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">_run_on_each_rank</span><span class="p">,</span> <span class="n">task</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-                <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
-            <span class="p">]</span>
-            <span class="n">rank0_future</span> <span class="o">=</span> <span class="n">dispatcher</span><span class="o">.</span><span class="n">executor</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">_run_on_each_rank</span><span class="p">,</span> <span class="n">task</span><span class="p">,</span>
-                                                      <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_futures</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">rank0_future</span><span class="p">)</span>
-        <span class="n">rank0_future</span><span class="o">.</span><span class="n">add_done_callback</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_rank0_futures</span><span class="o">.</span><span class="n">discard</span><span class="p">)</span>
-        <span class="k">return</span> <span class="p">[</span><span class="n">rank0_future</span><span class="p">]</span> <span class="o">+</span> <span class="n">worker_futures</span></div>
+            <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span>
+            <span class="k">if</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutting_down'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span> <span class="ow">or</span> <span class="n">pool</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">dispatcher</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span><span class="s2">"MpiCommSession is already shut down"</span><span class="p">)</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">ensure_started</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">dispatcher</span><span class="o">.</span><span class="n">executor</span><span class="p">,</span> <span class="s1">'ensure_started'</span><span class="p">,</span>
+                                         <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">ensure_started</span><span class="p">):</span>
+                    <span class="n">ensure_started</span><span class="p">()</span>
+                <span class="n">worker_futures</span> <span class="o">=</span> <span class="p">[</span>
+                    <span class="n">pool</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span><span class="n">_run_on_each_rank</span><span class="p">,</span> <span class="n">task</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="p">)</span>
+                    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+                <span class="p">]</span>
+                <span class="n">rank0_future</span> <span class="o">=</span> <span class="n">dispatcher</span><span class="o">.</span><span class="n">executor</span><span class="o">.</span><span class="n">submit</span><span class="p">(</span>
+                    <span class="n">_run_on_each_rank</span><span class="p">,</span> <span class="n">task</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_futures</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">rank0_future</span><span class="p">)</span>
+                <span class="n">rank0_future</span><span class="o">.</span><span class="n">add_done_callback</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_rank0_futures</span><span class="o">.</span><span class="n">discard</span><span class="p">)</span>
+                <span class="k">return</span> <span class="p">[</span><span class="n">rank0_future</span><span class="p">]</span> <span class="o">+</span> <span class="n">worker_futures</span>
+            <span class="k">finally</span><span class="p">:</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                    <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+                    <span class="n">_abandon_thread_pool_threads</span><span class="p">(</span>
+                        <span class="nb">getattr</span><span class="p">(</span><span class="n">dispatcher</span><span class="p">,</span> <span class="s1">'executor'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span></div>
 
 
 <div class="viewcode-block" id="MpiCommSession.submit_sync">
@@ -1926,24 +2342,226 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="p">[</span><span class="n">future</span><span class="o">.</span><span class="n">result</span><span class="p">()</span> <span class="k">for</span> <span class="n">future</span> <span class="ow">in</span> <span class="n">futures</span><span class="p">]</span></div>
 
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_shutdown_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">:</span>
+        <span class="n">lock</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_lock'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">lock</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">with</span> <span class="n">_SESSION_SYNC_INIT_LOCK</span><span class="p">:</span>
+                <span class="n">lock</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_lock'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">lock</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_lock</span> <span class="o">=</span> <span class="n">lock</span>
+        <span class="k">return</span> <span class="n">lock</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_shutdown_done</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">:</span>
+        <span class="n">done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">done</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_done</span> <span class="o">=</span> <span class="n">done</span>
+        <span class="k">return</span> <span class="n">done</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_get_shutdown_wait_done</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">:</span>
+        <span class="n">done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">done</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">done</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_done</span> <span class="o">=</span> <span class="n">done</span>
+        <span class="k">return</span> <span class="n">done</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_wait_rank0_futures</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">futures</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">Future</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">futures</span><span class="p">:</span>
+            <span class="k">return</span>
+        <span class="n">pending</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">futures</span><span class="p">)</span>
+        <span class="k">while</span> <span class="n">pending</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+            <span class="n">_</span><span class="p">,</span> <span class="n">not_done</span> <span class="o">=</span> <span class="n">futures_wait</span><span class="p">(</span><span class="n">pending</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="mf">0.05</span><span class="p">)</span>
+            <span class="n">pending</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">not_done</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_has_pending_rank0_futures</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">attr</span> <span class="ow">in</span> <span class="p">(</span><span class="s1">'_rank0_futures'</span><span class="p">,</span> <span class="s1">'_shutdown_rank0_futures'</span><span class="p">):</span>
+            <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">3</span><span class="p">):</span>
+                <span class="k">try</span><span class="p">:</span>
+                    <span class="n">futs</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attr</span><span class="p">,</span> <span class="p">())</span> <span class="ow">or</span> <span class="p">())</span>
+                    <span class="k">break</span>
+                <span class="k">except</span> <span class="ne">RuntimeError</span><span class="p">:</span>
+                    <span class="n">futs</span> <span class="o">=</span> <span class="p">[]</span>
+            <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="ow">not</span> <span class="n">f</span><span class="o">.</span><span class="n">done</span><span class="p">()</span> <span class="k">for</span> <span class="n">f</span> <span class="ow">in</span> <span class="n">futs</span><span class="p">):</span>
+                <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">return</span> <span class="kc">False</span>
+
+<div class="viewcode-block" id="MpiCommSession.release_exit_joins">
+<a class="viewcode-back" href="../../../llm-api/reference/MpiCommSession.html#tensorrt_llm.llmapi.MpiCommSession.release_exit_joins">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">release_exit_joins</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_abort_lock</span><span class="p">():</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_abandoned</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_notify_abandoned</span><span class="p">()</span>
+        <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+        <span class="n">saved_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool_thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">saved_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">_abandon_mpi_thread</span><span class="p">(</span><span class="n">saved_thread</span><span class="p">)</span>
+        <span class="n">owns_pool</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'owns_mpi_pool'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+        <span class="n">dispatcher</span> <span class="o">=</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_rank0_dispatcher'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                      <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_dispatcher'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">dispatcher</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="n">owns_pool</span>
+                                       <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_pending_rank0_futures</span><span class="p">()):</span>
+            <span class="n">_abandon_thread_pool_threads</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">dispatcher</span><span class="p">,</span> <span class="s1">'executor'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+        <span class="n">done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">done</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+        <span class="n">wait_done</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_done'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">wait_done</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span></div>
+
+
 <div class="viewcode-block" id="MpiCommSession.shutdown">
 <a class="viewcode-back" href="../../../llm-api/reference/MpiCommSession.html#tensorrt_llm.llmapi.MpiCommSession.shutdown">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">shutdown</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">wait</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
-        <span class="c1"># Only shutdown the mpi_pool if this instance created it</span>
-        <span class="c1"># For shared global mpi_pool, we don't shut it down</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">owns_mpi_pool</span><span class="p">:</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"MpiCommSession.shutdown: joining </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2"> worker(s) "</span>
-                <span class="sa">f</span><span class="s2">"(wait=</span><span class="si">{</span><span class="n">wait</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="n">wait</span><span class="p">)</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"MpiCommSession.shutdown: mpi_pool done"</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">owns_mpi_pool</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span><span class="o">.</span><span class="n">executor</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="n">wait</span><span class="p">)</span>
-            <span class="k">elif</span> <span class="n">wait</span><span class="p">:</span>
-                <span class="n">futures_wait</span><span class="p">(</span><span class="nb">list</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_rank0_futures</span><span class="p">))</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span> <span class="o">=</span> <span class="kc">None</span></div>
+        <span class="n">shutdown_lock</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_shutdown_lock</span><span class="p">()</span>
+        <span class="n">pool</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="n">dispatcher</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">_Rank0Dispatcher</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="n">rank0_futures</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">Future</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">with</span> <span class="n">shutdown_lock</span><span class="p">:</span>
+            <span class="n">shutdown_done</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_shutdown_done</span><span class="p">()</span>
+            <span class="n">wait_done</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_shutdown_wait_done</span><span class="p">()</span>
+            <span class="n">abandoned</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutting_down'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="n">is_owner</span> <span class="o">=</span> <span class="kc">False</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">dispatcher</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span>
+                <span class="k">if</span> <span class="n">dispatcher</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">with</span> <span class="n">dispatcher</span><span class="o">.</span><span class="n">lock</span><span class="p">:</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_shutting_down</span> <span class="o">=</span> <span class="kc">True</span>
+                        <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="o">=</span> <span class="kc">None</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_rank0_dispatcher</span> <span class="o">=</span> <span class="kc">None</span>
+                        <span class="n">rank0_futures</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_rank0_futures</span><span class="p">)</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutting_down</span> <span class="o">=</span> <span class="kc">True</span>
+                    <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="o">=</span> <span class="kc">None</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool</span> <span class="o">=</span> <span class="n">pool</span>
+                <span class="n">pool_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s1">'thread'</span><span class="p">,</span>
+                                      <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">pool_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="n">pool_thread</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_dispatcher</span> <span class="o">=</span> <span class="n">dispatcher</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_rank0_futures</span> <span class="o">=</span> <span class="n">rank0_futures</span>
+                <span class="n">is_owner</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">if</span> <span class="n">abandoned</span><span class="p">:</span>
+                    <span class="n">wait</span> <span class="o">=</span> <span class="kc">False</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">True</span>
+                    <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+                    <span class="n">owns_pool</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'owns_mpi_pool'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+                        <span class="n">_abandon_mpi_thread</span><span class="p">(</span><span class="n">pool_thread</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">dispatcher</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="n">owns_pool</span> <span class="ow">or</span> <span class="nb">any</span><span class="p">(</span>
+                            <span class="ow">not</span> <span class="n">f</span><span class="o">.</span><span class="n">done</span><span class="p">()</span> <span class="k">for</span> <span class="n">f</span> <span class="ow">in</span> <span class="n">rank0_futures</span><span class="p">)):</span>
+                        <span class="n">_abandon_thread_pool_threads</span><span class="p">(</span>
+                            <span class="nb">getattr</span><span class="p">(</span><span class="n">dispatcher</span><span class="p">,</span> <span class="s1">'executor'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">wait</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">abandoned</span>
+                <span class="k">if</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">if</span> <span class="n">is_owner</span><span class="p">:</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">pool_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s1">'thread'</span><span class="p">,</span>
+                                      <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">pool_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="n">pool_thread</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                    <span class="n">wait</span> <span class="o">=</span> <span class="kc">False</span>
+                    <span class="n">owns_pool</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'owns_mpi_pool'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">pool</span><span class="p">)</span>
+                        <span class="n">_abandon_mpi_thread</span><span class="p">(</span>
+                            <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool_thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+                    <span class="k">if</span> <span class="n">dispatcher</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="n">owns_pool</span> <span class="ow">or</span> <span class="nb">any</span><span class="p">(</span>
+                            <span class="ow">not</span> <span class="n">f</span><span class="o">.</span><span class="n">done</span><span class="p">()</span> <span class="k">for</span> <span class="n">f</span> <span class="ow">in</span> <span class="n">rank0_futures</span><span class="p">)):</span>
+                        <span class="n">_abandon_thread_pool_threads</span><span class="p">(</span>
+                            <span class="nb">getattr</span><span class="p">(</span><span class="n">dispatcher</span><span class="p">,</span> <span class="s1">'executor'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+                <span class="c1"># Only shutdown the mpi_pool if this instance created it</span>
+                <span class="c1"># For shared global mpi_pool, we don't shut it down</span>
+                <span class="k">if</span> <span class="n">pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">owns_mpi_pool</span><span class="p">:</span>
+                    <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"MpiCommSession.shutdown: joining </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2"> worker(s) "</span>
+                        <span class="sa">f</span><span class="s2">"(wait=</span><span class="si">{</span><span class="n">wait</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_owned_executor</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span> <span class="n">wait</span><span class="o">=</span><span class="n">wait</span><span class="p">)</span>
+                    <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"MpiCommSession.shutdown: mpi_pool done"</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">dispatcher</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">owns_mpi_pool</span><span class="p">:</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_owned_executor</span><span class="p">(</span><span class="n">dispatcher</span><span class="o">.</span><span class="n">executor</span><span class="p">,</span>
+                                                      <span class="n">wait</span><span class="o">=</span><span class="n">wait</span><span class="p">)</span>
+                    <span class="k">elif</span> <span class="n">wait</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_wait_rank0_futures</span><span class="p">(</span><span class="n">rank0_futures</span><span class="p">)</span>
+            <span class="k">except</span> <span class="ne">BaseException</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_error</span> <span class="o">=</span> <span class="n">exc</span>
+                <span class="k">if</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span> <span class="o">=</span> <span class="n">exc</span>
+                <span class="k">raise</span>
+            <span class="k">finally</span><span class="p">:</span>
+                <span class="n">shutdown_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+                <span class="k">if</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+                    <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span>
+            <span class="k">return</span>
+
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">wait</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+            <span class="k">return</span>
+        <span class="n">shutdown_done</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+            <span class="k">return</span>
+        <span class="k">with</span> <span class="n">shutdown_lock</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="k">return</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_claimed'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_claimed</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">saved_pool</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="n">saved_disp</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_dispatcher'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="n">saved_futures</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span>
+                    <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_rank0_futures'</span><span class="p">,</span> <span class="p">()))</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">is_wait_owner</span> <span class="o">=</span> <span class="kc">False</span>
+                <span class="n">saved_pool</span> <span class="o">=</span> <span class="kc">None</span>
+                <span class="n">saved_disp</span> <span class="o">=</span> <span class="kc">None</span>
+                <span class="n">saved_futures</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">is_wait_owner</span><span class="p">:</span>
+            <span class="n">wait_done</span><span class="o">.</span><span class="n">wait</span><span class="p">()</span>
+            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                <span class="k">return</span>
+            <span class="n">wait_err</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">wait_err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="n">wait_err</span>
+            <span class="k">return</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">shutdown_err</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">shutdown_err</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span> <span class="o">=</span> <span class="n">shutdown_err</span>
+                <span class="k">raise</span> <span class="n">shutdown_err</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">saved_pool</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">owns_mpi_pool</span>
+                    <span class="ow">and</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)):</span>
+                <span class="n">pool_thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">saved_pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+                                      <span class="s1">'thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">pool_thread</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_pool_thread</span> <span class="o">=</span> <span class="n">pool_thread</span>
+                <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+                    <span class="n">_abandon_mpi_pool_threads</span><span class="p">(</span><span class="n">saved_pool</span><span class="p">)</span>
+                    <span class="n">_abandon_mpi_thread</span><span class="p">(</span>
+                        <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_pool_thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+                    <span class="k">return</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_run_interruptible_join</span><span class="p">(</span>
+                    <span class="k">lambda</span><span class="p">:</span> <span class="n">saved_pool</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">saved_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_abandoned'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)):</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">owns_mpi_pool</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_run_interruptible_join</span><span class="p">(</span>
+                        <span class="k">lambda</span><span class="p">:</span> <span class="n">saved_disp</span><span class="o">.</span><span class="n">executor</span><span class="o">.</span><span class="n">shutdown</span><span class="p">(</span><span class="n">wait</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_wait_rank0_futures</span><span class="p">(</span><span class="n">saved_futures</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">BaseException</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_shutdown_wait_error</span> <span class="o">=</span> <span class="n">exc</span>
+            <span class="k">raise</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="n">wait_done</span><span class="o">.</span><span class="n">set</span><span class="p">()</span></div>
 
 
 <div class="viewcode-block" id="MpiCommSession.abort">
@@ -1989,6 +2607,9 @@ window.runMermaid = runMermaid;</script>
             <span class="bp">self</span><span class="o">.</span><span class="n">owns_mpi_pool</span> <span class="o">=</span> <span class="kc">True</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__del__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="k">if</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+            <span class="k">return</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">shutdown_abort</span><span class="p">()</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">__reduce__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
@@ -2673,9 +3294,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 21, 2026.</p>
+  <p>Last updated on December 22, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
   
 </div></div>
       
