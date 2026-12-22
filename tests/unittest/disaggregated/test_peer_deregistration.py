@@ -306,10 +306,17 @@ def test_receiver_shutdown_bounds_the_temporary_dealers(monkeypatch, deadline_s)
     """Each temporary dealer has its own ZeroMQ context and I/O thread.
 
     At most _DEREGISTER_RANK_INFO_DEALER_BATCH are open at once. None opens after the deadline.
+    Every context rank here has stopped, so each dealer lingers for all of its time. Each batch
+    gets a share of the deadline, so the later batches still open.
     """
     created: list[str] = []
     open_endpoints: set[str] = set()
     most_open = 0
+    clock = SimpleNamespace(now=0.0)
+
+    def stop(endpoint: str, linger_ms: int = 0) -> None:
+        clock.now += linger_ms / 1000
+        open_endpoints.discard(endpoint)
 
     def messenger(mode: str, endpoint=None) -> Mock:
         nonlocal most_open
@@ -318,7 +325,7 @@ def test_receiver_shutdown_bounds_the_temporary_dealers(monkeypatch, deadline_s)
             created.append(endpoint)
             open_endpoints.add(endpoint)
             most_open = max(most_open, len(open_endpoints))
-            dealer.stop.side_effect = lambda **_: open_endpoints.discard(endpoint)
+            dealer.stop.side_effect = lambda **kwargs: stop(endpoint, **kwargs)
         return dealer
 
     monkeypatch.setattr(transfer, "ZMQMessenger", Mock(side_effect=messenger))
@@ -328,6 +335,7 @@ def test_receiver_shutdown_bounds_the_temporary_dealers(monkeypatch, deadline_s)
     receiver = transfer.Receiver(registrar, Mock())
     endpoints = [f"tcp://ctx{index}" for index in range(5)]
     receiver._registration_endpoints.update(endpoints)
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: clock.now))
     receiver.shutdown()
 
     assert sorted(created) == (endpoints if deadline_s else [])

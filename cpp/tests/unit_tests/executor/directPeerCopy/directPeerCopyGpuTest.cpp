@@ -191,27 +191,28 @@ private:
     std::string mExport;
 };
 
-//! Whether this process can create and export a FABRIC allocation. That needs an IMEX channel, which no device
-//! attribute shows.
-bool canExportFabric()
+//! Create a FABRIC allocation on device 0 and export its handle. Returns CUDA_SUCCESS or the result of the first call
+//! that fails. A FABRIC allocation needs an IMEX channel, which no device attribute shows. Without one, the driver
+//! refuses the allocation or the export with CUDA_ERROR_NOT_PERMITTED or CUDA_ERROR_NOT_SUPPORTED.
+CUresult exportFabricAllocation()
 {
-    try
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 0;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+    std::size_t chunk = 0;
+    CUmemGenericAllocationHandle handle = 0;
+    CUresult result = cuMemGetAllocationGranularity(&chunk, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    result = result == CUDA_SUCCESS ? cuMemCreate(&handle, chunk, &prop, 0) : result;
+    if (result != CUDA_SUCCESS)
     {
-        VmmPool pool(1, CU_MEM_HANDLE_TYPE_FABRIC);
-        CUmemGenericAllocationHandle handle = 0;
-        if (cuMemRetainAllocationHandle(&handle, pool.data()) != CUDA_SUCCESS)
-        {
-            return false;
-        }
-        CUmemFabricHandle fabric{};
-        CUresult const result = cuMemExportToShareableHandle(&fabric, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
-        (void) cuMemRelease(handle);
-        return result == CUDA_SUCCESS;
+        return result;
     }
-    catch (std::exception const&)
-    {
-        return false;
-    }
+    CUmemFabricHandle fabric{};
+    result = cuMemExportToShareableHandle(&fabric, handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+    (void) cuMemRelease(handle);
+    return result;
 }
 
 //! Waits until `agent` maps `peers` peers. False after kImportTimeout.
@@ -225,19 +226,26 @@ bool waitMappedPeers(DirectPeerCopy const& agent, std::uint32_t peers)
     return agent.stats().mappedPeers == peers;
 }
 
-//! A kernel that spins until the 32-bit flag at its argument is not zero.
+//! A kernel that adds 1 to the 32-bit counter at `running` in each block, then spins until the 32-bit flag at `flag` is
+//! not zero. The counter is in host memory, so the add has system scope.
 constexpr char kSpinPtx[] = R"(
 .version 6.0
-.target sm_50
+.target sm_60
 .address_size 64
 
-.visible .entry spinUntilReleased(.param .u64 flag)
+.visible .entry spinUntilReleased(.param .u64 flag, .param .u64 running)
 {
-    .reg .pred %p<1>;
-    .reg .b32 %r<1>;
-    .reg .b64 %rd<2>;
+    .reg .pred %p<2>;
+    .reg .b32 %r<2>;
+    .reg .b64 %rd<4>;
     ld.param.u64 %rd0, [flag];
+    ld.param.u64 %rd2, [running];
     cvta.to.global.u64 %rd1, %rd0;
+    cvta.to.global.u64 %rd3, %rd2;
+    mov.u32 %r1, %tid.x;
+    setp.ne.u32 %p1, %r1, 0;
+    @%p1 bra WAIT;
+    red.sys.global.add.u32 [%rd3], 1;
 WAIT:
     ld.volatile.global.u32 %r0, [%rd1];
     setp.eq.u32 %p0, %r0, 0;
@@ -251,11 +259,14 @@ WAIT:
 class GpuStall
 {
 public:
+    //! Returns after every block of the kernel runs, or after kStartTimeout.
     GpuStall()
     {
         constexpr unsigned kThreads = 256;
+        constexpr auto kStartTimeout = 10s;
         int multiprocessors = 0;
         int blocksPerMultiprocessor = 0;
+        void* running = nullptr;
         bool const ready = cuModuleLoadData(&mModule, kSpinPtx) == CUDA_SUCCESS
             && cuModuleGetFunction(&mKernel, mModule, "spinUntilReleased") == CUDA_SUCCESS
             && cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerMultiprocessor, mKernel, kThreads, 0)
@@ -263,16 +274,27 @@ public:
             && cuDeviceGetAttribute(&multiprocessors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0) == CUDA_SUCCESS
             && cudaMalloc(&mFlag, sizeof(std::uint32_t)) == cudaSuccess
             && cudaMemset(mFlag, 0, sizeof(std::uint32_t)) == cudaSuccess
+            && cudaHostAlloc(&mRunning, sizeof(std::uint32_t), cudaHostAllocMapped) == cudaSuccess
+            && cudaHostGetDevicePointer(&running, mRunning, 0) == cudaSuccess
             && cudaStreamCreateWithFlags(&mSpinStream, cudaStreamNonBlocking) == cudaSuccess
             && cudaStreamCreateWithFlags(&mReleaseStream, cudaStreamNonBlocking) == cudaSuccess;
+        auto const blocks = static_cast<std::uint32_t>(blocksPerMultiprocessor * multiprocessors);
         auto flag = reinterpret_cast<CUdeviceptr>(mFlag);
-        void* args[] = {&flag};
-        mStarted = ready
-            && cuLaunchKernel(mKernel, static_cast<unsigned>(blocksPerMultiprocessor * multiprocessors), 1, 1, kThreads,
-                   1, 1, 0, mSpinStream, args, nullptr)
-                == CUDA_SUCCESS;
-        // The blocks take their slots before the caller enqueues other kernels.
-        std::this_thread::sleep_for(50ms);
+        auto counter = reinterpret_cast<CUdeviceptr>(running);
+        void* args[] = {&flag, &counter};
+        if (ready)
+        {
+            runningBlocks().store(0);
+            mLaunched
+                = cuLaunchKernel(mKernel, blocks, 1, 1, kThreads, 1, 1, 0, mSpinStream, args, nullptr) == CUDA_SUCCESS;
+        }
+        // A launch only queues the blocks. Each block counts itself when it runs.
+        auto const deadline = std::chrono::steady_clock::now() + kStartTimeout;
+        while (mLaunched && runningBlocks().load() < blocks && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(1ms);
+        }
+        mStarted = mLaunched && runningBlocks().load() == blocks;
     }
 
     ~GpuStall()
@@ -287,6 +309,10 @@ public:
         {
             (void) cudaStreamDestroy(mReleaseStream);
         }
+        if (mRunning != nullptr)
+        {
+            (void) cudaFreeHost(mRunning);
+        }
         if (mFlag != nullptr)
         {
             (void) cudaFree(mFlag);
@@ -300,6 +326,7 @@ public:
     GpuStall(GpuStall const&) = delete;
     GpuStall& operator=(GpuStall const&) = delete;
 
+    //! Whether every block of the kernel runs.
     [[nodiscard]] bool started() const
     {
         return mStarted;
@@ -308,7 +335,7 @@ public:
     //! Set the flag with the copy engine. Thread-safe.
     void release()
     {
-        if (mStarted && !mReleased.exchange(true))
+        if (mLaunched && !mReleased.exchange(true))
         {
             std::uint32_t const one = 1;
             (void) cudaMemcpyAsync(mFlag, &one, sizeof(one), cudaMemcpyHostToDevice, mReleaseStream);
@@ -317,11 +344,19 @@ public:
     }
 
 private:
+    [[nodiscard]] std::atomic_ref<std::uint32_t> runningBlocks() const
+    {
+        return std::atomic_ref<std::uint32_t>(*static_cast<std::uint32_t*>(mRunning));
+    }
+
     CUmodule mModule{nullptr};
     CUfunction mKernel{nullptr};
     void* mFlag{nullptr};
+    //! Host memory that the kernel can write: the count of its blocks that run.
+    void* mRunning{nullptr};
     cudaStream_t mSpinStream{nullptr};
     cudaStream_t mReleaseStream{nullptr};
+    bool mLaunched{false};
     bool mStarted{false};
     std::atomic<bool> mReleased{false};
 };
@@ -496,15 +531,19 @@ TEST_F(DirectPeerCopyGpuTest, PosixFdCopiesAreByteExact)
 TEST_F(DirectPeerCopyGpuTest, FabricCopiesAreByteExact)
 {
     int fabric = 0;
-    if (cuDeviceGetAttribute(&fabric, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 0) != CUDA_SUCCESS
-        || fabric == 0)
+    ASSERT_EQ(cuDeviceGetAttribute(&fabric, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 0), CUDA_SUCCESS);
+    if (fabric == 0)
     {
         GTEST_SKIP() << "this device cannot export FABRIC handles";
     }
-    if (!canExportFabric())
+    CUresult const exported = exportFabricAllocation();
+    char const* name = nullptr;
+    std::string const error = cuGetErrorName(exported, &name) == CUDA_SUCCESS ? name : std::to_string(exported);
+    if (exported == CUDA_ERROR_NOT_PERMITTED || exported == CUDA_ERROR_NOT_SUPPORTED)
     {
-        GTEST_SKIP() << "this process cannot export a FABRIC allocation: no IMEX channel";
+        GTEST_SKIP() << "this process cannot export a FABRIC allocation, so it has no IMEX channel: " << error;
     }
+    ASSERT_EQ(exported, CUDA_SUCCESS) << "creating and exporting a FABRIC allocation failed: " << error;
     runCopies(CU_MEM_HANDLE_TYPE_FABRIC);
 }
 

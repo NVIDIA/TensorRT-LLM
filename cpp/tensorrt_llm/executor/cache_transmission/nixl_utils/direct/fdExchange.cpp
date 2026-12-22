@@ -248,6 +248,9 @@ void HandleServer::serve()
 bool fetchFds(std::uint64_t exporterId, ExportSecret const& secret, FdRequest const& request, std::vector<int>& fds)
 {
     fds.clear();
+    // The control buffer cannot hold more file descriptors than this. Thus the copy of the received file descriptors
+    // into `fds` does not allocate, and each one gets an owner.
+    fds.reserve(kControlBytes / sizeof(int));
     sockaddr_un address{};
     socklen_t const length = socketAddress(exporterId, address);
     int const socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);

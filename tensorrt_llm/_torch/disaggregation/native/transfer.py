@@ -5256,9 +5256,10 @@ class Receiver(ReceiverBase):
 
         A context rank then stops writing to this rank and drops its state for this rank,
         instead of keeping it until the context rank stops. The cached dealers send first. Each
-        other endpoint gets a temporary dealer with its own ZeroMQ context. At most
-        _DEREGISTER_RANK_INFO_DEALER_BATCH of them are open at a time, and none opens after
-        ``deadline``.
+        other endpoint gets a temporary dealer with its own ZeroMQ context. The temporary dealers
+        open in batches of at most _DEREGISTER_RANK_INFO_DEALER_BATCH, and no batch opens after
+        ``deadline``. Each batch gets an equal share of the time that is left. Thus a dealer to a
+        stopped context rank cannot use the time of the later batches.
 
         Args:
             deadline: The time.monotonic() time after which no queued message is flushed.
@@ -5280,21 +5281,22 @@ class Receiver(ReceiverBase):
         unconnected = [
             endpoint for endpoint in self._registration_endpoints if endpoint not in self._dealers
         ]
-        batch: dict[str, ZMQMessenger] = {}
-        for index, endpoint in enumerate(unconnected):
-            if time.monotonic() >= deadline:
-                skipped.extend(unconnected[index:])
+        batch_size = _DEREGISTER_RANK_INFO_DEALER_BATCH
+        for start in range(0, len(unconnected), batch_size):
+            now = time.monotonic()
+            if now >= deadline:
+                skipped.extend(unconnected[start:])
                 break
-            try:
-                batch[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
-            except zmq.ZMQError as e:
-                logger.warning(f"Receiver: failed to connect to sender '{endpoint}': {e}")
-                skipped.append(endpoint)
-                continue
-            if len(batch) == _DEREGISTER_RANK_INFO_DEALER_BATCH:
-                skipped.extend(self._deregister_and_stop(batch, message, deadline))
-                batch = {}
-        skipped.extend(self._deregister_and_stop(batch, message, deadline))
+            batches_left = math.ceil((len(unconnected) - start) / batch_size)
+            batch_deadline = now + (deadline - now) / batches_left
+            batch: dict[str, ZMQMessenger] = {}
+            for endpoint in unconnected[start : start + batch_size]:
+                try:
+                    batch[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
+                except zmq.ZMQError as e:
+                    logger.warning(f"Receiver: failed to connect to sender '{endpoint}': {e}")
+                    skipped.append(endpoint)
+            skipped.extend(self._deregister_and_stop(batch, message, batch_deadline))
         if skipped:
             logger.warning(
                 f"Receiver: DEREGISTER_RANK_INFO not sent to {len(skipped)} context endpoint(s) "

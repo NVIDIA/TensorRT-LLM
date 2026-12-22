@@ -194,8 +194,8 @@ public:
     //! Record `event` on `stream` behind them. Without the event, nothing proves that the write is over, so the status
     //! reports an unquiesced failure. The status does not drain the stream: the caller holds the submission locks, and
     //! a stalled copy would then block shutdown. Call it once, with the context current and in relaxed capture mode,
-    //! before the status is shared.
-    void arm(CUevent event, CUstream stream, char const* failedCall, CUresult failedResult) noexcept
+    //! before the status is shared. Returns true when the stream operations and the record succeeded.
+    [[nodiscard]] bool arm(CUevent event, CUstream stream, char const* failedCall, CUresult failedResult) noexcept
     {
         CUresult const recorded = cuEventRecord(event, stream);
         mFailedCall = failedCall != nullptr || recorded == CUDA_SUCCESS ? failedCall : "cuEventRecord";
@@ -213,6 +213,7 @@ public:
         {
             mPeerFailed->store(true);
         }
+        return mFailedCall == nullptr;
     }
 
     [[nodiscard]] bool isCompleted() const override
@@ -844,11 +845,24 @@ DirectPeerCopy::Submission DirectPeerCopy::submitLocked(TransferRequest const& r
             &attributeIndex, 1, stream);
         failedCall = result == CUDA_SUCCESS ? nullptr : "cuMemcpyBatchAsync";
     }
-    status->arm(event, stream, failedCall, result);
+    bool const enqueued = status->arm(event, stream, failedCall, result);
     // A write that fails after it enqueued something counts as well: its status reports the failure.
     (kernel ? mSmKernelSubmits : mCopyEngineSubmits).fetch_add(1, std::memory_order_relaxed);
     (kernel ? mSmKernelBytes : mCopyEngineBytes).fetch_add(bytes, std::memory_order_relaxed);
     peer.lastWriteNs.store(nowNanos(), std::memory_order_relaxed);
+    if (enqueued && !peer.wroteDirectly.exchange(true, std::memory_order_relaxed))
+    {
+        // The write is on its stream, so an exception from the log must not reach trySubmit.
+        try
+        {
+            TLLM_LOG_INFO("DirectPeerCopy(%s): first direct write to peer %s with the %s", mAgentName.c_str(),
+                request.getRemoteName().c_str(), kernel ? "SM kernel" : "copy engine");
+        }
+        catch (std::exception const&)
+        {
+            // The log is for operators only.
+        }
+    }
     return {std::move(status), nullptr};
 }
 
@@ -935,6 +949,8 @@ void DirectPeerCopy::runWorker()
     (void) cuCtxSetCurrent(mContext.get());
     RelaxedCaptureMode relaxed;
     auto nextIdleScan = Clock::now() + kWorkerPeriod;
+    //! The retired regions that the worker did not unmap yet. A pass without the proof keeps them for a later pass.
+    std::vector<MappedRegion> retired;
     while (true)
     {
         // An exception, for example std::bad_alloc from a log, stops only this pass. A request to exit stays set, so
@@ -942,14 +958,14 @@ void DirectPeerCopy::runWorker()
         try
         {
             std::optional<ImportJob> job;
-            std::vector<MappedRegion> retired;
             WorkerExit exit = WorkerExit::kRun;
             {
                 std::unique_lock<std::mutex> lock(mWorkerMutex);
                 mWorkerCv.wait_for(lock, kWorkerPeriod,
                     [this] { return mWorkerExit != WorkerExit::kRun || !mJobs.empty() || !mRetired.empty(); });
                 exit = mWorkerExit;
-                retired.swap(mRetired);
+                retired.insert(retired.end(), mRetired.begin(), mRetired.end());
+                mRetired.clear();
                 if (!mJobs.empty())
                 {
                     job = std::move(mJobs.front());
@@ -960,13 +976,15 @@ void DirectPeerCopy::runWorker()
             {
                 return;
             }
+            if (exit == WorkerExit::kUnmapAll)
+            {
+                // stop() proved the copy streams empty after the last write was enqueued.
+                std::for_each(retired.begin(), retired.end(), unmap);
+                return;
+            }
             if (!retired.empty())
             {
                 unmapAfterCopies(retired);
-            }
-            if (exit == WorkerExit::kUnmapAll)
-            {
-                return;
             }
             if (job)
             {
@@ -1021,7 +1039,7 @@ CUresult DirectPeerCopy::waitQueuedCopies()
     return result;
 }
 
-void DirectPeerCopy::unmapAfterCopies(std::vector<MappedRegion> const& regions)
+void DirectPeerCopy::unmapAfterCopies(std::vector<MappedRegion>& regions)
 {
     // A copy that uses a retired region was enqueued before the retirement, so before this wait.
     CUresult const result = waitQueuedCopies();
@@ -1029,11 +1047,12 @@ void DirectPeerCopy::unmapAfterCopies(std::vector<MappedRegion> const& regions)
     {
         TLLM_LOG_WARNING(
             "DirectPeerCopy(%s): the copies before %zu retired peer regions are not proven complete (%s); the regions "
-            "stay mapped",
+            "stay mapped until a later proof",
             mAgentName.c_str(), regions.size(), errorName(result).c_str());
         return;
     }
     std::for_each(regions.begin(), regions.end(), unmap);
+    regions.clear();
 }
 
 bool DirectPeerCopy::isCurrent(ImportJob const& job) const

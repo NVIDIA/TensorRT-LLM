@@ -67,7 +67,7 @@ struct DirectPeerCopyStats
 //! retire the mapping under the exclusive lock. trySubmit holds the shared lock from the lookup to its last stream
 //! operation. Thus each copy that uses a retired mapping is on a copy stream before the retirement. The worker unmaps
 //! the mapping after the copy streams complete the work that is on them at that time. When that is not proven, the
-//! mapping stays.
+//! mapping stays retired, and a later pass of the worker tries the proof again.
 class DirectPeerCopy
 {
 public:
@@ -167,6 +167,8 @@ private:
         //! Set when a direct write to the peer fails. Later writes then use bounce or NIXL.
         std::shared_ptr<std::atomic<bool>> writeFailed{std::make_shared<std::atomic<bool>>(false)};
         std::atomic<std::int64_t> lastWriteNs{0};
+        //! Set by the first direct write that is on its stream. That write logs an INFO.
+        std::atomic<bool> wroteDirectly{false};
     };
 
     struct ImportJob
@@ -217,7 +219,9 @@ private:
     //! Wait until the copy streams complete the work that is on them now. Returns CUDA_SUCCESS, or the error that
     //! prevents the proof. Returns CUDA_ERROR_NOT_READY when the destructor tells the worker to keep the mappings.
     [[nodiscard]] CUresult waitQueuedCopies();
-    void unmapAfterCopies(std::vector<MappedRegion> const& regions);
+    //! Unmap `regions` and clear it after the copy streams complete the work that is on them now. When that is not
+    //! proven, `regions` stays as it is.
+    void unmapAfterCopies(std::vector<MappedRegion>& regions);
     void importPeer(ImportJob const& job);
     //! Map every chunk of `region`. Returns an empty string, or what failed. `mapped` tells what to undo.
     [[nodiscard]] std::string mapRegion(ImportJob const& job, ExportedRegion const& region, MappedRegion& mapped) const;
