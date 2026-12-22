@@ -43,8 +43,8 @@ from ...device.constants import (
 
 
 from ...device.layout import (
+    warp_tmem_base,
     TASK_CACHE_LANE_IDX,
-    TASK_CACHE_TMEM_BASE_OFFSET,
     TASK_CACHE_WARP_GRP_THREAD_IDX,
     TASK_CACHE_WARP_IDX,
     get_task_cache,
@@ -175,7 +175,7 @@ class TmemCorrResource(MlaResource):
         """Apply one nonidentity loop correction to the live TMEM O stage."""
         cfg = self.cfg
         task_cache = get_task_cache(stage_info)
-        tmem_row_base = task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+        tmem_row_base = warp_tmem_base(task_cache)
         shape = TCGEN05_16X256B_SHAPE
         q_repeats = num_o_repeats(cfg)
         o_reg_pair_count = num_o_reg_pairs(cfg)
@@ -1125,7 +1125,7 @@ class TmemCorrResource(MlaResource):
                     1,
                     state=self.tail_quant_state,
                 )
-            tmem_row_base = task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+            tmem_row_base = warp_tmem_base(task_cache)
             cta_idx_head_dim_v = cta_idx_head_dim_v_for_stage(
                 self.cta_idx_head_dim_v, stage_info
             )
@@ -2017,7 +2017,7 @@ class TmemCorrResource(MlaResource):
                 1,
                 state=self.tail_quant_state,
             )
-        tmem_row_base = task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+        tmem_row_base = warp_tmem_base(task_cache)
         cta_idx_head_dim_v = cta_idx_head_dim_v_for_stage(
             self.cta_idx_head_dim_v, stage_info
         )
