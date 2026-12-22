@@ -622,14 +622,60 @@ def test_eager_wrapper_drops_stale_workspace_when_float_workspace_grows(monkeypa
     old_ws_ref = weakref.ref(w_small._float_workspace_buffer)
     del w_small
 
+    # Verify the superseded workspace is released BEFORE the replacement allocation runs.
+    orig_empty = torch.empty
+    old_alive_at_alloc = []
+
+    def _checked_empty(*args, **kwargs):
+        gc.collect()
+        old_alive_at_alloc.append(old_ws_ref() is not None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _checked_empty)
+
     # Creating a wrapper with a larger workspace drops the eager wrapper pinning the old workspace.
     w_large = _create_wrapper(state, key_large, metadata)
     state.wrappers[key_large] = w_large
     gc.collect()
+    assert old_alive_at_alloc == [False]
     assert key_small not in state.wrappers
     assert key_small not in state.planned_step
     assert old_ws_ref() is None
     assert w_large._float_workspace_buffer is _float_workspace[mgr]
+
+    # Cross-metadata rebinding in plan_step: an eager metadata holding a wrapper bound to an older
+    # workspace rebuilds it on the next step, while CUDA-graph metadata preserves its wrapper.
+    monkeypatch.setattr(torch, "empty", orig_empty)
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", {BeamSharedPrefixFmha})
+    mgr_step = _ManagerV2({7: [40, 41, 42, 43], 9: [50, 51, 52]}, max_blocks_per_seq=8)
+    meta_a = _beam_meta(mgr_step)
+    plan_step(meta_a)
+    state_a = meta_a.fmha_plan_caches[LIB_NAME]
+    w_a_small = _create_wrapper(state_a, key_small, meta_a)
+    state_a.wrappers[key_small] = w_a_small
+    state_a.planned_step[key_small] = state_a.plan.step
+
+    meta_graph = _beam_meta(mgr_step)
+    meta_graph.is_cuda_graph = True
+    plan_step(meta_graph)
+    state_graph = meta_graph.fmha_plan_caches[LIB_NAME]
+    w_graph = _create_wrapper(state_graph, key_small, meta_graph)
+    state_graph.wrappers[key_small] = w_graph
+
+    meta_b = _beam_meta(mgr_step)
+    plan_step(meta_b)
+    state_b = meta_b.fmha_plan_caches[LIB_NAME]
+    _create_wrapper(state_b, key_large, meta_b)
+    latest_ws = _float_workspace[mgr_step]
+    assert w_a_small._float_workspace_buffer is not latest_ws
+
+    plan_step(meta_a)
+    assert state_a.wrappers[key_small] is not w_a_small
+    assert state_a.wrappers[key_small]._float_workspace_buffer is latest_ws
+    assert state_a.planned_step[key_small] == state_a.plan.step
+
+    plan_step(meta_graph)
+    assert state_graph.wrappers[key_small] is w_graph
 
 
 @needs_flashinfer
