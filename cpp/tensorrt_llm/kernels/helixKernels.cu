@@ -75,7 +75,10 @@ __device__ inline void warpReduceCorrectedSum(float (&correctedVal)[N], float (&
     auto norm = global_sum == 0.F ? 0.F : 1.F / global_sum;
 #pragma unroll
     for (int nn = 0; nn < N; ++nn)
-        correctedVal[nn] = corrected_max_exp[nn] * norm;
+    {
+        // A live source can underflow to zero weight. Reserve a negative tag for empty max/sum sources.
+        correctedVal[nn] = !IsLse && sumVal[nn] == 0.F ? -1.F : corrected_max_exp[nn] * norm;
+    }
 }
 
 template <bool IsLse>
@@ -93,10 +96,14 @@ __device__ __forceinline__ float2 loadHelixNormalizer(void const* values, int in
 }
 
 template <bool IsLse, typename T>
-__device__ __forceinline__ float weightedHelixValue(T value, float weight)
+__device__ __forceinline__ float accumulateHelixValue(T value, float weight, float acc)
 {
-    // Empty CP rank rows may contain arbitrary scratch output, including NaN.
-    return weight == 0.F ? 0.F : static_cast<float>(value) * weight;
+    if constexpr (IsLse)
+    {
+        return acc + (weight == 0.F ? 0.F : static_cast<float>(value) * weight);
+    }
+    bool const empty = weight < 0.F;
+    return fmaf(empty ? 0.F : static_cast<float>(value), empty ? 0.F : weight, acc);
 }
 
 static constexpr int MAX_CP_VAL_PER_THREAD = 8;
@@ -206,7 +213,7 @@ __global__ void helix_postprocess_kernel(
 #pragma unroll
                 for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
                 {
-                    final_sum[o_idx] += weightedHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx]);
+                    final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
                 }
             }
 #pragma unroll
@@ -224,7 +231,7 @@ __global__ void helix_postprocess_kernel(
 #pragma unroll
             for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
             {
-                final_sum[o_idx] += weightedHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx]);
+                final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
             }
         }
         T output_typed[NUM_O_PER_THREAD];
@@ -356,7 +363,7 @@ __global__ void __launch_bounds__(MAX_THREADS) helix_postprocess_kernel_native_v
 #pragma unroll
             for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
             {
-                final_sum[o_idx] += weightedHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx]);
+                final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
             }
         }
 #pragma unroll
@@ -374,7 +381,7 @@ __global__ void __launch_bounds__(MAX_THREADS) helix_postprocess_kernel_native_v
 #pragma unroll
         for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
         {
-            final_sum[o_idx] += weightedHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx]);
+            final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
         }
     }
 #pragma unroll
@@ -503,7 +510,7 @@ __global__ void __launch_bounds__(MAX_THREADS) helix_postprocess_kernel_native_v
 #pragma unroll
             for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
             {
-                final_sum[o_idx] += weightedHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx]);
+                final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
             }
         }
 #pragma unroll
@@ -521,7 +528,7 @@ __global__ void __launch_bounds__(MAX_THREADS) helix_postprocess_kernel_native_v
 #pragma unroll
         for (int o_idx = 0; o_idx < NUM_O_PER_THREAD; ++o_idx)
         {
-            final_sum[o_idx] += weightedHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx]);
+            final_sum[o_idx] = accumulateHelixValue<IsLse>(vals[cp_idx][o_idx], corr_vals[cp_idx], final_sum[o_idx]);
         }
     }
 #pragma unroll

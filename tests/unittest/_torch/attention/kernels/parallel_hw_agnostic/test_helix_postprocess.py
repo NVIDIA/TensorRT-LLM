@@ -687,7 +687,7 @@ class TestHelixNcclReformatCompile(unittest.TestCase):
         # leaves NaN in those rows.
         zero_kv_mask = torch.arange(num_tokens, device="cuda") % 3 == 0
         partial_o[zero_kv_mask] = float("nan")
-        softmax_stats[zero_kv_mask] = float("nan")
+        # Keep valid statistics so only the sender mask can suppress the NaN partial.
         peer_chunks = _helix_nccl_pre_alltoall(*self._make_partials(num_tokens), None, self.cp_size)
         return partial_o, softmax_stats, zero_kv_mask, peer_chunks
 
@@ -749,15 +749,46 @@ def test_helix_lse_empty_rows(cp_dim):
     partial[:, 0] = torch.nan
     weights = (lse.double() * math.log(2)).softmax(dim=0).nan_to_num()
     expected = torch.where(weights > 0, partial.double() * weights, 0).sum(dim=0).flatten(1)
-    if cp_dim == 0:
-        output = torch.ops.trtllm.helix_post_process(partial.flatten(2), lse, 1.0, True)
-    else:
-        order = (1, 0, 2, 3) if cp_dim == 1 else (1, 2, 0, 3)
-        output = torch.ops.trtllm.helix_post_process_native(
-            partial.permute(order).contiguous(), lse.permute(order).contiguous(), 1.0, cp_dim, True
-        )
+    output = _combine_partials(partial, lse, cp_dim, True)
     torch.testing.assert_close(output.double(), expected, atol=1e-3, rtol=1e-2)
     assert torch.count_nonzero(output[0]) == 0
+
+
+def _combine_partials(partial, stats, cp_dim, is_lse):
+    if cp_dim == 0:
+        return torch.ops.trtllm.helix_post_process(partial.flatten(2), stats, 1.0, is_lse)
+    else:
+        order = (1, 0, 2, 3) if cp_dim == 1 else (1, 2, 0, 3)
+        return torch.ops.trtllm.helix_post_process_native(
+            partial.permute(order).contiguous(), stats.permute(order).contiguous(), 1.0, cp_dim, is_lse
+        )
+
+
+@pytest.mark.parametrize("cp_dim", [0, 1, 2], ids=["nccl", "fifo-v2", "fifo-v1"])
+def test_helix_max_sum_empty_rows(cp_dim):
+    partial = torch.full((8, 8, 1, 512), torch.nan, dtype=torch.bfloat16, device="cuda")
+    stats = torch.zeros(8, 8, 1, 2, device="cuda")
+    stats[..., 0] = -torch.inf
+    # Token 0 is all empty. Token 1 has one live source beside NaN scratch.
+    stats[0, 1:3, :, 0] = 0
+    stats[0, 1:3, :, 1] = 1
+    partial[0, 1:3] = 7
+    # Token 2 also has a live NaN source whose weight underflows in FP32.
+    stats[1, 2, :, 0] = -110
+    stats[1, 2, :, 1] = 1
+    # Separating multiply and add rounds this BF16 result up to 1.3984375.
+    stats[:, 3, :, 0] = 0
+    stats[:, 3, :, 1] = 32
+    stats[0, 3, :, 1] = 64
+    partial[:, 3] = 0
+    partial[1, 3] = 13 / 256
+    partial[2, 3] = 12.5
+
+    output = _combine_partials(partial, stats, cp_dim, False)
+    assert torch.count_nonzero(output[0]) == 0
+    assert (output[1] == 7).all()
+    assert output[2].isnan().all()
+    assert (output[3] == 1.390625).all()
 
 
 if __name__ == "__main__":
