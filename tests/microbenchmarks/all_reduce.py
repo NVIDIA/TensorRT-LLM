@@ -602,13 +602,14 @@ def allreduce_benchmark_all(
     # init user-buffers (only AllReduceStrategy.UB uses UserBuffers;
     # NCCL_SYMMETRIC uses its own NCCL symmetric window allocator)
     if AllReduceStrategy.UB in strategies:
-        max_elems = max(s[0] * s[1] for s in shape_list)
-        max_bytes = max_elems * elem_size
         ub_ready = False
         if ub.ub_supported() and os.environ.get("UB_SKIPMC") is None:
-            ub.initialize_userbuffers_manager(world_size, 1, 1, rank,
-                                              torch.cuda.device_count(),
-                                              max_bytes)
+            if shape_list:
+                max_elems = max(s[0] * s[1] for s in shape_list)
+                max_bytes = max_elems * elem_size
+                ub.initialize_userbuffers_manager(world_size, 1, 1, rank,
+                                                  torch.cuda.device_count(),
+                                                  max_bytes)
             ub_ready = ub.ub_mc_supported()
         if not ub_ready:
             if rank == 0:

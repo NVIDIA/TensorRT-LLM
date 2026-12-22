@@ -1,8 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import importlib.util
+import io
 import os
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -241,3 +245,82 @@ def test_backend_late_init_commits_after_multicast_initializes(
         _assert_fused_ub_ar(committed)
     else:
         _assert_fused_out_fp8_quant(committed)
+
+
+@pytest.mark.parametrize(
+    ("ub_supported", "ub_mc_supported", "expect_ub"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+    ids=["unsupported-device", "supported-unicast-fallback", "supported-active-multicast"],
+)
+def test_allreduce_benchmark_empty_sweep_handles_ub_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    ub_supported: bool,
+    ub_mc_supported: bool,
+    expect_ub: bool,
+) -> None:
+    bench_path = Path(__file__).resolve().parents[3] / "microbenchmarks" / "all_reduce.py"
+    spec = importlib.util.spec_from_file_location("_test_all_reduce_microbenchmark", bench_path)
+    assert spec is not None and spec.loader is not None
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+
+    init_calls: list[tuple[Any, ...]] = []
+    created_strategies: list[str] = []
+
+    monkeypatch.delenv("UB_SKIPMC", raising=False)
+    monkeypatch.setattr(bench.tllm, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(bench.tllm, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(bench.logger, "set_rank", lambda _rank: None)
+    monkeypatch.setattr(bench.logger, "set_level", lambda _level: None)
+    monkeypatch.setattr(bench, "local_mpi_rank", lambda: 0)
+    monkeypatch.setattr(bench, "local_mpi_size", lambda: 2)
+    monkeypatch.setattr(bench, "get_sm_version", lambda: 80)
+    monkeypatch.setattr(bench.cudart, "cudaSetDevice", lambda _dev: (0,))
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(bench.Distributed, "get", lambda _mapping: SimpleNamespace())
+    monkeypatch.setattr(
+        bench.AutoTuner,
+        "get",
+        lambda: SimpleNamespace(setup_distributed_state=lambda *_args: None),
+    )
+    monkeypatch.setattr(bench.CustomAllReduceHelper, "max_workspace_size_auto", lambda *_args: 0)
+    monkeypatch.setattr(bench.ub, "ub_supported", lambda: ub_supported)
+    monkeypatch.setattr(bench.ub, "ub_mc_supported", lambda: ub_mc_supported, raising=False)
+    monkeypatch.setattr(
+        bench.ub,
+        "initialize_userbuffers_manager",
+        lambda *args: init_calls.append(args),
+    )
+    monkeypatch.setattr(
+        bench,
+        "AllReduce",
+        lambda mapping, strategy, dtype: (
+            created_strategies.append(strategy.name) or SimpleNamespace()
+        ),
+    )
+
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured):
+        bench.allreduce_benchmark_all(
+            dtype="bfloat16",
+            test_range="100,10,2",
+            strategy_names=["UB", "NCCL_SYMMETRIC"],
+            fusion_names=["RESIDUAL_RMS_NORM"],
+            inner_loop=1,
+            outer_loop=1,
+        )
+    output = captured.getvalue()
+    assert init_calls == []
+    if expect_ub:
+        assert created_strategies == ["UB", "NCCL_SYMMETRIC"]
+        assert "skipping UB strategy" not in output
+        assert "Strategies : UB, NCCL_SYMMETRIC" in output
+    else:
+        assert created_strategies == ["NCCL_SYMMETRIC"]
+        assert "skipping UB strategy" in output
+        assert "Strategies : NCCL_SYMMETRIC" in output
