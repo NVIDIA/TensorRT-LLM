@@ -551,14 +551,22 @@ def glm_processor():
 
 
 @pytest.mark.cpu_only
-def test_media_tokenization_cache(glm_processor, monkeypatch) -> None:
+def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     from collections import UserString
 
+    import transformers
     from tokenizers import Tokenizer, models, pre_tokenizers, processors
-    from transformers import PreTrainedTokenizerFast
+    from transformers import PreTrainedTokenizerFast, ProcessorMixin
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
 
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
 
+    class _Glm5NextProcessor(ProcessorMixin):
+        def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+            self.tokenizer = tokenizer
+
+    monkeypatch.setattr(transformers, "Glm5NextProcessor", _Glm5NextProcessor, raising=False)
+    monkeypatch.setitem(PROCESSOR_MAPPING_NAMES, "glm5_next", "Glm5NextProcessor")
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
     alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
     backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
@@ -586,20 +594,25 @@ def test_media_tokenization_cache(glm_processor, monkeypatch) -> None:
         additional_special_tokens=[*markers, "<|image|>"],
     )
     tokenizer = PreTrainedTokenizerFast(**tokens)
-    hf = glm_processor.processor
+    hf = _Glm5NextProcessor(tokenizer)
+    adapter = Glm5NextInputProcessor.media_tokenizer
+    assert adapter is not None
     custom = Mock(spec=type(hf), tokenizer=tokenizer)
-    glm_processor.media_tokenizer.install(custom)
+    adapter.install(custom)
     assert custom.tokenizer is tokenizer
     hf.tokenizer = CustomTokenizer(**tokens)
-    glm_processor.media_tokenizer.install(hf)
+    adapter.install(hf)
     assert type(hf.tokenizer) is CustomTokenizer
     hf.tokenizer = tokenizer
     processor = Glm5NextInputProcessor(
         "unused", _config(), tokenizer=_MergeTokenizer(), enable_tokenization_cache=True
     )
     with patch("transformers.AutoProcessor.from_pretrained", return_value=hf):
+        plain = Glm5NextInputProcessor("unused", _config(), tokenizer=_MergeTokenizer())
+        assert plain.processor is hf and hf.tokenizer is tokenizer
         assert processor.processor is hf
     cached = hf.tokenizer
+    assert isinstance(cached, adapter)
     options = dict(
         padding=False, padding_side="left", return_token_type_ids=False, return_tensors="pt"
     )
