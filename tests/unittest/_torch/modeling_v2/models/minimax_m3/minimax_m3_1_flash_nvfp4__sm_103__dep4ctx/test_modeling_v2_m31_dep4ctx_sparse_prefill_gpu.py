@@ -5,7 +5,8 @@
 `run_nvfp4_sparse_prefill` is compared with the packaged `build_k2q_csr` and `sparse_atten_nvfp4_kv_func` on the same
 queries (E4M3, and BF16, where the combine applies the V global scale), paged NVFP4 K and V and top-16 selection.
 K and V are the two planes of one page buffer, as the KV cache hands them out. Every query of the first request selects
-KV block 0, so that block spans several work items.
+KV block 0, so that block spans several work items. The core kernel's symbol keeps CuTe DSL's "cutlass" component
+(msa_ctx/core.py).
 """
 
 import importlib.util
@@ -93,18 +94,12 @@ def _scale(value):
     return buffer[:1]
 
 
-@pytest.mark.parametrize("q_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["e4m3", "bf16"])
-def test_sparse_prefill_matches_the_packaged_entry_point(q_dtype):
-    gen = torch.Generator(device="cuda").manual_seed(0)
-    q, k, v, scales, table, selection = _step(gen, q_dtype)
-    # Non-unit global scales, so a launcher that drops either one fails the comparison.
-    k_global, v_global = _scale(0.625), _scale(0.75)
+def _prefill(q, k, v, scales, table, selection, k_global, v_global):
+    """run_nvfp4_sparse_prefill on one step; returns the output and the step metadata."""
     cu_q = torch.tensor([0, QO_LENS[0], sum(QO_LENS)], dtype=torch.int32, device="cuda")
     cu_kv = torch.tensor([0, KV_LENS[0], sum(KV_LENS)], dtype=torch.int32, device="cuda")
     seq_lens = torch.tensor(KV_LENS, dtype=torch.int32, device="cuda")
     total_rows = sum(-(-kv // PAGE) for kv in KV_LENS)
-    sm_scale = DIM**-0.5
-
     metadata = _Metadata()
     metadata._msa_live_batch = len(QO_LENS)
     metadata._msa_context_prefix_bounds = (max(QO_LENS), max(KV_LENS), sum(KV_LENS), total_rows)
@@ -120,12 +115,27 @@ def test_sparse_prefill_matches_the_packaged_entry_point(q_dtype):
         scales,
         selection,
         metadata,
-        sm_scale=sm_scale,
+        sm_scale=DIM**-0.5,
         k_global_scale=k_global,
         v_global_scale=v_global,
         num_rows=len(QO_LENS),
         out=out,
     )
+    return out, metadata
+
+
+@pytest.mark.parametrize("q_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["e4m3", "bf16"])
+def test_sparse_prefill_matches_the_packaged_entry_point(q_dtype):
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q, k, v, scales, table, selection = _step(gen, q_dtype)
+    # Non-unit global scales, so a launcher that drops either one fails the comparison.
+    k_global, v_global = _scale(0.625), _scale(0.75)
+    out, metadata = _prefill(q, k, v, scales, table, selection, k_global, v_global)
+    cu_q = torch.tensor([0, QO_LENS[0], sum(QO_LENS)], dtype=torch.int32, device="cuda")
+    cu_kv = torch.tensor([0, KV_LENS[0], sum(KV_LENS)], dtype=torch.int32, device="cuda")
+    seq_lens = torch.tensor(KV_LENS, dtype=torch.int32, device="cuda")
+    total_rows = sum(-(-kv // PAGE) for kv in KV_LENS)
+    sm_scale = DIM**-0.5
 
     sparse = _msa_sparse_api()
     row_ptr, q_indices, schedule = sparse.build_k2q_csr(
@@ -168,3 +178,19 @@ def test_sparse_prefill_matches_the_packaged_entry_point(q_dtype):
     assert int(metadata._msa_csr_workspace[3].target_q_per_cta) <= 512
     assert torch.isfinite(out.float()).all()
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+def test_sparse_prefill_core_symbol_keeps_cutlass():
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q, k, v, scales, table, selection = _step(gen, torch.float8_e4m3fn)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        _prefill(q, k, v, scales, table, selection, _scale(0.625), _scale(0.75))
+        torch.cuda.synchronize()
+    names = {
+        e.name
+        for e in prof.events()
+        if e.name.startswith("SparseAttentionForwardNvfp4KvSm100M31Epi")
+    }
+    assert names and all(
+        n.startswith("SparseAttentionForwardNvfp4KvSm100M31Epi_cutlass_") for n in names
+    ), names
