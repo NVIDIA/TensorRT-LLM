@@ -2551,6 +2551,26 @@ def _real_draft_rows(
     return rows if eligible is None else rows & eligible
 
 
+def _fixed_proposals(draft_probs: torch.Tensor, draft_tokens: torch.Tensor,
+                     prob_lens: torch.Tensor) -> torch.Tensor:
+    """Gathered draft rows ``[rows, drafts, vocab]`` with their fixed proposals.
+
+    Received IDs and unwritten suffixes (positions at or past a row's
+    ``prob_lens``) are fixed proposals: the one-hot of the drafted token.
+    Select them after vocabulary expansion because a submitted target ID can
+    be absent from the draft vocabulary. Returns a new tensor, keeping
+    reusable rows intact.
+    """
+    _, num_drafts, vocab_size = draft_probs.shape
+    positions = torch.arange(num_drafts, device=draft_probs.device)
+    fixed = positions[None, :] >= prob_lens[:, None]
+    vocab = torch.arange(vocab_size,
+                         dtype=torch.int32,
+                         device=draft_probs.device)
+    return torch.where(fixed.unsqueeze(-1),
+                       draft_tokens.unsqueeze(-1) == vocab, draft_probs)
+
+
 def _force_accept_params(
         worker: "SpecWorkerBase", runtime_draft_len: int,
         spec_metadata: Optional[SpecMetadata],
@@ -3784,7 +3804,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 # step indexed by py_seq_slot.
                 gen_slot_ids = spec_metadata.batch_slot_ids[
                     num_contexts:batch_size]
-                if (_CHAIN_SPEC_SLOT_OVERRIDE is not None
+                if ((_CHAIN_SPEC_SLOT_OVERRIDE is not None
+                     or self._block_verify_reads_slots(spec_metadata))
                         and not _watermark_active(spec_metadata)):
                     # Gathered only if the slot-indexed op cannot take them
                     # (the watermark's keyed recovery reads the gathered rows).
@@ -4455,11 +4476,16 @@ class SpecWorkerBase(nn.Module, ABC):
             # slot-indexed op when no expansion / padding needs a copy anyway,
             # else gathered here exactly as the caller would have.
             prob_lens = getattr(spec_metadata, "draft_prob_lens", None)
+            use_block = spec_metadata.rejection_sample_method == "block"
             slot_rows = None
             if draft_probs is None:
                 buf, slot_ids, slot_draft_len, slot_vocab = draft_probs_slot_rows
-                if (prob_lens is None and slot_vocab == vocab_size
-                        and not is_ragged and self._d2t is None
+                # Fixed proposals are built on a gathered copy, unless the
+                # block verify override reads them in place.
+                if ((prob_lens is None or
+                     (use_block and self._block_verify_override is not None))
+                        and slot_vocab == vocab_size and not is_ragged
+                        and self._d2t is None
                         and slot_draft_len == runtime_draft_len
                         and slot_ids.shape[0] == num_gens):
                     slot_rows = (buf, slot_ids)
@@ -4530,18 +4556,10 @@ class SpecWorkerBase(nn.Module, ABC):
                                         verify_lens=draft_lens)
 
             full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
-            if prob_lens is not None:
-                # Received IDs and unwritten suffixes are fixed proposals. Select
-                # them after vocabulary expansion because a submitted target ID
-                # can be absent from the draft vocabulary. Keep reusable rows intact.
-                positions = torch.arange(runtime_draft_len, device=device)
-                fixed = positions[None, :] >= prob_lens[:num_gens, None]
-                vocab = torch.arange(vocab_size,
-                                     dtype=torch.int32,
-                                     device=device)
-                full_draft_probs = torch.where(
-                    fixed.unsqueeze(-1),
-                    full_draft_tokens.unsqueeze(-1) == vocab, full_draft_probs)
+            if prob_lens is not None and full_draft_probs is not None:
+                full_draft_probs = _fixed_proposals(full_draft_probs,
+                                                    full_draft_tokens,
+                                                    prob_lens[:num_gens])
 
             # One entry per gen request.
             seed, offset = self._rng_state_per_request(
@@ -4550,7 +4568,6 @@ class SpecWorkerBase(nn.Module, ABC):
                 batch_size,
                 slot=spec_metadata.rng_accept_slot)
 
-            use_block = spec_metadata.rejection_sample_method == "block"
             slot_out = None
             if slot_rows is not None:
                 if not use_block:
@@ -4558,16 +4575,23 @@ class SpecWorkerBase(nn.Module, ABC):
                         slot_rows[0], slot_rows[1], runtime_draft_len,
                         full_draft_tokens, target_probs, seed, offset)
                 elif getattr(self, "_block_verify_override", None) is not None:
+                    fixed_kwargs = ({
+                        "prob_lens": prob_lens[:num_gens]
+                    } if prob_lens is not None else {})
                     slot_out = self._block_verify_override(
                         slot_rows[0], slot_rows[1], full_draft_tokens,
                         target_probs, seed, offset,
                         self._block_verify_emitted_sampler(
-                            spec_metadata, seed, offset))
+                            spec_metadata, seed, offset), **fixed_kwargs)
                 if slot_out is None:
                     # Declined, or block verification: the gathered copy, as
                     # without the override.
                     full_draft_probs = slot_rows[0][
                         slot_rows[1], :runtime_draft_len, :vocab_size]
+                    if prob_lens is not None:
+                        full_draft_probs = _fixed_proposals(
+                            full_draft_probs, full_draft_tokens,
+                            prob_lens[:num_gens])
             if slot_out is not None:
                 gen_accepted, gen_num_accepted = slot_out
             elif use_block:
@@ -4684,18 +4708,30 @@ class SpecWorkerBase(nn.Module, ABC):
         """Install a target's block verification in place of `block_verify`.
 
         Hook contract: see SpecWorkerBase._spec_tail. `verify(draft, slot_ids,
-        draft_tokens, target_probs, seed, offset, sample_emitted)` returns
-        `block_verify`'s (accepted tokens, accepted counts) bit for bit. `draft`
-        is the sampler's per-slot draft-prob store with `slot_ids` the
-        generation rows' slots (read in place) when the slot-indexed chain
-        override is installed (set_chain_speculative_sampling_slot_override)
-        and the rows need no copy; otherwise it is the gathered [rows, drafts,
-        vocab] probabilities with `slot_ids` None. `sample_emitted(weights)`
+        draft_tokens, target_probs, seed, offset, sample_emitted,
+        prob_lens=None)` returns `block_verify`'s (accepted tokens, accepted
+        counts) bit for bit. `draft` is the sampler's per-slot draft-prob store
+        with `slot_ids` the generation rows' slots (read in place) when the
+        rows need no copy; otherwise it is the gathered [rows, drafts, vocab]
+        probabilities with `slot_ids` None. Block verification keeps the rows
+        in the store for an installed override, as the slot-indexed chain
+        override (set_chain_speculative_sampling_slot_override) does, also with
+        fixed proposals (`draft_prob_lens`); it then passes `prob_lens=`, the
+        generation rows' int32 lengths: draft positions at or past a row's
+        length must be read as the one-hot of the drafted token, which the
+        stock path writes into its gathered copy. `sample_emitted(weights)`
         draws the emitted token from unnormalized residual weights as the stock
         path does.
         """
         object.__setattr__(self, "_block_verify_override", verify)
         return verify is not None
+
+    def _block_verify_reads_slots(self, spec_metadata: SpecMetadata) -> bool:
+        """Whether block verification hands the draft rows to an override
+        (which reads fixed proposals in place), so they stay in the slot store
+        rather than being gathered."""
+        return (self._block_verify_override is not None
+                and spec_metadata.rejection_sample_method == "block")
 
     def _block_verify_emitted_sampler(
             self, spec_metadata: SpecMetadata, seed: torch.Tensor,
