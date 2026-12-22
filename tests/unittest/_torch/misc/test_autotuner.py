@@ -2381,12 +2381,13 @@ def test_trtllm_gen_moe_dummy_topk_bias_does_not_collapse_experts(
 
 def test_trtllm_gen_moe_auto_distribution_switches_at_load_threshold(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """Default `auto` dummy distribution uses deterministic random routing below
-    16 tokens/expert and balanced round-robin at >= 16 tokens/expert."""
+    """Default `auto` uses balanced round-robin in [16, 512] tokens/expert for
+    ungrouped routing (>= 16 for grouped precomputed top-k) and random outside."""
     from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
         FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
-    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+    from tensorrt_llm._torch.moe.fused_moe.routing import (
+        DeepSeekV3MoeRoutingMethod, RoutingMethodType)
 
     monkeypatch.delenv(
         trtllm_gen_custom_ops._MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV,
@@ -2396,9 +2397,16 @@ def test_trtllm_gen_moe_auto_distribution_switches_at_load_threshold(
     try:
         assert orig_dummy_dist() == "auto"
 
-        def run_dist(dist: str, num_tokens: int, num_experts: int,
-                     local_num_experts: int, top_k: int,
-                     use_dp: bool) -> torch.Tensor:
+        def run_dist(
+                dist: str,
+                num_tokens: int,
+                num_experts: int,
+                local_num_experts: int,
+                top_k: int,
+                use_dp: bool,
+                n_group: Optional[int] = 1,
+                topk_group: Optional[int] = 1,
+                routed_scaling_factor: Optional[float] = 2.5) -> torch.Tensor:
             monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
                                 lambda: dist)
             hidden_states = torch.zeros(num_tokens, 128, device="cuda")
@@ -2420,9 +2428,9 @@ def test_trtllm_gen_moe_auto_distribution_switches_at_load_threshold(
                     top_k,
                     num_experts,
                     local_num_experts,
-                    1,
-                    1,
-                    2.5,
+                    n_group,
+                    topk_group,
+                    routed_scaling_factor,
                     use_dp=use_dp)
             return ids
 
@@ -2486,13 +2494,104 @@ def test_trtllm_gen_moe_auto_distribution_switches_at_load_threshold(
         small_shard = run_dist("auto", 32, 128, 2, 4, use_dp=True)
         for row in small_shard.tolist():
             assert len(set(row)) == 4
+
+        # Upper threshold: 512 tok/expert stays balanced; >512 returns to random.
+        torch.testing.assert_close(run_dist("auto", 512, 384, 6, 6,
+                                            use_dp=True),
+                                   run_dist("balanced",
+                                            512,
+                                            384,
+                                            6,
+                                            6,
+                                            use_dp=True),
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(run_dist("auto",
+                                            4096,
+                                            896,
+                                            28,
+                                            16,
+                                            use_dp=True),
+                                   run_dist("random",
+                                            4096,
+                                            896,
+                                            28,
+                                            16,
+                                            use_dp=True),
+                                   rtol=0,
+                                   atol=0)
+
+        # Global high-load (>512 tok/expert) DeepSeekV3 accepts native omitted
+        # group/scale defaults, while grouped precomputed routing stays balanced.
+        for ng, tg, scale in ((1, 1, None), (None, None, 1.0)):
+            torch.testing.assert_close(run_dist("auto",
+                                                4096,
+                                                16,
+                                                8,
+                                                4,
+                                                use_dp=False,
+                                                n_group=ng,
+                                                topk_group=tg,
+                                                routed_scaling_factor=scale),
+                                       run_dist("random",
+                                                4096,
+                                                16,
+                                                8,
+                                                4,
+                                                use_dp=False,
+                                                n_group=ng,
+                                                topk_group=tg,
+                                                routed_scaling_factor=scale),
+                                       rtol=0,
+                                       atol=0)
+        grouped_hi = run_dist("auto",
+                              4096,
+                              16,
+                              8,
+                              4,
+                              use_dp=False,
+                              n_group=4,
+                              topk_group=3,
+                              routed_scaling_factor=1.0)
+        grouped_counts = torch.bincount(grouped_hi.reshape(-1), minlength=16)
+        assert grouped_counts.tolist() == [1024] * 16
+
+        # Explicit random routing preserves supplied valid group counts even
+        # when topk_group == n_group (e.g. 4/4).
+        gen_128 = torch.Generator(device="cuda").manual_seed(128)
+        logits_128 = torch.randn(128,
+                                 16,
+                                 dtype=torch.bfloat16,
+                                 device="cuda",
+                                 generator=gen_128)
+        zero_bias_16 = torch.zeros(16, dtype=torch.bfloat16, device="cuda")
+        for scale in (1.0, 0.0):
+            ref_rm = DeepSeekV3MoeRoutingMethod(
+                top_k=4,
+                n_group=4,
+                topk_group=4,
+                routed_scaling_factor=scale,
+                callable_e_score_correction_bias=lambda: zero_bias_16,
+                is_fused=False,
+            )
+            ref_ids, _ = ref_rm.apply(logits_128)
+            got_ids = run_dist("random",
+                               128,
+                               16,
+                               8,
+                               4,
+                               use_dp=False,
+                               n_group=4,
+                               topk_group=4,
+                               routed_scaling_factor=scale)
+            torch.testing.assert_close(got_ids, ref_ids, rtol=0, atol=0)
     finally:
         orig_dummy_dist.cache_clear()
 
 
 def test_trtllm_gen_moe_nearest_pow2_bucket_mapping_and_guards() -> None:
-    """Nearest-pow2 bucket mapping separates 2048/3072 DEP buckets above 128
-    while keeping <=128, pure-EP (use_dp=False, ep>1), and split_rows guarded."""
+    """Half-octave buckets above 128 (192, 384, 768, 1536, 3072, 6144) keep
+    1.5*2^k counts exact while keeping <=128, pure-EP, and split_rows guarded."""
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
         Bf16MoERunner, Bf16MxE2m1BlockScaleMoERunner,
         E4m3MxE2m1BlockScaleMoERunner, FP4BlockScaleMoERunner,
@@ -2509,34 +2608,77 @@ def test_trtllm_gen_moe_nearest_pow2_bucket_mapping_and_guards() -> None:
         FP8FP4BlockScaleMoERunner,
     ]
     for cls in runners:
-        dep_rule = cls.get_dynamic_tensor_specs(
-            ep_size=4, tune_max_num_tokens=32768,
-            use_dp=True)[0].map_to_tuning_buckets
+        dep_spec = cls.get_dynamic_tensor_specs(ep_size=4,
+                                                tune_max_num_tokens=32768,
+                                                use_dp=True)[0]
+        assert {192, 384, 768, 1536, 3072,
+                6144} <= set(dep_spec.gen_tuning_buckets), cls.__name__
+        dep_rule = dep_spec.map_to_tuning_buckets
         assert [
-            dep_rule(x) for x in (0, 1, 4, 512, 724, 728, 1024, 1536, 2048,
-                                  2560, 3072, 4096, 32768, 65536)
+            dep_rule(x) for x in (0, 1, 4, 512, 600, 640, 768, 1024, 1536, 2048,
+                                  2560, 3072, 4096, 24576, 32768, 65536)
         ] == [
-            1, 1, 1, 128, 128, 256, 256, 512, 512, 512, 1024, 1024, 8192, 32768
+            1, 1, 1, 128, 128, 192, 192, 256, 384, 512, 768, 768, 1024, 6144,
+            8192, 32768
         ], cls.__name__
 
-        # Single-EP (use_dp=False, ep_size=1) also uses nearest-pow2 above 128.
+        # Single-EP (use_dp=False, ep_size=1) maps 1.5*2^k counts exactly.
         ep1_rule = cls.get_dynamic_tensor_specs(
             ep_size=1, use_dp=False)[0].map_to_tuning_buckets
-        assert [ep1_rule(x) for x in (130, 181, 182, 384, 768)
-                ] == [128, 128, 256, 512, 1024], cls.__name__
+        assert [ep1_rule(x) for x in (130, 156, 157, 384, 768, 3072, 6144)
+                ] == [128, 128, 192, 384, 768, 3072, 6144], cls.__name__
 
-        # Pure-EP (use_dp=False, ep_size>1) keeps floor rounding to avoid
-        # over-pruning narrow tiles in C++ computeSelectedTileN.
+        # Pure-EP (use_dp=False, ep_size>1) floors onto the half-octave ladder
+        # without rounding upward past deflated.
         pure_ep_rule = cls.get_dynamic_tensor_specs(
             ep_size=4, use_dp=False)[0].map_to_tuning_buckets
-        assert [pure_ep_rule(x)
-                for x in (384, 768, 3072)] == [256, 512, 2048], cls.__name__
+        assert [
+            pure_ep_rule(x) for x in (300, 384, 700, 768, 2500, 3072, 6144)
+        ] == [256, 384, 512, 768, 2048, 3072, 6144], cls.__name__
 
-    # split_rows guard: upward rounding must never cross a cutoff r inside [lo, hi).
+    # split_rows guard: upward rounding must never cross a cutoff r inside [a, c).
     split_rule = FP4BlockScaleMoERunner.get_dynamic_tensor_specs(
         ep_size=1, use_dp=False, split_rows=(200, ))[0].map_to_tuning_buckets
     assert [split_rule(x) for x in (180, 192, 200, 201, 250, 256, 384)
-            ] == [128, 128, 128, 201, 201, 256, 512]
+            ] == [192, 192, 192, 201, 201, 256, 384]
+
+    # Every mapped bucket must be present in gen_tuning_buckets across runners
+    # and modes, including non-power-of-2 max_profile_bucket bounds.
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        _get_moe_num_tokens_buckets, _map_moe_num_tokens_to_bucket)
+    sample_counts = (0, 1, 7, 8, 15, 64, 128, 156, 157, 192, 200, 201, 256, 384,
+                     512, 768, 1024, 1536, 2048, 3072, 4096, 5500, 6144, 8192,
+                     16384, 32768, 65536)
+    for cls in runners:
+        for ep_size in (1, 4):
+            for use_dp in (False, True):
+                for tune_max in (8192, 32768):
+                    spec = cls.get_dynamic_tensor_specs(
+                        ep_size=ep_size,
+                        tune_max_num_tokens=tune_max,
+                        use_dp=use_dp)[0]
+                    buckets = set(spec.gen_tuning_buckets)
+                    for x in sample_counts:
+                        assert spec.map_to_tuning_buckets(x) in buckets, (
+                            cls.__name__, ep_size, use_dp, tune_max, x)
+    fp4_spec = FP4BlockScaleMoERunner.get_dynamic_tensor_specs(
+        ep_size=1,
+        tune_max_num_tokens=32768,
+        use_dp=False,
+        decode_tuning=True,
+        split_rows=(200, ))[0]
+    fp4_buckets = set(fp4_spec.gen_tuning_buckets)
+    for x in sample_counts:
+        assert fp4_spec.map_to_tuning_buckets(x) in fp4_buckets, x
+    buckets_6144 = set(_get_moe_num_tokens_buckets(6144))
+    assert 6144 in buckets_6144
+    for x in (128, 157, 192, 4096, 5017, 6143, 6144):
+        assert _map_moe_num_tokens_to_bucket(
+            x,
+            ep_size=1,
+            use_dp=False,
+            tune_max_num_tokens=6144,
+            max_profile_bucket=6144) in buckets_6144, x
 
 
 def test_trtllm_gen_moe_dummy_routing_logits_replaces_constraint_resized_buckets(
@@ -2670,6 +2812,95 @@ def test_trtllm_gen_moe_balanced_dummy_topk_balances_across_pure_ep_ranks(
             per_rank.min().item()) <= local_num_experts
 
 
+def test_trtllm_gen_moe_auto_dummy_routing_logits_balances_ep_shards(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """In `auto` mode, ungrouped routing_logits stay balanced across EP shards
+    within [16, 512] tokens/expert, while out-of-band loads, grouped routing,
+    and explicit overrides keep stock seeded random logits."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
+    from tensorrt_llm._torch.moe.fused_moe.routing import (
+        DeepSeekV3MoeRoutingMethod, RoutingMethodType)
+
+    device = torch.device("cuda")
+
+    def make_logits(dist: str,
+                    num_tokens: int,
+                    num_experts: int,
+                    local_num_experts: int,
+                    top_k: int,
+                    n_group: int = 1,
+                    topk_group: int = 1) -> torch.Tensor:
+        monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                            lambda: dist)
+        hs = torch.zeros(num_tokens, 128, device=device)
+        rl = torch.zeros(num_tokens,
+                         num_experts,
+                         dtype=torch.float32,
+                         device=device)
+        with autotune():
+            logits, _, _, _ = prepare_dummy_topk_and_hook(
+                None,
+                None,
+                hs,
+                rl,
+                RoutingMethodType.DeepSeekV3,
+                FP8BlockScaleMoERunner.get_tuning_config(num_experts //
+                                                         local_num_experts,
+                                                         use_dp=False),
+                top_k,
+                num_experts,
+                local_num_experts,
+                n_group,
+                topk_group,
+                2.5,
+                use_dp=False)
+        return logits
+
+    # Ungrouped EP2 (E=288, local_E=144, k=8, M=2048, mean=56.89): both shards
+    # stay balanced with zero >64 outliers.
+    bias_288 = torch.zeros(288, dtype=torch.float32, device=device)
+    rm_288 = DeepSeekV3MoeRoutingMethod(
+        top_k=8,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=2.5,
+        callable_e_score_correction_bias=lambda: bias_288,
+        is_fused=False,
+    )
+    logits_288 = make_logits("auto", 2048, 288, 144, 8)
+    sel_288, _ = rm_288.apply(logits_288)
+    counts_288 = torch.bincount(sel_288.reshape(-1), minlength=288)
+    assert int((counts_288[:144] > 64).sum().item()) == 0
+    assert int((counts_288[144:] > 64).sum().item()) == 0
+    assert int(counts_288.max().item()) - int(counts_288.min().item()) <= 1
+
+    # Load boundaries (<16 and >512 tok/expert), grouped routing (8/4), and
+    # explicit `balanced` override all keep stock seeded random logits.
+    for args in (
+        ("auto", 256, 288, 144, 8, 1, 1),
+        ("auto", 2048, 16, 8, 8, 1, 1),
+        ("auto", 544, 256, 128, 8, 8, 4),
+        ("balanced", 2048, 288, 144, 8, 1, 1),
+    ):
+        dist, *shape = args
+        torch.testing.assert_close(make_logits(dist, *shape),
+                                   make_logits("random", *shape),
+                                   rtol=0,
+                                   atol=0)
+
+    for dist, expected_tag in (("auto", "auto_v2"), ("balanced", "balanced_v2"),
+                               ("random", "random_v2")):
+        monkeypatch.setattr(trtllm_gen_custom_ops,
+                            "_dummy_distribution",
+                            lambda d=dist: d)
+        assert trtllm_gen_custom_ops._routing_key(288, False, 2, 1,
+                                                  1)[-1] == expected_tag
+        assert trtllm_gen_custom_ops._routing_key(256, False, 2, 8,
+                                                  4)[-1] == expected_tag
+
+
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
     """With precomputed top-k (attention DP), the tuner gets the local-shard dummy top-k and the
     kernel the runtime top-k: restoring the runtime tensors must not reach the tuner's inputs."""
@@ -2776,34 +3007,79 @@ def _fp8_block_scale_moe(num_experts: int, use_dp: bool = False) -> None:
                                use_dp=use_dp)
 
 
+def _profile_fp8_block_scale_moe_cache(tuner: AutoTuner,
+                                       path: str,
+                                       monkeypatch: pytest.MonkeyPatch,
+                                       num_experts: int = 8,
+                                       use_dp: bool = False,
+                                       distribution: str = "random") -> int:
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: distribution)
+    tuner.clear_cache()
+    tuner.reset_statistics()
+    # One bucket per pass: the key is the one a full sweep writes.
+    with autotune(cache_path=path, skip_dynamic_tuning_buckets=True):
+        _fp8_block_scale_moe(num_experts, use_dp=use_dp)
+    return tuner.stats.tuned_op_profiled_configs.get(_FP8_MOE_OP, 0)
+
+
 @_needs_trtllm_gen_moe
 def test_trtllm_gen_moe_tactics_file_keeps_routing_configurations_apart(
         tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A tactics file reused under another EP size, attention-DP mode or dummy distribution re-tunes that
     configuration instead of serving it another one's tactics; the first one still reuses its own."""
-    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
-
     tuner = AutoTuner.get()
     path = str(tmp_path / "tactics.json")
 
-    def profiled(num_experts: int = 8,
-                 use_dp: bool = False,
-                 distribution: str = "random") -> int:
-        monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
-                            lambda: distribution)
-        tuner.clear_cache()
-        tuner.reset_statistics()
-        # One bucket per pass: the key is the one a full sweep writes.
-        with autotune(cache_path=path, skip_dynamic_tuning_buckets=True):
-            _fp8_block_scale_moe(num_experts, use_dp=use_dp)
-        return tuner.stats.tuned_op_profiled_configs.get(_FP8_MOE_OP, 0)
-
     try:
-        assert profiled() > 0
+        assert _profile_fp8_block_scale_moe_cache(tuner, path, monkeypatch) > 0
         for other in (dict(num_experts=16), dict(use_dp=True),
                       dict(distribution="balanced")):
-            assert profiled(**other) > 0, f"{other} took another's tactics"
-        assert profiled() == 0, "the first configuration re-tuned"
+            assert _profile_fp8_block_scale_moe_cache(
+                tuner, path, monkeypatch,
+                **other) > 0, f"{other} took another's tactics"
+        assert _profile_fp8_block_scale_moe_cache(
+            tuner, path, monkeypatch) == 0, "the first configuration re-tuned"
+    finally:
+        tuner.clear_cache()
+        tuner.reset_statistics()
+
+
+@_needs_trtllm_gen_moe
+def test_trtllm_gen_moe_routing_key_version_retunes_unversioned_cache(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unversioned cache entry misses under the versioned routing key,
+    retunes, writes the versioned tag, and hits on reload."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+
+    tuner = AutoTuner.get()
+    path = str(tmp_path / "tactics_upgrade.json")
+    version = getattr(trtllm_gen_custom_ops, "_ROUTING_KEY_VERSION", "v2")
+    versioned_tag = f"'auto_{version}'"
+
+    try:
+        assert _profile_fp8_block_scale_moe_cache(tuner,
+                                                  path,
+                                                  monkeypatch,
+                                                  distribution="auto") > 0
+
+        raw = pathlib.Path(path).read_text(encoding="utf-8")
+        pathlib.Path(path).write_text(raw.replace(versioned_tag, "'auto'"),
+                                      encoding="utf-8")
+
+        assert _profile_fp8_block_scale_moe_cache(tuner,
+                                                  path,
+                                                  monkeypatch,
+                                                  distribution="auto") > 0
+        assert versioned_tag in raw
+        assert versioned_tag in pathlib.Path(path).read_text(encoding="utf-8")
+
+        assert _profile_fp8_block_scale_moe_cache(tuner,
+                                                  path,
+                                                  monkeypatch,
+                                                  distribution="auto") == 0
     finally:
         tuner.clear_cache()
         tuner.reset_statistics()

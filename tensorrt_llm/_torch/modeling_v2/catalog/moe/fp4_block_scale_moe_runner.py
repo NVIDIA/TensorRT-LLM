@@ -209,7 +209,9 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     tokens and new routing, the permutation kernels inside the graph.
 
     The tuned path. Every valid tactic of the op's tunable runner was run at
-    1..16 tokens and at each autotuner bucket 32..8192 and 32768. From 256
+    1..16 tokens and at each power-of-two autotuner bucket 32..8192 and 32768
+    (the runner also profiles half-octave midpoints 192..6144 above 128, not
+    individually certified here). From 256
     tokens up every one is bitwise the fallback. Below that, a few tile-8
     configs give other bits on some draws (8 of 216 at 11 tokens; 24 of 216
     at 32 and 64; 24 of 224 at 128), each inside the test's gate. So the
@@ -217,7 +219,8 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     invariance holds on the cold path only. Pass `tune_max_num_tokens` =
     max_num_tokens (32768), as the tep4 deployment does: the tuner then adds a
     32768 bucket and maps 8193..32768 onto it. Warming at 32768 tokens wrote
-    15 cache entries in 14.7 s and left the result bitwise unchanged at every
+    15 cache entries on the power-of-two ladder (21 with the 192..6144
+    midpoints) in 14.7 s and left the result bitwise unchanged at every
     count checked. Certified with TLLM_USE_FINE_GRAINED_SYNC unset (the
     engine's default, `use_fine_grained_sync` False), so the runner takes
     the non-fine-grained cubins.
@@ -239,11 +242,13 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     window references, while leaving one window out or running one twice
     lands 118-175 rms ulp out.
     The dep4 deployment passes `tune_max_num_tokens` = 4 x max_num_tokens =
-    131072 and `use_dp` False, so the tuner's buckets are 1..8192 and 131072,
+    131072 and `use_dp` False, so the tuner's buckets are 1..8192 (with
+    half-octave midpoints 192..6144 above 128) and 131072,
     and 8193..131072 map onto 131072. The op offers 8 valid tactics there
     (tiles 128 and 256), 8 at 8193 and 65537 too, and every one is
     bitwise the fallback -- uniform, one-window and padded alike. Warming at
-    131072 tokens wrote 15 cache entries in 12.3 s and left the result
+    131072 tokens wrote 15 cache entries on the historical power-of-two ladder
+    (21 with the 192..6144 midpoints) in 12.3 s and left the result
     bitwise unchanged at 8193, 32768, 65537 and 131072 in all three.
 
     Mistral Large 4 tep8 (H 6144, I 6144, top-4 of 128, windows of 16, every rank
@@ -285,7 +290,8 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     fallback except 24 tile-8 configs at 9 and 11 tokens on the test's
     draws, each inside the test's gate; at 32768 tokens with every slot in
     one window all 8 are bitwise the fallback. Warming at 32768 tokens with
-    `tune_max_num_tokens` 32768 wrote 15 cache entries in 8.5 s and left the
+    `tune_max_num_tokens` 32768 wrote 15 cache entries on the historical
+    power-of-two ladder (21 with the 192..6144 midpoints) in 8.5 s and left the
     result bitwise unchanged at 40 counts from 1 to 32768 and on the
     one-window draw.
 
@@ -318,14 +324,17 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     leaving one window out or running one twice lands 83-118 rms ulp out.
     How the dep8 deployment sums them is `comm/reducescatter`'s.
     The dep8 deployment passes `tune_max_num_tokens` = its chunk, 32768, and
-    `use_dp` False, so the tuner's buckets are 1..8192 and 32768, and a call
-    runs the tactic of the power of two at or below its count (8193..32768
-    that of 32768). Every tactic valid at that bucket was run at each decode
+    `use_dp` False, so the tuner's buckets are 1..8192 (with half-octave
+    midpoints 192..6144 above 128) and 32768, and a call floors onto the
+    half-octave ladder at or below its count (8193..32768 map to 32768).
+    Every tactic valid at that bucket was run at each decode
     count 8..128 (216 at buckets 8..32, 224 at 64, 142 at 128), every valid
-    one at 256..8192 and 32768 (80, 16, then 8), and at 32768 on the
+    one at power-of-two buckets 256..8192 and 32768 (80, 16, then 8; midpoints
+    192..6144 were not individually certified here), and at 32768 on the
     one-window and padding chunks: all bitwise the fallback except 24 tile-8
     configs of bucket 64 at 88 tokens on the test's draw, each inside the
-    test's gate. Warming at 32768 tokens wrote 15 cache entries in 8.5 s
+    test's gate. Warming at 32768 tokens wrote 15 cache entries on the
+    power-of-two ladder (21 with the 192..6144 midpoints) in 8.5 s
     (tile 8 kept at buckets 1..64, 16 at 128, 32 at 256, 64 at 512, 128 at
     1024..8192, 256 at 32768) and left the result bitwise unchanged at 46
     calls: 1..16, 24..128 step 8, 255 to 32768, and the one-window and
@@ -440,10 +449,14 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     (tiles 8, 16 and 32) at every count read up to 287 tokens, 164 at 288 and
     512, 106 at 1024, 60 at 2048, 12 at 4096 and 8 (tiles 128 and 256) at
     8192, 8193, 16384 and 32768. Every one was run at 1..16 tokens and at each
-    autotuner bucket 32..8192 and 32768, and every one is bitwise the fallback
+    power-of-two autotuner bucket 32..8192 and 32768 (the runner also profiles
+    half-octave midpoints 192..6144 above 128, not individually certified here),
+    and every one is bitwise the fallback
     there. The target passes `tune_max_num_tokens` = max_num_tokens = 32768
-    and `use_dp` False, so the buckets are 1..8192 and 32768, and 8193..32768
-    map onto 32768. Warming at 32768 tokens wrote 15 cache entries in 13.9 s
+    and `use_dp` False, so the buckets are 1..8192 (with 192..6144 midpoints)
+    and 32768, and 8193..32768 map onto 32768. Warming at 32768 tokens wrote
+    15 cache entries on the historical power-of-two ladder (21 with the
+    192..6144 midpoints) in 13.9 s
     and left the result bitwise unchanged at 33 counts from 1 to 32768.
 
     The four width slices. Rank r's call -- the same tokens, routing and
@@ -528,11 +541,15 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     (tiles 8, 16 and 32) at every count read up to 287 tokens, 160 for
     288..543 (tile 64 joins), 107 for 544..1055, 61 for 1056..2079, 13 for
     2080..4127 and 5 (tiles 128 and 256) from 4128 to 32768. Every one was
-    run at 1..16 tokens and at each autotuner bucket 32..8192 and 32768, and
+    run at 1..16 tokens and at each power-of-two autotuner bucket 32..8192 and
+    32768 (the runner also profiles half-octave midpoints 192..6144 above 128,
+    not individually certified here), and
     every one is bitwise the fallback there. The target passes
     `tune_max_num_tokens` = max_num_tokens = 32768 and `use_dp` False, so the
-    buckets are 1..8192 and 32768, and 8193..32768 map onto 32768. Warming at
-    32768 tokens wrote 15 cache entries in 10.6 s and left the result bitwise
+    buckets are 1..8192 (with 192..6144 midpoints) and 32768, and 8193..32768
+    map onto 32768. Warming at 32768 tokens wrote 15 cache entries on the
+    historical power-of-two ladder (21 with the 192..6144 midpoints) in 10.6 s
+    and left the result bitwise
     unchanged at 33 counts from 1 to 32768.
 
     The eight width slices. Rank r's call -- the same tokens, routing and
