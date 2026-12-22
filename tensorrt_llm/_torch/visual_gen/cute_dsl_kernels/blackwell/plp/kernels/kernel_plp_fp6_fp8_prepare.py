@@ -32,6 +32,7 @@ from cutlass import Float32, Int32, Int64
 
 from ..constants import E4M3_MAX, HEAD_DIM, SCORE_STEPS, VALUE_ROWS
 from .common import select_ternary
+from .hadamard import lane_butterflies, thread_butterflies, two_group_hadamard_r2r
 from .kernel_plp_fp6_fp8 import BlackwellRotatedFp6Attention, BlackwellRotatedFp8Attention
 
 SCAN_ROWS = 256
@@ -62,31 +63,6 @@ def round_fp8_word(a, b, c, d):
 
 ROTATION = BlackwellRotatedFp8Attention.rotation
 ROW_THREADS = DIM // ROTATION
-
-
-def thread_hadamard16_r2r(row):
-    """Unnormalized Walsh-Hadamard transform of the 16 values that one thread holds in registers."""
-    values = []
-    for quad in range(0, ROTATION, 4):
-        a, b, c, d = (row[quad + j] for j in range(4))
-        sums = cute.arch.add_packed_f32x2((a, c), (b, d))
-        diffs = cute.arch.add_packed_f32x2((a, c), (-b, -d))
-        lo = cute.arch.add_packed_f32x2((sums[0], diffs[0]), (sums[1], diffs[1]))
-        hi = cute.arch.add_packed_f32x2((sums[0], diffs[0]), (-sums[1], -diffs[1]))
-        values.extend([lo[0], lo[1], hi[0], hi[1]])
-    for span in (4, 8):
-        next_values = []
-        for start in range(0, ROTATION, span * 2):
-            low, high = [], []
-            for i in range(start, start + span, 2):
-                a = (values[i], values[i + 1])
-                b = (values[i + span], values[i + span + 1])
-                low.extend(cute.arch.add_packed_f32x2(a, b))
-                high.extend(cute.arch.add_packed_f32x2(a, (-b[0], -b[1])))
-            next_values.extend(low)
-            next_values.extend(high)
-        values = next_values
-    return values
 
 
 def store_group_e4m3_r2g(dst, values, gain):
@@ -146,30 +122,6 @@ def store_group_e2m3_r2g(dst, values, gain, fmt):
     words[0], words[1], words[2] = _compact_fp6(*padded)
     words[3] = Int32(0)
     vector(dst, ROTATION // 4).store(words.load())
-
-
-def group_hadamard_r2r(values, group):
-    """The last three stages of a 128-channel Walsh-Hadamard transform, between the 8 threads of
-    a row (consecutive lanes). Each thread holds one 16-channel group, which `thread_hadamard16_r2r`
-    transformed already."""
-    return _lane_butterflies(values, group, 3)
-
-
-def _lane_butterflies(values, lane, stages):
-    """Walsh butterflies across `stages` lane bits: the lower lane of each pair keeps own +
-    partner, the upper lane partner - own, as one packed FMA with a per-lane sign."""
-    for shift in range(stages):
-        partner = [cute.arch.shuffle_sync_bfly(v, offset=1 << shift) for v in values]
-        sign = Float32(1.0) - Float32(2.0) * Float32((lane >> shift) & 1)
-        nxt = []
-        for i in range(0, len(values), 2):
-            nxt.extend(
-                cute.arch.fma_packed_f32x2(
-                    (values[i], values[i + 1]), (sign, sign), (partner[i], partner[i + 1])
-                )
-            )
-        values = nxt
-    return values
 
 
 @cute.jit
@@ -264,18 +216,6 @@ def compute_centers(
         k_extent[head] = cute.arch.fmax(peak * Float32(8.0), Float32(1e-30))
         peaks_out[2 * head] = Int32(0)
         peaks_out[2 * head + 1] = Int32(0)
-
-
-def two_group_hadamard_r2r(values, lane):
-    """Unnormalized 128-channel Walsh-Hadamard transform of a row that 16 lanes hold as 8 channels
-    each: three stages in the thread, then four stages between the lanes."""
-    for span in (1, 2, 4):
-        nxt = list(values)
-        for start in range(0, 8, 2 * span):
-            for i in range(start, start + span):
-                nxt[i], nxt[i + span] = values[i] + values[i + span], values[i] - values[i + span]
-        values = nxt
-    return _lane_butterflies(values, lane, 4)
 
 
 @cute.kernel
@@ -401,9 +341,9 @@ def pack_query(
         offset = row_head * DIM + group * ROTATION
         vals = vector(q.iterator + cute.assume(offset, divby=8), ROTATION).load().to(Float32)
         if cutlass.const_expr(fp6):
-            rotated = group_hadamard_r2r(thread_hadamard16_r2r(vals), group)
+            rotated = lane_butterflies(thread_butterflies(vals), group, 3)
         else:
-            rotated = thread_hadamard16_r2r(vals)
+            rotated = thread_butterflies(vals)
         top = fragment_max(rotated)
         for shift in cutlass.range_constexpr(3):
             top = cute.arch.fmax(top, cute.arch.shuffle_sync_bfly(top, offset=1 << shift))
@@ -610,7 +550,7 @@ def _rotated_key_group(raw_keys, band, k_zero):
         .load()
         .to(Float32)
     )
-    return thread_hadamard16_r2r([x[i] - k_zero[i] for i in range(ROTATION)])
+    return thread_butterflies([x[i] - k_zero[i] for i in range(ROTATION)])
 
 
 @cute.jit
@@ -665,8 +605,8 @@ def _pack_key_value(
         if cutlass.const_expr(fp6):
             # Every lane takes part in the cross-thread butterflies; rows past the end are not
             # stored.
-            across = group_hadamard_r2r(
-                _rotated_key_group(raw_keys, band, k_zero), thread % ROW_THREADS
+            across = lane_butterflies(
+                _rotated_key_group(raw_keys, band, k_zero), thread % ROW_THREADS, 3
             )
         if row < rows:
             if cutlass.const_expr(fp6):

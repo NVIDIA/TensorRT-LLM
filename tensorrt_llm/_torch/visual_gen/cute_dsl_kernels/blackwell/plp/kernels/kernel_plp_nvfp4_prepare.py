@@ -62,7 +62,8 @@ from ..constants import (
     V8_SCALE,
     VALUE_ROWS,
 )
-from .common import make_aligned_tensor
+from .common import _flat, _pairs, _times, make_aligned_tensor
+from .hadamard import hadamard_row_part, hadamard_warp
 
 ROWS_PER_CTA = TILE
 # PlpPrepareWeightedLargest: keys and channels per thread.
@@ -192,20 +193,6 @@ def _e2m1_word(values):
     )
 
 
-def _pairs(values):
-    """Consecutive values as pairs, the operands of the packed FP32 instructions."""
-    return [(values[i], values[i + 1]) for i in range(0, len(values), 2)]
-
-
-def _flat(pairs):
-    return [pair[lane] for pair in pairs for lane in range(2)]
-
-
-def _times(values, factor: Float32):
-    """Every value times `factor`."""
-    return _flat([cute.arch.mul_packed_f32x2(pair, (factor, factor)) for pair in _pairs(values)])
-
-
 def _plus_times(values, others, factor: Float32):
     """value + other * factor for every pair of the two lists."""
     return _flat(
@@ -279,43 +266,6 @@ def _load_row_part(pointer, part: Int32):
             cute.make_tensor(at, cute.make_layout(2)).load()
         )
     return [Float32(r_in[i]) for i in range(ROW_VALUES)]
-
-
-def _hadamard_row_part(values, part: Int32):
-    """The row part's values of the orthonormal Walsh-Hadamard transform of the row, the stages
-    in the order of the channel bits (bit 0 first)."""
-    # Channel bit 0: neighbouring slots.
-    pairs = [(a + b, a - b) for a, b in _pairs(values)]
-    values = _flat(pairs)
-    # Channel bits 1 and 2: the parts part ^ 1 and part ^ 2 hold the partners. x + other in the
-    # lower part and other - x in the upper one, as one fused multiply-add of x and a sign.
-    for bit in range(2):
-        lower = (part & (1 << bit)) == 0
-        sign = cutlass.select_(lower, Float32(1.0), Float32(-1.0))
-        values = _flat(
-            [
-                cute.arch.fma_packed_f32x2(
-                    pair,
-                    (sign, sign),
-                    tuple(cute.arch.shuffle_sync_bfly(x, offset=1 << bit) for x in pair),
-                )
-                for pair in _pairs(values)
-            ]
-        )
-    # Channel bits 3 to 6: slot bits 1 to 4.
-    pairs = _pairs(values)
-    minus = (Float32(-1.0), Float32(-1.0))
-    stride = 1
-    while stride < len(pairs):
-        out = list(pairs)
-        for base in range(0, len(pairs), 2 * stride):
-            for j in range(stride):
-                a, b = pairs[base + j], pairs[base + j + stride]
-                out[base + j] = cute.arch.add_packed_f32x2(a, b)
-                out[base + j + stride] = cute.arch.fma_packed_f32x2(b, minus, a)
-        pairs = out
-        stride *= 2
-    return _times(_flat(pairs), Float32(1.0 / math.sqrt(HEAD_DIM)))
 
 
 def _row_max(x: Float32) -> Float32:
@@ -400,7 +350,7 @@ class PlpPrepareBalancedQueries(_HeadStatistics):
         for i in cutlass.range_constexpr(ROW_VALUES):
             c = _row_channel(part, i)
             centered.append(values[i] * first[c] + values[i ^ 1] * second[c] - s_mean[c])
-        rotated = _hadamard_row_part(centered, part)
+        rotated = hadamard_row_part(centered, part)
         factor = cute.arch.fmax(_row_max(_max_abs(rotated)), Float32(1e-30))
         steps = Float32(self.steps_unit) * factor * key_factor
         exponent = ((steps.bitcast(Int32) >> 23) & 0xFF) - 127
@@ -755,28 +705,6 @@ def _last_arrival(tid: Int32, counters: cute.Tensor, index: Int32, arrivals: Int
     return s_flag[0] != 0
 
 
-def _hadamard_warp(values, lane: Int32):
-    """The lane's 4 values (channels 4 lane .. 4 lane + 3) of the orthonormal Walsh-Hadamard
-    transform of a row held by a warp, the stages in the order of the channel bits (bit 0
-    first)."""
-    # Channel bit 0, then bit 1: within the lane.
-    a0, a1 = values[0] + values[1], values[0] - values[1]
-    a2, a3 = values[2] + values[3], values[2] - values[3]
-    minus = (Float32(-1.0), Float32(-1.0))
-    low = cute.arch.add_packed_f32x2((a0, a1), (a2, a3))
-    high = cute.arch.fma_packed_f32x2((a2, a3), minus, (a0, a1))
-    values = [low[0], low[1], high[0], high[1]]
-    # Channel bits 2 to 6: lane bits 0 to 4.
-    for bit in range(5):
-        lower = (lane & (1 << bit)) == 0
-        out = []
-        for x in values:
-            other = cute.arch.shuffle_sync_bfly(x, offset=1 << bit)
-            out.append(cutlass.select_(lower, x + other, other - x))
-        values = out
-    return _times(values, Float32(1.0 / math.sqrt(HEAD_DIM)))
-
-
 # Rotated statistics on the tensor cores. The rotation of balanced operands (the pair transform
 # of a KV head, then the normalized Hadamard transform) is a 128 x 128 matrix M, the sum of
 # `splits` BF16 matrices each rounding what the previous ones leave, held in tensor memory. A
@@ -943,7 +871,7 @@ class _RotatedStatisticsMMA:
                     )
                     for j in range(4)
                 ]
-                rotated = _hadamard_warp(values, lane)
+                rotated = hadamard_warp(values, lane)
                 for j in cutlass.range_constexpr(4):
                     s_even[warp * HEAD_DIM + 4 * lane + j] = rotated[j] * Float32(
                         math.sqrt(HEAD_DIM)
@@ -1418,12 +1346,12 @@ class _RotatedStatisticsMMA:
                         bias_max[kv_head] = Float32(-math.inf)
         # Back from the rotated channels: the transform is its own inverse.
         if warp == 0:
-            plain = _hadamard_warp([s_keys[4 * lane + j] for j in range(4)], lane)
+            plain = hadamard_warp([s_keys[4 * lane + j] for j in range(4)], lane)
             for j in cutlass.range_constexpr(4):
                 k_mean[kv_head * HEAD_DIM + 4 * lane + j] = plain[j]
                 v_scale[kv_head * HEAD_DIM + 4 * lane + j] = Float32(1e-30)
         if warp == 1:
-            plain = _hadamard_warp([s_query[4 * lane + j] for j in range(4)], lane)
+            plain = hadamard_warp([s_query[4 * lane + j] for j in range(4)], lane)
             for g in cutlass.range_constexpr(self.group):
                 for j in cutlass.range_constexpr(4):
                     q_center[(kv_head * self.group + g) * HEAD_DIM + 4 * lane + j] = plain[j]
@@ -1918,7 +1846,7 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
                 s_coef[HEAD_DIM + c] = (same - other) * norm
             # The rotated center of the KV head's query heads.
             if warp == 1:
-                rotated = _hadamard_warp(
+                rotated = hadamard_warp(
                     [q_mean[kv_head * group * HEAD_DIM + 4 * lane + j] for j in range(4)], lane
                 )
                 for j in cutlass.range_constexpr(4):
@@ -2423,7 +2351,7 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
             centered = cute.arch.add_packed_f32x2(transformed, (-s_mean[c], -s_mean[c + 1]))
             centered_pairs.append(centered)
         centered = _flat(centered_pairs)
-        rotated = _hadamard_row_part(centered, part)
+        rotated = hadamard_row_part(centered, part)
         first_peaks = tuple(_max_abs(rotated[j::2]) for j in range(2))
         row_peak = _row_max(cute.arch.fmax(first_peaks[0], first_peaks[1]))
         row_exponent = _pow2_ceil_exponent(cute.arch.fmax(row_peak, Float32(1e-30)))

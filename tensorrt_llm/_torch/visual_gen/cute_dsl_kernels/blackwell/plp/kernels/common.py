@@ -212,3 +212,17 @@ def tcgen05_mma_f8f6f4(
         "}",
         read_only_args=[d_tmem, a_tmem, b_desc, accumulate],
     )
+
+
+def _pairs(values):
+    """Consecutive values as pairs, the operands of the packed FP32 instructions."""
+    return [(values[i], values[i + 1]) for i in range(0, len(values), 2)]
+
+
+def _flat(pairs):
+    return [pair[lane] for pair in pairs for lane in range(2)]
+
+
+def _times(values, factor: Float32):
+    """Every value times `factor`."""
+    return _flat([cute.arch.mul_packed_f32x2(pair, (factor, factor)) for pair in _pairs(values)])
