@@ -112,6 +112,14 @@ def test_unsupported_deployments_decline(tmp_path, ckpt, monkeypatch):
         member="tp1",
         options=dict(**mtp_options(3, draft_lm_head_dtype="mxfp8"), max_batch_size=8),
     )
+    monkeypatch.setenv("TLLM_SPEC_FUSED_DRAFT_HEAD", "0")
+    claimed(
+        TARGET,
+        ckpt,
+        member="tp1",
+        options=dict(**mtp_options(3, draft_lm_head_dtype="mxfp8"), max_batch_size=8),
+    )
+    monkeypatch.delenv("TLLM_SPEC_FUSED_DRAFT_HEAD", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
     declined(
         ckpt,

@@ -7843,9 +7843,15 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
                     if llm_args.max_num_tokens is not None
                     else getattr(model_config, "max_num_tokens", None)
                 )
+                from tensorrt_llm._torch.modules.bf16_draft_head import fused_draft_head_enabled
+
                 caps = [v for v in (max_batch, max_tokens) if v is not None]
                 max_rows = min(caps) if caps else None
-                if max_rows is not None and max_rows <= _FUSED_DRAFT_HEAD_MAX_ROWS:
+                if (
+                    fused_draft_head_enabled()
+                    and max_rows is not None
+                    and max_rows <= _FUSED_DRAFT_HEAD_MAX_ROWS
+                ):
                     raise NoTarget(
                         "speculative_config.draft_lm_head_dtype='mxfp8' requires "
                         f"max_batch_size and max_num_tokens > {_FUSED_DRAFT_HEAD_MAX_ROWS} on "
