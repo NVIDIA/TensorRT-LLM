@@ -38,8 +38,28 @@ struct Task
 //! Process-wide: run host <-> disk copies on a pool of \p numThreads threads. The first nonzero call sizes it.
 void configureAsyncDiskIo(size_t numThreads) noexcept;
 
-//! Whether the last write to the disk page at (\p fd, \p pos) failed; reports each failure once. A disk copy made by
-//! a failed write holds stale bytes and must not be reused.
+//! Register a disk cache level instance with requested write-behind quota \p requestedBytes (0: strictly bypasses
+//! staging even if another instance enabled write-behind). Returns an RAII handle to pass to unregister/registerFile.
+[[nodiscard]] std::shared_ptr<DiskWriteBehindInstance> registerDiskWriteBehindInstance(size_t requestedBytes);
+
+//! Unregister a disk cache level instance; trims idle staging buffers once the last positive instance exits.
+void unregisterDiskWriteBehindInstance(std::shared_ptr<DiskWriteBehindInstance> instance) noexcept;
+
+//! Register a disk pool file descriptor and return its unique monotonic file generation.
+[[nodiscard]] uint64_t registerDiskWriteBehindFile(int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
+
+//! Unregister a disk pool file descriptor before closing it.
+void unregisterDiskWriteBehindFile(int fd, uint64_t fileGeneration) noexcept;
+
+//! Drain active readers/writers and drop staged/failed write-behind state for (\p fd, \p fileGeneration) at
+//! pos >= \p minPos, and purge any queued flushes referencing retiring slots.
+void discardDiskWriteBehindPages(int fd, ssize_t minPos, uint64_t fileGeneration = 0) noexcept;
+
+//! Active process-wide write-behind staging cap in bytes (0 if unconfigured / disabled).
+[[nodiscard]] size_t diskWriteBehindProcessCapacityBytes() noexcept;
+
+//! Whether the last write to the disk page at (\p fd, \p pos) failed; reports each failure once for retained-copy
+//! validation without clearing normal restore-read rejection.
 [[nodiscard]] bool consumeFailedDiskWrite(int fd, ssize_t pos) noexcept;
 
 //! Testing only: make the next \p count disk write pieces fail without writing.
@@ -57,6 +77,18 @@ size_t setDiskIoMaxWriteThreadsForTesting(size_t maxWriters) noexcept;
 
 //! Testing only: hold async disk write pieces before writing for up to \p seconds (0: release immediately).
 void holdDiskWritePiecesForTesting(double seconds) noexcept;
+
+//! Testing only: number of pages currently held in disk write-behind staging.
+[[nodiscard]] size_t diskWriteBehindPagesForTesting() noexcept;
+
+//! Testing only: return write-behind staging, physical/logical buffer, quota, and failure counters.
+[[nodiscard]] DiskWriteBehindStats diskWriteBehindStatsForTesting(bool reset = false) noexcept;
+
+//! Testing only: override process-wide write-behind staging capacity in bytes (0: off, resets process cap).
+void setDiskWriteBehindForTesting(size_t bytes) noexcept;
+
+//! Testing only: delay write-behind flushes by \p seconds (0: no delay).
+void delayDiskWriteBehindFlushesForTesting(double seconds) noexcept;
 
 //! Whether host <-> disk copies run on the async I/O pool (configureAsyncDiskIo started it).
 [[nodiscard]] bool asyncDiskIoEnabled() noexcept;

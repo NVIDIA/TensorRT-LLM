@@ -550,8 +550,10 @@ Address HostSlotPool::slotAddress(SlotId slot) const
 // DiskSlotPool
 // ---------------------------------------------------------------------------
 
-DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots)
+DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots,
+    std::shared_ptr<DiskWriteBehindInstance> writeBehindInstance)
     : SlotPoolBase(slotSize)
+    , mWriteBehindInstance(std::move(writeBehindInstance))
 {
     // Try O_TMPFILE first, fall back to mkstemp.
     mFd = ::open(directory.c_str(), O_TMPFILE | O_RDWR | O_EXCL, 0664);
@@ -573,7 +575,17 @@ DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCo
             throw DiskOOMError("DiskSlotPool: open O_TMPFILE failed: " + std::string(std::strerror(errno)));
         }
     }
-    resize(numSlots);
+    try
+    {
+        resize(numSlots);
+        mFileGeneration = registerDiskWriteBehindFile(mFd, mWriteBehindInstance);
+    }
+    catch (...)
+    {
+        ::close(mFd);
+        mFd = kBadFileDescriptor;
+        throw;
+    }
 }
 
 DiskSlotPool::~DiskSlotPool()
@@ -594,14 +606,25 @@ void DiskSlotPool::destroy()
         // are recorded after each transfer's completion wait, before destroying them. The wait guards the descriptor
         // against any piece still in flight. It is process-wide, so it also waits for other managers' disk I/O.
         waitForDiskIo();
+        discardDiskWriteBehindPages(mFd, 0, mFileGeneration);
+        unregisterDiskWriteBehindFile(mFd, mFileGeneration);
         ::close(mFd);
         mFd = kBadFileDescriptor;
+        mFileGeneration = 0;
     }
+    mWriteBehindInstance.reset();
     mNumSlots = SlotCount{0};
 }
 
 void DiskSlotPool::resize(SlotCount newNumSlots)
 {
+    if (newNumSlots < mNumSlots)
+    {
+        // Drain and retire staged/in-flight write-behind state past the new end so a late flush cannot re-grow the
+        // file.
+        discardDiskWriteBehindPages(
+            mFd, static_cast<ssize_t>(slotCountToSizeT(newNumSlots) * mSlotSize), mFileGeneration);
+    }
     // Recorded only once the file really changed size: resizeFile throws without resizing.
     resizeFile(mFd, slotCountToSizeT(newNumSlots) * mSlotSize);
     mNumSlots = newNumSlots;
@@ -1110,13 +1133,28 @@ HostPoolGroup::HostPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> con
 // DiskPoolGroup
 // ---------------------------------------------------------------------------
 
-DiskPoolGroup::DiskPoolGroup(
-    SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory)
+DiskPoolGroup::DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList,
+    std::string const& directory, std::shared_ptr<DiskWriteBehindInstance> writeBehindInstance)
     : PoolGroupBase(numSlots)
 {
     for (size_t sz : slotSizeList)
     {
-        mPools.push_back(std::make_unique<DiskSlotPool>(directory, sz, numSlots));
+        mPools.push_back(std::make_unique<DiskSlotPool>(directory, sz, numSlots, writeBehindInstance));
+    }
+}
+
+void DiskPoolGroup::discardUnusedStaging()
+{
+    if (slotAllocator().shrinkInProgress() || slotAllocator().numOccupiedSlots() != 0)
+    {
+        return;
+    }
+    // Recycled slots can still have stream-ordered readers or a callback about to publish a page.
+    slotAllocator().synchronize();
+    for (auto const& pool : mPools)
+    {
+        auto const& diskPool = static_cast<DiskSlotPool const&>(*pool);
+        discardDiskWriteBehindPages(diskPool.fd(), 0, diskPool.fileGeneration());
     }
 }
 
@@ -1222,15 +1260,46 @@ HostCacheLevelStorage::HostCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> 
 // ---------------------------------------------------------------------------
 
 DiskCacheLevelStorage::DiskCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList,
-    TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory)
+    TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory, size_t writeBehindBytes)
     : mDirectory(std::move(directory))
+    , mWriteBehindInstance(registerDiskWriteBehindInstance(writeBehindBytes))
 {
     TLLM_CHECK_WITH_INFO(slotCountList.size() == slotDescList.size(),
         "DiskCacheLevelStorage: slotCountList and slotDescList must have the same length");
-    for (PoolGroupIndex pgIdx{0}; pgIdx < slotDescList.size(); ++pgIdx)
+    try
     {
-        mPoolGroups.push_back(
-            std::make_unique<DiskPoolGroup>(slotCountList[pgIdx], slotDescList[pgIdx].slotSizeList(), mDirectory));
+        for (PoolGroupIndex pgIdx{0}; pgIdx < slotDescList.size(); ++pgIdx)
+        {
+            mPoolGroups.push_back(std::make_unique<DiskPoolGroup>(
+                slotCountList[pgIdx], slotDescList[pgIdx].slotSizeList(), mDirectory, mWriteBehindInstance));
+        }
+    }
+    catch (...)
+    {
+        destroy();
+        throw;
+    }
+}
+
+DiskCacheLevelStorage::~DiskCacheLevelStorage()
+{
+    KVCM2_POISON_ON_EXCEPT([this]() { destroy(); });
+}
+
+void DiskCacheLevelStorage::destroy()
+{
+    CacheLevelStorage::destroy();
+    if (mWriteBehindInstance != nullptr)
+    {
+        unregisterDiskWriteBehindInstance(std::move(mWriteBehindInstance));
+    }
+}
+
+void DiskCacheLevelStorage::discardUnusedStaging()
+{
+    for (auto& pg : mPoolGroups)
+    {
+        static_cast<DiskPoolGroup&>(*pg).discardUnusedStaging();
     }
 }
 
@@ -1282,7 +1351,8 @@ std::unique_ptr<CacheLevelStorage> createCacheLevelStorage(CacheTierConfig const
             }
             else if constexpr (std::is_same_v<T, DiskCacheTierConfig>)
             {
-                return std::make_unique<DiskCacheLevelStorage>(slotDescList, slotCountList, cfg.path);
+                return std::make_unique<DiskCacheLevelStorage>(
+                    slotDescList, slotCountList, cfg.path, cfg.writeBehindBytes);
             }
             else
             {

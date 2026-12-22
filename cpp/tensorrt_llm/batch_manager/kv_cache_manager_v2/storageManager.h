@@ -197,6 +197,9 @@ public:
 
     void destroy();
 
+    //! Retire staged write-behind pages on disk pool groups that currently have no live slot owners.
+    void discardUnusedDiskStaging();
+
     //! A fresh Page::visitStamp value; callers hold the manager's exclusive API lock.
     uint64_t nextVisitStamp() noexcept
     {

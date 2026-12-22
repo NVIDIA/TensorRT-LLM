@@ -528,6 +528,10 @@ void KvCacheManager::clearReusableBlocks()
     }
     mRadixTree->clear();
     ++mReuseStateVersion;
+    if (mStorage != nullptr)
+    {
+        mStorage->discardUnusedDiskStaging();
+    }
 }
 
 uint64_t KvCacheManager::getReuseStateVersion() const

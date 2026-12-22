@@ -200,4 +200,162 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriterCapReservesReadWorkers)
     EXPECT_EQ(stats.expiredWriteHolds, 0u);
 }
 
+// End-to-end CUDA stream verification of write-behind double failure (staging saturated + direct write fails),
+// queued-reader synchronous rejection via preflightReadSource, and recovery after overwrite.
+TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindDoubleFailureAndQueuedReadRejection)
+{
+    configureAsyncDiskIo(4);
+    ASSERT_TRUE(asyncDiskIoEnabled());
+
+    CUstream readStream = nullptr;
+    ASSERT_EQ(cuStreamCreate(&readStream, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
+    auto const cleanup = FuncGuard(
+        [this, &readStream]()
+        {
+            delayDiskWriteBehindFlushesForTesting(0.0);
+            setInjectedDiskWriteFailures(0);
+            static_cast<void>(cuStreamSynchronize(mStream));
+            static_cast<void>(cuStreamSynchronize(readStream));
+            waitForDiskIo();
+            setDiskWriteBehindForTesting(0);
+            static_cast<void>(cuStreamDestroy(readStream));
+        });
+
+    waitForDiskIo();
+    setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
+
+    TempFile file(static_cast<size_t>(kPageBytes * 2));
+    auto inst = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes));
+    uint64_t const gen = registerDiskWriteBehindFile(file.fd(), inst);
+    auto const unreg = FuncGuard(
+        [&]()
+        {
+            discardDiskWriteBehindPages(file.fd(), 0, gen);
+            unregisterDiskWriteBehindFile(file.fd(), gen);
+            unregisterDiskWriteBehindInstance(std::move(inst));
+        });
+
+    std::vector<std::byte> oldBytes(static_cast<size_t>(kPageBytes));
+    std::vector<std::byte> fillerBytes(static_cast<size_t>(kPageBytes));
+    std::vector<std::byte> newBytes(static_cast<size_t>(kPageBytes));
+    std::vector<std::byte> poisonBytes(static_cast<size_t>(kPageBytes), std::byte{0xCC});
+    fillPattern(oldBytes, 1, 301);
+    fillPattern(fillerBytes, 1, 302);
+    fillPattern(newBytes, 1, 303);
+    ASSERT_TRUE(diskWriteAll(file.fd(), 0, oldBytes.data(), kPageBytes));
+
+    // Fill the 1-page staging pool with slot 1 while flushes are delayed.
+    delayDiskWriteBehindFlushesForTesting(5.0);
+    ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
+                                 DiskAddress{file.fd(), kPageBytes}, reinterpret_cast<MemAddress>(fillerBytes.data())}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+
+    // W2 on slot 0 cannot stage and its direct write fails; immediately calling copyDiskToHost on readStream must wait
+    // for W2 to settle and synchronously return an error without overwriting poisonBytes with stale oldBytes.
+    setInjectedDiskWriteFailures(1);
+    ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
+                                 DiskAddress{file.fd(), 0}, reinterpret_cast<MemAddress>(newBytes.data())}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+
+    std::vector<std::byte> readDst = poisonBytes;
+    EXPECT_NE(copyDiskToHost({Task<MemAddress, DiskAddress>{
+                                 reinterpret_cast<MemAddress>(readDst.data()), DiskAddress{file.fd(), 0}}},
+                  kPageBytes, readStream),
+        CUDA_SUCCESS);
+    EXPECT_EQ(readDst, poisonBytes);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+
+    // Retained-copy failure reporting consumes once, while normal reads remain rejected until overwritten.
+    EXPECT_TRUE(consumeFailedDiskWrite(file.fd(), 0));
+    EXPECT_FALSE(consumeFailedDiskWrite(file.fd(), 0));
+    EXPECT_NE(copyDiskToHost({Task<MemAddress, DiskAddress>{
+                                 reinterpret_cast<MemAddress>(readDst.data()), DiskAddress{file.fd(), 0}}},
+                  kPageBytes, readStream),
+        CUDA_SUCCESS);
+
+    delayDiskWriteBehindFlushesForTesting(0.0);
+    waitForDiskIo();
+
+    // A later valid write clears the failure and serves newBytes via staging / disk.
+    ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
+                                 DiskAddress{file.fd(), 0}, reinterpret_cast<MemAddress>(newBytes.data())}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    ASSERT_EQ(copyDiskToHost({Task<MemAddress, DiskAddress>{
+                                 reinterpret_cast<MemAddress>(readDst.data()), DiskAddress{file.fd(), 0}}},
+                  kPageBytes, readStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(readStream), CUDA_SUCCESS);
+    EXPECT_EQ(readDst, newBytes);
+}
+
+// Verifies L2 physical/logical buffer reuse under cap and T9 zero-quota isolation through the CopyUtils API.
+TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindReuseAndZeroQuotaIsolation)
+{
+    configureAsyncDiskIo(4);
+    ASSERT_TRUE(asyncDiskIoEnabled());
+
+    auto const cleanup = FuncGuard(
+        [this]()
+        {
+            delayDiskWriteBehindFlushesForTesting(0.0);
+            static_cast<void>(cuStreamSynchronize(mStream));
+            waitForDiskIo();
+            setDiskWriteBehindForTesting(0);
+        });
+
+    waitForDiskIo();
+    setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
+
+    TempFile filePos(static_cast<size_t>(kPageBytes));
+    TempFile fileZero(static_cast<size_t>(kPageBytes));
+    auto instPos = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes));
+    auto instZero = registerDiskWriteBehindInstance(0);
+    uint64_t const genPos = registerDiskWriteBehindFile(filePos.fd(), instPos);
+    uint64_t const genZero = registerDiskWriteBehindFile(fileZero.fd(), instZero);
+    auto const unreg = FuncGuard(
+        [&]()
+        {
+            discardDiskWriteBehindPages(filePos.fd(), 0, genPos);
+            discardDiskWriteBehindPages(fileZero.fd(), 0, genZero);
+            unregisterDiskWriteBehindFile(filePos.fd(), genPos);
+            unregisterDiskWriteBehindFile(fileZero.fd(), genZero);
+            unregisterDiskWriteBehindInstance(std::move(instPos));
+            unregisterDiskWriteBehindInstance(std::move(instZero));
+        });
+
+    std::vector<std::byte> payload(static_cast<size_t>(kPageBytes));
+    fillPattern(payload, 1, 401);
+
+    // Zero-quota instance strictly bypasses staging even when flushes are delayed.
+    delayDiskWriteBehindFlushesForTesting(5.0);
+    ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
+                                 DiskAddress{fileZero.fd(), 0}, reinterpret_cast<MemAddress>(payload.data())}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    EXPECT_EQ(diskWriteBehindPagesForTesting(), 0u);
+    delayDiskWriteBehindFlushesForTesting(0.0);
+
+    // Positive-quota instance reuses the same physical buffer across repeated flushes without churn.
+    static_cast<void>(diskWriteBehindStatsForTesting(true));
+    for (int i = 0; i < 6; ++i)
+    {
+        ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
+                                     DiskAddress{filePos.fd(), 0}, reinterpret_cast<MemAddress>(payload.data())}},
+                      kPageBytes, mStream),
+            CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+        waitForDiskIo();
+    }
+    auto const st = diskWriteBehindStatsForTesting(false);
+    EXPECT_LE(st.peakPhysicalBytes, static_cast<size_t>(kPageBytes));
+    EXPECT_LE(st.bufferAllocations, 1u);
+    EXPECT_GE(st.bufferReuses, 5u);
+}
+
 } // namespace

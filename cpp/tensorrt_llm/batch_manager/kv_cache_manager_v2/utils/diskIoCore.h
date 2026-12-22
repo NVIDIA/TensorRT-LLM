@@ -17,18 +17,21 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <limits>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sys/types.h>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -44,11 +47,33 @@ struct DiskIoWriteCapStats
     uint64_t expiredWriteHolds = 0;
 };
 
+//! Snapshot of disk write-behind staging, buffer-pool, and failure statistics.
+struct DiskWriteBehindStats
+{
+    size_t processCapacityBytes = 0;
+    size_t logicalReservedBytes = 0;
+    size_t liveAllocatedBytes = 0;
+    size_t allocatingBytes = 0;
+    size_t freeBytes = 0;
+    size_t peakPhysicalBytes = 0;
+    uint64_t bufferAllocations = 0;
+    uint64_t bufferReuses = 0;
+    size_t stagedPages = 0;
+    size_t failedPages = 0;
+    size_t trackedPages = 0;
+    size_t activePositiveInstances = 0;
+    uint64_t flushPermanentFailures = 0;
+    uint64_t rejectedFailedReads = 0;
+};
+
 //! Environment variable limiting concurrent disk write workers (0: unlimited).
 inline constexpr char const* kDiskIoMaxWriteThreadsEnvVar = "TLLM_KV_DISK_IO_MAX_WRITE_THREADS";
 
 //! Default piece size for splitting async disk transfers across workers (4 MiB).
 inline constexpr ssize_t kDefaultDiskIoChunkBytes = ssize_t{4} << 20;
+
+//! Maximum flush attempts before a staged page stops retrying and stays readable in staging.
+inline constexpr uint32_t kDefaultMaxFlushAttempts = 3;
 
 //! Parse a non-negative decimal integer from \p env (empty/null -> 0).
 //! Sets \p valid to false on invalid syntax or overflow and returns 0.
@@ -66,12 +91,392 @@ inline constexpr ssize_t kDefaultDiskIoChunkBytes = ssize_t{4} << 20;
 //! Global write-failure injection counter shared by sync and async disk writes (testing only).
 void setInjectedDiskWriteFailures(uint64_t count) noexcept;
 [[nodiscard]] bool takeInjectedDiskWriteFailure() noexcept;
+[[nodiscard]] uint64_t injectedDiskWriteFailuresRemaining() noexcept;
+
+//! Global staging-buffer allocation failure toggle (testing only).
+void setFailDiskStagingAllocation(bool fail) noexcept;
+[[nodiscard]] bool failDiskStagingAllocation() noexcept;
+
+class DiskWriteBehindCore;
+struct DiskWriteBehindInstance;
+struct DiskPageSlotState;
+
+//! Key identifying one page slot within a specific open file generation.
+struct DiskPageKey
+{
+    int fd = -1;
+    uint64_t fileGeneration = 0;
+    ssize_t pos = 0;
+
+    bool operator<(DiskPageKey const& other) const noexcept
+    {
+        if (fd != other.fd)
+        {
+            return fd < other.fd;
+        }
+        if (fileGeneration != other.fileGeneration)
+        {
+            return fileGeneration < other.fileGeneration;
+        }
+        return pos < other.pos;
+    }
+
+    bool operator==(DiskPageKey const& other) const noexcept
+    {
+        return fd == other.fd && fileGeneration == other.fileGeneration && pos == other.pos;
+    }
+};
+
+//! Immutable staged copy of a disk page; returns its physical buffer and logical reservation on final release.
+class StagedDiskPage
+{
+public:
+    StagedDiskPage(DiskWriteBehindCore& owner, std::shared_ptr<DiskWriteBehindInstance> instance,
+        std::unique_ptr<std::byte[]> buffer, size_t size) noexcept;
+    ~StagedDiskPage();
+
+    StagedDiskPage(StagedDiskPage const&) = delete;
+    StagedDiskPage& operator=(StagedDiskPage const&) = delete;
+
+    [[nodiscard]] std::byte* data() noexcept
+    {
+        return mBuffer.get();
+    }
+
+    [[nodiscard]] std::byte const* data() const noexcept
+    {
+        return mBuffer.get();
+    }
+
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return mSize;
+    }
+
+private:
+    DiskWriteBehindCore& mOwner;
+    std::shared_ptr<DiskWriteBehindInstance> mInstance;
+    std::unique_ptr<std::byte[]> mBuffer;
+    size_t mSize = 0;
+};
+
+//! Lifecycle state of a tracked disk page slot.
+enum class DiskPageState : uint8_t
+{
+    kOnDisk = 0,        //!< Clean on disk.
+    kStaging = 1,       //!< Staged write activated; host-to-staging copy in progress.
+    kStaged = 2,        //!< Authoritative copy is in staging (flush queued, running, or permanently failed).
+    kDirectWriting = 3, //!< Direct pwrite to disk is in progress.
+    kFailed = 4,        //!< Last write failed without a readable staged copy; reads must fail.
+};
+
+//! Result of attempting to begin a write or flush piece on a page slot.
+enum class DiskPageOpStatus : uint8_t
+{
+    kStart = 0,
+    kSuperseded = 1,
+    kWaitOlder = 2,
+};
+
+//! Result of attempting to begin a read on a page slot.
+enum class DiskReadBeginStatus : uint8_t
+{
+    kReadFromDisk = 0,
+    kServeFromStaged = 1,
+    kFailed = 2,
+    kWaitOlder = 3,
+};
+
+//! Per-instance write-behind quota record (zero-quota instances have effectiveLimit == 0).
+struct DiskWriteBehindInstance
+{
+    uint64_t id = 0;
+    size_t requestedBytes = 0;
+    size_t effectiveLimit = 0;
+    size_t logicalReserved = 0;
+    bool isPositive = false;
+    bool active = true;
+    std::atomic<size_t> trackedSlots{0};
+};
+
+//! Per-slot versioned coordination state. Stored in DiskWriteBehindCore::mPages and pinned by in-flight tasks so
+//! completion and failure transitions never require heap allocations.
+struct DiskPageSlotState
+{
+    DiskPageKey key{};
+    std::shared_ptr<DiskWriteBehindInstance> ownerInstance;
+    DiskPageState state = DiskPageState::kOnDisk;
+    uint64_t latestSeq = 0;
+    uint64_t stagedSeq = 0;
+    std::shared_ptr<StagedDiskPage> stagedPage;
+    bool flushPermanentlyFailed = false;
+
+    uint64_t activePhysicalSeq = 0;
+    size_t activePhysicalThreads = 0;
+    size_t activeReaders = 0;
+
+    size_t directWriteRemainingPieces = 0;
+    bool directWriteFailed = false;
+
+    size_t enqueuedWrites = 0;
+    bool retainedFailureReported = false;
+    bool retiring = false;
+    bool erased = false;
+    std::atomic<uint32_t> urgentReaders{0};
+};
+
+//! Per-read-task pin ensuring every chunk of a multi-piece read observes one consistent page version.
+struct DiskReadTaskPin
+{
+    enum class Kind : uint8_t
+    {
+        kUnpinned = 0,
+        kDiskUntracked = 1,
+        kDiskPinned = 2,
+        kStaged = 3,
+        kFailed = 4,
+    };
+
+    Kind kind = Kind::kUnpinned;
+    bool singlePiece = false;
+    size_t remainingPieces = 0;
+    std::shared_ptr<StagedDiskPage> stagedPage;
+    std::shared_ptr<DiskPageSlotState> pinnedSlot;
+};
+
+//! Pure-CPU write-behind page table, dual-accounted buffer pool, and per-instance quota tracker.
+//! Lock hierarchy: mQuotaMutex, mBufferMutex, and mPageMutex are strictly leaf locks and are never nested.
+class DiskWriteBehindCore
+{
+public:
+    using StateChangeCallback = std::function<void()>;
+    using UrgentReaderCallback = std::function<void(int fd, ssize_t pos)>;
+    using PhysicalWriteHook = std::function<void(int fd, ssize_t pos, uint64_t seq, bool isFlush)>;
+
+    DiskWriteBehindCore() = default;
+    ~DiskWriteBehindCore() = default;
+
+    DiskWriteBehindCore(DiskWriteBehindCore const&) = delete;
+    DiskWriteBehindCore& operator=(DiskWriteBehindCore const&) = delete;
+
+    void setStateChangeCallback(StateChangeCallback cb) noexcept;
+    void setUrgentReaderCallback(UrgentReaderCallback cb) noexcept;
+    void setPhysicalWriteHookForTesting(PhysicalWriteHook hook) noexcept;
+    void invokePhysicalWriteHook(int fd, ssize_t pos, uint64_t seq, bool isFlush) const noexcept;
+
+    //! Register a manager/tier instance with requested write-behind capacity.
+    //! The first positive registration sets process cap C; zero-quota instances get effectiveLimit = 0.
+    [[nodiscard]] std::shared_ptr<DiskWriteBehindInstance> registerInstance(size_t requestedBytes);
+
+    //! Unregister an instance; when the last positive instance exits, idle staging buffers are released.
+    void unregisterInstance(std::shared_ptr<DiskWriteBehindInstance> instance) noexcept;
+
+    //! Register an open disk pool file descriptor under an instance and return its unique file generation.
+    [[nodiscard]] uint64_t registerFile(int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
+
+    //! Unregister a file descriptor before closing it.
+    void unregisterFile(int fd, uint64_t fileGeneration) noexcept;
+
+    //! Resolve the current file generation and owning instance (nullptr for unregistered test fds).
+    void resolveFile(
+        int fd, uint64_t& fileGenerationOut, std::shared_ptr<DiskWriteBehindInstance>& instanceOut) const noexcept;
+
+    //! Testing only: override process-wide write-behind capacity directly (0 disables and trims idle buffers).
+    void setCapacityForTesting(size_t bytes) noexcept;
+
+    //! Reserve logical staging bytes for an instance (nullptr uses process cap C for raw unregistered test fds).
+    [[nodiscard]] bool tryReserveStaging(
+        std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept;
+
+    //! Release logical staging bytes previously reserved.
+    void unreserveStaging(std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept;
+
+    //! Allocate or reuse a physical staging buffer of exact size \p bytes; throws std::bad_alloc if unavailable.
+    [[nodiscard]] std::unique_ptr<std::byte[]> takeBuffer(size_t bytes);
+
+    //! Return a physical buffer to the free list (or destroy it outside mBufferMutex) without modifying logical quota.
+    void returnPhysicalBuffer(std::unique_ptr<std::byte[]> buffer, size_t bytes) noexcept;
+
+    //! Return a physical buffer from ~StagedDiskPage() and then release its logical reservation.
+    void returnBufferAndUnreserve(std::unique_ptr<std::byte[]> buffer, size_t bytes,
+        std::shared_ptr<DiskWriteBehindInstance> const& instance) noexcept;
+
+    //! Release all currently idle buffers in the free lists.
+    void trimIdleBuffers() noexcept;
+
+    //! Pre-allocate/ensure a slot entry before launching a write; returns nullptr on fast path for clean zero-quota
+    //! slots when \p requireSlot is false. Throws std::bad_alloc if slot creation fails.
+    [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlot(
+        int fd, ssize_t pos, bool requireSlot, uint64_t& fileGenOut, std::shared_ptr<DiskWriteBehindInstance>& instOut);
+
+    //! Cancel a prepared write slot that never activated (optionally marking the slot failed).
+    void cancelPreparedWrite(std::shared_ptr<DiskPageSlotState> const& slot, bool markFailed) noexcept;
+
+    //! Check whether \p (fd, pos) is already known failed with no pending write queued ahead of this read.
+    [[nodiscard]] bool isKnownFailedForRead(int fd, ssize_t pos) const noexcept;
+
+    //! Check whether (\p fd, \p pos) has an unsettled write (queued, staging, direct writing, or physical write
+    //! active).
+    [[nodiscard]] bool hasUnsettledWrite(int fd, ssize_t pos) const noexcept;
+
+    //! Preflight a disk read source (\p fd, \p pos) before launching downstream consumers.
+    //! Returns immediately for untracked, settled kStaged, or settled kOnDisk slots. If an unsettled write targets
+    //! (\p fd, \p pos), waits until that write settles (kStaged, kOnDisk, or kFailed). Returns false when failed so
+    //! copyDiskToHost / copyDiskToDisk can return an error synchronously before downstream H2D / decode is enqueued.
+    [[nodiscard]] bool preflightReadSource(int fd, ssize_t pos) noexcept;
+
+    //! Return the active process-wide write-behind staging cap in bytes (0 if disabled / unconfigured).
+    [[nodiscard]] size_t processCapacityBytes() const noexcept;
+
+    //! Fast check for whether any page state or emergency failure is tracked.
+    [[nodiscard]] bool hasTrackedState() const noexcept;
+
+    //! Activate a staged write on \p slot and return its monotonic write sequence.
+    [[nodiscard]] uint64_t activateStagedWrite(std::shared_ptr<DiskPageSlotState> const& slot) noexcept;
+
+    //! Publish a completed staged copy for \p seq; returns false if superseded or retiring.
+    [[nodiscard]] bool publishStagedPage(
+        std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, std::shared_ptr<StagedDiskPage> page) noexcept;
+
+    //! Transition an activated staged write at \p seq into kDirectWriting when staging allocation fails.
+    [[nodiscard]] bool fallbackStagedToDirect(
+        std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, size_t piecesPerTask) noexcept;
+
+    //! Activate a direct write on \p slot and return its monotonic write sequence.
+    [[nodiscard]] uint64_t activateDirectWrite(
+        std::shared_ptr<DiskPageSlotState> const& slot, size_t piecesPerTask) noexcept;
+
+    //! Attempt to start executing a physical write piece for direct write \p seq.
+    [[nodiscard]] DiskPageOpStatus tryBeginDirectWritePiece(
+        std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, uint64_t& observedEpochOut) noexcept;
+
+    //! Complete one piece of a direct write \p seq.
+    void endDirectWritePiece(
+        std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, bool pieceOk, bool ranPhysical) noexcept;
+
+    //! Attempt to start executing a physical flush for staged page \p page at \p seq.
+    [[nodiscard]] DiskPageOpStatus tryBeginFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
+        StagedDiskPage const* page, uint64_t& observedEpochOut) noexcept;
+
+    //! Complete a physical flush attempt. On permanent failure, the staged copy stays readable in staging.
+    void endFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, StagedDiskPage const* page,
+        bool written, bool permanentFailure) noexcept;
+
+    //! Attempt to pin and start a read piece using per-task \p pin.
+    [[nodiscard]] DiskReadBeginStatus tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
+        std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut) noexcept;
+
+    //! Complete one piece of a read task, releasing its pin once all pieces finish.
+    void endReadTaskPiece(DiskReadTaskPin& pin) noexcept;
+
+    //! Record failure for an untracked zero-quota direct write (allocation-safe via emergency fail-closed fallback).
+    void recordUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos) noexcept;
+
+    //! Synchronous page read honoring staged copies, in-flight writes, and kFailed rejection.
+    [[nodiscard]] bool readPageSync(int fd, ssize_t pos, void* dst, ssize_t numBytes) noexcept;
+
+    //! Synchronous page write honoring slot versioning, draining older writers/readers, and failure tracking.
+    [[nodiscard]] bool writePageSync(std::shared_ptr<DiskPageSlotState> const& slot, int fd, uint64_t fileGeneration,
+        ssize_t pos, void const* src, ssize_t numBytes) noexcept;
+
+    //! Wait (outside any pool lock / writer slot) until \p slot has no active readers or conflicting physical writers.
+    void waitSlotWritable(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq) noexcept;
+
+    //! Wait (outside any pool lock) until (\p fd, \p pos) leaves kStaging / kDirectWriting / active physical write.
+    void waitSlotReadable(int fd, ssize_t pos) noexcept;
+
+    //! Whether the last write to (\p fd, \p pos) failed (reported once per failure for retained-copy validation;
+    //! does not clear kFailed for normal restore reads).
+    [[nodiscard]] bool consumeFailedWrite(int fd, ssize_t pos) noexcept;
+
+    //! Drain active readers/writers and drop all tracked pages with pos >= \p minPos for (\p fd, \p fileGeneration).
+    void discardPages(int fd, ssize_t minPos, uint64_t fileGeneration = 0) noexcept;
+
+    //! Current monotonic page-state epoch for lost-wakeup-free blocking in DiskIoPoolCore.
+    [[nodiscard]] uint64_t stateEpoch() const noexcept
+    {
+        return mStateEpoch.load(std::memory_order_acquire);
+    }
+
+    //! Number of pages currently held in write-behind staging.
+    [[nodiscard]] size_t stagedPageCount() const noexcept;
+
+    //! Snapshot of write-behind, buffer pool, quota, and failure statistics.
+    [[nodiscard]] DiskWriteBehindStats stats(bool reset = false) noexcept;
+
+    //! Testing only: reset monotonic counters (allocations, reuses, peak physical, failure counters).
+    void resetCountersForTesting() noexcept;
+
+private:
+    struct FileInfo
+    {
+        uint64_t generation = 0;
+        std::shared_ptr<DiskWriteBehindInstance> instance;
+    };
+
+    static constexpr size_t kEmergencyFailedCap = 64;
+
+    void notifyStateChange() const noexcept;
+    void notifyUrgentReader(int fd, ssize_t pos) const noexcept;
+    void maybeGcSlotLocked(std::map<DiskPageKey, std::shared_ptr<DiskPageSlotState>>::iterator it) noexcept;
+    [[nodiscard]] bool isEmergencyFailedLocked(DiskPageKey const& key) const noexcept;
+    void recordEmergencyFailureLocked(DiskPageKey const& key) noexcept;
+    void clearEmergencyFailureKeyLocked(DiskPageKey const& key) noexcept;
+    void clearEmergencyFailuresForFileLocked(int fd, uint64_t fileGeneration, ssize_t minPos) noexcept;
+    void syncBufferCapacity(size_t newCapacity, bool keepIdle) noexcept;
+
+    // Leaf lock 1: process cap, logical reservations, instances, and fd registry.
+    mutable std::mutex mQuotaMutex;
+    size_t mCapacity = 0;
+    size_t mProcessConfiguredCap = 0;
+    bool mTestOverrideActive = false;
+    size_t mLogicalReservedTotal = 0;
+    size_t mActivePositiveInstances = 0;
+    uint64_t mNextInstanceId = 1;
+    uint64_t mNextFileGeneration = 1;
+    std::unordered_map<int, FileInfo> mFdRegistry;
+
+    // Leaf lock 2: physical staging buffer accounting and free lists.
+    mutable std::mutex mBufferMutex;
+    size_t mBufferCapacity = 0;
+    bool mKeepIdleBuffers = false;
+    size_t mLiveAllocatedBytes = 0;
+    size_t mAllocatingBytes = 0;
+    size_t mFreeBytes = 0;
+    size_t mPeakPhysicalBytes = 0;
+    uint64_t mBufferAllocations = 0;
+    uint64_t mBufferReuses = 0;
+    std::map<size_t, std::vector<std::unique_ptr<std::byte[]>>> mFreeBuffers;
+
+    // Leaf lock 3: per-slot page table and failure state.
+    mutable std::mutex mPageMutex;
+    std::condition_variable mPageCv;
+    std::map<DiskPageKey, std::shared_ptr<DiskPageSlotState>> mPages;
+    std::atomic<size_t> mTrackedPages{0};
+    std::atomic<size_t> mStagedPages{0};
+    std::atomic<size_t> mFailedPages{0};
+    std::atomic<uint64_t> mStateEpoch{0};
+    uint64_t mFlushPermanentFailures = 0;
+    uint64_t mRejectedFailedReads = 0;
+    std::array<DiskPageKey, kEmergencyFailedCap> mEmergencyFailed{};
+    size_t mEmergencyFailedCount = 0;
+    bool mEmergencyFailedOverflow = false;
+    std::atomic<bool> mHasEmergencyFailure{false};
+
+    // Callbacks (set at initialization or in tests).
+    mutable std::mutex mHookMutex;
+    StateChangeCallback mOnStateChanged;
+    UrgentReaderCallback mOnUrgentReader;
+    PhysicalWriteHook mPhysicalWriteHook;
+    std::atomic<bool> mHasWriteHook{false};
+};
 
 struct DiskIoReadTask
 {
     void* dst = nullptr;
     int fd = -1;
     ssize_t pos = 0;
+    std::shared_ptr<DiskReadTaskPin> pin;
 };
 
 struct DiskIoWriteTask
@@ -79,13 +484,22 @@ struct DiskIoWriteTask
     int fd = -1;
     ssize_t pos = 0;
     void const* src = nullptr;
+    uint64_t fileGeneration = 0;
+    std::shared_ptr<DiskPageSlotState> slot;
+    uint64_t writeSeq = 0;
 };
 
 //! Pure-CPU unit of async disk work executed by DiskIoPoolCore.
 struct DiskIoTransfer
 {
+    enum class LaunchState : uint8_t
+    {
+        kPending = 0,
+        kSubmitted = 1,
+        kCancelled = 2,
+    };
+
     using CompleteCallback = std::function<void(DiskIoTransfer&)>;
-    using FailedWriteCallback = std::function<void(int fd, ssize_t pos)>;
     using DestroyCallback = std::function<void(DiskIoTransfer&)>;
 
     DiskIoTransfer() = default;
@@ -96,37 +510,44 @@ struct DiskIoTransfer
     bool isRead = false;
     bool isBackground = false;
     bool promoted = false;
+    bool staged = false;
     size_t backgroundBytes = 0;
+    std::shared_ptr<DiskWriteBehindInstance> stagedInstance;
+    std::atomic<size_t> unconsumedStagingBytes{0};
+    DiskWriteBehindCore* writeBehind = nullptr;
+
     std::vector<DiskIoReadTask> reads;
     std::vector<DiskIoWriteTask> writes;
     ssize_t numBytes = 0;
     uint64_t ticket = 0;
+    std::atomic<LaunchState> launchState{LaunchState::kPending};
     std::atomic<size_t> remaining{0};
     std::atomic<bool> completed{false};
     std::atomic<bool> ok{true};
     CompleteCallback onComplete;
-    FailedWriteCallback onWriteFailed;
     DestroyCallback onDestroy;
 
     [[nodiscard]] size_t numTasks() const noexcept;
-    [[nodiscard]] bool runPiece(size_t task, ssize_t offset, ssize_t length) noexcept;
-    [[nodiscard]] bool runPieceUnlessFailed(size_t task, ssize_t offset, ssize_t length) noexcept;
     void finish() noexcept;
     void wait() const noexcept;
 };
 
-//! Pure-CPU async disk I/O worker pool with priority queues, aging, writer concurrency cap,
-//! and bounded inline fallback on queue allocation failure.
+//! Pure-CPU async disk I/O worker pool with priority queues, staging/flush pipeline, aging,
+//! writer concurrency cap, non-blocking same-slot deferral, and bounded inline fallback.
 class DiskIoPoolCore
 {
 public:
     static constexpr size_t kUnlimitedWriters = std::numeric_limits<size_t>::max();
 
-    explicit DiskIoPoolCore(ssize_t chunkBytes = kDefaultDiskIoChunkBytes) noexcept;
+    explicit DiskIoPoolCore(
+        ssize_t chunkBytes = kDefaultDiskIoChunkBytes, DiskWriteBehindCore* writeBehind = nullptr) noexcept;
     ~DiskIoPoolCore();
 
     DiskIoPoolCore(DiskIoPoolCore const&) = delete;
     DiskIoPoolCore& operator=(DiskIoPoolCore const&) = delete;
+
+    //! Attach a write-behind core before starting workers (optional; creates none if null).
+    void setWriteBehind(DiskWriteBehindCore* writeBehind) noexcept;
 
     //! Start up to \p numThreads worker threads with writer limit \p maxWriters (0: unlimited).
     //! If \p detach is true, worker threads are detached (process-wide singleton mode).
@@ -136,6 +557,7 @@ public:
     void stop() noexcept;
 
     void delayBackground(std::chrono::steady_clock::duration delay) noexcept;
+    void delayFlushes(std::chrono::steady_clock::duration delay) noexcept;
     void holdWrites(std::chrono::steady_clock::duration duration) noexcept;
     size_t setMaxWriters(size_t maxWriters) noexcept;
     [[nodiscard]] DiskIoWriteCapStats writeCapStats(bool reset) noexcept;
@@ -144,17 +566,46 @@ public:
     //! Testing only: make the next \p count queue push operations throw std::bad_alloc to exercise inline fallback.
     void injectQueuePushFailuresForTesting(uint64_t count) noexcept;
 
+    //! Testing only: override flush retry count and retry delay.
+    void setFlushRetryPolicyForTesting(uint32_t maxAttempts, std::chrono::steady_clock::duration retryDelay) noexcept;
+
     void submit(std::shared_ptr<DiskIoTransfer> const& transfer) noexcept;
     void promote(std::shared_ptr<DiskIoTransfer> const& transfer) noexcept;
 
+    //! Promote any delayed background writes targeting (\p fd, \p pos) to required write priority.
+    void promoteSlot(int fd, ssize_t pos) noexcept;
+
+    //! Drop queued/blocked flush pieces whose slots are retiring so buffers and logical quota are released immediately.
+    void purgeRetiredFlushes() noexcept;
+
+    //! Wake any pieces parked on page-slot contention (leaf lock, never nested with DiskWriteBehindCore locks).
+    void onPageStateChanged() noexcept;
+
 private:
+    enum class QueueKind : uint8_t
+    {
+        kStage = 0,
+        kRead = 1,
+        kWrite = 2,
+        kFlush = 3,
+        kBackground = 4,
+    };
+
     struct Piece
     {
+        QueueKind kind = QueueKind::kRead;
         std::shared_ptr<DiskIoTransfer> transfer;
         size_t task = 0;
         ssize_t offset = 0;
         ssize_t length = 0;
         std::chrono::steady_clock::time_point queued{};
+        std::chrono::steady_clock::duration minDelay{0};
+
+        // Flush-piece payload (only populated when kind == QueueKind::kFlush).
+        std::shared_ptr<DiskPageSlotState> flushSlot;
+        std::shared_ptr<StagedDiskPage> flushPage;
+        uint64_t flushSeq = 0;
+        uint32_t flushAttempt = 0;
     };
 
     [[nodiscard]] static size_t normalizeMaxWriters(size_t maxWriters) noexcept;
@@ -162,16 +613,40 @@ private:
 
     [[nodiscard]] bool canStartWriteLocked() const noexcept;
     [[nodiscard]] bool backgroundReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
+    [[nodiscard]] bool flushReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
     [[nodiscard]] bool hasWriteReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
     [[nodiscard]] bool hasWorkLocked(std::chrono::steady_clock::time_point now) const noexcept;
-    std::deque<Piece>& nextQueueLocked(std::chrono::steady_clock::time_point now, bool& isWrite) noexcept;
+    std::list<Piece>& nextQueueLocked(std::chrono::steady_clock::time_point now, bool& isWrite) noexcept;
+    std::list<Piece>& queueForKindLocked(QueueKind kind) noexcept;
+    std::list<Piece>& blockedQueueForKindLocked(QueueKind kind) noexcept;
 
+    void maybeInjectQueueFailure();
     void waitWriteHold() noexcept;
     void acquireInlineWriter() noexcept;
+    void releaseInlineWriter() noexcept;
+    void parkBlockedPiece(std::list<Piece>& node, bool isWrite, uint64_t observedEpoch) noexcept;
+    void requeueFlushRetry(std::list<Piece>& node) noexcept;
     void finishPiece(std::shared_ptr<DiskIoTransfer>& transfer, bool isWrite, bool releaseTransfer) noexcept;
+    void finishFlushPiece(bool isWrite) noexcept;
+
+    void runStageTaskWorker(std::list<Piece>& node) noexcept;
+    void runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& transfer, size_t task) noexcept;
+    void runDirectWriteInline(
+        std::shared_ptr<DiskIoTransfer> const& transfer, size_t task, ssize_t offset, ssize_t length) noexcept;
+    void runReadInline(
+        std::shared_ptr<DiskIoTransfer> const& transfer, size_t task, ssize_t offset, ssize_t length) noexcept;
+    void runFlushInline(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
+        std::shared_ptr<StagedDiskPage> const& page) noexcept;
+
+    bool executeReadPieceWorker(std::list<Piece>& node) noexcept;
+    bool executeDirectWritePieceWorker(std::list<Piece>& node) noexcept;
+    bool executeFlushPieceWorker(std::list<Piece>& node) noexcept;
+
     void runWorker() noexcept;
 
     ssize_t mChunkBytes;
+    DiskWriteBehindCore* mWriteBehind = nullptr;
+
     std::mutex mMutex;
     std::condition_variable mCv;
     std::condition_variable mIdleCv;
@@ -192,10 +667,21 @@ private:
     std::chrono::steady_clock::time_point mWriteHoldDeadline{};
     bool mServedAgedPiece = false;
     std::chrono::steady_clock::duration mBackgroundDelay{0};
+    std::chrono::steady_clock::duration mFlushDelay{0};
+    uint32_t mMaxFlushAttempts = kDefaultMaxFlushAttempts;
+    std::chrono::steady_clock::duration mFlushRetryDelay{std::chrono::milliseconds(5)};
 
-    std::deque<Piece> mReads;
-    std::deque<Piece> mWrites;
-    std::deque<Piece> mBackground;
+    std::list<Piece> mStage;
+    std::list<Piece> mReads;
+    std::list<Piece> mWrites;
+    std::list<Piece> mFlush;
+    std::list<Piece> mBackground;
+
+    std::list<Piece> mBlockedReads;
+    std::list<Piece> mBlockedWrites;
+    std::list<Piece> mBlockedFlushes;
+    std::list<Piece> mBlockedBackground;
+
     std::vector<std::thread> mWorkers;
     std::atomic<uint64_t> mInjectedQueuePushFailures{0};
 };

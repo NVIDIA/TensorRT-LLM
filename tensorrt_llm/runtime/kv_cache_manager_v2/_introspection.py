@@ -114,6 +114,41 @@ def hold_disk_write_pieces_for_testing(seconds: float) -> None:
     _cpp().hold_disk_write_pieces_for_testing(seconds)
 
 
+def disk_write_behind_pages_for_testing() -> int:
+    """Number of pages currently held in disk write-behind staging."""
+    return int(_cpp().disk_write_behind_pages_for_testing())
+
+
+def disk_write_behind_stats_for_testing(reset: bool = False) -> dict[str, int]:
+    """Return disk write-behind staging, buffer-pool, quota, and failure statistics."""
+    return {k: int(v) for k, v in _cpp().disk_write_behind_stats_for_testing(reset).items()}
+
+
+def disk_write_behind_process_capacity_bytes() -> int:
+    """Active process-wide disk write-behind staging cap in bytes (0 when unconfigured or disabled)."""
+    cpp_introspection = _cpp_introspection_module()
+    if cpp_introspection is None or not hasattr(
+        cpp_introspection, "disk_write_behind_process_capacity_bytes"
+    ):
+        return 0
+    return int(cpp_introspection.disk_write_behind_process_capacity_bytes())
+
+
+def set_disk_write_behind_for_testing(bytes_cap: int) -> None:
+    """Override the process-wide disk write-behind staging cap in bytes (0: off, resets process cap)."""
+    _cpp().set_disk_write_behind_for_testing(bytes_cap)
+
+
+def delay_disk_write_behind_flushes_for_testing(seconds: float) -> None:
+    """Delay write-behind flushes by ``seconds`` (0: no delay)."""
+    _cpp().delay_disk_write_behind_flushes_for_testing(seconds)
+
+
+def wait_for_disk_io_for_testing() -> None:
+    """Wait until the process-wide async disk I/O pool has no queued or running work."""
+    _cpp().wait_for_disk_io_for_testing()
+
+
 def create_test_padding_cold_page_codec(cold_page_bytes_by_layer: dict[int, int]) -> Any:
     """Create the private native padding codec used by cold-tier end-to-end tests."""
     return _cpp().create_test_padding_cold_page_codec(cold_page_bytes_by_layer)

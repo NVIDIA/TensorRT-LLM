@@ -104,7 +104,7 @@ struct DiskCacheTierConfig
     bool keepCopyAfterRestore = false;
 
     //! Also copy pages evicted GPU -> host to disk in the background, into free disk slots only and behind restores
-    //! and required writes. Requires numIoThreads > 0 and a host tier right above this disk tier.
+    //! and required writes. These copies bypass staging. Requires numIoThreads > 0 and a host tier above this tier.
     bool writeThrough = false;
 
     //! Share of this tier's slots, 0 to 1, that retained copies (from keepCopyAfterRestore or writeThrough) may hold
@@ -113,6 +113,13 @@ struct DiskCacheTierConfig
     //! released only for what evicting those pages cannot cover. 1 favors saving writes (write-bound deployments); a
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
+
+    //! Host memory, in bytes, for write-behind of required host -> disk eviction writes (0: off). A page write that
+    //! fits completes once copied into staging; background flushes write it to disk afterwards, and reads serve the
+    //! staged copy until the flush succeeds. Requires numIoThreads > 0. Process-wide physical cap: the first nonzero
+    //! value sets the process cap C, each positive instance is capped to min(writeBehindBytes, C), and zero-quota
+    //! instances strictly bypass staging.
+    size_t writeBehindBytes = 0;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {

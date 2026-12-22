@@ -757,6 +757,18 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
             configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
+            if (disk->writeBehindBytes > 0 && !asyncDiskIoEnabled())
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] disk tier %d: write_behind_bytes=%zu needs async disk I/O (num_io_threads > "
+                    "0); disabled",
+                    static_cast<int>(level.value()), disk->writeBehindBytes);
+            }
+            else if (disk->writeBehindBytes > 0)
+            {
+                TLLM_LOG_INFO("[kvCacheManagerV2] disk tier %d: write_behind_bytes=%zu process_cap_bytes=%zu",
+                    static_cast<int>(level.value()), disk->writeBehindBytes, diskWriteBehindProcessCapacityBytes());
+            }
         }
         else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&config.cacheTiers[level]))
         {
@@ -984,6 +996,17 @@ StorageManager::~StorageManager()
         // destroy() was skipped or abandoned: a consumer may still read drained ring slots and ring copies may still
         // be queued, so the ring and what they use are leaked with the rest of the teardown.
         _leakHostDropResources();
+    }
+}
+
+void StorageManager::discardUnusedDiskStaging()
+{
+    for (auto const& level : mLevels)
+    {
+        if (level.cacheTier == CacheTier::DISK && level.storage != nullptr)
+        {
+            static_cast<DiskCacheLevelStorage&>(*level.storage).discardUnusedStaging();
+        }
     }
 }
 
@@ -3210,9 +3233,16 @@ bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
         copy.write = std::monostate{};
         if (cacheTier(copy.level) == CacheTier::DISK)
         {
-            Address const address = slotAddress(copy.level, copy.pgIdx, copy.slot.slotId(), PoolIndex{0});
-            if (auto const* disk = std::get_if<DiskAddress>(&address);
-                disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+            bool anyDiskWriteFailed = false;
+            for (auto const& address : mLevels.at(copy.level).storage->slotAddress(copy.pgIdx, copy.slot.slotId()))
+            {
+                if (auto const* disk = std::get_if<DiskAddress>(&address);
+                    disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+                {
+                    anyDiskWriteFailed = true;
+                }
+            }
+            if (anyDiskWriteFailed)
             {
                 TLLM_LOG_WARNING(
                     "[kvCacheManagerV2] discarding a disk copy whose write failed; the page is written again");
