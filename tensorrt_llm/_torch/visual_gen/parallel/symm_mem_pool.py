@@ -132,7 +132,7 @@ torch's per-group workspace (``get_symm_mem_workspace``, used by
 on its own, with no fence and no size agreement across ranks. ``_torch/distributed/peer_buffers.py``
 maps fixed-size CUDA IPC or MNNVL memory for the tensor-parallel group of a ``Mapping``; it has no
 signal pad. ``cpp/tensorrt_llm/thop/asyncUlyssesOp.cpp`` keeps its own ring of three such blocks
-per group, with a pad barrier, for the life of the process.
+per group, with a pad barrier, until ``ulysses_a2a_async_release`` or process exit.
 """
 
 from collections.abc import Callable

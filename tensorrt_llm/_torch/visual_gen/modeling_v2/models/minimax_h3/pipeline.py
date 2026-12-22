@@ -915,6 +915,16 @@ class H3PipelineBase(BasePipeline):
             torch.cuda.synchronize(device)
         self._audio_decode_stream = None
         self._release_attention_runtimes()
+        pipeline_cfg = getattr(self, "pipeline_config", None)
+        vgm = getattr(pipeline_cfg, "visual_gen_mapping", None)
+        parallel_cfg = getattr(pipeline_cfg, "parallel", None)
+        if (
+            vgm is not None
+            and vgm.ulysses_size > 1
+            and parallel_cfg is not None
+            and parallel_cfg.async_ulysses
+        ):
+            torch.ops.trtllm.ulysses_a2a_async_release(vgm.ulysses_group.boxed())
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None
         if decoder is not None:
