@@ -119,7 +119,7 @@ void checkMxfp8Output(
 void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optional<at::Tensor> const& qScale,
     at::Tensor const& indices, at::Tensor const& lens, at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale,
     std::optional<at::Tensor> const& attnSinks, at::Tensor& output, std::optional<at::Tensor> const& outputScale,
-    std::optional<at::Tensor> const& positions, std::optional<at::Tensor> const& ropeCosSin)
+    std::optional<at::Tensor> const& positions, std::optional<at::Tensor> const& ropeCosSin, bool isSwa)
 {
     bool const qBf16 = q.scalar_type() == at::kBFloat16;
     TORCH_CHECK(q.is_cuda() && (qBf16 || q.scalar_type() == at::kFloat8_e4m3fn) && q.dim() == 3
@@ -211,6 +211,7 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
     params.indices = indices.data_ptr<int32_t>();
     params.indexStride = numTokens > 1 ? indices.stride(0) : 0;
     params.maxKeys = static_cast<int>(indices.size(1));
+    params.isSwa = isSwa;
     params.lens = lens.data_ptr<int32_t>();
     params.bmm1Scale = bmm1Scale.data_ptr<float>();
     params.bmm2Scale = bmm2Scale.data_ptr<float>();
@@ -385,7 +386,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "csa2_sparse_context(Tensor bank, Tensor q, Tensor? q_scale, Tensor indices, Tensor lens, "
         "Tensor bmm1_scale, Tensor bmm2_scale, Tensor? attn_sinks, Tensor(a!) output, Tensor(b!)? output_scale=None, "
-        "Tensor? positions=None, Tensor? rope_cos_sin=None) -> ()");
+        "Tensor? positions=None, Tensor? rope_cos_sin=None, bool is_swa=False) -> ()");
     m.def("csa2_sparse_context_supported() -> bool", &tensorrt_llm::torch_ext::csa2SparseContextSupported);
     m.def(
         "csa2_sparse_gen_fmha(Tensor bank, Tensor q, Tensor indices, Tensor lens, "

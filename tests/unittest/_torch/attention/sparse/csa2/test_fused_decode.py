@@ -1045,7 +1045,7 @@ def test_sm103_context_swa_ring() -> None:
 
     def run() -> None:
         args = (bank, q, None, idx, lens, bmm1, bmm2, sinks)
-        ctx(*args, data, scales, pos, cs)
+        ctx(*args, data, scales, pos, cs, is_swa=True)
         ctx(*args, mx, sf, pos, cs)
 
     def check() -> None:

@@ -2709,6 +2709,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 for start, floor in zip(replay_starts, self._csa2_pending_swa_floors)
             ]
             del self._csa2_pending_swa_floors
+        # A cold prefix clusters partial windows on a few CTAs under contiguous scheduling.
+        self.csa2_full_swa_window = (
+            self.num_contexts == 1 and int(starts[0]) - int(replay_starts[0]) >= _SWA_TILE - 1
+        )
         self.csa2_replay_signature = (
             None
             if replay is None

@@ -86,6 +86,11 @@ class Csa2SharedPlan:
     hist: torch.Tensor
     keep: torch.Tensor
 
+    @property
+    def has_full_swa_window(self) -> bool:
+        """A single request starts with a full window of staged history and the first query."""
+        return self.num_requests == 1 and self.hist.shape[1] == self.window - 1
+
 
 def _host_layout(segs, nreq: int, n: int, window: int, ratio: int) -> Dict[str, np.ndarray]:
     """The plan's host arrays (vectorised over requests)."""

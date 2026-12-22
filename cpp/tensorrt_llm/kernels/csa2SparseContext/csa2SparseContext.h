@@ -60,6 +60,7 @@ struct Csa2SparseContextParams
     int numTokens{0};             //!< Query tokens.
     OutputMode outputMode{OutputMode::kBf16};
     bool zeroOnEmpty{false};      //!< Write zeros when lens[t] <= 0 (decode); else clamp to [1, maxKeys] (context).
+    bool isSwa{false};            //!< Sliding-window indices. The kernel still checks overlap before reuse.
     bool enablePdl{false};        //!< Launch SM103 engine with programmatic dependent launch.
     int highBatchMinTokens{1536}; //!< Token threshold to switch SM103 decode half-ring from 10w to 12w.
 

@@ -361,7 +361,7 @@ void launchSm103(
         if constexpr (kOutputMode == OutputMode::kFp8Block128 && !kZeroOnEmpty)
         {
             constexpr int kMinRingTokens = 3072;
-            if (p.maxKeys == detail::kBlockKeys && p.numTokens >= kMinRingTokens)
+            if (p.isSwa && p.maxKeys == detail::kBlockKeys && p.numTokens >= kMinRingTokens)
             {
                 launchSm103Variant<&csa2Sm103Swa2EpiKernel<kOutputMode, false, true>>(grid, 512,
                     sm103Detail::kSmemBytesSwaStat, stream, p.enablePdl, device, ctxId, tmapBank, tmapQ, tmapTile, kp);
