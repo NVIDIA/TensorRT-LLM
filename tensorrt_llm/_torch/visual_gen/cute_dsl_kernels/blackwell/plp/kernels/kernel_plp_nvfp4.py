@@ -2429,7 +2429,7 @@ class BlackwellPlpAttentionForward:
                     Int32(storage.sK.data_ptr().toint()),
                     Int32(storage.sOnes.data_ptr().toint()),
                 )
-            self.issue_stage(
+            self.issue_mma(
                 0,
                 (
                     qk_tiled_mma,
@@ -2526,7 +2526,7 @@ class BlackwellPlpAttentionForward:
                     Int32(storage.sK.data_ptr().toint()),
                     Int32(storage.sOnes.data_ptr().toint()),
                 )
-            self.issue_stage(
+            self.issue_mma(
                 1,
                 (
                     qk_tiled_mma,
@@ -2982,7 +2982,7 @@ class BlackwellPlpAttentionForward:
         return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
 
     @cute.jit
-    def issue_stage(
+    def issue_mma(
         self,
         stage: int,
         mma_args: Tuple,
