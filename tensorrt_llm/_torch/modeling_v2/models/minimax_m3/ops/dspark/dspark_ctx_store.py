@@ -152,6 +152,55 @@ def ctx_store_supported(draft_model, kv_buf) -> bool:
     )
 
 
+def _folds_k_norm_weight(k: torch.Tensor, w: torch.Tensor, num_layers: int, hd: int) -> bool:
+    """Whether the store kernel runs the k_norm weight multiply (`fold_k_norm_weight` and the operands it takes)."""
+    return (
+        _fold_w[0]
+        and k.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and w.is_contiguous()
+        and w.numel() == num_layers * hd
+        and w.device == k.device
+    )
+
+
+def ctx_kv_project(
+    draft_model, projected: torch.Tensor
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """The store's work that reads neither the accepted counts nor the cache: precompute_context_kv's fused K / V GEMM
+    and k_norm (then the k_norm weight multiply unless the store kernel folds it).
+
+    Returns (kv_flat [N, L * 2 * NKV * HD], k [N, L, NKV, HD]); k is None for N = 0. Row-wise in `projected`: each
+    output row depends on its own input row only.
+    """
+    if draft_model._fused_kv_weight is None:
+        draft_model._build_fused_kv_buffers()
+    weight = draft_model._fused_kv_weight
+    # precompute_context_kv's GEMM, unchanged.
+    if getattr(draft_model, "_input_ln_eps", None) is not None:
+        ph = projected.float()
+        ph = ph * torch.rsqrt(ph.pow(2).mean(-1, keepdim=True) + draft_model._input_ln_eps)
+        projected = ph.to(weight.dtype)
+    elif projected.dtype != weight.dtype:
+        projected = projected.to(weight.dtype)
+    kv_flat = F.linear(projected, weight, draft_model._fused_kv_bias)
+    n = kv_flat.shape[0]
+    if n == 0:
+        return kv_flat, None
+    num_layers, nkv, hd = (
+        draft_model._num_attn_layers,
+        draft_model._num_kv_heads,
+        draft_model._head_dim,
+    )
+    # precompute_context_kv's k_norm, unchanged: contiguous K, F.rms_norm, the stacked weight multiply.
+    k = kv_flat.view(n, num_layers, 2, nkv, hd)[:, :, 0].contiguous()
+    k = F.rms_norm(k, (hd,), eps=draft_model._k_norm_eps)
+    w = draft_model._k_norm_stacked
+    if not _folds_k_norm_weight(k, w, num_layers, hd):
+        k = k * w.view(1, num_layers, 1, hd)
+    return kv_flat, k
+
+
 def fused_ctx_store(
     draft_model,
     projected: torch.Tensor,
@@ -165,13 +214,16 @@ def fused_ctx_store(
     *,
     capacity_counts: Optional[torch.Tensor] = None,
     max_col: Optional[int] = None,
+    kv: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
 ) -> bool:
     """Store the context K / V of ``projected`` (fc + hidden_norm'd rows, request-major, ``tokens_per_request`` rows
     each) into the paged draft cache; returns False (nothing written) when the stock path must run instead.
 
     ``request_rows`` / ``num_accepted`` are per request, ``positions`` / ``cols`` per row. With ``cols`` None the kernel
     derives each row's column from its position as the stock path does: clamped to the request's pages on a bound pool
-    (``capacity_counts``: pages per block-table row, int64) or to ``max_col`` on the private arena."""
+    (`capacity_counts`: pages per block-table row, int64) or to `max_col` on the private arena. `kv`: what
+    `ctx_kv_project(draft_model, projected)` returned for this same `projected` (e.g. computed on another stream that
+    has been joined); the GEMM and k_norm are then skipped."""
     if not ctx_store_supported(draft_model, kv_buf):
         return False
     if cols is None and (
@@ -193,17 +245,7 @@ def fused_ctx_store(
     if cache is None:
         return False
     cache_arg, ptr_list, cache_stride_layer = cache
-    if draft_model._fused_kv_weight is None:
-        draft_model._build_fused_kv_buffers()
-    weight = draft_model._fused_kv_weight
-    # precompute_context_kv's GEMM, unchanged.
-    if getattr(draft_model, "_input_ln_eps", None) is not None:
-        ph = projected.float()
-        ph = ph * torch.rsqrt(ph.pow(2).mean(-1, keepdim=True) + draft_model._input_ln_eps)
-        projected = ph.to(weight.dtype)
-    elif projected.dtype != weight.dtype:
-        projected = projected.to(weight.dtype)
-    kv_flat = F.linear(projected, weight, draft_model._fused_kv_bias)
+    kv_flat, k = ctx_kv_project(draft_model, projected) if kv is None else kv
     n = kv_flat.shape[0]
     if n == 0:
         return True
@@ -212,20 +254,8 @@ def fused_ctx_store(
         draft_model._num_kv_heads,
         draft_model._head_dim,
     )
-    # precompute_context_kv's k_norm, unchanged: contiguous K, F.rms_norm, the stacked weight multiply.
-    k = kv_flat.view(n, num_layers, 2, nkv, hd)[:, :, 0].contiguous()
-    k = F.rms_norm(k, (hd,), eps=draft_model._k_norm_eps)
     w = draft_model._k_norm_stacked
-    fold = (
-        _fold_w[0]
-        and k.dtype == torch.bfloat16
-        and w.dtype == torch.bfloat16
-        and w.is_contiguous()
-        and w.numel() == num_layers * hd
-        and w.device == k.device
-    )
-    if not fold:
-        k = k * w.view(1, num_layers, 1, hd)
+    fold = _folds_k_norm_weight(k, w, num_layers, hd)
     first = kv_buf if isinstance(kv_buf, torch.Tensor) else kv_buf[0]
     cos_sin = draft_model._get_cos_sin_cache()
     positions = positions.contiguous()

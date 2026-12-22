@@ -402,10 +402,8 @@ class ScheduledEncoderExecutor:
         Returns:
             The request id the executor answers under.
         """
-        request_id = self._request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([request_id], result_wait_queue)
-        return request_id
+        waiter = None if result_wait_queue is None else (self._response_channel, result_wait_queue)
+        return self._request_queue.enqueue_request(request, waiter=waiter)
 
     @overload
     def await_responses(
@@ -707,8 +705,13 @@ class ScheduledEncoderExecutor:
         ):
             raise ValueError(_MULTIMODAL_INPUT_ERROR)
         check_prompt_capacity(request.num_input_tokens, min(self.max_seq_len, self.max_num_tokens))
-        if mm_data and any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
-            validate_multimodal_output_lengths(mm_data)
+        if mm_data:
+            if self._completion.accepts_multimodal_inputs:
+                validate_mm = getattr(self._runner, "validate_multimodal_request_data", None)
+                if validate_mm is not None:
+                    validate_mm(mm_data)
+            if any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
+                validate_multimodal_output_lengths(mm_data)
         rows, tokens = prompt_cost(item)
         if rows > self.max_batch_size or tokens > self.max_num_tokens:
             raise ValueError(

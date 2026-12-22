@@ -115,7 +115,7 @@ Default selection (`AUTO`)
        │     (candidates below are skipped when not divisible)
        │
        ├─ NVLINK_TWO_SIDED     needs MNNVL
-       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NCCL Device API and GIN between LSA teams
+       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NVLink P2P between EP ranks on one host (AUTO only; else ALLGATHER), NCCL Device API and GIN between LSA teams
        ├─ DEEPEP               needs BF16 activations
        ├─ DEEPEPLOWLATENCY     needs BF16 activations, top_k <= 16
        │
@@ -123,6 +123,8 @@ Default selection (`AUTO`)
 ```
 
 NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as `NCCL EP disabled: ...`. A communicator initialization or capability-query error aborts AUTO selection; set `TRTLLM_FORCE_COMM_METHOD` to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.
+
+In `AUTO` mode, NCCL EP also requires NVLink P2P between every pair of EP ranks sharing an NCCL host key (`NCCL_HOSTID` from the process environment if set, else hostname plus kernel boot ID). When any colocated pair lacks NVLink P2P, or when NVML fails or cannot see a colocated peer's GPU (for example across containers that share a hostname and boot ID but isolate GPUs), `AUTO` logs `NCCL EP disabled for AUTO selection: ...` at INFO and selects `ALLGATHER` directly without falling through to DeepEP. A collective error during this check aborts `AUTO` selection. Setting `TRTLLM_FORCE_COMM_METHOD=NCCL_EP` skips the colocated NVLink P2P check.
 
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 
@@ -207,7 +209,15 @@ moe_config:
 
 The *Backend Capability Matrix* and *Quantization Support* tables: [`MOE_DEVELOPER_GUIDE.md`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md).
 
-For DeepSeek-V4 and DeepSeek-V4.1 on `MEGAMOE_CUTEDSL`, `moe_config.megamoe_fuse_shared_expert: true` (prototype) runs the model's single FP8 block-scale shared expert inside the MegaMoE kernel instead of as a separate MLP. It applies on SM100 / SM103 under attention DP with `moe_tensor_parallel_size` 1, to the target, one-model MTP and draft MoE layers together: either all of them fuse or none does. Otherwise the shared expert stays separate, and on `MEGAMOE_CUTEDSL` a warning names the reason.
+The built-in `MEGAMOE_CUTEDSL` backend and DeepSeek-V4.1 Modeling V2 on SM103 use BF16 combine by default. Set `moe_config.use_low_precision_moe_combine: true` for 16 FP4 values per BF16 scale (`16e2m1xbf16`). The output stays BF16. Measure accuracy and throughput before deployment.
+`MEGAMOE_COMBINE_FORMAT` overrides this choice. Set `bf16`, `32e4m3xe8m0` or `16e2m1xbf16` on all EP ranks. SM107 uGPU layouts `expert_half` and `n_split` keep BF16 and reject explicit quantized formats. On SM107, Modeling V2 uses BF16 for Kimi K3 DEP16 and GLM-5.2 high-throughput generation buckets.
+
+Speculative MegaMoE drafts always use BF16. Quantized targets need separate symmetric buffers even with identical expert layouts. Blackwell allocates each layout at 256, 1024 and 4096 tokens below the per-rank cap, plus the cap itself.
+On eight GB300 GPUs, the DeepSeek-V4.1 Flash 1017 DSpark-3 draft used 571.22 MiB per GPU at an 8192-token cap. Its different top-k already required separate buffers with a BF16 target.
+
+On DeepSeek-V4 and DeepSeek-V4.1, `moe_config.megamoe_fuse_shared_expert: true` (prototype) requests fusion of the single FP8 block-scale shared expert. Fusion requires BF16 combine, SM100 or SM103, attention DP and `moe_tensor_parallel_size` 1. Layers with quantized combine run the shared expert separately.
+On DeepSeek-V4.1 Modeling V2 SM103, quantized combine requires one shared expert with hidden and intermediate widths divisible by 128.
+To restore BF16, set `MEGAMOE_COMBINE_FORMAT=bf16` on every EP rank. Fusion requires both the hidden width and twice the intermediate width to be divisible by 512. Otherwise, also set `moe_config.megamoe_fuse_shared_expert: false`.
 
 ##### How to pin an implementation with `tactic`? (prototype)
 
@@ -436,7 +446,8 @@ Communication
 > - Coverage: B300 at `world_size` 4/8; GB300 and Vera Rubin NVL72 at 4/8/16/32, within one NVLink domain. All five models cover NVFP4 and W4A8_MXFP4_MXFP8.
 > - `MEGAMOE_*` requires `num_slots % moe_ep_size == 0` (`num_slots == num_experts` without EPLB).
 > - For MiniMax M3.1 Flash W4A8 attention-DP prefill at 16/32 GPUs, NVLINK_TWO_SIDED was faster than NVLINK_ONE_SIDED on GB300 and Rubin.
-> - The sweeps use balanced routing and request `--use_low_precision_moe_combine`. Real routing imbalance can change latency and backend rankings.
+> - The balanced sweeps requested `--use_low_precision_moe_combine`. MegaMoE CuTeDSL still used BF16 at that revision.
+>   Reruns with that flag, including the example below, now use FP4 where supported. Real routing imbalance can change backend rankings.
 > - The decision tree is a fit to those sweeps, and may not be optimal for a specific workload. Meanwhile, results can become outdated as kernels and autotuning change. To push performance further, test the options yourself with `bench_moe`, as described in *Tuning a Specific Workload*.
 
 ### Hints for Making the Choice

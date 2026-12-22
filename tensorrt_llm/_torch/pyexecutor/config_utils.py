@@ -184,12 +184,6 @@ def dspark_layer_window_size(use_swa: bool, swa_window: int,
     return (swa_window - 1, swa_window - 1)
 
 
-def is_hybrid_linear(config):
-    return is_nemotron_hybrid(config) or is_qwen3_hybrid(config) or \
-        is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config) or \
-        is_nemotron_shortcut(config) or is_lara_mini(config)
-
-
 def is_nemotron_shortcut(config):
     model_type = getattr(config, "model_type", None)
     return model_type in (NemotronShortcutConfig.model_type,
@@ -482,11 +476,6 @@ def is_decode_only(
     """
     return (sparse_attention_config is not None and
             sparse_attention_config.get_kv_cache_offload_config() is not None)
-
-
-def is_lara_mini(config: transformers.PretrainedConfig) -> bool:
-    architectures = getattr(config, "architectures", None)
-    return bool(architectures) and architectures[0] == "LaraMiniForCausalLM"
 
 
 def is_qwen3_next(config):

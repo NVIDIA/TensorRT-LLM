@@ -49,7 +49,6 @@ DEFAULT_FMHA_LIBS = (
     "gqa_split_kv",
     "gqa_segmented",
     "gqa_decode",
-    "flashinfer_trtllm_gen",
     *FMHA_LIB_GROUPS["fallback"],
 )
 
@@ -80,6 +79,10 @@ def fmha_lib(name: str) -> Callable[[type[_FmhaT]], type[_FmhaT]]:
 
 
 def _get_fmha_lib_class(name: str) -> FmhaCls:
+    if name == "flashinfer_trtllm_gen":
+        raise ValueError(
+            "FMHA library 'flashinfer_trtllm_gen' was removed; its layers now run on 'trtllm_gen'."
+        )
     try:
         return FMHA_LIBS[name]
     except KeyError:
@@ -135,6 +138,11 @@ def _resolve_fmha_lib_classes(
     entries = []
     for sign, name in env_entries:
         for member in FMHA_LIB_GROUPS.get(name, (name,)):
+            if member == "flashinfer_trtllm_gen":
+                raise ValueError(
+                    "FMHA library 'flashinfer_trtllm_gen' was removed from TLLM_FMHA_LIBS; "
+                    "its layers now run on 'trtllm_gen'."
+                )
             if member not in FMHA_LIBS:
                 raise ValueError(f"Unknown FMHA library {member!r} in TLLM_FMHA_LIBS.")
             entries.append((sign, FMHA_LIBS[member]))

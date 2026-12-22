@@ -48,6 +48,7 @@ void UserBufferBindings::initBindings(nb::module_& m)
         nb::call_guard<nb::gil_scoped_release>());
     m.def("ub_get", &tub::ub_get, nb::call_guard<nb::gil_scoped_release>());
     m.def("ub_supported", &tub::ub_supported, nb::call_guard<nb::gil_scoped_release>());
+    m.def("ub_mc_supported", &tub::ub_mc_supported, nb::call_guard<nb::gil_scoped_release>());
 
     m.def("initialize_userbuffers_manager", &tub::initialize_userbuffers_manager,
         nb::call_guard<nb::gil_scoped_release>());
