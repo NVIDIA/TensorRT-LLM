@@ -1849,11 +1849,12 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
     assert signaled17 == [True]
 
     # 18) tp_allgather_host() routes TorchDist votes over a CPU-only Gloo/host ProcessGroup so
-    #     status exchanges never invoke CUDA/NCCL after a poisoned CUDA context (B1).
-    import pickle
+    #     status exchanges never invoke CUDA/NCCL after a poisoned CUDA context (B1), and
+    #     preserves tuples, bytes (IPC handles), bools, ints, strs, None without pickle.
+    import json
 
     from tensorrt_llm._torch.distributed.communicator import TorchDist
-    from tensorrt_llm._torch.distributed.peer_buffers import tp_allgather_host
+    from tensorrt_llm._torch.distributed.peer_buffers import _encode_host_obj, tp_allgather_host
 
     gloo_calls: list[object] = []
     fake_pg = SimpleNamespace(size=lambda: 2)
@@ -1864,7 +1865,9 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
     fake_td.tp_allgather = lambda _obj: (_ for _ in ()).throw(
         AssertionError("TorchDist.tp_allgather (NCCL/CUDA) must not be called by tp_allgather_host")
     )
-    peer_bytes = pickle.dumps(True, protocol=pickle.HIGHEST_PROTOCOL)
+    local_vote = (True, None, b"\x00\x01\xfe\xff" * 16, "ipc", 4096, False)
+    peer_vote = (True, "peer_note", b"\xaa\xbb\xcc\xdd" * 16, "ipc", 4096, True)
+    peer_bytes = json.dumps(_encode_host_obj(peer_vote), separators=(",", ":")).encode("utf-8")
 
     def _fake_all_gather(out, tensor, group=None):
         gloo_calls.append((tensor.dtype, group))
@@ -1884,7 +1887,7 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
             side_effect=RuntimeError("CUDA context poisoned"),
         ),
     ):
-        assert tp_allgather_host(fake_td, False) == [False, True]
+        assert tp_allgather_host(fake_td, local_vote) == [local_vote, peer_vote]
     assert len(gloo_calls) == 2 and all(g is fake_pg for _, g in gloo_calls)
 
     # 19) MnnvlMemory.open_mnnvl_memory preflight & address-reservation rollback (B2 + M2):
@@ -1992,6 +1995,118 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
     with mock.patch.object(mnnvl_mod, "TpMnnvlMemory", _FailCollMnnvl):
         with pytest.raises(mnnvl_mod.MnnvlCollectiveError, match="collective lost"):
             PeerBuffers._create_mnnvl(m_ok, 4096)
+
+    # Raw TimeoutError from _checkpoint_allgather at BOTH handle-exchange checkpoints inside
+    # _create_and_map_handles ("handle export" and "POSIX file descriptor import readiness")
+    # must surface as MnnvlCollectiveError (preserving TimeoutError as __cause__) so
+    # PeerBuffers._create_mnnvl never re-enters unbounded comm.allgather() against a dead peer.
+    for fail_op in ("handle export", "POSIX file descriptor import readiness"):
+        create_mnnvl_ag_calls: list[object] = []
+        in_open = [False]
+
+        class _TimeoutHandleComm:
+            def Get_rank(self):
+                return 0
+
+            def Get_size(self):
+                return 2
+
+            def allgather(self, v):
+                if in_open[0]:
+                    return [v, (1, 4096, None)]
+                create_mnnvl_ag_calls.append(v)
+                raise AssertionError(
+                    f"PeerBuffers._create_mnnvl must not call comm.allgather after {fail_op} timeout"
+                )
+
+        tmo_comm = _TimeoutHandleComm()
+
+        posix_prop = SimpleNamespace(
+            requestedHandleTypes=mnnvl_mod.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+            location=SimpleNamespace(),
+        )
+
+        class _TimeoutHandleMnnvl(mnnvl_mod.MnnvlMemory):
+            @classmethod
+            def get_comm(cls, _m):
+                return tmo_comm
+
+            @classmethod
+            def get_allocation_granularity(cls, _dev):
+                return 4096
+
+            @classmethod
+            def _address_window_fits(cls, _sz, _cs):
+                return True
+
+            def __init__(self, mapping, size):
+                in_open[0] = True
+                try:
+                    self.ptr, self.rank_stride = type(self).open_mnnvl_memory(mapping, size)
+                finally:
+                    in_open[0] = False
+
+        _TimeoutHandleMnnvl.current_start_address = 0x10000
+        _TimeoutHandleMnnvl.current_rank_stride = 0x4000
+        _TimeoutHandleMnnvl.current_mem_offset = 0
+        _TimeoutHandleMnnvl.current_address_comm_size = 2
+
+        def _checkpoint_timeout(_comm, val, *, operation):
+            if operation == "address reservation":
+                return [None, None]
+            if operation == "handle export":
+                assert val["error"] is None, f"unexpected local handle export error: {val}"
+            if operation == fail_op:
+                raise TimeoutError(f"timed out at {fail_op}")
+            if operation == "handle export":
+                return [val, {"error": None, "handle": 99, "is_fabric": False, "pid": 1234}]
+            raise AssertionError(f"unexpected checkpoint op {operation}")
+
+        prev_dev_id2 = mnnvl_mod.MnnvlMemory.dev_id
+        try:
+            mnnvl_mod.MnnvlMemory.dev_id = 0
+            with (
+                mock.patch.object(mnnvl_mod, "TpMnnvlMemory", _TimeoutHandleMnnvl),
+                mock.patch.object(mnnvl_mod.MnnvlMemory, "initialize", return_value=None),
+                mock.patch.object(
+                    mnnvl_mod.MnnvlMemory, "get_allocation_prop", return_value=posix_prop
+                ),
+                mock.patch.object(
+                    mnnvl_mod.cuda,
+                    "cuCtxGetDevice",
+                    return_value=(mnnvl_mod.cuda.CUresult.CUDA_SUCCESS, 0),
+                ),
+                mock.patch.object(
+                    mnnvl_mod.cuda,
+                    "cuMemCreate",
+                    return_value=(mnnvl_mod.cuda.CUresult.CUDA_SUCCESS, 0xCAFE),
+                ),
+                mock.patch.object(
+                    mnnvl_mod.cuda,
+                    "cuMemExportToShareableHandle",
+                    return_value=(mnnvl_mod.cuda.CUresult.CUDA_SUCCESS, 77),
+                ),
+                mock.patch.object(
+                    mnnvl_mod.cuda,
+                    "cuMemRelease",
+                    return_value=(mnnvl_mod.cuda.CUresult.CUDA_SUCCESS,),
+                ),
+                mock.patch.object(mnnvl_mod.os, "close", return_value=None),
+                mock.patch.object(
+                    mnnvl_mod.ctypes,
+                    "CDLL",
+                    return_value=SimpleNamespace(syscall=lambda *_a: 88),
+                ),
+                mock.patch.object(
+                    mnnvl_mod, "_checkpoint_allgather", side_effect=_checkpoint_timeout
+                ),
+            ):
+                with pytest.raises(mnnvl_mod.MnnvlCollectiveError, match=fail_op) as exc_info:
+                    PeerBuffers._create_mnnvl(m_mnnvl, 4096)
+                assert isinstance(exc_info.value.__cause__, TimeoutError)
+                assert create_mnnvl_ag_calls == []
+        finally:
+            mnnvl_mod.MnnvlMemory.dev_id = prev_dev_id2
 
     # 20) Startup preflight & sizing hooks (B4) + SM110/generation-role gate (m1) + alignment (m4):
     cfg_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)

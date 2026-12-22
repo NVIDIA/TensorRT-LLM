@@ -22,8 +22,9 @@ NVLS multicast object, a rack-wide NVSwitch resource).
 
 from __future__ import annotations
 
+import base64
 import enum
-import pickle
+import json
 import socket
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -35,6 +36,37 @@ from tensorrt_llm.mapping import Mapping
 
 _RETAINED_OWNERS: list[object] = []
 _RETAINED_FAILED_IPC = _RETAINED_OWNERS
+
+
+def _encode_host_obj(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, bytes):
+        return {"__type__": "bytes", "v": base64.b64encode(obj).decode("ascii")}
+    if isinstance(obj, tuple):
+        return {"__type__": "tuple", "v": [_encode_host_obj(x) for x in obj]}
+    if isinstance(obj, list):
+        return [_encode_host_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        if "__type__" in obj:
+            return {"__type__": "dict", "v": [[k, _encode_host_obj(v)] for k, v in obj.items()]}
+        return {k: _encode_host_obj(v) for k, v in obj.items()}
+    raise TypeError(f"tp_allgather_host does not support type {type(obj).__name__}")
+
+
+def _decode_host_obj(obj: Any) -> Any:
+    if isinstance(obj, list):
+        return [_decode_host_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        tag = obj.get("__type__")
+        if tag == "bytes":
+            return base64.b64decode(obj["v"].encode("ascii"))
+        if tag == "tuple":
+            return tuple(_decode_host_obj(x) for x in obj["v"])
+        if tag == "dict":
+            return {k: _decode_host_obj(v) for k, v in obj["v"]}
+        return {k: _decode_host_obj(v) for k, v in obj.items()}
+    return obj
 
 
 def tp_allgather_host(dist: Any, obj: Any) -> list[Any]:
@@ -53,7 +85,7 @@ def tp_allgather_host(dist: Any, obj: Any) -> list[Any]:
             import torch.distributed as tdist
 
             world_size = int(pg.size())
-            payload = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+            payload = json.dumps(_encode_host_obj(obj), separators=(",", ":")).encode("utf-8")
             len_tensor = torch.tensor([len(payload)], dtype=torch.int64, device="cpu")
             len_rows = [torch.empty_like(len_tensor) for _ in range(world_size)]
             tdist.all_gather(len_rows, len_tensor, group=pg)
@@ -67,7 +99,7 @@ def tp_allgather_host(dist: Any, obj: Any) -> list[Any]:
             recv_bufs = [torch.empty_like(send_buf) for _ in range(world_size)]
             tdist.all_gather(recv_bufs, send_buf, group=pg)
             return [
-                pickle.loads(bytes(buf[:length].tolist()))
+                _decode_host_obj(json.loads(bytes(buf[:length].tolist()).decode("utf-8")))
                 for buf, length in zip(recv_bufs, lengths)
             ]
     return list(dist.tp_allgather(obj))

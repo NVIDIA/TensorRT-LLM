@@ -372,18 +372,6 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                             raise RuntimeError(
                                 "All RPC worker tasks exited before setup_engine response arrived"
                             )
-                    elif worker_futures and len(active_workers) < len(
-                            worker_futures):
-                        # A worker exited cleanly during setup without delivering a response
-                        # (e.g. rank 0 exited after a lost setup_engine error response while a
-                        # follower remains blocked): wait briefly for a reply, then fail.
-                        now = time.monotonic()
-                        if exited_without_reply_since is None:
-                            exited_without_reply_since = now
-                        elif now - exited_without_reply_since >= 2.0:
-                            raise RuntimeError(
-                                "An RPC worker task exited prematurely before setup_engine completed"
-                            )
                     watch = [setup_future, *active_workers]
                     concurrent.futures.wait(
                         watch,
@@ -481,10 +469,17 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             if not is_timeout:
                 self._shutdown_event.clear()
             else:
-                self._shutdown_timed_out = True
                 logger.warning(
-                    f"Collective RPC shutdown timed out ({exc}); keeping "
-                    "shutdown gate closed to prevent overlapping retries")
+                    f"Collective RPC shutdown timed out ({exc}); aborting or "
+                    "abandoning worker resources to prevent overlapping retries"
+                )
+                self._abort_or_abandon_resources(
+                    reason="Collective RPC shutdown timed out",
+                    warning=(
+                        "Externally owned MPI session timed out during "
+                        "collective RPC shutdown and cannot be reused safely; "
+                        "terminate the pool to reclaim resources."),
+                )
             raise
 
         # Stop the response loop only after cleanup and commit are acknowledged.
@@ -583,20 +578,14 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         self.rpc_client.close()
 
-    def _shutdown_failed_setup(self) -> None:
-        """Abort or mark unusable a worker group whose setup_engine() failed.
-
-        After failed setup, followers may have exited without entering the
-        shutdown loop while rank zero may still be wedged in an engine
-        collective. Skip shutdown/commit RPCs completely and terminate owned
-        sessions via shutdown_abort, or mark an externally owned pool unusable
-        so its owner terminates rather than reusing it.
-        """
-        self._shutdown_event.set()
-        logger_debug(
-            "Shutting down GenerationExecutorRpcProxy after failed setup",
-            color="yellow",
-        )
+    def _abort_or_abandon_resources(
+        self,
+        *,
+        reason: str,
+        warning: str,
+        log_setup_error: bool = False,
+    ) -> None:
+        """Stop the local proxy loop and abort owned or abandon external MPI sessions."""
         if getattr(self, "main_loop", None) and getattr(
                 self, "main_loop_task_obj", None):
             try:
@@ -612,14 +601,17 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         mpi_session = getattr(self, "mpi_session", None)
         if mpi_session is not None:
             if getattr(self, "_owns_mpi_session", False):
-                setup_error = getattr(self, "_setup_error", None)
-                if setup_error is not None:
-                    from tensorrt_llm._startup_errors import log_startup_error
+                if log_setup_error:
+                    setup_error = getattr(self, "_setup_error", None)
+                    if setup_error is not None:
+                        from tensorrt_llm._startup_errors import \
+                            log_startup_error
 
-                    log_startup_error(setup_error, "LLM initialization failed")
+                        log_startup_error(setup_error,
+                                          "LLM initialization failed")
                 shutdown_abort = getattr(mpi_session, "shutdown_abort", None)
                 if callable(shutdown_abort):
-                    shutdown_abort(reason="RPC worker setup_engine failed")
+                    shutdown_abort(reason=reason)
                 else:
                     mpi_session.shutdown(wait=False)
             else:
@@ -627,10 +619,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                                              None)
                 if callable(release_exit_joins):
                     release_exit_joins()
-                logger.warning(
-                    "Externally owned MPI session failed during RPC setup_engine "
-                    "and cannot be reused safely; terminate the pool to reclaim resources."
-                )
+                logger.warning(warning)
             self.mpi_session = None
 
         rpc_client = getattr(self, "rpc_client", None)
@@ -640,6 +629,29 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             except Exception as e:
                 logger_debug(f"Suppressed RPC client close error: {e}",
                              color="yellow")
+
+    def _shutdown_failed_setup(self) -> None:
+        """Abort or mark unusable a worker group whose setup_engine() failed.
+
+        After failed setup, followers may have exited without entering the
+        shutdown loop while rank zero may still be wedged in an engine
+        collective. Skip shutdown/commit RPCs completely and terminate owned
+        sessions via shutdown_abort, or mark an externally owned pool unusable
+        so its owner terminates rather than reusing it.
+        """
+        self._shutdown_event.set()
+        logger_debug(
+            "Shutting down GenerationExecutorRpcProxy after failed setup",
+            color="yellow",
+        )
+        self._abort_or_abandon_resources(
+            reason="RPC worker setup_engine failed",
+            warning=
+            ("Externally owned MPI session failed during RPC setup_engine "
+             "and cannot be reused safely; terminate the pool to reclaim resources."
+             ),
+            log_setup_error=True,
+        )
 
     def __enter__(self):
         return self

@@ -97,51 +97,14 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
     def setup_engine(self) -> bool:
         # Force all the ranks to wait here, and start creating the executor simultaneously.
         # Only call barrier if we have multiple ranks to avoid hanging in single-process tests
-        setup_comm = None
         if mpi_comm().Get_size() > 1:
             mpi_comm().barrier()
-            dup = getattr(mpi_comm(), "Dup", None)
-            if callable(dup):
-                setup_comm = dup()
 
-        local_error: Optional[BaseException] = None
-        collective = False
         try:
             collective = super().setup_engine()
-        except BaseException as exc:
-            local_error = exc
-
-        # Confirm post-engine rank-local setup (e.g. LoRA init) across every rank over the
-        # dedicated setup_comm before rank 0 advertises readiness. Only join when
-        # create_py_executor() succeeded locally (self.engine is not None); earlier failures
-        # propagate immediately without risking a collective hang.
-        if setup_comm is not None and getattr(self, "engine", None) is not None:
-            local_failure = (
-                None if local_error is None else
-                f"rank {mpi_rank()}: {type(local_error).__name__}: {local_error}"
-            )
-            try:
-                peer_statuses = setup_comm.allgather(
-                    (collective, local_failure))
-            finally:
-                try:
-                    setup_comm.Free()
-                except Exception:
-                    pass
-            failures = [err for _, err in peer_statuses if err is not None]
-            if failures:
-                self._setup_failed = True
-                self._collective_shutdown = False
-                self._rpc_collective_shutdown = False
-                self._quarantine_failed_setup_engine()
-                if local_error is not None:
-                    raise local_error
-                raise RuntimeError("RPC worker post-engine setup failed: " +
-                                   "; ".join(failures))
-            collective = any(flag for flag, _ in peer_statuses)
-        elif local_error is not None:
+        except BaseException:
             self._rpc_collective_shutdown = False
-            raise local_error
+            raise
         self._rpc_collective_shutdown = collective
         return collective
 
