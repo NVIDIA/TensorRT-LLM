@@ -3837,6 +3837,45 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
             ValidationError,
             match="disk_protected_copy_fraction requires disk_cache_size"):
         KvCacheConfig(disk_protected_copy_fraction=0.5)
+
+    assert default.disk_write_behind_mib == 0
+    config = KvCacheConfig(**disk,
+                           disk_io_threads=4,
+                           host_cache_size=0,
+                           disk_write_behind_mib=64)
+    assert config.disk_write_behind_mib == 64
+    KvCacheConfig(**disk,
+                  disk_io_threads=4,
+                  host_cache_size=1 << 20,
+                  disk_write_behind_mib=1 << 20)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=-1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=(1 << 20) + 1)
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires disk_io_threads"):
+        KvCacheConfig(**disk, host_cache_size=0, disk_write_behind_mib=64)
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires an explicit"):
+        KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=64)
+    with pytest.raises(ValidationError,
+                       match="disk_write_behind_mib requires disk_cache_size"):
+        KvCacheConfig(disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=64)
+    with pytest.raises(ValidationError,
+                       match="requires use_kv_cache_manager_v2"):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=64,
+                      use_kv_cache_manager_v2=False)
     # Without retained copies it only warns: there is nothing for it to limit.
     KvCacheConfig(**disk, disk_protected_copy_fraction=0.5)
 
@@ -3879,6 +3918,29 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                                 str(tmp_path),
                                 protected_copy_fraction=fraction).validate()
     DiskCacheTierConfig(2048, str(tmp_path), num_io_threads=256).validate()
+    assert tier.write_behind_bytes == 0
+    wb_tier = DiskCacheTierConfig(2048,
+                                  str(tmp_path),
+                                  num_io_threads=4,
+                                  write_behind_bytes=64 << 20)
+    wb_tier.validate()
+    assert wb_tier.write_behind_bytes == 64 << 20
+    with pytest.raises(ValueError,
+                       match="writeBehindBytes requires numIoThreads"):
+        DiskCacheTierConfig(2048, str(tmp_path),
+                            write_behind_bytes=64 << 20).validate()
+    with pytest.raises(ValueError,
+                       match="writeBehindBytes must be between 0 and"):
+        DiskCacheTierConfig(2048,
+                            str(tmp_path),
+                            num_io_threads=4,
+                            write_behind_bytes=-1).validate()
+    with pytest.raises(ValueError,
+                       match="writeBehindBytes must be between 0 and"):
+        DiskCacheTierConfig(2048,
+                            str(tmp_path),
+                            num_io_threads=4,
+                            write_behind_bytes=(1 << 40) + 1).validate()
 
 
 @pytest.mark.cpu_only

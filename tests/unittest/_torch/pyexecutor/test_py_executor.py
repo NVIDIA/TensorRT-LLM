@@ -1812,6 +1812,43 @@ def test_a_batch_whose_sampling_failed_has_no_nonfinite_logits() -> None:
     assert executor._failed_request_ids(batch) == set()
 
 
+def test_update_requests_raises_corrupted_error_when_disk_kv_cache_poisoned(
+    monkeypatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError
+
+    req = _sequence(0)
+    state = SampleState(requests=[req])
+    executor, _ = _nonfinite_logits_executor([req])
+    executor.sampler = Mock(update_requests=Mock())
+    executor._accumulate_spec_dec_stats = Mock()
+    executor._handle_errors = Mock()
+
+    # Without a disk tier, _update_requests skips poison checks completely.
+    executor._check_kv_cache_disk_poison = False
+    poison_mock = Mock(return_value="copyDiskToHost: async disk read failed")
+    monkeypatch.setattr(py_executor_mod, "poison_reason", poison_mock)
+    executor._update_requests(state)
+    poison_mock.assert_not_called()
+    executor._handle_errors.assert_not_called()
+
+    # With a disk tier enabled and poison latched, _update_requests aborts with CorruptedError
+    # before _send_kv_async / response emission, without calling _handle_errors (no collective deadlock).
+    executor._check_kv_cache_disk_poison = True
+    with pytest.raises(CorruptedError, match="async disk read failed"):
+        executor._update_requests(state)
+    executor._handle_errors.assert_not_called()
+
+    # Even if sampler.update_requests raises another error after poison is latched, CorruptedError wins.
+    executor.sampler = Mock(
+        update_requests=Mock(side_effect=RuntimeError("sampler saw bad logits"))
+    )
+    with pytest.raises(CorruptedError, match="async disk read failed"):
+        executor._update_requests(state)
+    executor._handle_errors.assert_not_called()
+
+
 # Memory profiling gathers every response; serving does not.
 @pytest.mark.parametrize("gather_all_responses", [False, True])
 def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather(

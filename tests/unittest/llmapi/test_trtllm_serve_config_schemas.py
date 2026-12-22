@@ -1933,6 +1933,62 @@ _GIB = 1 << 30
             {"disagg_gen_prealloc_tokens": 96, "use_kv_cache_manager_v2": False},
             False,
         ),
+        ("kv_cache_config", {"disk_write_behind_mib": 0}, True),
+        ("kv_cache_config", {"disk_write_behind_mib": -1}, False),
+        ("kv_cache_config", {"disk_write_behind_mib": (1 << 20) + 1}, False),
+        (
+            "kv_cache_config",
+            {
+                "disk_cache_size": 1 << 30,
+                "disk_cache_path": str(_REPO_ROOT),
+                "disk_io_threads": 4,
+                "host_cache_size": 0,
+                "disk_write_behind_mib": 64,
+            },
+            True,
+        ),
+        (
+            "kv_cache_config",
+            {
+                "disk_cache_size": 1 << 30,
+                "disk_cache_path": str(_REPO_ROOT),
+                "disk_io_threads": 4,
+                "host_cache_size": 0,
+                "disk_write_behind_mib": 64,
+                "use_kv_cache_manager_v2": False,
+            },
+            False,
+        ),
+        (
+            "kv_cache_config",
+            {
+                "disk_cache_size": 1 << 30,
+                "disk_cache_path": str(_REPO_ROOT),
+                "disk_io_threads": 0,
+                "host_cache_size": 0,
+                "disk_write_behind_mib": 64,
+            },
+            False,
+        ),
+        (
+            "kv_cache_config",
+            {
+                "disk_cache_size": 1 << 30,
+                "disk_cache_path": str(_REPO_ROOT),
+                "disk_io_threads": 4,
+                "disk_write_behind_mib": 64,
+            },
+            False,
+        ),
+        (
+            "kv_cache_config",
+            {
+                "disk_io_threads": 4,
+                "host_cache_size": 0,
+                "disk_write_behind_mib": 64,
+            },
+            False,
+        ),
         # BlockReuseConfig
         (
             "kv_cache_config",

@@ -234,3 +234,120 @@ class TestSyncHostTierQuota:
         # ...on the global MIN (the most-constrained rank sets the fleet value).
         assert synced_quotas[0] == min(local_quotas)
         assert synced_quotas[0] == local_quotas[0]
+
+
+class TestDiskWriteBehindHostBudget:
+    """Bidirectional T9 host-memory budget coordination between write-behind and auto host sizing."""
+
+    def test_uncommitted_write_behind_counts_once_and_excludes_resident_and_inactive(
+        self, monkeypatch
+    ):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        # Active positive process cap 4 GiB with 1 GiB already resident -> 3 GiB uncommitted.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 2, 1 * GiB))
+        assert kv2._uncommitted_disk_write_behind_bytes() == 3 * GiB
+
+        # Fully resident staging pool -> 0 uncommitted (already reflected in OS mem_available).
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 4 * GiB))
+        assert kv2._uncommitted_disk_write_behind_bytes() == 0
+
+        # No active positive instances after teardown -> 0 uncommitted even though cap stays sticky.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 0, 0))
+        assert kv2._uncommitted_disk_write_behind_bytes() == 0
+
+    def test_positive_after_auto_host_checks_existing_uncommitted_and_multi_rank(self, monkeypatch):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        class _FakeMapping:
+            world_size = 1
+
+        class _DummyManager:
+            pass
+
+        dummy_auto = _DummyManager()
+        monkeypatch.setattr(kv2, "live_slab_bytes", lambda: 2 * GiB)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _mapping: kv2.HostMemoryLimits(
+                local_ranks=2, mem_available=float(40 * GiB), memlock_limit=float("inf")
+            ),
+        )
+
+        # Register an existing live auto-host manager with 12 GiB quota (2 GiB resident -> 10 GiB uncommitted).
+        kv2._register_live_host_tier_quota(dummy_auto, 12 * GiB)
+        try:
+            assert kv2._uncommitted_live_host_tier_bytes() == 10 * GiB
+
+            # When resizing an existing manager (Q1=10 GiB) alongside another live manager (Q2=12 GiB),
+            # mem_available + Q1 - uncommitted_total must equal true_free - Q2 regardless of which
+            # manager owns the resident slabs R.
+            dummy_expanding = _DummyManager()
+            kv2._register_live_host_tier_quota(dummy_expanding, 10 * GiB)
+            try:
+                true_free = 100 * GiB
+                for r_expanding, r_other in ((10 * GiB, 0), (0, 12 * GiB), (3 * GiB, 4 * GiB)):
+                    resident = r_expanding + r_other
+                    monkeypatch.setattr(kv2, "live_slab_bytes", lambda r=resident: r)
+                    os_mem_available = true_free - resident
+                    effective = (
+                        os_mem_available + 10 * GiB - kv2._uncommitted_live_host_tier_bytes()
+                    )
+                    assert effective == true_free - 12 * GiB
+            finally:
+                kv2._unregister_live_host_tier_quota(dummy_expanding)
+            monkeypatch.setattr(kv2, "live_slab_bytes", lambda: 2 * GiB)
+
+            # 2 local ranks x (10 GiB existing + 8 GiB new host + 4 GiB write-behind) = 44 GiB > 40 GiB -> reject.
+            with pytest.raises(ValueError, match="exceeds available host memory"):
+                kv2._check_disk_write_behind_host_budget(4 * GiB, 8 * GiB, 0, _FakeMapping())
+
+            # 2 local ranks x (10 GiB existing + 4 GiB new host + 4 GiB write-behind) = 36 GiB <= 40 GiB -> ok.
+            assert (
+                kv2._check_disk_write_behind_host_budget(4 * GiB, 4 * GiB, 0, _FakeMapping())
+                == 4 * GiB
+            )
+        finally:
+            kv2._unregister_live_host_tier_quota(dummy_auto)
+
+        # Once the auto manager shuts down, the full 40 GiB is available again.
+        assert kv2._uncommitted_live_host_tier_bytes() == 0
+        assert (
+            kv2._check_disk_write_behind_host_budget(4 * GiB, 8 * GiB, 0, _FakeMapping()) == 4 * GiB
+        )
+
+    def test_positive_conflict_uses_locked_process_cap_and_integrated_charges_gpu(
+        self, monkeypatch
+    ):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        class _FakeMapping:
+            world_size = 1
+
+        # Existing process cap locked at 4 GiB (1 GiB resident). Requesting 16 GiB must check against
+        # locked 4 GiB (3 GiB uncommitted), not 16 GiB or 20 GiB.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 1 * GiB))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _mapping: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(10 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        assert (
+            kv2._check_disk_write_behind_host_budget(16 * GiB, 6 * GiB, 0, _FakeMapping())
+            == 4 * GiB
+        )
+
+        # On integrated GPUs, gpu_quota shares the same physical pool and must be charged too.
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            kv2._check_disk_write_behind_host_budget(
+                16 * GiB,
+                6 * GiB,
+                0,
+                _FakeMapping(),
+                gpu_quota=2 * GiB,
+                shares_device_memory=True,
+            )
