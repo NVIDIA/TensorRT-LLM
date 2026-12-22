@@ -372,9 +372,9 @@ protected:
         {
             GTEST_SKIP() << "no GPU";
         }
-        if (cuDeviceGetAttribute(&posixFd, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED, 0)
-                != CUDA_SUCCESS
-            || posixFd == 0)
+        ASSERT_EQ(cuDeviceGetAttribute(&posixFd, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED, 0),
+            CUDA_SUCCESS);
+        if (posixFd == 0)
         {
             GTEST_SKIP() << "this device cannot export POSIX_FD handles";
         }

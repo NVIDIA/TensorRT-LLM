@@ -953,17 +953,27 @@ void DirectPeerCopy::runWorker()
     std::vector<MappedRegion> retired;
     while (true)
     {
-        // An exception, for example std::bad_alloc from a log, stops only this pass. A request to exit stays set, so
-        // the next pass exits.
+        // An exception, for example std::bad_alloc from a log, stops only this pass. Each pass checks the request to
+        // exit before it allocates, so a request to exit stops the worker on the next pass.
         try
         {
             std::optional<ImportJob> job;
-            WorkerExit exit = WorkerExit::kRun;
             {
                 std::unique_lock<std::mutex> lock(mWorkerMutex);
                 mWorkerCv.wait_for(lock, kWorkerPeriod,
                     [this] { return mWorkerExit != WorkerExit::kRun || !mJobs.empty() || !mRetired.empty(); });
-                exit = mWorkerExit;
+                if (mWorkerExit == WorkerExit::kKeepMappings)
+                {
+                    return;
+                }
+                if (mWorkerExit == WorkerExit::kUnmapAll)
+                {
+                    // stop() proved the copy streams empty after the last write was enqueued.
+                    std::for_each(retired.begin(), retired.end(), unmap);
+                    std::for_each(mRetired.begin(), mRetired.end(), unmap);
+                    mRetired.clear();
+                    return;
+                }
                 retired.insert(retired.end(), mRetired.begin(), mRetired.end());
                 mRetired.clear();
                 if (!mJobs.empty())
@@ -971,16 +981,6 @@ void DirectPeerCopy::runWorker()
                     job = std::move(mJobs.front());
                     mJobs.pop_front();
                 }
-            }
-            if (exit == WorkerExit::kKeepMappings)
-            {
-                return;
-            }
-            if (exit == WorkerExit::kUnmapAll)
-            {
-                // stop() proved the copy streams empty after the last write was enqueued.
-                std::for_each(retired.begin(), retired.end(), unmap);
-                return;
             }
             if (!retired.empty())
             {
