@@ -381,7 +381,12 @@ mx_peer_start() {
         echo "ERROR: the job has no node besides $SLURMD_NODENAME for the ModelExpress peer step"
         return 1
     fi
-    mkdir -p "$logDir" "$MX_E2E_PEER_DIR"
+    mkdir -p "$logDir"
+    # A requeued job runs this script again in the same workspace. The spool of the earlier run
+    # goes first. The harness then reads no state of the earlier agent, and the new agent starts
+    # none of its requests.
+    rm -rf -- "$MX_E2E_PEER_DIR"
+    mkdir -p "$MX_E2E_PEER_DIR"
     rm -f "$logDir/peer_srun.pid"
     if [ -n "${ARTIFACTORY_NETRC:-}" ] && [ -f "$ARTIFACTORY_NETRC" ]; then
         mxPeerNetrc="$ARTIFACTORY_NETRC.peer"

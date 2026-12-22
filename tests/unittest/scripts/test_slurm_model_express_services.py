@@ -424,6 +424,22 @@ def test_peer_step_that_ignores_the_shutdown_file_is_stopped(launch, tmp_path: P
         assert not _is_running(pid), f"the {name} step outlived the job"
 
 
+def test_peer_start_clears_the_spool_of_an_earlier_run(launch, tmp_path: Path) -> None:
+    """A requeued job runs the launch script again in the same workspace."""
+    spool = tmp_path / "workspace" / "mx_peer_spool"
+    (spool / "requests").mkdir(parents=True)
+    (spool / "requests" / "donor-0123abcd.json").write_text("{}\n", encoding="utf-8")
+    for name in ("agent.json", "agent.heartbeat", "agent.exit", "peer_step.exit", "shutdown"):
+        (spool / name).write_text("stale\n", encoding="utf-8")
+
+    result = launch(_TWO_NODE_LAUNCH, **_two_node_environment(tmp_path))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (spool / "requests" / "donor-0123abcd.json").exists()
+    assert not (spool / "agent.json").exists()
+    assert (spool / "peer_step.exit").read_text().strip() == "0"
+
+
 def test_peer_start_without_another_node_fails_the_job(launch, tmp_path: Path) -> None:
     result = launch(_TWO_NODE_LAUNCH, **_two_node_environment(tmp_path, FAKE_NODES="nodea"))
 
