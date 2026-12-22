@@ -274,6 +274,7 @@ class _ContextDemotionPass:
         self.busy: Counter[int | None] = Counter()
         self.starters: set[int] = set()
         self.expired: set[int] = set()
+        self.checked_headroom = False
 
     @staticmethod
     def domain(req: LlmRequest) -> int | None:
@@ -287,10 +288,13 @@ class _ContextDemotionPass:
         # A final chunk already has its pages. Its unused budget can start
         # another prefill, unless a different holder still needs to grow.
         rid = req.py_request_id
-        if chunked and rid in self.starters:
-            self.busy[self.domain(req)] += 1
-        elif not chunked and rid in self.holders:
-            self.busy[self.holders[rid]] -= 1
+        if chunked:
+            if rid in self.starters:
+                self.busy[self.domain(req)] += 1
+            # Include same-pass growth in a later starter's capacity check.
+            self.holders[rid] = self.domain(req)
+        elif rid in self.holders:
+            self.busy[self.holders.pop(rid)] -= 1
 
 
 class KVCacheV2Scheduler(RequestScheduler):
@@ -2117,7 +2121,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ):
                     uncount(req)
                     continue
-                if demotion and demotion.waits(req):
+                if (
+                    demotion
+                    and demotion.waits(req)
+                    and not self._can_share_prefill(demotion, req, requests_list, pending_ctx_index)
+                ):
                     demoted_ids.add(req.py_request_id)
                     uncount(req)
                     continue
@@ -2220,7 +2228,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                                 break
                         ctx_requests.insert(insert_at, req)
                         continue
-                    if demotion:
+                    if demotion and self._ctx_demote_max_iters:
                         demotion.admitted(req, chunking_flag)
                         if req.py_request_id in demotion.starters and self._demote_expired(
                             req.py_request_id
@@ -2434,6 +2442,36 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_demote_released.intersection_update(owners)
         if self._ctx_prompt_records is not None:
             self._ctx_prompt_records.prune_proofs(owners.keys())
+
+    def _can_share_prefill(
+        self,
+        demotion: _ContextDemotionPass,
+        req: LlmRequest,
+        requests: RequestList,
+        positions: dict[int, int],
+    ) -> bool:
+        """Try the first competing long CTX once per pass, in queue order."""
+        # A local capacity sample cannot decide admission for lockstep ranks.
+        if (
+            demotion.checked_headroom
+            or not self.recover_lost_kv_per_rank
+            or self.cross_kv_cache_manager is not None
+            or self._guarantees_completion
+        ):
+            return False
+        demotion.checked_headroom = True
+        growing = [requests[positions[rid]] for rid in demotion.holders]
+        growing.append(req)
+        if not all(r.is_context_only_request for r in growing):
+            return False
+        if not self.kv_cache_manager.can_fit_context_prompts(growing):
+            return False
+        draft = self.draft_kv_cache_manager
+        return (
+            draft is None
+            or draft is self.kv_cache_manager
+            or draft.can_fit_context_prompts(growing)
+        )
 
     def _defer_long_context(
         self, pending_ctx: RequestList, defer_remote_tail_context=False, exclusive_remote_mode=None

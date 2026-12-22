@@ -7569,6 +7569,82 @@ class TestLongContextDemotionExact:
         assert ids(out.context_requests) == [2, 0]
         assert long.context_chunk_size == 768
 
+    @pytest.mark.parametrize(
+        "room,lockstep,expected",
+        [
+            ((130, 4), False, [0, 1]),
+            ((129, 4), False, [0]),
+            ((130, 3), False, [0]),
+            ((130, 4), True, [0]),
+        ],
+    )
+    def test_bounded_demotion_checks_every_pool_before_cobatching(self, room, lockstep, expected):
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import _introspection
+
+        cap = ContextChunkCapConfig(max_tokens_per_request=512, min_waiting_requests=2)
+        sched, mgr = self._make(
+            exact=False,
+            context_demote_max_iters=4,
+            context_chunk_cap=cap,
+            recover_lost_kv_per_rank=not lockstep,
+        )
+        mgr.any_remote_level_failed = False
+        mgr.num_locality_domains = 1
+        mgr.kv_cache_manager_py_config.max_util_for_resume = 0.875
+        mgr._kv_alloc_extra_tokens = 1
+        mgr._get_storage_statistics.return_value = [
+            # Reserve one eighth of each pool above the resume watermark.
+            SimpleNamespace(available=room[0] + 32, total=256),
+            SimpleNamespace(available=room[1] + 2, total=16),
+        ]
+        mgr.can_fit_context_prompts.side_effect = KVCacheManagerV2.can_fit_context_prompts.__get__(
+            mgr
+        )
+        mgr._context_only_completion_end.side_effect = (
+            KVCacheManagerV2._context_only_completion_end.__get__(mgr)
+        )
+        holder = self._req(0, 3584, 4096, prompt_len=4096)
+        holder.context_current_position = 512
+        holder.is_first_context_chunk = False
+        waiting = self._req(1, 4096, 4096)
+        for req in (holder, waiting):
+            req.is_context_only_request = True
+            req.max_new_tokens = 1
+
+        def slots(manager, batch, tokens_per_block):
+            assert [d.capacity for d in batch.kv_caches] == [4097, 4097, 0, 0]
+            assert all(d.history_length == 0 for d in batch.kv_caches)
+            return [
+                sum(
+                    (d.capacity + tokens_per_block - 1) // tokens_per_block for d in batch.kv_caches
+                ),
+                len(batch.kv_caches),
+            ]
+
+        with patch.object(_introspection, "compute_slots_for_batch", side_effect=slots):
+            out = sched.schedule_request([holder, waiting], set())
+        assert ids(out.context_requests) == expected
+        assert mgr._get_storage_statistics.call_count == int(not lockstep)
+
+    def test_bounded_demotion_counts_same_pass_starter_and_checks_draft_once(self):
+        cap = ContextChunkCapConfig(max_tokens_per_request=256, min_waiting_requests=2)
+        draft = make_kv_cache_manager()
+        sched, mgr = self._make(
+            exact=False,
+            context_demote_max_iters=4,
+            context_chunk_cap=cap,
+            draft_kv_cache_manager=draft,
+        )
+        mgr.can_fit_context_prompts.return_value = True
+        draft.can_fit_context_prompts.return_value = False
+        reqs = [self._req(i, 4096, 4096) for i in range(3)]
+        for req in reqs:
+            req.is_context_only_request = True
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.context_requests) == [0]
+        mgr.can_fit_context_prompts.assert_called_once_with(reqs[:2])
+        draft.can_fit_context_prompts.assert_called_once_with(reqs[:2])
+
     @pytest.mark.parametrize("remaining", [256, 2048])
     def test_cap_limits_new_long_prefills_until_holder_finishes(self, remaining):
         cap = ContextChunkCapConfig(max_tokens_per_request=512, min_waiting_requests=2)

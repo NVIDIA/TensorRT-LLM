@@ -10321,6 +10321,42 @@ class KVCacheManagerV2(BaseResourceManager):
                 needed += max(0, req_limit - kv_cache.num_blocks)
         return needed
 
+    def can_fit_context_prompts(self, requests: list[LlmRequest]) -> bool:
+        """Check live GPU headroom for concurrent context-only prefills.
+
+        Charge each whole prompt again, even the resident part. Zero history
+        assumes neither a prefix hit nor sliding-window reclamation. The native
+        layout sums lifecycles sharing a pool and counts one live recurrent
+        state per sequence. A zero-length descriptor covers its pending snapshot.
+        This is an admission hint only. Normal prepare and resize still apply.
+        """
+        if self.num_locality_domains != 1 or self.kv_connector_manager is not None:
+            return False
+        descs = [
+            KVCacheDesc(
+                capacity=max(
+                    self._context_only_completion_end(req, req.prompt_len),
+                    req.prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens,
+                ),
+                history_length=0,
+            )
+            for req in requests
+        ]
+        descs.extend(KVCacheDesc(capacity=0, history_length=0) for _ in requests)
+        required = _introspection.compute_slots_for_batch(
+            self.impl, BatchDesc(kv_caches=descs), self.tokens_per_block
+        )
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        resume_util = self.kv_cache_manager_py_config.max_util_for_resume
+        return (
+            bool(required)
+            and len(required) == len(stats)
+            and all(
+                need <= pool.available - (pool.total - math.floor(pool.total * resume_util))
+                for need, pool in zip(required, stats, strict=True)
+            )
+        )
+
     def _completion_blocks_fit(self, blocks: int) -> bool:
         """Whether every full-attention pool can still allocate `blocks` ledger blocks.
 
