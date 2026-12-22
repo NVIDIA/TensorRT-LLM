@@ -91,7 +91,7 @@ def _prefill(
     return output.squeeze(0).unflatten(0, (tokens, steps))[:, -1]
 
 
-@dataclass(frozen=True)
+@dataclass
 class GdpStep:
     contexts: int
     ctx_tokens: int
@@ -102,6 +102,9 @@ class GdpStep:
     bounds: torch.Tensor | None
     long_bounds: torch.Tensor | None
     intermediate_rows: torch.Tensor | None
+    ctx_longest: int = 0
+    ctx_cu_cpu: torch.Tensor | None = None
+    ctx_slots_cpu: Sequence[int] | torch.Tensor | None = None
 
 
 def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
@@ -113,6 +116,17 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
     decodes = slots.shape[0] - contexts
     width = generation_width(n_rows - ctx_tokens, decodes)
     intermediate_indices = getattr(md.kv_cache_manager, "intermediate_state_indices", None)
+    ctx_longest = 0
+    ctx_cu_cpu = None
+    ctx_slots_cpu: Sequence[int] | torch.Tensor | None = None
+    if contexts:
+        ctx_lens_cpu = md.seq_lens[:contexts]
+        ctx_longest = int(ctx_lens_cpu.max())
+        ctx_cu_cpu = torch.zeros(contexts + 1, dtype=torch.int32)
+        torch.cumsum(ctx_lens_cpu.to(dtype=torch.int32), 0, out=ctx_cu_cpu[1:])
+        meta_slots_cpu = getattr(meta, "state_indices_cpu", None)
+        if meta_slots_cpu is not None:
+            ctx_slots_cpu = meta_slots_cpu[:contexts]
     return GdpStep(
         contexts,
         ctx_tokens,
@@ -125,6 +139,9 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
         intermediate_indices[:decodes]
         if decodes and width > 1 and intermediate_indices is not None
         else None,
+        ctx_longest,
+        ctx_cu_cpu,
+        ctx_slots_cpu,
     )
 
 
@@ -200,7 +217,8 @@ def gdp_mixer(
         md,
         cache,
         contexts,
-        step=None,
+        step=step,
+        contexts_only=True,
         out_buf=ctx_buf,
         conv_ring=conv_ring,
         return_ring_seeded=True,
@@ -225,6 +243,7 @@ def _recurrent_rows(
     num_rows: int,
     *,
     step: GdpStep | None = None,
+    contexts_only: bool = False,
     out_buf: torch.Tensor | None = None,
     conv_ring: torch.Tensor | None = None,
     return_ring_seeded: bool = False,
@@ -238,19 +257,21 @@ def _recurrent_rows(
     if step is not None:
         contexts = step.contexts
         ctx_tokens = step.ctx_tokens
-        slots = step.slots
-        decodes = step.decodes
-        tokens_per_decode = step.width
+        slots = step.slots[:contexts] if contexts_only else step.slots
+        decodes = 0 if contexts_only else step.decodes
+        tokens_per_decode = 1 if contexts_only else step.width
         resumed = step.resumed
         offsets = step.bounds
         long_bounds = step.long_bounds
-        intermediate_rows = step.intermediate_rows
+        intermediate_rows = None if contexts_only else step.intermediate_rows
     else:
         contexts = md.num_contexts
         ctx_tokens = md.num_ctx_tokens if contexts else 0
         slots = meta.state_indices[:num_rows]
-        decodes = slots.shape[0] - contexts
-        tokens_per_decode = generation_width(projection.shape[0] - ctx_tokens, decodes)
+        decodes = 0 if contexts_only else (slots.shape[0] - contexts)
+        tokens_per_decode = (
+            1 if contexts_only else generation_width(projection.shape[0] - ctx_tokens, decodes)
+        )
         resumed = meta.has_initial_states[:contexts] if contexts else None
         offsets = meta.query_start_loc[: contexts + 1] if contexts else None
         long_bounds = meta.query_start_loc_long[: contexts + 1] if contexts else None
@@ -262,13 +283,18 @@ def _recurrent_rows(
         )
     ring_seeded = False
     convolved = None
+    longest = 0
+    cu_cpu: torch.Tensor | None = None
     if contexts:
-        cu_cpu_conv = getattr(meta, "query_start_loc_cpu", None)
-        longest_conv = (
-            int(torch.diff(cu_cpu_conv[: contexts + 1]).max().item())
-            if cu_cpu_conv is not None and contexts > 0
-            else ctx_tokens
-        )
+        if step is not None and step.ctx_longest > 0:
+            longest = step.ctx_longest
+            cu_cpu = None if batch_invariant else step.ctx_cu_cpu
+        else:
+            ctx_lens_cpu = md.seq_lens[:contexts]
+            longest = int(ctx_lens_cpu.max())
+            if not batch_invariant:
+                cu_cpu = torch.zeros(contexts + 1, dtype=torch.int32)
+                torch.cumsum(ctx_lens_cpu.to(dtype=torch.int32), 0, out=cu_cpu[1:])
         conv_scratch = getattr(md, "_gdp_conv_scratch", None)
         if (
             conv_scratch is None
@@ -290,7 +316,7 @@ def _recurrent_rows(
             slots[:contexts],
             resumed,
             convolved,
-            longest_conv,
+            longest,
             conv_ring=conv_ring,
         ):
             ring_seeded = conv_ring is not None
@@ -344,17 +370,6 @@ def _recurrent_rows(
         vc = vc.reshape(-1, m, h, dv)
         kc = kc.reshape(-1, m, h, dk)
         qc = qc.reshape(-1, h, dk)
-        ctx_cache = getattr(md, "_gdp_ctx_cu_cache", None)
-        if ctx_cache is not None and ctx_cache[0] == contexts and ctx_cache[1] == ctx_tokens:
-            longest, cu_cpu = ctx_cache[2], ctx_cache[3]
-        else:
-            ctx_lens_cpu = md.seq_lens[:contexts]
-            longest = int(ctx_lens_cpu.max())
-            cu_cpu = None
-            if not batch_invariant:
-                cu_cpu = torch.zeros(contexts + 1, dtype=torch.int32)
-                torch.cumsum(ctx_lens_cpu.to(dtype=torch.int32), 0, out=cu_cpu[1:])
-            md._gdp_ctx_cu_cache = (contexts, ctx_tokens, longest, cu_cpu)
         pool, pool_slots = cache.temporal, slots[:contexts]
         gathered_fp32 = False
         slots_cpu: Sequence[int] | torch.Tensor | None = None
@@ -380,16 +395,16 @@ def _recurrent_rows(
             slots_cpu = range(contexts)
             gathered_fp32 = True
         else:
-            meta_slots_cpu = getattr(meta, "state_indices_cpu", None)
-            if meta_slots_cpu is not None:
-                slots_cpu = meta_slots_cpu[:contexts]
+            if step is not None and step.ctx_slots_cpu is not None:
+                slots_cpu = step.ctx_slots_cpu
             else:
-                ctx_slots_cache = getattr(md, "_gdp_ctx_slots_cpu_cache", None)
-                if ctx_slots_cache is not None and ctx_slots_cache[0] == contexts:
-                    slots_cpu = ctx_slots_cache[1]
-                elif not torch.cuda.is_current_stream_capturing():
+                meta_slots_cpu = getattr(meta, "state_indices_cpu", None)
+                if meta_slots_cpu is not None:
+                    slots_cpu = meta_slots_cpu[:contexts]
+                elif not pool_slots.is_cuda or not torch.cuda.is_current_stream_capturing():
                     slots_cpu = pool_slots.tolist()
-                    md._gdp_ctx_slots_cpu_cache = (contexts, slots_cpu)
+                if step is not None and slots_cpu is not None:
+                    step.ctx_slots_cpu = slots_cpu
         context = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], pool)
         prefilled = None
         if not batch_invariant and supports_chunked_prefill(*context, longest):

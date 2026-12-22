@@ -145,7 +145,12 @@ def projection_parts(
             return []
         # The mixed export stores unquantized draft experts one tensor per expert.
         ((key, windows),) = sources.items()
-        if allow_draft_quant and _nvfp4_draft_experts() and shape[-1] % 64 == 0:
+        if (
+            allow_draft_quant
+            and name.startswith("mtp_")
+            and _nvfp4_draft_experts()
+            and shape[-1] % 64 == 0
+        ):
             return [Projection(name, key, "NVFP4", shape, windows, quantize_from_bf16=True)]
         return [Projection(name, key, "BF16", shape, windows)]
 

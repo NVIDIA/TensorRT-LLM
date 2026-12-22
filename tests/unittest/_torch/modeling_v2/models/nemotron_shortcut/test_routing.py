@@ -1615,6 +1615,11 @@ def test_fp16_gdp_state_requires_linear_mtp_replay(monkeypatch: pytest.MonkeyPat
     for cap in (archs.SM_90, archs.SM_107):
         with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
             _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec, capability=cap)
+    cutoff_spec = MTPDecodingConfig(
+        max_draft_len=2, acceptance_rate_window_size=16, acceptance_rate_threshold=0.5
+    )
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=cutoff_spec)
     monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "0")
     with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
         _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec)

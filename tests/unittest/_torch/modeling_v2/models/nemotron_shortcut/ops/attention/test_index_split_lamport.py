@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_split_lamport import (
+    SENTINEL,
     SLOTS,
     SelectionLamport,
     build_selection_lamport,
@@ -86,6 +87,46 @@ def test_selection_lamport_allgather_cells_reference(cell) -> None:
     else:
         for j in range(world * rows):
             assert torch.equal(ref[int(dst_rows[j])], expected_cat[j])
+
+
+@pytest.mark.cpu_only
+def test_selection_lamport_is_valid_rejections() -> None:
+    """Verify is_valid rejects duplicate destinations, out-of-range rows, strides, and SENTINEL."""
+    world, rows, width = 2, 2, 8
+    lam = SelectionLamport(
+        rank=0,
+        world=world,
+        max_words=world * rows * width,
+        buffers=None,  # type: ignore[arg-type]
+        state=torch.zeros(4, dtype=torch.int32),
+        args=torch.zeros(8, dtype=torch.int64),
+        use_pdl=False,
+    )
+    src = torch.arange(rows * width, dtype=torch.int32).view(rows, width)
+    out = torch.empty((world * rows, width), dtype=torch.int32)
+
+    with pytest.raises(AssertionError, match="duplicate destinations"):
+        selection_lamport_allgather_op.is_valid(
+            src, lam, dst_rows=torch.tensor([0, 0, 2, 3], dtype=torch.int32), out=out
+        )
+    for bad_dst in ([-1, 1, 2, 3], [0, 1, 2, 4]):
+        with pytest.raises(AssertionError, match=r"\[0, world \* rows\)"):
+            selection_lamport_allgather_op.is_valid(
+                src, lam, dst_rows=torch.tensor(bad_dst, dtype=torch.int32), out=out
+            )
+    strided_dst = torch.tensor([0, 9, 1, 9, 2, 9, 3, 9], dtype=torch.int32)[::2]
+    with pytest.raises(AssertionError):
+        selection_lamport_allgather_op.is_valid(src, lam, dst_rows=strided_dst, out=out)
+    with pytest.raises(AssertionError):
+        selection_lamport_allgather_op.is_valid(src.t(), lam, out=out)
+    with pytest.raises(AssertionError):
+        selection_lamport_allgather_op.is_valid(
+            src, lam, out=torch.empty((world * rows, width * 2), dtype=torch.int32)[:, ::2]
+        )
+    bad_src = src.clone()
+    bad_src[0, 0] = SENTINEL
+    with pytest.raises(AssertionError, match="SENTINEL"):
+        selection_lamport_allgather_op.is_valid(bad_src, lam, out=out)
 
 
 @pytest.mark.cpu_only

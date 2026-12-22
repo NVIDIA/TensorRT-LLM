@@ -65,14 +65,13 @@ class IndexTopkRowsFp16(OpWrapper):
         topk = indices.shape[1]
         for row, length in enumerate(lengths.tolist()):
             start = 0 if row_starts is None else int(row_starts[row].item())
-            positions = torch.arange(start, length, device=logits.device)
-            if positions.numel() <= topk:
-                selected = positions
+            count = max(0, length - start)
+            if count <= topk:
+                selected = torch.arange(count, device=logits.device)
             else:
-                local = (
+                selected = (
                     logits[row, start:length].float().argsort(descending=True, stable=True)[:topk]
                 )
-                selected = local + start
                 if sorting == "ascending":
                     selected = selected.sort().values
             result[row, : selected.numel()] = selected.int()
@@ -92,7 +91,11 @@ class IndexTopkRowsFp16(OpWrapper):
         assert lengths.dtype == torch.int32 and lengths.is_contiguous()
         assert indices.dtype == torch.int32 and indices.is_contiguous()
         assert indices.shape[0] == logits.shape[0] == lengths.numel()
-        assert indices.shape[1] % 4 == 0 and indices.shape[1] <= logits.shape[1]
+        assert (
+            indices.shape[1] >= 8
+            and indices.shape[1] % 4 == 0
+            and indices.shape[1] <= logits.shape[1]
+        )
         if row_starts is not None:
             assert (
                 row_starts.dtype == torch.int32

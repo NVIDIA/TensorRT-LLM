@@ -89,7 +89,7 @@ def grouped_experts_reference(
             local_e = int(ids_cpu[tok][slot]) - base
             if 0 <= local_e < num_local:
                 h = (x_row @ up[local_e].float().T).to(x.dtype)
-                h = (clamped_relu2(h, clamp).float() * scores[tok, slot].float()).to(x.dtype)
+                h = (soft_clamped_relu2(h, clamp).float() * scores[tok, slot].float()).to(x.dtype)
                 y = (h.float() @ down[local_e].float().T).to(x.dtype)
                 out[tok] += y[0].float()
     return out

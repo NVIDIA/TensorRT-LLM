@@ -73,6 +73,37 @@ def test_unquantized_mtp_experts_use_per_expert_tp_windows():
         check_expert_bank_formats({"mtp_experts_up": [up_bf16], "mtp_experts_down": [down_fp4]})
 
 
+@pytest.mark.cpu_only
+def test_excluded_trunk_experts_stay_bf16_while_mtp_draft_experts_quantize(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    trunk_prefix = "model.language_model.layers.0.mixer.experts"
+    mtp_prefix = "model.language_model.mtp.layers.0.block.moe.experts"
+    excluded = QuantConfig(
+        exclude_modules=[
+            "model.language_model.layers.0.mixer.experts*",
+            "model.language_model.mtp*",
+        ]
+    ).is_module_excluded_from_quantization
+
+    trunk_entries = [(f"{trunk_prefix}.up_proj", ([0, 1], slice(None), slice(None)), None, None)]
+    (trunk_part,) = projection_parts(
+        "l0_experts_up", (2, 16, 64), trunk_entries, {}, excluded, allow_draft_quant=True
+    )
+    assert trunk_part.algo == "BF16"
+    assert trunk_part.quantize_from_bf16 is False
+
+    mtp_entries = [(f"{mtp_prefix}.up_proj", ([0, 1], slice(None), slice(None)), None, None)]
+    (mtp_part,) = projection_parts(
+        "mtp_experts_up", (2, 16, 64), mtp_entries, {}, excluded, allow_draft_quant=True
+    )
+    assert mtp_part.algo == "NVFP4"
+    assert mtp_part.quantize_from_bf16 is True
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
     reason=f"native NVFP4 expert kernels require {archs.sm10x_names()}",

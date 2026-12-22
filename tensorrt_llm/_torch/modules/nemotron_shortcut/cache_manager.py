@@ -130,6 +130,24 @@ def _extract_recurrent_geometry(
     )
 
 
+def _should_auto_promote_fp16_gdp_state(
+    probe_spec: Any,
+    ssm_dtype: torch.dtype,
+    kv_cache_config: Any,
+    *,
+    is_disagg: bool,
+) -> bool:
+    """Promote default FP32 GDP state to FP16 only on non-disaggregated replay servers."""
+    configured = getattr(kv_cache_config, "mamba_ssm_cache_dtype", "auto")
+    return (
+        not is_disagg
+        and probe_spec is not None
+        and ssm_dtype == torch.float32
+        and configured in (None, "auto")
+        and auto_fp16_gdp_state_enabled()
+    )
+
+
 def _resolve_replay_spec_for_estimate(
     model_config: Any,
     mapping: Any,
@@ -182,13 +200,7 @@ def _resolve_replay_spec_for_estimate(
         is_disagg=is_disagg,
         announce=False,
     )
-    configured_ssm_dtype = getattr(kv_cache_config, "mamba_ssm_cache_dtype", "auto")
-    if (
-        spec is not None
-        and ssm_dtype == torch.float32
-        and configured_ssm_dtype in (None, "auto")
-        and auto_fp16_gdp_state_enabled()
-    ):
+    if _should_auto_promote_fp16_gdp_state(spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg):
         spec = gdp_replay_spec(
             text_cfg,
             mapping=mapping,
@@ -267,12 +279,8 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
                 is_disagg=is_disagg,
                 announce=False,
             )
-            configured_ssm_dtype = getattr(kv_cache_config, "mamba_ssm_cache_dtype", "auto")
-            if (
-                probe_spec is not None
-                and ssm_dtype == torch.float32
-                and configured_ssm_dtype in (None, "auto")
-                and auto_fp16_gdp_state_enabled()
+            if _should_auto_promote_fp16_gdp_state(
+                probe_spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg
             ):
                 ssm_dtype = torch.float16
                 if state_layout is not None:

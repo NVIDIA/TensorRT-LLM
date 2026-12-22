@@ -63,12 +63,16 @@ class MnnvlPlainAllreduce(OpWrapper):
         assert x.is_cuda and x.is_contiguous() and x.ndim == 2
         assert x.dtype in (torch.bfloat16, torch.float16)
         assert x.shape[1] % 8 == 0
-        assert comm_buffer.is_cuda and comm_buffer.is_contiguous() and comm_buffer.ndim == 2
+        assert comm_buffer.is_cuda and comm_buffer.is_contiguous() and comm_buffer.ndim == 2, (
+            "comm_buffer must be a contiguous 2D CUDA tensor"
+        )
         assert comm_buffer.shape[0] == 3 and comm_buffer.dtype == x.dtype
         assert buffer_flags.is_cuda and buffer_flags.is_contiguous()
         assert world >= 2
         have_bytes = comm_buffer.shape[-1] * comm_buffer.element_size()
-        assert workspace_bytes(x.shape[0], x.shape[1], world, x.dtype) <= have_bytes
+        assert workspace_bytes(x.shape[0], x.shape[1], world, x.dtype) <= have_bytes, (
+            "comm_buffer workspace is too small"
+        )
 
 
 mnnvl_plain_allreduce = MnnvlPlainAllreduce()

@@ -250,6 +250,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             draft_len == (getattr(spec, "max_total_draft_tokens", 0) or 0),
         )
         tokens_per_step = int(getattr(spec, "tokens_per_gen_step", 0)) if spec is not None else 0
+        has_acceptance_cutoff = (getattr(spec, "acceptance_rate_window_size", 0) or 0) > 0 and (
+            getattr(spec, "acceptance_rate_threshold", 0) or 0
+        ) > 0
         # TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY gates GDP replay decode so non-replay debugging stays
         # reachable; default is on ("1"); set to "0" or FORCE_DETERMINISTIC=1 to disable replay.
         replay_eligible = (
@@ -257,6 +260,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             and spec is not None
             and linear_draft
             and not getattr(spec, "draft_len_schedule", None)
+            and not has_acceptance_cutoff
             and 2 <= tokens_per_step <= 8
             and mapping.pp_size == 1
             and cfg.gdp_num_heads % tp_eff == 0

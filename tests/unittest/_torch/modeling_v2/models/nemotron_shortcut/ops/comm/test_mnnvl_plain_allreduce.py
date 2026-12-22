@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Certify MnnvlPlainAllreduce reference and input contract."""
+"""Certify MnnvlPlainAllreduce reference, input contract, and multi-GPU execution."""
 
-from collections.abc import Callable
+from __future__ import annotations
+
+import pickle
+import sys
 
 import pytest
 import torch
@@ -12,8 +15,14 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.comm.mnnvl_pla
     mnnvl_plain_allreduce,
 )
 
-__extra_import_path__ = ["../../../.."]
-from _validating import certifying  # noqa: E402,F401
+try:
+    import cloudpickle
+    from mpi4py import MPI
+
+    cloudpickle.register_pickle_by_value(sys.modules[__name__])
+    MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
+except ImportError:
+    pass
 
 
 @pytest.mark.cpu_only
@@ -30,12 +39,10 @@ def test_mnnvl_plain_allreduce_reference_cells(cell: Cell) -> None:
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.device_count() < 2
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="MnnvlPlainAllreduce requires multi-GPU Blackwell NVLink",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="MnnvlPlainAllreduce requires Blackwell SM100/SM103",
 )
-def test_mnnvl_plain_allreduce_is_valid_contract(certifying: Callable[..., None]) -> None:  # noqa: F811
+def test_mnnvl_plain_allreduce_is_valid_contract() -> None:
     from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import workspace_bytes
 
     tokens, hidden, world = 64, 512, 2
@@ -44,5 +51,72 @@ def test_mnnvl_plain_allreduce_is_valid_contract(certifying: Callable[..., None]
     comm_buf = torch.empty((3, need_elems), device="cuda", dtype=torch.bfloat16)
     flags = torch.zeros((4,), device="cuda", dtype=torch.uint32)
     mnnvl_plain_allreduce.is_valid(x, comm_buf, flags, world)
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="contiguous"):
         mnnvl_plain_allreduce.is_valid(x, comm_buf[:, :1], flags, world)
+    with pytest.raises(AssertionError, match="workspace"):
+        mnnvl_plain_allreduce.is_valid(x, comm_buf[:, :1].contiguous(), flags, world)
+
+
+def _rank_run_mnnvl_plain(spec: dict) -> str:
+    """Execute multi-rank MnnvlPlainAllreduce on one MPI worker and compare against reference."""
+    from mpi4py import MPI
+
+    from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import mnnvl_workspace_args
+    from tensorrt_llm.mapping import Mapping
+
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    tokens, hidden, world = spec["tokens"], spec["hidden"], spec["world"]
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
+    if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3)):
+        return "SKIP: MnnvlPlainAllreduce requires Blackwell SM100/SM103"
+    mapping = Mapping(world_size=world, tp_size=world, rank=rank, gpus_per_node=world)
+    ws = None
+    err = ""
+    try:
+        ws = mnnvl_workspace_args(mapping, max_rows=tokens, hidden=hidden, dtype=torch.bfloat16)
+    except (RuntimeError, ValueError, OSError) as exc:
+        err = str(exc)
+    errs = comm.allgather(err)
+    if any(errs):
+        return f"SKIP: MNNVL workspace unavailable: {next(e for e in errs if e)}"
+    gen = torch.Generator().manual_seed(303 + tokens)
+    parts = [
+        torch.randn((tokens, hidden), dtype=torch.bfloat16, generator=gen).to(dev)
+        for _ in range(world)
+    ]
+    local_x = parts[rank]
+    mnnvl_plain_allreduce.is_valid(local_x, **ws)
+    comm.Barrier()
+    got = mnnvl_plain_allreduce(local_x, **ws)
+    torch.cuda.synchronize(dev)
+    ref = mnnvl_plain_allreduce.reference(parts)
+    try:
+        torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+        local_err = ""
+    except AssertionError as exc:
+        local_err = str(exc)
+    if any(comm.allgather(local_err)):
+        return local_err
+    return ""
+
+
+@pytest.mark.gpu4
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    ("mpi_pool_executor", "cell"),
+    [
+        pytest.param(cell.spec["world"], cell, id=cell.why)
+        for cell in mnnvl_plain_allreduce.CELLS
+        if cell.spec["world"] == 4
+    ],
+    indirect=["mpi_pool_executor"],
+)
+def test_mnnvl_plain_allreduce_multirank_cells_gpu4(mpi_pool_executor, cell: Cell) -> None:
+    world = mpi_pool_executor.num_workers
+    reports = list(mpi_pool_executor.map(_rank_run_mnnvl_plain, [cell.spec] * world))
+    if any(msg.startswith("SKIP:") for msg in reports):
+        pytest.skip(next(msg for msg in reports if msg.startswith("SKIP:")))
+    failed = [f"rank {r}: {msg}" for r, msg in enumerate(reports) if msg]
+    assert not failed, "\n".join(failed)

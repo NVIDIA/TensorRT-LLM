@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 from functools import partial
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as shortcut_decoder
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp as shortcut_gdp
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
     DepDraftHead,
     DepShardedLmHead,
@@ -19,7 +21,10 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
     ShortcutForCausalLM,
     bind_projection,
 )
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import prepare_gdp_step
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import (
+    _recurrent_rows,
+    prepare_gdp_step,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import (
     modeling as nvfp4_modeling,
@@ -34,6 +39,12 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__def
     grouped_quantized_experts,
     make_merged_fp8_outputs,
     quant_plan,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_fp16 import (
+    index_topk_rows_fp16,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_unsorted import (
+    index_topk_rows_unsorted,
 )
 
 pytestmark = pytest.mark.cpu_only
@@ -311,6 +322,7 @@ def test_bind_cache_layout_mnnvl_consensus_and_eager_dep_lmhead_lamport(
     from tensorrt_llm._torch.modeling_v2.catalog.comm import mnnvl_allreduce
 
     votes = [True, False]
+    seen_ok: list[bool] = []
     monkeypatch.setattr(shortcut_decoder.archs, "is_sm100_or_sm103", lambda dev=None: True)
     monkeypatch.setattr(
         mnnvl_allreduce,
@@ -324,7 +336,11 @@ def test_bind_cache_layout_mnnvl_consensus_and_eager_dep_lmhead_lamport(
     monkeypatch.setattr(
         Distributed,
         "get",
-        classmethod(lambda cls, mapping: SimpleNamespace(tp_allgather=lambda ok: list(votes))),
+        classmethod(
+            lambda cls, mapping: SimpleNamespace(
+                tp_allgather=lambda ok: (seen_ok.append(ok), list(votes))[1]
+            )
+        ),
     )
     lam_calls: list[torch.device] = []
     head_stub = SimpleNamespace(
@@ -362,10 +378,24 @@ def test_bind_cache_layout_mnnvl_consensus_and_eager_dep_lmhead_lamport(
     dec._bind_cache_layout(md)
     assert lam_calls == [torch.device("cpu")]
     assert dec._mnnvl_ar is None
+    assert seen_ok == [True]
 
     votes[:] = [True, True]
     dec._bind_cache_layout(md)
     assert dec._mnnvl_ar is not None
+    assert seen_ok == [True, True]
+
+    # Local MNNVL workspace failure must still participate in tp_allgather(False) and leave _mnnvl_ar None.
+    dec._mnnvl_ar = None
+    votes[:] = [False, True]
+
+    def _raise_mnnvl(mapping, **kw):
+        raise RuntimeError("multicast unavailable")
+
+    monkeypatch.setattr(mnnvl_allreduce, "mnnvl_workspace_args", _raise_mnnvl)
+    dec._bind_cache_layout(md)
+    assert dec._mnnvl_ar is None
+    assert seen_ok == [True, True, False]
 
 
 def test_index_state_fp16_logits_requires_nvfp4_index_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -389,6 +419,34 @@ def test_index_state_fp16_logits_requires_nvfp4_index_key(monkeypatch: pytest.Mo
     assert state._use_fp16_logits(4096, nvfp4_index=True) is True
     assert state._use_fp16_logits(2048, nvfp4_index=True) is False
 
+    # 16-bit self-sampling prefill requires index_topk >= 8; topk=4 stays in FP32.
+    state_topk4 = IndexState(
+        topk=4,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        batch_invariant=False,
+        nvfp4_kv=True,
+        mapping=mapping,
+    )
+    assert state_topk4._use_fp16_logits(4096, nvfp4_index=True) is False
+    state_topk8 = IndexState(
+        topk=8,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        batch_invariant=False,
+        nvfp4_kv=True,
+        mapping=mapping,
+    )
+    assert state_topk8._use_fp16_logits(4096, nvfp4_index=True) is True
+    with pytest.raises(AssertionError):
+        index_topk_rows_fp16.is_valid(
+            torch.zeros((1, 16), dtype=torch.float16),
+            torch.tensor([16], dtype=torch.int32),
+            torch.zeros((1, 4), dtype=torch.int32),
+        )
+
     # bind() propagates kv_cache_manager.nvfp4_index_key onto IndexState.
     md = SimpleNamespace(
         max_total_draft_tokens=0,
@@ -401,6 +459,158 @@ def test_index_state_fp16_logits_requires_nvfp4_index_key(monkeypatch: pytest.Mo
     md.kv_cache_manager.nvfp4_index_key = True
     state.bind(md, torch.device("cpu"))
     assert state._use_fp16_logits(4096) is True
+
+
+def test_index_state_decode_plan_splits_wide_requests_within_block_m(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decode requests wider than _DECODE_ROWS split into tiles capped at work.block_m."""
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host",
+        SimpleNamespace(warmup_prefill=lambda *a, **kw: None),
+    )
+    state = IndexState(topk=8, layers=[0], num_sms=1, index_dim=64, nvfp4_kv=False)
+    kv_mgr = SimpleNamespace(mixed_precision_max_seq_len=32, nvfp4_index_key=False)
+    md = SimpleNamespace(
+        max_total_draft_tokens=19,
+        max_num_sequences=2,
+        max_seq_len=32,
+        num_seqs=2,
+        kv_lens_cuda_runtime=torch.tensor([24, 30], dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 2, 2, 1), dtype=torch.int32),
+        kv_cache_manager=kv_mgr,
+    )
+    state.bind(md, torch.device("cpu"))
+    state._layouts[kv_mgr] = SimpleNamespace(pool=0)
+    plan = state.decode_plan(md, n_rows=40)
+    assert len(plan.passes) == 1
+    work = plan.passes[0]
+    assert work.block_m == 16
+    assert work.tile_starts.tolist() == [0, 16, 20, 36]
+    assert work.tile_sizes.tolist() == [16, 4, 16, 4]
+    assert int(work.tile_sizes.max()) <= work.block_m
+
+
+def test_index_topk_rows_references_use_local_frame_with_row_starts() -> None:
+    """References match selfsampling_topk_run_prefill by returning local indices in [0, len - start)."""
+    logits_f32 = torch.zeros((2, 16), dtype=torch.float32)
+    # Row 0: window [4, 14) has 10 elements > topk=8; highest scores at cols 13, 12, ..., 6 -> local 9..2.
+    logits_f32[0, 4:14] = torch.arange(10, dtype=torch.float32)
+    # Row 1: window [5, 8) has 3 elements <= topk=8 -> local identity [0, 1, 2] padded with -1.
+    logits_f32[1, 5:8] = torch.tensor([1.0, 2.0, 3.0])
+    starts = torch.tensor([4, 5], dtype=torch.int32)
+    lengths = torch.tensor([14, 8], dtype=torch.int32)
+    out = torch.full((2, 8), -2, dtype=torch.int32)
+
+    ref_fp16 = index_topk_rows_fp16.reference(
+        logits_f32.to(torch.float16), lengths, out, row_starts=starts, sorting="ascending"
+    )
+    assert ref_fp16[0].tolist() == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert ref_fp16[1].tolist() == [0, 1, 2, -1, -1, -1, -1, -1]
+
+    ref_unsorted = index_topk_rows_unsorted.reference(logits_f32, lengths, out, row_starts=starts)
+    assert set(ref_unsorted[0].tolist()) == {2, 3, 4, 5, 6, 7, 8, 9}
+    assert ref_unsorted[1].tolist() == [0, 1, 2, -1, -1, -1, -1, -1]
+
+
+def test_gdp_prefill_reused_metadata_updates_length_distribution_and_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reusing one AttentionMetadata across steps with equal (contexts, ctx_tokens) refreshes boundaries."""
+    seen_conv: list[int] = []
+    seen_chunked: list[tuple[list[int], int, list[int]]] = []
+
+    def _fake_conv(raw, w, st, off, slots, resumed, out, longest, conv_ring=None):
+        seen_conv.append(longest)
+        out.zero_()
+        return True
+
+    def _fake_chunked(
+        qc,
+        kc,
+        vc,
+        log_decay,
+        beta,
+        pool,
+        pool_slots,
+        resumed,
+        offsets,
+        use_initial_states,
+        *,
+        cu_seqlens_cpu,
+        longest,
+        g_lin,
+        skip_zero,
+        slots_cpu,
+    ):
+        seen_chunked.append((cu_seqlens_cpu.tolist(), longest, list(slots_cpu)))
+        return torch.zeros((qc.shape[0], qc.shape[1], vc.shape[-1]), dtype=qc.dtype)
+
+    monkeypatch.setattr(shortcut_gdp, "fast_causal_conv1d_fwd", _fake_conv)
+    monkeypatch.setattr(shortcut_gdp, "supports_chunked_prefill", lambda *a: True)
+    monkeypatch.setattr(shortcut_gdp, "gdp_chunked_prefill", _fake_chunked)
+    monkeypatch.setattr(shortcut_gdp, "gdp_gated_rmsnorm_fast", lambda *a, **kw: None)
+    monkeypatch.setattr(shortcut_gdp, "supports_gated_rmsnorm", lambda *a: False)
+
+    core = SimpleNamespace(
+        batch_invariant=False,
+        gdp_v=4,
+        gdp_conv=12,
+        m=1,
+        gdp_heads=2,
+        gdp_dv=2,
+        gdp_dk=2,
+        gdp_g_clamp_value=20.0,
+        gdp_eps=1e-6,
+    )
+    layer = {
+        "gdp_conv": torch.zeros((12, 4)),
+        "gdp_a_log": torch.zeros(2),
+        "gdp_dt_bias": torch.zeros(2),
+        "gdp_norm": torch.ones(4),
+    }
+    cache = SimpleNamespace(
+        conv=torch.zeros((4, 12, 3)),
+        temporal=torch.zeros((4, 2, 2, 2), dtype=torch.float32),
+    )
+    meta = SimpleNamespace(
+        state_indices=torch.tensor([0, 1], dtype=torch.int32),
+        has_initial_states=torch.tensor([False, False]),
+        query_start_loc=torch.tensor([0, 64, 128], dtype=torch.int32),
+        query_start_loc_long=torch.tensor([0, 64, 128], dtype=torch.int64),
+        use_initial_states=False,
+    )
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_ctx_tokens=128,
+        seq_lens=torch.tensor([64, 64], dtype=torch.int32),
+        mamba_metadata=meta,
+        kv_cache_manager=SimpleNamespace(intermediate_state_indices=None),
+    )
+    proj = torch.zeros((128, 4 + 12 + 2 + 2), dtype=torch.float32)
+
+    step1 = prepare_gdp_step(md, n_rows=128)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=step1)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=None)
+
+    # Mutate the same metadata object to keep (contexts=2, ctx_tokens=128) but change lengths & slots.
+    md.seq_lens = torch.tensor([32, 96], dtype=torch.int32)
+    meta.state_indices = torch.tensor([2, -1], dtype=torch.int32)
+    meta.query_start_loc = torch.tensor([0, 32, 128], dtype=torch.int32)
+    meta.query_start_loc_long = torch.tensor([0, 32, 128], dtype=torch.int64)
+
+    step2 = prepare_gdp_step(md, n_rows=128)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=step2)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=None)
+
+    assert seen_conv == [64, 64, 96, 96]
+    assert seen_chunked == [
+        ([0, 64, 128], 64, [0, 1]),
+        ([0, 64, 128], 64, [0, 1]),
+        ([0, 32, 128], 96, [2, -1]),
+        ([0, 32, 128], 96, [2, -1]),
+    ]
 
 
 def test_nvfp4_projection_deterministic_and_relu2_table_capture_safe(

@@ -10,7 +10,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.utils import ActivationType
 
-from ...moe import clamped_relu2
+from ...moe import soft_clamped_relu2
 from ..gemm.block_scaled import nvfp4_roundtrip
 from .nvfp4_fused_moe import _ones_scales
 
@@ -199,7 +199,7 @@ class Nvfp4FusedPreQMoe(OpWrapper):
                 continue
             up = nvfp4_gemm._dequantize(up_weight[expert], up_scales[expert])
             hidden = ((quant_x[token] @ up.T) * up_alpha[expert]).to(torch.bfloat16)
-            hidden = (clamped_relu2(hidden, clamp).float() * scores[token, slot, None]).to(
+            hidden = (soft_clamped_relu2(hidden, clamp).float() * scores[token, slot, None]).to(
                 torch.bfloat16
             )
             quant_hidden = nvfp4_roundtrip(hidden, down_inv_input_scale)

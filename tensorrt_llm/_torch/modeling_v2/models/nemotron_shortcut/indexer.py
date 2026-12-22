@@ -931,7 +931,8 @@ class IndexState:
     def _use_fp16_logits(self, width: int, *, nvfp4_index: bool | None = None) -> bool:
         use_nvfp4_index = self._nvfp4_index if nvfp4_index is None else nvfp4_index
         return (
-            width >= _FP16_INDEX_MIN_SEQ
+            self.topk >= 8
+            and width >= _FP16_INDEX_MIN_SEQ
             and self.union
             and use_nvfp4_index
             and not self.batch_invariant
@@ -947,13 +948,16 @@ class IndexState:
         self._nvfp4_index = bool(getattr(md.kv_cache_manager, "nvfp4_index_key", False))
         self._rows = torch.arange(rows, dtype=torch.int32, device=device)
         self._requests = torch.arange(md.max_num_sequences, dtype=torch.int32, device=device)
-        self._decode_tiles = {
-            w: (
-                torch.arange(0, rows // w * w, w, dtype=torch.int32, device=device),
-                torch.full((rows // w,), w, dtype=torch.int32, device=device),
+        self._decode_tiles = {}
+        for w in range(1, max_width + 1):
+            max_reqs = rows // w
+            sub_starts = torch.arange(0, w, _DECODE_ROWS, dtype=torch.int32, device=device)
+            sub_sizes = (w - sub_starts).clamp_max(_DECODE_ROWS)
+            req_bases = torch.arange(max_reqs, dtype=torch.int32, device=device) * w
+            self._decode_tiles[w] = (
+                (req_bases[:, None] + sub_starts[None, :]).reshape(-1),
+                sub_sizes.repeat(max_reqs),
             )
-            for w in range(1, max_width + 1)
-        }
         self._width = width
         if width <= self.topk:
             self._buffers = None
@@ -962,7 +966,11 @@ class IndexState:
         logits_dtype = torch.float16 if use_fp16_logits else torch.float32
         logits_elem = 2 if use_fp16_logits else 4
         logits_align = 8 if use_fp16_logits else 4
-        score_rows = max(1, min(rows, _DECODE_SCORE_BYTES // (logits_elem * width)))
+        score_rows = max(
+            1,
+            min(rows, max_width),
+            min(rows, _DECODE_SCORE_BYTES // (logits_elem * width)),
+        )
         from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
             warmup_prefill,
         )
@@ -1339,18 +1347,21 @@ class IndexState:
         decode_split = None
         if buffers is not None:
             tile_row0, tile_rows = self._decode_tiles[w]
+            tiles_per_req = triton.cdiv(w, _DECODE_ROWS)
             group_size, width = buffers.logits.shape
             group_size = max(w, group_size // w * w)
             for start in range(0, n_rows, group_size):
                 end = min(n_rows, start + group_size)
                 size = end - start
-                n = size // w
-                splits = min(triton.cdiv(32 * self.num_sms, n), triton.cdiv(width, _SCORE_COLS))
+                n_tiles = (size // w) * tiles_per_req
+                splits = min(
+                    triton.cdiv(32 * self.num_sms, n_tiles), triton.cdiv(width, _SCORE_COLS)
+                )
                 work = _Pass(
                     start,
                     end,
-                    tile_row0[:n],
-                    tile_rows[:n],
+                    tile_row0[:n_tiles],
+                    tile_rows[:n_tiles],
                     splits,
                     width,
                     _DECODE_ROWS,
@@ -1368,11 +1379,12 @@ class IndexState:
                 b_total = n_rows // w
                 tp = self._lam.world
                 b_local = b_total // tp
+                n_local_tiles = b_local * tiles_per_req
                 own_rows, dst_rows = self._split_maps[(b_total, w)]
                 local_reqs = requests.index_select(0, own_rows)
                 local_lens = positions.index_select(0, own_rows) + 1
                 local_splits = min(
-                    triton.cdiv(32 * self.num_sms, b_local), triton.cdiv(width, _SCORE_COLS)
+                    triton.cdiv(32 * self.num_sms, n_local_tiles), triton.cdiv(width, _SCORE_COLS)
                 )
                 decode_split = _DecodeSplit(
                     lam=self._lam,
@@ -1380,8 +1392,8 @@ class IndexState:
                     dst_rows=dst_rows,
                     requests=local_reqs,
                     lengths=local_lens,
-                    tile_starts=tile_row0[:b_local],
-                    tile_sizes=tile_rows[:b_local],
+                    tile_starts=tile_row0[:n_local_tiles],
+                    tile_sizes=tile_rows[:n_local_tiles],
                     splits=local_splits,
                     gathered=buffers.gathered[:n_rows],
                 )

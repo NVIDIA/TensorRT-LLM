@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -41,7 +42,7 @@ def _gdp_decay_beta_kernel(
         other=0.0,
     ).to(tl.float32)
     z = tm + dt_b[None, :]
-    sp = tl.where(z > 20.0, z, tl.log(1.0 + tl.exp(z)))
+    sp = tl.where(z > 20.0, z, libdevice.log1p(tl.exp(tl.minimum(z, 20.0))))
     ld = -a[None, :] * sp
     if g_clamp > 0.0:
         ld = tl.maximum(ld, -g_clamp)

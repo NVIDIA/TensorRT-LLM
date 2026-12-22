@@ -57,13 +57,11 @@ class IndexTopkRowsUnsorted(OpWrapper):
         topk = indices.shape[1]
         for row, length in enumerate(lengths.tolist()):
             start = 0 if row_starts is None else int(row_starts[row].item())
-            positions = torch.arange(start, length, device=logits.device)
-            if positions.numel() <= topk:
-                selected = positions
+            count = max(0, length - start)
+            if count <= topk:
+                selected = torch.arange(count, device=logits.device)
             else:
-                selected = (
-                    logits[row, start:length].argsort(descending=True, stable=True)[:topk] + start
-                )
+                selected = logits[row, start:length].argsort(descending=True, stable=True)[:topk]
             result[row, : selected.numel()] = selected.int()
         return result
 

@@ -99,6 +99,28 @@ def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPa
     assert index_key_bytes_per_token(32) == 64
     assert auto_fp16_gdp_state_enabled() is False
 
+    # Disaggregated servers keep auto GDP state in FP32 so context and generation layouts agree.
+    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
+    auto_cache = KvCacheConfig(mamba_ssm_cache_dtype="auto")
+    fp32_cache = KvCacheConfig(mamba_ssm_cache_dtype="float32")
+    probe = object()
+    assert (
+        cm_mod._should_auto_promote_fp16_gdp_state(
+            probe, torch.float32, auto_cache, is_disagg=False
+        )
+        is True
+    )
+    assert (
+        cm_mod._should_auto_promote_fp16_gdp_state(probe, torch.float32, auto_cache, is_disagg=True)
+        is False
+    )
+    assert (
+        cm_mod._should_auto_promote_fp16_gdp_state(
+            probe, torch.float32, fp32_cache, is_disagg=False
+        )
+        is False
+    )
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
 def test_repeated_mtp_layer_owns_one_index_page_per_block():
