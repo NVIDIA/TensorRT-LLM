@@ -36,6 +36,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
     H3ScheduledSparseAttention,
     H3SkipSoftmax,
     H3SolAttention,
+    H3SolSdpaDenseAttention,
     H3TrtllmContextAttention,
     H3TrtllmWorkspaceCache,
     H3VanillaAttention,
@@ -643,8 +644,43 @@ def test_trtllm_sol_skips_unreachable_child_when_not_needed(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
+@pytest.mark.parametrize(
+    ("cute_fmha_supported", "dense_cls"),
+    [
+        pytest.param(True, H3CuteFMHAAttention, id="sm100"),
+        # SM120: the dense CuTe FMHA kernel rejects the device, so the scheduled
+        # dense steps must run SDPA or the schedule cannot run at all.
+        pytest.param(False, H3SolSdpaDenseAttention, id="sm120"),
+    ],
+)
+def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch, cute_fmha_supported, dense_cls):
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import cute_fmha
+
+    monkeypatch.setattr(cute_fmha, "is_cute_fmha_supported", lambda: cute_fmha_supported)
     sol = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
+    dense_layer = create_h3_attention(
+        _cpu_model_config(
+            AttentionConfig.model_construct(
+                backend="CUTEDSL",
+                sparse_attention_config=SolAttentionConfig(
+                    tau=0.5, thresh_type="exact", dense_layers=[0]
+                ),
+            )
+        ),
+        num_heads=2,
+        head_dim=128,
+        layer_idx=0,
+        module_name="attn",
+    )
+    assert isinstance(dense_layer, dense_cls)
+    if dense_cls is H3SolSdpaDenseAttention:
+        # Same [B, S, H, D] layout as the SOL child, not VANILLA's heads-first one.
+        assert dense_layer.heads_first is False
+        q_in, k_in, v_in = (torch.randn(1, 8, 2, 128) for _ in range(3))
+        expected = F.scaled_dot_product_attention(
+            q_in.transpose(1, 2), k_in.transpose(1, 2), v_in.transpose(1, 2)
+        ).transpose(1, 2)
+        torch.testing.assert_close(dense_layer.forward(q_in, k_in, v_in), expected)
     attn = create_h3_attention(
         _cpu_model_config(
             AttentionConfig.model_construct(backend="CUTEDSL", sparse_attention_config=sol)
@@ -655,7 +691,7 @@ def test_h3_cutedsl_sol_forward_switches_across_cutoff(monkeypatch):
         module_name="attn",
     )
     assert isinstance(attn, H3ScheduledSparseAttention)
-    assert isinstance(attn.dense, H3CuteFMHAAttention)
+    assert isinstance(attn.dense, dense_cls)
     assert isinstance(attn.sparse, H3SolAttention)
     calls: list[str] = []
     q = torch.randn(1, 8, 2, 128, dtype=torch.bfloat16)
