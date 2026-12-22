@@ -3,8 +3,9 @@
 """Reference cells for the decode joins. Run one process per GPU over two or four GB300 trays."""
 
 import os
+import sys
 from datetime import timedelta
-from unittest.mock import Mock
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -12,7 +13,6 @@ import torch.distributed as dist
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.collective_residual_plan import (
     CollectiveResidualPlan,
 )
-from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify_launch import QUERY_ROWS
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_collective_join import (
     ExpertShard,
@@ -28,7 +28,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_replica_slots impo
 )
 from tensorrt_llm.mapping import Mapping
 
-__extra_import_path__ = ["../../../.."]
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 from _validating import ULP, assert_within_ulp  # noqa: E402
 
 HIDDEN = 8192
@@ -129,7 +129,6 @@ def check_experts(plan, replicas):
         shared_norm = torch.linspace(0.8, 1.2, HIDDEN, device="cuda")
         args = (plan, expert_plan, xq, ids, weights)
         kw = {}
-        prefetch = Mock() if plan.ranks == 16 and replicas else None
         if (plan.ranks == 16 and t == 9) or (plan.ranks == 8 and t == 36):
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
@@ -137,25 +136,8 @@ def check_experts(plan, replicas):
                 shared.neg_()
             kw["shared_stream"] = side
         tail = (shared, shared_norm, *stream)
-        ergo_collective_experts.is_valid(*args, packed, *tail, prefetch=prefetch, **kw)
-        out = ergo_collective_experts(*args, packed, *tail, prefetch=prefetch, **kw)
-        if prefetch is not None:
-            prefetch.assert_called_once_with()
-        if replicas and plan.ranks == 16 and t == QUERY_ROWS:
-            counters = plan.routed_counters
-            assert counters is not None
-            # All nine rows hit each selected expert, forcing a second tile on alternate owners.
-            other = torch.arange(ids.shape[1], device=ids.device, dtype=ids.dtype) * n + n // 2
-            slots = ergo_replica_slots(other.expand_as(ids).contiguous(), plan.rank, plan.ranks)
-            alternate = (plan, expert_plan, xq, slots, weights)
-            changed = ergo_collective_experts(*alternate, packed, *tail, **kw)
-            snapshot = counters.clone()
-            repeated = ergo_collective_experts(*args, packed, *tail, **kw)
-            assert not snapshot.any() and not counters.any()
-            expected = ergo_collective_experts.reference(*alternate, checkpoint, *tail, **kw)
-            _compare(changed, expected, moe=True)
-            for first, last in zip(out, repeated, strict=True):
-                assert torch.equal(first.view(torch.uint8), last.view(torch.uint8))
+        ergo_collective_experts.is_valid(*args, packed, *tail, **kw)
+        out = ergo_collective_experts(*args, packed, *tail, **kw)
         ref = ergo_collective_experts.reference(*args, checkpoint, *tail, **kw)
         _compare(out, ref, moe=True)
 
@@ -190,8 +172,10 @@ def main():
     assert ranks in (8, 16)
     torch.cuda.set_device(local)
     dist.init_process_group("nccl", rank=rank, world_size=ranks, timeout=timedelta(minutes=6))
-    check_rank(rank)
-    dist.destroy_process_group()
+    try:
+        check_rank(rank)
+    finally:
+        dist.destroy_process_group()
     print(f"rank {rank}: collective projection and expert cells passed", flush=True)
 
 

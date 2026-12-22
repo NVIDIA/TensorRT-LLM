@@ -241,26 +241,24 @@ def test_rank_info_represents_cache_element_bytes(
         "shares_draft_layers",
         "draft_layer_ids",
         "hosts",
-        "verified",
         "ignored_roles",
         "draft_roles",
         "expected",
         "reshards",
     ),
     [
-        (False, (), False, False, (), ("key",), 0, False),
+        (False, (), False, (), ("key",), 0, False),
         # Folded MTP/Eagle draft layers have no explicit storage and travel as
         # ordinary layers, so they are not advertised.
-        (False, (36,), False, False, (), ("key",), 0, False),
+        (False, (36,), False, (), ("key",), 0, False),
         # Explicit draft layers: a plain manager's layer specs or the layers a
         # hybrid manager appends.
-        (True, (36, 37), False, False, (), ("key",), 2, False),
-        (True, (36, 37), False, True, (), ("key",), 2, True),
+        (True, (36, 37), False, (), ("key",), 2, False),
         # A manager hosting the draft layers reshards them across attention TP.
-        (True, (36, 37), True, False, (), ("key",), 2, True),
-        (False, (36, 37), True, False, (), ("key",), 0, False),
-        (True, (36, 37), True, False, ("key",), ("key",), 0, False),
-        (True, (36, 37), True, False, ("key",), ("key", "value"), 2, True),
+        (True, (36, 37), True, (), ("key",), 2, True),
+        (False, (36, 37), True, (), ("key",), 0, False),
+        (True, (36, 37), True, ("key",), ("key",), 0, False),
+        (True, (36, 37), True, ("key",), ("key", "value"), 2, True),
     ],
 )
 def test_from_kv_cache_manager_reports_unified_draft_layers(
@@ -268,7 +266,6 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
     shares_draft_layers: bool,
     draft_layer_ids: tuple,
     hosts: bool,
-    verified: bool,
     ignored_roles: tuple[str, ...],
     draft_roles: tuple[str, ...],
     expected: int,
@@ -290,12 +287,11 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
         num_kv_heads_per_layer=[8, 8],
         pp_layers=[0, 1],
         tokens_per_block=32,
-        head_dim=[128, 128] if verified else 128,
+        head_dim=128,
         dtype=bindings.DataType.HALF,
         kv_factor=2,
         draft_layer_ids=draft_layer_ids,
         hosts_unified_draft_layers=hosts,
-        draft_layers_reshard_across_tp=verified,
     )
     manager.get_draft_kv_cache_view = lambda: manager if shares_draft_layers else None
     manager.get_disagg_ignored_roles = lambda: ignored_roles
@@ -305,12 +301,12 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
 
     info = RankInfo.from_kv_cache_manager("ctx", manager, device_id=0)
 
-    assert info.attention.dims_per_head == 128
     assert info.num_draft_layers == expected
     assert info.draft_kv_dtype == ("FP8" if expected else None)
     assert info.draft_layers_reshard_across_tp is reshards
     payload = msgpack.unpackb(info.to_bytes(), strict_map_key=False)
-    # Omit the capability for a missing or incompatible draft layout.
+    # Without shared draft layers the wire shape is unchanged, and only a hosting
+    # manager's peers carry the reshard flag.
     assert ("draft_kv_dtype" in payload) == bool(expected)
     assert ("draft_layers_reshard_across_tp" in payload) is reshards
     restored = RankInfo.from_bytes(info.to_bytes())

@@ -56,7 +56,6 @@ def _router_kernel(
     scale,
     EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
-    STABLE: tl.constexpr = False,
 ):
     """Top-k of `sigmoid(logits) + bias`, weighted by the unbiased scores renormalized to sum
     to `scale`. Picks come out in descending order; an exact tie goes to the lowest id."""
@@ -76,15 +75,14 @@ def _router_kernel(
     picked = tl.gather(scores, ids, axis=0)
     picked = tl.where(expert < TOP_K, picked, 0.0)
     total = tl.sum(picked, axis=0)
-    weights = tl.div_rn(picked, total) * scale
-    if STABLE:
-        # Normalize in log space when all selected sigmoid scores underflow.
+    if total < 1.1754943508222875e-38:
+        # Shift the selected log scores so the largest contributes one even after sigmoid underflow.
         selected = tl.gather(logits, ids, axis=0)
         log_scores = tl.minimum(selected, 0.0) - tl.log(1.0 + tl.exp(-tl.abs(selected)))
         log_scores = tl.where(expert < TOP_K, log_scores, float("-inf"))
-        relative = tl.exp(log_scores - tl.max(log_scores, axis=0))
-        stable = tl.div_rn(relative, tl.sum(relative, axis=0)) * scale
-        weights = tl.where(total >= 1.1754943508222875e-38, weights, stable)
+        picked = tl.exp(log_scores - tl.max(log_scores, axis=0))
+        total = tl.sum(picked, axis=0)
+    weights = tl.div_rn(picked, total) * scale
     tl.store(ids_ptr + row * TOP_K + expert, ids, expert < TOP_K)
     tl.store(weights_ptr + row * TOP_K + expert, weights, expert < TOP_K)
 
@@ -170,8 +168,8 @@ class ErgoRouter(OpWrapper):
         scores = torch.sigmoid(logits.double())
         ranked = torch.argsort(scores + router_bias.double(), dim=-1, descending=True, stable=True)
         ids = ranked[:, :top_k]
-        weights = scores.gather(1, ids)
-        weights = weights / weights.sum(dim=-1, keepdim=True) * routed_scaling_factor
+        selected = torch.nn.functional.logsigmoid(logits.double().gather(1, ids))
+        weights = torch.softmax(selected, dim=-1) * routed_scaling_factor
         return ids.to(torch.int32), weights.float()
 
     def is_valid(
@@ -331,7 +329,7 @@ def _prefill_router_kernel(
 ):
     _start_row(USE_PDL)
     if tl.program_id(1) == 0:
-        _router_kernel(logits, bias, ids, weights, scale, 256, 8, STABLE=True)
+        _router_kernel(logits, bias, ids, weights, scale, 256, 8)
     else:
         _relu2_kernel(up, stride, WIDTH, BLOCK)
 

@@ -27,8 +27,6 @@ TOP_K = 8
 NCAND = 8
 SENTINEL = 255
 LOG2E = 1.4426950408889634
-INT_MIN = -2147483648
-BIG_ID = 0x7FFFFFFF
 #: shared memory: counts [256] int32, slot table [256] int32
 SMEM_BYTES = 2048
 
@@ -178,11 +176,6 @@ def bits_f32(x, *, loc=None, ip=None) -> Float32:
     return Float32(_asm(T.f32(), [_i(x, loc, ip)], "mov.b32 $0, $1;", "=f,r", False, loc, ip))
 
 
-@dsl_user_op
-def f32_bits(x, *, loc=None, ip=None) -> Int32:
-    return Int32(_asm(T.i32(), [_f(x, loc, ip)], "mov.b32 $0, $1;", "=r,f", False, loc, ip))
-
-
 def _unary(op):
     @dsl_user_op
     def f(x, *, loc=None, ip=None) -> Float32:
@@ -211,6 +204,7 @@ def _binary(op):
 
 neg_f32 = _unary("neg.f32")
 ex2_approx = _unary("ex2.approx.f32")  # no .ftz: Triton's fp32 exp lowering
+max_f32 = _binary("max.f32")
 mul_rn = _binary("mul.rn.f32")
 add_rn = _binary("add.rn.f32")
 div_rn = _binary("div.rn.f32")
@@ -265,21 +259,6 @@ def sel_i32(p, a, b, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def sel_f32(p, a, b, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _asm(
-            T.f32(),
-            [_i(p, loc, ip), _f(a, loc, ip), _f(b, loc, ip)],
-            "{\n\t.reg .pred q;\n\tsetp.ne.s32 q, $1, 0;\n\tselp.f32 $0, $2, $3, q;\n\t}",
-            "=f,r,f,f",
-            False,
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
 def max_i32(a, b, *, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(
@@ -310,21 +289,6 @@ def min_i32(a, b, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def xor_i32(a, b, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        _asm(
-            T.i32(),
-            [_i(a, loc, ip), _i(b, loc, ip)],
-            "xor.b32 $0, $1, $2;",
-            "=r,r,r",
-            False,
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
 def shr_s32(a, b, *, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(
@@ -346,22 +310,6 @@ def shl_s32(a, b, *, loc=None, ip=None) -> Int32:
             T.i32(),
             [_i(a, loc, ip), _i(b, loc, ip)],
             "shl.b32 $0, $1, $2;",
-            "=r,r,r",
-            False,
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
-def div_s32(a, b, *, loc=None, ip=None) -> Int32:
-    """C-style (truncating) signed division (Triton's integer '//' lowers to it)."""
-    return Int32(
-        _asm(
-            T.i32(),
-            [_i(a, loc, ip), _i(b, loc, ip)],
-            "div.s32 $0, $1, $2;",
             "=r,r,r",
             False,
             loc,
@@ -427,20 +375,6 @@ def shfl_xor_f32(x, d, *, loc=None, ip=None) -> Float32:
             loc,
             ip,
         )
-    )
-
-
-@dsl_user_op
-def redux_max_s32(x, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        _asm(T.i32(), [_i(x, loc, ip)], "redux.sync.max.s32 $0, $1, -1;", "=r,r", True, loc, ip)
-    )
-
-
-@dsl_user_op
-def redux_min_s32(x, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        _asm(T.i32(), [_i(x, loc, ip)], "redux.sync.min.s32 $0, $1, -1;", "=r,r", True, loc, ip)
     )
 
 
@@ -547,6 +481,13 @@ def _sigmoid(x):
     """Triton's `tl.sigmoid(x)` for fp32: 1 / (1 + exp(-x)), exp as ex2.approx(x * log2 e), '/' as div.full."""
     e = ex2_approx(mul_rn(neg_f32(x), Float32(LOG2E)))
     return div_full(Float32(1.0), add_rn(Float32(1.0), e))
+
+
+def _sum_top8(p: Float32) -> Float32:
+    """Match the Triton router's FP32 reduction tree in lanes 0 through 7."""
+    total = add_rn(p, shfl_xor_f32(p, 1))
+    total = add_rn(total, shfl_xor_f32(total, 4))
+    return add_rn(total, shfl_xor_f32(total, 2))
 
 
 class _ReplicaRouter:
@@ -677,12 +618,17 @@ class _ReplicaRouter:
                 xk = shfl_idx_i32(raw[j][0], src)
                 for c in cutlass.range_constexpr(1, 8):
                     xk = sel_i32(eq_i32(cc, Int32(c)), shfl_idx_i32(raw[j][c], src), xk)
-                my_p = _sigmoid(bits_f32(xk))
-                # the Triton program's tree (bfly2): ((p0 + p1) + (p4 + p5)) + ((p2 + p3) + (p6 + p7)), by xor 1 / 4 / 2
-                # within lanes 0..7 (each add's operands are the tree's; fp add commutes)
-                psum = add_rn(my_p, shfl_xor_f32(my_p, 1))
-                psum = add_rn(psum, shfl_xor_f32(psum, 4))
-                psum = add_rn(psum, shfl_xor_f32(psum, 2))
+                logit = bits_f32(xk)
+                my_p = _sigmoid(logit)
+                psum = _sum_top8(my_p)
+                # Only lanes 0 through 7 hold picks. All lanes must enter the shuffles together.
+                if shfl_idx_f32(psum, 0) < Float32(1.1754943508222875e-38):
+                    # At this magnitude log(sigmoid(x)) rounds to x in FP32.
+                    peak = max_f32(logit, shfl_xor_f32(logit, 1))
+                    peak = max_f32(peak, shfl_xor_f32(peak, 2))
+                    peak = max_f32(peak, shfl_xor_f32(peak, 4))
+                    my_p = ex2_approx(mul_rn(add_rn(logit, neg_f32(peak)), Float32(LOG2E)))
+                    psum = _sum_top8(my_p)
                 wv = mul_rn(div_rn(my_p, psum), scale)
                 if (valid[j] & lt_i32(lane, Int32(TOP_K))) != zero:
                     st_g_f32(wts + Int64(4) * Int64(toks[j] * TOP_K + lane), wv)
@@ -772,6 +718,11 @@ class _ReplicaRouter:
                         idsx + Int64(4) * Int64(toks[j] * TOP_K + lane),
                         sel_i32(lt_i32(sv, zero), Int32(SENTINEL), sv),
                     )
+
+
+_ReplicaRouter.kernel.set_name_prefix(
+    _ReplicaRouter.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 def _compile(ranks: int, tpw: int, warps: int, pdl: bool) -> Callable:

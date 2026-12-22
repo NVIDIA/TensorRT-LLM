@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Read the generation suffix of a TP4 mixed step after its KV append has completed."""
+"""Read the generation suffix of a TP4 or TP8 mixed step after its KV append."""
 
 from __future__ import annotations
 
@@ -14,7 +14,14 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels import paged_tp4
 from ...kernels.paged_tp4 import GROUP, KV_HEADS
-from ...kernels.paged_verify_launch import HEAD_DIM, MAX_UNITS, PAGE, PARTIAL_WORDS, QUERY_ROWS
+from ...kernels.paged_verify_launch import (
+    HEAD_DIM,
+    MAX_UNITS,
+    PAGE,
+    PARTIAL_WORDS,
+    QUERY_ROWS,
+    VerifyPlan,
+)
 from .paged_context_read import ContextReadPlan
 
 
@@ -75,7 +82,11 @@ class GenerationReadPlan:
 
 
 class PagedGenerationRead(OpWrapper):
-    """Bottom-right causal BF16 query attention; a zero-length lane emits zero and owns no page."""
+    """Read E4M3 pages for bottom-right causal BF16 queries without updating the cache.
+
+    The TP4 plan reads two KV heads per rank and the TP8 plan reads one.
+    Both group eight query heads per KV head. A zero-length lane emits zero.
+    """
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
@@ -88,11 +99,19 @@ class PagedGenerationRead(OpWrapper):
             why="verify over full probability tiles, partial tiles and an FP32 split merge",
             spec={"width": 9, "lengths": (521, 137)},
         ),
+        Cell(
+            why="TP8 one-token suffix with an inactive lane and a page boundary",
+            spec={"width": 1, "lengths": (0, 32, 33), "kv_heads": 1},
+        ),
+        Cell(
+            why="TP8 verification suffix with a partial page and an inactive lane",
+            spec={"width": 9, "lengths": (35, 0, 521), "kv_heads": 1},
+        ),
     )
 
     def __call__(
         self,
-        plan: GenerationReadPlan,
+        plan: GenerationReadPlan | VerifyPlan,
         width: int,
         q: torch.Tensor,
         out: torch.Tensor,
@@ -100,6 +119,9 @@ class PagedGenerationRead(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
     ) -> torch.Tensor:
+        if isinstance(plan, VerifyPlan):
+            return plan.bind(q, pages, out, table, lengths, HEAD_DIM**-0.5, width=width)()
+
         from cuda.bindings import driver
 
         batch = lengths.numel()
@@ -133,7 +155,7 @@ class PagedGenerationRead(OpWrapper):
 
     def reference(
         self,
-        plan: GenerationReadPlan,
+        plan: GenerationReadPlan | VerifyPlan,
         width: int,
         q: torch.Tensor,
         out: torch.Tensor,
@@ -141,6 +163,7 @@ class PagedGenerationRead(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
     ) -> torch.Tensor:
+        kv_heads = pages.shape[1]
         result = torch.zeros_like(out)
         for r, n in enumerate(lengths.tolist()):
             if not n:
@@ -150,21 +173,21 @@ class PagedGenerationRead(OpWrapper):
                 .index_select(0, ids.long())
                 .view(pages.dtype)
                 .transpose(0, 1)
-                .reshape(KV_HEADS, -1, HEAD_DIM)[:, :n]
+                .reshape(kv_heads, -1, HEAD_DIM)[:, :n]
                 .double()
                 for ids in table[r, :, : math.ceil(n / PAGE)]
             )
             for j in range(width):
                 i = r * width + j
                 end = n - width + j + 1
-                query = q[i].reshape(KV_HEADS, GROUP, HEAD_DIM).double()
+                query = q[i].reshape(kv_heads, GROUP, HEAD_DIM).double()
                 scores = (query @ k[:, :end].transpose(1, 2)) * HEAD_DIM**-0.5
                 result[i] = (scores.softmax(-1) @ v[:, :end]).flatten(0, 1)
         return result
 
     def is_valid(
         self,
-        plan: GenerationReadPlan,
+        plan: GenerationReadPlan | VerifyPlan,
         width: int,
         q: torch.Tensor,
         out: torch.Tensor,
@@ -172,7 +195,9 @@ class PagedGenerationRead(OpWrapper):
         table: torch.Tensor,
         lengths: torch.Tensor,
     ) -> None:
+        assert pages.shape[1] == (1 if isinstance(plan, VerifyPlan) else KV_HEADS)
         assert plan.partials.dtype == torch.float32 and plan.counters.dtype == torch.int32
+        assert plan.partials.device == plan.counters.device == q.device
         assert all(
             out.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
             for t in (q, pages, table, lengths, plan.partials, plan.counters)

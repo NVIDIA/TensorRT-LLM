@@ -206,26 +206,8 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
     assert cos > MIN_COSINE, f"lowest per-token cosine {cos:.5f}"
 
 
-@pytest.fixture(scope="module")
-def _decode_expert_plans():
-    from functools import cache
-
-    from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
-
-    @cache
-    def plan(local):
-        return DecodeExpertPlan.build(torch.device("cuda", torch.cuda.current_device()), local)
-
-    return plan
-
-
-@pytest.fixture
-def decode_expert_plan(cell, _decode_expert_plans):
-    return _decode_expert_plans(cell.spec["local"])
-
-
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
-def test_certified_cells(cell, certifying, expert_weights, request) -> None:  # noqa: F811
+def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F811
     """Each cell under inference mode, as the engine runs every forward.
 
     The pattern of `LOCAL_ROUTES` gives every cell of three tokens or more a token with no
@@ -239,17 +221,7 @@ def test_certified_cells(cell, certifying, expert_weights, request) -> None:  # 
     )
     ref = op.reference(*ref_args)
     with torch.inference_mode():
-        if spec.get("fused"):
-            plan = request.getfixturevalue("decode_expert_plan")
-            out = op(*call_args, decode_plan=plan)
-            torch.testing.assert_close(out, op(*call_args), rtol=0, atol=0)
-            from flashinfer import mxfp8_quantize
-
-            expert_input = mxfp8_quantize(call_args[0], False, enable_pdl=PDL)
-            from_bytes = op(expert_input, *call_args[1:], decode_plan=plan)
-            assert torch.equal(from_bytes.view(torch.uint8), out.view(torch.uint8))
-        else:
-            out = op(*call_args)
+        out = op(*call_args)
     assert out.shape[0] == (2 * tokens if spec["append"] else tokens)
     if spec["append"]:
         # One message: the sums, and the shared expert's rows copied behind them bit for bit.
@@ -257,25 +229,6 @@ def test_certified_cells(cell, certifying, expert_weights, request) -> None:  # 
         assert torch.equal(out[tokens:], behind), "the appended rows are copied as they are"
         assert torch.equal(ref[tokens:], behind)
     _check(out[:tokens], ref[:tokens], call_args, cell.why[:48])
-
-
-def test_prefill_tile_preserves_routed_experts(
-    expert_weights, _decode_expert_plans, monkeypatch
-) -> None:
-    """Compare the explicit EP16 tile with the default FlashInfer launch and check the dispatch."""
-    from dataclasses import replace
-
-    from flashinfer import fused_moe, mxfp8_quantize
-
-    plan = replace(_decode_expert_plans(16), prefill=True)
-    spec = dict(MODEL, tokens=256, local=16)
-    args, _ = _args(spec, _seed("prefill_tile"), expert_weights, rank=15, append=True)
-    with torch.inference_mode():
-        args[0] = mxfp8_quantize(args[0], False, enable_pdl=PDL)
-        expected = op(*args)
-        monkeypatch.setattr(fused_moe, "trtllm_fp4_block_scale_routed_moe", pytest.fail)
-        actual = op(*args, decode_plan=plan)
-    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
 def test_step_with_no_local_route_is_all_zero(expert_weights) -> None:

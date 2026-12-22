@@ -149,39 +149,6 @@ explicit request is rejected rather than silently falling back. These controls a
 to Ergo: revisit them when the loader represents per-layer storage and recovery directly,
 or when matched serving, precision and accuracy results establish a common default.
 
-### Multi-turn serving on GB300
-
-Use the [context](../../../../../examples/configs/curated/ergo-gb300-agentic-prefill.yaml)
-and [generation](../../../../../examples/configs/curated/ergo-gb300-agentic-decode.yaml)
-profiles for long conversations with mixed global KV storage. Start three context workers
-and two generation workers on the same NVLink domain. Give each context worker one
-four-GPU tray and each generation worker two trays. Use the same target and draft
-checkpoints on all ranks. Set `speculative_model` to the local drafter path when offline.
-
-For native disaggregated serving, use the worker profiles with `trtllm-serve --config`.
-Set the worker addresses in the [frontend configuration](../../../../../examples/disaggregated/ergo-gb300-agentic.yaml).
-Start the frontend with `trtllm-serve disaggregated --config <frontend-file>`.
-Send a stable `x-correlation-id` for each conversation.
-The context router keeps related requests together to reuse prefixes.
-The generation router assigns each request to an available worker.
-
-With Dynamo, use the profiles as the engine arguments. Set the session affinity
-timeout only on the prefill workers. Pass `--router-mode least-loaded` and
-`--router-session-affinity-ttl-secs 14400` together on those workers.
-Keep the frontend and generation workers in least-loaded mode without a session timeout.
-Send a stable `x-dynamo-session-id` for each conversation.
-
-Each context rank uses 192 GiB of host memory for KV offload. Check the available
-host memory before launch. The two profiles use different GPU cache budgets.
-`pool_ratio` gives byte shares in layer group order, starting with the sliding layers,
-then the global layers and finally the drafter. The target window pattern excludes
-the drafter. Keep the full-attention entry equal to `max_seq_len`.
-
-For a different GPU KV budget, divide each window pool's required bytes by the
-available bytes per rank. Give the remaining share to global attention.
-Keep enough blocks for all active windows and one prefill chunk.
-Verify the resulting capacity on each worker before increasing the batch size.
-
 ### DSpark
 
 Split mode: the ModelCore is the target, and the engine's DSpark worker verifies, accepts and

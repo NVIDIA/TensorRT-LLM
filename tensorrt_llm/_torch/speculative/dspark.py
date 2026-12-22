@@ -25,7 +25,7 @@ import math
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, cast
 
 import torch
 from torch import nn
@@ -2455,13 +2455,14 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
 
     def enable_fused_ancestral_sampling(self, draft_model: nn.Module) -> bool:
         """Prepare a filtered Markov sampler after loading the draft head on all TP ranks."""
+        spec_config = cast("DSparkDecodingConfig", self.spec_config)
         if (
             self.mapping is None
             or self.mapping.tp_size != 16
             or self.mapping.enable_attention_dp
             or self._tp_sample_mapping is not None
-            or not self.spec_config.use_ancestral_draft_sampling
-            or self.spec_config.max_draft_len != 8
+            or not spec_config.use_ancestral_draft_sampling
+            or spec_config.max_draft_len != 8
             or not draft_model.has_markov_head
         ):
             return False

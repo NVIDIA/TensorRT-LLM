@@ -143,9 +143,7 @@ def _store_worker() -> DFlashWorker:
 
 def test_projection_and_plain_capture_store_the_same_context() -> None:
     positions = torch.tensor([0, 1, 2, 0, 1])
-    attn = SimpleNamespace(
-        num_ctx_tokens=5, num_contexts=2, _seq_lens=[3, 2], kv_cache_manager=None
-    )
+    attn = SimpleNamespace(num_ctx_tokens=5, num_contexts=2, _seq_lens=[3, 2])
     hidden = torch.arange(5 * HIDDEN, dtype=torch.float32).view(5, HIDDEN)
     draft = _Drafter()
     captured = torch.cat([hidden, -hidden], dim=1)
@@ -224,9 +222,7 @@ def test_retained_prefill_writes_each_row_once(fused: bool) -> None:
     metadata = SimpleNamespace(
         request_ids=[101, 102], host_position_ids=positions, get_hidden_states=lambda n: hidden[:n]
     )
-    attn = SimpleNamespace(
-        num_contexts=2, num_ctx_tokens=9, _seq_lens=[6, 3], kv_cache_manager=None
-    )
+    attn = SimpleNamespace(num_contexts=2, num_ctx_tokens=9, _seq_lens=[6, 3])
     worker._store_prefill_context(draft, metadata, attn, positions, len(positions))
 
     assert attempts == ([0, 1] if fused else [])

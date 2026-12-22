@@ -25,7 +25,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from ..flashinfer_utils import get_env_enable_pdl
+from .linear_block_verify import VERIFICATION_FP_OPTIONS
 
 __all__ = ["sample_block_emission", "start_program"]
 
@@ -147,7 +147,11 @@ def _draw_token(
 
 
 def sample_block_emission(
-    weights: torch.Tensor, seed: torch.Tensor | None, offset: torch.Tensor | None
+    weights: torch.Tensor,
+    seed: torch.Tensor | None,
+    offset: torch.Tensor | None,
+    *,
+    pdl: bool = False,
 ) -> torch.Tensor | None:
     """Return the int32 token of shape [1], or None for an unsupported layout.
 
@@ -155,6 +159,7 @@ def sample_block_emission(
         weights: Nonnegative FP32 residual or bonus weights of shape [1, vocab].
         seed: Per-request int64 Philox seed of shape [1].
         offset: Per-request int64 acceptance offset of shape [1].
+        pdl: Use programmatic dependent launch for both emission kernels.
     """
     if (
         not weights.is_cuda
@@ -184,8 +189,7 @@ def sample_block_emission(
     partials = weights.new_empty((columns,))
     tickets = weights.new_empty((1,), dtype=torch.int32)
     token = weights.new_empty((1,), dtype=torch.int32)
-    pdl = get_env_enable_pdl()
-    options = dict(enable_fp_fusion=False, enable_reflect_ftz=False, launch_pdl=pdl, num_warps=4)
+    options = dict(num_warps=4, launch_pdl=pdl, **VERIFICATION_FP_OPTIONS)
     _chunk_max[(chunks,)](weights, maxima, indices, tickets, chunk, pdl, **options)
     _draw_token[(columns // width,)](
         weights,

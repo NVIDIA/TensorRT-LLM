@@ -308,7 +308,7 @@ class ErgoMxfp4DefaultWeights:
         if replicate_kv:
             assert heads_q * 2 * cfg.num_key_value_heads == cfg.num_attention_heads
         local_experts = cfg.num_experts // m.moe_ep_size
-        replicated = core.model_config.moe_load_balancer is not None
+        replicated = getattr(core.model_config, "moe_load_balancer", None) is not None
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             num_dense=cfg.num_dense_blocks,

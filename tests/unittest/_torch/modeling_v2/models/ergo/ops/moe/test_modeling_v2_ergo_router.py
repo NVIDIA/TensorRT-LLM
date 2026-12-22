@@ -7,10 +7,7 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
-    DOT_ROWS,
-    ergo_prefill_router,
-)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import DOT_ROWS
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import ergo_router as op
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
     ergo_router_logits as logits_op,
@@ -271,29 +268,3 @@ def test_guard_refuses_more_than_256_experts() -> None:
     logits, bias = _inputs(2, 512, 7)
     with pytest.raises(AssertionError, match="256"):
         op.is_valid(logits, bias, 8, SCALE)
-
-
-@pytest.mark.parametrize(
-    "cell", ergo_prefill_router.CELLS, ids=[c.why for c in ergo_prefill_router.CELLS]
-)
-def test_prefill_router(cell, certifying) -> None:  # noqa: F811
-    """The chosen rows include a tie and a full sigmoid underflow."""
-    certifying(ergo_prefill_router)
-    tokens = cell.spec["tokens"]
-    gen = torch.Generator(device="cuda").manual_seed(_seed(cell.why))
-    x = torch.zeros(tokens, 8192, device="cuda", dtype=torch.bfloat16)
-    x[:, 0] = torch.arange(tokens, device="cuda") % 4
-    x[0, 1] = 1
-    router = torch.zeros(256, 8192, device="cuda", dtype=torch.bfloat16)
-    router[:, 0] = (torch.arange(256, device="cuda") % 32) / 16
-    router[:, 1] = -128
-    bias = torch.zeros(256, device="cuda")
-    bias[7] = 0.75
-    up = torch.randn(tokens, 512, device="cuda", dtype=torch.bfloat16, generator=gen)
-    args = (x, router, bias, SCALE, up)
-    expected = ergo_prefill_router.reference(*args, enable_pdl=cell.spec["pdl"])
-    ids, weights, activated = ergo_prefill_router(*args, enable_pdl=cell.spec["pdl"])
-    assert activated.data_ptr() == up.data_ptr()
-    assert torch.equal(ids, expected[0])
-    torch.testing.assert_close(weights, expected[1], atol=0, rtol=WEIGHT_RTOL)
-    assert torch.equal(activated.view(torch.uint8), expected[2].view(torch.uint8))

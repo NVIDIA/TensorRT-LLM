@@ -1180,6 +1180,8 @@ class _Target:
             if side is not None and append is not None
             else ergo_mxfp4_experts
         )
+        if plan is not None:
+            run_experts = functools.partial(run_experts, decode_plan=plan)
         parts = []
         for start in range(0, route_rows, _MOE_MAX_ROWS):
             stop = min(start + _MOE_MAX_ROWS, route_rows)
@@ -1209,7 +1211,6 @@ class _Target:
                     dtype,
                     append,
                     pdl,
-                    decode_plan=plan,
                 )
             )
         if core.attention_dp:
@@ -1237,7 +1238,7 @@ class _Target:
             L.ffn_residual,
             next_norm,
             eps,
-            prefill_sms=self._prefill_sms,
+            **({"prefill_sms": self._prefill_sms} if self._prefill_sms else {}),
             **({"enable_pdl": True} if self._tp16_prefill and pdl else {}),
         )
 
@@ -1509,8 +1510,8 @@ class ModelingV2ErgoMxfp4Sm103Default(
         if model_config.quant_config.kv_cache_quant_algo == QuantAlgo.FP8:
             draft_config.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
         elif (
-            draft_config.torch_dtype != torch.bfloat16
-            or draft_config.quant_config.quant_algo is not None
+            getattr(draft_config, "torch_dtype", torch.bfloat16) != torch.bfloat16
+            or getattr(draft_config.quant_config, "quant_algo", None) is not None
             or draft_config.quant_config.kv_cache_quant_algo is not None
         ):
             raise ValueError("Ergo DSpark requires BF16 draft weights and BF16 draft KV")

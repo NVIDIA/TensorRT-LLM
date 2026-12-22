@@ -357,19 +357,6 @@ class ErgoContextWindows:
             )
 
     @contextmanager
-    def borrow_window(
-        self, request_id: int, stream: torch.cuda.Stream, *, start: int, count: int
-    ) -> Iterator[RecoveryWindowPages | None]:
-        """Borrow around the entire forward, including replay and draft stores on this stream."""
-        window = self._windows.get(request_id)
-        if window is None:
-            yield None
-            return
-        with self._read_window(request_id, window, stream, start, count) as pages:
-            yield pages
-        window.enqueued_end = start + count
-
-    @contextmanager
     def _read_window(
         self, rid: int, window: _ActiveWindow, stream: torch.cuda.Stream, start: int, count: int
     ) -> Iterator[RecoveryWindowPages]:

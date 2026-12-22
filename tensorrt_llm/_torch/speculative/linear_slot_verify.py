@@ -23,9 +23,13 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from ..flashinfer_utils import get_env_enable_pdl
 from .linear_block_emission import sample_block_emission, start_program
-from .linear_block_verify import _accept_uniforms, _place, zero_padding_rows_inplace
+from .linear_block_verify import (
+    VERIFICATION_FP_OPTIONS,
+    _accept_uniforms,
+    _place,
+    zero_padding_rows_inplace,
+)
 from .linear_target_probs import target_probs
 
 if TYPE_CHECKING:
@@ -192,6 +196,8 @@ def _verify_slot(
     target: torch.Tensor,
     seed: torch.Tensor,
     offset: torch.Tensor,
+    *,
+    pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Read the request slot directly and return the accepted token row and its length."""
 
@@ -203,8 +209,7 @@ def _verify_slot(
     selected_weight = target.new_empty((1,))
     use_residual = tokens.new_empty((1,))
     weights = target.new_empty((1, vocab))
-    pdl = get_env_enable_pdl()
-    options = dict(num_warps=4, launch_pdl=pdl, enable_fp_fusion=False, enable_reflect_ftz=False)
+    options = dict(num_warps=4, launch_pdl=pdl, **VERIFICATION_FP_OPTIONS)
     common = (
         target,
         proposals,
@@ -230,7 +235,7 @@ def _verify_slot(
     _slot_emission[(chunks,)](
         *common, count, selected_weight, use_residual, weights, *args, **options
     )
-    emitted = sample_block_emission(weights, seed, offset)
+    emitted = sample_block_emission(weights, seed, offset, pdl=pdl)
     if emitted is None:
         return None
     accepted = tokens.new_empty((1, 9))
@@ -244,6 +249,8 @@ def verify_linear_rejection(
     metadata: SpecMetadata,
     seed: torch.Tensor,
     offset: torch.Tensor,
+    *,
+    pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Verify a single edited nine-row target block, or decline unsupported layouts.
 
@@ -253,6 +260,7 @@ def verify_linear_rejection(
         metadata: Stable slot IDs, proposal buffers and sampling parameters.
         seed: The request's int64 RNG seed.
         offset: The request's int64 acceptance offset.
+        pdl: Use programmatic dependent launch for verification and emission.
     """
     proposals = metadata.draft_probs
     slots = metadata.batch_slot_ids
@@ -299,5 +307,12 @@ def verify_linear_rejection(
     if target is None:
         return None
     return _verify_slot(
-        tokens.to(torch.int32).contiguous(), proposals, slots, lengths, target, seed, offset
+        tokens.to(torch.int32).contiguous(),
+        proposals,
+        slots,
+        lengths,
+        target,
+        seed,
+        offset,
+        pdl=pdl,
     )

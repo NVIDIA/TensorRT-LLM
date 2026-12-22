@@ -25,6 +25,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
+from .linear_block_verify import VERIFICATION_FP_OPTIONS
 
 __all__ = ["target_probs"]
 
@@ -867,8 +868,7 @@ def target_probs(
         FSH=14,
         LT=512,
         num_warps=8,
-        enable_fp_fusion=False,
-        enable_reflect_ftz=False,
         launch_cooperative_grid=True,
+        **VERIFICATION_FP_OPTIONS,
     )
     return out

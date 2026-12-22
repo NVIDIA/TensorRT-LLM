@@ -637,22 +637,37 @@ class ErgoMxfp4Experts(OpWrapper):
             assert x.dtype == torch.float8_e4m3fn and x.ndim == 2 and x.shape[1] % 32 == 0
             assert x.is_contiguous() and scales.is_contiguous() and scales.dtype == torch.uint8
             assert scales.shape == (x.numel() // 32,) and scales.device == x.device
+            if decode_plan is not None:
+                assert x.data_ptr() % 16 == 0 and scales.data_ptr() % 4 == 0, (
+                    "the decode plan copies 16 activation bytes and four scale bytes at a time"
+                )
         else:
             assert x.dtype == torch.bfloat16, "unquantized expert input must be bf16"
-        hidden = x.shape[1]
+        assert x.ndim == 2
+        tokens, hidden = x.shape
         if append_stream is not None:
             assert append is not None and append.device == append_stream.device == x.device
         if decode_plan is not None:
-            assert top_k == 8 and x.shape[1] == 8192 and intermediate_size == 4096
-            assert (
-                decode_plan.local_experts == local_num_experts == fc1_w.shape[0] == fc2_w.shape[0]
+            assert top_k == 8 and hidden == 8192 and intermediate_size == 4096
+            assert decode_plan.local_experts == local_num_experts
+            packed = (fc1_w, fc1_s, fc2_w, fc2_s)
+            assert x.is_cuda and x.is_contiguous()
+            assert all(t.is_contiguous() and t.data_ptr() % 32 == 0 for t in packed), (
+                "the decode plan requires contiguous, 32-byte aligned weights and scales"
             )
-            assert all(t.is_contiguous() for t in (x, fc1_w, fc1_s, fc2_w, fc2_s))
+            operands = (*packed, topk_ids, topk_weights, scale_ones, expert_norm_scale)
+            assert all(t.device == x.device for t in operands), "all operands must share one device"
         assert topk_ids.dtype == torch.int32 and topk_weights.dtype == torch.float32
+        assert topk_ids.shape == topk_weights.shape == (tokens, top_k), (
+            "the kernel reads top_k IDs and weights per token"
+        )
+        assert fc1_w.dtype == fc2_w.dtype == torch.uint8, "MXFP4 weights are packed uint8"
         assert fc1_w.shape == (local_num_experts, intermediate_size, hidden // 2), (
             "fc1_w is [E, I, H / 2]: ungated experts have I rows, not 2 I"
         )
         assert fc2_w.shape == (local_num_experts, hidden, intermediate_size // 2)
+        assert fc1_s.shape == (local_num_experts, intermediate_size, hidden // 32)
+        assert fc2_s.shape == (local_num_experts, hidden, intermediate_size // 32)
         assert fc1_s.dtype == torch.uint8 and fc2_s.dtype == torch.uint8, (
             "scales are kernel-layout uint8 (kernel_scales)"
         )
@@ -667,6 +682,7 @@ class ErgoMxfp4Experts(OpWrapper):
             "the combine reads a token's routes as top_k consecutive values"
         )
         if append is not None:
+            assert append.device == x.device
             assert append.shape == x.shape and append.dtype == out_dtype, (
                 "append is [T, H] in the output dtype: it is copied behind the sums as is"
             )
