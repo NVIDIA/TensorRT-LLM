@@ -4235,6 +4235,26 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
         ws.nbytes == CSA2FlashInfer._FLOAT_WORKSPACE_PLACEHOLDER_BYTES for ws in seen_workspaces
     )
 
+    # Layers sharing a kv_cache_manager share one plan store per geometry (1 build instead of N).
+    shared_kvm = SimpleNamespace()
+    layer_a, layer_b = CSA2FlashInfer(), CSA2FlashInfer()
+    layer_a.attention = helper.attention
+    layer_b.attention = helper.attention
+    plans.clear()
+    selection[0] = torch.arange(4 * width, dtype=torch.int32).reshape(4, width) % 7
+    shared_meta = SimpleNamespace(
+        num_contexts=0,
+        shared_plan=True,
+        _csa2_graph_reserved=False,
+        kv_cache_manager=shared_kvm,
+    )
+    gen_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    q4 = torch.zeros(4, heads * 512, dtype=torch.bfloat16)
+    layer_a.forward_generation(q4, shared_meta, gen_args)
+    layer_b.forward_generation(q4, shared_meta, gen_args)
+    assert plans == [("paged", 4)]
+    assert getattr(shared_kvm, CSA2FlashInfer._SHARED_PLAN_STORE_ATTR)[1].keys() == {key(4)}
+
 
 @skip_pre_blackwell
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
