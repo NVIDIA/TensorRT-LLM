@@ -766,6 +766,13 @@ def test_generic_ce_source_keeps_broad_visualgen_selection(source: str) -> None:
     assert "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py" in selected
 
 
+def test_visualgen_native_header_change_selects_the_attribution_check():
+    selected = _visualgen_selection(
+        "tensorrt_llm/_torch/visual_gen/modeling_v2/catalog/activation/csrc/swigluBlockFp8.h"
+    )
+    assert "unittest/_torch/modeling_v2/test_modeling_v2_native_attribution.py" in selected
+
+
 def test_visualgen_h3_target_change_selects_dependency_check():
     selected = _visualgen_selection(
         "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/schedule.py"
