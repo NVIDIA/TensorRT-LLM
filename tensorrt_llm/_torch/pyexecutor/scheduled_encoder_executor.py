@@ -753,8 +753,11 @@ class ScheduledEncoderExecutor:
                 request.set_first_scheduled_time()
         batch = ScheduledRequests()
         batch.context_requests_last_chunk = requests
-        # The runner records it after its forward, so the next launch waits on it for about a
-        # forward: a result wait.
+        # The runner records it once the staging memory is consumed: before it queues the graph
+        # replay or eager forward (EncoderRunner), or after its forward (the multimodal runner).
+        # The event completes only after all earlier work on the stream, so the next launch's wait
+        # can span a forward's tail: a result wait, which sleeps unless the waiting thread runs on
+        # cores of its own.
         staged = host_completion_event("result")
         inputs = ScheduledInputs(
             batch=batch,
