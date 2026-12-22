@@ -2240,8 +2240,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             first_failure = first_failure or first
             loaded_bytes += loaded
             store_calls += calls
-        if error is not None:
+        if isinstance(error, Exception):
             raise error
+        if error is not None:
+            # A SystemExit or similar from a copy thread: raised as an error
+            # the load thread reports, so the request fails instead of
+            # resuming with pages a range never wrote.
+            raise RuntimeError(
+                f"an EGM load range stopped with {type(error).__name__}: {error}"
+            ) from error
         return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
 
     # ---- asynchronous load path ----

@@ -6154,6 +6154,31 @@ def test_egm_refuses_a_cold_page_codec(store_config, fake_store, egm_env):
             pass
 
 
+def test_egm_fanout_fails_the_request_when_a_range_exits(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A copy thread that stops with SystemExit must fail the request, not
+    # report it loaded with pages that range never wrote.
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes)
+        exiting_key = worker._namespaces[0].key(hashes[-1])
+
+        def get(keys, addresses, sizes, *grouped):
+            if exiting_key in keys:
+                raise SystemExit("copy thread stopped")
+            return [sum(size) for size in sizes]
+
+        fake_store.batch_get_into_multi_buffers = get
+        queue_async(
+            worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+        )
+        wait_async_idle(worker)
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [7])
+
+
 def test_egm_fanout_retires_every_range_before_raising(
     store_config, fake_store, monkeypatch, egm_env
 ):

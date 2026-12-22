@@ -1383,8 +1383,9 @@ class StoreHostDonor:
         memory in use). ``spare`` is room it must leave on both on top.
         ``reused`` is memory this donor's failed EGM setups took from ``node``
         and the driver backs this allocation from first: it is already gone
-        from the node's free memory and charged to the job, so every room
-        check needs that much less.
+        from the node's free memory, so the node test needs that much less.
+        The cgroup and AUTO job-bound tests credit nothing: a wrong credit
+        there could cross a hard limit.
 
         The registering thread is bound to ``node`` (``MPOL_BIND``), which keeps
         a segment mounted at ``cpu:<node>`` there. It also keeps a new client's
@@ -1417,7 +1418,7 @@ class StoreHostDonor:
         # can be far smaller than the node: refuse what cannot fit under it.
         job = self._job_memory()
         limit, nonfile = job.get("limit"), job.get("nonfile")
-        if limit is not None and (nonfile is None or node_need > limit - nonfile):
+        if limit is not None and (nonfile is None or need > limit - nonfile):
             held = "unknown" if nonfile is None else f"{nonfile / _GIB:.1f} GiB"
             raise _NoRoom(
                 f"{LOG_TAG}: {need / _GIB:.1f} GiB does not fit the memory cgroup "
@@ -1429,9 +1430,7 @@ class StoreHostDonor:
             reserve = self._late_process_reserve() + spare
             # An EGM AUTO segment, like AUTO sizing, needs a readable bound.
             unbounded = self.egm and not bound.limited
-            if unbounded or (
-                bound.limited and (bound.room is None or node_need + reserve > bound.room)
-            ):
+            if unbounded or (bound.limited and (bound.room is None or need + reserve > bound.room)):
                 room = (
                     f"unreadable {bound.unreadable}"
                     if bound.room is None
@@ -1459,14 +1458,14 @@ class StoreHostDonor:
         job = self._job_memory()
         limit, nonfile = job.get("limit"), job.get("nonfile")
         if limit is not None and nonfile is not None:
-            room = min(room, limit - nonfile + max(0, reused))
+            room = min(room, limit - nonfile)
         if auto:
             room -= self._socket_margin()
             bound = _job_bound(job, self.late_auto.job_memory_limit)
             if not bound.limited or bound.room is None:
                 # AUTO sizing lends nothing without a readable job bound.
                 return 0
-            room = min(room, bound.room + max(0, reused) - self._late_process_reserve())
+            room = min(room, bound.room - self._late_process_reserve())
         return max(0, room - self.local_buffer_size)
 
     def _late_process_reserve(self) -> int:
@@ -1569,7 +1568,7 @@ class StoreHostDonor:
         buffer = self.local_buffer_size if client else 0
         obtainable, socket_room = self._socket_room(node, buffer)
         # Memory this donor's failed EGM setups keep on the node backs the
-        # share first and is already charged, as in `_check_headroom`.
+        # share first, as in `_check_headroom` (the node term only).
         reused = self._kept_on(node) if self.egm else 0
         # An unreadable socket cannot keep its headroom checked: lend nothing.
         fits = [0 if socket_room is None else socket_room + reused]
@@ -1583,7 +1582,7 @@ class StoreHostDonor:
                 fits.append(0)
             else:
                 # Keep the peak-process reserve the planned size was computed with.
-                fits.append(bound.room + reused - self._late_process_reserve() - buffer)
+                fits.append(bound.room - self._late_process_reserve() - buffer)
         # Mooncake bills whole slabs, so a share is sized by its rounded charge.
         fit = largest_granule_multiple(min(fits), auto.granularity)
         if fit >= reg.bytes:
