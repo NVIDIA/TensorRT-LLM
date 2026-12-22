@@ -40,7 +40,7 @@ os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import List, Optional
 
 import numpy as np
 import pytest
@@ -775,32 +775,14 @@ def create_transfer_worker_setup(
 
 
 def _shutdown_transfer_worker_setup(setup: dict) -> None:
-    """Close cache managers on their CUDA device after stopping transfer workers.
-
-    The generation workers stop first, so that live context workers receive their
-    DEREGISTER_RANK_INFO. A stopped context worker makes each generation shutdown wait the full
-    deregistration deadline. Each worker and manager stops also when an earlier one raises; the
-    first error is raised at the end. A leaked worker keeps its NIXL agent name and fails later
-    tests.
-    """
-    first_error: Optional[Exception] = None
-
-    def stop(shutdown: Callable[[], None]) -> None:
-        nonlocal first_error
-        try:
-            shutdown()
-        except Exception as error:
-            first_error = first_error or error
-
-    for side in ("gen", "ctx"):
+    """Close cache managers on their CUDA device after stopping transfer workers."""
+    for side in ("ctx", "gen"):
         for worker in setup[f"{side}_transfer_workers"]:
-            stop(worker.shutdown)
+            worker.shutdown()
     torch.cuda.set_device(setup["device_id"])
     for side in ("ctx", "gen"):
         for manager in setup[f"{side}_kv_cache_managers"]:
-            stop(manager.shutdown)
-    if first_error is not None:
-        raise first_error
+            manager.shutdown()
 
 
 def get_block_data(
@@ -1946,7 +1928,10 @@ def test_receive_without_context_session_fails_after_sweep(schedule_style):
         # The same workers keep serving ordinary transfers.
         add_and_verify_request(setup, 0, 1, setup["request_len"], send_first=True)
     finally:
-        _shutdown_transfer_worker_setup(setup)
+        for worker in setup["ctx_transfer_workers"]:
+            worker.shutdown()
+        for worker in setup["gen_transfer_workers"]:
+            worker.shutdown()
 
 
 @pytest.mark.timeout(120)

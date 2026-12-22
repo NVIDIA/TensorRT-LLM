@@ -38,7 +38,6 @@ def worker(monkeypatch):
         _remote_agent_descriptors={"decode11": b"peer"},
         _deferred_remote_agents={},
         _peer_transfer_counts={},
-        _departed_peers={},
         _device_id=0,
         _registrar=Mock(),
         _unreleased_statuses=[],

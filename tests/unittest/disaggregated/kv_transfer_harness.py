@@ -509,10 +509,7 @@ def run_kv_transfer_test(
         )
 
     finally:
-        # The generation transceivers shut down first, so that live context ranks receive their
-        # DEREGISTER_RANK_INFO. A stopped context rank makes each generation shutdown wait the
-        # full deregistration deadline.
-        for tc in gen_tcs + ctx_tcs:
+        for tc in ctx_tcs + gen_tcs:
             try:
                 tc.shutdown()
             except Exception:

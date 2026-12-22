@@ -1698,38 +1698,6 @@ def test_send_disagg_ctx_kv_sends_intermediate_chunk_when_not_cancelled():
     transceiver.respond_and_send_async.assert_called_once_with(request)
 
 
-@pytest.mark.parametrize("is_last_chunk", [False, True], ids=["intermediate", "final"])
-def test_send_disagg_ctx_kv_fails_only_the_request_whose_send_raised(is_last_chunk):
-    """The failed request is untracked and unpinned, and the next request is still sent."""
-    coordinator, transceiver, transfer_manager = _make_send_kv_coordinator([])
-    failed = _make_send_kv_request(is_last_chunk=is_last_chunk, request_id=7)
-    sent = _make_send_kv_request(is_last_chunk=is_last_chunk, request_id=8)
-    state_of_sent = sent.state
-
-    def respond_and_send_async(request):
-        if request is failed:
-            raise RuntimeError("send failed")
-
-    transceiver.respond_and_send_async.side_effect = respond_and_send_async
-    # Only the final chunk starts a transfer.
-    transfer_manager.requests_in_transfer.return_value = (
-        {7: failed, 8: sent} if is_last_chunk else {}
-    )
-
-    coordinator.send_completed_context([failed, sent])
-
-    assert [c.args for c in transceiver.respond_and_send_async.call_args_list] == [
-        (failed,),
-        (sent,),
-    ]
-    assert failed.state == LlmRequestState.DISAGG_TRANS_ERROR
-    assert sent.state == state_of_sent
-    if is_last_chunk:
-        transfer_manager.end_transfer.assert_called_once_with(failed)
-    else:
-        transfer_manager.end_transfer.assert_not_called()
-
-
 def test_send_disagg_ctx_kv_sends_final_chunk_in_generation_complete_state():
     """The final context slice is not suppressed by the intermediate-slice state gate."""
     coordinator, transceiver, transfer_manager = _make_send_kv_coordinator([])

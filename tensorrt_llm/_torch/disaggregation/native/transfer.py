@@ -26,16 +26,14 @@ import time
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from itertools import islice
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Optional, Union, cast
 
 import msgpack
 import numpy as np
 import torch
-import zmq
 
 try:
     from cuda.bindings import runtime as cudart
@@ -146,21 +144,6 @@ _RANK_INFO_NONCE_BYTES = 32
 _RANK_INFO_AUTH_TAG_BYTES = 32
 _RANK_INFO_CHALLENGE_CACHE_SIZE = 4096
 _RANK_INFO_CHALLENGE_TTL_S = 10.0
-# Receiver.shutdown: total time to queue and flush DEREGISTER_RANK_INFO to the context ranks. A live
-# context rank receives it in milliseconds. A context rank that has stopped never receives it, and the
-# shutdown waits the full deadline, so keep it short.
-_DEREGISTER_RANK_INFO_DEADLINE_S = 0.25
-# Receiver.shutdown: the most temporary DEALER sockets, each with its own ZeroMQ context and I/O
-# thread, that are open at a time to send DEREGISTER_RANK_INFO.
-_DEREGISTER_RANK_INFO_DEALER_BATCH = 32
-# Sender: the number of departed peers that it remembers, to ignore their late registrations. A late
-# registration arrives within seconds of the departure, so only the most recent departures matter. A
-# departed peer with writes in flight stays beyond this limit.
-_DEPARTED_PEER_LIMIT = 4096
-# A generation rank sends a random token of this size with each REGISTER_RANK_INFO and again with
-# its DEREGISTER_RANK_INFO. A context rank accepts the departure only with the token of the
-# registration.
-_REGISTRATION_TOKEN_BYTES = 16
 
 
 def _validate_rank_info_auth_key(key: Optional[bytes]) -> Optional[bytes]:
@@ -203,16 +186,11 @@ class OlderReleaseRequestError(ValueError):
 
 
 class _DestinationDrainUnproven(RuntimeError):
-    """A failed bounce write may still have a remote scatter.
-
-    ``peer_lease`` holds the write count of each peer of the write. Its holder closes it after the
-    scatter drains, so that a departure or a reload cannot replace the peer while the scatter runs.
-    """
+    """A failed bounce write may still have a remote scatter."""
 
     def __init__(self, detail: Optional[str], status: TransferStatus) -> None:
         super().__init__(detail)
         self.status = status
-        self.peer_lease = ExitStack()
 
 
 class _RequestNotSent(RuntimeError):
@@ -453,7 +431,6 @@ class MessageType:
     REGISTER_RANK_INFO_ACK = b"REGISTER_RANK_INFO_ACK"
     REGISTER_RANK_INFO_ERROR = b"REGISTER_RANK_INFO_ERROR"
     REGISTER_RANK_INFO_RETRYABLE_ERROR = b"REGISTER_RANK_INFO_RETRYABLE_ERROR"
-    DEREGISTER_RANK_INFO = b"DEREGISTER_RANK_INFO"
     AUX_AGENT_RESULT = b"AUX_AGENT_RESULT"
     CANCEL_SESSION = b"CANCEL_SESSION"
     SESSION_QUIESCED = b"SESSION_QUIESCED"
@@ -873,9 +850,6 @@ class _PendingSettlement:
     report_error_logged: bool = False
     bounce_status: Optional[TransferStatus] = None
     session: Optional["TxSession"] = None
-    # The write counts of the peers that a deferred bounce scatter can still access. They end when
-    # the settlement reports.
-    peer_lease: ExitStack = field(default_factory=ExitStack)
 
 
 class SendTaskBase(_LogicalTask):
@@ -1086,8 +1060,6 @@ class Sender(SenderBase):
         self._recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
         self._retirement_timeout_s = _FALLBACK_TX_OVERALL_TIMEOUT_S
         self._recover_agent: Optional[Callable[[int], None]] = None
-        # The caches from here to _peer_instance_names are keyed by peer agent name.
-        # _forget_peer_locked drops a departed peer from each one; add a new per-peer cache there.
         self._remote_agent_descriptors: dict[str, bytes] = {}
         self._deferred_remote_agents: dict[str, tuple[bytes, float]] = {}
         self._peer_load_failures: dict[str, int] = {}
@@ -1102,14 +1074,7 @@ class Sender(SenderBase):
         self._instance_disconnect_failures: dict[str, int] = {}
         self._instance_probe_hold_until: dict[str, float] = {}
         self._fenced_probe_statuses: dict[int, tuple[str, list[bool]]] = {}
-        # Writes in flight to each peer, in every profile.
         self._peer_transfer_counts: dict[str, int] = {}
-        # Peer name -> the registration token of the peer. Empty for a peer of an older build.
-        self._peer_registration_tokens: dict[str, bytes] = {}
-        # Peers that sent DEREGISTER_RANK_INFO, oldest first, with the token of the departure. A
-        # departed peer takes no new write and no later registration with that token. Its agent
-        # entry is invalidated when its last write ends. See _DEPARTED_PEER_LIMIT.
-        self._departed_peers: dict[str, bytes] = {}
         self._peer_refresh_enabled = (
             _ucx_peer_refresh_supported()
             and not enforce_physical_ownership
@@ -1195,6 +1160,13 @@ class Sender(SenderBase):
     def _get_req_info(self, unique_rid: Optional[int]) -> Optional[dict]:
         with self._peer_requests_lock:
             return self._peer_requests.get(unique_rid)
+
+    def _get_first_req_info(self, unique_rid: Optional[int]) -> Optional[RecvReqInfo]:
+        with self._peer_requests_lock:
+            reqs = self._peer_requests.get(unique_rid)
+            if not reqs:
+                return None
+            return next(iter(reqs.values()))
 
     def _remove_req_info(self, unique_rid: int):
         with self._peer_requests_lock:
@@ -1448,17 +1420,20 @@ class Sender(SenderBase):
                         self._pre_cancelled_rids.pop(unique_rid, None)
             return
 
-        with self._peer_requests_lock:
-            req_infos = list(self._peer_requests.get(unique_rid, {}).values())
-        departed = self._departed_peer_needed_by(req_infos)
-        if departed is not None:
-            self._fail_session_of_departed_peer(tx_session, departed)
-        if self.has_all_peer_req_infos(unique_rid):
-            with tx_session.lock:
-                # The executor reads both without the lock, so publish the
-                # time first: a ready session always carries its time.
-                tx_session.peer_ready_time = time.monotonic()
-                tx_session.receiver_ready = True
+        req_info = self._get_first_req_info(unique_rid)
+
+        if req_info:
+            peer_ri = self._registrar.get_peer_rank_info(
+                req_info.instance_name, req_info.instance_rank
+            )
+            expected_count = len(self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank).ranks)
+            if self._is_req_ready(unique_rid, expected_count):
+                with tx_session.lock:
+                    # The executor reads both without the lock, so publish the
+                    # time first: a ready session always carries its time.
+                    tx_session.peer_ready_time = time.monotonic()
+                    tx_session.receiver_ready = True
+        return
 
     def _get_session(self, unique_rid: Optional[int]) -> Optional["TxSession"]:
         session_entry = self._sessions.get(unique_rid)
@@ -1794,16 +1769,22 @@ class Sender(SenderBase):
                         )
                     probed.add(name)
                     probed_instances.add(instance)
-            self._begin_peer_writes_locked(names)
             for name in probed:
                 probing.add(name)
             for instance in probed_instances:
                 instance_probing.add(instance)
+            for name in names:
+                self._peer_transfer_counts[name] = self._peer_transfer_counts.get(name, 0) + 1
         try:
             yield frozenset(probed)
         finally:
             with self._loaded_remote_agents_lock:
-                drained = self._end_peer_writes_locked(names)
+                drained: list[str] = []
+                for name in names:
+                    self._peer_transfer_counts[name] -= 1
+                    if self._peer_transfer_counts[name] == 0:
+                        del self._peer_transfer_counts[name]
+                        drained.append(name)
                 probing = getattr(self, "_peer_probing", None)
                 if probing is not None:
                     probing.difference_update(probed)
@@ -1814,50 +1795,6 @@ class Sender(SenderBase):
                     on_release()
                 for name in drained:
                     self._load_deferred_peer_locked(name)
-
-    @contextmanager
-    def _counted_peer_writes(self, requests: tuple[TransferRequest, ...]) -> Iterator[None]:
-        """Count the writes in flight to each peer, in profiles without the peer-refresh lease."""
-        names = {request.remote_name for request in requests}
-        with self._loaded_remote_agents_lock:
-            self._begin_peer_writes_locked(names)
-        try:
-            yield
-        finally:
-            with self._loaded_remote_agents_lock:
-                self._end_peer_writes_locked(names)
-
-    def _begin_peer_writes_locked(self, names: Iterable[str]) -> None:
-        """Count one more write in flight to each peer in ``names``.
-
-        Raises:
-            _TransferNotSubmittedError: A peer sent DEREGISTER_RANK_INFO and takes no new write.
-        """
-        for name in names:
-            if name in self._departed_peers:
-                raise _TransferNotSubmittedError(f"NIXL peer {name} deregistered")
-        counts = self._peer_transfer_counts
-        for name in names:
-            counts[name] = counts.get(name, 0) + 1
-
-    def _end_peer_writes_locked(self, names: Iterable[str]) -> list[str]:
-        """Count one write less to each peer, and invalidate a departed peer after its last write.
-
-        Returns:
-            The peers in ``names`` that have no write in flight and did not depart.
-        """
-        counts = self._peer_transfer_counts
-        drained: list[str] = []
-        for name in names:
-            counts[name] -= 1
-            if counts[name]:
-                continue
-            del counts[name]
-            if name in self._departed_peers:
-                self._release_departed_peer_locked(name)
-            else:
-                drained.append(name)
-        return drained
 
     def _submit_direct_transfer(
         self,
@@ -2085,26 +2022,15 @@ class Sender(SenderBase):
             return self._submit_direct_transfer(
                 task, peer_rank, requests, on_submitted, agent_generation, session
             )
-        # Every write counts toward its peer, so that a departed peer is invalidated only after its
-        # writes end. The peer-refresh lease also defers reloads while writes are in flight.
-        if not owned and getattr(self, "_peer_refresh_enabled", False):
-            peer_lease = self._peer_transfers(requests)
-        else:
-            peer_lease = self._counted_peer_writes(requests)
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(peer_lease)
-            except _TransferNotSubmittedError:
-                if owned:
-                    task.retire_unsubmitted_physical_operation(peer_rank)
-                raise
-            try:
-                return self._submit_fallback_transfer(
-                    task, peer_rank, request, requests, on_submitted, session, owned
-                )
-            except _DestinationDrainUnproven as error:
-                error.peer_lease = stack.pop_all()
-                raise
+        peer_lease = (
+            self._peer_transfers(requests)
+            if not owned and getattr(self, "_peer_refresh_enabled", False)
+            else nullcontext()
+        )
+        with peer_lease:
+            return self._submit_fallback_transfer(
+                task, peer_rank, request, requests, on_submitted, session, owned
+            )
 
     def _submit_fallback_transfer(
         self,
@@ -2131,15 +2057,11 @@ class Sender(SenderBase):
             ) from error
         if not owned:
             with session.lock if session is not None else nullcontext():
-                # A failed session takes no new write, so its drained state stays drained.
                 if session is not None and (
                     getattr(session, "_closed", False) is True
                     or getattr(session, "_routed_cancelled", False) is True
-                    or session.has_failed()
                 ):
-                    raise _TransferNotSubmittedError(
-                        "NIXL transfer session is closed, fenced or failed"
-                    )
+                    raise _TransferNotSubmittedError("NIXL transfer session is closed or fenced")
                 _admit_kv_write_locked(session, task, peer_rank)
                 # Reserve every group member until the worker can no longer write.
                 with task.lock:
@@ -2317,35 +2239,16 @@ class Sender(SenderBase):
         write_meta: WriteMeta,
         initial_report: Optional[list[bytes]],
         *,
-        drain: Optional[_DestinationDrainUnproven] = None,
+        bounce_status: Optional[TransferStatus] = None,
         session: Optional["TxSession"] = None,
     ) -> None:
-        """Keep an ambiguous write until it settles, and report it then.
-
-        Args:
-            write_meta: The write.
-            initial_report: The result to send at once, or None.
-            drain: The failed bounce write whose remote scatter settles the write. The settlement
-                keeps its peer lease until it reports.
-            session: The send session whose held auxiliary peer the settlement releases.
-        """
         thread_idx = hash((write_meta.unique_rid, write_meta.peer_rank)) % self._num_threads
         key = (write_meta.task, write_meta.peer_rank)
-        existing = self._pending_settlements[thread_idx].get(key)
-        if existing is not None:
-            # The first settlement reports the write, also after it saw its backend end. A failed
-            # bounce write fails its task, so a second one of this task and peer is not expected.
-            if drain is not None:
-                existing.peer_lease.push(drain.peer_lease)
+        if key in self._pending_settlements[thread_idx]:
             return
         pending = _PendingSettlement(
-            write_meta,
-            initial_report,
-            bounce_status=None if drain is None else drain.status,
-            session=session,
+            write_meta, initial_report, bounce_status=bounce_status, session=session
         )
-        if drain is not None:
-            pending.peer_lease.push(drain.peer_lease)
         self._pending_settlements[thread_idx][key] = pending
         if initial_report is None:
             return
@@ -2395,7 +2298,6 @@ class Sender(SenderBase):
                         kv_result_report_token=meta.kv_result_report_token,
                     )
                 dealer.send(message)
-                pending.peer_lease.close()
                 if pending.session is not None:
                     self._release_held_aux(pending.session, meta.peer_rank)
             except Exception as error:
@@ -2540,7 +2442,7 @@ class Sender(SenderBase):
         drained_failure = AgentResult.FAILED_QUIESCED if requires_drain else AgentResult.FAILED
         submitted_and_completed = False
         backend_submitted = False
-        pending_drain: Optional[_DestinationDrainUnproven] = None
+        pending_bounce_status = None
         submission_callback: Optional[Callable[[], None]] = None
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
 
@@ -2622,9 +2524,7 @@ class Sender(SenderBase):
                 )
                 agent_result = AgentResult.FAILED
                 if requires_drain:
-                    pending_drain = error
-                else:
-                    error.peer_lease.close()
+                    pending_bounce_status = error.status
                 task.fail(RuntimeError(str(error)))
             except _TransferNotSubmittedError as error:
                 routed_cancelled = getattr(session, "_routed_cancelled", False) is True
@@ -2678,8 +2578,10 @@ class Sender(SenderBase):
             transfer_size=transfer_size,
             kv_result_report_token=write_meta.kv_result_report_token,
         )
-        if agent_result == AgentResult.IN_DOUBT or pending_drain is not None:
-            self._retain_in_doubt_transfer(write_meta, result_msg, drain=pending_drain)
+        if agent_result == AgentResult.IN_DOUBT or pending_bounce_status is not None:
+            self._retain_in_doubt_transfer(
+                write_meta, result_msg, bounce_status=pending_bounce_status
+            )
             return
         tracked = not owned and isinstance(session, TxSession)
         try:
@@ -2768,7 +2670,7 @@ class Sender(SenderBase):
             timer.record_push_end(write_meta.peer_rank)
 
         agent_result = AgentResult.SUCCESS
-        pending_drain: Optional[_DestinationDrainUnproven] = None
+        pending_bounce_status = None
         if write_meta.src_ptrs.size > 0:
             try:
                 request = Sender._make_agent_request(write_meta, device_id=self._device_id)
@@ -2813,7 +2715,7 @@ class Sender(SenderBase):
                     f"Aux write for {write_meta.unique_rid} still lacks bounce drain evidence: {error}"
                 )
                 agent_result = AgentResult.FAILED
-                pending_drain = error
+                pending_bounce_status = error.status
                 with session.lock:
                     # The scatter may still write the slot; keep its peer in flight.
                     session._aux_held_peer_ranks.add(write_meta.peer_rank)
@@ -2853,11 +2755,11 @@ class Sender(SenderBase):
                     ),
                 )
                 return
-            if pending_drain is not None:
+            if pending_bounce_status is not None:
                 # The receiver may reuse the slot on this writer's FAILED, so it
                 # is sent only once the remote scatter has drained.
                 self._retain_in_doubt_transfer(
-                    write_meta, None, drain=pending_drain, session=session
+                    write_meta, None, bounce_status=pending_bounce_status, session=session
                 )
                 return
             self._get_result_dealer(write_meta.peer_endpoint).send(
@@ -2875,9 +2777,6 @@ class Sender(SenderBase):
             )
             if not owned:
                 self._settle_peer_after_aux(session, write_meta.peer_rank)
-        elif pending_drain is not None:
-            # Another path reported this peer, so no settlement waits for the scatter.
-            pending_drain.peer_lease.close()
 
         if agent_result == AgentResult.IN_DOUBT:
             return
@@ -3299,19 +3198,7 @@ class Sender(SenderBase):
             # The receiver counts on one terminal result from every writer it
             # asked; without it the request would wait out its transfer timeout.
             self._send_failed_task_result_to_receiver(task, info)
-            if not self._is_registered(info):
-                # The peer deregistered, so the error is its missing RankInfo. The failed task
-                # fails the session, and the other peers of the task still get their writes.
-                return
             raise
-
-    def _is_registered(self, info: RecvReqInfo) -> bool:
-        """Whether the generation rank of ``info`` has a RankInfo. A deregistered rank has none."""
-        try:
-            self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
-        except KeyError:
-            return False
-        return True
 
     def _start_listener(self):
         def handle_message(messages: list[bytes]):
@@ -3330,11 +3217,6 @@ class Sender(SenderBase):
                         self._register_peer_rank(send_id, msg)
                     except Exception as e:
                         logger.error(f"Sender: error handling REGISTER_RANK_INFO: {e}")
-                case MessageType.DEREGISTER_RANK_INFO:
-                    try:
-                        self._deregister_peer_rank(msg)
-                    except Exception as e:
-                        logger.error(f"Sender: error handling DEREGISTER_RANK_INFO: {e}")
                 case MessageType.CANCEL_SESSION:
                     try:
                         self._handle_cancel_session(msg)
@@ -3368,13 +3250,6 @@ class Sender(SenderBase):
                 reply = MessageType.REGISTER_RANK_INFO_ERROR
                 raise
             agent_name = ri.instance_name + str(ri.instance_rank)
-            # A registration of an older build carries no token.
-            token = message[2] if len(message) > 2 else b""
-            with self._loaded_remote_agents_lock:
-                late = self._is_late_registration_locked(agent_name, token)
-            if late:
-                logger.info(f"Sender: ignored a late registration of departed peer {agent_name}")
-                return
             self._note_peer_heard(agent_name)
             logger.debug(f"Loading remote transfer agent descriptor for peer '{agent_name}'")
             # NIXL serializes descriptor load against submit internally. This lock
@@ -3388,7 +3263,6 @@ class Sender(SenderBase):
                 except ValueError:
                     reply = MessageType.REGISTER_RANK_INFO_ERROR
                     raise
-                self.__dict__.setdefault("_peer_registration_tokens", {})[agent_name] = token
                 self.__dict__.setdefault("_peer_instance_names", {})[agent_name] = ri.instance_name
                 refresh_enabled = (
                     getattr(self, "_peer_refresh_enabled", False)
@@ -3443,180 +3317,6 @@ class Sender(SenderBase):
             )
         finally:
             self._send_register_rank_reply(send_id, reply)
-
-    def _deregister_peer_rank(self, message: list[bytes]) -> None:
-        """Forget a generation rank that announced its shutdown.
-
-        The peer takes no new write and no later registration. Its descriptor caches, failure
-        records, and its RankInfo in the peer registrar, are dropped, so that no reload or agent
-        recovery loads it again. When its last write ends, _release_departed_peer_locked releases
-        the direct peer copy mapping of the peer's KV pool, and without physical ownership also the
-        agent entry of the peer. The unfinished sessions that need the peer fail at once.
-
-        The message must carry the registration token of the peer, or the token of its earlier
-        departure. A message without a token is ignored. Thus a peer that registered without a
-        token, as an older build does, cannot depart.
-
-        Args:
-            message: ``[DEREGISTER_RANK_INFO, instance name, instance rank, registration token]``.
-        """
-        instance_name = message[1].decode()
-        instance_rank = int(message[2])
-        token = message[3] if len(message) > 3 else b""
-        name = instance_name + str(instance_rank)
-        with self._loaded_remote_agents_lock:
-            if self._shutdown_requested:
-                return
-            expected = self._peer_registration_tokens.get(name, self._departed_peers.get(name))
-            if not token or (expected is not None and not hmac.compare_digest(expected, token)):
-                logger.warning(
-                    f"Sender: ignored a DEREGISTER_RANK_INFO of peer {name} that does not carry "
-                    "the token of its registration"
-                )
-                return
-            self._forget_peer_locked(name)
-            self._registrar.unregister(instance_name, instance_rank)
-            self._departed_peers[name] = token
-            self._evict_departed_peers_locked()
-            if name not in self._peer_transfer_counts:
-                self._release_departed_peer_locked(name)
-        self._fail_sessions_of_departed_peer(instance_name)
-        logger.info(f"Sender: peer {name} deregistered")
-
-    def _is_late_registration_locked(self, name: str, token: bytes) -> bool:
-        """Whether a registration of peer ``name`` is older than the departure of the peer.
-
-        Each executor has its own instance name, so a registration with the token of the departure
-        is older than the departure. Registering the peer again would load the pool of a stopped
-        rank. A registration with another token ends a departure that did not come from it.
-        """
-        departure = self._departed_peers.get(name)
-        if departure is None:
-            return False
-        if hmac.compare_digest(departure, token):
-            return True
-        del self._departed_peers[name]
-        return False
-
-    def _evict_departed_peers_locked(self) -> None:
-        """Keep at most _DEPARTED_PEER_LIMIT departed peers, and evict the oldest idle ones first.
-
-        A departed peer with writes in flight is never evicted, so that its last write invalidates
-        it and no new write reaches it.
-        """
-        departed = self._departed_peers
-        excess = len(departed) - _DEPARTED_PEER_LIMIT
-        if excess <= 0:
-            return
-        idle = (name for name in departed if name not in self._peer_transfer_counts)
-        for name in list(islice(idle, excess)):
-            del departed[name]
-
-    def _departed_peer_needed_by(self, req_infos: Iterable[RecvReqInfo]) -> Optional[str]:
-        """The name of a departed generation rank that a request needs, or None.
-
-        A request needs each generation rank that sent its request, and each rank of the generation
-        instance that overlaps this rank. Only a rank that did not depart still has the RankInfo
-        that gives the overlap.
-
-        Args:
-            req_infos: The saved requests of one request ID, all of one generation instance.
-        """
-        departed = self._departed_peers
-        if not departed:
-            return None
-        req_infos = list(req_infos)
-        for info in req_infos:
-            if (name := info.instance_name + str(info.instance_rank)) in departed:
-                return name
-        for info in req_infos:
-            try:
-                peer_ri = self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
-            except KeyError:
-                continue
-            for rank in self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank).ranks:
-                if (name := info.instance_name + str(rank)) in departed:
-                    return name
-            return None
-        return None
-
-    def _fail_sessions_of_departed_peer(self, instance_name: str) -> None:
-        """Fail each unfinished session that needs a departed rank of generation instance
-        ``instance_name``.
-
-        The saved requests stay. A request that has no session yet stops its wait at once (see
-        has_all_peer_req_infos), and setup_session fails its session. The stale request sweep
-        removes the saved requests that no session takes.
-        """
-        with self._peer_requests_lock:
-            requests = [
-                (unique_rid, list(req_infos.values()))
-                for unique_rid, req_infos in self._peer_requests.items()
-                if any(info.instance_name == instance_name for info in req_infos.values())
-            ]
-        for unique_rid, req_infos in requests:
-            departed = self._departed_peer_needed_by(req_infos)
-            if departed is None:
-                continue
-            with self._sessions_lock:
-                session = self._get_session(unique_rid)
-            if session is not None:
-                self._fail_session_of_departed_peer(session, departed)
-
-    @staticmethod
-    def _fail_session_of_departed_peer(session: "TxSession", departed: str) -> None:
-        """Fail ``session``, unless it ended, because it needs departed peer ``departed``."""
-        if session.status not in (
-            SessionStatus.TRANSFERRED,
-            SessionStatus.ERROR,
-            SessionStatus.CANCELLED,
-        ):
-            session.set_exception(f"generation peer {departed} deregistered")
-
-    def _forget_peer_locked(self, name: str) -> None:
-        """Drop the descriptor caches, failure records and registration token of peer ``name``."""
-        for peer_cache in (
-            self._remote_agent_descriptors,
-            self._deferred_remote_agents,
-            self._peer_load_failures,
-            self._peer_rebuild_descriptors,
-            self._peer_disconnect_failures,
-            self._peer_disconnect_heard_seq,
-            self._peer_heard_seq,
-            self._peer_instance_names,
-            self._peer_registration_tokens,
-        ):
-            peer_cache.pop(name, None)
-
-    def _release_departed_peer_locked(self, name: str) -> None:
-        """Release the agent entry of a departed peer that has no write in flight.
-
-        With physical ownership, an in-doubt handle to the peer can outlive its last write, and its
-        settlement can need the NIXL entry of the peer. Thus only the direct peer copy mapping of the
-        peer goes, and with it the hold on the KV pool of the peer. The peer stays loaded until
-        Sender.shutdown invalidates it, after every physical operation retires. A peer whose
-        invalidation fails also stays loaded, so that a repeated departure or Sender.shutdown tries
-        again.
-        """
-        if name not in self._loaded_remote_agents:
-            return
-        if self._enforce_physical_ownership or self._context_first_ownership:
-            try:
-                self._agent.direct_peer_copy_retire_mapping(name)
-            except Exception as error:  # noqa: BLE001 - each agent type raises its own errors
-                logger.warning(
-                    "Sender: failed to retire the direct peer copy mapping of departed peer "
-                    f"{name}: {error}"
-                )
-            return
-        if not self._agent_failed:
-            # Agent recovery replaces the agent and loads only the retained descriptors.
-            try:
-                self._agent.invalidate_remote_agent(name)
-            except Exception as error:  # noqa: BLE001 - each agent type raises its own errors
-                logger.warning(f"Sender: failed to invalidate departed peer {name}: {error}")
-                return
-        self._loaded_remote_agents.discard(name)
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
@@ -3850,9 +3550,6 @@ class Sender(SenderBase):
                     info, include_aux=info.aux_slot is not None and info.slice_id == 0
                 )
             return
-        departed = self._departed_peer_needed_by((info,))
-        if departed is not None:
-            self._fail_session_of_departed_peer(session, departed)
         with session.lock:
             with self._sessions_lock:
                 if self._get_session(info.unique_rid) is not session or session._closed:
@@ -4054,29 +3751,15 @@ class Sender(SenderBase):
                 session.receiver_ready = True
 
     def has_all_peer_req_infos(self, unique_rid: int) -> bool:
-        """Whether request ``unique_rid`` can stop its wait for the requests of its generation ranks.
+        req_info = self._get_first_req_info(unique_rid)
+        if req_info:
+            return self._has_all_peer_req_infos(req_info)
+        return False
 
-        It can when each expected generation rank sent its request. It can also when a rank that
-        the request needs deregistered, also before that rank sent its request. The request can
-        then never complete, so it must not wait: setup_session fails its session. The order in
-        which the requests arrived has no effect.
-        """
-        with self._peer_requests_lock:
-            req_infos = list(self._peer_requests.get(unique_rid, {}).values())
-        if not req_infos:
-            return False
-        if self._departed_peer_needed_by(req_infos) is not None:
-            return True
-        try:
-            peer_ri, *_ = [
-                self._registrar.get_peer_rank_info(info.instance_name, info.instance_rank)
-                for info in req_infos
-            ]
-        except KeyError:
-            # The registration of that rank has not reached this rank yet.
-            return False
+    def _has_all_peer_req_infos(self, req_info: RecvReqInfo) -> bool:
+        peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
         expected_transfers = len(self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank).ranks)
-        return self._is_req_ready(unique_rid, expected_transfers)
+        return self._is_req_ready(req_info.unique_rid, expected_transfers)
 
     def clear_session(self, unique_rid: int):
         with self._sessions_lock:
@@ -4579,16 +4262,8 @@ class TxSession(TxSessionBase):
             or getattr(getattr(self, "_sender", None), "_recover_agent", None) is not None
         )
 
-    def _native_write_in_flight(self) -> bool:
-        """Whether a write without physical ownership still holds its reservation."""
-        tasks = self.kv_tasks + ([self.aux_task] if self.aux_task is not None else [])
-        return any(getattr(task, "_native_inflight", 0) > 0 for task in tasks)
-
     def _failed_wait_result(self) -> Optional[WaitResult]:
-        # A failure of one peer does not stop the writes to the other peers.
-        if self._native_write_in_flight() or (
-            self._close_requires_drain() and not self.resources_drained()
-        ):
+        if self._close_requires_drain() and not self.resources_drained():
             return None
         return WaitResult.FAILED
 
@@ -4876,8 +4551,6 @@ class TxSession(TxSessionBase):
             if self._closed:
                 return True
             if self._close_requires_drain() and not self.resources_drained():
-                return False
-            if self.has_failed() and self._native_write_in_flight():
                 return False
             retirement = getattr(self, "_retirement", None)
             if retirement is not None and not retirement.close():
@@ -5180,12 +4853,6 @@ class Receiver(ReceiverBase):
         self._rank_info_timeout_s = rank_info_timeout_s
         self._dealers = {}
         self._sender_ep_instance_map = {}
-        # Every context endpoint that was sent REGISTER_RANK_INFO, also when no reply came. Shutdown
-        # sends DEREGISTER_RANK_INFO to each one. Executor thread only, like _sender_ep_instance_map.
-        self._registration_endpoints: set[str] = set()
-        # Sent with each REGISTER_RANK_INFO and with DEREGISTER_RANK_INFO. A context rank accepts
-        # the departure only with the token of the registration.
-        self._registration_token = secrets.token_bytes(_REGISTRATION_TOKEN_BYTES)
         self._registrations: dict[str, RankInfoRegistration] = {}
         # info_endpoint -> diagnostic message for peers that failed the
         # compatibility check. Requests targeting such a peer fail fast
@@ -5245,102 +4912,13 @@ class Receiver(ReceiverBase):
             self._shutdown = True
         for registration in list(self._registrations.values()):
             registration.close()
-        deadline = time.monotonic() + _DEREGISTER_RANK_INFO_DEADLINE_S
-        notified = self._deregister_from_senders(deadline)
-        self._stop_dealers(self._dealers, notified, deadline)
-        self._dealers.clear()
-        self._messenger.stop()
-
-    def _deregister_from_senders(self, deadline: float) -> set[str]:
-        """Tell every context rank this rank talked to that it is leaving.
-
-        A context rank then stops writing to this rank and drops its state for this rank,
-        instead of keeping it until the context rank stops. The cached dealers send first. Each
-        other endpoint gets a temporary dealer with its own ZeroMQ context. The temporary dealers
-        open in batches of at most _DEREGISTER_RANK_INFO_DEALER_BATCH, and no batch opens after
-        ``deadline``. Each batch gets an equal share of the time that is left. Thus a dealer to a
-        stopped context rank cannot use the time of the later batches.
-
-        Args:
-            deadline: The time.monotonic() time after which no queued message is flushed.
-
-        Returns:
-            The endpoints of the cached dealers where the message is queued.
-        """
-        if not self._dealers and not self._registration_endpoints:
-            return set()
-        ri = self._registrar.self_rank_info
-        message = [
-            MessageType.DEREGISTER_RANK_INFO,
-            ri.instance_name.encode(),
-            str(ri.instance_rank).encode("ascii"),
-            self._registration_token,
-        ]
-        notified = self._send_deregistration(self._dealers, message)
-        skipped = [endpoint for endpoint in self._dealers if endpoint not in notified]
-        unconnected = [
-            endpoint for endpoint in self._registration_endpoints if endpoint not in self._dealers
-        ]
-        batch_size = _DEREGISTER_RANK_INFO_DEALER_BATCH
-        for start in range(0, len(unconnected), batch_size):
-            now = time.monotonic()
-            if now >= deadline:
-                skipped.extend(unconnected[start:])
-                break
-            batches_left = math.ceil((len(unconnected) - start) / batch_size)
-            batch_deadline = now + (deadline - now) / batches_left
-            batch: dict[str, ZMQMessenger] = {}
-            for endpoint in unconnected[start : start + batch_size]:
-                try:
-                    batch[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
-                except zmq.ZMQError as e:
-                    logger.warning(f"Receiver: failed to connect to sender '{endpoint}': {e}")
-                    skipped.append(endpoint)
-            skipped.extend(self._deregister_and_stop(batch, message, batch_deadline))
-        if skipped:
-            logger.warning(
-                f"Receiver: DEREGISTER_RANK_INFO not sent to {len(skipped)} context endpoint(s) "
-                f"{skipped}; they keep their state for this rank until they stop."
-            )
-        return notified
-
-    @staticmethod
-    def _send_deregistration(dealers: dict[str, ZMQMessenger], message: list[bytes]) -> set[str]:
-        """Queue ``message`` on each dealer without a wait. Return the endpoints that took it."""
-        notified: set[str] = set()
-        for endpoint, dealer in dealers.items():
+        for dealer in self._dealers.values():
             try:
-                if dealer.try_send(message):
-                    notified.add(endpoint)
-            except zmq.ZMQError as e:
-                logger.warning(f"Receiver: failed to deregister from sender '{endpoint}': {e}")
-        return notified
-
-    def _deregister_and_stop(
-        self, dealers: dict[str, ZMQMessenger], message: list[bytes], deadline: float
-    ) -> list[str]:
-        """Send ``message`` on temporary dealers and stop them.
-
-        Returns:
-            The endpoints that did not take the message.
-        """
-        notified = self._send_deregistration(dealers, message)
-        self._stop_dealers(dealers, notified, deadline)
-        return [endpoint for endpoint in dealers if endpoint not in notified]
-
-    @staticmethod
-    def _stop_dealers(
-        dealers: dict[str, ZMQMessenger], notified: set[str], deadline: float
-    ) -> None:
-        """Stop each dealer. A dealer in ``notified`` can flush its message until ``deadline``."""
-        for endpoint, dealer in dealers.items():
-            try:
-                if endpoint in notified:
-                    dealer.stop(linger_ms=max(0, int((deadline - time.monotonic()) * 1000)))
-                else:
-                    dealer.stop()
+                dealer.stop()
             except Exception as e:
                 logger.warning(f"Failed to stop dealer during Receiver shutdown: {e}")
+        self._dealers.clear()
+        self._messenger.stop()
 
     def clear_session(self, unique_rid: int):
         with self._sessions_lock:
@@ -5831,10 +5409,7 @@ class Receiver(ReceiverBase):
                 for endpoint in sender_info.sender_endpoints:
                     dealer = ZMQMessenger(mode="DEALER", endpoint=endpoint)
                     pending_dealers.append(dealer)
-                    self._registration_endpoints.add(endpoint)
-                    dealer.send(
-                        [MessageType.REGISTER_RANK_INFO, registration, self._registration_token]
-                    )
+                    dealer.send([MessageType.REGISTER_RANK_INFO, registration])
                 attempt.collecting = True
                 for response in receive_ready_replies(
                     pending_dealers, deadline=deadline, blocking=should_wait

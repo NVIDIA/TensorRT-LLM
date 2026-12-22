@@ -8416,10 +8416,9 @@ class DirectPeerCopyConfig(StrictBaseModel):
         le=365 * 24 * 3600,
         allow_inf_nan=False,
         description="Unmap the mapping of a peer that no copy used for this many "
-        "seconds, so that a peer that stopped without notice does not keep "
-        "its GPU memory allocated. The next copy to that peer maps it again. "
-        "0 keeps each mapping until the peer leaves. The largest value is one "
-        "year (31536000 seconds).")
+        "seconds, so that a peer that stopped does not keep its GPU memory "
+        "allocated. The next copy to that peer maps it again. 0 never unmaps "
+        "an idle peer. The largest value is one year (31536000 seconds).")
 
     @field_validator('copy_engine_min_bytes', mode='before')
     @classmethod

@@ -361,9 +361,6 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
     sender = object.__new__(transfer_mod.Sender)
     sender._shutdown = True  # No worker threads or transport were created by this fixture.
     sender._sessions_lock = threading.Lock()
-    sender._loaded_remote_agents_lock = threading.Lock()
-    sender._peer_transfer_counts = {}
-    sender._departed_peers = {}
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = watchdog.lock
@@ -449,9 +446,6 @@ def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
     status.wait_for_bounce_scatter_drain.return_value = False
     sender = object.__new__(transfer_mod.Sender)
     sender.shutdown = Mock()  # No sockets or worker threads were created by this fixture.
-    sender._loaded_remote_agents_lock = threading.Lock()
-    sender._peer_transfer_counts = {}
-    sender._departed_peers = {}
     sender._enforce_physical_ownership = False
     sender._fail_stop_mpi_comm = communicator = Mock()
     sender._agent = Mock(
@@ -617,8 +611,6 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
     receiver._dealers = {}
-    receiver._sender_ep_instance_map = {}
-    receiver._registration_endpoints = set()
     receiver._registrations = {}
     receiver._messenger = Mock()
     receiver.send_cancel_to_senders = Mock(return_value=None)

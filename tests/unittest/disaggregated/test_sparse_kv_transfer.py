@@ -210,9 +210,6 @@ def _sender_and_meta(
     sender._enforce_physical_ownership = True
     sender._ownership_poisoned = None
     sender._ownership_poison_lock = threading.Lock()
-    sender._loaded_remote_agents_lock = threading.Lock()
-    sender._peer_transfer_counts = {}
-    sender._departed_peers = {}
     return sender, meta
 
 
@@ -458,11 +455,7 @@ def test_one_logical_completion_after_all_grouped_writes(enforce_ownership: bool
     sender._enforce_physical_ownership = enforce_ownership
     sender._sessions_lock = threading.Lock()
     session = SimpleNamespace(
-        kv_tasks=[task],
-        lock=threading.Lock(),
-        status=SessionStatus.READY,
-        set_exception=Mock(),
-        has_failed=Mock(return_value=False),
+        kv_tasks=[task], lock=threading.Lock(), status=SessionStatus.READY, set_exception=Mock()
     )
     sender._sessions = {401: session}
     sender._device_id = 3

@@ -226,9 +226,6 @@ class NixlTransferAgent(BaseTransferAgent):
         """This agent has no direct peer copy, so no copy is in flight."""
         return True
 
-    def direct_peer_copy_retire_mapping(self, name: str) -> None:
-        """This agent has no direct peer copy, so it maps no peer."""
-
     def notify_sync_message(self, name: str, sync_message: str):
         raise NotImplementedError
 

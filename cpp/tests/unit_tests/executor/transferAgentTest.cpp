@@ -590,8 +590,8 @@ bool hasGpu()
 } // namespace
 
 // Both agents enable direct peer copy: the receiver exports its VMM memory in its AgentDesc, the sender maps it in
-// the background and then writes it without NIXL. A retired mapping and a stop each leave the NIXL metadata of the
-// receiver, so later writes use NIXL. Both agents live in this process on GPU 0.
+// the background and then writes it without NIXL. A stop leaves the NIXL metadata of the receiver, so later writes
+// use NIXL. Both agents live in this process on GPU 0.
 TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
 {
     if (!hasGpu())
@@ -662,15 +662,13 @@ TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
     EXPECT_EQ(stats.smKernelSubmits, 1U);
     EXPECT_EQ(stats.smKernelBytes, 64U * 8192U);
 
-    sender->retireDirectPeerCopyMapping(peer);
+    EXPECT_TRUE(sender->stopDirectPeerCopy());
     EXPECT_EQ(sender->getDirectPeerCopyStats().mappedPeers, 0U);
     EXPECT_TRUE(sender->checkRemoteDescs(peer, poolDescs));
     writeAndCheck();
-    EXPECT_TRUE(sender->stopDirectPeerCopy());
-    writeAndCheck();
     stats = sender->getDirectPeerCopyStats();
     EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 1U);
-    EXPECT_EQ(stats.fallbacks, 2U);
+    EXPECT_EQ(stats.fallbacks, 1U);
 
     sender->invalidateRemoteAgent(peer);
     sender->deregisterMemory(sourceDescs);

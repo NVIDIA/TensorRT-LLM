@@ -567,7 +567,6 @@ def _wired_sender() -> Sender:
     sender._peer_requests = {}
     sender._peer_requests_timestamps = {}
     sender._peer_requests_lock = threading.Lock()
-    sender._departed_peers = {}
     sender.send_cancel_to_receivers = MagicMock()
     return sender
 
