@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Mainloop component for the Rubin block-scaled swap-AB FC12 kernel."""
 
 from typing import ClassVar, Optional, Tuple
@@ -13,6 +14,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cutlass_dsl import Boolean, Int32
 
 from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
+from .....helpers.cluster_pipeline import make_accumulator_pipeline
 from .....helpers.ptx_helpers import barrier_sync_unaligned, red_add_relaxed_gpu_s32
 from .....helpers.cute_py_helpers import (
     Tcgen05MmaInstruction,
@@ -867,7 +869,7 @@ class BlockScaledSwapAbFc12Mainloop(SharedKindMainloopMixin, KernelComponent):
         producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         consumer_thread_count = self.num_accumulator_consumer_warps_per_cta * 32 * self.mma_cta_count
         consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, consumer_thread_count)
-        return pipeline.PipelineUmmaAsync.create(
+        return make_accumulator_pipeline(
             barrier_storage=smem_workspace.ptr(self.acc_pipeline_mbarriers_region, smem_base),
             num_stages=self.num_accumulator_pipeline_stages,
             producer_group=producer_group,
