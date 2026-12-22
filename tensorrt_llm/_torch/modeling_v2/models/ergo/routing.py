@@ -116,6 +116,7 @@ def _validate_paged_worker(
         or cache.use_kv_cache_manager_v2 is False
         or cache.tokens_per_block != PAGE
         or config.moe_load_balancer is not None
+        or args.moe_config.load_balancer is not None
         or config.sparse_attention_config is not None
     ):
         raise NoTarget(
@@ -680,11 +681,6 @@ def route(
                 sparse is None,
             ),
             (
-                "moe_config.load_balancer",
-                "unset or resolved to static expert replicas",
-                moe.load_balancer is None or model_config.moe_load_balancer is not None,
-            ),
-            (
                 f"load_format {load_format}",
                 "not DUMMY: the dummy initializer has no values for the uint8 MXFP4 experts",
                 load_format != "DUMMY",
@@ -706,7 +702,7 @@ def route(
         )
         if not met
     ]
-    refusal = placement_refusal(model_config, layout)
+    refusal = placement_refusal(model_config, llm_args, layout)
     if refusal is not None:
         unmet.append(refusal)
     if not unmet:

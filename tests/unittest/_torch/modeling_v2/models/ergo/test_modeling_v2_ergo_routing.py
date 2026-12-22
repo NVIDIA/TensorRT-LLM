@@ -824,9 +824,12 @@ def test_static_replica_ring_routes_before_loading(standalone_dspark, monkeypatc
         **dict(_TEP8, rank=rank),
     )
     slots = [32 * block + n for r in range(8) for block in (r, (r - 1) % 8) for n in range(32)]
-    cfg.moe_load_balancer = MoeLoadBalancerConfig(
+    placement = MoeLoadBalancerConfig(
         num_slots=512, initial_global_assignments={i: slots for i in range(1, 64)}
     )
+    early = _llm_args("require", moe_config=MoeConfig(load_balancer=placement))
+    assert _qualified(modeling_v2_resolve(cfg, early)) == _TARGET
+    cfg.moe_load_balancer = placement
     if breakable:
         args = _llm_args("require", prefill_cuda_graph_backend="breakable")
         assert modeling_v2_resolve(cfg, args).__name__ == "ModelingV2ErgoBreakablePrefill"
