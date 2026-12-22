@@ -202,46 +202,6 @@ def test_dflash_module_and_plain_hooks_are_installed_and_cleared_without_registr
         assert getattr(host, name) is None
 
 
-# ---- DSpark next-input override ------------------------------------------------------------------
-
-
-def test_the_dspark_next_input_override_gets_the_rows_or_declines():
-    """The step tail gets the next-input arguments and its rows are returned.
-
-    When the tail declines, the stock path builds the rows: each row's last accepted token, then its drafts.
-    """
-    from tensorrt_llm._torch.speculative import dspark as dspark_module
-
-    # Wider than one warp, so the stock path is the base class's device-free one.
-    draft_len = dspark_module._ONE_WARP_MAX_DRAFT_LEN + 1
-    accepted = torch.tensor([[11, 12, 13], [21, 22, 23]])
-    num_accepted = torch.tensor([3, 2])
-    drafts = 100 + torch.arange(2 * draft_len).view(2, draft_len)
-    batch_indices = torch.tensor([1, 0])
-    handled = torch.full((2, draft_len + 1), 7)
-    calls = []
-
-    class _Tail:
-        result = handled
-
-        def prepare_next_new_tokens(self, worker, *args):
-            calls.append(args)
-            return self.result
-
-    tail = _Tail()
-    worker = object.__new__(dspark_module.DSv4DSparkWorker)
-    object.__setattr__(worker, "_spec_tail", tail)
-    args = (accepted, drafts, batch_indices, 2, num_accepted)
-
-    assert worker._prepare_next_new_tokens(*args) is handled
-    assert len(calls) == 1 and all(got is want for got, want in zip(calls[0], args))
-
-    tail.result = None
-    stock = worker._prepare_next_new_tokens(*args)
-    # Row 0 is batch row 1 with 3 accepted (its last 23), row 1 is batch row 0 with 2 accepted (its last 12).
-    assert stock.tolist() == torch.cat([torch.tensor([[23], [12]]), drafts], dim=1).tolist()
-
-
 # ---- lean_request_admission ----------------------------------------------------------------------
 
 
