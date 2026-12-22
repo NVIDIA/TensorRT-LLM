@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from typing import Dict, List, Optional
+from unittest.mock import Mock
 
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     CtxTransferStatus,
@@ -45,6 +46,11 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
     ``py_request_id`` and a writable ``state`` attribute.
     """
 
+    _fp4_mla_bridge_enabled: bool
+    _describe_transfer_timeout: Mock
+
+    kv_transfer_poll_interval_ms = 1000
+
     def __init__(
         self,
         kv_transfer_timeout_ms: Optional[int] = None,
@@ -70,6 +76,8 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
         self._recv_started: set = set()
         # Chronological record of contract calls, for call-order assertions.
         self.call_log: List[str] = []
+        # Counts passed to set_gen_deferred_receives, in call order.
+        self.deferred_receive_reports: List[int] = []
         self._is_shut_down = False
 
     # -- test scripting API (not part of the contract) ----------------------
@@ -130,6 +138,9 @@ class FakeKvCacheTransceiver(KvCacheTransceiver):
             req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
         else:
             req.state = LlmRequestState.DISAGG_TRANS_ERROR
+
+    def set_gen_deferred_receives(self, count: int) -> None:
+        self.deferred_receive_reports.append(count)
 
     def request_and_receive_async(self, req: LlmRequest) -> None:
         self._assert_alive("request_and_receive_async")

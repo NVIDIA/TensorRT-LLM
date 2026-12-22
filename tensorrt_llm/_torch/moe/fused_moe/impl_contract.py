@@ -15,11 +15,13 @@
 """Contracts for declaring, selecting, and executing MoE implementations."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
+
+from ..core.cutedsl.routing import MoESortTables
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.utils import ActivationType
@@ -40,6 +42,7 @@ class MoEStaticCapability:
 
     # Legacy gate: ``moe.backend.__class__ == CutlassFusedMoE`` in MoEScheduler.
     supports_moe_lora: bool = False
+    supports_graph_padding_trim: bool = False
     # Legacy gate: CuteDslFusedMoE isinstance check in ConfigurableMoE DWDP.
     supports_dwdp: bool = False
     # Legacy gate: ``assert moe_cls in supported_load_balancer_backends`` in
@@ -47,6 +50,12 @@ class MoEStaticCapability:
     # ``_supports_load_balancer()``, which TrtllmGenFusedMoEBase overrides to mean
     # "separated routing is used".
     supports_eplb: bool = False
+    # Whether the backend consumes a per-forward helper-slot plan whose live
+    # weights may be published concurrently with shared-expert computation.
+    supports_per_layer_dynamic_eplb: bool = False
+    # Whether the backend provides the methods adaptive EPLB moves and prices
+    # its slot weights with (adaptive_eplb.transport.AdaptiveEplbBackend).
+    supports_adaptive_eplb: bool = False
     # Legacy gate: the ``assert moe_cls in [...]`` bias allow-list in
     # ``create_moe_backend``. Per-expert FC bias from the checkpoint, added
     # before the activation functor runs -- not an activation constant.
@@ -64,6 +73,46 @@ class MoEStaticCapability:
     supports_deep_ep_direct_metadata: bool = False
 
 
+#: ``ModelConfig.extra_attrs`` key of a model's MoEDecodeOptions.
+MOE_DECODE_OPTIONS = "moe_decode_options"
+
+
+@dataclass(frozen=True)
+class MoEDecodeOptions:
+    """MoE decode kernels a model declares at construction (``extra_attrs[MOE_DECODE_OPTIONS]``); the defaults are the
+    stock paths every other model keeps."""
+
+    # trtllm-gen FP4 op: decode-step tuning buckets and decode kernels (trtllm_gen.decode_moe.select).
+    tuning: bool = False
+    # Rows from which the decode engine releases its dependents right after its own wait (0: never).
+    early_release_rows: int = 0
+    # CuTe DSL NVFP4 calls of up to this many rows load the FC2 weights evict-first (0: none).
+    fc2_weights_evict_first_rows: int = 0
+    # TRTLLM-Gen BF16: logits-routed un-finalized SwiGLU runs of up to 32 rows take the BF16 decode MoE engine.
+    bf16_decode_engine: bool = False
+    # TRTLLM-Gen FP4 ops without ``tuning``: un-finalized attention-TP calls of up to this many rows run FC2 on the
+    # CuTe DSL kernel where it reproduces the tactic's cubin (trtllm_gen.decode_moe.cute_fc2_opt_in; 0: none).
+    cute_fc2_rows: int = 0
+    # TRTLLM-Gen NVFP4 on the DS-V4 route kernel's tables: launches of the shapes dsv4_route_one.applies takes route
+    # in one cluster.
+    one_cluster_route: bool = False
+    # TRTLLM-Gen NVFP4 on SM103: un-finalized attention-TP calls of up to this many rows run native SM103 low-M
+    # tcgen05 FC1 and packed-sSFB FC2 kernels where eligible (0: stock CuTe / cubin paths).
+    sm103_lowm_moe_rows: int = 0
+    # SM103 Split-K route+quant: table-less DS-V4 route+quant calls take the native SM103 kernel.
+    sm103_lowm_route_quant: bool = False
+    # SM103 swap-AB FP8 shared-expert FC1+SwiGLU for 1..8 rows at hidden size 5120.
+    sm103_fast_shared_fc1: bool = False
+    # Tune SM103 shared-expert FP8 FC2 grid size and FC1 dependency release for 1..8 rows.
+    # Distributed callers must enable RuntimeHooks.merge_tuned_tactics_across_ranks.
+    sm103_fast_shared_fc2: bool = False
+
+    @classmethod
+    def of(cls, extra_attrs: Dict) -> "MoEDecodeOptions":
+        """The options declared in a model config's ``extra_attrs``, else the defaults."""
+        return extra_attrs.get(MOE_DECODE_OPTIONS, cls())
+
+
 @dataclass(frozen=True)
 class MoEInputRequirement:
     """Caller-side inputs the scheduler must prepare; not a selection filter."""
@@ -79,6 +128,18 @@ class MoEInputRequirement:
     # Overrides the NVLink one-sided combine payload dtype; None means the
     # buffer follows the model output dtype.
     onesided_workspace_dtype: Optional[torch.dtype] = None
+    # ``run_moe`` works in buffers the backend keeps across calls: the tensor it
+    # returns may be a view of one, overwritten by the next call, and two calls
+    # in flight on different streams would share the same scratch. A multi-chunk
+    # forward therefore runs every chunk on one stream and copies each chunk's
+    # output before the next chunk runs. ``FusedCommMoEScheduler`` copies no
+    # chunk output, so it refuses a backend that declares this.
+    run_moe_reuses_buffers: bool = False
+    # ``run_moe`` launches a persistent grid that needs all its CTAs resident
+    # at once and waits on its own progress counters. Two calls in flight on
+    # different streams can each hold part of the GPU and wait forever, so a
+    # multi-chunk forward runs every chunk on one stream.
+    run_moe_requires_coresident_grid: bool = False
 
     # No sentinel for invalid_token_expert_id: every Communication uses -1.
 
@@ -280,6 +341,8 @@ class MoEDeployment:
     cluster_size: int = 1
     # True only when an EPLB load balancer is registered.
     eplb_enabled: bool = False
+    # Unified EPLB mode: disabled, standard, or per_layer_dynamic.
+    eplb_mode: str = "disabled"
     # True only for routed-expert LoRA targets.
     moe_lora_enabled: bool = False
     # False when ``moe_disable_finalize_fusion`` is set or any LoRA is
@@ -327,6 +390,11 @@ class MoERejectReason(str, Enum):
     # EPLB is registered for this layer and the impl cannot lay out slots for
     # it. Distinct from TOPOLOGY_UNSUPPORTED: the parallel sizes are fine.
     EPLB_UNSUPPORTED = "eplb_unsupported"
+    # The deployment forces per-call activation scales
+    # (``force_dynamic_quantization``) and the impl quantizes against scales
+    # fixed at load time. Distinct from QUANT_UNSUPPORTED: the impl serves the
+    # format, so the report must name this rejection as the degradation cause.
+    DYNAMIC_QUANT_UNSUPPORTED = "dynamic_quant_unsupported"
     # The impl only has a fused-finalize FC2 epilogue, and the caller disabled
     # finalize fusion (explicitly, or implicitly by configuring LoRA).
     FINALIZE_FUSION_REQUIRED = "finalize_fusion_required"
@@ -449,35 +517,72 @@ def require_layer_quant_format(impl: "MoEImplBase", expected: str) -> None:
         )
 
 
+def check_intermediate_shard_alignment(
+    cls: type, p: MoEProblem, d: MoEDeployment, *, weight_alignment: int
+) -> MoEEligibility | None:
+    """Check the width each MoE TP rank receives. Unknown widths defer the check."""
+    if p.intermediate_size is None:
+        return None
+    tp_size = max(d.tp_size, 1)
+    shard, remainder = divmod(p.intermediate_size, tp_size)
+    if remainder:
+        return MoEEligibility.no(
+            MoERejectReason.SHAPE_UNALIGNED,
+            f"{cls.__name__} requires intermediate_size ({p.intermediate_size}) "
+            f"divisible by moe_tp_size ({tp_size})",
+        )
+    if shard <= 0 or shard % weight_alignment:
+        return MoEEligibility.no(
+            MoERejectReason.SHAPE_UNALIGNED,
+            f"{cls.__name__} requires intermediate_size_per_partition ({shard}) "
+            f"to be a positive multiple of {weight_alignment} "
+            f"(intermediate_size={p.intermediate_size}, moe_tp_size={tp_size})",
+        )
+    return None
+
+
 def nvfp4_fc1_row_alignment_rejection(
     p: "MoEProblem", d: "MoEDeployment"
 ) -> Optional[MoEEligibility]:
-    """NVFP4 block scales swizzle in 128x4 tiles, so a gated FC1 buffer rounded
-    up to that tile splits gate/up at the wrong row. Returns the rejection when
-    this shard would be rounded up, else None (unknown shapes abstain).
+    """Reject nonpositive or uneven gated FC1 widths and shards that need row padding.
+
+    NVFP4 block scales swizzle in 128x4 tiles. Rounding up the combined FC1
+    buffer splits gate/up at the wrong row. Unknown widths defer the check.
 
     ``W4A16_NVFP4`` is answered too: its weights go through the same CUTLASS
     NVFP4 loader, and the op then splits the dequantized buffer the same way.
+
+    ``NVFP4_PLUS`` needs 256 rows: with one scale per 32 values, the FC2 input
+    (``intermediate_size_per_partition`` wide) has whole 4-column scale tiles
+    only when that width is a multiple of 128.
     """
     from tensorrt_llm._torch.utils import is_gated_activation
 
-    if p.identity_quant not in ("nvfp4", "w4a16_nvfp4") or p.intermediate_size is None:
+    if (
+        p.identity_quant not in ("nvfp4", "nvfp4_plus", "w4a16_nvfp4")
+        or p.intermediate_size is None
+    ):
         return None
     # Non-gated FC1 is one block with no gate/up split, so the rows the loader
     # adds stay a zero tail that the kernel never reads as an operand.
     if not is_gated_activation(p.activation_type):
         return None
     tp_size = max(d.tp_size, 1)
-    if p.intermediate_size % tp_size != 0:
-        # Uneven shards are a different concern; do not answer for them.
-        return None
+    # The loader slices each half with ceil division but sizes every slot with floor division.
+    if p.intermediate_size <= 0 or p.intermediate_size % tp_size:
+        return MoEEligibility.no(
+            MoERejectReason.SHAPE_UNALIGNED,
+            f"{p.quant} gated FC1 requires a positive intermediate_size "
+            f"({p.intermediate_size}) divisible by moe_tp_size ({tp_size})",
+        )
+    row_alignment = 256 if p.identity_quant == "nvfp4_plus" else 128
     fc1_rows_full = p.intermediate_size * 2
     fc1_rows = fc1_rows_full // tp_size
-    if fc1_rows % 128 == 0:
+    if fc1_rows % row_alignment == 0:
         return None
-    if fc1_rows_full % 128 == 0:
+    if fc1_rows_full % row_alignment == 0:
         hint = (
-            f"moe_tp_size must divide {fc1_rows_full // 128}; raise "
+            f"moe_tp_size must divide {fc1_rows_full // row_alignment}; raise "
             f"moe_expert_parallel_size to shrink moe_tp_size, which "
             f"non-ULYSSES CP multiplies by cp_size"
         )
@@ -486,7 +591,7 @@ def nvfp4_fc1_row_alignment_rejection(
     return MoEEligibility.no(
         MoERejectReason.SHAPE_UNALIGNED,
         f"{p.quant} MoE requires gated FC1 rows "
-        f"(2 * intermediate_size_per_partition) to be a multiple of 128, but "
+        f"(2 * intermediate_size_per_partition) to be a multiple of {row_alignment}, but "
         f"moe_tp_size={tp_size} gives {fc1_rows}. {hint}.",
     )
 
@@ -529,6 +634,10 @@ class MoEResolutionReport:
     # ``MoERejection.legacy_backend`` names of what the request named: its
     # backend family, or the pin's matches. Fallback candidates are excluded.
     requested_impls: frozenset[str] = frozenset()
+    # Why the layer runs as plain EP outside the registered load balancer, when
+    # it does: no implementation that serves it supports the balancer's mode.
+    # ``deployment`` is then the deployment without the balancer.
+    load_balancer_off: Optional[str] = None
 
     @property
     def alternatives(self) -> Tuple[str, ...]:
@@ -577,6 +686,7 @@ class MoEResolutionReport:
         return {
             "winner": self.winner,
             "requested": self.requested,
+            "load_balancer_off": self.load_balancer_off,
             "selected_by": self.selected_by,
             "env_fingerprint": self.env_fingerprint,
             "eligible": list(self.eligible),
@@ -603,6 +713,7 @@ class MoEResolutionReport:
                 "use_dp": self.deployment.use_dp,
                 "num_slots": self.deployment.num_slots,
                 "eplb_enabled": self.deployment.eplb_enabled,
+                "eplb_mode": self.deployment.eplb_mode,
                 "moe_lora_enabled": self.deployment.moe_lora_enabled,
                 "force_dynamic_quantization": self.deployment.force_dynamic_quantization,
                 "oss_cutlass_moe": self.deployment.env.oss_cutlass_moe,
@@ -622,6 +733,8 @@ class MoEResolutionReport:
             # Named in the same line as the winner, because this is the list an
             # operator retries one by one when the default is not fast enough.
             head += f"; also eligible: {', '.join(self.alternatives)}"
+        if self.load_balancer_off is not None:
+            head += f"; plain EP outside the load balancer: {self.load_balancer_off}"
         if not self.rejected:
             return head
         turned_down = ", ".join(
@@ -674,6 +787,111 @@ class MoECommPlan:
     recv_expert_count: Optional[torch.Tensor] = None
     deep_ep_expert_capacity: Optional[int] = None
     use_deep_ep_direct_metadata: bool = False
+    # True when dispatch avoids worst-case all-to-all row padding (eager DeepEP
+    # requests compact receives with num_worst_tokens=0).
+    compact_dispatch_output: bool = False
+
+
+@dataclass(frozen=True)
+class MoERoutingTables:
+    """Routing tables in the kernel's layout, one entry per tile of ``tiles``; a tactic with
+    another tile routes itself. ``max_ctas`` > 0 bounds the CTAs any of them assigns."""
+
+    tables: torch.Tensor
+    tiles: Tuple[int, ...]
+    max_ctas: int = 0
+
+
+@dataclass(frozen=True)
+class MoEFusedRouteQuant:
+    """``routing_method.apply`` and ``quantize_input`` results from one launch, plus the
+    backend kernel's optional routing tables."""
+
+    token_selected_experts: torch.Tensor
+    token_final_scales: torch.Tensor
+    x: torch.Tensor
+    x_sf: torch.Tensor
+    routing_tables: Optional[MoERoutingTables] = None
+    # The launch also added its picks to the warmup expert placement's counters.
+    routes_counted: bool = False
+    # The backend's dispatch router maps the staged expert ids to an adaptive balancer's slots and
+    # counts its statistics (``try_fused_route_quant``'s ``adaptive_route``).
+    routes_mapped: bool = False
+
+
+@dataclass(frozen=True)
+class PreroutedRouting:
+    """Routing the caller computed for one ``run_moe`` of an impl that declares
+    ``supports_prerouted_routing``: the routing tables of the kernels' tile
+    (flat int32, layout of ``trtllm_gen.decode_front.prerouted_table_views``),
+    the [tile, config] tactic they are built for, and the [num_tokens, top_k]
+    expert ids (int32) and BF16 weights. The impl runs that tactic and skips
+    its routing kernel."""
+
+    tables: torch.Tensor
+    tactic: List[int]
+    topk_ids: torch.Tensor
+    topk_weights: torch.Tensor
+
+
+@dataclass(frozen=True)
+class EngineRouting(PreroutedRouting):
+    """Routing still to be done, by the decode MoE engine (``trtllm_gen.decode_moe``
+    ``ENGINE``, under ``engine_routes``): ``candidates`` ([num_tokens,
+    num_experts / 128, top_k] int32, the router GEMM's per-tile top-k keys).
+    ``tables``, ``topk_ids`` and ``topk_weights`` are buffers the engine writes
+    before it reads them: only the ENGINE path consumes this hand-off (the FP4
+    op raises for any other kernel), and nothing may read those buffers before
+    the op returns."""
+
+    candidates: Optional[torch.Tensor] = None
+
+    def __post_init__(self) -> None:
+        if self.candidates is None:
+            raise ValueError("EngineRouting needs the router GEMM's candidates")
+
+
+@dataclass(frozen=True)
+class MoEReplicaPlan:
+    """Per-forward physical replica layout produced by the EPLB layer.
+
+    The backend consumes these facts but does not own the planner, copy stream,
+    weight arena, or generation lifecycle.  The private wait callback preserves
+    the late dependency: independent input preparation remains overlapped until
+    the fused kernel is about to read the physical routes.
+    """
+
+    resident_experts_per_rank: int
+    compute_slots_per_rank: int
+    ready_flags: torch.Tensor
+    ready_generation: int
+    reserved_sms: int
+    _wait_for_routes: Callable[[], None] = field(repr=False, compare=False)
+    ready_generation_tensor: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        resident = int(self.resident_experts_per_rank)
+        compute = int(self.compute_slots_per_rank)
+        generation = int(self.ready_generation)
+        if resident <= 0 or compute <= resident:
+            raise ValueError(
+                "A replica plan requires compute slots M greater than resident "
+                f"experts H; got H={resident}, M={compute}."
+            )
+        if not 1 <= generation < (1 << 63):
+            raise ValueError(
+                f"A replica plan READY generation must be in [1, 2**63); got {generation}."
+            )
+        if int(self.reserved_sms) <= 0:
+            raise ValueError("A replica plan must reserve at least one auxiliary SM")
+
+    @property
+    def helper_slots_per_rank(self) -> int:
+        return int(self.compute_slots_per_rank) - int(self.resident_experts_per_rank)
+
+    def wait_for_routes(self) -> None:
+        """Order the first route consumer after the plan producer on device."""
+        self._wait_for_routes()
 
 
 @dataclass(frozen=True)
@@ -706,6 +924,33 @@ class MoERunContext:
     all_rank_num_tokens: Optional[List[int]] = None
     # produced by the comm strategy, one object per forward
     comm_plan: Optional[MoECommPlan] = None
+    # produced by a fused route+quant launch for the routing above
+    routing_tables: Optional[MoERoutingTables] = None
+    # produced by a decode front end: the routing it computed
+    # (PreroutedRouting), or, as an EngineRouting, left to the decode MoE
+    # engine, which writes it before it reads it; single chunk, no
+    # communication
+    prerouted: Optional[PreroutedRouting] = None
+    # produced by a caller whose all-reduce polls the un-finalized FC2 rows
+    # (trtllm_gen.decode_moe.LamportFc2Buffer); one un-finalized chunk of a
+    # backend that declares ``takes_lamport_fc2_out``
+    lamport_fc2_out: Optional[torch.Tensor] = None
+    # produced by per-layer dynamic EPLB; None for standard EPLB and OFF.
+    replica_plan: Optional[MoEReplicaPlan] = None
+    # produced by a fused-communication scheduler: the stream wait the impl must
+    # issue on its launch stream after its own input preparation and before
+    # its first kernel that waits for peer ranks (the load balancer's statistic
+    # allreduce on its auxiliary stream). Passed only to an impl that declares
+    # ``takes_before_launch``; None when there is nothing to wait for.
+    before_launch: Optional[Callable[[], None]] = None
+    # produced by a load balancer whose route the impl launches with its own input staging
+    # (``supports_fused_prepare``): token_selected_experts are then expert IDs, and
+    # ``route(quantize=None)`` returns the slots, quantizing in the same launch when given
+    # ``(x, global_scale, x_fp4, x_sf)``.
+    route: Optional[Callable[..., torch.Tensor]] = None
+    # produced by routing when the impl's ``try_route_with_sort`` routed this
+    # forward: the ``moe_sort`` tables of ``token_selected_experts``.
+    sort_tables: Optional[MoESortTables] = None
 
 
 def require_comm_plan(impl: object, ctx: MoERunContext) -> MoECommPlan:

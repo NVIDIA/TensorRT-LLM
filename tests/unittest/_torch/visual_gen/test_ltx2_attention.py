@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Unit tests for LTX2 attention backends.
 
 Tests cover:
@@ -36,6 +39,110 @@ def _create_config(backend: str = "VANILLA") -> DiffusionModelConfig:
         attention=AttentionConfig(backend=backend),
         skip_create_weights_in_init=False,
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("excluded", [False, True])
+def test_attention_ignore_survives_stage2_topology(
+    monkeypatch: pytest.MonkeyPatch, excluded: bool
+) -> None:
+    """Keep layer exclusions on both native LTX2 topology stacks without GPU collectives."""
+    from unittest.mock import patch
+
+    from test_common.visual_gen_quantization import ToyAttentionBackend
+
+    from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
+    from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+    from tensorrt_llm._torch.visual_gen.models.ltx2.transformer_ltx2 import (
+        LTXModel,
+        LTXModelType,
+        Stage2Groups,
+    )
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+
+    stage2_group = object()
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda group=None: 2 if group is stage2_group else 1
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    config = _create_config("CUTEDSL")
+    config.visual_gen_mapping = VisualGenMapping(world_size=1, rank=0)
+    config.attention = AttentionConfig(
+        backend="CUTEDSL",
+        quant_attention_config=QuantAttentionConfig(
+            qk_dtype="nvfp4",
+            v_dtype="fp8",
+            ignore=[f"transformer_blocks.{0 if excluded else 9}.attn1"],
+        ),
+    )
+    with (
+        torch.device("meta"),
+        patch(
+            "tensorrt_llm._torch.visual_gen.attention.backends.utils.get_visual_gen_attention_backend",
+            return_value=ToyAttentionBackend,
+        ),
+    ):
+        model = LTXModel(
+            model_type=LTXModelType.VideoOnly,
+            num_attention_heads=2,
+            attention_head_dim=128,
+            in_channels=4,
+            out_channels=4,
+            caption_channels=128,
+            cross_attention_dim=128,
+            num_layers=1,
+            model_config=config,
+            stage2_groups=Stage2Groups(stage2_group, stage2_group, seq_rank=0, seq_size=2),
+        )
+    attention = model.transformer_blocks[0].attn1
+    default = attention.attn
+    assert (default.quant_attention_config is None) == excluded
+    assert default.num_heads == 2
+    model.set_ulysses_topology(is_stage2=True)
+    assert model.active_topology == "stage2"
+    assert isinstance(attention.attn, UlyssesAttention)
+    stage2 = attention.attn.inner_backend
+    assert isinstance(stage2, ToyAttentionBackend)
+    assert stage2 is not default and stage2.num_heads == 1
+    assert (stage2.quant_attention_config is None) == excluded
+    model.set_ulysses_topology(is_stage2=False)
+    assert model.active_topology == "default" and attention.attn is default
+
+
+@pytest.mark.cpu_only
+def test_ulysses_head_plan_skips_ltx2_cross_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An AV cross-attention layer keeps NCCL all-to-all while self-attention uses CE."""
+    from tensorrt_llm._torch.visual_gen.attention import attention as attention_module
+    from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+    from tensorrt_llm._torch.visual_gen.models.ltx2.transformer_ltx2 import LTX2Attention
+    from tensorrt_llm.visual_gen.args import ParallelConfig
+
+    plans = []
+
+    def record_plan(inner: object, **kwargs: object) -> object:
+        plans.append(kwargs["ulysses_head_plan"])
+        return inner
+
+    monkeypatch.setattr(attention_module, "wrap_parallel_attention", record_plan)
+    config = _create_config()
+    config.visual_gen_mapping = VisualGenMapping(world_size=2, rank=0, ulysses_size=2)
+    config.parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan="whole")
+    config.skip_create_weights_in_init = True
+    stage2_group = object()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    with torch.device("meta"):
+        for context_dim in (None, 256):
+            LTX2Attention(
+                query_dim=256,
+                context_dim=context_dim,
+                heads=4,
+                dim_head=64,
+                config=config,
+                module_name="attn1" if context_dim is None else "video_to_audio_attn",
+                enable_sequence_parallel=True,
+                stage2_ulysses_group=stage2_group,
+            )
+    assert plans == ["whole", "whole", None, None]
 
 
 def _init_weights(module: torch.nn.Module, std: float = 0.02):

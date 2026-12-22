@@ -21,25 +21,33 @@ backend — compose around a real backend (VANILLA/TRTLLM/FA4/CUTEDSL).
 """
 
 from itertools import count
-from typing import TYPE_CHECKING, Callable, ClassVar, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Dict, Optional, Protocol
 from weakref import WeakValueDictionary
 
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from ...mapping import VisualGenMapping
 
+from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
 from tensorrt_llm._torch.distributed import all_to_all_4d, all_to_all_5d
 
 from ....attention.backends.interface import PredefinedAttentionMask
-from .flash_attn4 import _install_cutlass_dsl_compatibility
+from ...cuda_graph_runner import in_cuda_graph_runner_scope
+from ...parallel.ulysses_ce_exchange import ulysses_ce_exchange
+from ...parallel.ulysses_head_plan import plan_head_groups, resolve_ulysses_head_plan
+from ...ulysses_ce_context import HeadChunkedUlysses, log_ulysses_ce_fallback
+from .cudnn import CuDNNAttention
+from .cute_dsl import CuTeDSLAttention
 from .interface import AttentionBackend, AttentionTensorLayout
+from .vanilla import VanillaAttention
 
 _flash_attn_combine_import_error = None
 try:
-    _install_cutlass_dsl_compatibility()
+    install_cutlass_dsl_compatibility()
     from flash_attn.cute.interface import flash_attn_combine as _flash_attn_combine
 except (AttributeError, ImportError, OSError) as e:
     _flash_attn_combine = None
@@ -52,6 +60,14 @@ _REPLICATED_KV_KWARGS = (
     "replicated_k_lengths",
     "global_generated_seq_len",
 )
+_CE_QUERY_TILE_ROWS = 256
+# On measured B300 H3 Q/K/V, BF16 SDPA groups below four change reduction kernels
+# and rounding. Apply the conservative floor to grouped Vanilla calls.
+_SDPA_MIN_GROUP_HEADS = 4
+
+
+class _UlyssesCEContext(Protocol):
+    def get_exchange(self, group: dist.ProcessGroup, plan: str) -> HeadChunkedUlysses: ...
 
 
 def _pop_replicated_kv(kwargs):
@@ -371,7 +387,9 @@ class UlyssesAttention(AttentionBackend):
     Not a standalone backend -- compose around a real backend (VANILLA/TRTLLM).
     Backend-specific kwargs are forwarded to the inner backend. Sequence
     lengths are updated after all-to-all, and VSA gates are redistributed with
-    the same sequence/head mapping as Q before they are forwarded.
+    the same sequence/head mapping as Q before they are forwarded. A ``kv`` plan
+    (a forward over a K/V cache) is passed through untouched: its token count is
+    the real tokens of all ranks, and rows past it after the exchange are padding.
 
     Architecture:
         Input:  [B, S/P, H, D] (sequence sharded across P processes)
@@ -380,7 +398,12 @@ class UlyssesAttention(AttentionBackend):
         Step 3: All-to-All → [B, S/P, H, D] (restore sequence sharding)
         Output: [B, S/P, H, D] (sequence sharded)
 
-    Three modes:
+    Exchange modes:
+    - Head-chunked: on a supported single-node CUDA group, overlap the input and output
+      exchanges of neighboring head groups with dense attention. The copy engines exchange
+      BF16 Q/K/V. Eligible backends then run BF16 attention or CuTe per-tensor FP8 attention.
+      Both eager execution and warmed VisualGen-managed CUDA graphs are supported.
+      Layers share one scratch slot. Eager calls transfer slot ownership on stream changes.
     - Unfused: 3 separate all-to-all for Q/K/V + 1 for output (4 collectives).
     - Inner-backend fused QKV: selected via ``inner_backend.support_fused_qkv()``.
       Stacks Q/K/V into [B, S/P, 3, H, D], uses 1 fused 5D all-to-all, then
@@ -389,6 +412,7 @@ class UlyssesAttention(AttentionBackend):
       have the same BF16 CUDA shape and the post-unscatter kernel constraints
       are satisfied. It uses 1 fused 5D all-to-all, then a native post-unscatter
       layout conversion before calling the inner backend with separate Q/K/V.
+    Grouped-query attention and the K/V cache path always use the unfused mode.
     """
 
     # One side stream shared across all UlyssesAttention instances on the
@@ -401,7 +425,10 @@ class UlyssesAttention(AttentionBackend):
         inner_backend: AttentionBackend,
         process_group: torch.distributed.ProcessGroup,
         async_ulysses: bool = False,
-    ):
+        ulysses_head_plan: Optional[str] = None,
+        ulysses_ce_context: Optional[_UlyssesCEContext] = None,
+        head_group_fullgraph: bool = False,
+    ) -> None:
         self.inner_backend = inner_backend
         self.process_group = process_group
         self._preferred_layout = AttentionTensorLayout.NHD
@@ -411,7 +438,56 @@ class UlyssesAttention(AttentionBackend):
         self.head_dim = inner_backend.head_dim
         self.sharded_num_heads = inner_backend.num_heads
         self.sharded_num_kv_heads = getattr(inner_backend, "num_kv_heads", self.sharded_num_heads)
-
+        self._head_group_backend_supported = self._supports_head_group_backend()
+        self._min_group_heads = (
+            _SDPA_MIN_GROUP_HEADS if type(inner_backend) is VanillaAttention else 1
+        )
+        if async_ulysses and ulysses_head_plan is not None:
+            raise ValueError("ulysses_head_plan requires async_ulysses=false")
+        self._ce_exchange: HeadChunkedUlysses | None = None
+        self._ce_warmed_shapes: set[tuple[torch.Size, bool]] = set()
+        if ulysses_head_plan is not None:
+            if self._head_group_backend_supported and ulysses_head_plan != "auto":
+                resolve_ulysses_head_plan(
+                    ulysses_head_plan,
+                    self.sharded_num_heads,
+                    min_group_heads=self._min_group_heads,
+                )
+            if not self._head_group_backend_supported:
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    f"{type(inner_backend).__name__} has no CE head-group adapter",
+                )
+            elif ulysses_head_plan == "auto" and self.sharded_num_heads < 2 * self._min_group_heads:
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan, process_group, "fewer than two legal head groups"
+                )
+            elif head_group_fullgraph:
+                if ulysses_head_plan != "auto":
+                    raise RuntimeError(
+                        f"Ulysses CE head plan {ulysses_head_plan!r} cannot run with "
+                        "torch.compile fullgraph"
+                    )
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    "torch.compile fullgraph is enabled",
+                )
+            elif ulysses_ce_context is None:
+                if ulysses_head_plan != "auto":
+                    raise RuntimeError(
+                        "An explicit Ulysses CE head plan requires a pipeline CE context"
+                    )
+                log_ulysses_ce_fallback(
+                    ulysses_head_plan,
+                    process_group,
+                    "the pipeline CE context is unavailable",
+                )
+            else:
+                self._ce_exchange = ulysses_ce_context.get_exchange(
+                    process_group, ulysses_head_plan
+                )
         self.world_size = torch.distributed.get_world_size(group=process_group)
         self._ulysses_rank = torch.distributed.get_rank(group=process_group)
 
@@ -439,6 +515,14 @@ class UlyssesAttention(AttentionBackend):
             if process_group is not None:
                 self._pg_boxed = process_group.boxed()
 
+    @property
+    def local_kv_heads(self) -> slice:
+        """The K/V heads this rank holds after the all-to-all, as a slice of the heads
+        before it. K/V that every rank computes whole (a prompt's, read from a cache or
+        passed replicated) are cut to this slice."""
+        start = self._ulysses_rank * self.sharded_num_kv_heads
+        return slice(start, start + self.sharded_num_kv_heads)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -465,13 +549,229 @@ class UlyssesAttention(AttentionBackend):
                 f"by world_size ({self.world_size})."
             )
 
-        if self.inner_backend.support_fused_qkv():
+        if kwargs.get("kv") is not None:
+            # The plan counts the real tokens of the whole sequence and rows past it are
+            # padding. Only the upper bound can be checked here: a heavily padded short
+            # chunk is indistinguishable from a shard length.
+            rows = q.shape[1] * self.world_size
+            num_tokens = kwargs["kv"].num_tokens
+            if not 0 < num_tokens <= rows:
+                raise ValueError(
+                    f"the plan's {num_tokens} tokens must count the real tokens of the whole "
+                    f"sequence: at least 1, at most the {rows} rows after the exchange"
+                )
+        # The fused modes stack q/k/v on one axis, which needs equal head counts;
+        # grouped-query models take the per-tensor path, and so does the K/V cache
+        # path, whose backends take q, k, v separately.
+        kv = kwargs.get("kv")
+        if self._ce_exchange is not None and (
+            self._ce_exchange.sm_count or self._ce_exchange.plan != "auto"
+        ):
+            output = self._try_head_groups(q, k, v, kwargs)
+            if output is not None:
+                return output
+        if self.inner_backend.support_fused_qkv() and q.shape[2] == k.shape[2] and kv is None:
             out = self._forward_fused(q, k, v, **kwargs)
-        elif self._supports_packed_self_attention(q, k, v, kwargs):
+        elif kv is None and self._supports_packed_self_attention(q, k, v, kwargs):
             out = self._forward_packed_self_attention(q, k, v, **kwargs)
         else:
             out = self._forward_unfused(q, k, v, **kwargs)
         return out
+
+    def _ce_unavailable(self, reason: str) -> None:
+        exchange = self._ce_exchange
+        assert exchange is not None
+        if exchange.plan != "auto":
+            raise RuntimeError(f"Ulysses CE head plan {exchange.plan!r} cannot run: {reason}")
+        log_ulysses_ce_fallback(exchange.plan, self.process_group, reason)
+
+    def _ce_input_ineligibility_reason(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kwargs: dict[str, Any],
+    ) -> str | None:
+        exchange = self._ce_exchange
+        assert exchange is not None
+        if (
+            not q.is_cuda
+            or torch.is_grad_enabled()
+            or q.ndim != 4
+            or q.shape != k.shape
+            or q.shape != v.shape
+            or min(q.shape) < 1
+            or q.shape[2] % exchange.size
+            or any(t.dtype != torch.bfloat16 or t.device != q.device for t in (q, k, v))
+        ):
+            return "this Q/K/V shape, dtype, or execution mode is ineligible"
+        mask = kwargs.get("key_padding_mask")
+        if mask is not None and (
+            mask.shape != (q.shape[0], q.shape[1] * exchange.size)
+            or mask.device != q.device
+            or mask.dtype != torch.bool
+        ):
+            return "the key-padding mask is ineligible"
+        return None
+
+    @torch.compiler.disable
+    def _try_head_groups(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kwargs: dict[str, Any],
+    ) -> torch.Tensor | None:
+        exchange = self._ce_exchange
+        assert exchange is not None
+        if reason := self._head_group_ineligibility_reason(q, k, v, kwargs):
+            self._ce_unavailable(reason)
+            return None
+        if not exchange.sm_count:
+            self._ce_unavailable(
+                exchange.unavailable_reason or "the CE transport was not prepared or is unavailable"
+            )
+            return None
+        if reason := self._ce_input_ineligibility_reason(q, k, v, kwargs):
+            self._ce_unavailable(reason)
+            return None
+        if q.device != exchange.device:
+            self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
+            return None
+        groups = plan_head_groups(
+            self.sharded_num_heads,
+            q.shape[1] * self.world_size,
+            q.shape[0],
+            exchange.sm_count,
+            exchange.plan,
+            query_tile_rows=_CE_QUERY_TILE_ROWS,
+            min_group_heads=self._min_group_heads,
+        )
+        if exchange.plan == "auto" and len(groups) == 1:
+            self._ce_unavailable("the planner selected one head group")
+            return None
+        if reason := self._fp8_head_group_ineligibility_reason(q, kwargs, groups):
+            self._ce_unavailable(reason)
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        signature = (q.shape, kwargs.get("key_padding_mask") is not None)
+        # An unmanaged graph may replay concurrently with another user of the scratch pool.
+        if capturing and (
+            signature not in self._ce_warmed_shapes or not in_cuda_graph_runner_scope()
+        ):
+            self._ce_unavailable("CUDA graph capture requires a warmed VisualGen runner")
+            return None
+        transport = exchange.acquire(q, groups, capturing=capturing)
+        if transport is None:
+            self._ce_unavailable(
+                exchange.unavailable_reason or "the CE exchange declined before communication"
+            )
+            return None
+        output = ulysses_ce_exchange(
+            transport,
+            q,
+            k,
+            v,
+            groups,
+            self.inner_backend.forward_head_group,
+            heads_first=self.inner_backend.preferred_layout == AttentionTensorLayout.HND,
+            **kwargs,
+        )
+        exchange.finish(capturing=capturing)
+        if not capturing:
+            self._ce_warmed_shapes.add(signature)
+        return output
+
+    def _supports_head_group_backend(self) -> bool:
+        """Check constructor-time properties required by the CE head-group path."""
+        if self.sharded_num_heads != self.sharded_num_kv_heads:
+            return False
+        backend = self.inner_backend
+        if type(backend) is VanillaAttention:
+            return True
+        if type(backend) is CuDNNAttention:
+            return backend.quant_dtype is None and backend.dtype == torch.bfloat16
+        if type(backend) is not CuTeDSLAttention or backend.sparse_params is not None:
+            return False
+        if backend.skip_softmax_threshold_scale is not None:
+            return False
+        quant = backend.quant_attention_config
+        return quant is None or quant.qk_dtype == quant.v_dtype == "fp8"
+
+    def _head_group_ineligibility_reason(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        kwargs: dict[str, Any],
+    ) -> str | None:
+        # forward_async sends each projection as it finishes, while head groups schedule both
+        # exchanges after Q, K and V are ready.
+        if self._async_side_stream is not None:
+            return "async Ulysses is enabled"
+        if not self._head_group_backend_supported:
+            return f"{type(self.inner_backend).__name__} has no CE head-group adapter"
+        if q.shape[2:] != (self.num_heads, self.head_dim):
+            return "the Q head shape does not match the configured Ulysses heads"
+        # Gates, cached/replicated KV and per-head metadata need their own redistribution.
+        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
+        allowed = (
+            "batch_size",
+            "seq_len",
+            "seq_len_kv",
+            "attention_mask",
+            "timestep",
+            *scales,
+        )
+        backend = self.inner_backend
+        if type(backend) is VanillaAttention:
+            # Vanilla broadcasts the global [batch, sequence] key mask across head groups.
+            allowed += ("key_padding_mask", "valid_seq_len", "discard_padded_queries")
+        unsupported = next(
+            (key for key, value in kwargs.items() if key not in allowed and value is not None),
+            None,
+        )
+        if unsupported is not None:
+            return f"attention argument {unsupported!r} is unsupported by CE head groups"
+        attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
+        if attention_mask != PredefinedAttentionMask.FULL and not (
+            type(backend) is VanillaAttention and attention_mask is None
+        ):
+            return f"attention mask {attention_mask!r} is not FULL"
+        if type(backend) is VanillaAttention:
+            return None
+        if type(backend) is CuDNNAttention:
+            return None
+        if type(backend) is not CuTeDSLAttention:
+            return f"{type(backend).__name__} has no CE head-group adapter"
+        return None
+
+    def _fp8_head_group_ineligibility_reason(
+        self,
+        q: torch.Tensor,
+        kwargs: dict[str, Any],
+        groups: tuple[int, ...],
+    ) -> str | None:
+        backend = self.inner_backend
+        if type(backend) is not CuTeDSLAttention:
+            return None
+        quant = backend.quant_attention_config
+        # With one group, CuTe sees exactly the same per-rank tensor (and dynamic amax)
+        # as the NCCL path. Splitting heads requires fixed per-tensor Q/K/V scales.
+        scales = ("static_q_scale", "static_k_scale", "static_v_scale")
+        single_group = len(groups) == 1
+        if quant is None or all(
+            (single_group and scale is None)
+            or (
+                isinstance(scale, torch.Tensor)
+                and scale.numel() == 1
+                and scale.device == q.device
+                and scale.dtype == torch.float32
+            )
+            for scale in (kwargs.get(s) for s in scales)
+        ):
+            return None
+        return "CuTe FP8 head groups need FP32 scalar Q/K/V scales, except for one group"
 
     def _supports_packed_self_attention(
         self,
@@ -521,7 +821,10 @@ class UlyssesAttention(AttentionBackend):
 
         if gate_compress is not None:
             gate_compress = all_to_all_4d(
-                gate_compress, scatter_dim=2, gather_dim=1, process_group=self.process_group
+                gate_compress,
+                scatter_dim=2,
+                gather_dim=1,
+                process_group=self.process_group,
             )
         if gate_fine is not None:
             gate_fine = all_to_all_4d(
@@ -585,7 +888,10 @@ class UlyssesAttention(AttentionBackend):
         v = all_to_all_4d(v, scatter_dim=2, gather_dim=1, process_group=self.process_group)
         if gate_compress is not None:
             gate_compress = all_to_all_4d(
-                gate_compress, scatter_dim=2, gather_dim=1, process_group=self.process_group
+                gate_compress,
+                scatter_dim=2,
+                gather_dim=1,
+                process_group=self.process_group,
             )
         if gate_fine is not None:
             gate_fine = all_to_all_4d(
@@ -596,15 +902,14 @@ class UlyssesAttention(AttentionBackend):
         kv_seq_len_full = k.shape[1]
 
         if replicated_k is not None:
-            head_start = self._ulysses_rank * self.sharded_num_kv_heads
-            head_end = head_start + self.sharded_num_kv_heads
+            heads = self.local_kv_heads
             if replicated_k.shape[2] != self.num_kv_heads:
                 raise ValueError(
                     "Replicated K/V head count must match the pre-Ulysses head count, got "
                     f"{replicated_k.shape[2]} and {self.num_kv_heads}."
                 )
-            replicated_k = replicated_k[:, :, head_start:head_end]
-            replicated_v = replicated_v[:, :, head_start:head_end]
+            replicated_k = replicated_k[:, :, heads]
+            replicated_v = replicated_v[:, :, heads]
 
             if isinstance(self.inner_backend, Attention2DAttention):
                 kwargs.update(
@@ -654,7 +959,10 @@ class UlyssesAttention(AttentionBackend):
                     scalar_kwargs,
                 )
                 return all_to_all_4d(
-                    output, scatter_dim=1, gather_dim=2, process_group=self.process_group
+                    output,
+                    scatter_dim=1,
+                    gather_dim=2,
+                    process_group=self.process_group,
                 )
             else:
                 output = _run_attention_with_replicated_kv(
@@ -771,6 +1079,8 @@ class UlyssesAttention(AttentionBackend):
         makes default wait on the last push.
         Post-attention permute / SDPA / reverse A2A run in the caller's outer
         compile region for additional inductor fusion."""
+        if attn_kwargs.get("kv") is not None:
+            raise NotImplementedError("The async Ulysses path does not support a K/V cache.")
         P = self.world_size
 
         # Issue the closures in issue_order. Order is correctness-neutral (_join_async
@@ -871,6 +1181,60 @@ class UlyssesAttention(AttentionBackend):
     @classmethod
     def support_fused_qkv(cls) -> bool:
         return True
+
+    def support_kv_cache(self) -> bool:
+        return self.inner_backend.support_kv_cache()
+
+    def support_kv_cache_page_size(
+        self, tokens_per_page: int, dtype: Optional[torch.dtype] = None
+    ) -> bool:
+        return self.inner_backend.support_kv_cache_page_size(tokens_per_page, dtype)
+
+    def accepts_fp8_qkv(self, fp8_output: bool = False) -> bool:
+        """FP8 Q/K/V pass through when the inner backend takes them and no side stream is used."""
+        return self._async_side_stream is None and self.inner_backend.accepts_fp8_qkv(fp8_output)
+
+    def fp8_v_amax(self, qkv: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
+        """|V| maximum over the Ulysses group, so every rank quantizes V with one scale."""
+        local_amax = torch.ops.trtllm.dit_v_amax(qkv, num_heads, head_dim)
+        return funcol.all_reduce(local_amax, "max", self.process_group)
+
+    def _fp8_all_to_all(self, t: torch.Tensor, scatter_dim: int, gather_dim: int) -> torch.Tensor:
+        # FP8 payloads move as int64 words (or bytes when the head dim is not a multiple of 8).
+        """All-to-all of an e4m3 tensor across the Ulysses group."""
+        word = torch.int64 if t.shape[-1] % 8 == 0 else torch.uint8
+        out = all_to_all_4d(
+            t.contiguous().view(word),
+            scatter_dim=scatter_dim,
+            gather_dim=gather_dim,
+            process_group=self.process_group,
+        )
+        return out.view(t.dtype)
+
+    def forward_fp8(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        v_descale: torch.Tensor,
+        batch_size: int,
+        seq_len: int,
+        out_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """[B, S/P, H, D] e4m3 Q/K/V to [B, S/P, H, D]; scales are equal on every rank."""
+        q, k, v = (self._fp8_all_to_all(t, scatter_dim=2, gather_dim=1) for t in (q, k, v))
+        seq_len_full = q.shape[1]
+        out = self.inner_backend.forward_fp8(
+            q, k, v, v_descale, batch_size, seq_len_full, out_scale=out_scale
+        )
+        if out.dtype == torch.float8_e4m3fn:
+            return self._fp8_all_to_all(out, scatter_dim=1, gather_dim=2)
+        return all_to_all_4d(
+            out.contiguous(),
+            scatter_dim=1,
+            gather_dim=2,
+            process_group=self.process_group,
+        )
 
 
 class Attention2DAttention(AttentionBackend):
@@ -1007,7 +1371,10 @@ class Attention2DAttention(AttentionBackend):
         self.num_heads = inner_backend.num_heads
         self.num_kv_heads = getattr(inner_backend, "num_kv_heads", self.num_heads)
         self._inner_layout = inner_backend.preferred_layout
-        if self._inner_layout not in (AttentionTensorLayout.NHD, AttentionTensorLayout.HND):
+        if self._inner_layout not in (
+            AttentionTensorLayout.NHD,
+            AttentionTensorLayout.HND,
+        ):
             raise NotImplementedError(
                 f"{type(inner_backend).__name__} uses unsupported layout: {self._inner_layout}"
             )
@@ -1178,6 +1545,10 @@ class Attention2DAttention(AttentionBackend):
             # o_recv: [N, B, shard_seq, H, D] — already stacked by source rank
 
             # lse: [B, H, seq_row] → [N, B, H, shard_seq] (grouped by dest rank)
+            assert lse.shape == (B, H, seq_row), (
+                f"forward_with_lse must return LSE as [B, H, S] = {(B, H, seq_row)}, "
+                f"got {tuple(lse.shape)}"
+            )
             lse_send = lse.view(B, H, N, shard_seq).permute(2, 0, 1, 3).contiguous()
             lse_recv = torch.empty_like(lse_send)
             torch.distributed.all_to_all_single(lse_recv, lse_send, group=self.row_process_group)
@@ -1204,7 +1575,10 @@ class Attention2DAttention(AttentionBackend):
         FakeTensor tracing during torch.compile.
         """
         return _flash_attn_combine(
-            o_partial.float().contiguous(), lse_partial, out_dtype=out_dtype, return_lse=False
+            o_partial.float().contiguous(),
+            lse_partial,
+            out_dtype=out_dtype,
+            return_lse=False,
         )
 
     @property
@@ -1365,6 +1739,11 @@ class RingAttention(AttentionBackend):
             )
             output_dtype = block_out.dtype
             # Inner backend returns LSE as [B, H, S]; merge uses [B, S, H] with out [B, S, H, D].
+            expected = (block_out.shape[0], block_out.shape[2], block_out.shape[1])
+            assert block_lse_bh.shape == expected, (
+                f"forward_with_lse must return LSE as [B, H, S] = {expected}, "
+                f"got {tuple(block_lse_bh.shape)}"
+            )
             block_lse = block_lse_bh.transpose(1, 2).contiguous()
             if step == 0:
                 out.copy_(block_out)
@@ -1397,6 +1776,9 @@ def wrap_parallel_attention(
     enable_sequence_parallel: bool = True,
     use_ulysses: bool = True,
     async_ulysses: bool = False,
+    ulysses_head_plan: Optional[str] = None,
+    ulysses_ce_context: Optional[_UlyssesCEContext] = None,
+    head_group_fullgraph: bool = False,
     ulysses_group: Optional[dist.ProcessGroup] = None,
 ) -> AttentionBackend:
     """Wrap a compute backend with the configured parallelism strategy.
@@ -1440,11 +1822,17 @@ def wrap_parallel_attention(
                 attn,
                 process_group=ulysses_group,
                 async_ulysses=async_ulysses,
+                ulysses_head_plan=ulysses_head_plan,
+                ulysses_ce_context=ulysses_ce_context,
+                head_group_fullgraph=head_group_fullgraph,
             )
     elif ulysses_size > 1 and use_ulysses:
         attn = UlyssesAttention(
             attn,
             process_group=vgm.ulysses_group,
             async_ulysses=async_ulysses,
+            ulysses_head_plan=ulysses_head_plan,
+            ulysses_ce_context=ulysses_ce_context,
+            head_group_fullgraph=head_group_fullgraph,
         )
     return attn

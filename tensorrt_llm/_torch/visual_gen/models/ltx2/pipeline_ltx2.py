@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025–2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 import copy
 import gc
 import json
 import os
 import time
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -25,6 +26,7 @@ from tensorrt_llm._torch.visual_gen.checkpoints.prefetch import prefetch_files_t
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
+    ce_graph_runner_scope,
     resolved_extra_keys_scope,
 )
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
@@ -423,8 +425,9 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
         if isinstance(v, torch.Tensor):
             return v.clone()
         if isinstance(v, Modality):
-            # NOTE: must be kept in sync with Modality dataclass fields.
-            return Modality(
+            # Preserve modality subclasses when cloning the shared tensor fields.
+            return replace(
+                v,
                 latent=v.latent.clone(),
                 timesteps=v.timesteps.clone(),
                 positions=v.positions.clone(),
@@ -503,7 +506,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
         # host-resolved extra keys (skip-softmax / Sol-Attn dense-prefix phase)
         # from this scope instead of syncing the CUDA timestep, which capture
         # would reject.
-        with resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})):
+        with (
+            resolved_extra_keys_scope(getattr(self, "_last_resolved_extra_keys", {})),
+            ce_graph_runner_scope(self._ce_replay_hook is not None),
+        ):
             for _ in range(self.WARMUP_STEPS):
                 with discard_nccl_window_tensor_outputs((static_args, static_kwargs)):
                     fn(*static_args, **static_kwargs)
@@ -512,8 +518,10 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
                 torch.cuda.empty_cache()
 
             graph_pool = self._get_pool() or torch.cuda.graph_pool_handle()
+            ce_before = self._ce_use_counts() if self._ce_use_counts is not None else {}
             with nccl_window_graph_capture(graph, graph_pool):
                 output = fn(*static_args, **static_kwargs)
+            self._record_ce_capture(key, ce_before)
 
         self.graphs[key] = graph
         self.static_inputs[key] = (static_args, static_kwargs)
@@ -524,6 +532,7 @@ class _LTX2CUDAGraphRunner(CUDAGraphRunner):
             self._shared_pool.handle = self.memory_pool
 
     def replay(self, key, args, kwargs):
+        self._prepare_replay(key)
         static_args, static_kwargs = self.static_inputs[key]
         for i, arg in enumerate(args):
             static_args[i] = self._copy_value(static_args[i], arg)
@@ -639,6 +648,10 @@ class LTX2Pipeline(BasePipeline):
     Only the text encoder (Gemma3) and tokenizer come from the
     ``transformers`` library.
     """
+
+    _transformer_class = LTXModel
+    _cuda_graph_runner_class = _LTX2CUDAGraphRunner
+    _supports_quantized_attention = False
 
     def __init__(self, model_config):
         _sa_cfg = model_config.attention.sparse_attention_config
@@ -765,7 +778,11 @@ class LTX2Pipeline(BasePipeline):
         fall back to the same defaults the reference uses.
         """
         attn_cfg = getattr(self.pipeline_config, "attention", None)
-        if attn_cfg is not None and getattr(attn_cfg, "quant_attention_config", None) is not None:
+        if (
+            attn_cfg is not None
+            and getattr(attn_cfg, "quant_attention_config", None) is not None
+            and not self._supports_quantized_attention
+        ):
             raise NotImplementedError(
                 "Quantized attention is not yet supported for the LTX-2 pipeline."
             )
@@ -784,7 +801,7 @@ class LTX2Pipeline(BasePipeline):
             f"apply_gated_attention={apply_gated_attention}"
         )
 
-        self.transformer = LTXModel(
+        self.transformer = self._transformer_class(
             model_type=LTXModelType.AudioVideo,
             num_attention_heads=getattr(cfg, "num_attention_heads", 32),
             attention_head_dim=getattr(cfg, "attention_head_dim", 128),
@@ -847,7 +864,7 @@ class LTX2Pipeline(BasePipeline):
         if not self.pipeline_config.cuda_graph.enable:
             return
 
-        runner = _LTX2CUDAGraphRunner(
+        runner = self._cuda_graph_runner_class(
             CUDAGraphRunnerConfig(use_cuda_graph=True),
             self._get_or_create_cuda_graph_shared_pool(),
         )
@@ -1635,7 +1652,8 @@ class LTX2Pipeline(BasePipeline):
             hop_length=getattr(self, "audio_hop_length", 160),
         )
 
-        self.transformer.configure_audio_ulysses(audio_shape.frames)
+        for _, model in self.transformer_quant_models("transformer"):
+            model.configure_audio_ulysses(audio_shape.frames)
 
         # ---- 4. Generate initial noise / image conditioning ---------------
         latents = randn_tensor(
@@ -1765,7 +1783,8 @@ class LTX2Pipeline(BasePipeline):
             a_ctx = audio_embeds if has_audio else None
             a_mask = connector_mask if has_audio else None
 
-        _text_cache = self.transformer.prepare_text_cache(
+        _text_cache = self.prepare_transformer_inputs(
+            "prepare_text_cache",
             video_context=v_ctx,
             video_context_mask=v_mask,
             video_positions=video_positions,
@@ -1777,7 +1796,8 @@ class LTX2Pipeline(BasePipeline):
 
         # Uncond cache — only when multi-modal guidance runs separate uncond passes.
         _text_cache_uncond = (
-            self.transformer.prepare_text_cache(
+            self.prepare_transformer_inputs(
+                "prepare_text_cache",
                 video_context=neg_video_embeds,
                 video_context_mask=neg_connector_mask,
                 video_positions=video_positions,
@@ -1854,7 +1874,7 @@ class LTX2Pipeline(BasePipeline):
                 video=video_mod,
                 audio=audio_mod,
                 perturbations=perturbations,
-                text_cache=text_cache,
+                text_cache=self.resolve_transformer_inputs(text_cache),
                 # The scheduler sigma is already normalized to [0, 1] with the
                 # contract's sense (larger = noisier). The previous
                 # step_index / num_steps was ascending, which inverted the

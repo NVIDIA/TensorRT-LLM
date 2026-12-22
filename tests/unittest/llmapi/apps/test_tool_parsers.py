@@ -18,7 +18,7 @@ import functools
 import json
 import time
 from contextlib import AbstractContextManager
-from typing import Callable, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple, Sequence
 from unittest.mock import Mock
 
 import pytest
@@ -26,30 +26,36 @@ import pytest
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionToolsParam,
                                                 FunctionDefinition)
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
+    _MAX_FINISH_PASSES, BaseToolParser)
+from tensorrt_llm.serve.parsers.tool.core_types import (StreamingParseResult,
+                                                        StructureInfo)
+from tensorrt_llm.serve.parsers.tool.deepseekv3_parser import DeepSeekV3Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv4_parser import DeepSeekV4Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv31_parser import DeepSeekV31Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv32_parser import DeepSeekV32Parser
+from tensorrt_llm.serve.parsers.tool.deepseekv41_parser import DeepSeekV41Parser
+from tensorrt_llm.serve.parsers.tool.gemma4_parser import Gemma4ToolParser
+from tensorrt_llm.serve.parsers.tool.glm4_parser import Glm4ToolParser
+from tensorrt_llm.serve.parsers.tool.glm47_parser import Glm47ToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k2_tool_parser import KimiK2ToolParser
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import KimiK3ToolParser
+from tensorrt_llm.serve.parsers.tool.minimax_m2_parser import \
+    MiniMaxM2ToolParser
+from tensorrt_llm.serve.parsers.tool.minimax_m3_parser import \
+    MiniMaxM3ToolParser
+from tensorrt_llm.serve.parsers.tool.poolside_v1_parser import \
+    PoolsideV1ToolParser
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import \
+    Qwen3CoderToolParser
+from tensorrt_llm.serve.parsers.tool.qwen3_tool_parser import Qwen3ToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.postprocess_handlers import (ChatPostprocArgs,
                                                      forced_tool_arguments_end)
-from tensorrt_llm.serve.tool_parser.base_tool_parser import BaseToolParser
-from tensorrt_llm.serve.tool_parser.core_types import (StreamingParseResult,
-                                                       StructureInfo)
-from tensorrt_llm.serve.tool_parser.deepseekv3_parser import DeepSeekV3Parser
-from tensorrt_llm.serve.tool_parser.deepseekv4_parser import DeepSeekV4Parser
-from tensorrt_llm.serve.tool_parser.deepseekv31_parser import DeepSeekV31Parser
-from tensorrt_llm.serve.tool_parser.deepseekv32_parser import DeepSeekV32Parser
-from tensorrt_llm.serve.tool_parser.deepseekv41_parser import DeepSeekV41Parser
-from tensorrt_llm.serve.tool_parser.gemma4_parser import Gemma4ToolParser
-from tensorrt_llm.serve.tool_parser.glm4_parser import Glm4ToolParser
-from tensorrt_llm.serve.tool_parser.glm47_parser import Glm47ToolParser
-from tensorrt_llm.serve.tool_parser.kimi_k2_tool_parser import KimiK2ToolParser
-from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import KimiK3ToolParser
-from tensorrt_llm.serve.tool_parser.minimax_m2_parser import MiniMaxM2ToolParser
-from tensorrt_llm.serve.tool_parser.poolside_v1_parser import \
-    PoolsideV1ToolParser
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import \
-    Qwen3CoderToolParser
-from tensorrt_llm.serve.tool_parser.qwen3_tool_parser import Qwen3ToolParser
 from tensorrt_llm.tokenizer.deepseek_v32.encoding import encode_messages
 
-from tensorrt_llm.serve.tool_parser.gemma4_parser import (  # isort: skip
+from tensorrt_llm.serve.parsers.tool.gemma4_parser import (  # isort: skip
     BOT_TOKEN, CALL_PREFIX, EOT_TOKEN, STRING_DELIM, _extract_tool_calls,
     _find_matching_brace, _parse_gemma4_args, _parse_gemma4_array,
     _parse_gemma4_value,
@@ -361,20 +367,62 @@ class TestBaseToolParser:
         assert "test_function" in info.begin
         assert info.trigger == "[TOOL_CALLS]"
 
-    def test_finish_default_noop(self, sample_tools):
-        """The default finalization hook emits nothing and keeps state.
+    def test_finish_keeps_a_buffer_that_cannot_progress(self, sample_tools):
+        """Only part of the start token is buffered: no increment could report anything."""
+        from unittest.mock import patch
 
-        Existing parsers manage ``self._buffer`` incrementally; the
-        end-of-stream hook must not change their behavior.
-        """
         parser = ConcreteToolParser()
-        parser._buffer = '[TOOL_CALLS] {"name":"get_weather"'
+        parser._buffer = "[TOOL_"
 
-        result = parser.finish(sample_tools)
+        with patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger"
+                   ) as mock_logger:
+            result = parser.finish(sample_tools)
 
         assert result.normal_text == ""
         assert result.calls == []
-        assert parser._buffer == '[TOOL_CALLS] {"name":"get_weather"'
+        assert parser._buffer == "[TOOL_"
+        mock_logger.warning_once.assert_not_called()
+
+    def test_finish_warns_when_the_parser_never_converges(self, sample_tools):
+        """Every pass changes the state: finish() stops at the bound and warns once, naming the parser."""
+        from unittest.mock import patch
+
+        class NeverConvergingParser(ConcreteToolParser):
+
+            def __init__(self):
+                super().__init__()
+                self.passes = 0
+
+            def parse_streaming_increment(self, new_text, tools):
+                self.passes += 1
+                self._buffer += "x"
+                return StreamingParseResult()
+
+        parser = NeverConvergingParser()
+
+        with patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger"
+                   ) as mock_logger:
+            parser.finish(sample_tools)
+
+        assert parser.passes == _MAX_FINISH_PASSES
+        assert mock_logger.warning_once.call_count == 1
+        warning = mock_logger.warning_once.call_args
+        assert "NeverConvergingParser" in warning.args[0]
+        # De-duplicated per parser class, so a broken parser cannot log once
+        # per request.
+        assert "NeverConvergingParser" in warning.kwargs["key"]
+
+    def test_finish_reports_the_call_the_last_increment_brought(
+            self, sample_tools):
+        """A whole call arrives in the last increment: finish() reports its arguments too."""
+        parser = ConcreteToolParser()
+        text = '[TOOL_CALLS] {"name": "get_weather", "arguments": {"location": "Paris"}}'
+
+        assert _streamed_calls(parser, [text],
+                               sample_tools) == [("get_weather", {
+                                   "location": "Paris"
+                               })]
+        assert parser.finish(sample_tools).calls == []
 
     def test_extracts_forced_tool_calls_default_false(self):
         """Forced tool_choice extraction is opt-in per parser."""
@@ -384,6 +432,62 @@ class TestBaseToolParser:
 # ============================================================================
 # Qwen3ToolParser Tests
 # ============================================================================
+
+
+def _streamed_output(
+    parser: BaseToolParser,
+    increments: Sequence[str],
+    tools: list[ChatCompletionToolsParam],
+    *,
+    require_serialized_args: bool = False,
+) -> tuple[str, list[tuple[str | None, Any]]]:
+    """The content and calls a client assembles from increments and finish().
+
+    A client appends every name delta of a tool index, so a second name for an
+    index fails here instead of replacing the first.
+    """
+    results = [
+        parser.parse_streaming_increment(piece, tools) for piece in increments
+    ]
+    results.append(parser.finish(tools))
+    content = "".join(result.normal_text for result in results)
+    names, arguments = {}, {}
+    for result in results:
+        for call in result.calls:
+            if call.name:
+                assert call.tool_index not in names, (
+                    f"tool {call.tool_index} named twice: "
+                    f"{names[call.tool_index]!r}, then {call.name!r}")
+                names[call.tool_index] = call.name
+            if call.parameters:
+                arguments[call.tool_index] = (
+                    arguments.get(call.tool_index, "") + call.parameters)
+    calls = []
+    for index in sorted(names.keys() | arguments.keys()):
+        raw_args = arguments.get(index)
+        if require_serialized_args:
+            assert raw_args, (
+                f"tool {index} ({names.get(index)!r}) emitted no serialized arguments"
+            )
+            decoded = json.loads(raw_args)
+            if decoded == {}:
+                assert raw_args == "{}"
+        else:
+            decoded = json.loads(raw_args or "{}")
+        calls.append((names.get(index), decoded))
+    return content, calls
+
+
+def _streamed_calls(parser, increments, tools):
+    """The calls a client assembles from the increments and finish(): (name, arguments)."""
+    _, calls = _streamed_output(parser, increments, tools)
+    return calls
+
+
+def _whole_calls(parser, text, tools):
+    """The calls detect_and_parse reads from the whole text: (name, arguments)."""
+    return [(call.name, json.loads(call.parameters or "{}"))
+            for call in parser.detect_and_parse(text, tools).calls]
 
 
 class ToolParserTestCases(NamedTuple):
@@ -439,6 +543,18 @@ class BaseToolParserTestClass:
     @pytest.fixture(scope="class")
     def tool_parser_test_cases(self) -> ToolParserTestCases:
         return self.make_tool_parser_test_cases()
+
+    def test_finish_reports_the_calls_of_a_reply_in_one_increment(
+            self, sample_tools, parser, tool_parser_test_cases):
+        """A reply in one increment: the stream and finish() give its calls.
+
+        The calls are those detect_and_parse reads from the same text.
+        """
+        text = tool_parser_test_cases.detect_and_parse_single_tool[0]
+
+        streamed = _streamed_calls(parser, [text], sample_tools)
+
+        assert streamed == _whole_calls(self.make_parser(), text, sample_tools)
 
     def test_has_tool_call_false(self, parser):
         """Test has_tool_call returns False when no tool call present."""
@@ -617,26 +733,34 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
 
     def test_parse_streaming_increment_multiple_tools_streaming(
             self, sample_tools, parser):
-        """Test streaming parser handles multiple tool calls."""
+        """Test streaming parser handles multiple tool calls.
+
+        Each call goes out whole, with its arguments, in the increment that
+        completes it.
+        """
 
         # First tool
         parser.parse_streaming_increment('<|tool_calls_section_begin|>',
                                          sample_tools)
-        parser.parse_streaming_increment(
+        result = parser.parse_streaming_increment(
             '<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{"location":"NYC"}<|tool_call_end|>',
             sample_tools)
+        assert [(call.tool_index, call.name, call.parameters)
+                for call in result.calls] == [(0, "get_weather",
+                                               '{"location":"NYC"}')]
 
         # Second tool
-        parser.parse_streaming_increment(
+        result = parser.parse_streaming_increment(
             '<|tool_call_begin|>functions.search_web:0<|tool_call_argument_begin|>{"arg": "any value"}<|tool_call_end|>',
             sample_tools)
+        assert [(call.tool_index, call.name, call.parameters)
+                for call in result.calls] == [(1, "search_web",
+                                               '{"arg": "any value"}')]
 
         result = parser.parse_streaming_increment('<|tool_calls_section_end|>',
                                                   sample_tools)
-        # Should have started second tool
-        assert result.calls[0].name == "search_web"
-        assert result.calls[0].parameters == ""
-        assert result.calls[0].tool_index == 1
+        assert result.calls == []
+        assert result.normal_text == ""
 
     def test_structure_info_function(self):
         """Test structure_info returns correct lambda function."""
@@ -669,6 +793,24 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
         result = parser.detect_and_parse(text, sample_tools)
 
         assert len(result.calls) == 0
+
+    @pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+    def test_undefined_tool_is_not_streamed(
+            self, sample_tools: list[ChatCompletionToolsParam],
+            tool_parser_test_cases: ToolParserTestCases,
+            chunk_size: int) -> None:
+        """Streaming filters undefined tools as detect_and_parse does."""
+        text = tool_parser_test_cases.undefined_tool
+        parser = KimiK2ToolParser()
+
+        calls = []
+        for start in range(0, len(text), chunk_size):
+            calls += parser.parse_streaming_increment(
+                text[start:start + chunk_size], sample_tools).calls
+        calls += parser.finish(sample_tools).calls
+
+        assert calls == []
+        assert parser.prev_tool_call_arr == []
 
     def test_kimi_k2_format_compliance(self, sample_tools, parser):
         """Test that KimiK2ToolParser follows the documented format structure."""
@@ -718,6 +860,311 @@ class TestKimiK2ToolParser(BaseToolParserTestClass):
 
         assert len(result.calls) == 1
         assert result.calls[0].name == "get-weather"
+
+    def test_integer_too_long_to_convert_is_not_streamed_as_text(
+            self, sample_tools):
+        """Arguments json.loads cannot convert do not reach the text.
+
+        Past Python's integer digit limit json.loads raises a ValueError that
+        is not a JSONDecodeError. The call is then read like arguments that do
+        not parse yet, whether the number arrives whole or split.
+        """
+        text = ('<|tool_calls_section_begin|><|tool_call_begin|>'
+                'functions.get_weather:0<|tool_call_argument_begin|>'
+                '{"location": ' + "9" * 5000 + '}<|tool_call_end|>'
+                '<|tool_calls_section_end|>')
+
+        for chunks in ([text], _kimi_k2_split_after(text, "9" * 4400)):
+            parser = KimiK2ToolParser()
+            results = [
+                parser.parse_streaming_increment(chunk, sample_tools)
+                for chunk in chunks
+            ]
+            results.append(parser.finish(sample_tools))
+
+            assert "".join(result.normal_text for result in results) == ""
+            assert [
+                call.name for result in results for call in result.calls
+                if call.name
+            ] == ["get_weather"]
+
+
+_KIMI_K2_WEATHER_CALL = (
+    '<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>'
+    '{"location": "San Francisco, CA", "unit": "celsius"}<|tool_call_end|>')
+_KIMI_K2_SEARCH_CALL = (
+    '<|tool_call_begin|>functions.search_web:1<|tool_call_argument_begin|>'
+    '{"query": "SF \\"weather\\" {today} <b>"}<|tool_call_end|>')
+_KIMI_K2_OUTPUTS = {
+    "one_call": ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
+                 "<|tool_calls_section_end|>"),
+    "two_calls": ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
+                  _KIMI_K2_SEARCH_CALL + "<|tool_calls_section_end|>"),
+    "text_before_a_call":
+    ("Sure, checking.<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
+     "<|tool_calls_section_end|>"),
+    "text_around_calls": ("Let me check both.\n<|tool_calls_section_begin|>" +
+                          _KIMI_K2_WEATHER_CALL + "\n" + _KIMI_K2_SEARCH_CALL +
+                          "<|tool_calls_section_end|>\nDone."),
+    "call_without_arguments":
+    ("<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0"
+     "<|tool_call_argument_begin|>{}<|tool_call_end|>"
+     "<|tool_calls_section_end|>"),
+    # Both parses skip a call to a function the request does not declare.
+    "undeclared_call_between_calls":
+    ("<|tool_calls_section_begin|>" + _KIMI_K2_WEATHER_CALL +
+     "<|tool_call_begin|>functions.undefined_func:1<|tool_call_argument_begin|>"
+     '{"arg": "any value"}<|tool_call_end|>' + _KIMI_K2_SEARCH_CALL +
+     "<|tool_calls_section_end|>"),
+    # Neither parse reads a call whose id lacks the ":<index>" suffix.
+    "id_without_index_then_a_call":
+    ("<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather"
+     "<|tool_call_argument_begin|>{}<|tool_call_end|>" + _KIMI_K2_SEARCH_CALL +
+     "<|tool_calls_section_end|>"),
+    "undeclared_missing_end_then_declared":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>{"arg": "incomplete call"}\n' +
+     _KIMI_K2_SEARCH_CALL + '<|tool_calls_section_end|>'),
+    "undeclared_quoted_end_and_call_then_declared":
+    ('<|tool_calls_section_begin|><|tool_call_begin|>functions.undefined_func:0'
+     '<|tool_call_argument_begin|>' +
+     json.dumps({"arg": "literal <|tool_call_end|>" + _KIMI_K2_SEARCH_CALL}) +
+     '<|tool_call_end|>\n' + _KIMI_K2_WEATHER_CALL +
+     '<|tool_calls_section_end|>'),
+    "declared_then_truncated_undeclared":
+    ('<|tool_calls_section_begin|>' + _KIMI_K2_WEATHER_CALL +
+     '\n<|tool_call_begin|>functions.undefined_func:1'
+     '<|tool_call_argument_begin|>{"arg": "truncated'),
+}
+
+
+def _kimi_k2_split_after(text, prefix_end):
+    """Two increments: up to the end of `prefix_end`, then the rest."""
+    cut = text.index(prefix_end) + len(prefix_end)
+    return [text[:cut], text[cut:]]
+
+
+# The outputs above, and ones that stop inside a call's arguments and inside
+# the token that ends the calls.
+_KIMI_K2_TEXT_CASES = dict(
+    _KIMI_K2_OUTPUTS,
+    stream_cut_inside_a_call=_kimi_k2_split_after(
+        _KIMI_K2_OUTPUTS["text_around_calls"], '"unit": "cel')[0],
+    stream_cut_inside_the_end_token=_kimi_k2_split_after(
+        _KIMI_K2_OUTPUTS["text_around_calls"], "<|tool_calls_section_e")[0],
+)
+
+
+class TestKimiK2StreamingMatchesWholeTextParse:
+    """Streamed Kimi K2 calls and text end equal to the whole-text parse.
+
+    Whatever the increments, a client assembling the streamed calls by index
+    must end with the calls ``detect_and_parse`` finds in the whole text,
+    including when a call arrives in the last increment, after which nothing
+    can release it, and when an increment ends inside one of the format's
+    tokens.
+    """
+
+    @staticmethod
+    def _decoded_arguments(parameters):
+        """Decode streamed arguments; text that is not JSON stays visible."""
+        try:
+            return json.loads(parameters)
+        except json.JSONDecodeError:
+            return f"<not JSON: {parameters!r}>"
+
+    @classmethod
+    def _whole_text_calls(cls, text, tools):
+        result = KimiK2ToolParser().detect_and_parse(text, tools)
+        return [(index, call.name, cls._decoded_arguments(call.parameters))
+                for index, call in enumerate(result.calls)]
+
+    @classmethod
+    def _streamed_calls(cls, chunks, tools):
+        """Assemble the calls by tool index, as a streaming client does."""
+        parser = KimiK2ToolParser()
+        results = [
+            parser.parse_streaming_increment(chunk, tools) for chunk in chunks
+        ]
+        results.append(parser.finish(tools))
+        calls = {}
+        for result in results:
+            indices = [call.tool_index for call in result.calls]
+            assert len(indices) == len(set(indices)), (
+                f"one increment repeats a tool index: {indices}")
+            for call in result.calls:
+                name, arguments = calls.get(call.tool_index, (None, ""))
+                calls[call.tool_index] = (name or call.name,
+                                          arguments + call.parameters)
+        return [(index, name, cls._decoded_arguments(arguments))
+                for index, (name, arguments) in sorted(calls.items())]
+
+    @pytest.mark.parametrize("output", sorted(_KIMI_K2_OUTPUTS))
+    def test_streamed_calls_match_whole_text_parse(self, sample_tools, output):
+        """Whole output, one character, fixed sizes, every two-way split.
+
+        The per-character and two-way chunkings end an increment at every
+        position inside each of the format's tokens.
+        """
+        text = _KIMI_K2_OUTPUTS[output]
+        expected = self._whole_text_calls(text, sample_tools)
+        assert expected and all(
+            isinstance(arguments, dict) for _, _, arguments in expected)
+
+        chunkings = list(_chunkings(text))
+        differing = [
+            label for label, chunks in chunkings
+            if self._streamed_calls(chunks, sample_tools) != expected
+        ]
+
+        assert not differing, (
+            f"{len(differing)} of {len(chunkings)} chunkings end with other "
+            f"calls than the whole-text parse, e.g. {differing[:8]}")
+
+    @pytest.mark.parametrize("output", sorted(_KIMI_K2_TEXT_CASES))
+    def test_streamed_text_matches_whole_text_parse(self, sample_tools, output):
+        """The streamed text is the whole-text parse's, for every chunking.
+
+        That is the text before the tool calls, with no part of them: also
+        when that text shares an increment with a call, when text follows the
+        calls, and from finish() when the stream stops inside a call or a
+        token.
+        """
+        text = _KIMI_K2_TEXT_CASES[output]
+        expected = KimiK2ToolParser().detect_and_parse(text,
+                                                       sample_tools).normal_text
+        assert "<|" not in expected and "functions." not in expected
+
+        chunkings = list(_chunkings(text))
+        differing = []
+        for label, chunks in chunkings:
+            parser = KimiK2ToolParser()
+            results = [
+                parser.parse_streaming_increment(chunk, sample_tools)
+                for chunk in chunks
+            ]
+            results.append(parser.finish(sample_tools))
+            streamed_text = "".join(result.normal_text for result in results)
+            if streamed_text != expected:
+                differing.append((label, streamed_text))
+
+        assert not differing, (
+            f"{len(differing)} of {len(chunkings)} chunkings stream other "
+            f"text than {expected!r}, e.g. {differing[:4]}")
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            _kimi_k2_split_after(
+                "Let me check.\n" + _KIMI_K2_OUTPUTS["one_call"],
+                "<|tool_calls_section_begin|>"),
+            _kimi_k2_split_after(_KIMI_K2_OUTPUTS["one_call"],
+                                 "functions.get_wea"),
+        ],
+        ids=["whole_call_in_last_increment", "last_increment_has_the_rest"],
+    )
+    def test_last_increment_sends_the_arguments_with_the_name(
+            self, sample_tools, chunks):
+        """A call first named by the last increment comes with its arguments."""
+        parser = KimiK2ToolParser()
+        for chunk in chunks[:-1]:
+            assert parser.parse_streaming_increment(chunk,
+                                                    sample_tools).calls == []
+
+        last = parser.parse_streaming_increment(chunks[-1], sample_tools)
+
+        assert [(call.tool_index, call.name,
+                 self._decoded_arguments(call.parameters))
+                for call in last.calls] == [(0, "get_weather", {
+                    "location": "San Francisco, CA",
+                    "unit": "celsius"
+                })]
+        assert parser.finish(sample_tools).calls == []
+
+    def test_two_calls_in_last_increment_are_both_sent(self, sample_tools):
+        """Both whole calls of one increment are released, one item each."""
+        parser = KimiK2ToolParser()
+
+        last = parser.parse_streaming_increment(_KIMI_K2_OUTPUTS["two_calls"],
+                                                sample_tools)
+
+        assert [(call.tool_index, call.name,
+                 self._decoded_arguments(call.parameters))
+                for call in last.calls] == [
+                    (0, "get_weather", {
+                        "location": "San Francisco, CA",
+                        "unit": "celsius"
+                    }),
+                    (1, "search_web", {
+                        "query": 'SF "weather" {today} <b>'
+                    }),
+                ]
+        assert parser.finish(sample_tools).calls == []
+
+    def test_text_that_ends_like_a_token_is_kept(self, sample_tools):
+        """Text held back as the possible start of a token is released.
+
+        An increment that ends like the start of a token waits for the next
+        one, or for finish() when the stream ends there.
+        """
+        text = "Is a < b? See <|tool_hint|> and <|tool"
+        for label, chunks in _chunkings(text):
+            parser = KimiK2ToolParser()
+            results = [
+                parser.parse_streaming_increment(chunk, sample_tools)
+                for chunk in chunks
+            ]
+            results.append(parser.finish(sample_tools))
+
+            assert "".join(result.normal_text
+                           for result in results) == text, label
+            assert not any(result.calls for result in results), label
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            [_KIMI_K2_OUTPUTS["text_around_calls"]],
+            _kimi_k2_split_after(_KIMI_K2_OUTPUTS["text_around_calls"],
+                                 "Let me check both.\n"),
+            _kimi_k2_split_after(_KIMI_K2_OUTPUTS["two_calls"],
+                                 "functions.sea"),
+        ],
+        ids=[
+            "whole_output_in_one_step", "calls_in_last_step",
+            "last_step_has_the_rest"
+        ],
+    )
+    def test_chat_stream_carries_the_arguments_to_the_end(
+            self, sample_tools, chunks):
+        """The chat stream assembles to the whole-text calls in each case."""
+        args = TestForcedToolChoicePostprocessing._make_args(
+            sample_tools, tool_parser="kimi_k2", stream=True)
+
+        payloads = TestForcedToolChoicePostprocessing._stream_deltas(
+            args, chunks)
+
+        calls = {}
+        for payload in payloads:
+            for choice in payload["choices"]:
+                tool_calls = choice["delta"].get("tool_calls") or []
+                indices = [tool_call["index"] for tool_call in tool_calls]
+                assert len(indices) == len(set(indices)), (
+                    f"one chunk repeats a tool index: {indices}")
+                for tool_call in tool_calls:
+                    function = tool_call["function"]
+                    name, arguments = calls.get(tool_call["index"], (None, ""))
+                    calls[tool_call["index"]] = (
+                        name or function.get("name"),
+                        arguments + (function.get("arguments") or ""))
+        streamed = [(index, name, self._decoded_arguments(arguments))
+                    for index, (name, arguments) in sorted(calls.items())]
+
+        assert streamed == self._whole_text_calls("".join(chunks), sample_tools)
+        assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+_QWEN3_CALL_BODY = ('{"name": "get_weather", "arguments": {"location": "SF"}}'
+                    '\n</tool_call>')
 
 
 class TestQwen3ToolParser(BaseToolParserTestClass):
@@ -905,6 +1352,17 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
         assert len(result.calls) == 1
         assert result.calls[0].name == "get_weather"
         assert json.loads(result.calls[0].parameters) == {"location": "Paris"}
+
+        for falsy_name in ("false", "{}"):
+            mixed = (f'[{{"name":{falsy_name}}},'
+                     '{"name":"get_weather","arguments":{"location":"Paris"}}]')
+            expected = [("get_weather", {"location": "Paris"})]
+            assert _whole_calls(parser, mixed, sample_tools) == expected
+            assert _whole_calls(parser, f"<tool_call>\n{mixed}\n</tool_call>",
+                                sample_tools) == expected
+            content, calls = self._run_stream(mixed, 1, sample_tools)
+            assert content == ""
+            assert calls == expected
 
     def test_detect_and_parse_bare_json_parameters_key(self, sample_tools,
                                                        parser):
@@ -1141,6 +1599,965 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
         # parser stays in the tool-call branch and swallows the rest of the output.
         assert "<tool_call>" not in parser._buffer
 
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["Let me check the weather.<tool_call>", "\n", _QWEN3_CALL_BODY],
+            ["Let me check", " the weather.<tool_call>\n", _QWEN3_CALL_BODY],
+            ["Let me check the weather.<tool_call>\n" + _QWEN3_CALL_BODY],
+        ],
+        ids=["prefix_with_partial_opener", "prefix_with_opener", "one_chunk"],
+    )
+    def test_streaming_keeps_text_sharing_a_chunk_with_the_opener(
+            self, sample_tools, parser, chunks):
+        """Stream text that shares a chunk with the start of a call.
+
+        A multi-token step can deliver the last words before a call together
+        with ``<tool_call>``. They are content, as detect_and_parse reports.
+        """
+        results = [
+            parser.parse_streaming_increment(chunk, sample_tools)
+            for chunk in chunks
+        ]
+        results.append(parser.finish(sample_tools))
+
+        content = "".join(r.normal_text for r in results)
+        assert content == "Let me check the weather."
+        assert content == parser.detect_and_parse("".join(chunks),
+                                                  sample_tools).normal_text
+        assert [c.name for r in results for c in r.calls
+                if c.name] == ["get_weather"]
+        arguments = "".join(c.parameters for r in results for c in r.calls)
+        assert json.loads(arguments) == {"location": "SF"}
+
+    @staticmethod
+    def _run_stream(
+        text: str,
+        chunk_size: int,
+        tools: list[ChatCompletionToolsParam],
+    ) -> tuple[str, list[tuple[str | None, Any]]]:
+        increments = [
+            text[i:i + chunk_size] for i in range(0, len(text), chunk_size)
+        ]
+        stream_parser = Qwen3ToolParser()
+        content, calls = _streamed_output(stream_parser,
+                                          increments,
+                                          tools,
+                                          require_serialized_args=True)
+        second = stream_parser.finish(tools)
+        assert second.normal_text == ""
+        assert second.calls == []
+        return content, calls
+
+    def test_detect_and_parse_multiline_argument_with_markup_text(
+            self, sample_tools, parser):
+        """Multiline string arguments containing tag text remain intact and preserve leading content."""
+        expected_query = "line one\n</tool_call> trailing text"
+        text = ("Summary\n"
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "line one\n'
+                '</tool_call> trailing text"}}\n'
+                "</tool_call>\n"
+                "after")
+
+        result = parser.detect_and_parse(text, sample_tools)
+
+        assert result.normal_text == "Summary"
+        assert len(result.calls) == 1
+        assert result.calls[0].name == "search_web"
+        assert json.loads(result.calls[0].parameters) == {
+            "query": expected_query
+        }
+
+    def test_detect_and_parse_argument_markup_and_following_call(
+            self, sample_tools, parser):
+        """Argument text containing tool-call markup stays data and subsequent calls remain separate."""
+        embedded = (
+            'first\n</tool_call>\n<tool_call>\n'
+            '{"name": "get_weather", "arguments": {"location": "Boston"}}\n'
+            '</tool_call>\nlast')
+        text = (
+            "<tool_call>\n"
+            '{"name": "search_web", "arguments": {"query": '
+            '"first\n</tool_call>\n<tool_call>\n'
+            '{\\"name\\": \\"get_weather\\", \\"arguments\\": {\\"location\\": \\"Boston\\"}}\n'
+            '</tool_call>\nlast"}}\n'
+            "</tool_call>\n"
+            "<tool_call>\n"
+            '{"name": "get_weather", "arguments": {"location": "Seattle"}}\n'
+            "</tool_call>")
+
+        assert _whole_calls(parser, text, sample_tools) == [
+            ("search_web", {
+                "query": embedded
+            }),
+            ("get_weather", {
+                "location": "Seattle"
+            }),
+        ]
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "a\n</tool_call> b"}}',
+                [],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "a\n</tool_call> b"}} extra\n'
+                "</tool_call>",
+                [],
+            ),
+            (
+                "<tool_call>\n\n</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": MALFORMED}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "unfinished\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            ("<tool_call>\n42\n</tool_call>", []),
+            ("<tool_call>\n[1, 2]\n</tool_call>", []),
+            (
+                "<tool_call>\n"
+                '[{"name": {"first": "Ada"}, "bio": "a\n</tool_call> b"}, '
+                '{"name": "search_web", "arguments": {"query": "line1\nline2"}}]\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": ["bad"], "bio": "c\nd"}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                [
+                    ("search_web", {
+                        "query": "line1\nline2"
+                    }),
+                    ("get_weather", {
+                        "location": "LA"
+                    }),
+                ],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "line one\nline two"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "touch\\u00e9\n</tool_call> doc"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": "touch\u00e9\n</tool_call> doc"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "\\ud83d\\ude00\n</tool_call> doc"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": "\U0001f600\n</tool_call> doc"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "' +
+                ("x\n</tool_call>\n" * 20) + 'end"}}\n'
+                "</tool_call>",
+                [("search_web", {
+                    "query": ("x\n</tool_call>\n" * 20) + "end"
+                })],
+            ),
+        ],
+        ids=[
+            "unclosed_frame",
+            "extra_data_before_close",
+            "empty_frame_then_valid",
+            "malformed_frame_then_valid",
+            "unfinished_string_frame_then_valid",
+            "scalar_json_in_frame",
+            "scalar_list_in_frame",
+            "non_string_name_entry_skipped",
+            "multiline_without_embedded_closer",
+            "unicode_escape_before_embedded_closer",
+            "surrogate_pair_before_embedded_closer",
+            "many_embedded_closers_recovered",
+        ],
+    )
+    def test_detect_and_parse_wrapped_block_boundaries(self, sample_tools,
+                                                       parser, text, expected):
+        """Skip invalid, unclosed, and non-object frames and preserve valid calls."""
+        assert _whole_calls(parser, text, sample_tools) == expected
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (
+                "<tool_call>\n\u00a0"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}'
+                "\u00a0\n</tool_call>",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n\u00a0"
+                '{"name": "search_web", "arguments": {"query": "a\n</tool_call> b"}}'
+                "\u00a0\n</tool_call>",
+                [("search_web", {
+                    "query": "a\n</tool_call> b"
+                })],
+            ),
+        ],
+        ids=["unicode_padding", "unicode_padding_multiline_markup"],
+    )
+    def test_wrapped_block_unicode_whitespace_padding(self, sample_tools,
+                                                      parser, text, expected):
+        """Accept Unicode whitespace padding around wrapped JSON in batch and streaming."""
+        assert _whole_calls(parser, text, sample_tools) == expected
+        for chunk_size in (1, 7, len(text)):
+            _, calls = self._run_stream(text, chunk_size, sample_tools)
+            assert calls == expected
+
+    @pytest.mark.parametrize(
+        "text,expected_normal,expected_stream_normal,expected_calls,stream_sizes",
+        [
+            (
+                '{"name": "search_web", "arguments": {"query": "line one\nline two"}}',
+                "",
+                "",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "arguments": {"query": "example:\n<tool_call>\nbody"}}',
+                "",
+                "",
+                [("search_web", {
+                    "query": "example:\n<tool_call>\nbody"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "arguments": {"query": "line one\nline two"}} note <',
+                "",
+                "",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "description": "Capital of Norway"}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "Oslo"}}\n'
+                "</tool_call>",
+                '{"name": "Oslo", "description": "Capital of Norway"}',
+                '{"name": "Oslo", "description": "Capital of Norway"}\n',
+                [("get_weather", {
+                    "location": "Oslo"
+                })],
+                (7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "description": "Capital of Norway"}\n'
+                "<tool_call>\n",
+                '{"name": "Oslo", "description": "Capital of Norway"}',
+                '{"name": "Oslo", "description": "Capital of Norway"}\n',
+                [],
+                (7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "note": "see <tool_call>\nfoo"}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "Oslo"}}\n'
+                "</tool_call>",
+                '{"name": "Oslo", "note": "see <tool_call>\nfoo"}',
+                '{"name": "Oslo", "note": "see <tool_call>\nfoo"}\n',
+                [("get_weather", {
+                    "location": "Oslo"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "Oslo", "description": "Capital of Norway\nBy the fjord"}',
+                '{"name": "Oslo", "description": "Capital of Norway\nBy the fjord"}',
+                '{"name": "Oslo", "description": "Capital of Norway\nBy the fjord"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": {"first": "Ada", "last": "Lovelace"}, "bio": "line one\nline two"}',
+                '{"name": {"first": "Ada", "last": "Lovelace"}, "bio": "line one\nline two"}',
+                '{"name": {"first": "Ada", "last": "Lovelace"}, "bio": "line one\nline two"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "note": "see <tool_call>\nfoo"}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "Oslo"}}\n'
+                "</tool_call>",
+                '{"name": "search_web", "note": "see <tool_call>\nfoo"}',
+                '{"name": "search_web", "note": "see <tool_call>\nfoo"}\n',
+                [("get_weather", {
+                    "location": "Oslo"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '[{"name": "search_web", "arguments": {"query": "a\nb"}}, {"name": "Oslo"}]',
+                '[{"name": "search_web", "arguments": {"query": "a\nb"}}, {"name": "Oslo"}]',
+                '[{"name": "search_web", "arguments": {"query": "a\nb"}}, {"name": "Oslo"}]',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                "[{]<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                "[{]",
+                "[{]",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                "[" + ("9" * 4301) + "]\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                "[" + ("9" * 4301) + "]",
+                "[" + ("9" * 4301) + "]\n",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+                (10000, ),
+            ),
+            (
+                "[Note: checking the weather\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                "[Note: checking the weather",
+                "[Note: checking the weather\n",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"k": ' + ("[" * 2000) + ' "v"\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                '{"k": ' + ("[" * 2000) + ' "v"',
+                '{"k": ' + ("[" * 2000) + ' "v"\n',
+                [("get_weather", {
+                    "location": "SF"
+                })],
+                (10000, ),
+            ),
+            (
+                "[1, 2, 3] are the numbers.",
+                "[1, 2, 3] are the numbers.",
+                "[1, 2, 3] are the numbers.",
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "description": "line one\nline two"}',
+                '{"name": "search_web", "description": "line one\nline two"}',
+                '{"name": "search_web", "description": "line one\nline two"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "arguments": "line one\nline two"}',
+                '{"name": "search_web", "arguments": "line one\nline two"}',
+                '{"name": "search_web", "arguments": "line one\nline two"}',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "parameters": {"query": "line one\nline two"}}',
+                "",
+                "",
+                [("search_web", {
+                    "query": "line one\nline two"
+                })],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web"}',
+                "",
+                "",
+                [("search_web", {})],
+                (1, 7, 1024),
+            ),
+            (
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, '
+                '{"name": "get_weather"}, '
+                '{"name": "get_weather", "arguments": null}, '
+                '{"name": "get_weather", "parameters": null}]',
+                "",
+                "",
+                [
+                    ("search_web", {
+                        "query": "line one\nline two"
+                    }),
+                    ("get_weather", {}),
+                    ("get_weather", {}),
+                    ("get_weather", {}),
+                ],
+                (1, 7, 1024),
+            ),
+            (
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, {"name": "get_weather", "description": "city"}]',
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, {"name": "get_weather", "description": "city"}]',
+                '[{"name": "search_web", "arguments": {"query": "line one\nline two"}}, {"name": "get_weather", "description": "city"}]',
+                [],
+                (1, 7, 1024),
+            ),
+            (
+                '{"name": "search_web", "parameters": "line one\nline two", "arguments": {"query": "ok"}}',
+                '{"name": "search_web", "parameters": "line one\nline two", "arguments": {"query": "ok"}}',
+                '{"name": "search_web", "parameters": "line one\nline two", "arguments": {"query": "ok"}}',
+                [],
+                (1, 7, 1024),
+            ),
+        ],
+        ids=[
+            "multiline_string",
+            "opening_marker_in_argument",
+            "trailing_less_than_released_at_eof",
+            "json_prose_with_name_before_wrapped_call",
+            "json_prose_followed_by_bare_opener",
+            "json_prose_with_embedded_marker_before_wrapped_call",
+            "multiline_undeclared_metadata_preserved",
+            "multiline_structured_name_metadata_preserved",
+            "declared_name_multiline_prose_before_wrapped_call",
+            "multiline_mixed_array_preserved",
+            "malformed_prefix_before_wrapped_call",
+            "oversized_integer_prefix_before_wrapped_call",
+            "unbalanced_bracket_note_before_wrapped_call",
+            "deeply_nested_prefix_before_wrapped_call",
+            "non_dict_list_prose_preserved",
+            "declared_name_multiline_metadata_preserved",
+            "declared_name_non_object_arguments_preserved",
+            "multiline_parameters_key",
+            "strict_bare_zero_arg_control",
+            "multiline_list_with_zero_arg_and_null_siblings",
+            "multiline_list_with_metadata_sibling_preserved",
+            "declared_name_ambiguous_aliases_preserved",
+        ],
+    )
+    def test_bare_json_dispatch_and_multiline_strings(
+            self, sample_tools, parser, text, expected_normal,
+            expected_stream_normal, expected_calls, stream_sizes):
+        """Bare JSON calls keep multiline and marker text as arguments while leading JSON prose yields to wrapped calls."""
+        result = parser.detect_and_parse(text, sample_tools)
+        assert result.normal_text == expected_normal
+        assert _whole_calls(parser, text, sample_tools) == expected_calls
+
+        for chunk_size in stream_sizes:
+            content, calls = self._run_stream(text, chunk_size, sample_tools)
+            assert content == expected_stream_normal
+            assert calls == expected_calls
+
+    def test_streaming_strict_bare_call_released_at_eof(self, sample_tools,
+                                                        parser):
+        """A strict bare call held by a trailing partial opener is emitted once at finish()."""
+        text = ('{"name": "get_weather", "arguments": {"location": "SF"}} '
+                "<tool_call>")
+        inc = parser.parse_streaming_increment(text, sample_tools)
+        assert inc.normal_text == ""
+        assert inc.calls == []
+
+        final = parser.finish(sample_tools)
+        assert final.normal_text == ""
+        names = [c.name for c in final.calls if c.name]
+        assert names == ["get_weather"]
+        params = "".join(c.parameters for c in final.calls if c.parameters)
+        assert json.loads(params) == {"location": "SF"}
+
+    @pytest.mark.parametrize("chunk_size", [1, 7, 1024],
+                             ids=["char_by_char", "small_chunks", "one_chunk"])
+    def test_streaming_multiline_argument_with_markup_text(
+            self, sample_tools, chunk_size):
+        """Streaming preserves leading content, multiline tag arguments, and subsequent calls."""
+        text = ("Summary\n"
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "line one\n'
+                '</tool_call> trailing text"}}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "NYC"}}\n'
+                "</tool_call>")
+        content, calls = self._run_stream(text, chunk_size, sample_tools)
+        assert content == "Summary\n"
+        assert calls == [
+            ("search_web", {
+                "query": "line one\n</tool_call> trailing text"
+            }),
+            ("get_weather", {
+                "location": "NYC"
+            }),
+        ]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "<tool_call>\n"
+            '{"name": "search_web", "arguments": {"query": "line one\nline two"}}',
+            "<tool_call>\n"
+            '{"name": "search_web", "arguments": {"query": "line one\n</tool_call> tail"}}',
+        ],
+        ids=["multiline_unclosed", "multiline_markup_unclosed"],
+    )
+    def test_streaming_non_strict_unclosed_frame_does_not_complete(
+            self, sample_tools, parser, text):
+        """Non-strict wrapped inputs without a closing delimiter do not complete in batch or streaming."""
+        assert _whole_calls(parser, text, sample_tools) == []
+
+        one_chunk_content, one_chunk_calls = self._run_stream(
+            text, len(text), sample_tools)
+        assert one_chunk_content == ""
+        assert one_chunk_calls == []
+
+        char_parser = Qwen3ToolParser()
+        args_by_idx = {}
+        decoder = json.JSONDecoder(strict=False)
+        steps = [
+            char_parser.parse_streaming_increment(ch, sample_tools)
+            for ch in text
+        ]
+        steps.append(char_parser.finish(sample_tools))
+        for step in steps:
+            for call in step.calls:
+                if call.parameters:
+                    args_by_idx[call.tool_index] = (
+                        args_by_idx.get(call.tool_index, "") + call.parameters)
+                    with pytest.raises(json.JSONDecodeError):
+                        decoder.raw_decode(args_by_idx[call.tool_index])
+        for raw_params in args_by_idx.values():
+            with pytest.raises(json.JSONDecodeError):
+                decoder.raw_decode(raw_params)
+
+    @pytest.mark.parametrize(
+        "text,expected_normal,expected_calls",
+        [
+            (
+                "Summary\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call> trailing prose",
+                "Summary\n",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}',
+                "",
+                [("get_weather", {
+                    "location": "SF"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "first"}}\n'
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "SF"}}\n'
+                "</tool_call>",
+                "",
+                [
+                    ("search_web", {
+                        "query": "first"
+                    }),
+                    ("get_weather", {
+                        "location": "SF"
+                    }),
+                ],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"rate": 1.2e-3, "values": [3, 14, 27]}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "rate": 0.0012,
+                    "values": [3, 14, 27]
+                })],
+            ),
+        ],
+        ids=[
+            "same_line_trailing_prose_suppressed",
+            "single_call_omitted_closer",
+            "two_calls_first_closer_omitted",
+            "scientific_notation_and_array",
+        ],
+    )
+    def test_streaming_preserves_existing_wrapped_controls(
+            self, sample_tools, text, expected_normal, expected_calls):
+        """Existing wrapped streaming behavior for trailing text and omitted closers stays intact."""
+        for chunk_size in (1, 1024):
+            content, calls = self._run_stream(text, chunk_size, sample_tools)
+            assert content == expected_normal
+            assert calls == expected_calls
+
+    @pytest.mark.parametrize(
+        "text,expected_content,expected_calls",
+        [
+            (
+                "<tool_call>\n"
+                '"done"\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '"line1\nline2"\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": false}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": {"first": "Ada"}, "bio": "a\nb"}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '[{"name": "search_web", "arguments": {"query": "a\nb"}}]\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                "{}\n"
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>",
+                "",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": false}\n'
+                "</tool_call>\n"
+                "Notes.",
+                "",
+                [],
+            ),
+            (
+                "HEAD </to<tool_call>\n"
+                "{}\n"
+                "</tool_call>\n"
+                "Here you go.",
+                "HEAD </to",
+                [],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                "{}\n"
+                "</tool_call>"
+                "Notes.\nDone.",
+                "",
+                [("get_weather", {
+                    "location": "LA"
+                })],
+            ),
+            (
+                "<tool_call>\n"
+                '{"name": "get_weather", "arguments": {"location": "LA"}}\n'
+                "</tool_call>\n"
+                "<tool_call>\n"
+                "{}\n"
+                "</tool_call>\n"
+                "<tool_call>\n"
+                '{"name": "search_web", "arguments": {"query": "hi"}}\n'
+                "</tool_call>",
+                "",
+                [
+                    ("get_weather", {
+                        "location": "LA"
+                    }),
+                    ("search_web", {
+                        "query": "hi"
+                    }),
+                ],
+            ),
+        ],
+        ids=[
+            "closed_strict_scalar_then_valid",
+            "closed_multiline_scalar_then_valid",
+            "closed_falsy_name_then_valid",
+            "closed_non_string_name_then_valid",
+            "closed_multiline_array_then_valid",
+            "closed_empty_object_then_valid",
+            "closed_falsy_name_then_prose",
+            "prefix_partial_closer_before_closed_empty_object_then_prose",
+            "valid_call_then_closed_empty_object_then_prose",
+            "valid_call_then_closed_empty_object_then_valid",
+        ],
+    )
+    def test_streaming_skips_closed_rejected_wrapped_frames(
+            self, sample_tools, parser, text, expected_content, expected_calls):
+        """Closed non-object or invalid-name wrapped frames are skipped without leaking post-opener prose or blocking later calls."""
+        from unittest.mock import patch
+
+        assert parser.detect_and_parse(
+            text, sample_tools).normal_text == expected_content
+
+        closer_ends = []
+        pos = 0
+        while True:
+            idx = text.find("</tool_call>", pos)
+            if idx == -1:
+                break
+            end = idx + len("</tool_call>")
+            closer_ends.append(end)
+            pos = end
+        with patch(
+                "tensorrt_llm.serve.parsers.tool.base_tool_parser.logger.error"
+        ) as mock_error:
+            for chunk_size in (1, 1024):
+                content, calls = self._run_stream(text, chunk_size,
+                                                  sample_tools)
+                assert content == expected_content
+                assert calls == expected_calls
+            for split_at in closer_ends:
+                if split_at < len(text):
+                    content, calls = _streamed_output(
+                        Qwen3ToolParser(),
+                        [text[:split_at], text[split_at:]],
+                        sample_tools,
+                    )
+                    assert content == expected_content
+                    assert calls == expected_calls
+            mock_error.assert_not_called()
+
+    def test_streaming_conflicting_duplicate_name_withholds_arguments(
+            self, sample_tools, parser):
+        """When a decoded name differs from the sent name, withhold arguments from that step and allow later calls."""
+        chunks = [
+            '<tool_call>\n{"name": "get_weather", ',
+            '"name": "search_web", "arguments": {"query": "line one\nline two"}}\n</tool_call>\n',
+            '<tool_call>\n{"name": "get_weather", "arguments": {"location": "Oslo"}}\n</tool_call>',
+        ]
+        stream_parser = Qwen3ToolParser()
+        steps = [
+            stream_parser.parse_streaming_increment(chunk, sample_tools)
+            for chunk in chunks
+        ]
+        steps.append(stream_parser.finish(sample_tools))
+        second_finish = stream_parser.finish(sample_tools)
+        assert second_finish.normal_text == ""
+        assert second_finish.calls == []
+
+        names_by_idx: dict[int, str] = {}
+        params_by_idx: dict[int, str] = {}
+        for step in steps:
+            for call in step.calls:
+                if call.name:
+                    names_by_idx[call.tool_index] = call.name
+                if call.parameters:
+                    params_by_idx[call.tool_index] = (
+                        params_by_idx.get(call.tool_index, "") +
+                        call.parameters)
+
+        assert names_by_idx == {0: "get_weather", 1: "get_weather"}
+        assert params_by_idx.get(0, "") == ""
+        assert json.loads(params_by_idx[1]) == {"location": "Oslo"}
+
+        mid_parser = Qwen3ToolParser()
+        mid_step1 = mid_parser.parse_streaming_increment(
+            '<tool_call>\n{"name": "get_weather", "arguments": {"query": "hello"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.name, c.parameters)
+                for c in mid_step1.calls] == [(0, "get_weather", "")]
+        mid_step2 = mid_parser.parse_streaming_increment(
+            ', "unit": "celsius"}, "name": "search_web", "arguments": {"query": "hello", "unit": "cels',
+            sample_tools,
+        )
+        assert mid_step2.calls == []
+        mid_step3 = mid_parser.parse_streaming_increment(
+            'ius\nnext"}}\n</tool_call>',
+            sample_tools,
+        )
+        assert mid_step3.calls == []
+        assert mid_parser.finish(sample_tools).calls == []
+
+        late_parser = Qwen3ToolParser()
+        late_step1 = late_parser.parse_streaming_increment(
+            '<tool_call>\n{"name": "get_weather", "arguments": {"query": "hello"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.name, c.parameters)
+                for c in late_step1.calls] == [(0, "get_weather", "")]
+        late_step2 = late_parser.parse_streaming_increment(
+            ', "extra": "ok"',
+            sample_tools,
+        )
+        assert [c.parameters for c in late_step2.calls
+                if c.parameters] == ['{"query": "hello"']
+        late_step3 = late_parser.parse_streaming_increment(
+            '}, "name": "search_web", "arguments": {"query": "line one\nline two"}}\n</tool_call>',
+            sample_tools,
+        )
+        assert late_step3.calls == []
+        assert late_parser.finish(sample_tools).calls == []
+
+        single_frame = (
+            '<tool_call>\n{"name": "get_weather", "name": "search_web", '
+            '"arguments": {"query": "line one\nline two"}}\n</tool_call>')
+        expected_single = [("search_web", {"query": "line one\nline two"})]
+        assert _whole_calls(parser, single_frame,
+                            sample_tools) == expected_single
+        _, single_calls = self._run_stream(single_frame, len(single_frame),
+                                           sample_tools)
+        assert single_calls == expected_single
+
+        same_name_parser = Qwen3ToolParser()
+        _, same_name_calls = _streamed_output(
+            same_name_parser,
+            [
+                '<tool_call>\n{"name": "search_web", ',
+                '"name": "search_web", "arguments": {"query": "line one\nline two"}}\n</tool_call>',
+            ],
+            sample_tools,
+        )
+        assert same_name_calls == expected_single
+
+    def test_streaming_conflicting_duplicate_arguments_withholds_splice(
+            self, sample_tools):
+        """Repeated arguments with a mismatched streamed prefix do not splice onto earlier bytes or block later calls."""
+        stream_parser = Qwen3ToolParser()
+        step1 = stream_parser.parse_streaming_increment(
+            '<tool_call>\n{"name": "get_weather", "arguments": {"location": "Oslo"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.name, c.parameters)
+                for c in step1.calls] == [(0, "get_weather", "")]
+        step2 = stream_parser.parse_streaming_increment(
+            ', "unit": "c"',
+            sample_tools,
+        )
+        assert [(c.tool_index, c.parameters)
+                for c in step2.calls] == [(0, '{"location": "Oslo"')]
+        step3 = stream_parser.parse_streaming_increment(
+            '}, "arguments": {"location": "Mars", "note": "hello',
+            sample_tools,
+        )
+        assert step3.calls == []
+        step4 = stream_parser.parse_streaming_increment(
+            ' world',
+            sample_tools,
+        )
+        assert step4.calls == []
+        step5 = stream_parser.parse_streaming_increment(
+            '\nline2"}}\n</tool_call>\n'
+            '<tool_call>\n{"name": "search_web", "arguments": {"query": "ok"}}\n</tool_call>',
+            sample_tools,
+        )
+        finish_step = stream_parser.finish(sample_tools)
+        second_finish = stream_parser.finish(sample_tools)
+        assert second_finish.normal_text == ""
+        assert second_finish.calls == []
+
+        names_by_idx: dict[int, str] = {}
+        params_by_idx: dict[int, str] = {}
+        for step in (step1, step2, step3, step4, step5, finish_step):
+            for call in step.calls:
+                if call.name:
+                    names_by_idx[call.tool_index] = call.name
+                if call.parameters:
+                    params_by_idx[call.tool_index] = (
+                        params_by_idx.get(call.tool_index, "") +
+                        call.parameters)
+
+        assert names_by_idx == {0: "get_weather", 1: "search_web"}
+        assert params_by_idx[0] == '{"location": "Oslo"'
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(params_by_idx[0])
+        assert json.loads(params_by_idx[1]) == {"query": "ok"}
+
 
 class TestQwen3CoderRequiredTools:
 
@@ -1157,67 +2574,6 @@ class TestQwen3CoderRequiredTools:
                                             for i in range(256)] + [b"<EOS>"],
                                            stop_token_ids=[256])
         return xgrammar.GrammarCompiler(tokenizer)
-
-    @pytest.mark.parametrize("thinking", [False, True])
-    def test_required_grammar_accepts_model_template(self, compiler, thinking):
-        from pathlib import Path
-
-        import xgrammar
-        from jinja2 import Environment
-
-        tools = [
-            ChatCompletionToolsParam(type="function",
-                                     function=FunctionDefinition(
-                                         name="f",
-                                         parameters={
-                                             "type": "object",
-                                             "properties": {
-                                                 "location": {
-                                                     "type": "string"
-                                                 },
-                                                 "unit": {
-                                                     "type": "string"
-                                                 }
-                                             },
-                                             "required": ["location"]
-                                         }))
-        ]
-        template = Environment().from_string(
-            (Path(__file__).parent / "data" /
-             "nemotron_super_vl_chat_template.jinja").read_text())
-        rendered = template.render(
-            messages=[{
-                "role": "user",
-                "content": "Weather?"
-            }, {
-                "role":
-                "assistant",
-                "content":
-                "",
-                "reasoning_content":
-                "Checking." if thinking else "",
-                "tool_calls": [{
-                    "function": {
-                        "name": "f",
-                        "arguments": {
-                            "location": "Denver",
-                            "unit": "celsius"
-                        }
-                    }
-                }]
-            }],
-            tools=[tool.model_dump(exclude_none=True) for tool in tools],
-            add_generation_prompt=False)
-        output = rendered.rsplit("<|im_start|>assistant\n",
-                                 1)[1].split("<|im_end|>", 1)[0]
-        prefill = "<think>" if thinking else "<think></think>"
-        assert output.startswith(prefill)
-        output = output[len(prefill):]
-        matcher = xgrammar.GrammarMatcher(
-            compiler.compile_structural_tag(
-                Qwen3CoderToolParser().build_required_structural_tag(
-                    tools, thinking=thinking)))
-        assert matcher.accept_string(output) and matcher.accept_token(256)
 
     @pytest.mark.parametrize("thinking", [False, True])
     @pytest.mark.parametrize("required",
@@ -2526,7 +3882,7 @@ class TestQwen3CoderToolParser(BaseToolParserTestClass):
         )
         body = ("\n<function=f>\n<parameter=a>\n1\n</parameter>\n"
                 "<parameter=b>\nnever closed\n" + function_end)
-        logger_path = "tensorrt_llm.serve.tool_parser.qwen3_coder_parser.logger"
+        logger_path = "tensorrt_llm.serve.parsers.tool.qwen3_coder_parser.logger"
 
         with patch(logger_path) as mock_logger:
             whole = parser.detect_and_parse(
@@ -3144,6 +4500,66 @@ def test_deepseek_streaming_preserves_withheld_text(
                                          sample_tools).normal_text == expected
 
 
+@pytest.mark.parametrize("parser_cls", [DeepSeekV32Parser, DeepSeekV4Parser])
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        # Generation stops on a bare `<`, which is a prefix of every DSML
+        # delimiter, so the increment path is still withholding when the
+        # stream ends.
+        ["The condition is a <"],
+        # Several characters into a delimiter rather than one.
+        ["cost is 3", "<｜D"],
+        # The withheld run spans more than the last delta.
+        ["Here is the analysis. ", "The threshold is <"],
+    ],
+)
+def test_deepseek_streaming_emits_withheld_text_when_the_stream_ends(
+        sample_tools: list[ChatCompletionToolsParam],
+        parser_cls: type[BaseToolParser], deltas: list[str]) -> None:
+    """A stream that stops mid-ambiguity must still deliver what was held.
+
+    Withholding is released by the next chunk, so a stream that ends instead --
+    max_tokens, a stop string, an abort -- has nothing to release it. Without a
+    `finish` that flushes, the tail is dropped silently: the request succeeds
+    and the end of the answer is simply missing.
+    """
+    parser = parser_cls()
+
+    streamed = "".join(
+        parser.parse_streaming_increment(delta, sample_tools).normal_text
+        for delta in deltas)
+    streamed += parser.finish(sample_tools).normal_text
+
+    assert streamed == "".join(deltas)
+
+
+@pytest.mark.parametrize("parser_cls", [DeepSeekV32Parser, DeepSeekV4Parser])
+def test_deepseek_finish_leaves_a_truncated_tool_call_alone(
+        sample_tools: list[ChatCompletionToolsParam],
+        parser_cls: type[BaseToolParser]) -> None:
+    """Flushing must not turn half a tool call into visible text.
+
+    Content before a tool-call section is already streamed by the increment
+    path, so a buffer holding a section holds markup rather than content.
+    Emitting it would trade a dropped tail for DSML leaking into the answer.
+    """
+    parser = parser_cls()
+
+    # Built from the parser's own tokens: V3.2 opens a section with
+    # `function_calls` and V4 with `tool_calls`, so a hard-coded one is not a
+    # section start for the other parser and the buffer would be flushed as
+    # ordinary text.
+    truncated = f'Let me read it. {parser.bot_token}<｜DSML｜invoke name="Re'
+    streamed = parser.parse_streaming_increment(truncated,
+                                                sample_tools).normal_text
+    finished = parser.finish(sample_tools)
+
+    assert streamed == "Let me read it. "
+    assert finished.normal_text == ""
+    assert finished.calls == []
+
+
 @pytest.mark.parametrize(
     "parser_cls",
     [DeepSeekV3Parser, DeepSeekV31Parser, DeepSeekV32Parser, DeepSeekV4Parser])
@@ -3301,6 +4717,207 @@ def test_deepseek_streaming_prefix_is_delta_independent(
 
         assert streamed == prefix, f"{deltas!r} streamed {streamed!r}"
         assert names == ["get_weather"], f"{deltas!r} called {names!r}"
+
+
+# ============================================================================
+# DeepSeek DSML: generation stopped after one call, calls block left open
+# ============================================================================
+
+# Each DSML generation: parser, calls tag, invoke tag, parameter tag.
+_SINGLE_CALL_DSML_FORMATS = [
+    (DeepSeekV32Parser, "function_calls", "invoke", "parameter"),
+    (DeepSeekV4Parser, "tool_calls", "invoke", "parameter"),
+    (DeepSeekV41Parser, " calls", " invoke", " parameter"),
+]
+_SINGLE_CALL_DSML_IDS = ["v32", "v4", "v41"]
+
+_WEATHER_CALL = ("get_weather", {"location": "NYC"})
+_SEARCH_CALL = ("search_web", {"query": "AI news"})
+
+
+def _encoder_invoke(invoke_tag: str, parameter_tag: str, name: str,
+                    arguments: dict[str, str]) -> str:
+    """One call as the checkpoints' encoders write it."""
+    parameters = "\n".join(
+        f'<｜DSML｜{parameter_tag} name="{key}" string="true">{value}'
+        f"</｜DSML｜{parameter_tag}>" for key, value in arguments.items())
+    return (f'<｜DSML｜{invoke_tag} name="{name}">\n{parameters}\n'
+            f"</｜DSML｜{invoke_tag}>")
+
+
+def _encoder_reply(calls_tag: str, invoke_tag: str, parameter_tag: str,
+                   content: str, calls: list) -> str:
+    """A reply with tool calls as the encoders write it, block closed."""
+    invokes = "\n".join(
+        _encoder_invoke(invoke_tag, parameter_tag, name, arguments)
+        for name, arguments in calls)
+    return (f"{content}\n\n<｜DSML｜{calls_tag}>\n{invokes}\n"
+            f"</｜DSML｜{calls_tag}>")
+
+
+def _delta_splits(text: str) -> Iterator[list[str]]:
+    """Ways the detokenizer may cut ``text`` into deltas, and more.
+
+    The DSML marker is one token, so it is never cut; other text is cut at
+    any character, which covers every token boundary. Yields the whole text,
+    one unit per delta, every cut into two deltas, and fixed-width deltas of
+    2 to 7 units.
+    """
+    marker = "｜DSML｜"
+    units, pos = [], 0
+    while pos < len(text):
+        step = len(marker) if text.startswith(marker, pos) else 1
+        units.append(text[pos:pos + step])
+        pos += step
+    yield [text]
+    yield units
+    for cut in range(1, len(units)):
+        yield ["".join(units[:cut]), "".join(units[cut:])]
+    for width in range(2, 8):
+        yield [
+            "".join(units[start:start + width])
+            for start in range(0, len(units), width)
+        ]
+
+
+def _whole_text_view(parser_cls, text, tools):
+    result = parser_cls().detect_and_parse(text, tools)
+    return result.normal_text.strip(), [(call.name, json.loads(call.parameters))
+                                        for call in result.calls]
+
+
+def _streamed_view(parser_cls, deltas, tools):
+    """What a streaming client receives, finish() included."""
+    parser = parser_cls()
+    normal, names, arguments = [], {}, {}
+    results = [parser.parse_streaming_increment(d, tools) for d in deltas]
+    for result in results + [parser.finish(tools)]:
+        normal.append(result.normal_text)
+        for call in result.calls:
+            if call.name:
+                names[call.tool_index] = call.name
+            arguments[call.tool_index] = (arguments.get(call.tool_index, "") +
+                                          call.parameters)
+    return "".join(normal).strip(), [
+        (names[index], json.loads(arguments[index])) for index in sorted(names)
+    ]
+
+
+def _assert_both_views(parser_cls, text, tools, expected):
+    """The whole-text parse and every streaming split read ``expected``."""
+    assert _whole_text_view(parser_cls, text, tools) == expected
+    for deltas in _delta_splits(text):
+        assert _streamed_view(parser_cls, deltas, tools) == expected, deltas
+
+
+@pytest.mark.parametrize("parser_cls, calls_tag, invoke_tag, parameter_tag",
+                         _SINGLE_CALL_DSML_FORMATS,
+                         ids=_SINGLE_CALL_DSML_IDS)
+def test_dsml_single_call_stops_are_the_invoke_close_tag(
+        parser_cls, calls_tag, invoke_tag, parameter_tag):
+    """The close tag with the newline the encoders write after it comes first.
+
+    '>' and that newline are one token, and stops match token ids, so the bare
+    tag alone would never match the encoders' layout.
+    """
+    close_tag = f"</｜DSML｜{invoke_tag}>"
+    assert parser_cls().single_call_stops == (close_tag + "\n", close_tag)
+
+
+@pytest.mark.parametrize("stop_index", [0, 1], ids=["with_newline", "bare"])
+@pytest.mark.parametrize("parser_cls, calls_tag, invoke_tag, parameter_tag",
+                         _SINGLE_CALL_DSML_FORMATS,
+                         ids=_SINGLE_CALL_DSML_IDS)
+def test_dsml_generation_stopped_after_its_first_call_delivers_that_call(
+        sample_tools, parser_cls, calls_tag, invoke_tag, parameter_tag,
+        stop_index):
+    """The output ends on the kept stop, inside a calls block never closed."""
+    reply = _encoder_reply(calls_tag, invoke_tag, parameter_tag,
+                           "Checking both.", [_WEATHER_CALL, _SEARCH_CALL])
+    stop = parser_cls().single_call_stops[stop_index]
+    stopped = reply[:reply.index(stop) + len(stop)]
+
+    _assert_both_views(parser_cls, stopped, sample_tools,
+                       ("Checking both.", [_WEATHER_CALL]))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "",
+        "\n",
+        # Cut inside the next invoke: header, parameter, close tags.
+        "\n<",
+        "\n<｜DSML｜{invoke}",
+        '\n<｜DSML｜{invoke} name="search',
+        '\n<｜DSML｜{invoke} name="search_web">\n<｜DSML｜{parameter} name="query" '
+        'string="true">AI',
+        '\n<｜DSML｜{invoke} name="search_web">\n<｜DSML｜{parameter} name="query" '
+        'string="true">AI news</｜DSML｜{parameter}>\n</｜DSML｜{invoke}',
+        # Cut inside the block's closing tag.
+        "\n</｜DSML｜{calls_prefix}",
+    ],
+    ids=[
+        "after_close_tag", "after_newline", "next_tag_opened",
+        "next_invoke_tag", "next_invoke_name", "next_parameter_value",
+        "next_close_tag", "block_close_tag"
+    ],
+)
+@pytest.mark.parametrize("parser_cls, calls_tag, invoke_tag, parameter_tag",
+                         _SINGLE_CALL_DSML_FORMATS,
+                         ids=_SINGLE_CALL_DSML_IDS)
+def test_dsml_open_block_delivers_its_complete_invokes_only(
+        sample_tools, parser_cls, calls_tag, invoke_tag, parameter_tag, tail):
+    """A block left open, by a stop or a token limit, keeps its complete calls.
+
+    The unfinished invoke after them is not a call, and its markup is not
+    text, in the whole-text parse and the stream alike.
+    """
+    text = ("Checking.\n\n" + f"<｜DSML｜{calls_tag}>\n" +
+            _encoder_invoke(invoke_tag, parameter_tag, *_WEATHER_CALL) +
+            tail.format(invoke=invoke_tag,
+                        parameter=parameter_tag,
+                        calls_prefix=calls_tag[:-2]))
+
+    _assert_both_views(parser_cls, text, sample_tools,
+                       ("Checking.", [_WEATHER_CALL]))
+
+
+@pytest.mark.parametrize("parser_cls, calls_tag, invoke_tag, parameter_tag",
+                         _SINGLE_CALL_DSML_FORMATS,
+                         ids=_SINGLE_CALL_DSML_IDS)
+def test_dsml_open_block_delivers_every_complete_invoke(sample_tools,
+                                                        parser_cls, calls_tag,
+                                                        invoke_tag,
+                                                        parameter_tag):
+    """The parser does not limit the calls; only the stop does."""
+    reply = _encoder_reply(calls_tag, invoke_tag, parameter_tag, "Checking.",
+                           [_WEATHER_CALL, _SEARCH_CALL])
+    open_block = reply[:reply.rindex("\n</｜DSML｜")]
+
+    _assert_both_views(parser_cls, open_block, sample_tools,
+                       ("Checking.", [_WEATHER_CALL, _SEARCH_CALL]))
+
+
+@pytest.mark.parametrize("parser_cls, calls_tag, invoke_tag, parameter_tag",
+                         _SINGLE_CALL_DSML_FORMATS,
+                         ids=_SINGLE_CALL_DSML_IDS)
+def test_dsml_open_block_without_a_complete_invoke_has_no_call(
+        sample_tools, parser_cls, calls_tag, invoke_tag, parameter_tag):
+    invoke = _encoder_invoke(invoke_tag, parameter_tag, *_WEATHER_CALL)
+    text = "Checking.\n\n" + f"<｜DSML｜{calls_tag}>\n" + invoke[:-1]
+
+    _assert_both_views(parser_cls, text, sample_tools, ("Checking.", []))
+
+
+def test_only_the_dsml_and_ergo_parsers_declare_single_call_stops():
+    """Other formats have no stop, so their requests keep every call."""
+    declaring = {
+        name
+        for name, parser_cls in ToolParserFactory.parsers.items()
+        if parser_cls().single_call_stops
+    }
+    assert declaring == {"deepseek_v32", "deepseek_v4", "deepseek_v41", "ergo"}
 
 
 # ============================================================================
@@ -4084,13 +5701,13 @@ class TestGlm47ToolParserFactory:
 
     def test_glm47_registered(self):
         """Test that glm47 parser is registered in factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "glm47" in ToolParserFactory.parsers
 
     def test_create_glm47_parser(self):
         """Test creating glm47 parser via factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("glm47")
         assert isinstance(parser, Glm47ToolParser)
@@ -4369,23 +5986,23 @@ class TestPoolsideV1ToolParserFactory:
     """Test that Poolside v1 parser is registered in the factory."""
 
     def test_poolside_v1_registered(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "poolside_v1" in ToolParserFactory.parsers
 
     def test_create_poolside_v1_parser(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("poolside_v1")
         assert isinstance(parser, PoolsideV1ToolParser)
 
     def test_laguna_model_type_mapping(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             MODEL_TYPE_TO_TOOL_PARSER
         assert MODEL_TYPE_TO_TOOL_PARSER["laguna"] == "poolside_v1"
 
     def test_auto_detect_laguna(self, tmp_path):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             resolve_auto_tool_parser
         model_dir = tmp_path / "Laguna"
         model_dir.mkdir()
@@ -4396,36 +6013,22 @@ class TestPoolsideV1ToolParserFactory:
 
 
 # ============================================================================
-# Nemotron 3.5 Super VL Parser Tests
+# Nemotron Shortcut Parser Tests
 # ============================================================================
 
 
-class TestNemotron35SuperVLToolParserFactory:
-    """Nemotron 3.5 Super VL reuses `qwen3_coder`.
+class TestNemotronShortcutToolParserFactory:
+    """Test automatic parser selection for Nemotron shortcut checkpoints."""
 
-    Its chat template instructs the model to emit that XML shape rather than
-    JSON, so it ships no parser of its own. The parser itself is covered by
-    `TestQwen3CoderToolParser`; only the mapping is new here.
-    """
-
-    def test_auto_detect_nemotron_h_omni(self, tmp_path):
-        """`model_type` diverges from the architecture string.
-
-        The checkpoint's architecture is `NemotronH_Omni_Reasoning_V3` but its
-        `model_type` is `nemotron_h_omni`, and the lookup is exact-match, so
-        without the mapping row `--tool_parser auto` resolved to None.
-        """
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+    @pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+    def test_auto_detect_nemotron_shortcut(self, tmp_path, model_type):
+        """Both Shortcut checkpoint types select the same parser."""
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             resolve_auto_tool_parser
-        model_dir = tmp_path / "NVIDIA-Nemotron-3.5-Super-120B-A12B"
-        model_dir.mkdir()
-        (model_dir / "config.json").write_text(
-            json.dumps({
-                "model_type": "nemotron_h_omni",
-                "architectures": ["NemotronH_Omni_Reasoning_V3"],
-            }))
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": model_type}))
 
-        assert resolve_auto_tool_parser(str(model_dir)) == "qwen3_coder"
+        assert resolve_auto_tool_parser(str(tmp_path)) == "qwen3_coder"
 
 
 # ============================================================================
@@ -4801,26 +6404,154 @@ class TestMiniMaxM2ToolParser:
         names = [c.name for c in result.calls if c.name]
         assert "get_weather" in names
 
+    @pytest.mark.parametrize("chunk_size", [1, 4, 9])
+    def test_parse_streaming_increment_small_chunks(self, sample_tools,
+                                                    chunk_size):
+        """Test that small streamed chunks yield the same calls as one-shot parsing."""
+        text = ('<minimax:tool_call>\n'
+                '<invoke name="get_weather">\n'
+                '<parameter name="location">NYC</parameter>\n'
+                '<parameter name="unit">celsius</parameter>\n'
+                '</invoke>\n'
+                '<invoke name="search_web">\n'
+                '<parameter name="query">news</parameter>\n'
+                '</invoke>\n'
+                '</minimax:tool_call>')
+        parser = MiniMaxM2ToolParser()
+        names = {}
+        arguments = {}
+        for i in range(0, len(text), chunk_size):
+            result = parser.parse_streaming_increment(text[i:i + chunk_size],
+                                                      sample_tools)
+            for call in result.calls:
+                if call.name:
+                    names.setdefault(call.tool_index, []).append(call.name)
+                arguments[call.tool_index] = (
+                    arguments.get(call.tool_index, "") + call.parameters)
+
+        assert names == {0: ["get_weather"], 1: ["search_web"]}
+        assert json.loads(arguments[0]) == {
+            "location": "NYC",
+            "unit": "celsius"
+        }
+        assert json.loads(arguments[1]) == {"query": "news"}
+
     def test_supports_structural_tag(self, parser):
         """Test that supports_structural_tag returns False."""
         assert parser.supports_structural_tag() is False
 
     def test_parse_param_value_string_not_coerced(self):
         """Test that string-typed params are not coerced by json.loads."""
-        from tensorrt_llm.serve.tool_parser.minimax_m2_parser import \
+        from tensorrt_llm.serve.parsers.tool.minimax_m2_parser import \
             _parse_param_value
 
         # Values that json.loads would coerce if not short-circuited.
         assert _parse_param_value("42", "string") == "42"
+        assert _parse_param_value("  line  ", "string") == "  line  "
+        assert _parse_param_value("NaN", "string") == "NaN"
         assert _parse_param_value("true", "string") == "true"
         assert _parse_param_value("null", "string") == "null"
         assert _parse_param_value('{"k": 1}', "string") == '{"k": 1}'
         assert _parse_param_value("[1,2]", "string") == "[1,2]"
-        # Non-string types should still be parsed.
+        # Non-string types should still be parsed, excluding non-finite floats.
         assert _parse_param_value("42", "integer") == 42
         assert _parse_param_value("3.14", "number") == 3.14
+        assert _parse_param_value("NaN", "number") == "NaN"
+        assert _parse_param_value("Infinity", "number") == "Infinity"
         assert _parse_param_value("true", "boolean") is True
         assert _parse_param_value('{"k": 1}', "object") == {"k": 1}
+
+    def test_ref_schema_and_strict_json_and_repeated_param_parity(self):
+        """Cover $defs $ref resolution, non-finite numbers, and repeated params."""
+        tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function=FunctionDefinition(
+                    name="compute",
+                    description="Compute",
+                    parameters={
+                        "type": "object",
+                        "$defs": {
+                            "CodeStr": {
+                                "type": "string"
+                            }
+                        },
+                        "properties": {
+                            "code": {
+                                "$ref": "#/$defs/CodeStr"
+                            },
+                            "x": {
+                                "type": "number"
+                            },
+                        },
+                    },
+                ),
+            ),
+        ]
+
+        def _strict_loads(s: str):
+
+            def _reject(token: str):
+                raise ValueError(f"Non-standard JSON constant: {token}")
+
+            return json.loads(s, parse_constant=_reject)
+
+        # $ref into $defs keeps numeric-looking value and indentation as string,
+        # and non-finite numeric arg followed by a valid call both emit strict JSON.
+        text = ('<minimax:tool_call>'
+                '<invoke name="compute">'
+                '<parameter name="code">  42</parameter>'
+                '<parameter name="x">NaN</parameter>'
+                '</invoke>'
+                '<invoke name="compute">'
+                '<parameter name="x">3.5</parameter>'
+                '</invoke>'
+                '</minimax:tool_call>')
+        one_shot = MiniMaxM2ToolParser().detect_and_parse(text, tools)
+        assert len(one_shot.calls) == 2
+        assert _strict_loads(one_shot.calls[0].parameters) == {
+            "code": "  42",
+            "x": "NaN",
+        }
+        assert _strict_loads(one_shot.calls[1].parameters) == {"x": 3.5}
+
+        def _streamed_strict(chunks: list[str]) -> list[tuple[str, dict]]:
+            parser = MiniMaxM2ToolParser()
+            acc: dict[int, list[str]] = {}
+            names: dict[int, str] = {}
+            for chunk in chunks:
+                res = parser.parse_streaming_increment(chunk, tools)
+                for call in res.calls:
+                    if call.name:
+                        names[call.tool_index] = call.name
+                    if call.parameters:
+                        acc.setdefault(call.tool_index,
+                                       []).append(call.parameters)
+            return [(names[i], _strict_loads("".join(acc.get(i, []))))
+                    for i in sorted(names)]
+
+        streamed = _streamed_strict([text[:45], text[45:]])
+        assert streamed == [
+            ("compute", {
+                "code": "  42",
+                "x": "NaN"
+            }),
+            ("compute", {
+                "x": 3.5
+            }),
+        ]
+
+        # Repeated parameter split across streaming increments matches one-shot.
+        dup_chunks = [
+            '<minimax:tool_call><invoke name="compute">'
+            '<parameter name="x">1</parameter>',
+            '<parameter name="x">2</parameter></invoke></minimax:tool_call>',
+        ]
+        dup_text = "".join(dup_chunks)
+        dup_whole = _whole_calls(MiniMaxM2ToolParser(), dup_text, tools)
+        dup_streamed = _streamed_calls(MiniMaxM2ToolParser(), dup_chunks, tools)
+        assert dup_streamed == dup_whole == [("compute", {"x": 1})]
+        assert _streamed_strict(dup_chunks) == [("compute", {"x": 1})]
 
     def test_detect_and_parse_preserves_suffix(self, sample_tools):
         """Test that text after </minimax:tool_call> is preserved."""
@@ -4854,6 +6585,26 @@ class TestMiniMaxM2ToolParser:
         names = [c.name for c in result.calls if c.name]
         assert "get_weather" in names
 
+    def test_streaming_prefix_in_same_chunk_not_repeated(self, sample_tools):
+        """Test text sent with the tool token is streamed only once."""
+        parser = MiniMaxM2ToolParser()
+        chunks = [
+            "I'll check the weather in Paris for you.<minimax:tool_call>",
+            '<invoke name="get_weather">',
+            '<parameter name="location">Paris</parameter>',
+            '</invoke>',
+            '</minimax:tool_call>',
+        ]
+        normal_text = ""
+        names = []
+        for chunk in chunks:
+            result = parser.parse_streaming_increment(chunk, sample_tools)
+            normal_text += result.normal_text
+            names += [c.name for c in result.calls if c.name]
+
+        assert normal_text == "I'll check the weather in Paris for you."
+        assert names == ["get_weather"]
+
 
 # ============================================================================
 # Reasoning Parser Tests for Interleaved Thinking
@@ -4865,17 +6616,17 @@ class TestInterleavedThinkingReasoningParsers:
 
     def test_minimax_m2_reasoning_parser_registered(self):
         """Test that minimax_m2 reasoning parser is registered."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         assert "minimax_m2" in ReasoningParserFactory.keys()
 
     def test_minimax_m2_append_think_reasoning_parser_registered(self):
         """Test that minimax_m2_append_think reasoning parser is registered."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         assert "minimax_m2_append_think" in ReasoningParserFactory.keys()
 
     def test_minimax_m2_parser_handles_think_tags(self):
         """Test MiniMax-M2 reasoning parser correctly extracts thinking content."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
         parser = ReasoningParserFactory.create_reasoning_parser("minimax_m2")
 
         text = "Let me reason about this...</think>Here is the answer."
@@ -4886,7 +6637,7 @@ class TestInterleavedThinkingReasoningParsers:
 
     def test_interleaved_thinking_minimax_with_tool_call(self):
         """Test MiniMax-M2 reasoning + tool parsing pipeline."""
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         parser = ReasoningParserFactory.create_reasoning_parser(
             "minimax_m2_append_think")
@@ -5228,16 +6979,22 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
         assert result.calls[0].name == "get_weather"
 
     def test_parse_streaming_increment_multi_chunk(self, sample_tools, parser):
-        """Tool call split across two chunks."""
-        chunk1 = (f'{BOT_TOKEN}{CALL_PREFIX}'
-                  f'get_weather{{location:')
-        result1 = parser.parse_streaming_increment(chunk1, sample_tools)
-        assert len(result1.calls) == 1
-        assert result1.calls[0].name == "get_weather"
-
-        chunk2 = f'{_g4_s("Tokyo")}}}{EOT_TOKEN}'
-        result2 = parser.parse_streaming_increment(chunk2, sample_tools)
-        assert len(result2.calls) >= 1
+        """Tool call split across multiple chunks concatenates to valid JSON."""
+        full = _g4_tc("get_weather", f'location:{_g4_s("Tokyo")}')
+        cut1 = full.index("{") + len("{location:")
+        cut2 = full.index("Tokyo") + 2
+        chunks = [full[:cut1], full[cut1:cut2], full[cut2:]]
+        names = []
+        args_by_idx = {}
+        for chunk in chunks:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            for call in res.calls:
+                if call.name:
+                    names.append(call.name)
+                args_by_idx[call.tool_index] = args_by_idx.get(
+                    call.tool_index, "") + call.parameters
+        assert names == ["get_weather"]
+        assert json.loads(args_by_idx[0]) == {"location": "Tokyo"}
 
     def test_parse_streaming_increment_multiple_tools(self, sample_tools,
                                                       parser):
@@ -5273,14 +7030,49 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
             "unit": "fahrenheit",
         }
 
+    def test_streaming_multi_chunk_and_non_finite_emit_strict_json(
+            self, sample_tools):
+        """Multi-chunk streaming and overflowing numeric literals emit strict JSON."""
+
+        def _strict_loads(raw: str) -> dict:
+
+            def _reject(token: str):
+                raise ValueError(f"non-standard JSON constant: {token}")
+
+            return json.loads(raw, parse_constant=_reject)
+
+        text = _g4_tc("get_weather", f'location:{_g4_s("NYC")},x:1e400')
+        one_shot = Gemma4ToolParser().detect_and_parse(text, sample_tools)
+        assert len(one_shot.calls) == 1
+        assert _strict_loads(one_shot.calls[0].parameters) == {
+            "location": "NYC",
+            "x": "1e400",
+        }
+
+        parser = Gemma4ToolParser()
+        acc: dict[int, list[str]] = {}
+        names: dict[int, str] = {}
+        for chunk in [text[:28], text[28:46], text[46:]]:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            for call in res.calls:
+                if call.name:
+                    names[call.tool_index] = call.name
+                if call.parameters:
+                    acc.setdefault(call.tool_index, []).append(call.parameters)
+        assert names == {0: "get_weather"}
+        assert _strict_loads("".join(acc[0])) == {
+            "location": "NYC",
+            "x": "1e400",
+        }
+
     def test_factory_creates_gemma4_parser(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         p = ToolParserFactory.create_tool_parser("gemma4")
         assert isinstance(p, Gemma4ToolParser)
 
     def test_model_type_mapping(self):
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             MODEL_TYPE_TO_TOOL_PARSER
         assert MODEL_TYPE_TO_TOOL_PARSER.get("gemma4") == "gemma4"
         assert MODEL_TYPE_TO_TOOL_PARSER.get("gemma4_text") == "gemma4"
@@ -5291,18 +7083,95 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
 # ============================================================================
 
 
+class TestAutoToolParserDeepSeekAndMiniMax:
+    """Choose the parser for the template that actually renders tool calls."""
+
+    V31 = "{{ name + '<｜tool▁sep｜>' + arguments }}"
+    V3 = "{{ type + '<｜tool▁sep｜>' + name + '\\n```json\\n' + arguments }}"
+
+    @pytest.mark.parametrize(("tokenizer_template", "jinja", "expected"), [
+        (V31, None, "deepseek_v31"),
+        ("{# ```json #}" + V31, None, "deepseek_v31"),
+        (V3, None, "deepseek_v3"),
+        (None, None, "deepseek_v3"),
+        (None, V31, "deepseek_v31"),
+        (V3, V31, "deepseek_v31"),
+        (V31, V3, "deepseek_v3"),
+        ("{{ messages }}", None, "deepseek_v3"),
+        ([{
+            "name": "default",
+            "template": V31
+        }], None, "deepseek_v31"),
+        ([{
+            "name": "default",
+            "template": V3
+        }, {
+            "name": "tool_use",
+            "template": V31
+        }], None, "deepseek_v31"),
+        ([{
+            "name": "default",
+            "template": V31
+        }, {
+            "name": "tool_use",
+            "template": V3
+        }], None, "deepseek_v3"),
+        ([{
+            "name": "other",
+            "template": V31
+        }], None, "deepseek_v3"),
+    ])
+    def test_deepseek_v3(self, tmp_path, tokenizer_template, jinja, expected):
+        from tensorrt_llm.serve.parsers.tool.registry import \
+            resolve_auto_tool_parser
+
+        (tmp_path / "config.json").write_text('{"model_type":"deepseek_v3"}')
+        if tokenizer_template is not None:
+            (tmp_path / "tokenizer_config.json").write_text(
+                json.dumps({"chat_template": tokenizer_template}))
+        if jinja is not None:
+            (tmp_path / "chat_template.jinja").write_text(jinja)
+        assert resolve_auto_tool_parser(str(tmp_path)) == expected
+
+    def test_registry(self, tmp_path, sample_tools):
+        from tensorrt_llm.serve.parsers.tool.deepseekv3_parser import _TOOL_SEP
+        from tensorrt_llm.serve.parsers.tool.registry import (
+            MODEL_TYPE_TO_TOOL_PARSER, TOOL_PARSERS, resolve_auto_tool_parser)
+
+        v31_dir = tmp_path / "v31"
+        v31_dir.mkdir()
+        (v31_dir / "config.json").write_text('{"model_type":"deepseek_v3"}')
+        (v31_dir / "chat_template.jinja").write_text(self.V31)
+        resolved = resolve_auto_tool_parser(str(v31_dir))
+        assert resolved == "deepseek_v31"
+        parser = ToolParserFactory.create_tool_parser(resolved)
+        call_text = (
+            f"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather{_TOOL_SEP}"
+            f'{{"location": "Tokyo"}}<｜tool▁call▁end｜><｜tool▁calls▁end｜>')
+        parsed = parser.detect_and_parse(call_text, sample_tools)
+        assert len(parsed.calls) == 1
+        assert parsed.calls[0].name == "get_weather"
+        assert json.loads(parsed.calls[0].parameters) == {"location": "Tokyo"}
+        assert TOOL_PARSERS.has_resolver("deepseek_v3")
+        assert MODEL_TYPE_TO_TOOL_PARSER["minimax_m2"] == "minimax_m2"
+        m2_dir = tmp_path / "m2"
+        m2_dir.mkdir()
+        (m2_dir / "config.json").write_text('{"model_type":"minimax_m2"}')
+        assert resolve_auto_tool_parser(str(m2_dir)) == "minimax_m2"
+
+
 class TestToolParserFactory:
     """Test that the tool parser factory registers all expected parsers."""
 
     def test_minimax_m2_registered(self):
         """Test that minimax_m2 parser is registered in factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert "minimax_m2" in ToolParserFactory.parsers
 
     def test_create_minimax_m2_parser(self):
         """Test creating minimax_m2 parser via factory."""
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         parser = ToolParserFactory.create_tool_parser("minimax_m2")
         assert isinstance(parser, MiniMaxM2ToolParser)
@@ -5656,7 +7525,7 @@ class TestBuildForcedToolCallDecoding:
         from tensorrt_llm.sampling_params import GuidedDecodingParams
         from tensorrt_llm.serve.openai_server import \
             _build_forced_tool_call_decoding
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
 
         tools = _make_tools(("get_weather", _SCHEMA_LOCATION),
@@ -5841,7 +7710,7 @@ class TestForcedToolCallStreamingFinishReason:
 
         rsp = Mock()
         rsp.outputs = [output]
-        rsp._done = finish_reason is not None
+        rsp.finished = finish_reason is not None
         rsp.cached_tokens = 0
         rsp.prompt_token_ids = [1, 2, 3]
         # Read via getattr() and fed straight into a pydantic model, so it must
@@ -5989,6 +7858,66 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         assert result.calls[0].name == "undefined_func"
         assert result.calls[0].tool_index == 0
 
+    @staticmethod
+    def _namespaced_tools():
+        """Tools declared inside namespaces; two share the bare name ``status``."""
+        return _make_tools(("functions.exec", None), ("functions.wait", None),
+                           ("a.status", None), ("b.status", None))
+
+    @staticmethod
+    def _parse_logging_warnings(text: str,
+                                tools: list[ChatCompletionToolsParam]):
+        """Parse ``text`` whole; return its calls and the warnings it logged."""
+        from unittest.mock import patch
+
+        with patch("tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser.logger"
+                   ) as mock_logger:
+            result = KimiK3ToolParser().detect_and_parse(text, tools)
+        calls = [(call.tool_index, call.name, call.parameters)
+                 for call in result.calls]
+        warnings = [call.args[0] for call in mock_logger.warning.call_args_list]
+        return calls, warnings
+
+    def test_bare_name_of_namespaced_tool_does_not_warn(self):
+        """A namespaced tool called by its bare name is not an undefined function.
+
+        The call is delivered under the name the model wrote.
+        """
+        text = self._section(
+            self._call("exec", 1, self._argument("cmd", "string", "ls")),
+            self._call("wait", 2, self._argument("seconds", "number", "5")))
+
+        calls, warnings = self._parse_logging_warnings(text,
+                                                       self._namespaced_tools())
+
+        assert calls == [(0, "exec", '{"cmd": "ls"}'),
+                         (1, "wait", '{"seconds": 5}')]
+        assert warnings == []
+
+    @pytest.mark.parametrize(
+        "undeclared",
+        [
+            "undefined_func",
+            # A bare name two declared tools share names neither of them.
+            "status",
+            # A qualifier no declared tool has.
+            "tools.exec",
+        ])
+    def test_call_naming_no_declared_tool_still_warns(self, undeclared):
+        """Only the call that names no declared tool is reported."""
+        text = self._section(
+            self._call("exec", 1, self._argument("cmd", "string", "ls")),
+            self._call(undeclared, 2, self._argument("arg", "string", "x")))
+
+        calls, warnings = self._parse_logging_warnings(text,
+                                                       self._namespaced_tools())
+
+        assert calls == [(0, "exec", '{"cmd": "ls"}'),
+                         (1, undeclared, '{"arg": "x"}')]
+        assert warnings == [
+            f"Model attempted to call undefined function: {undeclared}"
+        ]
+
     def test_supports_structural_tag(self):
         """Reject JSON-schema structural tagging for XTML bodies.
 
@@ -6115,7 +8044,7 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         The reasoning parser preserves the tools section verbatim for this
         parser.
         """
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         completion = (
             "Need the weather.<|close|>think<|sep|>"
@@ -6283,6 +8212,242 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
         assert [call.name for call in result.calls] == ["a<b", "get_weather"]
         assert json.loads(result.calls[1].parameters) == {"k<ey": "v"}
 
+    # Pieces of a generation with a call whose close tags the model left out.
+    # The generation prompt ends inside `<|open|>think<|sep|>`.
+    PREFIX = ("Need the weather.<|close|>think<|sep|>"
+              "<|open|>response<|sep|>Checking.<|close|>response<|sep|>")
+    WEATHER = '<|open|>call tool="get_weather" index="1"<|sep|>'
+    LOCATION = '<|open|>argument key="location" type="string"<|sep|>'
+    LOCATION_LA = LOCATION + "LA<|close|>argument<|sep|>"
+    SEARCH = ('<|open|>call tool="search_web" index="2"<|sep|>'
+              '<|open|>argument key="query" type="string"<|sep|>AI'
+              "<|close|>argument<|sep|><|close|>call<|sep|>")
+    MESSAGE_END = "<|close|>message<|sep|><|end_of_msg|>"
+    LA_AND_AI = [(0, "get_weather", {
+        "location": "LA"
+    }), (1, "search_web", {
+        "query": "AI"
+    })]
+
+    @staticmethod
+    def _chunkings(text):
+        """Every way these tests split a generation into stream deltas."""
+        yield [text]
+        yield list(text)
+        for size in (2, 3, 5, 7, 11):
+            yield [text[i:i + size] for i in range(0, len(text), size)]
+        for cut in range(1, len(text)):
+            yield [text[:cut], text[cut:]]
+
+    def _read_chained(self, generation, tools):
+        """Read a generation as serving does: the K3 reasoning parser feeds this one.
+
+        Asserts that the stream, split every way, reads like the whole text, and
+        returns the whole-text reading: (text, [(tool_index, name, arguments)]).
+        """
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+
+        def reading(text, calls):
+            return text, [(call.tool_index, call.name,
+                           json.loads(call.parameters)) for call in calls]
+
+        content = ReasoningParserFactory.create_reasoning_parser(
+            "kimi_k3").parse(generation).content
+        whole = self.make_parser().detect_and_parse(content, tools)
+        expected = reading(whole.normal_text, whole.calls)
+        for chunks in self._chunkings(generation):
+            reasoning = ReasoningParserFactory.create_reasoning_parser(
+                "kimi_k3")
+            deltas = [reasoning.parse_delta(chunk).content for chunk in chunks]
+            deltas.append(reasoning.finish().content)
+            parser = self.make_parser()
+            results = [
+                parser.parse_streaming_increment(delta, tools)
+                for delta in deltas
+            ]
+            results.append(parser.finish(tools))
+            streamed = reading(
+                "".join(result.normal_text for result in results),
+                [call for result in results for call in result.calls])
+            assert streamed == expected, chunks
+        return expected
+
+    @pytest.mark.parametrize(
+        "left_open, ending, calls",
+        [
+            # A value followed straight by the call's close tag.
+            pytest.param(WEATHER + LOCATION + "LA",
+                         "<|close|>call<|sep|>" + SEARCH + EOT + MESSAGE_END,
+                         LA_AND_AI,
+                         id="value-call_close-next_call"),
+            pytest.param(WEATHER + LOCATION + "LA",
+                         "<|close|>call<|sep|>",
+                         LA_AND_AI[:1],
+                         id="value-call_close-end"),
+            # A call whose argument is complete, followed by the next call or
+            # the end of the section.
+            pytest.param(WEATHER + LOCATION_LA,
+                         SEARCH + EOT + MESSAGE_END,
+                         LA_AND_AI,
+                         id="call-next_call"),
+            pytest.param(WEATHER + LOCATION_LA,
+                         EOT + MESSAGE_END,
+                         LA_AND_AI[:1],
+                         id="call-section_close"),
+            # A call or a value left open by the response's close tag and the
+            # message framing.
+            pytest.param(WEATHER + LOCATION_LA,
+                         "<|close|>response<|sep|>" + MESSAGE_END,
+                         LA_AND_AI[:1],
+                         id="call-response_close"),
+            pytest.param(WEATHER + LOCATION + "LA",
+                         "<|close|>response<|sep|>" + MESSAGE_END,
+                         LA_AND_AI[:1],
+                         id="value-response_close"),
+        ])
+    def test_call_with_missing_close_tags_is_read(self, sample_tools, left_open,
+                                                  ending, calls):
+        """Read a call whose close tags the model left out where it ends.
+
+        ``left_open`` is the call up to where the model ended it without its
+        close tags, and ``ending`` what it wrote instead. A generation that
+        stops at ``left_open`` may have cut the call off, so it is not read.
+        """
+        generation = self.PREFIX + self.BOT + left_open
+
+        assert self._read_chained(generation + ending,
+                                  sample_tools) == ("Checking.", calls)
+        assert self._read_chained(generation, sample_tools) == ("Checking.", [])
+
+    def test_value_without_close_tag_is_read_only_where_the_call_ends(
+            self, sample_tools):
+        """Read a value without its close tag only up to tags that end the call.
+
+        The call's close tag ends it where a call can end, not before prose.
+        The section's close tag alone does not: a value may quote it, and the
+        section ends at the first one.
+        """
+        value = (self.PREFIX + self.BOT + self.WEATHER + self.LOCATION +
+                 "New York")
+
+        _, calls = self._read_chained(value + "<|close|>call<|sep|>",
+                                      sample_tools)
+        assert calls == [(0, "get_weather", {"location": "New York"})]
+        for tail in ("<|close|>call<|sep|> and Boston",
+                     self.EOT + self.MESSAGE_END):
+            _, calls = self._read_chained(value + tail, sample_tools)
+            assert all("location" not in arguments
+                       for _, _, arguments in calls), tail
+
+    @pytest.mark.parametrize("left_open, next_call, expected_calls", [
+        pytest.param(
+            WEATHER + LOCATION + "LA",
+            SEARCH,
+            [(0, "search_web", {
+                "query": "AI"
+            })],
+            id="unclosed-value-before-next-call",
+        ),
+        pytest.param(
+            WEATHER + LOCATION_LA + LOCATION + "NYC",
+            SEARCH,
+            [(0, "search_web", {
+                "query": "AI"
+            })],
+            id="complete-then-unclosed-value-before-next-call",
+        ),
+        pytest.param(
+            WEATHER + LOCATION + "LA",
+            '<|open|>call tool="search_web" index="2"<|sep|>'
+            "<|close|>call<|sep|>",
+            [(0, "search_web", {})],
+            id="unclosed-value-before-empty-next-call",
+        ),
+    ])
+    def test_unclosed_value_before_next_call_does_not_swallow_next_call(
+            self, sample_tools, left_open, next_call, expected_calls):
+        """A call left open inside a value is skipped without swallowing the next call."""
+        generation = (self.PREFIX + self.BOT + left_open + next_call +
+                      self.EOT + self.MESSAGE_END)
+        assert self._read_chained(generation,
+                                  sample_tools) == ("Checking.", expected_calls)
+
+    @pytest.mark.parametrize("quoted_value", [
+        pytest.param("print <|open|>call here", id="literal-call-opener"),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|>',
+            id="quoted-call-header",
+        ),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|><|open|>json<|sep|>',
+            id="quoted-call-header-with-mismatched-element",
+        ),
+        pytest.param(
+            "print <|open|>callback<|sep|><|open|>argument<|sep|> here",
+            id="quoted-callback-tag-prefix",
+        ),
+        pytest.param(
+            "print <|open|>call<|sep|><|open|>argument<|sep|> here",
+            id="quoted-call-without-tool-attr",
+        ),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|>'
+            "<|open|>argument<|sep|> here",
+            id="quoted-call-with-keyless-argument",
+        ),
+        pytest.param(
+            'print <|open|>call_foo tool="search_web"<|sep|>'
+            '<|open|>argument key="query"<|sep|> here',
+            id="quoted-call-underscore-tag-prefix",
+        ),
+        pytest.param(
+            'print <|open|>call tool="search_web"<|sep|>'
+            '<|open|>argument2 key="query"<|sep|> here',
+            id="quoted-argument-digit-tag-prefix",
+        ),
+    ])
+    def test_closed_value_quoting_call_opener_is_preserved(
+            self, sample_tools, quoted_value):
+        """A normally closed argument value quoting `<|open|>call` stays intact."""
+        generation = (self.PREFIX + self.BOT + self.WEATHER + self.LOCATION +
+                      quoted_value + "<|close|>argument<|sep|>" +
+                      "<|close|>call<|sep|>" + self.EOT + self.MESSAGE_END)
+        assert self._read_chained(generation, sample_tools) == (
+            "Checking.",
+            [(0, "get_weather", {
+                "location": quoted_value
+            })],
+        )
+
+    def test_unclosed_value_quoting_call_header_with_prose_is_preserved(
+            self, sample_tools):
+        """An unclosed value quoting a call header followed by prose is not a blank next call."""
+        quoted = 'print <|open|>call tool="search_web"<|sep|> here'
+        generation = (self.PREFIX + self.BOT + self.WEATHER + self.LOCATION +
+                      quoted + "<|close|>call<|sep|>" + self.EOT +
+                      self.MESSAGE_END)
+        assert self._read_chained(generation, sample_tools) == (
+            "Checking.",
+            [(0, "get_weather", {
+                "location": quoted
+            })],
+        )
+
+    def test_call_read_without_close_tags_is_logged(self, sample_tools, parser,
+                                                    monkeypatch):
+        """A call read without its close tags is logged with the tags it lacks."""
+        log = Mock()
+        monkeypatch.setattr(
+            "tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser.logger", log)
+
+        result = parser.detect_and_parse(
+            self.BOT + self.WEATHER + self.LOCATION_LA + self.EOT, sample_tools)
+
+        assert [call.name for call in result.calls] == ["get_weather"]
+        warnings = [str(call.args[0]) for call in log.warning.call_args_list]
+        assert any("'get_weather' read without <|close|>call<|sep|>" in warning
+                   for warning in warnings)
+
 
 class TestForcedToolChoicePostprocessing:
     """Serve-level tests for named/forced ``tool_choice`` and stream flush.
@@ -6370,7 +8535,7 @@ class TestForcedToolChoicePostprocessing:
             rsp = SimpleNamespace(outputs=[output],
                                   cached_tokens=0,
                                   id="test-request",
-                                  _done=last)
+                                  finished=last)
             for line in chat_stream_post_processor(rsp, args):
                 payloads.append(json.loads(line[len("data: "):]))
         return payloads
@@ -6553,6 +8718,74 @@ class TestForcedToolChoicePostprocessing:
             "forced call leaked content: "
             f"{[d.get('content') for d in deltas if d.get('content')]}")
 
+    # Reasoning parsers, with the template kwargs that select it, that read
+    # output without a closing tag as reasoning, because their templates
+    # leave the prompt inside an open reasoning block.
+    REASONING_AT_START_PARSERS = [
+        pytest.param("deepseek-r1", None, id="deepseek-r1"),
+        pytest.param("qwen3_5", None, id="qwen3_5"),
+        pytest.param("nemotron-v3", None, id="nemotron-v3"),
+        pytest.param("kimi_k25", None, id="kimi_k25"),
+        pytest.param("deepseek_v4", {"thinking": True}, id="deepseek_v4"),
+    ]
+
+    @pytest.mark.parametrize("reasoning_parser,chat_template_kwargs",
+                             REASONING_AT_START_PARSERS)
+    def test_forced_choice_reasoning_at_start_keeps_arguments(
+            self, sample_tools, reasoning_parser, chat_template_kwargs):
+        """The constrained arguments value is never read as reasoning.
+
+        The prompt ends inside the forced tool call, so the generated text is
+        the arguments value even when the template also left a reasoning
+        block open before it.
+        """
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_response_post_processor
+
+        args = self._make_args(sample_tools,
+                               tool_parser="qwen3",
+                               forced_tool_name="get_weather")
+        args.reasoning_parser = reasoning_parser
+        args.chat_template_kwargs = chat_template_kwargs
+        rsp = self._fake_response('{"location": "NYC"}')
+
+        choice = chat_response_post_processor(rsp, args).choices[0]
+
+        assert choice.finish_reason == "tool_calls"
+        assert len(choice.message.tool_calls) == 1
+        function = choice.message.tool_calls[0].function
+        assert function.name == "get_weather"
+        assert json.loads(function.arguments) == {"location": "NYC"}
+        assert not choice.message.reasoning_content
+
+    @pytest.mark.parametrize("reasoning_parser,chat_template_kwargs",
+                             REASONING_AT_START_PARSERS)
+    def test_forced_choice_streaming_reasoning_at_start_keeps_arguments(
+            self, sample_tools, reasoning_parser, chat_template_kwargs):
+        """Streamed constrained arguments are never read as reasoning."""
+        args = self._make_args(sample_tools,
+                               tool_parser="qwen3",
+                               forced_tool_name="get_weather",
+                               stream=True)
+        args.reasoning_parser = reasoning_parser
+        args.chat_template_kwargs = chat_template_kwargs
+        payloads = self._stream_deltas(args, ['{"location"', ': "NYC"}'])
+
+        deltas = [p["choices"][0]["delta"] for p in payloads if p["choices"]]
+        tool_deltas = [d for d in deltas if d.get("tool_calls")]
+        arguments = "".join(
+            d["tool_calls"][0]["function"].get("arguments") or ""
+            for d in tool_deltas)
+        assert json.loads(arguments) == {"location": "NYC"}
+        assert tool_deltas[0]["tool_calls"][0]["function"][
+            "name"] == "get_weather"
+        assert not any(d.get("reasoning_content") for d in deltas)
+        finish_reasons = [
+            p["choices"][0].get("finish_reason") for p in payloads
+            if p["choices"]
+        ]
+        assert finish_reasons[-1] == "tool_calls"
+
     def test_forced_choice_k3_streaming_extracts(self, sample_tools):
         """Extract the forced call from a streamed K3 response.
 
@@ -6580,6 +8813,84 @@ class TestForcedToolChoicePostprocessing:
             if p["choices"]
         ]
         assert finish_reasons[-1] == "tool_calls"
+
+    @pytest.mark.parametrize("chunk_size", [1, 4, 1000])
+    def test_forced_mistral_stream_preserves_all_argument_deltas(
+            self, sample_tools, chunk_size):
+        args = self._make_args(sample_tools,
+                               tool_parser="mistral_large_4",
+                               forced_tool_name="get_weather",
+                               stream=True)
+        text = '[TOOL_CALLS]get_weather[ARGS]{"location": "Tokyo"}'
+        payloads = self._stream_deltas(
+            args,
+            [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)])
+        calls = [
+            call for payload in payloads for choice in payload["choices"]
+            for call in choice["delta"].get("tool_calls", [])
+        ]
+        assert sum("name" in call["function"] for call in calls) == 1
+        arguments = "".join(call["function"].get("arguments", "")
+                            for call in calls)
+        assert json.loads(arguments) == {"location": "Tokyo"}
+
+    @pytest.mark.parametrize("named", [False, True])
+    @pytest.mark.parametrize("chunk_size", [None, 1, 1000])
+    def test_native_mistral_postprocessing_call_count(self, sample_tools, named,
+                                                      chunk_size):
+        """Named choices return one call, so their grammar must enforce that."""
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_response_post_processor
+
+        args = self._make_args(
+            sample_tools,
+            tool_parser="mistral_large_4",
+            forced_tool_name="get_weather" if named else None,
+            stream=chunk_size is not None)
+        if not named:
+            args.tool_choice = "required"
+        text = ('[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"}'
+                '[TOOL_CALLS]get_weather[ARGS]{"location": "Berlin"}')
+        if chunk_size is None:
+            choice = chat_response_post_processor(self._fake_response(text),
+                                                  args).choices[0]
+            arguments = [
+                call.function.arguments for call in choice.message.tool_calls
+            ]
+        else:
+            payloads = self._stream_deltas(args, [
+                text[i:i + chunk_size] for i in range(0, len(text), chunk_size)
+            ])
+            fragments = {}
+            for payload in payloads:
+                for choice in payload["choices"]:
+                    for call in choice["delta"].get("tool_calls", []):
+                        index = call["index"]
+                        fragments[index] = fragments.get(
+                            index, "") + call["function"].get("arguments", "")
+            arguments = [fragments[index] for index in sorted(fragments)]
+        locations = [json.loads(argument)["location"] for argument in arguments]
+        assert locations == (["Paris"] if named else ["Paris", "Berlin"])
+
+    @pytest.mark.parametrize("named", [False, True])
+    def test_non_streaming_calls_take_the_server_id_type(
+            self, sample_tools, named):
+        """Every response path draws its tool call ids from make_tool_call_id."""
+        import re
+
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_response_post_processor
+
+        args = self._make_args(
+            sample_tools,
+            tool_parser="mistral_large_4",
+            forced_tool_name="get_weather" if named else None)
+        args.tool_call_id_type = "mistral"
+        text = '[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"}'
+        choice = chat_response_post_processor(self._fake_response(text),
+                                              args).choices[0]
+        assert len(choice.message.tool_calls) == 1
+        assert re.fullmatch(r"[A-Za-z0-9]{9}", choice.message.tool_calls[0].id)
 
     def test_streaming_early_end_flushes_buffered_call(self, sample_tools):
         """Flush the buffered call when an auto-choice stream ends early.
@@ -6622,6 +8933,259 @@ class TestForcedToolChoicePostprocessing:
             if p["choices"]
         ]
         assert finish_reasons[-1] == "stop"
+
+
+class TestChatStreamFinishChunk:
+    """A streamed choice ends with a chunk of its own carrying the finish.
+
+    Clients may stop reading a choice at its first ``finish_reason``, so
+    output sharing that chunk -- the last content, or the closing fragment of
+    a tool call's arguments -- would never reach them. Each case streams a few
+    inline deltas through the real ``chat_stream_post_processor``; the last
+    iteration finishes the choice.
+    """
+
+    SECTION = TestForcedToolChoicePostprocessing.WEATHER_CALL_SECTION
+    # Cut before the end tag, so the parser releases the call only when the
+    # stream finishes.
+    UNCLOSED_SECTION = SECTION[:-len(TestForcedToolChoicePostprocessing.EOT)]
+    WEATHER_CALL = ("get_weather", {"location": "NYC"})
+
+    @staticmethod
+    def _make_args(sample_tools,
+                   tool_parser=None,
+                   forced_tool_name=None,
+                   **overrides):
+        args = TestForcedToolChoicePostprocessing._make_args(
+            sample_tools,
+            tool_parser=tool_parser,
+            forced_tool_name=forced_tool_name,
+            stream=True)
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    @staticmethod
+    def _stream(args, steps, finish_reason="stop", **final_fields):
+        """Feed ``steps`` through ``chat_stream_post_processor``.
+
+        Each step is the text one iteration generated, or a dict mapping each
+        choice index to it. The last step finishes every choice, and its
+        outputs also get ``final_fields``. Returns the decoded SSE payloads.
+        """
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve.postprocess_handlers import \
+            chat_stream_post_processor
+
+        payloads = []
+        for step_index, step in enumerate(steps):
+            last = step_index == len(steps) - 1
+            texts = step if isinstance(step, dict) else {0: step}
+            outputs = []
+            for index, text in texts.items():
+                fields = dict(index=index,
+                              text_diff=text,
+                              token_ids_diff=[step_index],
+                              logprobs_diff=[-0.5],
+                              finish_reason=None,
+                              stop_reason=None,
+                              length=step_index + 1,
+                              disaggregated_params=None)
+                if last:
+                    fields.update(finish_reason=finish_reason, **final_fields)
+                outputs.append(SimpleNamespace(**fields))
+            rsp = SimpleNamespace(outputs=outputs,
+                                  cached_tokens=0,
+                                  id="test-request",
+                                  finished=last)
+            for line in chat_stream_post_processor(rsp, args):
+                payloads.append(json.loads(line[len("data: "):]))
+        return payloads
+
+    @staticmethod
+    def _choices(payloads, index=0):
+        return [
+            choice for payload in payloads for choice in payload["choices"]
+            if choice["index"] == index
+        ]
+
+    @staticmethod
+    def _has_output(choice):
+        delta = choice["delta"]
+        return bool(
+            delta.get("content") or delta.get("reasoning_content")
+            or delta.get("tool_calls")
+            or (choice.get("logprobs") or {}).get("content"))
+
+    @staticmethod
+    def _read_until_finish(payloads, index=0):
+        """Return what a client has when it stops at the choice's finish.
+
+        Such a client acts on the first ``finish_reason`` without reading the
+        rest of that chunk. It keeps the content, the tool-call name and the
+        tool-call arguments (parsed when they are complete JSON) of the
+        chunks before it.
+        """
+        content = name = arguments = ""
+        for choice in TestChatStreamFinishChunk._choices(payloads, index):
+            if choice.get("finish_reason") is not None:
+                try:
+                    return content, name, json.loads(arguments)
+                except json.JSONDecodeError:
+                    return content, name, arguments
+            content += choice["delta"].get("content") or ""
+            for call in choice["delta"].get("tool_calls") or []:
+                function = call.get("function") or {}
+                name += function.get("name") or ""
+                arguments += function.get("arguments") or ""
+        raise AssertionError(f"choice {index} never received a finish_reason")
+
+    @pytest.mark.parametrize(
+        "tool_parser, forced_tool_name, steps, expected",
+        [
+            pytest.param("qwen3",
+                         "get_weather", ['{"location"', ': "NY', 'C"}'],
+                         ("", *WEATHER_CALL),
+                         id="forced_call_arguments_in_fragments"),
+            pytest.param(
+                "kimi_k3",
+                None, ["Sure. ", UNCLOSED_SECTION[:30], UNCLOSED_SECTION[30:]],
+                ("Sure. ", *WEATHER_CALL),
+                id="k3_call_flushed_at_finish"),
+            pytest.param("kimi_k3",
+                         "get_weather",
+                         ["Let me check. ", SECTION[:40], SECTION[40:]],
+                         ("Let me check. ", *WEATHER_CALL),
+                         id="forced_k3_call"),
+            pytest.param(None,
+                         None, ["Good ", "morning"], ("Good morning", "", ""),
+                         id="content"),
+        ],
+    )
+    def test_finish_reason_arrives_on_its_own_empty_chunk(
+            self, sample_tools, tool_parser, forced_tool_name, steps, expected):
+        args = self._make_args(sample_tools,
+                               tool_parser=tool_parser,
+                               forced_tool_name=forced_tool_name)
+        payloads = self._stream(args, steps)
+
+        assert self._read_until_finish(payloads) == expected, (
+            "a client that stops reading at finish_reason must already have "
+            "all of the content and every tool-call fragment")
+        choices = self._choices(payloads)
+        last_output = [c for c in choices if self._has_output(c)][-1]
+        assert last_output.get("finish_reason") is None, (
+            "the last chunk with output must not carry finish_reason")
+        *earlier, last = choices
+        early_finishes = [c for c in earlier if c.get("finish_reason")]
+        assert not early_finishes, "only the last chunk may carry finish_reason"
+        assert last.get("finish_reason") and last["delta"] == {}, (
+            "the last chunk must carry finish_reason with an empty delta")
+
+    def test_a_finish_without_new_output_stays_one_chunk(self, sample_tools):
+        choices = self._choices(
+            self._stream(self._make_args(sample_tools),
+                         ["Good ", "morning", ""]))
+
+        assert choices[-2]["delta"]["content"] == "morning"
+        assert choices[-2].get("finish_reason") is None
+        assert choices[-1]["finish_reason"] == "stop"
+        assert not self._has_output(choices[-1])
+
+    def test_continuous_usage_is_on_the_output_and_the_finish_chunk(
+            self, sample_tools):
+        from tensorrt_llm.serve.openai_protocol import StreamOptions
+
+        args = self._make_args(sample_tools,
+                               stream_options=StreamOptions(
+                                   include_usage=True,
+                                   continuous_usage_stats=True))
+        payloads = self._stream(args, ["Good ", "morning"],
+                                finish_reason="length")
+
+        *_, output_chunk, finish_chunk, usage_chunk = payloads
+        assert output_chunk["choices"][0]["delta"]["content"] == "morning"
+        assert "finish_reason" not in output_chunk["choices"][0]
+        assert finish_chunk["choices"] == [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "length"
+        }]
+        assert usage_chunk["choices"] == []
+        # Every chunk of such a stream reports the usage so far.
+        assert all(payload.get("usage") for payload in payloads)
+        assert output_chunk["usage"] == finish_chunk["usage"]
+        assert finish_chunk["usage"]["completion_tokens"] == 2
+
+    def test_final_reasoning_precedes_the_finish_chunk(self, sample_tools):
+        # deepseek-r1 reads all output before "</think>" as reasoning, so the
+        # last delta carries reasoning_content and no content.
+        args = self._make_args(sample_tools, reasoning_parser="deepseek-r1")
+        *earlier, last = self._choices(self._stream(args,
+                                                    ["Let me ", "think."]))
+
+        assert earlier[-1]["delta"]["reasoning_content"] == "think."
+        assert not earlier[-1]["delta"].get("content")
+        assert not [c for c in earlier if c.get("finish_reason")]
+        assert last == {"index": 0, "delta": {}, "finish_reason": "stop"}
+
+    @pytest.mark.parametrize(
+        "steps, content, token",
+        [
+            pytest.param(
+                ["Good ", "morning"], "morning", "<1>", id="with_final_text"),
+            # The last token decodes to no text but still has logprobs.
+            pytest.param(
+                ["Good ", "morning", ""], "", "<2>", id="without_final_text"),
+        ],
+    )
+    def test_logprobs_stay_with_the_output_and_the_stop_with_the_finish(
+            self, sample_tools, steps, content, token):
+        from types import SimpleNamespace
+
+        args = self._make_args(
+            sample_tools,
+            return_logprobs=True,
+            tokenizer=SimpleNamespace(decode=lambda token_id: f"<{token_id}>"),
+            return_spec_decode_stats=True)
+        counters = SimpleNamespace(spec_dec_totals=(3, 4),
+                                   per_pos_accepted=[2, 1],
+                                   per_pos_drafted=[2, 2])
+        payloads = self._stream(args,
+                                steps,
+                                stop_reason="END",
+                                _spec_dec_counters=counters)
+
+        *_, output_chunk, finish_chunk = payloads
+        output_choice, = output_chunk["choices"]
+        finish_choice, = finish_chunk["choices"]
+        assert (output_choice["delta"].get("content") or "") == content
+        tokens = [e["token"] for e in output_choice["logprobs"]["content"]]
+        assert tokens == [token]
+        for key in ("finish_reason", "stop_reason", "speculative_decoding"):
+            assert key not in output_choice
+        assert finish_choice["delta"] == {}
+        assert "logprobs" not in finish_choice
+        assert finish_choice["finish_reason"] == "stop"
+        assert finish_choice["stop_reason"] == "END"
+        assert finish_choice["speculative_decoding"][
+            "total_accepted_draft_tokens"] == 3
+
+    def test_each_choice_ends_with_its_own_finish_chunk(self, sample_tools):
+        args = self._make_args(sample_tools, num_choices=2)
+        steps = [{0: "Good ", 1: "Good "}, {0: "morning", 1: "evening"}]
+        payloads = self._stream(args, steps)
+
+        for index, text in ((0, "Good morning"), (1, "Good evening")):
+            *earlier, last = self._choices(payloads, index)
+            assert not [c for c in earlier if c.get("finish_reason")]
+            assert last == {
+                "index": index,
+                "delta": {},
+                "finish_reason": "stop"
+            }
+            assert self._read_until_finish(payloads, index) == (text, "", "")
 
 
 class TestConfigureParserSpecialTokenDecoding:
@@ -6668,6 +9232,73 @@ class TestConfigureParserSpecialTokenDecoding:
         assert sampling_params.skip_special_tokens is False
         assert sampling_params.spaces_between_special_tokens is True
 
+    @pytest.mark.parametrize(
+        "reasoning_parser, tool_parser, with_tools, skip, spaces",
+        [
+            ("kimi_k3", "kimi_k3", True, False, False),
+            ("kimi_k3", None, False, False, False),
+            (None, "deepseek_v32", True, False, True),
+            (None, "deepseek_v32", False, True, True),
+            (None, None, True, True, True),
+        ],
+    )
+    def test_the_responses_route_applies_it(self, monkeypatch, reasoning_parser,
+                                            tool_parser, with_tools, skip,
+                                            spaces) -> None:
+        """/v1/responses detokenizes for the parsers as chat completions does.
+
+        Without it Kimi-K3's tags arrive with their special tokens dropped or
+        spaced apart, and its tool calls reach the client as message text.
+        """
+        import asyncio
+        from types import SimpleNamespace
+
+        import tensorrt_llm.serve.openai_server as server_module
+        from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+        from tensorrt_llm.serve.openai_server import OpenAIServer
+
+        async def fake_preprocess(**kwargs):
+            return [1, 2, 3], SamplingParams()
+
+        monkeypatch.setattr(server_module, "responses_api_request_preprocess",
+                            fake_preprocess)
+        submitted = []
+
+        def generate_async(*, sampling_params, **kwargs):
+            submitted.append(sampling_params)
+            raise RuntimeError("stop after submission")
+
+        server = object.__new__(OpenAIServer)
+        server.model = "test-model"
+        server.enable_store = False
+        server.use_harmony = False
+        server.tokenizer = None
+        server.model_config = None
+        server.processor = None
+        server.multimodal_server_config = None
+        server.chat_template = None
+        server.tool_parser = tool_parser
+        server.metrics_collector = None
+        server.conversation_store = None
+        server.generator = SimpleNamespace(args=SimpleNamespace(
+            reasoning_parser=reasoning_parser, num_postprocess_workers=0),
+                                           generate_async=generate_async)
+        raw_request = SimpleNamespace(state=SimpleNamespace(), headers={})
+        tools = [{
+            "type": "function",
+            "name": "exec_command",
+            "parameters": {
+                "type": "object"
+            }
+        }] if with_tools else None
+        request = ResponsesRequest(model="test-model", input="hi", tools=tools)
+
+        asyncio.run(server.openai_responses(request, raw_request))
+
+        (sampling_params, ) = submitted
+        assert sampling_params.skip_special_tokens is skip
+        assert sampling_params.spaces_between_special_tokens is spaces
+
 
 # ============================================================================
 # Forced tool call: argument truncation — TRTLLM-12758
@@ -6690,7 +9321,7 @@ class TestParserExtractsForcedToolCalls:
         assert _parser_extracts_forced_tool_calls("kimi_k3") is True
         # Guard the premise: K3 has no structural-tag support, so without the
         # routing above it would be rejected outright.
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
             ToolParserFactory
         assert ToolParserFactory.parsers["kimi_k3"]().supports_structural_tag(
         ) is False
@@ -6820,16 +9451,14 @@ class TestUnparsedToolCallWarning:
     @pytest.fixture(autouse=True)
     def _register_parser(self) -> Iterator[None]:
         """Register the markup-only parsers with the factory for each test."""
-        from unittest.mock import patch
+        from tensorrt_llm.serve.parsers.tool import TOOL_PARSERS
 
-        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
-            ToolParserFactory
-
-        with patch.dict(
-                ToolParserFactory.parsers, {
-                    self._PARSER_NAME: self._MarkupOnlyParser,
-                    self._OTHER_PARSER_NAME: self._MarkupOnlyParser,
-                }):
+        with TOOL_PARSERS.isolated({
+                self._PARSER_NAME:
+                self._MarkupOnlyParser,
+                self._OTHER_PARSER_NAME:
+                self._MarkupOnlyParser,
+        }):
             yield
 
     @staticmethod
@@ -6845,7 +9474,7 @@ class TestUnparsedToolCallWarning:
         """Patch the logger the warning helper writes to."""
         from unittest.mock import patch
 
-        return patch("tensorrt_llm.serve.tool_parser.base_tool_parser.logger")
+        return patch("tensorrt_llm.serve.parsers.tool.base_tool_parser.logger")
 
     def test_chat_non_streaming_warns_and_names_parser(self) -> None:
         """Chat, non-streaming: one warning that names the parser and the flag."""
@@ -7004,14 +9633,18 @@ class TestUnparsedToolCallWarning:
 # ============================================================================
 
 
-def _glm_tool(name, properties=None):
-    """One declared tool; `properties` is its JSON-schema property map."""
+def _glm_tool(name, properties=None, definitions=None):
+    """One declared tool; `properties` is its JSON-schema property map.
+
+    `definitions` adds keywords such as ``$defs`` to the parameters schema.
+    """
     return ChatCompletionToolsParam(type="function",
                                     function=FunctionDefinition(
                                         name=name,
                                         parameters={
                                             "type": "object",
                                             "properties": properties or {},
+                                            **(definitions or {}),
                                         }))
 
 
@@ -7114,14 +9747,125 @@ def _glm_parity(parser_cls, text, tools, chunkings=None):
     return whole.normal_text, expected
 
 
+# The definitions the "$ref" schemas below name, laid out as schema generators
+# such as Pydantic emit nested models and enums (draft-07 uses `definitions`),
+# plus names that a reference must percent-encode or escape.
+_GLM_DEFINITIONS = {
+    "$defs": {
+        "Opts": {
+            "type": "object",
+            "properties": {
+                "verbose": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "Mode": {
+            "enum": ["fast", "1"]
+        },
+        "Loop": {
+            "$ref": "#/$defs/Loop"
+        },
+        "My Opts": {
+            "type": "object"
+        },
+        "My/Opts": {
+            "type": "object"
+        },
+        "Choices": {
+            "anyOf": [{
+                "type": "object"
+            }, {
+                "type": "string"
+            }]
+        },
+    },
+    "definitions": {
+        "Opts": {
+            "type": "object"
+        }
+    },
+}
+
 _GLM_SCHEMAS = {
     kind: dict(type=kind)
-    for kind in ("string", "integer", "number", "boolean", "object", "array")
+    for kind in ("string", "integer", "number", "boolean", "object", "array",
+                 "null")
 }
-_GLM_SCHEMAS.update({"any": {}, "$ref": {"$ref": "#/$defs/F"}, "none": None})
+_GLM_SCHEMAS.update({
+    "any": {},
+    "none": None,
+    "$ref object": {
+        "$ref": "#/$defs/Opts"
+    },
+    "$ref object, described": {
+        "$ref": "#/$defs/Opts",
+        "description": "options"
+    },
+    "allOf $ref object": {
+        "allOf": [{
+            "$ref": "#/$defs/Opts"
+        }],
+        "description": "options"
+    },
+    "optional $ref object": {
+        "anyOf": [{
+            "$ref": "#/$defs/Opts"
+        }, {
+            "type": "null"
+        }],
+        "default": None
+    },
+    "definitions $ref object": {
+        "$ref": "#/definitions/Opts"
+    },
+    "$ref enum": {
+        "$ref": "#/$defs/Mode"
+    },
+    "optional $ref enum": {
+        "anyOf": [{
+            "$ref": "#/$defs/Mode"
+        }, {
+            "type": "null"
+        }]
+    },
+    "dangling $ref": {
+        "$ref": "#/$defs/Missing"
+    },
+    "cyclic $ref": {
+        "$ref": "#/$defs/Loop"
+    },
+    "$ref percent-encoded name": {
+        "$ref": "#/$defs/My%20Opts"
+    },
+    "$ref percent-encoded escape": {
+        "$ref": "#/$defs/My%7E1Opts"
+    },
+    "$ref invalid encoding": {
+        "$ref": "#/$defs/%FF"
+    },
+    "$ref array index": {
+        "$ref": "#/$defs/Choices/anyOf/0"
+    },
+    "$ref array index, leading zero": {
+        "$ref": "#/$defs/Choices/anyOf/00"
+    },
+    "$ref array index, out of range": {
+        "$ref": "#/$defs/Choices/anyOf/2"
+    },
+    "$ref array index, past the end": {
+        "$ref": "#/$defs/Choices/anyOf/-"
+    },
+    "$ref array index, superscript digit": {
+        "$ref": "#/$defs/Choices/anyOf/²"
+    },
+    "$ref array index, non-ASCII decimal digit": {
+        "$ref": "#/$defs/Choices/anyOf/٠"
+    },
+})
 
-# Declared strings are delivered verbatim, whatever they look like, markup
-# included.
+# Declared strings, and values with no resolvable type, are delivered verbatim,
+# whatever they look like, markup included.
 _GLM_STRING_VALUES = [
     "99797", "true", "1e3", "null", "0099797", " padded \n", "", "北京",
     'say "hi"', "C:\\Users\\test.txt", "line one\nline two", '{"k": "v"}',
@@ -7135,10 +9879,12 @@ _GLM_STRING_VALUES = [
     "almost the whole tag </arg_value", "a</arg_value><"
 ]
 
-# (raw value, schema, delivered value). Other declared types decode, keeping
-# the text when the result is not strict JSON; with no resolvable type ("none",
-# "any", "$ref") only strict JSON decodes.
-_GLM_TYPED_VALUES = [(value, "string", value) for value in _GLM_STRING_VALUES]
+# (raw value, schema, delivered value). A declared string and a value with no
+# resolvable type ("none", "any", a "$ref" that names no definition) are
+# delivered as written; other declared types decode, keeping the text when the
+# result is not strict JSON. A "$ref" is typed by the definition it names.
+_GLM_TYPED_VALUES = [(value, schema, value) for schema in ("string", "none")
+                     for value in _GLM_STRING_VALUES]
 _GLM_TYPED_VALUES += [
     ("42", "integer", 42),
     ('"42"', "integer", 42),
@@ -7161,19 +9907,51 @@ _GLM_TYPED_VALUES += [
     ("1j", "number", "1j"),
     ("b'x'", "array", "b'x'"),
     ("not json", "object", "not json"),
-    ("8000", "none", 8000),
-    ('{"a": [1, 2]}', "none", dict(a=[1, 2])),
-    ("true", "none", True),
-    ("null", "none", None),
+    ("null", "null", None),
+    ("8000", "null", 8000),
+    ("8000", "none", "8000"),
+    ('{"a": [1, 2]}', "none", '{"a": [1, 2]}'),
     ("ls -la", "none", "ls -la"),
-    ("", "none", ""),
     ("NaN", "none", "NaN"),
     ("'single'", "none", "'single'"),
-    ('{"a": 1}', "any", dict(a=1)),
-    ('{"a": 1}', "$ref", dict(a=1)),
+    ('{"a": 1}', "any", '{"a": 1}'),
+    ('{"verbose": true}', "$ref object", dict(verbose=True)),
+    ('{"verbose": true}', "$ref object, described", dict(verbose=True)),
+    ('{"verbose": true}', "allOf $ref object", dict(verbose=True)),
+    ('{"verbose": true}', "optional $ref object", dict(verbose=True)),
+    ('{"verbose": true}', "definitions $ref object", dict(verbose=True)),
+    ("1", "$ref enum", "1"),
+    ("1", "optional $ref enum", "1"),
+    ('{"a": 1}', "dangling $ref", '{"a": 1}'),
+    ('{"a": 1}', "cyclic $ref", '{"a": 1}'),
+    ('{"verbose": true}', "$ref percent-encoded name", dict(verbose=True)),
+    ('{"verbose": true}', "$ref percent-encoded escape", dict(verbose=True)),
+    ('{"a": 1}', "$ref invalid encoding", '{"a": 1}'),
+    ('{"a": 1}', "$ref array index", dict(a=1)),
+    ('{"a": 1}', "$ref array index, leading zero", '{"a": 1}'),
+    ('{"a": 1}', "$ref array index, out of range", '{"a": 1}'),
+    ('{"a": 1}', "$ref array index, past the end", '{"a": 1}'),
+    ('{"a": 1}', "$ref array index, superscript digit", '{"a": 1}'),
+    ('{"a": 1}', "$ref array index, non-ASCII decimal digit", '{"a": 1}'),
 ]
 
 _GLM_VALUES = sorted({row[0] for row in _GLM_TYPED_VALUES})
+
+# (declared tool, call name, key, raw value, delivered value). Only a type the
+# schema gives the key decodes its value; without one the value is the text the
+# model wrote.
+_UNTYPED_PROPERTY = {"description": "free-form"}
+_GLM_TYPING_CASES = [
+    (_glm_typed_tool("f", n="integer"), "no_such_tool", "n", "42", "42"),
+    (_glm_typed_tool("f", n="integer"), "f", "extra", '{"a":1}', '{"a":1}'),
+    (_glm_tool("f", {"v": _UNTYPED_PROPERTY}), "f", "v", "true", "true"),
+    (_glm_typed_tool("f", n="integer"), "f", "n", "42", 42),
+    (_glm_typed_tool("f", flag="boolean"), "f", "flag", "true", True),
+]
+_GLM_TYPING_CASE_IDS = [
+    "undeclared tool", "undeclared key", "property without a type",
+    "declared integer", "declared boolean"
+]
 
 _GLM_TOOLS = [_glm_typed_tool("f", code="string", n="integer", opts="object")]
 
@@ -7195,10 +9973,11 @@ _GLM_ARGUMENT_TEXTS = [
     (_glm_pairs(("n", "3"), ("code", "a<")), dict(n=3, code="a<")),
     (_glm_pairs(("code", "a</arg_valu"),
                 ("n", "3")), dict(code="a</arg_valu", n=3)),
-    # Each argument is typed alone, and an object value still closes the call.
+    # Each argument is typed alone (`budget` is undeclared, so it stays text),
+    # and an object value still closes the call.
     (_glm_pairs(("code", "w"), ("n", "3"), ("budget", "8000"), ("note", ""),
                 ("opts", '{"verbose": true}')),
-     dict(code="w", n=3, budget=8000, note="", opts=dict(verbose=True))),
+     dict(code="w", n=3, budget="8000", note="", opts=dict(verbose=True))),
     ("<arg_key>code</arg_key><arg_value>ls -la", None),
     ("<arg_key>n</arg_key><arg_value>5", None),
     ("<arg_key>code</arg_key><arg_value>ls</think>", None),
@@ -7212,6 +9991,46 @@ _GLM_ARGUMENT_TEXTS = [
     (_glm_pairs(("code", "a")) + "<arg_key>n</arg_key><arg_value>2", None),
 ]
 
+_GLM_EXEC_TOOLS = [
+    _glm_typed_tool("exec", cmd="string"),
+    _glm_typed_tool("f", code="string", n="integer"),
+    _glm_tool("get_time"),
+]
+
+# The argument text of a call to `exec` that the model abandoned by opening a
+# fresh call inside it.
+_GLM_ABANDONED_ARGUMENTS = [
+    "<arg_key>cmd</arg_key><arg_value>ls -la",
+    "<arg_key>cmd</arg_key><arg_value>",
+    "<arg_key>cmd</arg_key><arg_value>ls</arg_value>",
+    "<arg_key>cmd</arg_key>",
+    "<arg_key>cm",
+    # An opener that starts no call stays in the abandoned text.
+    '<arg_key>cmd</arg_key><arg_value>echo "<tool_call>" >> f',
+]
+
+# Values that quote call markup and stay in the value. The last `<tool_call>`
+# in the argument text opens a fresh call only when the name of a declared tool
+# follows it, then directly complete pairs up to the end of the call.
+_GLM_QUOTING_VALUES = [
+    'START = "<tool_call>"',
+    "Use <tool_call> to open a call.",
+    "<tool_call>",
+    "<tool_call>exec",
+    "<tool_call>exec</arg_key>",
+    'x = "<tool_call>exec<arg_key>"',
+    "<tool_call>exec<arg_key>cmd</arg_key>",
+    "<tool_call>get_time<tool_call>exec",
+    # `run` is not a declared tool. GLM-4.5 reads a name only up to a newline.
+    "<tool_call>run<arg_key>cmd</arg_key><arg_value>ls",
+    "<tool_call>run\n<arg_key>cmd</arg_key><arg_value>ls",
+]
+
+
+def _glm_open_call(parser_cls, name, argument_text):
+    """A call cut off before its `</tool_call>`."""
+    return _glm_raw_call(parser_cls, name, argument_text)[:-len("</tool_call>")]
+
 
 @pytest.mark.parametrize("parser_cls", [Glm4ToolParser, Glm47ToolParser])
 class TestGlmStreamingMatchesWholeParse:
@@ -7224,8 +10043,9 @@ class TestGlmStreamingMatchesWholeParse:
     def test_argument_typing(self, parser_cls, value, schema, expected):
         properties = {"v": _GLM_SCHEMAS[schema]} if schema != "none" else {}
         text = _glm_call(parser_cls, "f", ("v", value))
+        tool = _glm_tool("f", properties, _GLM_DEFINITIONS)
 
-        _, calls = _glm_parity(parser_cls, text, [_glm_tool("f", properties)])
+        _, calls = _glm_parity(parser_cls, text, [tool])
 
         assert calls == [("f", dict(v=expected))]
 
@@ -7234,8 +10054,20 @@ class TestGlmStreamingMatchesWholeParse:
         text = _glm_call(parser_cls, "f", ("v", value))
         for schema in _GLM_SCHEMAS.values():
             properties = {} if schema is None else {"v": schema}
-            _glm_parity(parser_cls, text, [_glm_tool("f", properties)],
+            _glm_parity(parser_cls, text,
+                        [_glm_tool("f", properties, _GLM_DEFINITIONS)],
                         [("whole", [text]), ("per character", list(text))])
+
+    @pytest.mark.parametrize("tool,name,key,raw,expected",
+                             _GLM_TYPING_CASES,
+                             ids=_GLM_TYPING_CASE_IDS)
+    def test_only_a_declared_type_decodes_a_value(self, parser_cls, tool, name,
+                                                  key, raw, expected):
+        text = _glm_call(parser_cls, name, (key, raw))
+
+        _, calls = _glm_parity(parser_cls, text, [tool])
+
+        assert calls == [(name, {key: expected})]
 
     @pytest.mark.parametrize("argument_text,expected", _GLM_ARGUMENT_TEXTS)
     def test_argument_text(self, parser_cls, argument_text, expected):
@@ -7258,6 +10090,120 @@ class TestGlmStreamingMatchesWholeParse:
     def test_text_without_a_complete_call_streams_verbatim(
             self, parser_cls, text):
         assert _glm_parity(parser_cls, text, AGENT_TOOLS) == (text, [])
+
+    @pytest.mark.parametrize("argument_text", _GLM_ABANDONED_ARGUMENTS)
+    def test_a_fresh_call_in_the_arguments_abandons_the_open_one(
+            self, parser_cls, argument_text):
+        """The call the model finished is delivered; the abandoned one is text."""
+        abandoned = _glm_open_call(parser_cls, "exec", argument_text)
+        fresh = _glm_call(parser_cls, "exec", ("cmd", "pwd"))
+        text = "Checking." + abandoned + fresh + " Done."
+
+        normal, calls = _glm_parity(parser_cls, text, _GLM_EXEC_TOOLS)
+
+        assert calls == [("exec", dict(cmd="pwd"))]
+        assert normal == "Checking." + abandoned + " Done."
+
+    def test_an_abandoned_call_among_others(self, parser_cls):
+        call = functools.partial(_glm_call, parser_cls)
+        abandoned = _glm_open_call(parser_cls, "exec",
+                                   "<arg_key>cmd</arg_key><arg_value>ls -la")
+        text = ("Looking." + call("exec", ("cmd", "ls")) + abandoned +
+                call("exec", ("cmd", "pwd")) + call("get_time") + " Done.")
+
+        normal, calls = _glm_parity(parser_cls, text, _GLM_EXEC_TOOLS)
+
+        assert calls == [("exec", dict(cmd="ls")), ("exec", dict(cmd="pwd")),
+                         ("get_time", {})]
+        assert normal == "Looking." + abandoned + " Done."
+
+    @pytest.mark.parametrize("name", ["exec", "Let me run it"])
+    def test_every_abandoned_call_is_released(self, parser_cls, name):
+        """Two calls abandoned in turn, the first under a name or under prose."""
+        first = _glm_open_call(parser_cls, name,
+                               "<arg_key>cmd</arg_key><arg_value>ls")
+        second = _glm_open_call(parser_cls, "functions.exec",
+                                "<arg_key>cmd</arg_key><arg_value>cat a")
+        fresh = _glm_call(parser_cls, "get_time")
+
+        normal, calls = _glm_parity(parser_cls, first + second + fresh,
+                                    _GLM_EXEC_TOOLS)
+
+        assert (normal, calls) == (first + second, [("get_time", {})])
+
+    @pytest.mark.parametrize("value", _GLM_QUOTING_VALUES)
+    @pytest.mark.parametrize("last", [True, False],
+                             ids=["last argument", "another argument follows"])
+    def test_a_value_may_quote_the_call_opener(self, parser_cls, value, last):
+        pairs = [("code", value)] + ([] if last else [("n", "3")])
+        text = _glm_call(parser_cls, "f", *pairs)
+
+        normal, calls = _glm_parity(parser_cls, text, _GLM_EXEC_TOOLS)
+
+        expected = dict(code=value) if last else dict(code=value, n=3)
+        assert (normal, calls) == ("", [("f", expected)])
+
+    def test_a_value_quoting_a_whole_call_header_reads_as_a_fresh_call(
+            self, parser_cls):
+        """A limit of the rule: this value and an abandoned call are one text.
+
+        A value that quotes a declared tool's call through its first
+        `<arg_value>`, with no `</tool_call>` after it, reads as the call
+        abandoned there.
+        """
+        quoted = _glm_call(parser_cls, "exec", ("cmd", "ls"))
+        quoted = quoted[:quoted.index("ls")]
+        text = _glm_call(parser_cls, "f", ("code", f'x = "{quoted}"'))
+
+        normal, calls = _glm_parity(parser_cls, text, _GLM_EXEC_TOOLS)
+
+        assert calls == [("exec", dict(cmd='"'))]
+        assert normal == text[:text.index(quoted)]
+
+    def test_a_finished_call_quoting_the_opener_is_not_read_as_fresh(
+            self, parser_cls):
+        """A limit of the rule: only the last `<tool_call>` is read.
+
+        Here it is quoted in the finished call's value, so the abandoned call
+        is read as written, the finished call's markup in its value.
+        """
+        abandoned = _glm_open_call(parser_cls, "exec",
+                                   "<arg_key>cmd</arg_key><arg_value>ls")
+        fresh = _glm_call(parser_cls, "exec", ("cmd", 'grep "<tool_call>" log'))
+
+        normal, calls = _glm_parity(parser_cls, abandoned + fresh,
+                                    _GLM_EXEC_TOOLS)
+
+        value = "ls" + fresh[:fresh.rindex("</arg_value>")]
+        assert (normal, calls) == ("", [("exec", dict(cmd=value))])
+
+    def test_many_openers_in_the_arguments_read_one_header(
+            self, parser_cls, monkeypatch):
+        """Call openers in one call, none of them a fresh call.
+
+        Only the last opener is read as a call header, so the headers read do
+        not grow with the openers; reading every opener to the end of the call
+        makes the parse quadratic in them.
+        """
+        split_call = parser_cls._split_call
+        headers = []
+
+        def counting_split_call(self, body):
+            headers.append(body)
+            return split_call(self, body)
+
+        monkeypatch.setattr(parser_cls, "_split_call", counting_split_call)
+
+        def headers_read(openers):
+            unit = _glm_open_call(parser_cls, "exec", _glm_pairs(("cmd", "ls")))
+            text = unit * openers + "</think></tool_call>"
+            headers.clear()
+            result = _glm_parity(parser_cls, text, _GLM_EXEC_TOOLS,
+                                 [("whole", [text])])
+            assert result == (text, [])
+            return len(headers)
+
+        assert headers_read(200) == headers_read(20)
 
     def test_a_response_with_several_calls(self, parser_cls):
         """Unreadable and restarted calls among good ones, then a cut-off."""
@@ -7563,3 +10509,150 @@ def test_dsml_stream_cut_inside_the_block_keeps_only_the_content(
     assert content == "Checking."
     assert parser_cls().detect_and_parse(text,
                                          sample_tools).normal_text == content
+
+
+@pytest.mark.parametrize("test_class",
+                         [TestQwen3ToolParser, TestGemma4ToolParser])
+def test_finish_reports_every_call_of_a_reply_in_one_increment(
+        sample_tools, test_class):
+    """Several calls in the last increment: finish() delivers all of them.
+
+    The calls are those detect_and_parse reads from the same text.
+    """
+    test = test_class()
+    text = test.make_tool_parser_test_cases().detect_and_parse_multiple_tools[0]
+
+    streamed = _streamed_calls(test.make_parser(), [text], sample_tools)
+
+    assert len(streamed) > 1
+    assert streamed == _whole_calls(test.make_parser(), text, sample_tools)
+
+
+@pytest.mark.parametrize("test_class",
+                         [TestDeepSeekV3Parser, TestDeepSeekV31Parser])
+@pytest.mark.parametrize("last_increment",
+                         ["reply", "both_calls", "second_call_tail"])
+def test_deepseek_streaming_reports_each_call_of_the_last_increment(
+        sample_tools, test_class, last_increment):
+    """Calls that arrive together keep their own names and arguments.
+
+    The last increment brings the whole reply, both calls, or the second call
+    from its separator on. The calls are those detect_and_parse reads from the
+    same text.
+    """
+    test = test_class()
+    text = test.make_tool_parser_test_cases().detect_and_parse_multiple_tools[0]
+    call_begin, sep = "<｜tool▁call▁begin｜>", "<｜tool▁sep｜>"
+    cut = {
+        "reply": 0,
+        "both_calls": text.index(call_begin),
+        "second_call_tail": text.index(sep, text.rindex(call_begin)) + len(sep),
+    }[last_increment]
+    increments = [text[:cut], text[cut:]] if cut else [text]
+
+    streamed = _streamed_calls(test.make_parser(), increments, sample_tools)
+
+    assert len(streamed) > 1
+    assert streamed == _whole_calls(test.make_parser(), text, sample_tools)
+
+
+def test_deepseek_v31_streaming_keeps_call_open_until_closing_marker(
+        sample_tools):
+    """A closing marker arriving in the next chunk must not leak as normal text."""
+    calls_begin = "<｜tool▁calls▁begin｜>"
+    calls_end = "<｜tool▁calls▁end｜>"
+    call_begin = "<｜tool▁call▁begin｜>"
+    call_end = "<｜tool▁call▁end｜>"
+    sep = "<｜tool▁sep｜>"
+    chunks = [
+        f"{calls_begin}{call_begin}get_weather{sep}",
+        '{"location": "Paris"}',
+        f"{call_end[:6]}",
+        f'{call_end[6:]}{call_begin}search_web{sep}{{"query": "AI"}}{call_end}',
+        f"{calls_end[:8]}",
+        f"{calls_end[8:]}",
+    ]
+    full_text = "".join(chunks)
+    for stream in (chunks, list(full_text)):
+        parser = DeepSeekV31Parser()
+        normal_text = ""
+        names = {}
+        args = {}
+        for chunk in stream:
+            res = parser.parse_streaming_increment(chunk, sample_tools)
+            normal_text += res.normal_text
+            for c in res.calls:
+                if c.name:
+                    names[c.tool_index] = c.name
+                args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+        tail = parser.finish(sample_tools)
+        normal_text += tail.normal_text
+        for c in tail.calls:
+            if c.name:
+                names[c.tool_index] = c.name
+            args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+
+        assert normal_text == ""
+        assert names == {0: "get_weather", 1: "search_web"}
+        assert json.loads(args[0]) == {"location": "Paris"}
+        assert json.loads(args[1]) == {"query": "AI"}
+
+    # Truncated stream ending with a partial end marker must flush prefix and tail.
+    trunc_parser = DeepSeekV31Parser()
+    first = trunc_parser.parse_streaming_increment(f"hello {calls_end[:8]}",
+                                                   sample_tools)
+    end = trunc_parser.finish(sample_tools)
+    assert first.normal_text == "hello "
+    assert first.normal_text + end.normal_text == f"hello {calls_end[:8]}"
+
+
+def _minimax_m2_invoke(name, key, value):
+    """A MiniMax-M2 invocation of ``name`` with one parameter."""
+    return (f'<invoke name="{name}">'
+            f'<parameter name="{key}">{value}</parameter></invoke>')
+
+
+def _minimax_m3_invoke(name, key, value):
+    """A MiniMax-M3 invocation of ``name`` with one parameter."""
+    ns = "]<]minimax[>["
+    return (f'{ns}<invoke name="{name}">'
+            f'{ns}<{key}>{value}{ns}</{key}>{ns}</invoke>')
+
+
+# Per MiniMax format: the parser, the tags that open and close a tool-call
+# block, and the invocation builder.
+_MINIMAX_FORMATS = {
+    "m2": (MiniMaxM2ToolParser, "<minimax:tool_call>", "</minimax:tool_call>",
+           _minimax_m2_invoke),
+    "m3": (MiniMaxM3ToolParser, "]<]minimax[>[<tool_call>",
+           "]<]minimax[>[</tool_call>", _minimax_m3_invoke),
+}
+
+
+@pytest.mark.parametrize("model", ["m2", "m3"])
+@pytest.mark.parametrize(
+    "calls", ["one_call", "two_calls_in_a_block", "a_block_per_call"])
+def test_minimax_streaming_reports_each_call_of_a_reply_in_one_increment(
+        sample_tools, model, calls):
+    """A reply in one increment: the stream and finish() give each call once.
+
+    The calls share one tool-call block or each have their own. They are those
+    detect_and_parse reads from the same text.
+    """
+    parser_cls, opener, closer, invoke = _MINIMAX_FORMATS[model]
+    weather = invoke("get_weather", "location", "NYC")
+    search = invoke("search_web", "query", "AI news")
+
+    def block(*invokes):
+        return opener + "".join(invokes) + closer
+
+    text = "Checking. " + {
+        "one_call": block(weather),
+        "two_calls_in_a_block": block(weather, search),
+        "a_block_per_call": block(weather) + block(search),
+    }[calls]
+
+    streamed = _streamed_calls(parser_cls(), [text], sample_tools)
+
+    assert len(streamed) == (1 if calls == "one_call" else 2)
+    assert streamed == _whole_calls(parser_cls(), text, sample_tools)

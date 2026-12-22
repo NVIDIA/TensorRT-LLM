@@ -15,29 +15,41 @@
 import gc
 import importlib
 import os
+import traceback
 from functools import wraps
 from pathlib import Path
 from queue import Queue
-from typing import Any, List, Optional, Type
+from typing import TYPE_CHECKING, Any, List, Optional, TypeVar
 
 import ray
 import torch
 
 from tensorrt_llm._torch.utils import get_device_uuid
-from tensorrt_llm._torch.virtual_memory import (materialize_with_tag,
+from tensorrt_llm._torch.virtual_memory import (MemoryReleaseAbortedError,
+                                                materialize_with_tag,
                                                 release_with_tag)
 from tensorrt_llm.executor.ray.utils import (_configure_deep_gemm_cache,
                                              control_action_decorator)
 
 from ... import TorchLlmArgs
+from ...llmapi.engine_client.result import GenerationResult
 from ...llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
 from ...llmapi.tokenizer import TokenizerBase
 from ...llmapi.utils import configure_cpu_affinity
+from .._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                 uses_collective_shutdown)
 from ..base_worker import BaseWorker
-from ..postproc_worker import PostprocWorkerConfig
 from ..request import GenerationRequest
-from ..result import GenerationResult
 from ..rpc_worker_mixin import RpcWorkerMixin
+from ..utils import PostprocWorkerConfig
+
+if TYPE_CHECKING:
+    from tensorrt_llm.logger import Logger
+
+# Bound lazily in __init__ because Ray cannot pickle the logger; declared for type checkers.
+logger: "Logger"
+
+_WorkerT = TypeVar("_WorkerT", bound=BaseWorker)
 
 __all__ = [
     "RayGPUWorker",
@@ -55,7 +67,20 @@ def resolve_obj_by_qualname(qualname: str) -> Any:
 @ray.remote
 class RayWorkerWrapper:
 
-    def __init__(self, worker_cls, worker_kwargs, world_size, rank):
+    def __init__(self, worker_cls: type["RayGPUWorker"], worker_kwargs,
+                 world_size, rank):
+        llm_args = worker_kwargs.get("llm_args")
+        launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
+        if llm_args is not None and llm_args.env_overrides:
+            os.environ.update(llm_args.env_overrides)
+        if llm_args is not None and llm_args.backend == "pytorch":
+            queue_overrides = configure_moe_launch_queues(
+                getattr(llm_args, "moe_config", None),
+                llm_args.env_overrides,
+                initial_setting=launch_queues)
+            if queue_overrides is not llm_args.env_overrides:
+                llm_args.env_overrides = queue_overrides
+
         self.master_address = os.environ["MASTER_ADDR"]
         self.world_size = world_size
         self.rank = rank
@@ -99,13 +124,18 @@ class RayWorkerWrapper:
         return self.store.port
 
     def setup_distributed_env_and_worker(self, port: int):
+        # Imported here so that importing the Ray executor in the driver
+        # does not load the torch.distributed communication modules.
+        from tensorrt_llm._torch.distributed.initialization import \
+            init_torch_distributed
+
         if self.rank != 0:
             self.store = self._create_tcp_store(port)
 
-        torch.distributed.init_process_group(backend="cuda:nccl,cpu:gloo",
-                                             store=self.store,
-                                             world_size=self.world_size,
-                                             rank=self.rank)
+        init_torch_distributed(backend="cuda:nccl,cpu:gloo",
+                               store=self.store,
+                               world_size=self.world_size,
+                               rank=self.rank)
         assert torch.distributed.get_world_size(
         ) == self.world_size, "Process group world size must match the expected world size"
         logger.info(
@@ -165,6 +195,9 @@ class RayWorkerWrapper:
             raise AttributeError(
                 f"The RayGPUWorker has no method called '{method_name}'.")
 
+    def wait_for_pending_calls(self) -> None:
+        """Complete after earlier calls on this serial actor have returned."""
+
     def shutdown(self):
         if hasattr(self, 'worker'):
             self.worker.shutdown()
@@ -189,12 +222,13 @@ class RayWorkerWrapper:
         return id_mapping.index(phys_id)
 
     # Methods that a user-supplied WorkerExtension is explicitly allowed
-    # to override on the worker class. These are designated extension
-    # points: their BaseWorker implementations forward to the engine and
-    # the extension's override is expected to win for Ray deployments
-    # (e.g. RL workflows using torch.cuda.profiler directly). When one of
-    # these names collides, the extension's method is copied into the
-    # derived class dict so MRO resolves to it regardless of base order.
+    # to override on the worker class for ``collective_rpc`` workflows
+    # (e.g. RL workflows using torch.cuda.profiler directly). Engine-level
+    # profiling from ``LLM.start_profile`` / ``/start_profile`` routes through
+    # ``start_engine_profile`` / ``stop_engine_profile``, which extensions
+    # cannot override. When one of these names collides, the extension's method
+    # is copied into the derived class dict so MRO resolves to it regardless of
+    # base order.
     _EXTENSION_OVERRIDABLE_METHODS = frozenset({
         "start_profile",
         "stop_profile",
@@ -202,8 +236,8 @@ class RayWorkerWrapper:
 
     @staticmethod
     def _inject_worker_extension(
-            worker_class: Type[BaseWorker],
-            extension_cls_name: Optional[str]) -> Type[BaseWorker]:
+            worker_class: type[_WorkerT],
+            extension_cls_name: Optional[str]) -> type[_WorkerT]:
         """Inject worker extension into the worker class if specified."""
         if not extension_cls_name:
             return worker_class
@@ -299,6 +333,51 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
                         result_wait_queue: Queue | None = None) -> int:
         return self._enqueue_request(request, result_wait_queue)
 
+    def validate_sleep(self, sleep_tags: List[str]) -> None:
+        """Validate configuration before dispatch; page-capacity checks require draining.
+
+        Args:
+            sleep_tags: Runtime memory tags selected for release.
+
+        Raises:
+            AssertionError: The worker does not use TorchLLM.
+            ValueError: Sleep is disabled, a tag is invalid, or configuration is unsupported.
+            RuntimeError: Admission state does not allow a new release.
+            NotImplementedError: An external KV owner has no release lifecycle.
+        """
+        assert isinstance(self.llm_args,
+                          TorchLlmArgs), "sleep() only available for TorchLLM"
+        if self.llm_args.sleep_config is None:
+            raise ValueError(
+                "Sleep feature is not enabled, please set sleep_config in the LLM arguments."
+            )
+        tags = self._prepare_sleep_tags(
+            [ExecutorMemoryType(tag) for tag in sleep_tags])
+        if tags:
+            self._validate_sleep_tags(tags)
+            self._validate_sleep_config(tags)
+
+    def validate_wakeup(self, wakeup_tags: List[str]) -> None:
+        """Check wakeup inputs and state without changing admission or memory.
+
+        Args:
+            wakeup_tags: Runtime memory tags to restore.
+
+        Raises:
+            AssertionError: The worker does not use TorchLLM.
+            ValueError: Sleep is disabled or a tag is invalid.
+            TypeError: The argument cannot be iterated as memory tags.
+            RuntimeError: The worker is not running or parked.
+        """
+        assert isinstance(self.llm_args,
+                          TorchLlmArgs), "wakeup() only available for TorchLLM"
+        if self.llm_args.sleep_config is None:
+            raise ValueError(
+                "Sleep feature is not enabled, please set sleep_config in the LLM arguments."
+            )
+        self._prepare_wakeup_tags(
+            [ExecutorMemoryType(tag) for tag in wakeup_tags])
+
     def sleep(self, sleep_tags: List[str]) -> None:
         assert isinstance(self.llm_args,
                           TorchLlmArgs), "sleep() only available for TorchLLM"
@@ -319,17 +398,23 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         try:
             with self.engine.control_action():
                 torch.cuda.synchronize()
+                self._validate_sleep_config(tags)
+                self._validate_memory_release(tags)
                 mutation_started = True
                 self._invalidate_v1_prefix_cache_for_sleep(tags)
-                release_with_tag(*tags)
+                release_with_tag(*tags, resource=self.engine)
                 torch.cuda.synchronize()
                 gc.collect()
                 torch.cuda.empty_cache()
-        except Exception:
-            if mutation_started:
+        except Exception as error:
+            distributed = self.llm_args.parallel_config.world_size > 1
+            recovered = isinstance(error, MemoryReleaseAbortedError)
+            # Other actors may have committed while this actor was validating.
+            if distributed or (mutation_started and not recovered):
                 self.engine.fail_sleep_wakeup_transition()
             self.engine.abort_sleep_transition()
-            logger.exception("Encountered an error in sleep")
+            logger.error("Encountered an error in sleep:\n"
+                         f"{traceback.format_exc()}")
             raise
         try:
             self.engine.complete_sleep_transition()
@@ -337,7 +422,6 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
             self.engine.fail_sleep_wakeup_transition()
             raise
 
-    @control_action_decorator
     def wakeup(self, wakeup_tags: List[str]):
         assert isinstance(self.llm_args,
                           TorchLlmArgs), "wakeup() only available for TorchLLM"
@@ -351,19 +435,25 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         if not tags:
             return
 
+        self._wakeup(tags)
+
+    @control_action_decorator
+    def _wakeup(self, tags: list[ExecutorMemoryType]) -> None:
+        """Restore parked tags after draining the control barrier."""
         logger.info(f"Wakeup: {tags}")
         self.engine.begin_wakeup_transition(tags)
         mutation_started = False
         try:
             torch.cuda.synchronize()
             mutation_started = True
-            materialize_with_tag(*tags)
+            materialize_with_tag(*tags, resource=self.engine)
             torch.cuda.synchronize()
         except Exception:
             if mutation_started:
                 self.engine.fail_sleep_wakeup_transition()
             self.engine.abort_wakeup_transition()
-            logger.exception("Encountered an error in wakeup")
+            logger.error("Encountered an error in wakeup:\n"
+                         f"{traceback.format_exc()}")
             raise
         try:
             self.engine.complete_wakeup_transition()
@@ -378,8 +468,98 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
 
         if self.doing_shutdown:
             return
-        else:
-            self.doing_shutdown = True
+        if not uses_collective_shutdown(getattr(self, "llm_args", None)):
+            self._shutdown_rank_local()
+            return
+        self.doing_shutdown = True
+        shutdown_succeeded = False
+
+        try:
+            logger.debug(f'Worker {self.rank} shutting down...')
+
+            if hasattr(self, 'shutdown_event'):
+                self.shutdown_event.set()
+
+            shutdown_error = None
+            local_safe = True
+            if getattr(self, '_postproc_pool', None) is not None:
+                try:
+                    self.shutdown_postproc_workers()
+                except BaseException as error:
+                    shutdown_error = error
+                    local_safe = False
+
+            if hasattr(self, 'rpc_server') and self.rpc_server is not None:
+                logger.info(
+                    f"[Rank {self.global_rank}] Shutting down RPC server")
+                try:
+                    self.rpc_server.shutdown()
+                except Exception as e:
+                    # Suppress errors during RPC server shutdown. These can occur
+                    # if the server is already closed or during cleanup.
+                    logger.debug(
+                        f"[Rank {self.global_rank}] Suppressed error during RPC server shutdown: {e}"
+                    )
+                self.rpc_server = None
+
+            if self.engine is not None:
+                engine = self.engine
+                engine_shutdown_completed = bool(
+                    getattr(self, "_engine_shutdown_completed", False))
+                if not engine_shutdown_completed:
+                    try:
+                        engine.shutdown()
+                        self._engine_shutdown_completed = True
+                    except BaseException as error:
+                        if shutdown_error is None:
+                            shutdown_error = error
+                        local_safe = False
+                terminal_cleanup = getattr(engine, "terminal_cleanup", None)
+                if terminal_cleanup is not None:
+                    try:
+                        if getattr(engine, "shutdown_all_ranks", False):
+                            terminal_cleanup(local_safe=local_safe)
+                        elif local_safe:
+                            terminal_cleanup()
+                    except BaseException as error:
+                        if shutdown_error is None:
+                            shutdown_error = error
+
+            if (getattr(getattr(self, "llm_args", None), "backend", None)
+                    == "pytorch" and hasattr(self, "checkpoint_loader")
+                    and self.checkpoint_loader is not None):
+                try:
+                    self.checkpoint_loader.cleanup()
+                except BaseException as error:
+                    if shutdown_error is None:
+                        shutdown_error = error
+                else:
+                    self.checkpoint_loader = None
+
+            # Check if there are any errors from the threads before shutdown.
+            try:
+                self._handle_background_error()
+            except BaseException as error:
+                if shutdown_error is None:
+                    shutdown_error = error
+
+            if shutdown_error is not None:
+                raise shutdown_error
+            self.engine = None
+            self._engine_shutdown_completed = False
+            shutdown_succeeded = True
+            logger.debug(f"Worker {self.rank} shutdown done.")
+        finally:
+            # A failed collective shutdown can be retried only explicitly.
+            self._collective_shutdown_failed = not shutdown_succeeded
+            if not shutdown_succeeded:
+                # Preserve the engine and allow an explicit retry to finish any
+                # model-owned collective teardown that could not complete.
+                self.doing_shutdown = False
+
+    def _shutdown_rank_local(self):
+        """Best-effort teardown for configurations without collective EP resources."""
+        self.doing_shutdown = True
 
         logger.debug(f'Worker {self.rank} shutting down...')
 
@@ -403,6 +583,8 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
 
         if self.engine is not None:
             self.engine.shutdown()
+            if getattr(self.engine, "local_cleanup", None) is not None:
+                self.engine.local_cleanup()
             self.engine = None
 
             if (self.llm_args.backend == "pytorch"

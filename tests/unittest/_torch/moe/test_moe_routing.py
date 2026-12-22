@@ -22,11 +22,12 @@ from tensorrt_llm._torch.moe.fused_moe import (
     RenormalizeNaiveMoeRoutingMethod, SparseMixerMoeRoutingMethod,
     StaticMoeRoutingMethod, create_load_balanced_logits, create_moe)
 from tensorrt_llm._torch.moe.fused_moe import routing as moe_routing
-from tensorrt_llm._torch.moe.fused_moe.routing import \
-    get_cached_perfect_router_logits
+from tensorrt_llm._torch.moe.fused_moe.routing import (
+    RoutingMethodType, get_cached_perfect_router_expert_ids,
+    get_cached_perfect_router_logits)
 from tensorrt_llm._torch.nccl_window_tensor_scope import \
     discard_nccl_window_tensor_outputs
-from tensorrt_llm._utils import mpi_rank
+from tensorrt_llm._utils import get_sm_version, mpi_rank
 from tensorrt_llm.mapping import Mapping
 
 
@@ -636,6 +637,66 @@ def test_perfect_router_get_cached_logits_e2e(routing_name, shape):
     assert torch.equal(logits, logits_2)
 
 
+@pytest.mark.parametrize(
+    "num_experts,top_k,moe_ep_size",
+    [
+        pytest.param(64, 6, 4, id="small"),
+        pytest.param(384, 6, 8, id="dsv4_pro_ep8"),
+    ],
+)
+def test_perfect_router_expert_ids_balanced(num_experts, top_k, moe_ep_size):
+    """ENABLE_PERFECT_ROUTER=expert_ids: balanced ids for any token count.
+
+    Checks, on CPU, for every sender rank and a range of token counts:
+      - every EP rank and every expert receives an equal share of the routes,
+        within one;
+      - a token's routes land on distinct EP ranks and distinct experts;
+      - every call returns a view of the same table, sized to the token bound;
+      - a call above the bound raises instead of growing the table.
+    """
+    device = torch.device("cpu")
+    experts_per_rank = num_experts // moe_ep_size
+    max_num_tokens = 8192
+    moe_routing._PERFECT_ROUTER_EXPERT_IDS_CACHE.clear()
+
+    def get_ids(num_tokens, ep_rank):
+        return get_cached_perfect_router_expert_ids(
+            num_tokens=num_tokens,
+            num_experts=num_experts,
+            experts_per_token=top_k,
+            moe_ep_size=moe_ep_size,
+            ep_rank=ep_rank,
+            max_num_tokens=max_num_tokens,
+            device=device)
+
+    for ep_rank in range(moe_ep_size):
+        table_ptr = None
+        for num_tokens in [1, 3, 7, 100, 1000, max_num_tokens]:
+            ids = get_ids(num_tokens, ep_rank)
+            assert ids.shape == (num_tokens, top_k)
+            assert ids.dtype == torch.int32
+            assert ids.is_contiguous()
+            if table_ptr is None:
+                table_ptr = ids.data_ptr()
+            assert ids.data_ptr() == table_ptr
+
+            rank_counts = torch.bincount(ids.flatten() // experts_per_rank,
+                                         minlength=moe_ep_size)
+            assert rank_counts.max() - rank_counts.min() <= 1
+            expert_counts = torch.bincount(ids.flatten(), minlength=num_experts)
+            assert expert_counts.max() - expert_counts.min() <= 1
+
+            if top_k <= moe_ep_size:
+                ranks = ids // experts_per_rank
+                assert all(len(set(row)) == top_k for row in ranks.tolist())
+            assert all(len(set(row)) == top_k for row in ids.tolist())
+
+        with pytest.raises(ValueError, match="max_num_tokens"):
+            get_ids(max_num_tokens + 1, ep_rank)
+
+    assert len(moe_routing._PERFECT_ROUTER_EXPERT_IDS_CACHE) == moe_ep_size
+
+
 # -----------------------------------------------------------------
 # Unified routing-method builder. Covers every RoutingMethodType in
 # tensorrt_llm._torch.moe.fused_moe.routing:
@@ -1054,6 +1115,83 @@ def test_perfect_router_load_balanced_multi_gpu(parallel_mode, routing_name,
     )
     for r in results:
         assert r is None
+
+
+def _check_minimax2_topk_sort(logits, bias, scale, tile, outs, token_order):
+    """Checks moe_topk_sort's MiniMax2 outputs against a torch reference of the selection and weights, and the
+    tile tables against the selection. `token_order`: rows of one expert must follow token order."""
+    t2e, t2lim, e2p, p2e, total, live, weights = outs
+    rows, num_experts = logits.shape
+    top_k = e2p.shape[1]
+    scores = torch.sigmoid(logits.float())
+    ref_idx = torch.topk(scores + bias.float(), top_k, dim=-1).indices
+    ref_w = scores.gather(1, ref_idx)
+    ref_w = ref_w * scale / (ref_w.sum(dim=-1, keepdim=True) + 1e-20)
+    # MiniMax2 routing returns bf16 weights whatever the bias dtype.
+    assert weights.dtype == torch.bfloat16
+    assert weights.shape == (rows, top_k)
+    w = weights.float()
+
+    e2p = e2p.long()
+    experts = t2e.long()[e2p // tile]
+    order = experts.argsort(dim=-1)
+    ref_order = ref_idx.argsort(dim=-1)
+    assert torch.equal(experts.gather(1, order), ref_idx.gather(1, ref_order))
+    torch.testing.assert_close(w.gather(1, order),
+                               ref_w.gather(1, ref_order),
+                               atol=1e-2,
+                               rtol=1e-2)
+
+    counts = torch.bincount(ref_idx.view(-1), minlength=num_experts)
+    num_tiles = (counts + tile - 1) // tile
+    tile_offset = torch.cumsum(num_tiles, 0) - num_tiles
+    assert int(live.item()) == int(num_tiles.sum().item())
+    assert int(total.item()) == int(live.item()) * tile
+    for e in torch.nonzero(counts).view(-1).tolist():
+        first, n, c = tile_offset[e].item(), num_tiles[e].item(
+        ), counts[e].item()
+        assert t2e[first:first + n].tolist() == [e] * n
+        assert t2lim[first:first + n].tolist() == [
+            min((first + j + 1) * tile, first * tile + c) for j in range(n)
+        ]
+        perm = e2p[experts == e]  # row-major: token order
+        assert sorted(perm.tolist()) == list(
+            range(first * tile, first * tile + c))
+        if token_order:
+            assert perm.tolist() == list(range(first * tile, first * tile + c))
+    assert torch.equal(p2e.long()[e2p.view(-1)],
+                       torch.arange(rows * top_k, device=e2p.device))
+
+
+# 9..32 rows take the single-CTA MiniMax2 routing kernel on SM100 / SM103;
+# 8 and 33 rows keep the routingCustom kernels.
+@pytest.mark.skipif(get_sm_version() not in (100, 103),
+                    reason="single-CTA MiniMax2 routing is SM100 / SM103")
+# `shared`: every row picks the same four experts, so each of them spans two tiles.
+@pytest.mark.parametrize("rows, tile, shared", [(8, 8, False), (9, 8, False),
+                                                (32, 16, False), (33, 8, False),
+                                                (9, 8, True)])
+def test_minimax2_moe_topk_sort(rows, tile, shared):
+    num_experts, top_k, scale = 128, 4, 2.0
+    gen = torch.Generator(device="cuda").manual_seed(rows * 131 + tile)
+    logits = torch.randn(rows,
+                         num_experts,
+                         device="cuda",
+                         dtype=torch.float32,
+                         generator=gen)
+    if shared:
+        logits[:, :top_k] += 20.0
+    bias = 0.05 * torch.randn(
+        num_experts, device="cuda", dtype=torch.float32, generator=gen)
+    outs = torch.ops.trtllm.moe_topk_sort(logits, bias, num_experts, top_k,
+                                          None, None, 0, num_experts, scale,
+                                          tile, int(RoutingMethodType.MiniMax2))
+    _check_minimax2_topk_sort(logits,
+                              bias,
+                              scale,
+                              tile,
+                              outs,
+                              token_order=9 <= rows <= 32)
 
 
 if __name__ == '__main__':

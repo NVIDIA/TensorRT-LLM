@@ -26,6 +26,9 @@ from types import SimpleNamespace
 import pytest
 from openai.types.responses.tool import FunctionTool
 
+from tensorrt_llm.serve.parsers.tool.core_types import ToolCallItem
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import Qwen3CoderToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.responses_utils import (
     ResponsesStreamingEventsHelper,
     _accumulate_tool_call_fragments,
@@ -34,8 +37,6 @@ from tensorrt_llm.serve.responses_utils import (
     _generate_streaming_event,
     _get_chat_completion_function_tools,
 )
-from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 
 pytestmark = pytest.mark.cpu_only
 
@@ -543,6 +544,7 @@ def test_qwen_coder_flushes_text_before_done(suffix, empty_terminal_delta, with_
     assert "".join(event.delta for event in deltas) == text
     assert len(done) == 1 and done[0].text == text
     assert max(events.index(event) for event in deltas) < events.index(done[0])
+    assert isinstance(parsers[0], Qwen3CoderToolParser)
     assert parsers[0]._buf == ""
 
 

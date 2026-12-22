@@ -37,7 +37,7 @@ from typing import Callable, Dict, List, Optional
 
 from tensorrt_llm.logger import logger
 
-# Environment variable to enable line_profiler output path.
+# The optional {pid} in the output path gives each worker its own report.
 LINE_PROFILER_PATH_ENV_VAR = "TLLM_LINE_PROFILER_PATH"
 
 # Environment variable to specify functions to profile (comma-separated).
@@ -152,6 +152,10 @@ _DEFAULT_PROFILE_CONFIG: Dict[str, Dict[Optional[str], List[str]]] = {
             "_handle_canceled_requests",
             "_enqueue_responses",
         ],
+    },
+    f"{_PYEXEC}.scheduled_encoder_executor": {
+        "ScheduledEncoderExecutor": ["_receive", "_run", "_complete", "_publish"],
+        None: ["fit_batch"],
     },
     f"{_PYEXEC}.sampler": {
         "TorchSampler": [
@@ -407,7 +411,8 @@ class HostProfiler:
                      uses DEFAULT_PROFILE_TARGETS.
             use_defaults: Whether to include default profile targets.
         """
-        self.output_path = output_path or os.environ.get(LINE_PROFILER_PATH_ENV_VAR)
+        env_path = os.environ.get(LINE_PROFILER_PATH_ENV_VAR)
+        self.output_path = output_path or (env_path and env_path.replace("{pid}", str(os.getpid())))
         self.targets: List[ProfileTarget] = []
         self._line_profiler = None
         self._enabled = False

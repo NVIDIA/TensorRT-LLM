@@ -13,8 +13,9 @@ launcher in a fresh interpreter, and turns its exit code into an assertion.
 
 Fresh interpreter is required, not tidiness: the launcher owns the deadline
 that kills a wedged collective's process sessions, and it must carry no CUDA
-or torch.distributed state of its own -- a pytest process that has imported
-``tensorrt_llm`` does.
+context or process group of its own -- a pytest process that has imported
+``tensorrt_llm`` does. The only torch.distributed object the launcher holds is
+the ranks' rendezvous store.
 
 Everything here is started **by file path**: the ranks reach the catalog by
 absolute import, so neither half needs a package context. This tree does not
@@ -30,7 +31,7 @@ import sys
 from pathlib import Path
 
 WORLD_SIZE = 4
-"""dep4's world size -- the topology these entries are certified for."""
+"""dep4's world size -- the default topology these entries are certified for (one node)."""
 
 _LAUNCHER_GRACE_S = 300
 """Headroom over the entry's own deadline, so its message wins the race."""
@@ -69,8 +70,7 @@ def _devices(world_size: int) -> str:
 
         devices = [str(i) for i in range(torch.cuda.device_count())]
     assert len(devices) >= world_size, (
-        f"this entry is certified at world size {world_size}; only "
-        f"{len(devices)} device(s) are visible"
+        f"this run is at world size {world_size}; only {len(devices)} device(s) are visible"
     )
     return ",".join(devices[:world_size])
 
@@ -89,9 +89,18 @@ def _load_launcher_constants(launcher: Path):
     return module
 
 
-def run(entry: str, world_size: int = WORLD_SIZE) -> None:
-    """Run ``_<entry>_op_matrix``'s launcher over ``world_size`` devices."""
-    launcher = Path(__file__).resolve().with_name(f"_{entry}_op_matrix.py")
+def run(entry: str, world_size: int = WORLD_SIZE, directory: Path | None = None) -> None:
+    """Run ``_<entry>_op_matrix``'s launcher over ``world_size`` devices of this node (its local ``mpirun``).
+
+    A launcher that takes ``--world-size`` (the stateful entries' ``_lockstep`` launchers) also runs as one of N
+    ranks started by an external launcher, ``--launcher srun --world-size N``: that is how a multi-node receipt is
+    recorded, outside pytest; the others ignore the argument and size themselves from CUDA_VISIBLE_DEVICES.
+
+    The launcher is looked up in ``directory``, by default this file's own: a target-owned collective keeps its
+    launcher beside its own tests.
+    """
+    base = Path(__file__).resolve().parent if directory is None else Path(directory).resolve()
+    launcher = base / f"_{entry}_op_matrix.py"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=_devices(world_size))
 
     # The ranks import tensorrt_llm absolutely, and a source checkout is not
@@ -120,7 +129,7 @@ def run(entry: str, world_size: int = WORLD_SIZE) -> None:
     timeout = constants.DEADLINE_S + getattr(constants, "WEDGE_CAP_S", 0) + _LAUNCHER_GRACE_S
 
     completed = subprocess.run(
-        [sys.executable, str(launcher)],
+        [sys.executable, str(launcher), "--world-size", str(world_size)],
         env=env,
         capture_output=True,
         text=True,

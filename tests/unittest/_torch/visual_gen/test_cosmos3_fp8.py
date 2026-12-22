@@ -287,6 +287,9 @@ def test_topology_follows_quantization(checkpoint_subdir, static_fp8):
         # activation quantization is conditional.
         und_attn = transformer.language_model.layers[0].self_attn
         assert und_attn._maybe_share_qkv_quantize is static_fp8
+
+        # The generation attention projects Q, K and V from the same tokens in both topologies.
+        assert transformer.gen_layers[0].cross_attention.separate_qkv_is_self_attention
     finally:
         del transformer
         gc.collect()
@@ -731,13 +734,24 @@ def _build_distilled_test_models(device):
 
 def _run_distilled_loop(model, device) -> torch.Tensor:
     """The 4-step fixed-sigma SDE denoise loop the distilled checkpoints run."""
-    from diffusers import FlowMatchEulerDiscreteScheduler
+    from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
+        FlowMatchEulerDiscreteScheduler,
+    )
 
-    from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import Cosmos3SamplingPolicy
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.sampling import (
+        Cosmos3SamplingPolicy,
+        SamplingSchedule,
+    )
 
     scheduler = FlowMatchEulerDiscreteScheduler.from_config(_DISTILLED_SCHEDULER_CONFIG)
-    policy = Cosmos3SamplingPolicy.from_scheduler(scheduler)
-    policy.set_timesteps(scheduler, num_inference_steps=len(_DISTILLED_SIGMAS), device=device)
+    assert isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
+    policy = Cosmos3SamplingPolicy.from_scheduler(scheduler, fixed_sigmas=_DISTILLED_SIGMAS)
+    policy.set_timesteps(
+        scheduler,
+        num_inference_steps=len(_DISTILLED_SIGMAS),
+        device=device,
+        schedule=SamplingSchedule(grid="fixed", flow_shift=1.0),
+    )
     step_kwargs = policy.scheduler_step_kwargs(torch.Generator().manual_seed(_SEED_SDE))
 
     assert torch.allclose(
@@ -760,7 +774,7 @@ def _run_distilled_loop(model, device) -> torch.Tensor:
         with torch.inference_mode():
             velocity = model(
                 hidden_states=latents,
-                timestep=raw_timestep / scheduler.config.num_train_timesteps,
+                timestep=raw_timestep / scheduler.config["num_train_timesteps"],
                 raw_timestep=raw_timestep,
                 text_ids=text_ids,
                 text_mask=text_mask,

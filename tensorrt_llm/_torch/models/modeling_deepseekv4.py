@@ -29,9 +29,11 @@
 # --------------------------------------------------
 
 import copy
+import inspect
 import math
 import os
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -47,8 +49,9 @@ from transformers import PretrainedConfig
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 from tensorrt_llm._ipc_utils import can_access_peer
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f, is_sm_120f
 from tensorrt_llm.functional import PositionEmbeddingType, RotaryScalingType
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -56,6 +59,10 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.backends.sparse.deepseek_v4 import DeepseekV4TrtllmAttentionMetadata
 from ..attention.mla import MLA
+from ..custom_ops import router_logit_partials as router_partials
+from ..custom_ops.router_logit_partials import RouterLogitPartials
+from ..custom_ops.torch_custom_ops import router_gemm_autotuned
+from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ..distributed import (
     AllReduce,
     AllReduceFusionOp,
@@ -72,23 +79,34 @@ from ..modules.engram import Engram, EngramConfig, EngramHashProvider
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import Linear, TensorParallelMode, WeightsLoadingConfig
 from ..modules.mhc.hyper_connection import HCHead, HCState, mHC
-from ..modules.multi_stream_utils import maybe_execute_in_parallel
+from ..modules.multi_stream_utils import (
+    do_multi_stream,
+    forks_now,
+    maybe_execute_in_parallel,
+    maybe_execute_in_parallel_and_combine,
+)
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import (
     DEFAULT_MOE_ACTIVATION,
     DeepSeekV4MoeRoutingMethod,
+    MoE,
     MoEWeightLoadingMode,
     SwigluActivation,
+    VanillaMoE,
     create_moe,
     is_moe_weight_owner,
 )
+from ..moe.fused_moe.mega_moe import MegaMoECuteDsl
+from ..moe.fused_moe.moe_scheduler import FusedCommMoEScheduler, MoEForwardHooks
 from ..peft.lora.layer import LoraLayer
+from ..pyexecutor.runtime_hooks import RuntimeHooks
 from ..speculative import SpecMetadata, get_num_extra_kv_tokens
 from ..utils import (
     AuxStreamType,
     EventType,
     Fp4QuantizedTensor,
     create_lm_head_tp_mapping,
+    decode_stream_priority,
     replace_parameter_and_save_metadata,
 )
 from .modeling_speculative import SpecDecOneEngineForCausalLM
@@ -424,8 +442,42 @@ def _copy_deepseek_v4_fused_a_weight_scale(
     module.weight_scale.data.copy_(fused_a_scale)
 
 
+_ROUTED_MOE_WEIGHT_SCALE_ALGOS = frozenset(
+    algo
+    for algo in (
+        getattr(QuantAlgo, "W4A16_MXFP4", None),
+        getattr(QuantAlgo, "W4A8_MXFP4_MXFP8", None),
+        getattr(QuantAlgo, "W4A8_MXFP4_FP8", None),
+        getattr(QuantAlgo, "NVFP4_PLUS", None),
+        getattr(QuantAlgo, "NVFP4", None),
+    )
+    if algo is not None
+)
+
+
+def _routed_moe_scale_names_from_model_config(
+    model_config: Any, num_hidden_layers: int, num_mtp_layers: int = 1
+) -> Dict[int, str]:
+    """Build per-layer routed-MoE scale suffixes from ``model_config``."""
+    qdict = getattr(model_config, "quant_config_dict", None) or {}
+    default_qc = getattr(model_config, "quant_config", None)
+    result: Dict[int, str] = {}
+    for layer_idx in range(num_hidden_layers + max(1, num_mtp_layers)):
+        qc = qdict.get(f"model.layers.{layer_idx}.mlp.experts", default_qc)
+        algo = getattr(qc, "quant_algo", None)
+        if algo is not None:
+            result[layer_idx] = (
+                "weight_scale" if algo in _ROUTED_MOE_WEIGHT_SCALE_ALGOS else "weight_scale_inv"
+            )
+    return result
+
+
 def _remap_deepseek_v4_checkpoint_keys(
-    weights: Dict, num_hidden_layers: int, kv_lora_rank: int = 448
+    weights: Dict,
+    num_hidden_layers: int,
+    kv_lora_rank: int = 448,
+    *,
+    routed_moe_scale_names: Optional[Dict[int, str]] = None,
 ) -> Dict:
     """Convert DeepSeek-V4 checkpoint keys to model named-parameter keys.
 
@@ -443,9 +495,11 @@ def _remap_deepseek_v4_checkpoint_keys(
       * ``self_attn.indexer.wk.weight`` and ``self_attn.indexer.k_norm.{weight,bias}``
         are zero-filled — V4 indexer's k path is served by the compressor, so
         the base ``Indexer.wk`` / ``k_norm`` are unused at forward time.
-      * Routed experts can use either FP8 block scales or the packed MXFP4
-        layout. The first routed expert weight determines the scale suffix used
-        for all routed expert tensors in the shard.
+      * Routed experts can use either FP8 block scales or packed MXFP4/NVFP4
+        layouts. When ``routed_moe_scale_names`` is supplied by the loader, each
+        layer uses its configured suffix (supporting MTP-only and scale-only
+        partial buckets); otherwise the first expert weight under ``layers.``
+        (or ``mtp.`` for MTP keys) selects the suffix.
       * ``self_attn.o_a_proj`` is loaded by the DeepSeek-V4 loader because it
         is a direct MLA parameter, not a child Linear module.
       * ``mtp.0.head.weight`` is dropped — DeepSeekV4MTP reuses the main
@@ -453,9 +507,17 @@ def _remap_deepseek_v4_checkpoint_keys(
         carries it but matches the main head, so we let the main head win.
     """
     mtp_layer_prefix = f"model.layers.{num_hidden_layers}"
-    routed_moe_scale_name = _get_deepseek_v4_routed_moe_scale_name(weights, "layers.")
+    body_fallback_scale = _get_deepseek_v4_routed_moe_scale_name(weights, "layers.")
+    mtp_fallback_scale = _get_deepseek_v4_routed_moe_scale_name(weights, "mtp.")
+    if mtp_fallback_scale == "weight_scale_inv" and body_fallback_scale == "weight_scale":
+        mtp_fallback_scale = body_fallback_scale
 
-    def _rename_layer_subkey(rest: str) -> Optional[str]:
+    def _scale_name_for_layer(layer_idx: int, *, is_mtp: bool = False) -> str:
+        if routed_moe_scale_names and layer_idx in routed_moe_scale_names:
+            return routed_moe_scale_names[layer_idx]
+        return mtp_fallback_scale if is_mtp else body_fallback_scale
+
+    def _rename_layer_subkey(rest: str, scale_name: str) -> Optional[str]:
         # rest examples: "attn_norm.weight", "ffn_norm.weight",
         # "hc_attn_fn", "attn.wkv.weight", "ffn.experts.0.w1.weight"
         if rest == "attn_norm.weight":
@@ -471,7 +533,7 @@ def _remap_deepseek_v4_checkpoint_keys(
         if rest.startswith("attn."):
             return f"self_attn.{_rename_deepseek_v4_attn_subkey(rest[len('attn.') :])}"
         if rest.startswith("ffn."):
-            new_sub = _rename_deepseek_v4_ffn_subkey(rest[len("ffn.") :], routed_moe_scale_name)
+            new_sub = _rename_deepseek_v4_ffn_subkey(rest[len("ffn.") :], scale_name)
             return f"mlp.{new_sub}"
         return rest
 
@@ -488,7 +550,7 @@ def _remap_deepseek_v4_checkpoint_keys(
         bucket = model_key.rsplit(f".{part}.", 1)[0]
         compressor_split.setdefault(bucket, {})[part] = tensor
 
-    def _emit_or_collect(model_key: str, tensor: torch.Tensor):
+    def _emit_or_collect(model_key: str, tensor: torch.Tensor, scale_name: str):
         """Route a (model_key, tensor) pair and collect compressor fusions."""
         if ".compressor." in model_key and (
             model_key.endswith(".wkv.weight") or model_key.endswith(".wgate.weight")
@@ -496,7 +558,7 @@ def _remap_deepseek_v4_checkpoint_keys(
             part = "wkv" if model_key.endswith(".wkv.weight") else "wgate"
             _record_compressor_part(model_key, part, tensor)
             return
-        tensor = _maybe_view_deepseek_v4_routed_moe_tensor(model_key, tensor, routed_moe_scale_name)
+        tensor = _maybe_view_deepseek_v4_routed_moe_tensor(model_key, tensor, scale_name)
         out[model_key] = tensor
         # Hopper's W4A16 MXFP4 loader consumes the legacy suffix, while the
         # Blackwell loaders consume the canonical suffix. Both keys reference
@@ -557,10 +619,11 @@ def _remap_deepseek_v4_checkpoint_keys(
                     break
             else:
                 # General per-layer transform reused for the MTP layer.
-                new_rest = _rename_layer_subkey(rest)
+                mtp_scale_name = _scale_name_for_layer(num_hidden_layers, is_mtp=True)
+                new_rest = _rename_layer_subkey(rest, mtp_scale_name)
                 if new_rest is None:
                     continue
-                _emit_or_collect(f"{mtp_layer_prefix}.{new_rest}", v)
+                _emit_or_collect(f"{mtp_layer_prefix}.{new_rest}", v, mtp_scale_name)
             continue
 
         # layers.<i>.* — route to model.layers.<i>.*
@@ -569,10 +632,11 @@ def _remap_deepseek_v4_checkpoint_keys(
             if len(parts) < 3:
                 continue
             layer_idx, rest = parts[1], parts[2]
-            new_rest = _rename_layer_subkey(rest)
+            layer_scale_name = _scale_name_for_layer(int(layer_idx))
+            new_rest = _rename_layer_subkey(rest, layer_scale_name)
             if new_rest is None:
                 continue
-            _emit_or_collect(f"model.layers.{layer_idx}.{new_rest}", v)
+            _emit_or_collect(f"model.layers.{layer_idx}.{new_rest}", v, layer_scale_name)
             continue
 
         # Anything else: pass through. This catches future top-level keys
@@ -605,6 +669,47 @@ def _remap_deepseek_v4_checkpoint_keys(
     return out
 
 
+def _has_raw_deepseek_v4_keys(weights: Dict) -> bool:
+    """Return True if ``weights`` contains un-remapped DS-V4/V4.1 checkpoint keys."""
+    return any(
+        k in ("embed.weight", "head.weight", "norm.weight")
+        or k.startswith(("layers.", "mtp.", "hc_head_"))
+        for k in weights
+    )
+
+
+def _is_forced_full_moe_method(module: nn.Module) -> bool:
+    """Return True for MXFP4 MoE methods that copy in place on whole-layer loads."""
+    quant_method = getattr(module, "quant_method", None) or getattr(
+        getattr(module, "backend", None), "quant_method", None
+    )
+    if quant_method is None:
+        return False
+    from ..moe.fused_moe.quantization import MXFP4WeightFusedMoEMethod, WFP4A16FusedMoEMethod
+
+    return isinstance(quant_method, (MXFP4WeightFusedMoEMethod, WFP4A16FusedMoEMethod))
+
+
+def _call_child_load_weights(
+    module: nn.Module, weight_groups: List[Dict], *, allow_partial_loading: bool = False
+) -> None:
+    """Forward ``allow_partial_loading`` to child loaders that support it.
+
+    MXFP4 MoE backends (``MXFP4WeightFusedMoEMethod`` / ``WFP4A16FusedMoEMethod``)
+    do not implement partial expert subsets; local expert weights are staged
+    across partial buckets by ``_stage_forced_full_moe_weights`` and loaded via
+    their in-place full-layer path once complete.
+    """
+    if (
+        allow_partial_loading
+        and "allow_partial_loading" in inspect.getfullargspec(module.load_weights).args
+        and not _is_forced_full_moe_method(module)
+    ):
+        module.load_weights(weights=weight_groups, allow_partial_loading=True)
+        return
+    module.load_weights(weights=weight_groups)
+
+
 class DeepseekV4WeightLoader:
     # Subclass hook: rewrites raw checkpoint keys to the model's parameter names.
     # V4.1 renames a different set of modules and has to dequantize its block-32
@@ -617,49 +722,165 @@ class DeepseekV4WeightLoader:
         self.model_config = model.model_config
         self.is_draft_model = is_draft_model
 
-    def load_weights(self, weights: Dict, skip_modules: List[str] = []):
+    def _build_routed_moe_scale_names(self) -> Dict[int, str]:
+        return _routed_moe_scale_names_from_model_config(
+            self.model_config,
+            num_hidden_layers=int(getattr(self.config, "num_hidden_layers", 0)),
+            num_mtp_layers=int(getattr(self.config, "num_nextn_predict_layers", 1) or 1),
+        )
+
+    def _stage_forced_full_moe_weights(
+        self, stage_key: str, module: nn.Module, module_weights: Dict
+    ) -> Optional[Dict]:
+        """Stage local MXFP4 MoE weights across partial buckets until a full layer is ready.
+
+        Non-local experts are discarded before staging. Once every expected
+        weight and scale for ``initial_local_expert_ids`` has arrived, returns
+        the complete local-expert dict and clears the staged entry.
+        """
+        from ..moe.fused_moe.quantization import (
+            W4A8MXFP4FP8CutlassFusedMoEMethod,
+            W4A8MXFP4FP8TRTLLMGenFusedMoEMethod,
+            WFP4A16FusedMoEMethod,
+        )
+
+        local_ids = getattr(module, "initial_local_expert_ids", None)
+        if local_ids is None:
+            local_ids = getattr(getattr(module, "backend", None), "initial_local_expert_ids", ())
+        needed_ids = set(local_ids)
+        if not needed_ids:
+            return module_weights
+        quant_method = getattr(module, "quant_method", None) or getattr(
+            getattr(module, "backend", None), "quant_method", None
+        )
+        load_balancer = getattr(module, "layer_load_balancer", None)
+        if (
+            load_balancer is not None
+            and hasattr(quant_method, "need_load_shared_weights")
+            and quant_method.need_load_shared_weights(module)
+        ):
+            needed_ids.update(load_balancer.get_load_expert_ids())
+        scale_suffix = (
+            "weight_scale_inv"
+            if isinstance(quant_method, WFP4A16FusedMoEMethod)
+            else "weight_scale"
+        )
+        unused_scale_suffix = (
+            "weight_scale" if scale_suffix == "weight_scale_inv" else "weight_scale_inv"
+        )
+        needs_all_input_scales = isinstance(
+            quant_method,
+            (W4A8MXFP4FP8CutlassFusedMoEMethod, W4A8MXFP4FP8TRTLLMGenFusedMoEMethod),
+        )
+        num_experts = int(
+            getattr(module, "num_experts", 0)
+            or getattr(getattr(module, "backend", None), "num_experts", 0)
+            or 0
+        )
+        local_weights = {}
+        for k, v in module_weights.items():
+            head = k.split(".", 1)[0]
+            if not head.isdigit():
+                continue
+            eid = int(head)
+            if eid in needed_ids and not k.endswith(f".{unused_scale_suffix}"):
+                local_weights[k] = v
+            elif needs_all_input_scales and k.endswith(".input_scale") and 0 <= eid < num_experts:
+                local_weights[k] = v
+        if not local_weights:
+            return None
+        expected = [
+            f"{eid}.{proj}.{kind}"
+            for eid in sorted(needed_ids)
+            for proj in ("w1", "w2", "w3")
+            for kind in ("weight", scale_suffix)
+        ]
+        if needs_all_input_scales and num_experts > 0:
+            expected.extend(
+                f"{eid}.{proj}.input_scale"
+                for eid in range(num_experts)
+                for proj in ("w1", "w2", "w3")
+            )
+        moe_staging = self.model.__dict__.setdefault("_v4_partial_moe_staging", {})
+        if stage_key not in moe_staging and all(k in local_weights for k in expected):
+            return local_weights
+        bucket = moe_staging.setdefault(stage_key, {})
+        for k, v in local_weights.items():
+            t = v if isinstance(v, torch.Tensor) else v[:]
+            bucket[k] = t.detach().to(device="cpu", copy=True)
+        if all(k in bucket for k in expected):
+            return moe_staging.pop(stage_key)
+        return None
+
+    def load_weights(
+        self,
+        weights: Dict,
+        skip_modules: List[str] = [],
+        allow_partial_loading: bool = False,
+    ) -> None:
+        """Load checkpoint weights into ``self.model``.
+
+        Args:
+            weights: Mapping of raw or HF-style checkpoint keys to tensors or slices.
+            skip_modules: Substring patterns for module paths to skip.
+            allow_partial_loading: If True, accept an incomplete bucket of weights for
+                incremental refit; absent modules are skipped and split MXFP4 MoE
+                local-expert weights are staged on CPU until each layer is complete.
+        """
         # Opt-in WAR (TRTLLM_PINNED_WEIGHT_STAGING=1) for drivers where
         # pageable H2D copies stall during weight loading; staging buffers
         # are freed on scope exit. See pinned_weight_staging.py.
         from tensorrt_llm._torch import pinned_weight_staging
 
         with pinned_weight_staging.staging_scope():
-            return self._load_weights_impl(weights, skip_modules=skip_modules)
+            return self._load_weights_impl(
+                weights, skip_modules=skip_modules, allow_partial_loading=allow_partial_loading
+            )
 
-    def _load_weights_impl(self, weights: Dict, skip_modules: List[str] = []):
+    def _load_weights_impl(
+        self,
+        weights: Dict,
+        skip_modules: List[str] = [],
+        allow_partial_loading: bool = False,
+    ) -> None:
         # If the checkpoint uses raw DS-V4 keys (layers.X.attn.wkv.weight,
-        # mtp.0.*, embed.weight, head.weight), rewrite them to the model's
-        # named-parameter keys before iterating modules. The detection is by
-        # presence of any top-level "layers." key; HF-style checkpoints use
-        # "model.layers." and skip this branch.
-        if any(k == "embed.weight" or k.startswith("layers.") for k in weights):
-            remapped_weights = self.remap_checkpoint_keys(
-                weights,
-                num_hidden_layers=self.config.num_hidden_layers,
-                kv_lora_rank=self.config.kv_lora_rank,
-            )
+        # mtp.0.*, embed.weight, head.weight, norm.weight, hc_head_*), rewrite
+        # them to the model's named-parameter keys before iterating modules;
+        # HF-style checkpoints use "model.*" / "lm_head.*" and skip this branch.
+        if _has_raw_deepseek_v4_keys(weights):
+            remap_kwargs: Dict[str, Any] = {
+                "num_hidden_layers": self.config.num_hidden_layers,
+                "kv_lora_rank": self.config.kv_lora_rank,
+            }
+            if (
+                "routed_moe_scale_names"
+                in inspect.getfullargspec(self.remap_checkpoint_keys).kwonlyargs
+            ):
+                remap_kwargs["routed_moe_scale_names"] = self._build_routed_moe_scale_names()
+            remapped_weights = self.remap_checkpoint_keys(weights, **remap_kwargs)
             weights = ConsumableWeightsDict.take_ownership(weights, remapped_weights)
-            # Synthesize defaults (with correct shape pulled from the model)
-            # for parameters the model has but the V4 checkpoint omits. We do
-            # this in one place vs scattering zero-fills through the per-
-            # module branches so the missing-key contract is auditable here.
-            #   indexer.k_norm.weight     → ones
-            #   indexer.k_norm.bias       → zeros
-            #   indexer.wk.weight         → zeros (V4 indexer's k path is
-            #                                served by compressor; wk unused)
-            _ones_suffixes = ("self_attn.indexer.k_norm.weight",)
-            _zeros_suffixes = (
-                "self_attn.indexer.k_norm.bias",
-                "self_attn.indexer.wk.weight",
-            )
-            model_params = dict(self.model.named_parameters())
-            for pname, p in model_params.items():
-                if pname in weights:
-                    continue
-                if any(pname.endswith(s) for s in _ones_suffixes):
-                    weights[pname] = torch.ones_like(p, device="cpu")
-                elif any(pname.endswith(s) for s in _zeros_suffixes):
-                    weights[pname] = torch.zeros_like(p, device="cpu")
+            if not allow_partial_loading:
+                # Synthesize defaults (with correct shape pulled from the model)
+                # for parameters the model has but the V4 checkpoint omits. We do
+                # this in one place vs scattering zero-fills through the per-
+                # module branches so the missing-key contract is auditable here.
+                #   indexer.k_norm.weight     → ones
+                #   indexer.k_norm.bias       → zeros
+                #   indexer.wk.weight         → zeros (V4 indexer's k path is
+                #                                served by compressor; wk unused)
+                _ones_suffixes = ("self_attn.indexer.k_norm.weight",)
+                _zeros_suffixes = (
+                    "self_attn.indexer.k_norm.bias",
+                    "self_attn.indexer.wk.weight",
+                )
+                model_params = dict(self.model.named_parameters())
+                for pname, p in model_params.items():
+                    if pname in weights:
+                        continue
+                    if any(pname.endswith(s) for s in _ones_suffixes):
+                        weights[pname] = torch.ones_like(p, device="cpu")
+                    elif any(pname.endswith(s) for s in _zeros_suffixes):
+                        weights[pname] = torch.zeros_like(p, device="cpu")
 
         def requantize_weight_with_new_scale(
             weight, weight_scale, old_scale_2, new_scale_2, device
@@ -924,15 +1145,20 @@ class DeepseekV4WeightLoader:
             else:
                 return False
             keys = {a: f"{stem}_{a}" for a in ("fn", "base", "scale")}
-            if not all(k in weights for k in keys.values()):
+            present = {attr: key for attr, key in keys.items() if key in weights}
+            if not present or (not allow_partial_loading and len(present) != len(keys)):
                 return False
-            for attr, key in keys.items():
+            for attr, key in present.items():
                 getattr(module, attr).data.copy_(weights[key][:])
             return True
+
+        sink_loaded_attns: set[int] = set()
+        sink_candidate_attns: list[tuple[str, nn.Module]] = []
 
         for name, module in tqdm(all_named_modules.items(), desc="Loading weights"):
             if name.startswith("draft_model"):
                 continue
+            orig_name = name
             if name.endswith("experts.backend"):
                 # Bound the resident file cache at one MoE layer instead of
                 # allowing it to accumulate for the entire checkpoint.
@@ -948,17 +1174,6 @@ class DeepseekV4WeightLoader:
                 pageout_previous_moe_layer()
             names = name.split(".")
             parent_module_name = ".".join(names[:-1])
-
-            if names[-1] == "mqa":
-                parent_attn_name = ".".join(names[:-1])
-                attn_sink_key = f"{parent_attn_name}.attn_sink"
-                if attn_sink_key in weights:
-                    sink_full = weights[attn_sink_key][:]
-                    if not self.model_config.mapping.enable_attention_dp:
-                        sink_full = split(sink_full, tp_size, tp_rank)
-                    sink_full = sink_full.to(torch.float32).cuda()
-                    module.attn_sink = nn.Parameter(sink_full, requires_grad=False)
-                continue
 
             if len(module._parameters) <= 0:
                 continue
@@ -976,6 +1191,8 @@ class DeepseekV4WeightLoader:
                     name = ".".join(names)
                 mark_consumed = can_mark_consumed and not is_shared_mtp_layer
                 if names[-1] == "kv_b_proj":
+                    if allow_partial_loading and f"{name}.weight" not in weights:
+                        continue
                     # TODO: remove weight_dequant after enabling fp8_bmm
                     dequant_kv_b_proj = (
                         self.model_config.quant_config.is_module_excluded_from_quantization(
@@ -1037,14 +1254,60 @@ class DeepseekV4WeightLoader:
                     if mark_consumed:
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
-                    nvfp4_fused_a = (
-                        self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
-                        and weights[f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"].dtype
-                        == fp4_utils.float4_e2m1x2
-                        and weights[f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype
-                        == fp4_utils.float4_e2m1x2
+                    parent_prefix = ".".join(names[:-1])
+                    kv_a_w_key = f"{parent_prefix}.kv_a_proj_with_mqa.weight"
+                    q_a_w_key = f"{parent_prefix}.q_a_proj.weight"
+                    kv_a_s_key = f"{parent_prefix}.kv_a_proj_with_mqa.weight_scale_inv"
+                    q_a_s_key = f"{parent_prefix}.q_a_proj.weight_scale_inv"
+                    nvfp4_keys = (
+                        f"{parent_prefix}.kv_a_proj_with_mqa.input_scale",
+                        f"{parent_prefix}.kv_a_proj_with_mqa.weight_scale",
+                        f"{parent_prefix}.kv_a_proj_with_mqa.weight_scale_2",
+                        *(
+                            ()
+                            if is_lite
+                            else (
+                                f"{parent_prefix}.q_a_proj.input_scale",
+                                f"{parent_prefix}.q_a_proj.weight_scale",
+                                f"{parent_prefix}.q_a_proj.weight_scale_2",
+                            )
+                        ),
                     )
+                    if allow_partial_loading:
+                        any_present = any(
+                            k in weights
+                            for k in (
+                                kv_a_w_key,
+                                kv_a_s_key,
+                                *(() if is_lite else (q_a_w_key, q_a_s_key)),
+                                *nvfp4_keys,
+                            )
+                        )
+                        if not any_present:
+                            continue
+                    nvfp4_fused_a = (
+                        getattr(module, "has_nvfp4", False)
+                        if allow_partial_loading
+                        else (
+                            self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
+                            and weights[kv_a_w_key].dtype == fp4_utils.float4_e2m1x2
+                            and weights[q_a_w_key].dtype == fp4_utils.float4_e2m1x2
+                        )
+                    )
+                    q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
+                        if allow_partial_loading:
+                            req_nvfp4 = (
+                                kv_a_w_key,
+                                *(() if is_lite else (q_a_w_key,)),
+                                *nvfp4_keys,
+                            )
+                            missing_nvfp4 = [k for k in req_nvfp4 if k not in weights]
+                            if missing_nvfp4:
+                                raise ValueError(
+                                    f"DeepSeek-V4 NVFP4 partial load for {name!r} requires the "
+                                    f"complete fused q_a/kv_a group; missing {missing_nvfp4}"
+                                )
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
                             f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.input_scale"
@@ -1084,12 +1347,10 @@ class DeepseekV4WeightLoader:
                         module.scalar_alpha = alpha.item()
 
                         ########### weights
-                        kv_a_proj_with_mqa = weights[
-                            f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"
-                        ][:]
+                        kv_a_proj_with_mqa = weights[kv_a_w_key][:]
 
                         if not is_lite:
-                            q_a_proj = weights[f"{'.'.join(names[:-1])}.q_a_proj.weight"][:]
+                            q_a_proj = weights[q_a_w_key][:]
 
                         ########### weight_scale
                         kv_a_proj_with_mqa_scale = weights[
@@ -1148,30 +1409,62 @@ class DeepseekV4WeightLoader:
                         # For DeepseekV32: kv_a_proj_with_mqa is oversized
                         # to include indexer k weights, which is filled in post_load_weights.
                         _copy_deepseek_v4_fused_a_weight_scale(module, fused_a, fused_a_scale)
+                        module._weights_transformed = False
+                        module._output_slice_cache = None
+                    elif allow_partial_loading:
+                        q_offset = 0 if is_lite else int(self.config.q_lora_rank)
+                        if not is_lite and q_a_w_key in weights:
+                            q_w = weights[q_a_w_key][:]
+                            module.weight.data[: q_w.shape[0]].copy_(q_w)
+                        if kv_a_w_key in weights:
+                            kv_w = weights[kv_a_w_key][:]
+                            module.weight.data[q_offset : q_offset + kv_w.shape[0]].copy_(kv_w)
+                        if (not is_lite and q_a_s_key in weights) or kv_a_s_key in weights:
+                            assert q_offset % 128 == 0, (
+                                f"q_lora_rank ({q_offset}) must be divisible by 128 for partial "
+                                "FP8 scale reload"
+                            )
+                            q_s_offset = q_offset // 128
+                            if not is_lite and q_a_s_key in weights:
+                                q_s = weights[q_a_s_key][:]
+                                module.weight_scale.data[: q_s.shape[0]].copy_(q_s)
+                            if kv_a_s_key in weights:
+                                kv_s = weights[kv_a_s_key][:]
+                                module.weight_scale.data[
+                                    q_s_offset : q_s_offset + kv_s.shape[0]
+                                ].copy_(kv_s)
+                        module._weights_transformed = False
+                        module._output_slice_cache = None
                     else:
-                        fused_a = weights[f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"][:]
+                        fused_a = weights[kv_a_w_key][:]
                         if not is_lite:
-                            q_a_proj = weights[f"{'.'.join(names[:-1])}.q_a_proj.weight"][:]
+                            q_a_proj = weights[q_a_w_key][:]
                             fused_a = torch.cat([q_a_proj, fused_a], dim=0)
 
-                        if f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight_scale_inv" in weights:
-                            fused_a_scale = weights[
-                                f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight_scale_inv"
-                            ]
+                        if kv_a_s_key in weights:
+                            fused_a_scale = weights[kv_a_s_key]
                             if not is_lite:
-                                q_a_proj_scale = weights[
-                                    f"{'.'.join(names[:-1])}.q_a_proj.weight_scale_inv"
-                                ][:]
+                                q_a_proj_scale = weights[q_a_s_key][:]
                                 fused_a_scale = torch.cat([q_a_proj_scale, fused_a_scale], dim=0)
 
                             _copy_deepseek_v4_fused_a_weight_scale(module, fused_a, fused_a_scale)
                         # For DeepseekV32: kv_a_proj_with_mqa is oversized
                         # to include indexer k weights, which is filled in post_load_weights.
                         module.weight.data[0 : fused_a.shape[0]].copy_(fused_a)
+                        module._weights_transformed = False
+                        module._output_slice_cache = None
                     if mark_consumed:
-                        parent_prefix = ".".join(names[:-1])
-                        weights.mark_consumed(f"{parent_prefix}.kv_a_proj_with_mqa")
-                        if not is_lite:
+                        if (
+                            not allow_partial_loading
+                            or kv_a_w_key in weights
+                            or kv_a_s_key in weights
+                        ):
+                            weights.mark_consumed(f"{parent_prefix}.kv_a_proj_with_mqa")
+                        if not is_lite and (
+                            not allow_partial_loading
+                            or q_a_w_key in weights
+                            or q_a_s_key in weights
+                        ):
                             weights.mark_consumed(f"{parent_prefix}.q_a_proj")
                 elif names[-1] in params_map:
                     module_weights = []
@@ -1179,12 +1472,19 @@ class DeepseekV4WeightLoader:
                         module_weights.append(
                             filter_weights(".".join(names[:-1] + [new_name]), weights)
                         )
-                    module.load_weights(weights=module_weights)
+                    if allow_partial_loading and not any(module_weights):
+                        continue
+                    module.load_weights(
+                        weights=module_weights, allow_partial_loading=allow_partial_loading
+                    )
                     if mark_consumed:
-                        for src_name in params_map[names[-1]]:
-                            weights.mark_consumed(".".join(names[:-1] + [src_name]))
+                        for src_name, src_weights in zip(params_map[names[-1]], module_weights):
+                            if src_weights:
+                                weights.mark_consumed(".".join(names[:-1] + [src_name]))
                 elif names[-1] == "experts":
                     module_weights = filter_weights(name, weights)
+                    if allow_partial_loading and not module_weights:
+                        continue
                     module_weights = rename_moe_weight(
                         module_weights,
                         {
@@ -1193,8 +1493,18 @@ class DeepseekV4WeightLoader:
                             "gate_proj": "w1",
                         },
                     )
-                    module.load_weights(weights=[module_weights])
-                    if mark_consumed:
+                    if allow_partial_loading and _is_forced_full_moe_method(module):
+                        module_weights = self._stage_forced_full_moe_weights(
+                            orig_name, module, module_weights
+                        )
+                        if module_weights is None:
+                            if mark_consumed and isinstance(weights, ConsumableWeightsDict):
+                                weights.mark_consumed(name)
+                            continue
+                    _call_child_load_weights(
+                        module, [module_weights], allow_partial_loading=allow_partial_loading
+                    )
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(name)
                 elif names[-1] == "backend" and is_moe_weight_owner(module):
                     # Special case: ConfigurableMoE.backend (TRTLLMGenFusedMoE)
@@ -1205,6 +1515,8 @@ class DeepseekV4WeightLoader:
                     # After MoE refactoring is fully complete, all paths will follow this branch.
                     parent_name = ".".join(names[:-1])
                     module_weights = filter_weights(parent_name, weights)
+                    if allow_partial_loading and not module_weights:
+                        continue
                     module_weights = rename_moe_weight(
                         module_weights,
                         {
@@ -1213,35 +1525,60 @@ class DeepseekV4WeightLoader:
                             "gate_proj": "w1",
                         },
                     )
-                    module.load_weights(weights=[module_weights])
-                    if mark_consumed:
+                    if allow_partial_loading and _is_forced_full_moe_method(module):
+                        module_weights = self._stage_forced_full_moe_weights(
+                            orig_name, module, module_weights
+                        )
+                        if module_weights is None:
+                            if mark_consumed and isinstance(weights, ConsumableWeightsDict):
+                                weights.mark_consumed(parent_name)
+                            continue
+                    _call_child_load_weights(
+                        module, [module_weights], allow_partial_loading=allow_partial_loading
+                    )
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(parent_name)
                 elif names[-1] == "self_attn":
                     if f"{name}.o_a_proj" in weights:
                         load_o_a_proj(name, module)
                     attn_sink_key = f"{name}.attn_sink"
+                    mqa = getattr(module, "mqa", None)
+                    if (
+                        not allow_partial_loading
+                        and mqa is not None
+                        and not name.startswith("draft_model")
+                    ):
+                        sink_candidate_attns.append((name, module))
                     if attn_sink_key in weights:
                         sink_full = weights[attn_sink_key][:]
                         if not self.model_config.mapping.enable_attention_dp:
                             sink_full = split(sink_full, tp_size, tp_rank)
-                        sink_full = sink_full.to(torch.float32).cuda()
-                        module.mqa.attn_sink = nn.Parameter(sink_full, requires_grad=False)
-                    continue
-                elif names[-1] == "mqa":
-                    # DeepseekV4TrtllmAttention owns the optional attn_sink
-                    # (per-head fp32, already TP-sharded). The checkpoint key
-                    # uses the parent attention module name, not the .mqa
-                    # suffix. When the key is absent we leave module.attn_sink
-                    # as None so DeepseekV4TrtllmAttention.forward does not pass
-                    # attention_sinks to the kernel.
-                    parent_attn_name = ".".join(names[:-1])
-                    attn_sink_key = f"{parent_attn_name}.attn_sink"
-                    if attn_sink_key in weights:
-                        sink_full = weights[attn_sink_key][:]
-                        if not self.model_config.mapping.enable_attention_dp:
-                            sink_full = split(sink_full, tp_size, tp_rank)
-                        sink_full = sink_full.to(torch.float32).cuda()
-                        module.attn_sink = nn.Parameter(sink_full, requires_grad=False)
+                        if mqa is not None:
+                            existing_sink = getattr(mqa, "attn_sink", None)
+                            if existing_sink is None:
+                                if allow_partial_loading:
+                                    raise ValueError(
+                                        f"DeepSeek-V4 partial load cannot add attn_sink to "
+                                        f"{name!r}, which was initialized without one"
+                                    )
+                                target_dev = (
+                                    next(module.parameters()).device
+                                    if any(True for _ in module.parameters())
+                                    else torch.device("cuda", torch.cuda.current_device())
+                                )
+                                sink_param = nn.Parameter(
+                                    sink_full.to(device=target_dev, dtype=torch.float32).clone(),
+                                    requires_grad=False,
+                                )
+                                module.attn_sink = sink_param
+                                mqa.attn_sink = sink_param
+                            else:
+                                existing_sink.data.copy_(
+                                    sink_full.to(
+                                        device=existing_sink.device, dtype=existing_sink.dtype
+                                    )
+                                )
+                            sink_loaded_attns.add(id(module))
                     continue
                 elif names[-1] == "next_layer_layernorm":
                     continue
@@ -1263,18 +1600,61 @@ class DeepseekV4WeightLoader:
                             param.data.copy_(module_weights[pname][:])
                     continue
                 else:
+                    if (
+                        allow_partial_loading
+                        and hasattr(module, "wkv_gate")
+                        and hasattr(module, "state_dim")
+                    ):
+                        # Raw buckets that split a V4 compressor's wkv/wgate pair emit
+                        # lone `<compressor>.wkv.weight` / `.wgate.weight` keys; write
+                        # each half into its slice of the fused `wkv_gate.weight`.
+                        state_dim = int(module.state_dim)
+                        wkv_key = f"{name}.wkv.weight"
+                        wgate_key = f"{name}.wgate.weight"
+                        if wkv_key in weights:
+                            src = weights[wkv_key][:]
+                            dst = module.wkv_gate.weight.data[:state_dim]
+                            if tuple(src.shape) != tuple(dst.shape):
+                                raise ValueError(
+                                    f"DeepSeek-V4 partial load shape mismatch for {wkv_key!r}: "
+                                    f"{tuple(src.shape)} != {tuple(dst.shape)}"
+                                )
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                        if wgate_key in weights:
+                            src = weights[wgate_key][:]
+                            dst = module.wkv_gate.weight.data[state_dim : 2 * state_dim]
+                            if tuple(src.shape) != tuple(dst.shape):
+                                raise ValueError(
+                                    f"DeepSeek-V4 partial load shape mismatch for {wgate_key!r}: "
+                                    f"{tuple(src.shape)} != {tuple(dst.shape)}"
+                                )
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
                     module_weights = filter_weights(name, weights)
+                    if allow_partial_loading and not module_weights:
+                        continue
                     if hasattr(module, "load_weights"):
                         try:
-                            module.load_weights(weights=[module_weights])
-                        except (AssertionError, KeyError) as error:
+                            _call_child_load_weights(
+                                module,
+                                [module_weights],
+                                allow_partial_loading=allow_partial_loading,
+                            )
+                        except (AssertionError, KeyError, ValueError) as error:
                             raise RuntimeError(
                                 f"Failed loading {name} ({type(module).__name__}); "
                                 f"checkpoint fields: {list(module_weights)}"
                             ) from error
                     else:
                         for n, p in module.named_parameters():
+                            if allow_partial_loading and n not in module_weights:
+                                continue
                             p.data.copy_(module_weights[n][:])
+
+        if not allow_partial_loading:
+            # Clear pre-allocated attn_sink on layers whose checkpoint carries no sink.
+            for _, attn_mod in sink_candidate_attns:
+                if id(attn_mod) not in sink_loaded_attns:
+                    attn_mod.mqa.attn_sink = None
 
 
 @torch.compile(options={"max-autotune": True})
@@ -1347,6 +1727,10 @@ class DeepseekV4MTPHead(nn.Module):
 
 
 class DeepseekV4LogitsProcessor(nn.Module):
+    # Calls ``lm_head(x)`` once on a 2-D ``[rows, hidden]`` tensor and returns the result
+    # untouched when ``keep_lm_head_dtype=True``, so fused target-head closures are safe.
+    supports_fused_target_head: bool = True
+
     def __init__(
         self,
         model_config: ModelConfig[PretrainedConfig],
@@ -1374,9 +1758,13 @@ class DeepseekV4LogitsProcessor(nn.Module):
         lm_head: Linear,
         attn_metadata: DeepseekV4TrtllmAttentionMetadata,
         return_context_logits: bool = False,
+        *,
+        keep_lm_head_dtype: bool = False,
     ) -> torch.Tensor:
+        """Logits as fp32, or in the LM head's dtype with ``keep_lm_head_dtype``."""
         if not self.model_config.mapping.is_last_pp_rank():
-            return lm_head(hidden_states).float()
+            logits = lm_head(hidden_states)
+            return logits if keep_lm_head_dtype else logits.float()
 
         if not return_context_logits:
             if attn_metadata is not None:
@@ -1387,8 +1775,11 @@ class DeepseekV4LogitsProcessor(nn.Module):
         if self._hc_head is not None:
             hidden_states = hidden_states.reshape(-1, self.hc_mult, self.hidden_dim)
             hidden_states = self._hc_head(hidden_states)
-        hidden_states = self._norm(hidden_states)
-        return lm_head(hidden_states).float()
+        # V4.1's fused stream close may already have applied the norm.
+        if not getattr(attn_metadata, "mhc_final_normalized", False):
+            hidden_states = self._norm(hidden_states)
+        logits = lm_head(hidden_states)
+        return logits if keep_lm_head_dtype else logits.float()
 
 
 class DeepseekV4Linear(Linear):
@@ -1436,7 +1827,7 @@ class DeepseekV4Linear(Linear):
         layer_idx: Optional[int] | None = None,
     ):
         num_tokens = input.shape[0]
-        if not self.has_any_quant and 1 <= num_tokens <= 16 and get_sm_version() not in [120, 121]:
+        if not self.has_any_quant and 1 <= num_tokens <= 16 and not is_sm_120f():
             output = torch.ops.trtllm.dsv3_fused_a_gemm_op(input, self.weight.t(), bias, None)
         else:
             output = super().apply_linear(input, bias, lora_params, layer_idx)
@@ -1503,6 +1894,14 @@ class DeepseekV4Attention(MLA):
             reduce_output=reduce_output,
             enable_locality_domain_bf16_linear=True,
         )
+        # Pre-allocate the local per-head sink buffer before CUDA graph capture so
+        # refit updates it in place without changing its device pointer. Full
+        # loads clear mqa.attn_sink back to None when a layer has no sink key.
+        self.attn_sink = nn.Parameter(
+            torch.zeros(self.num_heads_tp, dtype=torch.float32), requires_grad=False
+        )
+        if getattr(self, "mqa", None) is not None:
+            setattr(self.mqa, "attn_sink", self.attn_sink)
 
 
 class DeepseekV4Gate(nn.Module):
@@ -1521,11 +1920,14 @@ class DeepseekV4Gate(nn.Module):
         apply_routing: bool = False,
         moe_backend: str = "CUTLASS",
         has_vl_bias: bool = False,
+        small_m_logit_partials: bool = False,
     ):
         super().__init__()
         self.weight = nn.Parameter(
             torch.empty((num_experts, hidden_size), dtype=dtype), requires_grad=False
         )
+        # The model opted into partials from ``router_logit_partials.SMALL_M_MIN_ROWS`` rows.
+        self.small_m_logit_partials = small_m_logit_partials
         self.moe_backend = moe_backend
         bias_dtype = torch.float32
 
@@ -1583,31 +1985,66 @@ class DeepseekV4Gate(nn.Module):
             ),
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        partials: bool = False,
+        defer: bool = True,
+    ) -> Union[torch.Tensor, RouterLogitPartials]:
+        """FP32 router logits; with ``partials`` (the caller's MoE routes only in a launch that
+        accepts ``RouterLogitPartials``) mid-size token counts get K-chunk partials and eligible
+        SM103 large batches defer the router GEMM into the fused route+quant kernel when
+        ``defer`` is True and the autotuner is not tuning."""
         if hidden_states.shape[0] == 0:
             # An empty attention-DP peer still joins expert communication, but
             # the router's cuBLAS fallback does not accept an empty GEMM.
             return hidden_states.new_empty((0, self.weight.shape[0]), dtype=torch.float32)
-        return torch.ops.trtllm.dsv3_router_gemm_op(
-            hidden_states, self.weight.t(), bias=None, out_dtype=torch.float32
-        )
+        if partials and router_partials.applies(
+            hidden_states, self.weight, small_m=self.small_m_logit_partials
+        ):
+            return router_partials.router_logit_partials(hidden_states, self.weight)
+        if (
+            partials
+            and defer
+            and not self.is_hashed
+            and IS_CUTLASS_DSL_AVAILABLE
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and hidden_states.shape[0] >= 8192
+            and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+        ):
+            from ..autotuner import AutoTuner
 
-    def load_weights(self, weights: List[Dict]):
+            if not AutoTuner.get().is_tuning_mode:
+                from ..moe.kernels.blackwell.dsv4_fused_router_quant import (
+                    DeferredRouterGemm,
+                    supports_fused_router_quant,
+                )
+
+                if supports_fused_router_quant(hidden_states, self.weight):
+                    return DeferredRouterGemm(hidden_states, self.weight)
+        return router_gemm_autotuned(hidden_states, self.weight)
+
+    def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
         assert len(weights) == 1
-
-        self.weight.copy_(weights[0]["weight"][:])
+        w = weights[0]
+        if not allow_partial_loading or "weight" in w:
+            self.weight.copy_(w["weight"][:])
 
         if self.is_hashed:
-            self.tid2eid.copy_(weights[0]["tid2eid"][:].to(self.tid2eid.dtype))
+            if not allow_partial_loading or "tid2eid" in w:
+                self.tid2eid.copy_(w["tid2eid"][:].to(self.tid2eid.dtype))
         else:
-            self.e_score_correction_bias.copy_(
-                weights[0]["e_score_correction_bias"][:].to(self.e_score_correction_bias.dtype)
-            )
-            if self.e_score_correction_bias_vl is not None:
+            if not allow_partial_loading or "e_score_correction_bias" in w:
+                self.e_score_correction_bias.copy_(
+                    w["e_score_correction_bias"][:].to(self.e_score_correction_bias.dtype)
+                )
+            if self.e_score_correction_bias_vl is not None and (
+                not allow_partial_loading or "e_score_correction_bias_vl" in w
+            ):
                 self.e_score_correction_bias_vl.copy_(
-                    weights[0]["e_score_correction_bias_vl"][:].to(
-                        self.e_score_correction_bias_vl.dtype
-                    )
+                    w["e_score_correction_bias_vl"][:].to(self.e_score_correction_bias_vl.dtype)
                 )
 
     @property
@@ -1624,7 +2061,166 @@ class DeepseekV4Gate(nn.Module):
         return self.routing_method.top_k
 
 
+# Eager forwards from this many local tokens overlap the shared expert with the routed experts;
+# smaller ones lose to SM contention. Below a full 16K chunk so near-full packed chunks qualify,
+# above the 8K budgets of the other DeepSeek-V4 configs.
+_EAGER_SHARED_EXPERT_OVERLAP_MIN_TOKENS = 12288  # 12K
+
+# Where 128-row weight blocks shard the shared expert over fewer ranks than the TP group (2 of 8 for
+# an intermediate of 2304), forwards of up to this many rows run each rank's own 1/tp piece of it
+# instead of its replicated shard.
+_SHARED_EXPERT_FULL_TP_MAX_ROWS = 64
+
+
+def _block128_codes(block_scale: torch.Tensor) -> torch.Tensor:
+    """UE8M0 codes of FP32 power-of-two 128x128 block scales ``[N/128, K/128]``, one per 32
+    columns: ``[N/128, K/32]``."""
+    codes = (block_scale.contiguous().view(torch.int32) >> 23) & 0xFF
+    return codes.to(torch.uint8).repeat_interleave(4, dim=1)
+
+
+def full_tp_shared_expert_weights(shared_experts: GatedMLP, piece: int, pieces: int):
+    """FP8 weights with per-row UE8M0 scales of piece ``piece`` of ``pieces`` of this rank's
+    shared-expert shard: ``(w13 [2P, H], s13 [2P, H/32], w2 [H, P], s2 [H, P/32])``, the piece's
+    intermediate zero-padded to P, a multiple of the small-M kernel's 64-wide K step. None
+    without the projections' FP32 block scales or for a piece off the 32-column scale grid."""
+    gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
+    gate_up_blocks = getattr(gate_up, "weight_scale_block128", None)
+    down_blocks = getattr(down, "weight_scale_block128", None)
+    inter = down.weight.shape[1]
+    size = inter // pieces
+    if gate_up_blocks is None or down_blocks is None or inter % pieces or size % 32:
+        return None
+    padded = (size + 63) // 64 * 64
+    start = piece * size
+    hidden = down.weight.shape[0]
+    device = down.weight.device
+    # Byte copies of the E4M3 weights; padding holds zeros, so its scale code (2^0) does not matter.
+    w13 = torch.zeros((2 * padded, hidden), dtype=torch.uint8, device=device)
+    s13 = torch.full((2 * padded, hidden // 32), 127, dtype=torch.uint8, device=device)
+    gate_up_bytes = gate_up.weight.view(torch.uint8)
+    gate_up_codes = _block128_codes(gate_up_blocks)
+    for half in range(2):  # gate rows, then up rows
+        rows = torch.arange(half * inter + start, half * inter + start + size, device=device)
+        w13[half * padded : half * padded + size] = gate_up_bytes[rows]
+        s13[half * padded : half * padded + size] = gate_up_codes[rows // 128]
+    w2 = torch.zeros((hidden, padded), dtype=torch.uint8, device=device)
+    w2[:, :size] = down.weight.view(torch.uint8)[:, start : start + size]
+    s2 = torch.full((hidden, padded // 32), 127, dtype=torch.uint8, device=device)
+    rows = torch.arange(hidden, device=device)
+    s2[:, : size // 32] = _block128_codes(down_blocks)[
+        rows // 128, start // 32 : (start + size) // 32
+    ]
+    return w13.view(torch.float8_e4m3fn), s13, w2.view(torch.float8_e4m3fn), s2
+
+
+def full_tp_shared_expert_forward(
+    x: torch.Tensor,
+    weights,
+    swiglu_limit: Optional[float],
+    *,
+    use_sm103_fast_fc1: bool = False,
+    use_sm103_fast_fc2: bool = False,
+) -> torch.Tensor:
+    """Compute one rank's unscaled contribution to the shared expert TP sum.
+
+    Args:
+        x: BF16 token rows.
+        weights: Local gate/up and down weights with their linear scales.
+        swiglu_limit: Optional SwiGLU clamp.
+        use_sm103_fast_fc1: Enable the SM103 gate/up producer for up to eight rows.
+        use_sm103_fast_fc2: Tune both projections together during warmup and reuse the selected tactic.
+    """
+    from ..modules.low_m_gemm import mxfp8_lowm_linear, swiglu_out_supported
+    from ..modules.swiglu import swiglu
+
+    w13, s13, w2, s2 = weights
+    sm107_fusion = (
+        get_sm_version() == 107
+        and 0 < x.shape[0] <= 16
+        and w13.shape == (640, 5120)
+        and w2.shape == (5120, 320)
+    )
+    mma_options = (True, False) if sm107_fusion and x.shape[0] <= 8 else None
+    if (is_blackwell_datacenter() or sm107_fusion) and swiglu_out_supported(
+        x.shape[0], x.shape[1], w13, swiglu_limit
+    ):
+        if (
+            (use_sm103_fast_fc1 or use_sm103_fast_fc2)
+            and 1 <= x.shape[0] <= 8
+            and swiglu_limit is not None
+        ):
+            from ..moe.kernels.blackwell.sm103_shared_expert import run_sm103_shared_expert
+
+            result = run_sm103_shared_expert(
+                x, weights, swiglu_limit, native_fc1=use_sm103_fast_fc1, tune_fc2=use_sm103_fast_fc2
+            )
+            if result is not None:
+                return result
+        # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.
+        hidden = mxfp8_lowm_linear(
+            x,
+            w13,
+            s13,
+            swiglu_out_limit=swiglu_limit,
+            release_after_wait=not sm107_fusion,
+            mma_options=mma_options,
+        )
+        return mxfp8_lowm_linear(hidden, w2, s2, mma_options=mma_options)
+    gate_up = mxfp8_lowm_linear(x, w13, s13)
+    return mxfp8_lowm_linear(swiglu(gate_up, swiglu_limit=swiglu_limit), w2, s2)
+
+
+def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> Optional[bool]:
+    """Hand the layers' shared experts to their MegaMoE CuteDSL backends, all of them or none.
+
+    A launch bucket's workspace cannot switch between the fused and the unfused kernel inside a
+    CUDA graph, so pass every such MoE of a process (target, MTP and draft) before the Linear
+    transforms; ``required`` is an earlier call's decision for MoEs sharing those workspaces.
+    Returns the decision, or None when no layer asks for fusion.
+    """
+    mlps = []
+    for layer in layers:
+        # Other backends' fused shared experts need routing this model does not do.
+        mlp = getattr(layer, "mlp", None)
+        if (
+            getattr(mlp, "shared_experts", None) is not None
+            and isinstance(getattr(mlp.experts, "backend", None), MegaMoECuteDsl)
+            and mlp.experts.num_fused_shared_expert > 0
+        ):
+            mlps.append(mlp)
+    if not mlps:
+        return None
+    unfusable = [
+        mlp.experts.layer_idx
+        for mlp in mlps
+        if not mlp.experts.backend.can_fuse_shared_expert(mlp.shared_experts)
+    ]
+    if required and unfusable:
+        raise ValueError(
+            f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
+            "fusable FP8 block-scale MLPs, but MegaMoE layers sharing their workspaces already "
+            "fused theirs; turn megamoe_fuse_shared_expert off."
+        )
+    if required is False or unfusable:
+        if unfusable:
+            logger.warning(
+                f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
+                "fusable FP8 block-scale MLPs, so every layer keeps its shared expert separate."
+            )
+        for mlp in mlps:
+            mlp.experts.backend.decline_shared_expert()
+        return False
+    for mlp in mlps:
+        mlp.experts.fuse_shared_expert(mlp.shared_experts)
+        mlp.shared_experts = None
+    return True
+
+
 class DeepseekV4MoE(nn.Module):
+    # Set per instance in __init__; the default covers instances built without it.
+    _per_layer_dynamic_eplb_enabled = False
+
     def __init__(
         self,
         *,
@@ -1659,6 +2255,9 @@ class DeepseekV4MoE(nn.Module):
             apply_routing=False,
             moe_backend=model_config.moe_backend,
             has_vl_bias=bool(getattr(config, "use_vision_bias", False)),
+            small_m_logit_partials=bool(
+                model_config.extra_attrs.get("moe_router_partials_small_m", False)
+            ),
         )
         experts_quant_config = self._get_experts_quant_config(model_config, layer_idx)
         if override_quant_config is not None and experts_quant_config is model_config.quant_config:
@@ -1697,25 +2296,96 @@ class DeepseekV4MoE(nn.Module):
 
         self.mapping = model_config.mapping
 
-        # FIXME: incompatible with mixed quantization mode (including excluding modules from quantization)
-        block_size = 1
-        if model_config.quant_config and model_config.quant_config.group_size is not None:
-            block_size = model_config.quant_config.group_size
+        gate_up_quant_config, down_quant_config = self._get_shared_expert_projection_quant_configs(
+            model_config, layer_idx
+        )
+        shared_model_config = model_config
+        if (
+            gate_up_quant_config == down_quant_config
+            and gate_up_quant_config is not model_config.quant_config
+        ):
+            shared_model_config = copy.copy(model_config)
+            shared_model_config.quant_config = gate_up_quant_config
 
+        quantized_block_sizes = [
+            quant_config.group_size
+            for quant_config in (gate_up_quant_config, down_quant_config)
+            if (
+                quant_config is not None
+                and quant_config.quant_algo is not None
+                and quant_config.group_size is not None
+            )
+        ]
+        block_size = max(quantized_block_sizes, default=1)
         shared_tp_size, self.shared_output_scale = self._compute_shared_expert_tp_size(
             shared_expert_intermediate_size, block_size
         )
+        # (piece, pieces) of this rank's shared-expert shard that its decode forwards run, and
+        # their weights once built; the shard's tp_size // shared_tp_size replicas take one each.
+        from ..moe.fused_moe.impl_contract import MoEDecodeOptions
 
-        self.shared_experts = GatedMLP(
+        decode_options = MoEDecodeOptions.of(model_config.extra_attrs)
+        self._sm103_fast_shared_fc1 = decode_options.sm103_fast_shared_fc1
+        self._sm103_fast_shared_fc2 = (
+            decode_options.sm103_fast_shared_fc2
+            and not self._keep_stock_shared_fc2(model_config, experts_quant_config.quant_algo)
+        )
+        self._full_tp_shared_piece = None
+        self._full_tp_shared_weights = None
+        if self.shared_output_scale is not None:
+            from ..modules.low_m_gemm import lowm_fp8_supported
+
+            if lowm_fp8_supported():
+                self._full_tp_shared_piece = (
+                    self.mapping.tp_rank // shared_tp_size,
+                    self.mapping.tp_size // shared_tp_size,
+                )
+
+        load_balancer_config = getattr(model_config, "moe_load_balancer", None)
+        self._per_layer_dynamic_eplb_enabled = (
+            getattr(load_balancer_config, "mode", None) == "per_layer_dynamic"
+        )
+        self._per_layer_dynamic_eplb_auxiliary_sms = (
+            int(load_balancer_config.auxiliary_sms) if self._per_layer_dynamic_eplb_enabled else 0
+        )
+        rebalance_backend = getattr(self.experts, "backend", self.experts)
+        # The fused shared FC1/activation/FC2 kernel comes with the routed MegaMoE
+        # backend; ask that backend for the capability instead of naming a concrete
+        # implementation here. Per-layer dynamic EPLB is not a condition, but the
+        # kernel runs only without decode CUDA graphs, as that load balancer
+        # requires; breakable prefill graphs (planner halo_r) capture it.
+        use_fused_fc12 = (
+            self._shared_fc12_backend_supported(rebalance_backend)
+            and is_sm_100f()
+            and self._shared_fc12_quantization_supported(gate_up_quant_config, down_quant_config)
+            and not model_config.use_cuda_graph
+        )
+
+        shared_mlp_cls = GatedMLP
+        if use_fused_fc12:
+            from ..modules.megamoe_shared_mlp import MegaMoESharedMLP
+
+            shared_mlp_cls = MegaMoESharedMLP
+
+        # Only fused FC12 accepts an SM budget; other shared MLP backends stay unrestricted.
+        shared_reserved_sms = (
+            self._per_layer_dynamic_eplb_auxiliary_sms
+            if use_fused_fc12 and self._per_layer_dynamic_eplb_enabled
+            else 0
+        )
+        shared_mlp_kwargs = {"fc12_reserved_sms": shared_reserved_sms} if use_fused_fc12 else {}
+
+        self.shared_experts = shared_mlp_cls(
             hidden_size=hidden_size,
             intermediate_size=shared_expert_intermediate_size,
             bias=False,
             dtype=dtype,
-            config=model_config,
+            config=shared_model_config,
             overridden_tp_size=shared_tp_size,
             reduce_output=False,
             use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm,
             swiglu_limit=swiglu_limit,
+            **shared_mlp_kwargs,
         )
 
         self.allreduce = None
@@ -1729,6 +2399,13 @@ class DeepseekV4MoE(nn.Module):
             )
         self.aux_stream = aux_stream_dict[AuxStreamType.MoeShared]
         self.event_dict = {key: torch.cuda.Event() for key in [EventType.Main, EventType.MoeShared]}
+        # Recorded by the routed path where a forked shared expert starts (_fork_after_routing).
+        self._post_routing_event = torch.cuda.Event()
+        self.eager_overlap_min_tokens: int | None = (
+            _EAGER_SHARED_EXPERT_OVERLAP_MIN_TOKENS
+            if self._eager_overlap_eligible(self.experts)
+            else None
+        )
 
         # Store config values for perfect routing.
         self.model_config = model_config
@@ -1778,6 +2455,26 @@ class DeepseekV4MoE(nn.Module):
         return shared_tp_size, shared_output_scale
 
     @staticmethod
+    def _keep_stock_shared_fc2(model_config: ModelConfig, routed_quant: QuantAlgo | None) -> bool:
+        # On GB300, the TP4/EP4 DSpark-5 graph with NVFP4 routed experts took longer
+        # with pair tuning. Preserve the stock FC2 for that configuration only.
+        mapping = model_config.mapping
+        spec = model_config.spec_config
+        return (
+            routed_quant == QuantAlgo.NVFP4
+            and mapping.tp_size == mapping.moe_ep_size == 4
+            and not mapping.enable_attention_dp
+            and spec is not None
+            and spec.spec_dec_mode.is_dspark()
+            and spec.max_draft_len == 5
+        )
+
+    @staticmethod
+    def _eager_overlap_eligible(experts: MoE | VanillaMoE) -> bool:
+        """Only layers with a communication strategy: dispatch and combine leave SMs idle."""
+        return isinstance(experts, MoE) and experts.has_comm_strategy
+
+    @staticmethod
     def _get_experts_quant_config(model_config, layer_idx: int) -> QuantConfig:
         if getattr(model_config, "quant_config_dict", None) is None:
             return model_config.quant_config
@@ -1788,6 +2485,121 @@ class DeepseekV4MoE(nn.Module):
             return model_config.quant_config
         return experts_quant_config
 
+    @staticmethod
+    def _get_shared_expert_projection_quant_configs(
+        model_config, layer_idx: int
+    ) -> tuple[Optional[QuantConfig], Optional[QuantConfig]]:
+        base_name = f"model.layers.{layer_idx}.mlp.shared_experts"
+        quant_config_dict = getattr(model_config, "quant_config_dict", None) or {}
+        global_quant_config = model_config.quant_config
+
+        gate_up_name = f"{base_name}.gate_up_proj"
+        gate_name = f"{base_name}.gate_proj"
+        up_name = f"{base_name}.up_proj"
+        down_name = f"{base_name}.down_proj"
+
+        # Match apply_layerwise_quant_config exactly for the actual fused
+        # gate_up Linear: the first gate_proj/gate_up_proj entry wins, while an
+        # up-only entry does not independently reconfigure a fused weight.
+        gate_up_quant_config = global_quant_config
+        for name, candidate in quant_config_dict.items():
+            if gate_name in name or gate_up_name in name:
+                gate_up_quant_config = candidate
+                break
+        down_quant_config = quant_config_dict.get(down_name, global_quant_config)
+
+        # apply_quant_config_exclude_modules runs after layerwise overrides and
+        # excludes the fused gate_up Linear when any fused constituent matches.
+        if global_quant_config is not None:
+            unquantized = QuantConfig(
+                quant_algo=None,
+                kv_cache_quant_algo=global_quant_config.kv_cache_quant_algo,
+            )
+            if any(
+                global_quant_config.is_module_excluded_from_quantization(name)
+                for name in (gate_up_name, gate_name, up_name)
+            ):
+                gate_up_quant_config = unquantized
+            if global_quant_config.is_module_excluded_from_quantization(down_name):
+                down_quant_config = unquantized
+        return gate_up_quant_config, down_quant_config
+
+    @staticmethod
+    def _shared_fc12_backend_supported(backend) -> bool:
+        capabilities = getattr(backend, "capabilities", None)
+        return bool(getattr(capabilities, "supports_per_layer_dynamic_eplb", False))
+
+    @staticmethod
+    def _shared_fc12_quantization_supported(
+        gate_up_quant_config: Optional[QuantConfig],
+        down_quant_config: Optional[QuantConfig],
+    ) -> bool:
+        return (
+            gate_up_quant_config is not None
+            and gate_up_quant_config == down_quant_config
+            and gate_up_quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            and gate_up_quant_config.group_size == 128
+        )
+
+    def _full_tp_shared(self, hidden_states: torch.Tensor):
+        """This rank's shared-expert piece for a decode-sized BF16 input (``full_tp_shared_expert_
+        weights``), built on its first use outside graph capture; None runs the replicated shard."""
+        if (
+            self._full_tp_shared_piece is None
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.dim() != 2
+            or not 0 < hidden_states.shape[0] <= _SHARED_EXPERT_FULL_TP_MAX_ROWS
+            or not hidden_states.is_contiguous()
+            or hidden_states.data_ptr() % 16
+        ):
+            return None
+        if self._full_tp_shared_weights is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            with torch.inference_mode(False):
+                weights = full_tp_shared_expert_weights(
+                    self.shared_experts, *self._full_tp_shared_piece
+                )
+            if weights is None:
+                self._full_tp_shared_piece = None
+                return None
+            self._full_tp_shared_weights = weights
+        return self._full_tp_shared_weights
+
+    @torch.no_grad()
+    def post_load_weights(self) -> None:
+        """Refresh ``_full_tp_shared_weights`` in place after refit once ``shared_experts``
+        has finished ``transform_weights()`` so captured decode CUDA graphs keep their addresses."""
+        if (
+            self._full_tp_shared_weights is None
+            or self._full_tp_shared_piece is None
+            or self.shared_experts is None
+        ):
+            return
+        for proj in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
+            if hasattr(proj, "process_weights_after_loading"):
+                proj.process_weights_after_loading()
+            if hasattr(proj, "transform_weights"):
+                proj.transform_weights()
+        with torch.inference_mode(False):
+            refreshed = full_tp_shared_expert_weights(
+                self.shared_experts, *self._full_tp_shared_piece
+            )
+        if refreshed is None:
+            return
+        cached = self._full_tp_shared_weights
+        if all(
+            not old.is_inference()
+            and old.shape == new.shape
+            and old.dtype == new.dtype
+            and old.device == new.device
+            for old, new in zip(cached, refreshed)
+        ):
+            for old, new in zip(cached, refreshed):
+                old.copy_(new)
+        else:
+            self._full_tp_shared_weights = refreshed
+
     def compute_routed_output(
         self,
         hidden_states,
@@ -1796,12 +2608,14 @@ class DeepseekV4MoE(nn.Module):
         all_rank_num_tokens,
         do_finalize,
         image_mask: Optional[torch.Tensor] = None,
+        moe_hooks: Optional[MoEForwardHooks] = None,
+        unrouted_rows: Optional[torch.Tensor] = None,
     ):
         # max-throughput
         use_dp_padding = False
         # Add DP padding on SM120 for context comm performance
         # TODO: Move this model-agonostic part to MoE
-        if self.use_dp and self.mapping.tp_size > 1 and get_sm_version() == 120:
+        if self.use_dp and self.mapping.tp_size > 1 and is_sm_120f():
             use_dp_padding = True
             hidden_states = torch.nn.functional.pad(
                 hidden_states, (0, 0, 0, max(all_rank_num_tokens) - hidden_states.shape[0])
@@ -1815,8 +2629,29 @@ class DeepseekV4MoE(nn.Module):
                 image_mask = torch.nn.functional.pad(
                     image_mask, (0, max(all_rank_num_tokens) - image_mask.shape[0]), value=False
                 )
+            if unrouted_rows is not None:
+                unrouted_rows = torch.nn.functional.pad(
+                    unrouted_rows, (0, 0, 0, max(all_rank_num_tokens) - unrouted_rows.shape[0])
+                )
 
-        router_logits = self.gate(hidden_states)
+        takes_partials = getattr(self.experts, "routes_from_logit_partials", None)
+        if (
+            hidden_states_fp4 is None
+            and takes_partials is not None
+            and takes_partials(routing_aux=image_mask)
+        ):
+            router_logits = self.gate(
+                hidden_states,
+                partials=True,
+                defer=moe_hooks is None or moe_hooks.post_routing is None,
+            )
+        else:
+            router_logits = self.gate(hidden_states)
+        if moe_hooks is not None and isinstance(
+            getattr(self.experts, "scheduler", None), FusedCommMoEScheduler
+        ):
+            # The fused MoE launch also routes: a forked shared expert starts here, ahead of it.
+            moe_hooks.run_post_routing()
 
         # When ENABLE_PERFECT_ROUTER=1, the FusedMoE backend swaps router_logits
         # for cached ideal logits inside its own forward (interface.py:
@@ -1833,6 +2668,8 @@ class DeepseekV4MoE(nn.Module):
             all_rank_num_tokens=all_rank_num_tokens,
             use_dp_padding=use_dp_padding,
             routing_aux=image_mask,
+            **({"moe_hooks": moe_hooks} if moe_hooks is not None else {}),
+            **({"unrouted_rows": unrouted_rows} if unrouted_rows is not None else {}),
         )
 
         return routed_output
@@ -1846,53 +2683,267 @@ class DeepseekV4MoE(nn.Module):
         final_all_reduce_params: Optional[AllReduceParams] = None,
         do_finalize: Optional[bool] = True,
         image_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        unrouted_rows: Optional[torch.Tensor] = None,
+        defer_moe_fold: bool = False,
+    ) -> Any:
+        """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip.
+        ``defer_moe_fold`` lets a downstream split mHC boundary fold either an unreduced BF16
+        MegaMoE combine plane (:class:`MoeCombinePlane`) or ``shared + routed``
+        (:class:`MoeSharedAdd`) directly into its post-update launch."""
         if not do_finalize:
             assert not self.use_dp
+
+        fold_eligible = bool(
+            defer_moe_fold
+            and do_finalize
+            and (self.use_dp or self.mapping.tp_size == 1)
+            and hidden_states.shape[0] > 0
+        )
+        backend = getattr(self.experts, "backend", None)
+        max_chunk_tokens = (
+            max(all_rank_num_tokens) if all_rank_num_tokens else int(hidden_states.shape[0])
+        )
+        defer_backend = (
+            backend
+            if (
+                fold_eligible
+                and backend is not None
+                and hasattr(backend, "supports_deferred_bf16_topk_reduce")
+                and backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens)
+            )
+            else None
+        )
+
+        if self.shared_experts is None:
+            # The routed experts' fused kernel also ran the shared expert and added its output.
+            if not do_finalize:
+                raise ValueError("A fused shared expert requires do_finalize.")
+            if defer_backend is not None:
+                with defer_backend.defer_bf16_topk_reduce() as slot:
+                    final_hidden_states = self.compute_routed_output(
+                        hidden_states,
+                        hidden_states_fp4,
+                        input_ids,
+                        all_rank_num_tokens,
+                        do_finalize,
+                        image_mask=image_mask,
+                        unrouted_rows=unrouted_rows,
+                    )
+                unreduced_fused = slot[0]
+                if unreduced_fused is not None:
+                    from ..modules.mhc.mhc_lowm import MoeCombinePlane
+
+                    if unreduced_fused.shared_output is not None:
+                        return MoeCombinePlane(
+                            shared=unreduced_fused.shared_output,
+                            combine_plane=unreduced_fused.combine_plane,
+                            topk_idx=unreduced_fused.topk_idx,
+                            num_experts=unreduced_fused.num_experts,
+                            topk_score=unreduced_fused.topk_score,
+                            single_round=True,
+                            is_live=unreduced_fused.is_live,
+                            shared_live_row_word=unreduced_fused.shared_live_row_word,
+                            shared_live_rows=unreduced_fused.shared_live_rows,
+                        )
+                    final_hidden_states = MoeCombinePlane(
+                        shared=torch.zeros_like(final_hidden_states),
+                        combine_plane=unreduced_fused.combine_plane,
+                        topk_idx=unreduced_fused.topk_idx,
+                        num_experts=unreduced_fused.num_experts,
+                        topk_score=unreduced_fused.topk_score,
+                        single_round=True,
+                        is_live=unreduced_fused.is_live,
+                    ).finalize()
+            else:
+                final_hidden_states = self.compute_routed_output(
+                    hidden_states,
+                    hidden_states_fp4,
+                    input_ids,
+                    all_rank_num_tokens,
+                    do_finalize,
+                    image_mask=image_mask,
+                    unrouted_rows=unrouted_rows,
+                )
+            if not self.use_dp and self.mapping.tp_size > 1:
+                final_hidden_states = self.allreduce(
+                    final_hidden_states, all_reduce_params=final_all_reduce_params
+                )
+            return final_hidden_states
+
+        unreduced_plane: list[Any] = [None]
 
         def _compute_shared_output():
             if hidden_states.shape[0] == 0:
                 # Shared experts have no collectives and need no empty GEMMs.
                 return torch.empty_like(hidden_states)
+            fp8_1x128 = getattr(hidden_states_fp4, "fp8_1x128", None)
+            weights = None if fp8_1x128 is not None else self._full_tp_shared(hidden_states)
+            if weights is not None:
+                return full_tp_shared_expert_forward(
+                    hidden_states,
+                    weights,
+                    self.shared_experts.swiglu_limit,
+                    use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
+                    use_sm103_fast_fc2=self._sm103_fast_shared_fc2,
+                )
+            # The FP8 projection would quantize these same bytes itself.
             shared_output = self.shared_experts(
-                hidden_states_fp4 if hidden_states_fp4 is not None else hidden_states
+                fp8_1x128 if fp8_1x128 is not None else hidden_states
             )
             if self.shared_output_scale is not None:
                 shared_output *= self.shared_output_scale
             return shared_output
 
-        def _compute_routed_output():
-            routed_output = self.compute_routed_output(
-                hidden_states,
-                hidden_states_fp4,
-                input_ids,
-                all_rank_num_tokens,
-                do_finalize,
-                image_mask=image_mask,
-            )
+        def _compute_routed_output(moe_hooks=None):
+            if defer_backend is not None:
+                with defer_backend.defer_bf16_topk_reduce() as slot:
+                    routed_output = self.compute_routed_output(
+                        hidden_states,
+                        hidden_states_fp4,
+                        input_ids,
+                        all_rank_num_tokens,
+                        do_finalize,
+                        image_mask=image_mask,
+                        moe_hooks=moe_hooks,
+                        unrouted_rows=unrouted_rows,
+                    )
+                unreduced_plane[0] = slot[0]
+            else:
+                routed_output = self.compute_routed_output(
+                    hidden_states,
+                    hidden_states_fp4,
+                    input_ids,
+                    all_rank_num_tokens,
+                    do_finalize,
+                    image_mask=image_mask,
+                    moe_hooks=moe_hooks,
+                    unrouted_rows=unrouted_rows,
+                )
             return routed_output
 
         # NOTE: define compiled helpers at module scope to avoid defining decorators inside compiled frames
 
-        routed_output, shared_output = maybe_execute_in_parallel(
-            _compute_routed_output,
-            _compute_shared_output,
-            self.event_dict[EventType.Main],
-            self.event_dict[EventType.MoeShared],
-            self.aux_stream,
-        )
-
-        if not do_finalize:
-            return [shared_output, *routed_output]
-        else:
+        def _add_shared_output(routed_output: torch.Tensor, shared_output: torch.Tensor) -> Any:
+            # When called from maybe_execute_in_parallel_and_combine (not fold_eligible), must
+            # return a new tensor: the shared output may be in the aux stream's pool.
             if routed_output.dim() == 3:
                 assert shared_output.numel() * self.top_k == routed_output.numel(), (
                     "unmatched tensor shape"
                 )
-                final_hidden_states = moe_reduce_add_shared_output(routed_output, shared_output)
+                return moe_reduce_add_shared_output(routed_output, shared_output)
+            assert shared_output.size() == routed_output.size(), "unmatched tensor shape"
+            if unreduced_plane[0] is not None:
+                from ..modules.mhc.mhc_lowm import MoeCombinePlane
+
+                u = unreduced_plane[0]
+                return MoeCombinePlane(
+                    shared=shared_output,
+                    combine_plane=u.combine_plane,
+                    topk_idx=u.topk_idx,
+                    num_experts=u.num_experts,
+                    topk_score=u.topk_score,
+                    single_round=False,
+                    is_live=u.is_live,
+                )
+            if (
+                fold_eligible
+                and routed_output.dim() == 2
+                and routed_output.dtype == torch.bfloat16
+                and shared_output.dtype == torch.bfloat16
+            ):
+                from ..modules.mhc.mhc_lowm import MoeSharedAdd
+
+                return MoeSharedAdd(shared=shared_output, routed=routed_output)
+            return shared_output + routed_output
+
+        # With per-layer dynamic EPLB, the route runs the shared experts after
+        # MAIN has enqueued the replica planner and its copy on the high-priority
+        # copy stream, so they overlap planning and the helper-weight copy.
+        # Every rank installs the same function.
+        if (
+            self._per_layer_dynamic_eplb_enabled
+            and self.shared_experts is not None
+            and not do_multi_stream()
+        ):
+            _shared_box = {}
+
+            def _overlap_shared():
+                # Shared-expert scaling must run at most once per forward.
+                if "out" not in _shared_box:
+                    _shared_box["out"] = _compute_shared_output()
+
+            with self.experts.load_balancer_overlap(_overlap_shared):
+                routed_output = _compute_routed_output()
+            # Compute shared experts here if the routed path did not run them.
+            if "out" not in _shared_box:
+                _shared_box["out"] = _compute_shared_output()
+            shared_output = _shared_box["out"]
+            if not do_finalize:
+                return [shared_output, *routed_output]
+            final_hidden_states = _add_shared_output(routed_output, shared_output)
+            if not self.use_dp and self.mapping.tp_size > 1:
+                final_hidden_states = self.allreduce(
+                    final_hidden_states, all_reduce_params=final_all_reduce_params
+                )
+            return final_hidden_states
+
+        if not do_finalize:
+            routed_output, shared_output = maybe_execute_in_parallel(
+                _compute_routed_output,
+                _compute_shared_output,
+                self.event_dict[EventType.Main],
+                self.event_dict[EventType.MoeShared],
+                self.aux_stream,
+            )
+            return [shared_output, *routed_output]
+        else:
+            fork_in_eager = (
+                self.eager_overlap_min_tokens is not None
+                and hidden_states.shape[0] >= self.eager_overlap_min_tokens
+            )
+            comm = getattr(self.experts, "comm", None)
+            if (
+                self.use_dp
+                and hidden_states.shape[0] > 0
+                and all_rank_num_tokens is not None
+                and getattr(comm, "pull_combine_applies", lambda _: False)(max(all_rank_num_tokens))
+            ):
+                return self._forward_shared_into_combine(
+                    _compute_routed_output,
+                    _compute_shared_output,
+                    _add_shared_output,
+                    self.aux_stream is not None and forks_now(fork_in_eager),
+                )
+            routed_fn, shared_fn = _compute_routed_output, _compute_shared_output
+            will_fork = (
+                self.aux_stream is not None
+                and not torch.compiler.is_compiling()
+                and (do_multi_stream() if fold_eligible else forks_now(fork_in_eager))
+            )
+            if will_fork:
+                routed_fn, shared_fn = self._fork_after_routing(routed_fn, shared_fn)
+            if fold_eligible:
+                # Deferred wrappers return shared_output directly for the downstream mHC boundary
+                # to consume, so use maybe_execute_in_parallel() (which records shared_output on
+                # the calling stream outside capture/compile and omits the eager aux-stream wait).
+                routed_output, shared_output = maybe_execute_in_parallel(
+                    routed_fn,
+                    shared_fn,
+                    self.event_dict[EventType.Main],
+                    self.event_dict[EventType.MoeShared],
+                    self.aux_stream,
+                )
+                final_hidden_states = _add_shared_output(routed_output, shared_output)
             else:
-                assert shared_output.size() == routed_output.size(), "unmatched tensor shape"
-                final_hidden_states = shared_output + routed_output
+                final_hidden_states = maybe_execute_in_parallel_and_combine(
+                    routed_fn,
+                    shared_fn,
+                    _add_shared_output,
+                    self.event_dict[EventType.Main],
+                    self.event_dict[EventType.MoeShared],
+                    self.aux_stream,
+                    fork_in_eager=fork_in_eager,
+                )
 
             if not self.use_dp and self.mapping.tp_size > 1:
                 final_hidden_states = self.allreduce(
@@ -1900,6 +2951,66 @@ class DeepseekV4MoE(nn.Module):
                 )
 
             return final_hidden_states
+
+    def _fork_after_routing(self, routed, shared):
+        """Wrap the routed and shared paths of a forking forward so that the shared expert, on the
+        aux stream, starts right after the routed path's routing (or its router gate, ahead of a
+        fused MoE launch that routes) instead of at the MoE entry: its first GEMM, which occupies
+        every SM, no longer stretches the routing kernels. Without that point it starts at entry."""
+        event = self._post_routing_event
+        recorded = []
+
+        def record():
+            event.record()
+            recorded.append(True)
+
+        def routed_from_entry():
+            return routed(MoEForwardHooks(post_routing=record))
+
+        def shared_after_routing():
+            if recorded:
+                torch.cuda.current_stream().wait_event(event)
+            return shared()
+
+        return routed_from_entry, shared_after_routing
+
+    def _forward_shared_into_combine(self, routed, shared, add, fork: bool) -> torch.Tensor:
+        """Let the routed path's combine add the shared expert's output; if the combine does not
+        take it, add it after. A forking shared expert is issued onto the aux stream right after
+        the routed path's routing (see ``_fork_after_routing``), else it runs first."""
+        main = torch.cuda.current_stream()
+        hooks = MoEForwardHooks()
+        issued = []
+
+        def issue():
+            ready = None
+            if fork:
+                self.event_dict[EventType.Main].record()
+                with torch.cuda.stream(self.aux_stream):
+                    self.event_dict[EventType.Main].wait()
+                    output = shared()
+                    self.event_dict[EventType.MoeShared].record()
+                ready = self.event_dict[EventType.MoeShared]
+            else:
+                output = shared()
+            issued.append((output, ready))
+            hooks.addend, hooks.addend_ready = output, ready
+
+        if fork:
+            hooks.post_routing = issue
+        else:
+            issue()
+        routed_output = routed(hooks)
+        if not issued:
+            # The routed path has no routing point: the shared expert runs after it.
+            issue()
+        shared_output, ready = issued[0]
+        if ready is not None:
+            main.wait_event(ready)
+            if not torch.cuda.is_current_stream_capturing():
+                # Allocated on the aux stream, last read on this one.
+                shared_output.record_stream(main)
+        return routed_output if hooks.addend_fused else add(routed_output, shared_output)
 
 
 class DeepseekV4DecoderLayer(DecoderLayer):
@@ -2301,9 +3412,22 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         *,
         hidden_states_normalized: bool = False,
         image_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        unrouted_rows: Optional[torch.Tensor] = None,
+        skip_allreduce: bool = False,
+        trigger_allreduce_at_end: bool = True,
+        unfinalized: bool = False,
+        defer_moe_fold: bool = False,
+    ) -> Any:
+        """``skip_allreduce`` / ``unfinalized``: the next mHC boundary all-reduces the partial
+        output, or also combines the un-finalized expert rows, itself. ``defer_moe_fold`` lets
+        the next split mHC boundary fold an unreduced BF16 combine plane or ``shared + routed``."""
         if hidden_states_normalized and self.fusion_config.PRE_MOE_FUSION:
             raise ValueError("Pre-normalized MoE input cannot use pre-MoE allreduce fusion")
+        # A normalized input may also come quantized for the routed experts.
+        hidden_states_fp4 = None
+        if isinstance(hidden_states, Fp4QuantizedTensor):
+            hidden_states_fp4 = hidden_states
+            hidden_states = hidden_states.unquantized_hidden_states
 
         def _run_MoE(hidden_states, hidden_states_fp4, do_finalize, input_ids):
             return self.mlp(
@@ -2312,12 +3436,22 @@ class DeepseekV4DecoderLayer(DecoderLayer):
                 all_rank_num_tokens=attn_metadata.all_rank_num_tokens,
                 final_all_reduce_params=AllReduceParams(
                     enable_allreduce=not (
-                        self.fusion_config.POST_MOE_FUSION or self.mapping.tp_size == 1
-                    )
+                        self.fusion_config.POST_MOE_FUSION
+                        or self.mapping.tp_size == 1
+                        or skip_allreduce
+                    ),
+                    # A consumer that prefetches before its PDL wait may launch early.
+                    trigger_completion_at_end=trigger_allreduce_at_end,
                 ),
                 do_finalize=do_finalize,
                 input_ids=input_ids,
                 image_mask=image_mask,
+                unrouted_rows=unrouted_rows,
+                **(
+                    {"defer_moe_fold": True}
+                    if defer_moe_fold and not self.fusion_config.POST_MOE_FUSION
+                    else {}
+                ),
             )
 
         if self.fusion_config.PRE_MOE_FUSION:
@@ -2348,8 +3482,13 @@ class DeepseekV4DecoderLayer(DecoderLayer):
             )
         )
 
+        if unfinalized:
+            do_finalize = False
         hidden_states = _run_MoE(
-            hidden_states, hidden_states_fp4=None, input_ids=input_ids, do_finalize=do_finalize
+            hidden_states,
+            hidden_states_fp4=hidden_states_fp4,
+            input_ids=input_ids,
+            do_finalize=do_finalize,
         )
 
         if self.fusion_config.POST_MOE_FUSION:
@@ -2543,8 +3682,11 @@ class DeepseekV4MTP(DeepseekV4DecoderLayer):
 class DeepseekV4Model(DecoderModel):
     # Subclass hooks. ``uses_hc_head`` is False for checkpoints that ship no
     # ``hc_head`` weights and collapse the mHC stream some other way (V4.1).
+    # ``splits_mhc_boundaries``: the layers compute their mHC coefficients on
+    # a stream of their own (V4.1's split boundaries).
     decoder_layer_cls = DeepseekV4DecoderLayer
     uses_hc_head = True
+    splits_mhc_boundaries = False
 
     def __init__(
         self, model_config: ModelConfig[PretrainedConfig], mapping_with_cp: Optional[Mapping] = None
@@ -2557,7 +3699,12 @@ class DeepseekV4Model(DecoderModel):
         # Attention-phase and MoE-phase lanes are sequential within a layer, so the
         # Mla* roles reuse the Moe* slots. Engram keeps its own: it precomputes
         # across the layer rather than inside the MoE phase.
-        aux_stream_list = [torch.cuda.Stream() for _ in range(5)]
+        # The shared expert's stream runs at the decode graphs' priority: the next boundary waits
+        # for its output, while the other auxiliary streams stay at or below it.
+        shared_priority = decode_stream_priority(model_config.max_num_tokens)
+        aux_stream_list = [torch.cuda.Stream(priority=shared_priority)] + [
+            torch.cuda.Stream() for _ in range(4)
+        ]
         self.aux_stream_dict = {
             AuxStreamType.Attention: aux_stream_list[0],
             AuxStreamType.MoeShared: aux_stream_list[0],
@@ -2569,11 +3716,14 @@ class DeepseekV4Model(DecoderModel):
             AuxStreamType.MlaIndexer: aux_stream_list[2],
             AuxStreamType.MlaIndexerAux: aux_stream_list[3],
         }
+        if self.splits_mhc_boundaries:
+            self.aux_stream_dict[AuxStreamType.MhcCoefficients] = torch.cuda.Stream()
 
         self.embed_tokens = Embedding(
             config.vocab_size,
             config.hidden_size,
             dtype=config.torch_dtype,
+            use_masked_embedding_kernel=True,
         )
 
         self.hc_head = HCHead(config.hc_mult, config.hidden_size) if self.uses_hc_head else None
@@ -2650,8 +3800,12 @@ class DeepseekV4Model(DecoderModel):
                 "You cannot specify both input_ids and inputs_embeds at the same time, and must specify either one"
             )
 
+        prologue = None
         if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
+            prologue = self._fork_prologue(input_ids)
+            inputs_embeds = (
+                prologue.inputs_embeds if prologue is not None else self.embed_tokens(input_ids)
+            )
 
         # Engram and token-dependent routing still need IDs after embedding fusion.
         if input_ids is None:
@@ -2694,7 +3848,17 @@ class DeepseekV4Model(DecoderModel):
                 **({"token_mask": ~image_mask} if image_mask is not None else {}),
             )
             engram_embeddings_cache = {}
+            engram_start_layers = {
+                layer_id: self._engram_precompute_start_layer(layer_id, attn_metadata)
+                for layer_id in self.engram_layer_ids
+            }
+
+        def launch_engram_precomputes(start_layer: int) -> None:
+            if engram_embeddings_cache is None:
+                return
             for layer_id in self.engram_layer_ids:
+                if engram_start_layers[layer_id] != start_layer:
+                    continue
                 engram_mod = self.layers[layer_id].engram
                 if engram_mod is not None:
                     # precompute() dispatches onto the engram stream internally and
@@ -2704,28 +3868,7 @@ class DeepseekV4Model(DecoderModel):
                     )
                     engram_events[layer_id] = engram_mod.sync_event
 
-        mapping = self.model_config.mapping
-        if mapping.has_pp() and not mapping.is_first_pp_rank():
-            hidden_states = torch.empty(
-                inputs_embeds.shape[0],
-                self.hc_mult,
-                inputs_embeds.shape[1],
-                dtype=inputs_embeds.dtype,
-                device=inputs_embeds.device,
-            )
-        else:
-            hidden_states = inputs_embeds
-            hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
-
-        # ``hc_state`` carries the mHC pipeline state across layers. Layer 0
-        # receives the initial residual tensor and bootstraps via
-        # hc_attn.pre_mapping ("hc_pre"). Every later layer receives an
-        # ``HCState``. In fused mode the state is "deferred" (prior layer's
-        # hc_ffn.post_mapping is folded into this layer's hc_attn.fused_hc);
-        # in unfused mode the state is "resolved" (residual already
-        # post-mapped). After the last layer, a deferred state is closed with
-        # a standalone hc_post; a resolved state feeds hc_head directly.
-        hc_state = self._init_hc_state(hidden_states)
+        launch_engram_precomputes(0)
 
         replay_at, replay_plan = self._plan_bounded_replay(
             attn_metadata,
@@ -2735,9 +3878,57 @@ class DeepseekV4Model(DecoderModel):
             requests=kwargs.get("context_requests"),
         )
         remote_tail_at = self._remote_tail_boundary(attn_metadata)
+        if prologue is not None and (replay_at is not None or remote_tail_at is not None):
+            # A row-changing boundary reads the embedding on this stream.
+            prologue.join(None)
 
-        engram_kv_cache: dict[int, torch.Tensor] = {}
-        for idx, decoder_layer in enumerate(self.layers[: self.num_hidden_layers]):
+        # The layers before the replay boundary may run as one unit (a CUDA graph).
+        encoder = self._run_encoder_layers(
+            attn_metadata,
+            inputs_embeds,
+            position_ids,
+            input_ids,
+            replay_at=replay_at,
+            image_mask=image_mask,
+            engram=(
+                None
+                if engram_embeddings_cache is None
+                else (engram_embeddings_cache, engram_events, launch_engram_precomputes)
+            ),
+        )
+        first_layer = 0
+        if encoder is not None:
+            hc_state, first_layer = encoder
+        else:
+            mapping = self.model_config.mapping
+            if mapping.has_pp() and not mapping.is_first_pp_rank():
+                hidden_states = torch.empty(
+                    inputs_embeds.shape[0],
+                    self.hc_mult,
+                    inputs_embeds.shape[1],
+                    dtype=inputs_embeds.dtype,
+                    device=inputs_embeds.device,
+                )
+            elif prologue is not None:
+                hidden_states = prologue.join(engram_embeddings_cache)
+            else:
+                hidden_states = torch.stack([inputs_embeds] * self.hc_mult, dim=1)
+
+            # ``hc_state`` carries the mHC pipeline state across layers. Layer 0
+            # receives the initial residual tensor and bootstraps via
+            # hc_attn.pre_mapping ("hc_pre"). Every later layer receives an
+            # ``HCState``. In fused mode the state is "deferred" (prior layer's
+            # hc_ffn.post_mapping is folded into this layer's hc_attn.fused_hc);
+            # in unfused mode the state is "resolved" (residual already
+            # post-mapped). After the last layer, a deferred state is closed with
+            # a standalone hc_post; a resolved state feeds hc_head directly.
+            hc_state = self._init_hc_state(hidden_states)
+
+        engram_kv_cache: dict[int, Any] = {}
+        for idx in range(first_layer, self.num_hidden_layers):
+            decoder_layer = self.layers[idx]
+            if idx:
+                launch_engram_precomputes(idx)
             if idx == remote_tail_at:
                 boundary_output, hc_state = self._enter_remote_tail_boundary(
                     attn_metadata, hc_state
@@ -2750,12 +3941,22 @@ class DeepseekV4Model(DecoderModel):
                 )
                 if image_mask is not None and replay_plan.replays_local_tokens:
                     image_mask = image_mask.index_select(0, replay_plan.rows)
+                hc_state = self._run_replayed_layers(
+                    idx,
+                    attn_metadata,
+                    position_ids,
+                    input_ids,
+                    hc_state,
+                    spec_metadata=spec_metadata,
+                    **({"image_mask": image_mask} if image_mask is not None else {}),
+                )
+                break
 
-            if engram_embeddings_cache is not None and spec_metadata is None:
-                projected = self._precompute_engram_kv(idx, engram_embeddings_cache)
-                if projected is not None:
-                    layer_id, kv = projected
-                    engram_kv_cache[layer_id] = kv
+            # Speculative batches only without a row-changing boundary in this forward.
+            if engram_embeddings_cache is not None and (
+                spec_metadata is None or (replay_at is None and remote_tail_at is None)
+            ):
+                engram_kv_cache.update(self._precompute_engram_kv(idx, engram_embeddings_cache))
 
             engram_embeddings = None
             if engram_embeddings_cache is not None and idx in engram_embeddings_cache:
@@ -2768,6 +3969,12 @@ class DeepseekV4Model(DecoderModel):
                 engram_embeddings = engram_embeddings_cache[idx]
 
             engram_kwargs = {}
+            if engram_embeddings_cache is not None:
+                callback = self._engram_after_attention_callback(
+                    idx, engram_embeddings_cache, attn_metadata
+                )
+                if callback is not None:
+                    engram_kwargs["after_attention_callback"] = callback
             if idx in engram_kv_cache:
                 engram_kwargs["precomputed_engram_kv"] = engram_kv_cache.pop(idx)
             hc_state = decoder_layer(
@@ -2802,8 +4009,24 @@ class DeepseekV4Model(DecoderModel):
             request_ids=attn_metadata.request_ids,
             seq_lens_host=attn_metadata.seq_lens,
             max_seq_len=getattr(attn_metadata.kv_cache_manager, "max_seq_len", None),
+            graph_shape=getattr(attn_metadata, "is_cuda_graph", False),
             **({"token_mask": token_mask} if token_mask is not None else {}),
         )
+
+    def _engram_precompute_start_layer(
+        self, layer_id: int, attn_metadata: DeepseekV4TrtllmAttentionMetadata
+    ) -> int:
+        """Return the layer before which ``layer_id``'s Engram lookup is launched."""
+        return 0
+
+    def _engram_after_attention_callback(
+        self,
+        layer_idx: int,
+        embeddings: dict[int, Any],
+        attn_metadata: DeepseekV4TrtllmAttentionMetadata,
+    ) -> Callable[[], None] | None:
+        """Return work to run between layer ``layer_idx``'s attention and MoE, if any."""
+        return None
 
     def _precompute_engram(
         self,
@@ -2817,9 +4040,9 @@ class DeepseekV4Model(DecoderModel):
 
     def _precompute_engram_kv(
         self, layer_idx: int, embeddings: dict[int, torch.Tensor]
-    ) -> tuple[int, torch.Tensor] | None:
-        """Optionally launch a later layer's Engram projection before this layer."""
-        return None
+    ) -> dict[int, Any]:
+        """Launch later layers' Engram projections before this layer, if any: ``{layer_id: kv}``."""
+        return {}
 
     # ------------------------------------------------------------------
     # Bounded-replay boundary hooks
@@ -2863,6 +4086,42 @@ class DeepseekV4Model(DecoderModel):
         """
         raise NotImplementedError
 
+    def _run_encoder_layers(
+        self,
+        attn_metadata,
+        inputs_embeds,
+        position_ids,
+        input_ids,
+        *,
+        replay_at,
+        image_mask=None,
+        engram=None,
+    ):
+        """Optionally run the layers before ``replay_at`` as one unit (e.g. a CUDA graph).
+
+        ``engram`` is the forward's ``(lookups, events, launcher)``. Returns the state after
+        those layers and the next layer's index, or ``None`` to run them in the layer loop.
+        V4 never replays a suffix, so it always declines.
+        """
+        return None
+
+    def _run_replayed_layers(
+        self, start, attn_metadata, position_ids, input_ids, hc_state, **layer_kwargs
+    ):
+        """Run layers ``start..`` on the replayed rows; ``layer_kwargs`` reach every layer.
+
+        Replay is refused when one of these layers has Engram, so none takes Engram inputs.
+        """
+        for layer in self.layers[start : self.num_hidden_layers]:
+            hc_state = layer(
+                position_ids=position_ids,
+                hc_state=hc_state,
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                **layer_kwargs,
+            )
+        return hc_state
+
     def _exit_bounded_replay(self, plan, attn_metadata, hidden_states):
         """Restore encoder-pass shape and metadata after a successful replayed suffix.
 
@@ -2878,6 +4137,11 @@ class DeepseekV4Model(DecoderModel):
     # in this method; everything between them (engram precompute + per-layer
     # event waits, the PP-rank branch, the layer loop) is identical. Factoring
     # them out keeps V4.1 from having to copy ~90 lines that would then drift.
+
+    def _fork_prologue(self, input_ids: torch.Tensor) -> Any:
+        """None, or the embedding and the stacked residual launched on a side stream: ``inputs_embeds``
+        and ``join(engram_embeddings)``, which returns the residual joined to the current stream."""
+        return None
 
     def _init_hc_state(self, hidden_states: torch.Tensor):
         """Seed the inter-layer mHC state from the ``[N, mult, hidden]`` stream.
@@ -2903,6 +4167,20 @@ class DeepseekV4Model(DecoderModel):
         return hc_state.residual.flatten(1)
 
 
+# The step-loop hooks validated on DeepSeek-V4 and V4.1.
+_DEEPSEEK_V4_RUNTIME_HOOKS = RuntimeHooks(
+    stage_decode_inputs=True, prioritize_decode_graphs=True, prompts_to_owners=True
+)
+_DEEPSEEK_V4_SPEC_RUNTIME_HOOKS = RuntimeHooks(
+    stage_decode_inputs=True,
+    prioritize_decode_graphs=True,
+    loop_on_execution_stream=True,
+    prompts_to_owners=True,
+    skip_adp_count_gather=True,
+    skip_verify_row_gather=True,
+)
+
+
 @register_auto_model("DeepseekV4ForCausalLM")
 class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, PretrainedConfig]):
     # Subclass hooks, so a variant can swap the model / logits path without
@@ -2910,6 +4188,33 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     model_cls = DeepseekV4Model
     logits_processor_cls = DeepseekV4LogitsProcessor
     weight_loader_cls = DeepseekV4WeightLoader
+
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Engram configs stay refused until they are validated with embedding rows."""
+        if self.model.use_engram:
+            return "Engram has not been validated with prompt_embeds"
+        return None
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Hash routing reads ids; embedding rows route on their placeholder id."""
+        return {"orig_input_ids": input_ids}
+
+    @classmethod
+    def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
+        """Validated with the DSpark draft embedded in the target checkpoint."""
+        return bool(getattr(model_config.spec_config, "draft_is_embedded_in_target", False))
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks:
+        """Staged decode inputs and priority decode graphs; speculative decoding also runs
+        the overlap loop on the execution stream."""
+        if self.spec_config is not None:
+            return _DEEPSEEK_V4_SPEC_RUNTIME_HOOKS
+        return _DEEPSEEK_V4_RUNTIME_HOOKS
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
@@ -2946,6 +4251,14 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
         """
         return "PYTHON"
 
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the flattened mHC hidden width passed to MTP."""
+        hidden_size = getattr(pretrained_config, "hidden_size", None)
+        if hidden_size is None:
+            return None
+        return hidden_size * getattr(pretrained_config, "hc_mult", 1)
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         model_config = _normalize_deepseek_v4_nvfp4_mixed_precision_config(model_config)
         self.mapping_with_cp = None
@@ -2981,6 +4294,12 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
             model=self.model_cls(model_config, mapping_with_cp=self.mapping_with_cp),
             model_config=model_config,
         )
+        # FP8 block-scale projections race the small-M kernel against the quantized GEMM; on SM107
+        # prefill-sized MXFP8 projections run on the CuTe DSL GEMM.
+        for module in self.modules():
+            if isinstance(module, Linear):
+                module.use_fp8_small_m_gemm = True
+                module.use_sm107_mxfp8_prefill_gemm = True
         self.logits_processor = self.logits_processor_cls(
             model_config, self.model.hc_head, self.model.norm
         )
@@ -3110,14 +4429,40 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
             **kwargs,
         )
 
-    def load_weights(self, weights: Dict):
+    def load_weights(self, weights: Dict, allow_partial_loading: bool = False) -> None:
+        """Load checkpoint weights into this model.
+
+        Args:
+            weights: Mapping of checkpoint keys to tensors or lazy slices.
+            allow_partial_loading: Allow incremental bucketed refit reloads.
+        """
         weight_loader = self.weight_loader_cls(self)
-        weight_loader.load_weights(weights)
+        weight_loader.load_weights(weights, allow_partial_loading=allow_partial_loading)
 
     def _post_load_decoder_layers(self) -> nn.ModuleList:
         return self.model.layers[: self.config.num_hidden_layers]
 
+    def _clear_partial_staging(self) -> None:
+        staged = self.__dict__.get("_v4_partial_moe_staging")
+        if staged:
+            staged.clear()
+
+    def pre_reload_weights(self) -> None:
+        self._clear_partial_staging()
+
+    def abort_update_weights(self) -> None:
+        self._clear_partial_staging()
+
     def post_load_weights(self):
+        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
+        if moe_staged:
+            leftover = [f"moe:{k}" for k in sorted(moe_staged)]
+            self._clear_partial_staging()
+            raise ValueError(
+                "DeepSeek-V4 partial weight update finished with incomplete staged "
+                f"weights: {leftover[:8]}"
+            )
+        super().post_load_weights()
         layers = self._post_load_decoder_layers()
         last_idx = len(layers) - 1
         for idx, layer in enumerate(layers):
@@ -3140,3 +4485,12 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
+        # The MTP and draft layers share the target's MegaMoE launch workspaces. A DSpark draft
+        # decided for its stages at its own load, which comes first; the target follows it.
+        draft = getattr(self, "draft_model", None)
+        draft_layers = getattr(draft, "mtp_layers", None) or []
+        dspark = getattr(draft, "dspark_model", None)
+        fuse_megamoe_shared_experts(
+            [*layers, *draft_layers],
+            required=getattr(dspark, "megamoe_shared_expert_fusion", None),
+        )

@@ -21,6 +21,10 @@ import unittest.mock
 
 import pytest
 
+from tensorrt_llm.serve.api.visual_gen.metrics import (
+    build_visual_gen_server_timings,
+    build_visual_gen_timing_headers,
+)
 from tensorrt_llm.serve.scripts.benchmark_visual_gen import (
     REFERENCE_KEYS,
     SCALAR_PARAM_FIELDS,
@@ -36,10 +40,6 @@ from tensorrt_llm.serve.scripts.benchmark_visual_gen import (
     build_payload,
     build_visual_gen_result,
     load_workload,
-)
-from tensorrt_llm.serve.visual_gen_metrics import (
-    build_visual_gen_server_timings,
-    build_visual_gen_timing_headers,
 )
 
 PNG = base64.b64decode(
@@ -87,7 +87,6 @@ def test_cli_fields_are_the_documents_common_params():
     )
     request = workload.requests[0]
 
-    assert request.prompt == "p"
     assert request.model_dump(exclude_unset=True) == {"prompt": "p", "width": 64, "height": 64}
     assert {"width", "height", "num_frames", "frame_rate"} <= set(SCALAR_PARAM_FIELDS)
 
@@ -111,11 +110,12 @@ def test_cli_requests_override_the_fields_per_key():
         )
     )
 
-    assert [r.prompt for r in workload.requests] == ["a fox", "a cat"]
-    assert workload.requests[0].width == 1280
-    assert workload.requests[1].width == 720
+    requests = [request.model_dump() for request in workload.requests]
+    assert [r["prompt"] for r in requests] == ["a fox", "a cat"]
+    assert requests[0]["width"] == 1280
+    assert requests[1]["width"] == 720
     # From common_params, so the override does not drop the rest.
-    assert [r.num_frames for r in workload.requests] == [81, 81]
+    assert [r["num_frames"] for r in requests] == [81, 81]
 
 
 def test_cli_spelling_resolves_to_the_document_spelling(reference_file):

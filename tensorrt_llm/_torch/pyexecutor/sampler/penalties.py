@@ -30,12 +30,13 @@ Both compute the same formula, so a request decodes the same way whichever path
 serves it.
 """
 
-from dataclasses import dataclass
-from typing import Optional, Protocol
+from dataclasses import dataclass, field
+from typing import Callable, Optional, Protocol
 
 import torch
 
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
+from tensorrt_llm.bindings.executor import Request
 
 from ..llm_request import LlmRequest
 from .ops.vanilla import Fusions, occurrence_penalized_logits
@@ -53,7 +54,8 @@ __all__ = [
 ]
 
 
-def has_occurrence_penalty(request: LlmRequest) -> bool:
+def has_occurrence_penalty(request: LlmRequest | Request) -> bool:
+    """Return whether sampling needs token counts for occurrence penalties."""
     sampling_config = request.sampling_config
     repetition = sampling_config.repetition_penalty
     presence = sampling_config.presence_penalty
@@ -317,10 +319,12 @@ class PenaltyHandler:
         presence = sampling_config.presence_penalty
         frequency = sampling_config.frequency_penalty
         prompt_ignore_length = sampling_config.prompt_ignore_length
-        # min(prompt_ignore_length, inputLen), matching the C++ kernel.
+        # Cap prompt_ignore_length at the prompt as submitted (orig_prompt_len). A
+        # recompute grows py_orig_prompt_len over the generated tokens, and the ignored
+        # prefix must not reach them.
         prompt_ignore_length = min(
             prompt_ignore_length if prompt_ignore_length is not None else 0,
-            request.py_orig_prompt_len,
+            request.orig_prompt_len,
         )
         if prompt_ignore_length > 0:
             self._needs_prefix = True
@@ -397,7 +401,12 @@ class PenaltyHandler:
         state: "PenaltyHandler._SlotState",
         vocab_size: int,
     ) -> None:
-        """Initialize one regular slot from its prompt exactly once."""
+        """Initialize one regular slot exactly once, from the tokens its request holds.
+
+        That is the prompt, plus any token the request generated before this sampler
+        first sees it. Such tokens come from a disaggregated context server, or from
+        before a pause the request replays. The sampler counts only the tokens it samples.
+        """
         if state.initialized:
             return
 
@@ -406,14 +415,54 @@ class PenaltyHandler:
         counts_cuda = self.store.counts_cuda
         assert counts_cuda is not None
 
-        prompt = request.get_tokens(0)[: request.py_orig_prompt_len]
+        prompt_len = request.py_orig_prompt_len
+        held = request.get_tokens(0)
         state.initialized = True
-        if not prompt:
+        base_row = slot * self._max_beam_width
+        # Under disaggregated Helix this is the CP rank's own slice of the prompt, so the
+        # ranks count different prompts and can sample different tokens.
+        if prompt_len:
+            self._seed_prompt(held[:prompt_len], slot, state, vocab_size)
+
+        # The generated tokens go to the row of the beam that holds them.
+        if len(held) <= prompt_len:
             return
+        num_beams = _get_max_beam_width(request) if state.uses_beam_search else 1
+        rows: list[int] = []
+        generated: list[int] = []
+        for beam in range(num_beams):
+            # Copy only the tail: get_tokens marshals a beam's whole history.
+            tail = (
+                held[prompt_len:]
+                if beam == 0
+                else request.get_tokens_range(beam, prompt_len, request.get_num_tokens(beam))
+            )
+            for token in tail:
+                if 0 <= token < vocab_size:
+                    rows.append(base_row + beam)
+                    generated.append(token)
+        if generated:
+            Fusions.update_occurrence_workspace(
+                counts_cuda,
+                self.store.presence_prefix_cuda,
+                self._to_device(rows, torch.int64),
+                self._to_device(generated, torch.int64),
+            )
+
+    def _seed_prompt(
+        self,
+        prompt: list[int],
+        slot: int,
+        state: "PenaltyHandler._SlotState",
+        vocab_size: int,
+    ) -> None:
+        """Count the prompt on every beam row of ``slot``, past its ignored prefix."""
+        counts_cuda = self.store.counts_cuda
+        assert counts_cuda is not None
+        base_row = slot * self._max_beam_width
 
         # One conversion for the whole prompt; the split point is just
         # prompt_ignore_length, so the two groups are plain slices.
-        base_row = slot * self._max_beam_width
         tokens = self._to_device(prompt, torch.int64)
         prefix_tokens = tokens[: state.prompt_ignore_length]
         counted_tokens = tokens[state.prompt_ignore_length :]
@@ -708,6 +757,9 @@ class PenaltyState:
     frequency: torch.Tensor
     active: torch.Tensor
     dummy_row: int
+    # Each row's current request (sampler_common.slot_owner_ref), so a request that reaches
+    # its slot without a context step (disaggregated generation) is still detected as new.
+    slot_owner: list[Optional[Callable[[], object]]] = field(default_factory=list, repr=False)
 
     @classmethod
     def create(
@@ -732,6 +784,7 @@ class PenaltyState:
             frequency=torch.zeros((rows,), dtype=torch.float32, device=device),
             active=torch.zeros((rows,), dtype=torch.bool, device=device),
             dummy_row=slot_capacity,
+            slot_owner=[None] * rows,
         )
 
 
@@ -988,6 +1041,27 @@ def build_row_mapping(
     return row_slots, intra_tokens, intra_valid
 
 
+def _or_prompt_bits(mask_row: torch.Tensor, ids: torch.Tensor, valid: torch.Tensor) -> None:
+    """OR one bit per valid id into ``mask_row``, a packed int32 bitmask row.
+
+    Bit ``i % 32`` of word ``i // 32`` stands for id ``i``. Several ids can share a
+    word and the same id can repeat, so the reduction has to be a bitwise OR, which
+    no scatter mode provides. Instead, a 0/1 presence entry is written for every bit
+    position (duplicates all write 1, so the order does not matter) and each group of
+    32 is folded into a word with a sum of disjoint powers of two. Dropped ids land
+    on a sink entry past the last bit. Shapes depend only on host-known sizes, so
+    nothing here waits for the device.
+    """
+    num_bits = mask_row.numel() * 32
+    present = torch.zeros(num_bits + 1, dtype=torch.int32, device=mask_row.device)
+    present.index_fill_(0, torch.where(valid, ids, num_bits), 1)
+    shifts = torch.arange(32, dtype=torch.int32, device=mask_row.device)
+    # In int32, bit 31 is INT32_MIN and the other bits sum to at most INT32_MAX, so
+    # no partial sum overflows and the result is the packed word itself.
+    words = (present[:num_bits].view(-1, 32) << shifts).sum(-1, dtype=torch.int32)
+    mask_row.bitwise_or_(words)
+
+
 def seed_prompt(
     spec_metadata: "SpecMetadataLike",
     slot: int,
@@ -1006,12 +1080,18 @@ def seed_prompt(
     multimodal models place placeholders above the vocab -- so they are dropped
     rather than allowed to index the workspace.
 
+    Runs once per new request on the executor thread, so it never synchronizes with
+    the device: every branch depends on host-known sizes only, the copy is
+    asynchronous (``prompt_tokens`` is expected in pinned memory), and dropped ids
+    are masked with a zero weight instead of being filtered out.
+
     No-op unless the penalty buffers exist (i.e. ``enable_penalty``).
     """
     if not getattr(spec_metadata, "enable_penalty", False):
         return
     state = spec_metadata.penalty_state
-    if state is None or prompt_tokens.numel() == 0:
+    num_tokens = prompt_tokens.numel()
+    if state is None or num_tokens == 0:
         return
     prompt_mask, counts = state.prompt_mask, state.counts
     # Live rows only. A negative index would wrap onto another request's row, and
@@ -1020,30 +1100,20 @@ def seed_prompt(
         return
 
     vocab_size = spec_metadata.vocab_size
-    tokens = prompt_tokens.to(device=prompt_mask.device, dtype=torch.int64)
-    ignore = max(0, min(prompt_ignore_length, tokens.numel()))
-    ignored, counted = tokens[:ignore], tokens[ignore:]
+    ignore = max(0, min(prompt_ignore_length, num_tokens))
+    tokens = prompt_tokens.to(device=prompt_mask.device, dtype=torch.int64, non_blocking=True)
+    # Out-of-vocab ids are clamped onto a real id and flagged invalid, so they can be
+    # given no effect without a data-dependent shape.
+    safe = tokens.clamp(0, vocab_size - 1)
+    valid = safe == tokens
 
-    ignored = ignored[(ignored >= 0) & (ignored < vocab_size)]
-    if ignored.numel():
-        # Deduplicate first: two ids in the same 32-id word must contribute both
-        # bits, so the reduction has to be a bitwise OR. scatter_reduce_ has no OR
-        # mode and 'amax' would keep only the larger bit; over unique ids the bits
-        # within a word are disjoint, so a plain sum IS their bitwise OR.
-        unique = torch.unique(ignored)
-        row = torch.zeros_like(prompt_mask[slot])
-        row.scatter_add_(
-            0,
-            unique // 32,
-            torch.ones_like(unique, dtype=torch.int32) << (unique % 32).to(torch.int32),
-        )
-        prompt_mask[slot] = prompt_mask[slot].bitwise_or(row)
+    if ignore > 0:
+        _or_prompt_bits(prompt_mask[slot], safe[:ignore], valid[:ignore])
 
-    counted = counted[(counted >= 0) & (counted < vocab_size)]
-    if counted.numel():
+    if ignore < num_tokens:
         # Counted like generated tokens: repeats must accumulate, so this is a real
-        # count rather than a bitmask.
-        counts[slot].scatter_add_(0, counted, torch.ones_like(counted, dtype=counts.dtype))
+        # count rather than a bitmask. Invalid ids add zero.
+        counts[slot].scatter_add_(0, safe[ignore:], valid[ignore:].to(counts.dtype))
 
 
 @torch.compile(dynamic=None, fullgraph=True)

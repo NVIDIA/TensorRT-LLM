@@ -39,7 +39,7 @@ shared data contracts, process boundaries, and request ownership.
 
 [`ModelEngine`](../../../tensorrt_llm/_torch/pyexecutor/model_engine.py) loads the model, resolves capacity and execution settings, constructs a model runner, and coordinates its lifecycle.
 `PyExecutor` calls `ModelEngine.forward` with scheduled requests, runtime resources, and the current speculative decoding state; the engine builds `ScheduledInputs` and delegates to a `ScheduledModelRunner`.
-`EncoderExecutor` instead passes `PackedInputs` through the engine to a `PackedModelRunner`.
+`EncoderExecutor` does not use `ModelEngine`: it builds its own `EncoderRunner` from the same setup steps (in `engine/model_setup.py`) and calls it directly with `PackedInputs`.
 
 The concrete runner owns input preparation, model execution, CUDA graphs, metadata, and output processing.
 `EncoderDecoderRunner` combines decoder execution with a separate encoder stage, which `PyExecutor` schedules through explicit encoder entry points.
@@ -60,6 +60,20 @@ The scheduler operates in two steps:
 Both CapacityScheduler and MicroBatchScheduler currently use C++ bindings.
 However, since the interfaces are implemented in Python, customization is possible.
 The document [scheduler.md](./scheduler.md) explains how to implement customized scheduling logic.
+
+### Native generation admission with KV Cache Manager V2
+
+Native generation admission defaults to off. Models can opt in with `RuntimeHooks.native_generation_admission`.
+Set `TLLM_V2_GEN_HOST_CPP=1` to enable it or `TLLM_V2_GEN_HOST_CPP=0` to disable it before engine startup.
+If you leave the variable unset, the scheduler uses the model default.
+Native generation admission requires the `gen_host` binding, single-beam requests and a scheduler without PEFT.
+The startup log reports whether the scheduler can use native generation admission.
+
+Python schedules the first request. Native generation admission can then process consecutive generation requests within the remaining budget.
+The first request must be in `GENERATION_IN_PROGRESS`, with at least two more requests and two free request slots.
+Python handles allocation failures and all requests after the generation prefix.
+The scheduler skips native generation admission when any request ID is already in flight.
+This often occurs with pipeline parallelism.
 
 ## ResourceManager
 

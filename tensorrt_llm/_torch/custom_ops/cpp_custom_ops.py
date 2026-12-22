@@ -4,6 +4,7 @@
 from typing import List, Optional, Tuple
 
 import torch
+from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 
@@ -13,8 +14,24 @@ from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 if IS_CUTLASS_DSL_AVAILABLE:
     from .cute_dsl_custom_ops import GroupedGemmInputsHelper
 
+# Keep module-level references to ordered-effect handles so FX/AOT dead-code
+# elimination never strips cross-GPU synchronization ops that have no tensor outputs.
+_ENGRAM_EFFECT_HANDLES: List[object] = []
+
 
 def _register_fake():
+
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_submit_fused")
+    def _(handle: int, routes: torch.Tensor, spin_cycles: int) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_wait_routes")
+    def _(handle: int, stream: int) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::moe_rebalance_halo_r_join")
+    def _(handle: int) -> None:
+        return None
 
     @torch.library.register_fake("trtllm::allreduce")
     def allreduce(
@@ -94,10 +111,6 @@ def _register_fake():
     ) -> None:
         return None
 
-    @torch.library.register_fake("trtllm::validate_allreduce_tuning_buckets")
-    def _(buckets: List[int]) -> None:
-        return None
-
     @torch.library.register_fake("trtllm::clear_allreduce_tactic_cache")
     def _() -> None:
         return None
@@ -137,7 +150,9 @@ def _register_fake():
           buffer_flags,
           rmsnorm_fusion,
           scale=None,
-          fusion_op: int = 0):
+          fusion_op: int = 0,
+          fp8_payload: bool = False,
+          trigger_completion_at_end: bool = True):
         from tensorrt_llm.functional import AllReduceFusionOp
         op = AllReduceFusionOp(fusion_op)
         if op == AllReduceFusionOp.NONE and rmsnorm_fusion:
@@ -229,10 +244,13 @@ def _register_fake():
     @torch.library.register_fake("trtllm::attn_res_add_rmsnorm_persistent_fwd")
     def _(layer_residual: torch.Tensor,
           layer_residual_add: Optional[torch.Tensor],
-          block_residual: torch.Tensor, res_weight: torch.Tensor,
-          rms_weight: torch.Tensor, output_rms_weight: torch.Tensor,
+          block_residual: torch.Tensor,
+          res_weight: torch.Tensor,
+          rms_weight: torch.Tensor,
+          output_rms_weight: torch.Tensor,
           rms_eps: float,
-          output_rms_eps: float) -> Tuple[torch.Tensor, torch.Tensor]:
+          output_rms_eps: float,
+          sm_reserve: int = 0) -> Tuple[torch.Tensor, torch.Tensor]:
         # Returns (updated_layer_residual, output), both [T, B, H]. The eager
         # implementation returns layer_residual itself as the first result when
         # layer_residual_add is None; that conditional aliasing cannot be
@@ -281,6 +299,8 @@ def _register_fake():
         out_dtype,
         output_buffer_kind: int = 0,
         group: Optional[List[int]] = None,
+        epilogue: int = 0,
+        d_scale: Optional[torch.Tensor] = None,
     ):
         shape = [i for i in mat_a.shape]
         shape[-1] = mat_b.shape[-1]
@@ -315,6 +335,16 @@ def _register_fake():
         ret = mat_a.new_empty(
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
+
+    if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
+
+        @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")
+        def _(hidden: torch.Tensor,
+              w2: torch.Tensor,
+              s2: torch.Tensor,
+              ctas: int,
+              enable_pdl: bool = True) -> torch.Tensor:
+            return hidden.new_empty((hidden.shape[0], w2.shape[0]))
 
     @torch.library.register_fake("trtllm::dsv3_router_gemm_op")
     def _(mat_a, mat_b, bias, out_dtype):
@@ -392,7 +422,13 @@ def _register_fake():
         pass
 
     @torch.library.register_fake("trtllm::dwdp_fabric_gather")
-    def _(dst_ptrs, src_ptrs, lines, row_starts, blocks_per_row, threads):
+    def _(dst_ptrs,
+          src_ptrs,
+          lines,
+          row_starts,
+          blocks_per_row,
+          threads,
+          use_tma=False):
         # Copies through raw device pointers; no return value.
         pass
 
@@ -445,6 +481,198 @@ def _register_fake():
         # to allocate and nothing to return.
         return None
 
+    @torch.library.register_fake("trtllm::csa2_sparse_context")
+    def _(bank: torch.Tensor,
+          q: torch.Tensor,
+          q_scale: Optional[torch.Tensor],
+          indices: torch.Tensor,
+          lens: torch.Tensor,
+          bmm1_scale: torch.Tensor,
+          bmm2_scale: torch.Tensor,
+          attn_sinks: Optional[torch.Tensor],
+          output: torch.Tensor,
+          output_scale: Optional[torch.Tensor] = None,
+          positions: Optional[torch.Tensor] = None,
+          rope_cos_sin: Optional[torch.Tensor] = None) -> None:
+        # Writes ``output`` (and ``output_scale``) in place.
+        return None
+
+    @torch.library.register_fake("trtllm::csa2_sparse_decode")
+    def _(q: torch.Tensor,
+          swa_pool: torch.Tensor,
+          swa_indices: torch.Tensor,
+          main_pool: Optional[torch.Tensor],
+          main_indices: Optional[torch.Tensor],
+          main_page_table: Optional[torch.Tensor],
+          token_requests: Optional[torch.Tensor],
+          token_visible: Optional[torch.Tensor],
+          main_page_size: int,
+          main_max_positions: int,
+          attn_sinks: torch.Tensor,
+          softmax_scale: float,
+          output: torch.Tensor,
+          workspace: torch.Tensor,
+          output_scale: Optional[torch.Tensor] = None,
+          positions: Optional[torch.Tensor] = None,
+          rope_cos_sin: Optional[torch.Tensor] = None) -> None:
+        # Writes ``output`` (and ``output_scale``) in place and uses ``workspace`` as scratch.
+        return None
+
+    @torch.library.register_fake(
+        "trtllm::csa2_fp4_paged_sparse_mqa_logits_sm103")
+    def _(q: torch.Tensor, scales: torch.Tensor, pages: torch.Tensor,
+          weights: torch.Tensor, schedule: torch.Tensor, blocks: int,
+          num_sms: int, enable_pdl: bool) -> torch.Tensor:
+        width = blocks * 8
+        stride = ((width + 511) // 512) * 512
+        return q.new_empty((q.shape[0], stride),
+                           dtype=torch.bfloat16)[:, :width]
+
+    @torch.library.register_fake("trtllm::csa2_gather_rmsnorm_bf16_d512_sm103")
+    def _(src: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor,
+          eps: float) -> torch.Tensor:
+        del weight, eps
+        return src.new_empty((indices.numel(), 512))
+
+    @torch.library.register_fake("trtllm::engram_adp_hash_exchange")
+    def _(h0: torch.Tensor,
+          h1: torch.Tensor,
+          stride0: int,
+          stride1: int,
+          counts: torch.Tensor,
+          state: torch.Tensor,
+          ticket: torch.Tensor,
+          peers: torch.Tensor,
+          flags_byte_base: int,
+          count: int,
+          rank: int,
+          grid: int,
+          nranks: int,
+          num_layers: int,
+          capacity: int,
+          heads: int,
+          sleep_ns: int = 128,
+          gathered: Optional[torch.Tensor] = None,
+          max_count: int = 0) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_adp_owner_push")
+    def _(weight: torch.Tensor, scale: torch.Tensor, offsets: torch.Tensor,
+          counts: torch.Tensor, state: torch.Tensor, ticket: torch.Tensor,
+          peers: torch.Tensor, rows_byte_base: int, flags_byte_base: int,
+          max_count: int, num_rows: int, grid: int, rank: int, nranks: int,
+          layer: int, num_layers: int, capacity: int, heads: int,
+          local_heads: int, head_start: int, dim: int, rpt: int,
+          mxfp4: bool) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_adp_receive_wait")
+    def _(state: torch.Tensor,
+          peers: torch.Tensor,
+          local_rows_ptr: int,
+          flags_byte_base: int,
+          local_count: int,
+          cols: int,
+          rank: int,
+          nranks: int,
+          sleep_ns: int = 64) -> torch.Tensor:
+        return state.new_empty((local_count, cols), dtype=torch.bfloat16)
+
+    @torch.library.register_fake("trtllm::engram_fused_gate_collapse_norm")
+    def _(x_prev: Optional[torch.Tensor],
+          hidden_in: torch.Tensor,
+          post_mix: Optional[torch.Tensor],
+          comb_mix: Optional[torch.Tensor],
+          kv: Optional[torch.Tensor],
+          gate_norm_prod: torch.Tensor,
+          pre_mix: torch.Tensor,
+          norm_weight: torch.Tensor,
+          residual_out: torch.Tensor,
+          y_bf16: Optional[torch.Tensor] = None,
+          y_fp8: Optional[torch.Tensor] = None,
+          y_sf: Optional[torch.Tensor] = None,
+          token_mask: Optional[torch.Tensor] = None,
+          engram_eps: float = 1e-5,
+          norm_eps: float = 1e-6,
+          valid_rows: int = -1) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_gate_sm103")
+    def _(hidden: torch.Tensor,
+          kv: torch.Tensor,
+          weight_prod: torch.Tensor,
+          output: torch.Tensor,
+          eps: float,
+          add_residual: bool = True,
+          use_pdl: bool = False) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_engram_lookup_direct_p2p")
+    def _(weight: torch.Tensor,
+          scale: torch.Tensor,
+          ids: torch.Tensor,
+          offsets: torch.Tensor,
+          local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          state: torch.Tensor,
+          total_tokens: int,
+          r0_tokens: int,
+          my_rank: int,
+          num_heads: int,
+          head_start: int,
+          local_heads: int,
+          packed_row_bytes: int,
+          max_ctas: int = 48,
+          spin_ns: int = 16,
+          mxfp4: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_exchange_v256")
+    def _(remote_src_ptr: int,
+          remote_bytes: int,
+          local_src_ptr: int,
+          local_dst_ptr: int,
+          local_bytes: int,
+          recv_dst_ptr: int,
+          recv_bytes: int,
+          local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          state: torch.Tensor,
+          push_ctas: int = 128,
+          spin_ns: int = 16,
+          use_pdl: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_wait")
+    def _(local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          spin_ns: int = 16,
+          auto_ack: bool = False,
+          device_idx: int = 0,
+          expected_epoch: int = -1) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_release")
+    def _(local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          device_idx: int = 0,
+          expected_epoch: int = -1) -> None:
+        return None
+
+    for op_name in (
+            "ep2_p2p_wait",
+            "ep2_p2p_release",
+    ):
+        op_overload = getattr(getattr(torch.ops.trtllm, op_name, None),
+                              "default", None)
+        if op_overload is not None:
+            _ENGRAM_EFFECT_HANDLES.append(
+                _register_effectful_op(op_overload, _EffectType.ORDERED))
+
     @torch.library.register_fake("trtllm::minimax_m3_fp8_indexer_qk_norm_rope")
     def minimax_m3_fp8_indexer_qk_norm_rope_fake(
         qk: torch.Tensor,
@@ -496,17 +724,30 @@ def _register_fake():
 
     @torch.library.register_fake(
         "trtllm::minimax_m3_fp8_qkv_indexer_norm_rope_kv_insert")
-    def _(packed: torch.Tensor, kv_cache: torch.Tensor,
-          index_k_cache: torch.Tensor, out_cache_loc: torch.Tensor,
-          num_heads_q: int, num_heads_kv: int, num_heads_index: int,
-          head_dim: int, rotary_dim: int, eps: float, q_weight: torch.Tensor,
-          k_weight: torch.Tensor, index_q_weight: torch.Tensor,
-          index_k_weight: torch.Tensor, rotary_cos_sin: torch.Tensor,
-          position_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _(
+        packed: torch.Tensor,
+        kv_cache: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        num_heads_q: int,
+        num_heads_kv: int,
+        num_heads_index: int,
+        head_dim: int,
+        rotary_dim: int,
+        eps: float,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        index_q_weight: torch.Tensor,
+        index_k_weight: torch.Tensor,
+        rotary_cos_sin: torch.Tensor,
+        position_ids: torch.Tensor,
+        index_out_cache_loc: Optional[torch.Tensor] = None,
+        kv_cache_is_arena: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Infer main and index query shapes without mutating either cache."""
         del kv_cache, index_k_cache, out_cache_loc, num_heads_kv, rotary_dim
         del eps, q_weight, k_weight, index_q_weight, index_k_weight
-        del rotary_cos_sin, position_ids
+        del rotary_cos_sin, position_ids, index_out_cache_loc, kv_cache_is_arena
         num_tokens = packed.shape[0]
         return (packed.new_empty((num_tokens, num_heads_q, head_dim),
                                  dtype=torch.float8_e4m3fn),
@@ -515,13 +756,30 @@ def _register_fake():
 
     @torch.library.register_fake(
         "trtllm::minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert")
-    def _(packed, kv_data_cache, kv_scale_cache, index_k_cache, out_cache_loc,
-          kv_quant_scale, num_heads_q, num_heads_kv, num_heads_index, head_dim,
-          rotary_dim, eps, q_weight, k_weight, index_q_weight, index_k_weight,
-          rotary_cos_sin, position_ids):
+    def _(packed,
+          kv_data_cache,
+          kv_scale_cache,
+          index_k_cache,
+          out_cache_loc,
+          kv_quant_scale,
+          num_heads_q,
+          num_heads_kv,
+          num_heads_index,
+          head_dim,
+          rotary_dim,
+          eps,
+          q_weight,
+          k_weight,
+          index_q_weight,
+          index_k_weight,
+          rotary_cos_sin,
+          position_ids,
+          index_out_cache_loc=None,
+          kv_cache_is_arena=False):
         del kv_data_cache, kv_scale_cache, index_k_cache, out_cache_loc
         del kv_quant_scale, num_heads_kv, rotary_dim, eps, q_weight, k_weight
         del index_q_weight, index_k_weight, rotary_cos_sin, position_ids
+        del index_out_cache_loc, kv_cache_is_arena
         num_tokens = packed.shape[0]
         return (packed.new_empty((num_tokens, num_heads_q, head_dim),
                                  dtype=torch.float8_e4m3fn),
@@ -574,7 +832,7 @@ def _register_fake():
                 activation.new_empty(scale_shape, dtype=activation.dtype))
 
     @torch.library.register_fake("trtllm::fp4_quantize")
-    def _(
+    def _fp4_quantize_fake(
         input: torch.Tensor,
         global_scale: torch.Tensor,
         sf_vec_size: int,
@@ -586,6 +844,51 @@ def _register_fake():
 
         return (input.new_empty(output_shape, dtype=torch.uint8),
                 global_scale.new_empty(scale_shape, dtype=torch.uint8))
+
+    if hasattr(torch.ops.trtllm.fp4_quantize, "sm_budget"):
+
+        @torch.library.register_fake("trtllm::fp4_quantize.sm_budget")
+        def _(input: torch.Tensor,
+              global_scale: torch.Tensor,
+              sf_vec_size: int,
+              sf_use_ue8m0: bool = False,
+              swizzled_layout: bool = True,
+              reserved_sms: int = 0):
+            return _fp4_quantize_fake(input, global_scale, sf_vec_size,
+                                      sf_use_ue8m0, swizzled_layout)
+
+    if hasattr(torch.ops.trtllm.fp4_quantize, "into"):
+
+        @torch.library.register_fake("trtllm::fp4_quantize.into")
+        def _(input: torch.Tensor,
+              globalScale: Optional[torch.Tensor],
+              out: torch.Tensor,
+              out_sf: torch.Tensor,
+              isSfSwizzledLayout: bool = True,
+              reserved_sms: int = 0) -> None:
+            return None
+
+    @torch.library.register_fake("trtllm::megamoe_stage_routes")
+    def _(ids: torch.Tensor,
+          weights: torch.Tensor,
+          ids_out: torch.Tensor,
+          weights_out: torch.Tensor,
+          live_row_word: Optional[torch.Tensor] = None,
+          live_ids: bool = True,
+          rest: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::megamoe_stage_inputs")
+    def _(x: torch.Tensor,
+          global_scale: torch.Tensor,
+          x_fp4: torch.Tensor,
+          x_sf: torch.Tensor,
+          ids: torch.Tensor,
+          weights: torch.Tensor,
+          ids_out: torch.Tensor,
+          weights_out: torch.Tensor,
+          live_row_word: Optional[torch.Tensor] = None) -> None:
+        return None
 
     @torch.library.register_fake("trtllm::fp4_quantize_with_reorder_residual")
     def _(
@@ -714,7 +1017,7 @@ def _register_fake():
         out_hidden_size = valid_hidden_size if valid_hidden_size is not None else hidden_size
 
         if output is not None:
-            return output
+            return hidden_states.new_empty(0, dtype=output.dtype)
 
         return hidden_states.new_empty((num_tokens, out_hidden_size),
                                        dtype=torch.bfloat16)
@@ -757,8 +1060,11 @@ def _register_fake():
         top_k: int,
         num_experts: int,
         eplb_local_stats: Optional[torch.Tensor] = None,
+        expert_id_payload_index: Optional[int] = None,
+        invalid_token_expert_id: Optional[int] = None,
         enable_rank_mask: bool = False,
         active_rank_mask: Optional[torch.Tensor] = None,
+        use_sentinel: bool = False,
     ) -> Tuple[List[torch.Tensor], int, torch.Tensor]:
         recv_tensors: List[torch.Tensor] = []
         for payload in input_payloads:
@@ -791,6 +1097,7 @@ def _register_fake():
         use_low_precision: bool = False,
         enable_rank_mask: bool = False,
         active_rank_mask: Optional[torch.Tensor] = None,
+        use_sentinel: bool = False,
     ) -> torch.Tensor:
         return payload.new_empty((local_num_tokens, payload.shape[2]))
 
@@ -812,6 +1119,49 @@ def _register_fake():
         invalid_expert_id: int,
     ) -> None:
         return None
+
+    @torch.library.register_fake("trtllm::adaptive_eplb_route_into")
+    def _(
+        ids: torch.Tensor,
+        counts: torch.Tensor,
+        starts: torch.Tensor,
+        slots: torch.Tensor,
+        cumulative_shares: torch.Tensor,
+        ep_rank: int,
+        out: torch.Tensor,
+        weights: Optional[torch.Tensor] = None,
+        weights_out: Optional[torch.Tensor] = None,
+        rows: Optional[torch.Tensor] = None,
+        forwards: Optional[torch.Tensor] = None,
+        enabled: Optional[torch.Tensor] = None,
+        first: bool = True,
+        live_row_word: Optional[torch.Tensor] = None,
+        x: Optional[torch.Tensor] = None,
+        x_global_scale: Optional[torch.Tensor] = None,
+        x_fp4: Optional[torch.Tensor] = None,
+        x_sf: Optional[torch.Tensor] = None,
+    ) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::adaptive_eplb_record")
+    def _(
+        ids: torch.Tensor,
+        rows: torch.Tensor,
+        forwards: torch.Tensor,
+        enabled: torch.Tensor,
+        first: bool = True,
+        live_row_word: Optional[torch.Tensor] = None,
+    ) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::adaptive_eplb_solve_shares")
+    def _(
+        load_rows: torch.Tensor,
+        layout: torch.Tensor,
+        ep_size: int,
+        costs: Optional[List[float]] = None,
+    ) -> torch.Tensor:
+        return layout.new_empty(layout.shape, dtype=torch.float64)
 
     @torch.library.register_fake("trtllm::moe_a2a_get_combine_payload_tensor")
     def _(
@@ -948,6 +1298,7 @@ def _register_fake():
         min_ps: torch.Tensor,
         seed: Optional[torch.Tensor] = None,
         offset: Optional[torch.Tensor] = None,
+        greedy_threshold: float = 0.0,
     ) -> torch.Tensor:
         return logits.new_empty((logits.shape[0], ), dtype=torch.int32)
 
@@ -960,6 +1311,7 @@ def _register_fake():
         min_ps: torch.Tensor,
         seed: Optional[torch.Tensor] = None,
         offset: Optional[torch.Tensor] = None,
+        greedy_threshold: float = 0.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return (
             logits.new_empty((logits.shape[0], ), dtype=torch.int32),
@@ -973,6 +1325,7 @@ def _register_fake():
         top_ks: torch.Tensor,
         top_ps: torch.Tensor,
         min_ps: torch.Tensor,
+        greedy_threshold: float = 0.0,
     ) -> torch.Tensor:
         return logits.new_empty(logits.shape, dtype=torch.float32)
 
@@ -989,6 +1342,38 @@ def _register_fake():
             draft_token_ids.new_empty((batch_size, num_draft + 1)),
             draft_token_ids.new_empty((batch_size, )),
         )
+
+    if hasattr(torch.ops.trtllm, "dsv4_draft_moe_sm103"):
+
+        @torch.library.register_fake("trtllm::dsv4_draft_moe_sm103")
+        def _draft_moe_sm103(
+            x: torch.Tensor, scales: torch.Tensor, w1: torch.Tensor,
+            s1: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
+            clamp: Optional[torch.Tensor], ids: torch.Tensor,
+            weights: torch.Tensor, offset: int, local: int,
+            table: Optional[torch.Tensor]
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = x.shape[0]
+            # Each active expert needs one tile before any can fill another.
+            routes = rows * 3
+            used = torch.sym_min(local, routes)
+            tiles = used + (routes - used) // 8
+            output = weights.new_empty((tiles * 8, 5120))
+            if table is not None:
+                return output, weights.new_empty((0, 3)), ids.new_empty((0, 8))
+            return output, weights.new_empty((0, 3)), ids.new_empty((rows, 3))
+
+    if hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"):
+
+        @torch.library.register_fake("trtllm::dspark_markov_chain_sm103")
+        def _(base: torch.Tensor, w2: torch.Tensor, w1: torch.Tensor,
+              bonus: torch.Tensor,
+              next_tokens: bool) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            batch, hops, _ = base.shape
+            tokens = base.new_empty((batch, hops), dtype=torch.int32)
+            next_inputs = (base.new_empty(
+                (batch, hops + 1), dtype=torch.int32) if next_tokens else None)
+            return tokens, next_inputs
 
     @torch.library.register_fake(
         "trtllm::mtp_sampling_and_accepted_draft_tokens_op")
@@ -1051,8 +1436,10 @@ def _register_fake():
         return packed, scale
 
     @torch.library.register_fake("trtllm::fp8_quantize_1x128_packed_ue8m0")
-    def _(input: torch.Tensor,
-          use_r128c4_layout: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    def _fp8_quantize_packed_fake(
+        input: torch.Tensor,
+        use_r128c4_layout: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         m, k = input.shape[0], input.shape[1]
         num_n_blocks = (k + 127) // 128
         num_packed_sf_k = (num_n_blocks + 3) // 4
@@ -1066,6 +1453,15 @@ def _register_fake():
                                             (1, m_aligned),
                                             dtype=torch.int32)
         return torch.empty_like(input, dtype=torch.float8_e4m3fn), scale
+
+    if hasattr(torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0, "sm_budget"):
+
+        @torch.library.register_fake(
+            "trtllm::fp8_quantize_1x128_packed_ue8m0.sm_budget")
+        def _(input: torch.Tensor,
+              use_r128c4_layout: bool = True,
+              reserved_sms: int = 0):
+            return _fp8_quantize_packed_fake(input, use_r128c4_layout)
 
     @torch.library.register_fake("trtllm::fp8_quantize_1x128_cutedsl_ue8m0")
     def _(input: torch.Tensor):
@@ -1112,6 +1508,30 @@ def _register_fake():
         out: Optional[torch.Tensor] = None,
     ) -> None:
         pass
+
+    @torch.library.register_fake("trtllm::gdn_verify")
+    def _(
+        qkv: torch.Tensor,
+        z: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        norm_weight: torch.Tensor,
+        fp8_scale: Optional[torch.Tensor],
+        norm_eps: float,
+        ssm_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        old_u: torch.Tensor,
+        old_k: torch.Tensor,
+        old_g: torch.Tensor,
+        cache_buf_idx: torch.Tensor,
+        prev_num_accepted_tokens: torch.Tensor,
+        replay_indices: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        dtype = torch.float8_e4m3fn if fp8_scale is not None else qkv.dtype
+        return qkv.new_empty((qkv.shape[0], z.shape[1] * z.shape[2]),
+                             dtype=dtype)
 
     @torch.library.register_fake("trtllm::causal_conv1d_update")
     def _(
@@ -1250,8 +1670,15 @@ def _register_fake():
             num_non_exiting_tiles = torch.empty((1, ),
                                                 dtype=torch.int32,
                                                 device=device)
+            from ..moe.fused_moe.routing import RoutingMethodType
+
+            # MiniMax2 routing writes bf16 weights whatever the bias dtype.
+            if routing_method_type == int(RoutingMethodType.MiniMax2):
+                token_final_scales_dtype = torch.bfloat16
+            else:
+                token_final_scales_dtype = routing_bias_dtype
             new_token_final_scales = torch.empty((num_tokens, top_k),
-                                                 dtype=routing_bias_dtype,
+                                                 dtype=token_final_scales_dtype,
                                                  device=device)
             return [
                 tile_idx_to_expert_idx, tile_idx_to_mn_limit,
@@ -1374,6 +1801,20 @@ def _register_fake():
             device=input.device)
         return output, output_sf
 
+    @torch.library.register_fake("trtllm::swiglu_nvfp4_quantize")
+    def _(
+        input: torch.Tensor,
+        global_sf: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        num_tokens = input.size(0)
+        interm_size = input.size(1) // 2
+        output = input.new_empty((num_tokens, interm_size // 2),
+                                 dtype=torch.float4_e2m1fn_x2)
+        output_sf = input.new_empty((fp4_utils.pad_up(num_tokens, 128) *
+                                     fp4_utils.pad_up(interm_size // 16, 4), ),
+                                    dtype=torch.uint8)
+        return output, output_sf
+
     @torch.library.register_fake("trtllm::moe_gelu")
     def _(
         input: torch.Tensor,
@@ -1482,13 +1923,17 @@ def _register_fake():
             sz, dtype=torch.int32), router_logits.new_empty(sz,
                                                             dtype=output_dtype)
 
+    @torch.library.register_fake("trtllm::alltoallv_tokens")
+    def _(input: torch.Tensor, counts: list[int], group: list[int],
+          rank: int) -> torch.Tensor:
+        return input.new_empty((len(group), counts[rank], input.shape[1]))
+
     @torch.library.register_fake("trtllm::alltoall_helix")
     def _(input_list, group, num_lists):
         num_ranks = len(group)
-        len(input_list) // num_ranks
         return [
-            input_list[i].new_empty((num_ranks, ) + i.shape)
-            for i in range(0, len(input_list), num_ranks)
+            tensor.new_empty((num_ranks, *tensor.shape))
+            for tensor in input_list[::num_ranks]
         ]
 
     @torch.library.register_fake("trtllm::alltoall_helix_native")
@@ -1497,7 +1942,8 @@ def _register_fake():
           workspace,
           cp_rank,
           cp_size,
-          zero_kv_mask=None):
+          zero_kv_mask=None,
+          is_lse=False):
         # Returns outputs with same shapes as inputs
         return partial_o.new_empty(partial_o.shape), softmax_stats.new_empty(
             softmax_stats.shape)
@@ -1530,15 +1976,23 @@ def _register_fake():
         return (_mk(), _mk(), _mk())
 
     @torch.library.register_fake("trtllm::helix_post_process")
-    def _(gathered_o, gathered_stats, scale):
+    def _(gathered_o, gathered_stats, scale, is_lse=False):
         return gathered_o.new_empty(*gathered_o.shape[1:])
 
     @torch.library.register_fake("trtllm::helix_post_process_native")
-    def _(gathered_o, gathered_stats, scale, cp_dim):
+    def _(gathered_o, gathered_stats, scale, cp_dim, is_lse=False):
         # Remove the dimension at cp_dim (context parallelism dimension)
         out_shape = list(gathered_o.shape)
         del out_shape[cp_dim]
         return gathered_o.new_empty(*out_shape)
+
+    @torch.library.register_fake("trtllm::lm_head_argmax")
+    def _(input: torch.Tensor, weight: torch.Tensor, vocab_offset: int,
+          round_logits: bool, scratch: torch.Tensor,
+          exchange_epoch: Optional[torch.Tensor], peer_buffers: List[int],
+          exchange_words: int, rank: int, tokens: torch.Tensor):
+        # Writes the greedy tokens into ``tokens`` in place.
+        return None
 
     @torch.library.register_fake("trtllm::tinygemm2")
     def _(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor):
@@ -1618,6 +2072,19 @@ def _register_fake():
         return b_q_weight.new_empty(
             (size_k // tile_size, size_n * tile_size // pack_factor),
             dtype=b_q_weight.dtype)
+
+    @torch.library.register_fake("trtllm::reorder_helix_mla_kv")
+    def _(gathered: torch.Tensor, cu_global: torch.Tensor,
+          global_offsets: torch.Tensor, cu_local: torch.Tensor,
+          local_offsets: torch.Tensor, rank_offsets: torch.Tensor,
+          tokens_per_block: int, lora_size: int,
+          rope_size: int) -> List[torch.Tensor]:
+        # One output row per gathered row: the compressed KV and k_pe parts.
+        num_tokens = gathered.shape[0]
+        return [
+            gathered.new_empty((num_tokens, lora_size)),
+            gathered.new_empty((num_tokens, rope_size)),
+        ]
 
     @torch.library.register_fake("trtllm::mla_rope_generation")
     def _(
@@ -1781,6 +2248,82 @@ def _register_fake():
         sf_size = ((m + 127) // 128) * 128 * ((n // sf_vec_size + 3) // 4) * 4
         sf_out = x.new_empty((sf_size, ), dtype=torch.uint8)
         return y_fp4, sf_out
+
+    @torch.library.register_fake("trtllm::fused_residual_norm_quant")
+    def _(
+        x: torch.Tensor,
+        y: Optional[torch.Tensor],
+        y_bias: Optional[torch.Tensor],
+        gate: Optional[torch.Tensor],
+        mode: int,
+        weight: Optional[torch.Tensor],
+        bias: Optional[torch.Tensor],
+        rows_per_batch: int,
+        eps: float,
+        inv_out_scale: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fake: x_out like x (empty without y) and e4m3 rows (empty in mode 0)."""
+        x_out = torch.empty_like(x) if y is not None else x.new_empty(0)
+        normed = (x.new_empty(x.shape, dtype=torch.float8_e4m3fn)
+                  if mode != 0 else x.new_empty(0, dtype=torch.float8_e4m3fn))
+        return x_out, normed
+
+    @torch.library.register_fake("trtllm::fmha_dense_fp8")
+    def _(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        scale_bmm1: Optional[torch.Tensor],
+        scale_out: torch.Tensor,
+        fp16_softmax: bool,
+        out_dtype: torch.dtype,
+    ):
+        return q.new_empty(q.shape, dtype=out_dtype)
+
+    @torch.library.register_fake("trtllm::fmha_paged_context_fp8")
+    def _(
+        q: torch.Tensor,
+        kv_pool: torch.Tensor,
+        block_tables: torch.Tensor,
+        seq_lens_kv: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_kv: torch.Tensor,
+        out: torch.Tensor,
+        scale_bmm1: torch.Tensor,
+        scale_out: torch.Tensor,
+        max_q_len: int,
+        max_kv_len: int,
+        head_dim_per_stage_kv: int,
+        allow_nvrtc: bool = False,
+    ) -> bool:
+        # The fail-safe answer: whether a cubin exists is known only at run
+        # time, and on False the caller runs FlashInfer, which is always valid.
+        return False
+
+    @torch.library.register_fake("trtllm::dit_v_amax")
+    def _(qkv: torch.Tensor, num_heads: int, head_dim: int):
+        return qkv.new_empty((1, ), dtype=torch.float32)
+
+    @torch.library.register_fake("trtllm::fused_dit_qk_norm_rope_fp8")
+    def _(
+        qkv: torch.Tensor,
+        num_heads: int,
+        head_dim: int,
+        eps: float,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        cos_emb: torch.Tensor,
+        sin_emb: torch.Tensor,
+        interleave: bool,
+        qk_mul: float,
+        v_amax: Optional[torch.Tensor],
+    ):
+        shape = (qkv.shape[0], num_heads, head_dim)
+        q8, k8, v8 = (qkv.new_empty(shape, dtype=torch.float8_e4m3fn)
+                      for _ in range(3))
+        return q8, k8, v8, qkv.new_empty((1, ), dtype=torch.float32)
 
     @torch.library.register_fake("trtllm::fused_adaptive_layernorm")
     def _(

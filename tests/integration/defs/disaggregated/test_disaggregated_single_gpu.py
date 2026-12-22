@@ -1,23 +1,42 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import asyncio
+import contextlib
 import os
 import pickle
-import platform
 import sys
+from collections.abc import Iterator
 
 import cloudpickle
 import pytest
-from defs.conftest import get_sm_version, skip_no_hopper, skip_pre_hopper
+from defs.common import single_host_ucx_env
+from defs.conftest import skip_no_hopper, skip_pre_hopper
+# MPI in this pytest process starts at import time, with the process's own
+# environment. MPIPoolExecutor applies env= in each worker after the worker's
+# MPI_Init, so env= sets the UCX that the workers' KV transfer uses, not
+# their MPI traffic.
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams
 from tensorrt_llm._utils import set_mpi_comm
+from tensorrt_llm.executor.mpi_session import MpiPoolSession
 from tensorrt_llm.llmapi import (CacheTransceiverConfig, CudaGraphConfig,
                                  KvCacheConfig, MpiCommSession)
-from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig
+from tensorrt_llm.llmapi.llm_args import Eagle3DecodingConfig, SchedulerConfig
 
 # With the Ray orchestrator, workers spawned through MPI hang inside ray.init()
 # on the Open MPI 5 shipped by the DLFW 26.08 base image: the raylet forked from
@@ -68,21 +87,6 @@ def unpublish_port_after_test():
     MPI.Close_port(port_name)
 
 
-def get_ucx_tls():
-    """Get UCX_TLS value based on GPU architecture.
-
-    Pre-Hopper GPUs need cuda_ipc excluded from UCX transports.
-    On some gb300 cluster, we need to set `cuda_copy,cuda_ipc,sm,self,tcp`
-    for UCX_TLS.
-    """
-    sm = get_sm_version()
-    if sm == 103 and "aarch" in platform.machine().lower():
-        return "cuda_copy,cuda_ipc,sm,self,tcp"
-    if sm < 90:
-        return "^cuda_ipc,ib,gdr_copy"
-    return "^ib,gdr_copy"
-
-
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(
     cloudpickle.dumps,
@@ -107,6 +111,34 @@ MODEL_PATHS = {
     "Qwen3-8B-FP8": "Qwen3/Qwen3-8B-FP8",
     "Qwen3-8B": "Qwen3/Qwen3-8B",
 }
+
+
+@contextlib.contextmanager
+def mpi_worker_pool(
+        env: dict[str, str],
+        mpi_info: MPI.Info | None = None) -> Iterator[MPIPoolExecutor]:
+    """Spawn the context and generation workers through ``MpiPoolSession``.
+
+    Unless ``FLASHINFER_WORKSPACE_BASE`` is set explicitly or
+    ``TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`` turns isolation off, each
+    worker gets its own FlashInfer workspace. An explicit
+    ``FLASHINFER_CUBIN_DIR`` is shared by both workers; populate it before
+    they start.
+
+    Args:
+        env: Variables to set in the workers, on top of those that
+            ``MpiPoolSession`` forwards from this process.
+        mpi_info: MPI info for spawning the workers; ``None`` for the
+            defaults.
+
+    Yields:
+        The pool's executor, which runs each submitted task on an idle worker.
+    """
+    session = MpiPoolSession(n_workers=2, env_overrides=env, mpi_info=mpi_info)
+    try:
+        yield session.mpi_pool
+    finally:
+        session.shutdown()
 
 
 def mpi_publish_name():
@@ -150,6 +182,19 @@ def mpi_send_termination_request(intercomm):
         intercomm.Disconnect()
 
 
+def mpi_wait_for_workers_ready(intercomm: MPI.Intercomm) -> None:
+    """Drain every startup outcome before allowing requests or collective shutdown."""
+    errors = []
+    for _ in range(intercomm.Get_remote_size()):
+        status = intercomm.recv(tag=MPI_READY)
+        if isinstance(status, dict):
+            errors.append(f"rank {status['rank']}: {status['error']}")
+        else:
+            print("Received ready signal.", flush=True)
+    if errors:
+        raise RuntimeError("Worker initialization failed: " + "; ".join(errors))
+
+
 def model_path(model_name):
     llm_models_root = os.environ["LLM_MODELS_ROOT"]
     for name, path in MODEL_PATHS.items():
@@ -163,7 +208,8 @@ async def run_worker(kv_cache_config,
                      pytorch_config,
                      model_name,
                      rank,
-                     support_cancel=False):
+                     support_cancel=False,
+                     preemption_events=None):
     assert isinstance(pytorch_config, dict)
     print(f"Running worker {rank}")
     try:
@@ -190,8 +236,17 @@ async def run_worker(kv_cache_config,
                   cache_transceiver_config=cache_transceiver_config)
         print(f"LLM created")
     except Exception as e:
-        print(f"Error creating LLM: {e}")
-        raise e
+        print(f"Error creating LLM: {e}", flush=True)
+        intercomm.send({
+            "rank": rank,
+            "error": f"{type(e).__name__}: {e}"
+        },
+                       dest=0,
+                       tag=MPI_READY)
+        # Stay in the shutdown protocol so the parent can disconnect all peers.
+        intercomm.recv(source=0, tag=MPI_REQUEST)
+        intercomm.Disconnect()
+        raise
 
     # Send ready signal
     print(f"Sending ready signal to main process")
@@ -207,6 +262,9 @@ async def run_worker(kv_cache_config,
                 break
 
             # Handle special commands
+            if requests == "GET_PREEMPTION_EVENTS":
+                intercomm.send(preemption_events, dest=0, tag=MPI_RESULT)
+                continue
             if requests == "GET_STATE":
                 state = llm.get_data_transceiver_state()
                 intercomm.send(state, dest=0, tag=MPI_RESULT)
@@ -322,7 +380,40 @@ def worker_entry_point(kv_cache_config,
                        pytorch_config,
                        model_name,
                        rank,
-                       support_cancel=False):
+                       support_cancel=False,
+                       exercise_preemption=False):
+    if exercise_preemption:
+        from unittest.mock import patch
+
+        from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import \
+            GenPreemption
+
+        events = {"paused": 0, "resumed": 0}
+        original_step = GenPreemption.step
+
+        def step(controller, active_requests, *args, **kwargs):
+            count = original_step(controller, active_requests, *args, **kwargs)
+            events["resumed"] += len(controller.resumed_ids)
+            if not events["paused"]:
+                for req in active_requests:
+                    if (req.is_generation_only_request
+                            and not req.is_dummy_request
+                            and req.py_decoding_iter >= 2):
+                        # Force the policy event so this short GPU test verifies actual
+                        # pause/resume scheduling without waiting for TTFT warmup.
+                        controller._pause(req)
+                        events["paused"] += 1
+                        return count - 1
+            return count
+
+        with patch.object(GenPreemption, "step", step):
+            return asyncio.run(
+                run_worker(kv_cache_config,
+                           cache_transceiver_config,
+                           pytorch_config,
+                           model_name,
+                           rank,
+                           preemption_events=events))
     return asyncio.run(
         run_worker(kv_cache_config,
                    cache_transceiver_config,
@@ -332,8 +423,11 @@ def worker_entry_point(kv_cache_config,
                    support_cancel=support_cancel))
 
 
-def verify_disaggregated(model: str, generation_overlap: bool,
-                         enable_cuda_graph: bool, prompt: str) -> None:
+def verify_disaggregated(model: str,
+                         generation_overlap: bool,
+                         enable_cuda_graph: bool,
+                         prompt: str,
+                         gen_preemption: bool = False) -> None:
     worker_pytorch_configs = []
 
     # Context worker
@@ -354,6 +448,10 @@ def verify_disaggregated(model: str, generation_overlap: bool,
              cuda_graph_config=CudaGraphConfig(
                  batch_sizes=[1]) if enable_cuda_graph else None))
 
+    if gen_preemption:
+        worker_pytorch_configs[1]["scheduler_config"] = SchedulerConfig(
+            gen_preemption={"tpot_budget": 0.1})
+
     # Both engines share one GPU and process one short request at a time.
     # Disable prefix reuse so the reference cannot populate the transfer path.
     kv_cache_configs = [
@@ -369,14 +467,21 @@ def verify_disaggregated(model: str, generation_overlap: bool,
         zip(kv_cache_configs, cache_transceiver_configs, worker_pytorch_configs,
             model_names, ranks))
 
+    if gen_preemption:
+        worker_args = [(*args, False, rank == 1)
+                       for rank, args in enumerate(worker_args)]
     port_name = mpi_publish_name()
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(
+            env={
+                **single_host_ucx_env(), "UCX_MM_ERROR_HANDLING":
+                "y",
+                **({
+                    "TLLM_GEN_ADMISSION_TTFT_PERCENTILE": "90"
+                } if gen_preemption else {})
+            }) as executor:
         futures = []
+        worker_arg = None
         try:
             for worker_arg in worker_args:
                 future = executor.submit(worker_entry_point, *worker_arg)
@@ -390,9 +495,7 @@ def verify_disaggregated(model: str, generation_overlap: bool,
             print("Launched all the workers.", flush=True)
             intercomm = mpi_initialize_intercomm(port_name)
 
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
-                print("Received ready signal.")
+            mpi_wait_for_workers_ready(intercomm)
             max_tokens = 25
             sampling_params = SamplingParams(max_tokens=max_tokens,
                                              ignore_eos=True,
@@ -425,6 +528,11 @@ def verify_disaggregated(model: str, generation_overlap: bool,
             output = responses[0]
             assert output[0].text == reference.text
             assert output[0].token_ids == reference.token_ids
+            if gen_preemption:
+                intercomm.send("GET_PREEMPTION_EVENTS", dest=1, tag=MPI_REQUEST)
+                events = intercomm.recv(source=1, tag=MPI_RESULT)
+                assert events["paused"] == 1
+                assert events["resumed"] == 1
         finally:
             print("Sending termination request", flush=True)
             mpi_send_termination_request(intercomm)
@@ -434,6 +542,16 @@ def verify_disaggregated(model: str, generation_overlap: bool,
             for future in futures:
                 future.result()
             print("All workers terminated.")
+
+
+@skip_pre_hopper
+@pytest.mark.parametrize("generation_overlap", [False, True])
+def test_disaggregated_gen_preemption_greedy_parity(generation_overlap):
+    verify_disaggregated("Qwen3-0.6B",
+                         generation_overlap,
+                         True,
+                         "What is the capital of Germany?",
+                         gen_preemption=True)
 
 
 @skip_no_hopper
@@ -495,12 +613,12 @@ def test_disaggregated_llama_context_capacity(model, enable_cuda_graph,
 
     prompt = "European Union is a political and economic union of 27 countries. The European Union is headquartered in Brussels, Belgium. The first president of the European Union was Jean-Claude Juncker. The current president is Ursula von der Leyen. The European Union is a major economic and political entity."
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
+        worker_arg = None
         try:
             for worker_arg in worker_args:
                 future = executor.submit(worker_entry_point, *worker_arg)
@@ -514,9 +632,7 @@ def test_disaggregated_llama_context_capacity(model, enable_cuda_graph,
             print("Launched all the workers.")
             intercomm = mpi_initialize_intercomm(port_name)
 
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
-                print("Received ready signal.")
+            mpi_wait_for_workers_ready(intercomm)
             max_tokens = 25
 
             requests = []
@@ -603,14 +719,14 @@ def test_disaggregated_spec_dec_batch_slot_limit(model, spec_dec_model_path,
     prompt = "What is the capital of Germany?"
     mpi_info = MPI.Info.Create()
     mpi_info.Set("oversubscribe", "true")
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y",
-                             "OMPI_MCA_rmaps_base_oversubscribe": "1"
-                         },
-                         mpi_info=mpi_info) as executor:
+    worker_env = {
+        **single_host_ucx_env(),
+        "UCX_MM_ERROR_HANDLING": "y",
+        "OMPI_MCA_rmaps_base_oversubscribe": "1",
+    }
+    with mpi_worker_pool(env=worker_env, mpi_info=mpi_info) as executor:
         futures = []
+        worker_arg = None
         try:
             for worker_arg in worker_args:
                 future = executor.submit(worker_entry_point, *worker_arg)
@@ -624,9 +740,7 @@ def test_disaggregated_spec_dec_batch_slot_limit(model, spec_dec_model_path,
             print("Launched all the workers.")
             intercomm = mpi_initialize_intercomm(port_name)
 
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
-                print("Received ready signal.")
+            mpi_wait_for_workers_ready(intercomm)
             max_tokens = 25
 
             requests = []
@@ -668,111 +782,152 @@ def test_disaggregated_spec_dec_batch_slot_limit(model, spec_dec_model_path,
             print("All workers terminated.")
 
 
-@pytest.mark.parametrize("model", ["Qwen3-0.6B"])
-@pytest.mark.parametrize("generation_overlap", [False, True])
-def test_disaggregated_logprobs(model, generation_overlap):
-    """Verify that logprobs propagate correctly from prefill to decode.
+@pytest.mark.parametrize("model", ["Qwen3-8B"])
+@pytest.mark.parametrize("spec_dec_model_path", ["Qwen3-8B-eagle3"])
+def test_disaggregated_spec_dec_logprobs(model, spec_dec_model_path):
+    """One-model speculative decoding scores every emitted token across the context/generation split.
 
-    Ensures first_gen_log_probs is carried in DisaggregatedParams
-    so the generation_only worker receives one logprob per token.
+    The context side scores the first token and hands it over in DisaggregatedParams; the generation side scores
+    the rest. The result must equal an aggregated run of the same request: same tokens, the first logprob carried
+    over unchanged, and the others within BF16 noise.
+
+    The context and generation engines are separate processes (TP1 each, one-model Eagle3, KV transfer through the
+    default cache transceiver) that share one GPU, as in the other tests of this file.
     """
+    spec_dec_config = Eagle3DecodingConfig(
+        speculative_model=model_path(spec_dec_model_path), max_draft_len=3)
     worker_pytorch_configs = [
-        dict(disable_overlap_scheduler=True),
-        dict(disable_overlap_scheduler=not generation_overlap),
+        dict(disable_overlap_scheduler=True,
+             speculative_config=spec_dec_config),
+        dict(disable_overlap_scheduler=False,
+             speculative_config=spec_dec_config),
     ]
-
-    kv_cache_configs = [KvCacheConfig(max_tokens=2048 * 8) for _ in range(2)]
+    kv_cache_configs = [
+        KvCacheConfig(max_tokens=512,
+                      enable_block_reuse=False,
+                      free_gpu_memory_fraction=0.4) for _ in range(2)
+    ]
     cache_transceiver_configs = [
         CacheTransceiverConfig(backend="DEFAULT") for _ in range(2)
     ]
     model_names = [model_path(model) for _ in range(2)]
-    ranks = [0, 1]
     worker_args = list(
         zip(kv_cache_configs, cache_transceiver_configs, worker_pytorch_configs,
-            model_names, ranks))
+            model_names, [0, 1]))
 
     port_name = mpi_publish_name()
-    max_tokens = 10
-    prompt = "What is the capital of Germany?"
-
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
-        futures = []
-        try:
-            for worker_arg in worker_args:
-                future = executor.submit(worker_entry_point, *worker_arg)
-                futures.append(future)
-        except Exception as e:
-            print(f"Error in worker {worker_arg}: {e}")
-            raise e
-
+    prompt = "What is the capital of Germany? Answer in one long sentence."
+    max_tokens = 24
+    sampling_params = SamplingParams(max_tokens=max_tokens,
+                                     ignore_eos=True,
+                                     top_k=1,
+                                     logprobs=0,
+                                     logprobs_simple_format=True)
+    mpi_info = MPI.Info.Create()
+    mpi_info.Set("oversubscribe", "true")
+    worker_env = {
+        **single_host_ucx_env(),
+        "UCX_MM_ERROR_HANDLING": "y",
+        "OMPI_MCA_rmaps_base_oversubscribe": "1",
+    }
+    with mpi_worker_pool(env=worker_env, mpi_info=mpi_info) as executor:
+        futures = [
+            executor.submit(worker_entry_point, *worker_arg)
+            for worker_arg in worker_args
+        ]
         intercomm = None
         try:
             intercomm = mpi_initialize_intercomm(port_name)
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
+            mpi_wait_for_workers_ready(intercomm)
 
-            # --- Context-only phase (prefill) with logprobs ---
-            ctx_requests = [(prompt,
-                             SamplingParams(max_tokens=max_tokens,
-                                            ignore_eos=True,
-                                            logprobs=1),
-                             DisaggregatedParams(request_type="context_only"))]
+            reference = send_requests_to_worker(
+                [(prompt, sampling_params, None)], 0, intercomm)[0][0]
+            assert len(reference.logprobs) == len(reference.token_ids)
 
-            ctx_responses = send_requests_to_worker(ctx_requests, 0, intercomm)
-            ctx_output = ctx_responses[0][0]
+            ctx = send_requests_to_worker(
+                [(prompt, sampling_params,
+                  DisaggregatedParams(request_type="context_only"))], 0,
+                intercomm)[0][0]
+            params = ctx.disaggregated_params
+            assert len(ctx.token_ids) == 1
+            # The first token's logprob travels with it.
+            assert params.first_gen_log_probs is not None
+            first = float(params.first_gen_log_probs[0])
+            assert first <= 0.0
 
-            assert ctx_output.disaggregated_params is not None
-            assert ctx_output.disaggregated_params.request_type == "context_only"
-            assert len(ctx_output.token_ids) == 1
-
-            # The context phase must populate first_gen_log_probs.
-            dp = ctx_output.disaggregated_params
-            assert dp.first_gen_log_probs is not None, (
-                "first_gen_log_probs should be populated by the context phase")
-            assert len(dp.first_gen_log_probs) >= 1
-            for lp_entry in dp.first_gen_log_probs:
-                assert isinstance(lp_entry, dict)
-                for token_id, logprob_obj in lp_entry.items():
-                    assert isinstance(token_id, int)
-                    assert logprob_obj.logprob <= 0.0, (
-                        "Log probabilities must be non-positive")
-
-            # --- Generation-only phase (decode) with logprobs ---
-            dp.request_type = "generation_only"
-            gen_requests = [(prompt,
-                             SamplingParams(max_tokens=max_tokens,
-                                            ignore_eos=True,
-                                            logprobs=1), dp)]
-
-            gen_responses = send_requests_to_worker(gen_requests, 1, intercomm)
-            gen_output = gen_responses[0][0]
-
-            # Without first_gen_log_probs propagation this either crashes
-            # (AttributeError) or returns fewer logprobs than tokens.
-            assert gen_output.logprobs is not None, (
-                "Generation phase should return logprobs")
-            assert len(gen_output.logprobs) == len(gen_output.token_ids), (
-                f"Expected one logprob per token: got {len(gen_output.logprobs)}"
-                f" logprobs for {len(gen_output.token_ids)} tokens")
-
-            for pos_idx, lp_entry in enumerate(gen_output.logprobs):
-                assert isinstance(
-                    lp_entry, dict), (f"logprobs[{pos_idx}] should be a dict")
-                for token_id, logprob_obj in lp_entry.items():
-                    assert isinstance(token_id, int)
-                    assert logprob_obj.logprob <= 0.0
-
-        except Exception as e:
-            print(f"Exception encountered: {e}", flush=True)
-            raise e
+            params.request_type = "generation_only"
+            gen = send_requests_to_worker([(prompt, sampling_params, params)],
+                                          1, intercomm)[0][0]
+            assert gen.token_ids == reference.token_ids
+            assert len(gen.logprobs) == len(gen.token_ids)
+            assert gen.logprobs[0] == first
+            diffs = [
+                abs(a - b) for a, b in zip(gen.logprobs, reference.logprobs)
+            ]
+            assert max(diffs) < 0.5 and sum(diffs) / len(diffs) < 0.1, diffs
         finally:
             mpi_send_termination_request(intercomm)
             for future in futures:
                 future.result()
+
+
+def check_logprobs_propagate(intercomm: MPI.Intercomm, prompt: str,
+                             max_tokens: int) -> None:
+    """Check that logprobs propagate from prefill to decode.
+
+    The context phase must carry first_gen_log_probs in DisaggregatedParams
+    so the generation_only worker returns one logprob per token.
+    """
+    # --- Context-only phase (prefill) with logprobs ---
+    ctx_requests = [(prompt,
+                     SamplingParams(max_tokens=max_tokens,
+                                    ignore_eos=True,
+                                    logprobs=1),
+                     DisaggregatedParams(request_type="context_only"))]
+
+    ctx_responses = send_requests_to_worker(ctx_requests, 0, intercomm)
+    ctx_output = ctx_responses[0][0]
+
+    assert ctx_output.disaggregated_params is not None
+    assert ctx_output.disaggregated_params.request_type == "context_only"
+    assert len(ctx_output.token_ids) == 1
+
+    # The context phase must populate first_gen_log_probs.
+    dp = ctx_output.disaggregated_params
+    assert dp.first_gen_log_probs is not None, (
+        "first_gen_log_probs should be populated by the context phase")
+    assert len(dp.first_gen_log_probs) >= 1
+    for lp_entry in dp.first_gen_log_probs:
+        assert isinstance(lp_entry, dict)
+        for token_id, logprob_obj in lp_entry.items():
+            assert isinstance(token_id, int)
+            assert logprob_obj.logprob <= 0.0, (
+                "Log probabilities must be non-positive")
+
+    # --- Generation-only phase (decode) with logprobs ---
+    dp.request_type = "generation_only"
+    gen_requests = [(prompt,
+                     SamplingParams(max_tokens=max_tokens,
+                                    ignore_eos=True,
+                                    logprobs=1), dp)]
+
+    gen_responses = send_requests_to_worker(gen_requests, 1, intercomm)
+    gen_output = gen_responses[0][0]
+
+    # Without first_gen_log_probs propagation this either crashes
+    # (AttributeError) or returns fewer logprobs than tokens.
+    assert gen_output.logprobs is not None, (
+        "Generation phase should return logprobs")
+    assert len(gen_output.logprobs) == len(gen_output.token_ids), (
+        f"Expected one logprob per token: got {len(gen_output.logprobs)}"
+        f" logprobs for {len(gen_output.token_ids)} tokens")
+
+    for pos_idx, lp_entry in enumerate(gen_output.logprobs):
+        assert isinstance(lp_entry,
+                          dict), (f"logprobs[{pos_idx}] should be a dict")
+        for token_id, logprob_obj in lp_entry.items():
+            assert isinstance(token_id, int)
+            assert logprob_obj.logprob <= 0.0
 
 
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
@@ -804,11 +959,10 @@ def test_disaggregated_cancel_gen_requests(model):
     num_cancel = 8
     max_tokens = 50
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y",
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
         try:
             futures.append(
@@ -825,13 +979,12 @@ def test_disaggregated_cancel_gen_requests(model):
             raise e
 
         intercomm = None
+        test_error = None
         try:
             print("Launched all workers.", flush=True)
             intercomm = mpi_initialize_intercomm(port_name)
 
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
-                print("Received ready signal.")
+            mpi_wait_for_workers_ready(intercomm)
 
             context_requests = []
             for _ in range(num_requests):
@@ -872,20 +1025,28 @@ def test_disaggregated_cancel_gen_requests(model):
 
         except Exception as e:
             print(f"Exception encountered: {e}", flush=True)
+            test_error = e
         finally:
             print("Sending termination request", flush=True)
             mpi_send_termination_request(intercomm)
 
             print("Waiting for all workers to terminate.", flush=True)
             for future in futures:
-                future.result()
+                try:
+                    future.result()
+                except Exception as e:
+                    print(f"Worker failed: {e}", flush=True)
+                    if test_error is None:
+                        test_error = e
             print("All workers terminated.")
+        if test_error is not None:
+            raise test_error
 
 
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
 @pytest.mark.parametrize("generation_overlap", [False, True])
-def test_disaggregated_logits(model, generation_overlap):
-    """Verify that generation logits propagate from prefill to decode in disagg."""
+def test_disaggregated_logits_and_logprobs(model, generation_overlap):
+    """Verify that generation logits and logprobs propagate from prefill to decode."""
     worker_pytorch_configs = []
 
     # Context worker
@@ -910,12 +1071,12 @@ def test_disaggregated_logits(model, generation_overlap):
     prompt = "What is the capital of Germany?"
     max_tokens = 10
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": get_ucx_tls(),
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
+        worker_arg = None
         try:
             for worker_arg in worker_args:
                 future = executor.submit(worker_entry_point, *worker_arg)
@@ -929,9 +1090,7 @@ def test_disaggregated_logits(model, generation_overlap):
             print("Launched all the workers.", flush=True)
             intercomm = mpi_initialize_intercomm(port_name)
 
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
-                print("Received ready signal.")
+            mpi_wait_for_workers_ready(intercomm)
 
             # --- Run aggregated request for reference ---
             agg_sp = SamplingParams(max_tokens=max_tokens,
@@ -1004,6 +1163,51 @@ def test_disaggregated_logits(model, generation_overlap):
                 ("First streaming chunk should have generation_logits "
                  "(first_gen_logits from prefill), but got None")
 
+            # --- generation_only that its first token ends (max_tokens=1) ---
+            # No decode step runs, so the response carries exactly the
+            # transferred first token and its logits.
+            ctx_responses3 = send_requests_to_worker(ctx_requests, 0, intercomm)
+            dp3 = ctx_responses3[0][0].disaggregated_params
+            dp3.request_type = "generation_only"
+            single_sp = SamplingParams(max_tokens=1,
+                                       ignore_eos=True,
+                                       return_generation_logits=True)
+            single_responses = send_requests_to_worker(
+                [(prompt, single_sp, dp3)], 1, intercomm)
+            single_output = single_responses[0][0]
+            assert list(single_output.token_ids) == list(dp3.first_gen_tokens)
+            assert single_output.finish_reason == "length"
+            assert single_output.generation_logits is not None, \
+                "max_tokens=1 generation_only should return the first token's logits"
+            assert single_output.generation_logits.shape[0] == 1
+
+            # --- generation_only whose first token is a stop token ---
+            # The request stops by STOP_WORDS at that token, as aggregated
+            # serving does: the stop token and its logits are trimmed, and no
+            # decode step adds a token after it. ignore_eos would also drop
+            # the stop words.
+            ctx_responses4 = send_requests_to_worker(ctx_requests, 0, intercomm)
+            dp4 = ctx_responses4[0][0].disaggregated_params
+            dp4.request_type = "generation_only"
+            first_token = dp4.first_gen_tokens[0]
+            stop_sp = SamplingParams(max_tokens=max_tokens,
+                                     ignore_eos=False,
+                                     stop_token_ids=[first_token],
+                                     return_generation_logits=True)
+            stop_responses = send_requests_to_worker([(prompt, stop_sp, dp4)],
+                                                     1, intercomm)
+            stop_output = stop_responses[0][0]
+            assert list(stop_output.token_ids) == []
+            assert stop_output.finish_reason == "stop"
+            assert stop_output.stop_reason == first_token
+            assert stop_output.generation_logits.shape[0] == 0
+
+            # No earlier request in this test shares a leading token with this
+            # prompt, so the context worker prefills it without block reuse.
+            check_logprobs_propagate(intercomm,
+                                     "Name three colors of the rainbow.",
+                                     max_tokens)
+
         except Exception as e:
             print(f"Exception encountered: {e}", flush=True)
             raise e
@@ -1017,15 +1221,66 @@ def test_disaggregated_logits(model, generation_overlap):
             print("All workers terminated.")
 
 
+def check_transfer_of_missing_blocks_fails(intercomm: MPI.Intercomm,
+                                           prompt: str) -> None:
+    """Check a generation_only request for blocks the sender lacks.
+
+    Worker 0 (sender) has none of the prompt's blocks in its reuse tree. The
+    sender must report the failure. Worker 1 (receiver) must return it as an
+    error before the hang detector fires, and then continue to serve requests.
+    """
+    # Get state from worker 0
+    print("Getting data_transceiver_state from empty worker 0", flush=True)
+    intercomm.send("GET_STATE", dest=0, tag=MPI_REQUEST)
+    state = intercomm.recv(source=0, tag=MPI_RESULT)
+    assert isinstance(state, bytes)
+    assert len(state) > 0
+    print(f"Got data_transceiver_state: {len(state)} bytes", flush=True)
+
+    # generation_only on worker 1 — sender has no blocks to serve.
+    print("Sending generation_only to worker 1 (sender has no blocks)",
+          flush=True)
+    DISAGG_REQ_ID = 43
+    disagg_params = DisaggregatedParams(
+        request_type="generation_only",
+        opaque_state=state,
+        first_gen_tokens=[0],
+        disagg_request_id=DISAGG_REQ_ID,
+    )
+    requests = [(prompt, SamplingParams(max_tokens=10,
+                                        ignore_eos=True), disagg_params)]
+    responses = send_requests_to_worker(requests, 1, intercomm)
+    assert len(responses) == 1
+    response = responses[0]
+    print(f"Worker 1 response: {response}", flush=True)
+    assert isinstance(response, str), \
+        f"Expected error string when sender has no blocks, got: {response!r}"
+    assert "cache transfer" in response.lower(), \
+        f"Expected cache-transfer error, got: {response!r}"
+
+    # Verify worker 1 still works for normal (non-disagg) requests
+    # after the failed transfer attempt.
+    print("Normal request on worker 1 after failed transfer", flush=True)
+    requests = [(prompt, SamplingParams(max_tokens=10, ignore_eos=True), None)]
+    responses = send_requests_to_worker(requests, 1, intercomm)
+    assert len(responses) == 1
+    output = responses[0][0]
+    print(f"Worker 1 normal output: {output.text}", flush=True)
+    assert len(output.token_ids) > 0, \
+        "Worker 1 should still serve normal requests after failed transfer"
+
+
 @pytest.mark.parametrize("model", ["Qwen3-0.6B"])
 @pytest.mark.parametrize("generation_overlap", [False])
 def test_arbitrary_kv_cache_transfer(model, generation_overlap):
     """Test KV cache transfer from the reuse tree.
 
     Flow:
-    1. Worker 0 runs a normal generate to fill the KV cache reuse tree.
-    2. Retrieve the data_transceiver_state from worker 0.
-    3. Worker 1 sends a generation_only request using the state from step 2.
+    1. Worker 0's reuse tree is empty. A generation_only request on worker 1
+       for those blocks fails with a cache-transfer error.
+    2. Worker 0 runs a normal generate to fill the KV cache reuse tree.
+    3. Retrieve the data_transceiver_state from worker 0.
+    4. Worker 1 sends a generation_only request using the state from step 3.
        The sender (worker 0) serves blocks directly from its reuse tree.
     """
     worker_pytorch_configs = []
@@ -1060,12 +1315,12 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
 
     prompt = "What is the capital of Germany?"
 
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": "^ib,gdr_copy",
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
+    with mpi_worker_pool(env={
+            **single_host_ucx_env(),
+            "UCX_MM_ERROR_HANDLING": "y",
+    }) as executor:
         futures = []
+        worker_arg = None
         try:
             for worker_arg in worker_args:
                 future = executor.submit(worker_entry_point, *worker_arg)
@@ -1079,9 +1334,12 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
             print("Launched all the workers.", flush=True)
             intercomm = mpi_initialize_intercomm(port_name)
 
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
-                print("Received ready signal.")
+            mpi_wait_for_workers_ready(intercomm)
+
+            # A prompt that shares no block with the prompts below, so the
+            # failed transfer leaves nothing that the later requests reuse.
+            check_transfer_of_missing_blocks_fails(
+                intercomm, "Tell me a short story about a lighthouse keeper.")
 
             # Normal generate on worker 0 to fill KV cache reuse tree
             print("Filling KV cache reuse tree on worker 0", flush=True)
@@ -1100,8 +1358,10 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
             print(f"Got data_transceiver_state: {len(state)} bytes", flush=True)
 
             # generation_only on worker 1 using state from worker 0.
-            # max_tokens=1 ensures only one decode step runs, so the test
-            # relies on the KV cache transfer delivering all prompt tokens.
+            # max_tokens=2 makes exactly one decode step run on the transferred
+            # KV, so the test relies on the transfer delivering all prompt
+            # tokens; with max_tokens=1 the first token alone ends the request
+            # and no decode step reads the KV.
             print("Sending generation_only to worker 1", flush=True)
             DISAGG_REQ_ID = 42
             disagg_params = DisaggregatedParams(
@@ -1110,15 +1370,15 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
                 first_gen_tokens=[0],
                 disagg_request_id=DISAGG_REQ_ID,
             )
-            requests = [(prompt, SamplingParams(max_tokens=1, ignore_eos=True),
+            requests = [(prompt, SamplingParams(max_tokens=2, ignore_eos=True),
                          disagg_params)]
             responses = send_requests_to_worker(requests, 1, intercomm)
             assert len(responses) == 1
             output = responses[0][0]
             print(f"Worker 1 output: {output.text}", flush=True)
             print(f"Worker 1 token_ids: {output.token_ids}", flush=True)
-            assert len(output.token_ids) > 0, \
-                "generation_only request should produce output tokens"
+            assert len(output.token_ids) == 2, \
+                "generation_only request should return max_tokens tokens"
 
             # Send a normal (non-disagg) request to worker 1 to verify
             # it still works properly after the KV cache transfer.
@@ -1155,137 +1415,6 @@ def test_arbitrary_kv_cache_transfer(model, generation_overlap):
                 f"Expected at most 1 cached token for unrelated prompt, got {cached2}"
             assert cached2 < cached1, \
                 "Unrelated prompt should have fewer cached tokens than transferred prompt"
-
-        except Exception as e:
-            print(f"Exception encountered: {e}", flush=True)
-            raise
-        finally:
-            print("Sending termination request", flush=True)
-            mpi_send_termination_request(intercomm)
-
-            print("Waiting for all workers to terminate. ", flush=True)
-            for future in futures:
-                future.result()
-            print("All workers terminated.")
-
-
-@pytest.mark.parametrize("model", ["Qwen3-0.6B"])
-@pytest.mark.parametrize("generation_overlap", [False])
-def test_arbitrary_kv_cache_transfer_missing_blocks(model, generation_overlap):
-    """Test that missing-block transfers fail.
-
-    When the receiver asks for blocks that don't exist on the sender,
-    the sender must notify the receiver so the request surfaces a
-    clear error instead of waiting for the hang detector.
-
-    Flow:
-    1. Worker 0 (sender) keeps an EMPTY KV cache reuse tree (no prior
-       generate call). Its reuse tree therefore has no blocks matching
-       any prompt the receiver might request.
-    2. Retrieve the data_transceiver_state from worker 0.
-    3. Worker 1 (receiver) sends a generation_only request using that
-       state. The sender attempts to look up the receiver's prompt
-       blocks in its empty reuse tree and fails with
-       "Couldn't find the requested block in the reuse tree".
-    4. The receiver surfaces the failure as an error string.
-    """
-    worker_pytorch_configs = []
-
-    # Worker 0 (sender)
-    worker_pytorch_configs.append(
-        dict(disable_overlap_scheduler=True,
-             cuda_graph_config=CudaGraphConfig()))
-
-    # Worker 1 (receiver)
-    worker_pytorch_configs.append(
-        dict(disable_overlap_scheduler=not generation_overlap,
-             cuda_graph_config=CudaGraphConfig()))
-
-    kv_cache_configs = [
-        KvCacheConfig(max_tokens=2048 * 8,
-                      enable_block_reuse=True,
-                      use_kv_cache_manager_v2=False) for _ in range(2)
-    ]
-    # Arbitrary transfer uses the C++ serialized DataTransceiverState protocol.
-    cache_transceiver_configs = [
-        CacheTransceiverConfig(backend="DEFAULT", transceiver_runtime="CPP")
-        for _ in range(2)
-    ]
-    model_names = [model_path(model) for _ in range(2)]
-    ranks = [0, 1]
-    worker_args = list(
-        zip(kv_cache_configs, cache_transceiver_configs, worker_pytorch_configs,
-            model_names, ranks))
-
-    port_name = mpi_publish_name()
-
-    prompt = "What is the capital of Germany?"
-
-    with MPIPoolExecutor(max_workers=2,
-                         env={
-                             "UCX_TLS": "^ib,gdr_copy",
-                             "UCX_MM_ERROR_HANDLING": "y"
-                         }) as executor:
-        futures = []
-        try:
-            for worker_arg in worker_args:
-                future = executor.submit(worker_entry_point, *worker_arg)
-                futures.append(future)
-        except Exception as e:
-            print(f"Error in worker {worker_arg}: {e}")
-            raise e
-
-        intercomm = None
-        try:
-            print("Launched all the workers.", flush=True)
-            intercomm = mpi_initialize_intercomm(port_name)
-
-            for _ in range(2):
-                intercomm.recv(tag=MPI_READY)
-                print("Received ready signal.")
-
-            # Get state from worker 0
-            print("Getting data_transceiver_state from empty worker 0",
-                  flush=True)
-            intercomm.send("GET_STATE", dest=0, tag=MPI_REQUEST)
-            state = intercomm.recv(source=0, tag=MPI_RESULT)
-            assert isinstance(state, bytes)
-            assert len(state) > 0
-            print(f"Got data_transceiver_state: {len(state)} bytes", flush=True)
-
-            # generation_only on worker 1 — sender has no blocks to serve.
-            print("Sending generation_only to worker 1 (sender has no blocks)",
-                  flush=True)
-            DISAGG_REQ_ID = 43
-            disagg_params = DisaggregatedParams(
-                request_type="generation_only",
-                opaque_state=state,
-                first_gen_tokens=[0],
-                disagg_request_id=DISAGG_REQ_ID,
-            )
-            requests = [(prompt, SamplingParams(max_tokens=10, ignore_eos=True),
-                         disagg_params)]
-            responses = send_requests_to_worker(requests, 1, intercomm)
-            assert len(responses) == 1
-            response = responses[0]
-            print(f"Worker 1 response: {response}", flush=True)
-            assert isinstance(response, str), \
-                f"Expected error string when sender has no blocks, got: {response!r}"
-            assert "cache transfer" in response.lower(), \
-                f"Expected cache-transfer error, got: {response!r}"
-
-            # Verify worker 1 still works for normal (non-disagg) requests
-            # after the failed transfer attempt.
-            print("Normal request on worker 1 after failed transfer",
-                  flush=True)
-            requests = [(prompt, SamplingParams(max_tokens=10,
-                                                ignore_eos=True), None)]
-            responses = send_requests_to_worker(requests, 1, intercomm)
-            assert len(responses) == 1
-            output = responses[0][0]
-            print(f"Worker 1 normal output: {output.text}", flush=True)
-            assert len(output.token_ids) > 0, \
-                "Worker 1 should still serve normal requests after failed transfer"
 
         except Exception as e:
             print(f"Exception encountered: {e}", flush=True)

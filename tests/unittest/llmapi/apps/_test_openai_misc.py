@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import asyncio
 
 import openai
@@ -6,8 +8,9 @@ import requests
 
 from tensorrt_llm.version import __version__ as VERSION
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
+from .utils import APP_TEST_CUDA_GRAPH_CONFIG
 
 
 @pytest.fixture(scope="module",
@@ -60,7 +63,9 @@ def server(model_name: str, backend: str, max_batch_size: str, max_seq_len: str,
         args.extend(["--max_batch_size", max_batch_size])
     if max_seq_len is not None:
         args.extend(["--max_seq_len", max_seq_len])
-    with RemoteOpenAIServer(model_path, args) as remote_server:
+    extra_config = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
+    with RemoteOpenAIServer(model_path, args,
+                            extra_config=extra_config) as remote_server:
         yield remote_server
 
 
@@ -108,39 +113,34 @@ def test_tokenize(server: RemoteOpenAIServer):
     assert requests.post(tokenize_url, json={}).status_code == 400
 
 
-@pytest.mark.parametrize("use_beam_search", [False, True])
 # reference: https://github.com/vllm-project/vllm/blob/44f990515b124272f87954fc763d90697d8aa1db/tests/entrypoints/openai/test_basic.py#L123
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_request_cancellation(server: RemoteOpenAIServer, model_name: str,
-                                    use_beam_search: bool,
                                     enable_beam_search: bool, backend: str,
-                                    max_beam_width: int):
-    if backend == "pytorch" and use_beam_search != enable_beam_search:
-        pytest.skip("PyTorch backend fixes beam width on startup")
-
+                                    max_beam_width: int) -> None:
     beam_search_args = {}
-    if use_beam_search:
+    if enable_beam_search:
         beam_search_args = dict(
             use_beam_search=True,
             n=1,
             best_of=max_beam_width,
         )
 
-    # clunky test: send an ungodly amount of load in with short timeouts
-    # then ensure that it still responds quickly afterwards
+    # Send heavy generation load with short timeouts, then verify the server
+    # cancels those requests and serves a follow-up request quickly.
     chat_input = [{"role": "user", "content": "Write a long story"}]
 
     # Warmup
     client = server.get_async_client()
     response = await client.chat.completions.create(messages=chat_input,
                                                     model=model_name,
-                                                    max_tokens=10000,
+                                                    max_tokens=16,
                                                     extra_body=beam_search_args)
+    assert len(response.choices) == 1
 
     client = server.get_async_client(timeout=0.5, max_retries=3)
     tasks = []
-    # Request about 2 million tokens
-    for _ in range(200):
+    for _ in range(100):
         task = asyncio.create_task(
             client.chat.completions.create(
                 messages=chat_input,

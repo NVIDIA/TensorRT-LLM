@@ -14,6 +14,37 @@ number of distinct functions entered rather than with lines executed.
 `COLLECTION.md` describes the data model and its blind spots; `../selection/SELECTION.md`
 covers how the consumer uses the result.
 
+## Report output
+
+With `--out-dir`, `pystart-report` writes only a small `cbts_report/index.html` summary by default.
+The normal `cbts_pystart_report.tar.gz` still contains the SQLite DB and that summary once each.
+Keep both members and their paths: the selector reads `cbts_touchmap.sqlite`; trt_jenkins reads
+the index for web publication, and forest reads it for coverage history. The publisher generates
+its own per-file pages from SQLite, so those pages need not be generated in L0 too.
+
+Both trt_jenkins and forest parse these lines as plain text after stripping HTML tags:
+
+- `N tests · M product files touched · K data files merged.` gives the test, touched-file,
+  and merged data-file counts.
+- `coverage rate: files A/B (P%), functions C/D (Q%)` gives the covered and total counts
+  for files and functions. Keep the percentages in the line; trt_jenkins also stores them.
+  The reporter emits this line when `--source-root` is set, as it is for the final Jenkins archive.
+
+Full HTML remains available on demand:
+
+```bash
+PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command coverage collection pystart-report \
+  --glob='.cbtscov.*.sqlite' --out-sqlite=cbts_touchmap.sqlite \
+  --out-dir=cbts_report --source-root=. --full-html
+```
+
+The post-merge coverage stage retains its ten-minute timeout; early architecture uploads retain
+their fifteen-minute timeout. AI analysis remains parallel: its HTTP request runs on the agent
+through `sh`, with a 15-second connection timeout and a 540-second total request timeout inside
+the existing ten-minute AI stage budget. Normal PR CI can test the reporter, but collection is
+gated on a `PostMerge` job name. An end-to-end Jenkins check needs a dedicated replay/job using
+the PR code and retained coverage inputs.
+
 ## Files
 
 This package (`cbts.coverage.collection`) holds the library code; the two files Python's `site`
@@ -31,7 +62,7 @@ machinery / pytest actually load by bare name live outside the `cbts` package, i
 | `hooks.py` | Explicit callback registry the bootstrap installs into when active, so peers (the pool patch, the pytest plugin) can call back without importing the guest-injected `sitecustomize` module. |
 | `import_watch.py` | The generic meta-path import-completion watcher (run a callback once a named module finishes executing), used by the bootstrap to install the pool patch as `mpi4py.futures` finishes importing, and to patch `_sync_set_data` as `mpi4py.futures._lib` finishes importing. |
 | `process_roles.py` | Generic launch-target detection: opts pip/cmake/ninja/Ray-infra subtrees out of instrumentation, and identifies an `mpi4py.futures` pool worker so only that process type defers activation. |
-| `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a split HTML report) and `--out-json` (the full `test -> [file::qualname]` map). |
+| `../../command/coverage/collection/pystart_report.py` | The CLI (`cbts.command coverage collection pystart-report`): unions compact databases and emits `--out-sqlite` (the selector artifact), `--out-dir` (a summary; add `--full-html` for per-file pages) and `--out-json` (the full `test -> [file::qualname]` map). |
 | `coveragerc.template`, `make_coveragerc.sh` | The runtime rcfile: `[run] source`, `include` and `data_file`, with `@...@` placeholders substituted into `$JOB_WORKSPACE/.coveragerc`. |
 
 The default scope covers library Python from both the installed wheel and checkout, all Python
@@ -49,13 +80,14 @@ top-level directories when the configured include patterns name literal top-leve
 ## When it runs
 
 `jenkins/L0_MergeRequest.groovy` decides pipeline-level eligibility and propagates it through
-`testFilter[cbts_coverage]`: the `ENABLE_CBTS_COVERAGE` kill switch plus the post-merge gate, so
-coverage runs on the official post-merge pipeline only.
+`testFilter[cbts_coverage]`: `ENABLE_CBTS_COVERAGE` and the official post-merge pipeline gate.
 
 `isCbtsStage()` in `jenkins/L0_Test.groovy` gates each stage on that flag plus:
 
-- not a perf stage, and not a TensorRT / CPP stage
-- single-GPU only — stages named with `-<N>_GPUs` or `-<N>_Nodes` are out of scope for phase 1
+- not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
+- single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
+- functional multi-node stages collect through shared-workspace rank synchronization using
+  the topology already exported by Slurm or the EFA launcher
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 Non-CBTS stages get an empty `.coveragerc` and run uninstrumented.
@@ -133,10 +165,10 @@ yet anyway.
 - **Unit tests** (`test_unittests_v2[entry]`): the inner pytest carries no plugin, so the whole batch
   runs under the one inherited `CBTS_TEST_ID`, which equals the test-db entry. This matches CBTS's
   selection granularity.
-- `co_qualname` gives `Class.method`, so results roll up function → class → file.
-- Comprehension, generator and lambda frames are skipped, and so is any frame whose qualname
-  contains `<locals>`: a decorator's `wrapper` or a registered callback leaves no row however often
-  it runs. The consumer widens such a change to file level; see `COLLECTION.md` §5.1.
+- `co_qualname` gives `Class.method`, so results roll up function → class → file. A named closure
+  (a decorator's `wrapper`, a registered callback) keeps its full nested qualname and rolls up the
+  same way; only a generator expression or lambda frame is skipped, since neither has a positional
+  identity to record one by. See `COLLECTION.md` §5.1.
 
 ## Taint
 
@@ -246,21 +278,22 @@ into `process` without implying the process ever ran a test to completion.
 
 ## Output
 
-Every instrumented process saves every `CBTS_PERIODIC_SAVE_SECONDS` (default 5s), and the pytest
-process flushes the session's whole record — touches, outcomes and taints — at
-`pytest_sessionfinish`.
+Every instrumented process checks every `CBTS_PERIODIC_SAVE_SECONDS` (default 5s) and rewrites its
+leaf only when its record changed since the last save (or after a fork), and the pytest process
+flushes the session's whole record — touches, outcomes and taints — at `pytest_sessionfinish`.
 
 Per-process `.cbtscov.<stage>.<host>.X<rand>.pid<N>.sqlite` files ride back inside the standard
 `results-<stage>.tar.gz` under `cbts/`. Travelling inside a compressed tarball keeps their plaintext
 product paths away from the publish-artifacts guardword scanner, which byte-matches raw files and
 does not recurse into archives.
 
-`L0_MergeRequest.groovy` uploads SQLite-only x86 and SBSA tarballs once their single-GPU stages
-finish; the coverage selector requires both and merges their compact databases. The later Test
-Coverage stage merges every stage's files through `pystart_report.py` and uploads
+On post-merge runs, `L0_MergeRequest.groovy` uploads SQLite-only x86 and SBSA checkpoints once their
+single-GPU stages finish. The selector reads the final combined artifact rather than those early
+checkpoints. The later Test Coverage stage merges all collected single-GPU and multi-GPU files
+through `pystart_report.py` and uploads
 `cbts_pystart_report.tar.gz`, holding `cbts_touchmap.sqlite` (the indexed selector artifact, with a
-`meta` table carrying the coverage rate) and `cbts_report/` (the split HTML report; open
-`cbts_report/index.html` after extracting).
+`meta` table carrying the coverage rate) and `cbts_report/index.html` (the summary). Add
+`--full-html` to also generate the split HTML report.
 
 For a coverage-rate report, pass the checkout as `--source-root`. The report reads include patterns
 from the same template as the collector, so its denominator covers the same library, examples,
@@ -284,7 +317,7 @@ c.execute("SELECT DISTINCT test FROM touch_rows WHERE file = ?",
 # function-level (phase 2): tests that entered a specific function/method
 c.execute("SELECT DISTINCT test FROM touch_rows WHERE file = ? AND qualname = ?",
           ("tensorrt_llm/_torch/pyexecutor/py_executor.py", "PyExecutor.forward")).fetchall()
-# per-stage: coverage is attributed to the single-GPU stage it came from
+# per-stage: coverage is attributed to the stage it came from
 c.execute("SELECT DISTINCT test FROM touch_rows WHERE file = ? AND stage = ?",
           ("tensorrt_llm/_torch/pyexecutor/py_executor.py", "RTXPro6000D-PyTorch-1")).fetchall()
 # coverage rate + schema version
@@ -317,3 +350,55 @@ cd tests/integration/defs
 pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestLlama3_1_8B::test_nvfp4"
 cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.smoke*.sqlite'
 ```
+
+
+## Functional multi-node collection
+
+`GB200-8_GPUs-2_Nodes-PyTorch-{1,2}` and
+`GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-{1,2,3}` use `multi_node.py` to synchronize
+persistent MGMN ranks over the shared Slurm workspace. The official-post-merge
+collection gate and existing single-node context channel are unchanged. The
+coverage selector continues to preserve multi-node stages/cases at baseline;
+this is collection support only.
+
+Each test waits for all configured service ranks to switch context before setup, then
+requests an atomic SQLite snapshot from every rank after teardown. Final flush
+proofs travel inside the existing `process_diagnostic` records, so hierarchical
+merges preserve them without a schema change. The final HTML report links
+`multi_node_ranks.json`, which checks the configured ranks and hosts, matching flush tokens,
+coordinator evidence and existing outcome/taint metadata. Old periodic snapshots
+cannot stand in for a missing final flush. Missing acknowledgments taint coverage
+without changing pytest's result. See `COLLECTION.md` for CI acceptance checks.
+
+The twelve measured stages include five GB200 shards (17 configured cases), three
+GB300 2-node/8-GPU shards (17), three GB300 4-node/16-GPU shards (10), and
+`DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1` (1).
+The EFA shard is functional despite its name; actual performance stages remain
+excluded. MGMN rank 0 on CTX_0 and GEN_0 maps to global coverage ranks 0 and 1.
+Each EFA pytest coordinator uses its own role-scoped marker and flush request;
+completeness requires CTX_0, GEN_0, DISAGG_SERVER and BENCHMARK, both GPU ranks,
+and two distinct worker hosts. Role-scoped requests must not overwrite each other.
+
+Coverage transfers use three explicit attempts with backoff, discard partial
+archives and validate gzip/tar integrity before publishing locally. A nonzero
+SCP status is retryable even when the execution helper returns rather than raises.
+The merged report accepts `--expected-junit '*/results*.xml'` to include executed
+cases whose entire coverage archive is absent. An observed 13/13 cannot conceal
+four executed cases missing from the inputs. The `complete` flag also requires a
+passed, untainted outcome. Reconcile incomplete rows with JUnit: waived tests did
+not execute, and a functional failure can still have every rank's final snapshot.
+Check raw flush proofs separately; neither is a passing coverage sample. This
+report does not change CBTS selection.
+
+Validate every executed case and raw rank snapshot before measuring overhead.
+For A/B, keep the source revision, selected stages, GPU topology, image and test
+configuration identical; force fresh execution without reusing test results.
+Report pytest session duration and collector synchronization/flush time separately
+from queueing, container preparation, transfer and final report generation.
+Rank synchronization logs include phase, role scope and elapsed seconds.
+
+EFA `trtllm-serve` children also save before default SIGTERM termination, including
+Uvicorn's signal replay after graceful shutdown. The process still exits with
+its original signal status. A failed final save closes without LEAVE; EFA's
+strict context channels preserve that incomplete status even if EOF races with
+STOP. Other stages retain their existing channel and signal behavior.

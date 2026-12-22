@@ -16,10 +16,8 @@
 # Whole-archive keeps the poison listener's static registration in each test.
 add_library(tllm_kv_cache_test_support STATIC EXCLUDE_FROM_ALL
             kvCacheManagerV2PoisonCheck.cpp)
-target_link_libraries(
-  tllm_kv_cache_test_support
-  PUBLIC tllm::kv_cache
-  PRIVATE gtest)
+target_link_libraries(tllm_kv_cache_test_support
+                      PRIVATE tllm::kv_cache_host_memory gtest)
 target_compile_features(tllm_kv_cache_test_support PRIVATE cxx_std_20)
 
 add_tllm_gtest(
@@ -100,8 +98,15 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
-  contextTransferCoordinatorTest SOURCES contextTransferCoordinatorTest.cpp
-  FULL_STACK LABELS "unit;full-stack;host")
+  contextTransferCoordinatorTest
+  OWNER
+  batch-manager
+  SOURCES
+  contextTransferCoordinatorTest.cpp
+  LINK_LIBRARIES
+  tllm::context_transfer_consensus
+  LABELS
+  "unit;batch-manager;host")
 
 add_tllm_gtest(
   evictionPolicyTest
@@ -142,6 +147,30 @@ add_tllm_gtest(
   kvCacheManagerFabricMemoryTest.cpp
   LINK_LIBRARIES
   tllm::kv_cache_legacy
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
+  kvCacheManagerV2StreamingEventTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2StreamingEventTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;host")
+
+add_tllm_gtest(
+  kvCacheManagerV2CudaContextScopeTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2CudaContextScopeTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
   LABELS
   "unit;batch-manager;gpu")
 
@@ -241,6 +270,18 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2RemoteIoPoolTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2RemoteIoPoolTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
   kvCacheManagerV2StatsTest
   OWNER
   batch-manager
@@ -263,6 +304,31 @@ add_tllm_gtest(
   $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
   LABELS
   "unit;batch-manager;host")
+
+add_tllm_gtest(
+  kvCacheManagerV2SmallObjectPoolTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2SmallObjectPoolTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;host")
+
+add_tllm_gtest(
+  kvCacheManagerV2LocalityTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2LocalityTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu"
+  REQUIRES_GPU)
 
 add_tllm_gtest(
   kvCacheManagerV2ReentrantSharedMutexTest
@@ -289,6 +355,18 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2GeneratorTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2GeneratorTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;host")
+
+add_tllm_gtest(
   kvCacheManagerV2DigestPoolTest
   OWNER
   batch-manager
@@ -299,6 +377,18 @@ add_tllm_gtest(
   $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
   LABELS
   "unit;batch-manager;host")
+
+add_tllm_gtest(
+  kvCacheManagerV2HostDropTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2HostDropTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu")
 
 add_tllm_gtest(
   kvCacheUtilsTest
@@ -333,11 +423,28 @@ add_tllm_gtest(
   LABELS
   "unit;batch-manager;gpu")
 
-add_tllm_gtest(peftCacheManagerTest SOURCES peftCacheManagerTest.cpp FULL_STACK
-               LABELS "unit;full-stack;gpu")
+add_tllm_gtest(
+  peftCacheManagerTest
+  OWNER
+  batch-manager
+  SOURCES
+  peftCacheManagerTest.cpp
+  LINK_LIBRARIES
+  tllm::peft_cache
+  tllm::runtime_numpy
+  LABELS
+  "unit;batch-manager;gpu")
 
-add_tllm_gtest(rnnCacheFormatterTest SOURCES rnnCacheFormatterTest.cpp
-               FULL_STACK LABELS "unit;full-stack;host")
+add_tllm_gtest(
+  rnnCacheFormatterTest
+  OWNER
+  batch-manager
+  SOURCES
+  rnnCacheFormatterTest.cpp
+  LINK_LIBRARIES
+  tllm::batch_rnn_cache_routing
+  LABELS
+  "unit;batch-manager;rnn;host")
 
 add_tllm_gtest(
   agentTreeTest

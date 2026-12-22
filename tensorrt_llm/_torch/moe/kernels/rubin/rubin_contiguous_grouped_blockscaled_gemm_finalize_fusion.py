@@ -1617,6 +1617,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         cute.arch.fence_proxy("async.shared", space="cta")
 
                 # Async arrive accumulator buffer empty
+                cute.arch.fence_view_async_tmem_load()
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
@@ -1718,6 +1719,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             (cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, cutlass.Float8E8M0FNU, 32),
             (cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, cutlass.Float8E4M3FN, 16),
             (cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, cutlass.Float8E4M3FN, 32),
+            (cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, cutlass.FloatNV8E5M3FNU, 16),
+            (cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, cutlass.FloatNV8E5M3FNU, 32),
             # 2xFP8
             (cutlass.Float8E5M2, cutlass.Float8E5M2, cutlass.Float8E8M0FNU, 32),
             (cutlass.Float8E5M2, cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, 32),

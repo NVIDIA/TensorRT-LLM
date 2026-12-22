@@ -12,33 +12,54 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host-memory `mmap`/`madvise` helpers for file-backed page cache.
+"""Host-memory `mmap`/`madvise`/`fadvise` helpers for file-backed page cache.
 
-These utilities either advise the OS to drop the physical pages backing
-read-only file-backed mmap regions (e.g. safetensors shards) so the resident
-file cache cannot grow unbounded during weight load on host-memory-constrained
-nodes, or conversely fault a file's pages into the page cache ahead of use
-(`populate_file_pages`). Callers must establish that a tensor is file-backed
-before using `advise_tensor_pageout`.
+These utilities advise the OS to drop the physical pages backing read-only
+file-backed mmap regions (e.g. safetensors shards) so the resident file cache
+cannot grow unbounded during weight load on host-memory-constrained nodes,
+fault a file's pages into the page cache ahead of use (`populate_file_pages`),
+or drop a file's page cache once its data is no longer needed
+(`release_file_page_cache`) and wait for the page migration that the freed
+memory triggers (`wait_for_page_migration_to_settle`). Only use ``MADV_DONTNEED``
+on tensors with known, reloadable file backing.
 """
 
 import ctypes
 import errno as errno_codes
+import glob
 import mmap
 import os
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 __all__ = [
     "madvise_range",
     "populate_file_pages",
     "pageout_file_backed_regions",
     "advise_tensor_pageout",
+    "pageout_copied_weights",
+    "release_file_page_cache",
+    "page_cache_bytes",
+    "wait_for_page_migration_to_settle",
+    "RELEASE_CHECKPOINT_PAGE_CACHE_ENV",
+    "AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS",
+    "has_lustre_client",
+    "lustre_lock_max_age_ms",
 ]
 
 _MADV_DONTNEED = 4
 _MADV_PAGEOUT = 21
-_MADV_ADVICE_BY_MODE = {"dontneed": _MADV_DONTNEED, "pageout": _MADV_PAGEOUT}
 _MADV_POPULATE_READ = 22  # Requires Linux >= 5.14.
+_MADV_POPULATE_WRITE = 23  # Requires Linux >= 5.14.
+_MADV_ADVICE_BY_MODE = {
+    "dontneed": _MADV_DONTNEED,
+    "pageout": _MADV_PAGEOUT,
+    "populate_write": _MADV_POPULATE_WRITE,
+}
 _MMAP_FAILED = ctypes.c_void_p(-1).value
 
 
@@ -59,6 +80,7 @@ def madvise_range(addr: int, size: int, mode: str = "dontneed") -> None:
     mode : str, optional
         "dontneed" -> MADV_DONTNEED (immediate discard, default)
         "pageout"  -> MADV_PAGEOUT  (asynchronous pageout, Linux 4.5+)
+        "populate_write" -> MADV_POPULATE_WRITE (fault every page in writable, Linux 5.14+)
 
     Raises
     ------
@@ -72,7 +94,7 @@ def madvise_range(addr: int, size: int, mode: str = "dontneed") -> None:
     try:
         advice = _MADV_ADVICE_BY_MODE[mode]
     except KeyError:
-        raise ValueError("mode must be 'pageout' or 'dontneed'.")
+        raise ValueError("mode must be 'pageout', 'dontneed' or 'populate_write'.")
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     ret = libc.madvise(ctypes.c_void_p(addr), ctypes.c_size_t(size), ctypes.c_int(advice))
     if ret != 0:
@@ -217,7 +239,6 @@ def pageout_file_backed_regions(path_substring: str, mode: str = "dontneed") -> 
 def advise_tensor_pageout(tensor, mode: str = "dontneed"):
     """
     Advise the OS to page out or discard the physical memory pages backing a CPU tensor.
-    This works only for tensors backed by an mmap'ed file or shared memory.
 
     Parameters
     ----------
@@ -238,10 +259,9 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
     -----
     - Works only on Linux systems.
     - This call only gives a *hint* to the kernel: the OS may decide to ignore it.
-    - Safe to call on file-backed mmap tensors (data will be reloaded on next
-      access).
-    - Do not call this on malloc-based tensors. ``MADV_DONTNEED`` may discard
-      anonymous pages, and later accesses can observe zero-filled memory.
+    - Shared file mappings reload their data on the next access.
+    - Use only ``MADV_PAGEOUT`` for anonymous or private writable mappings.
+      ``MADV_DONTNEED`` can discard their contents.
     """
 
     if not tensor.device.type == "cpu":
@@ -263,3 +283,210 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
 
     # madvise only the complete pages fully inside the tensor's bounds.
     madvise_range(start_aligned, end_aligned - start_aligned, mode)
+
+
+def pageout_copied_weights(device: "torch.device", weights: Iterable["torch.Tensor"]) -> None:
+    """Ask the OS to reclaim host pages after the last copy of each projection.
+
+    Queue all copies on the current stream before calling this function.
+    Discrete GPUs reuse cached pages by default. Set ``TLLM_PAGEOUT_HOST_WEIGHTS=1``
+    to reduce host memory pressure. Integrated GPUs use ``MADV_DONTNEED`` for shared
+    file mappings and ``MADV_PAGEOUT`` for other weights.
+    """
+    if device.type != "cuda":
+        return
+
+    import torch
+
+    from tensorrt_llm._utils import is_device_integrated
+
+    integrated = is_device_integrated()
+    opt_in = os.environ.get("TLLM_PAGEOUT_HOST_WEIGHTS") in ("True", "true", "1", "yes", "y")
+    if not integrated and not opt_in:
+        return
+
+    projections = {}
+    for weight in weights:
+        if not isinstance(weight, torch.Tensor) or weight.device.type != "cpu":
+            continue
+        if not weight.is_contiguous():
+            continue
+        projections[weight.data_ptr(), weight.nbytes] = weight
+
+    if not projections:
+        return
+
+    # A projection can alias another projection or a scale in the same layer.
+    torch.cuda.current_stream(device).synchronize()
+    for weight in projections.values():
+        # PyTorch exposes a filename only for shared file mappings. DONTNEED
+        # can destroy anonymous data and private changes to a mapped file.
+        mode = "dontneed" if integrated and weight.untyped_storage().filename else "pageout"
+        try:
+            advise_tensor_pageout(weight, mode=mode)
+        except OSError:
+            # The kernel can reject the hint for locked pages.
+            continue
+
+
+_MEMINFO_PATH = "/proc/meminfo"
+_VMSTAT_PATH = "/proc/vmstat"
+RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+# Lustre 2.16+ defaults LDLM lru_max_age to 600 s (600000 ms).
+AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
+_LUSTRE_LDLM_NAMESPACES_DIR = "/sys/fs/lustre/ldlm/namespaces"
+# Linux kernel Lustre superblock magic (LL_SUPER_MAGIC).
+_LUSTRE_SUPER_MAGIC = 0x0BD00BD0
+
+
+class _Statfs(ctypes.Structure):
+    """Linux 64-bit ``struct statfs`` layout (``<bits/statfs.h>``)."""
+
+    _fields_ = [
+        ("f_type", ctypes.c_long),
+        ("f_bsize", ctypes.c_long),
+        ("f_blocks", ctypes.c_ulong),
+        ("f_bfree", ctypes.c_ulong),
+        ("f_bavail", ctypes.c_ulong),
+        ("f_files", ctypes.c_ulong),
+        ("f_ffree", ctypes.c_ulong),
+        ("f_fsid", ctypes.c_int * 2),
+        ("f_namelen", ctypes.c_long),
+        ("f_frsize", ctypes.c_long),
+        ("f_flags", ctypes.c_long),
+        ("f_spare", ctypes.c_long * 4),
+    ]
+
+
+def _fd_fs_type(fd: int) -> int | None:
+    """Return the Linux ``statfs.f_type`` filesystem magic of an open fd, or None."""
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fstatfs = libc.fstatfs
+        fstatfs.argtypes = [ctypes.c_int, ctypes.POINTER(_Statfs)]
+        fstatfs.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    buf = _Statfs()
+    if fstatfs(fd, ctypes.byref(buf)) != 0:
+        return None
+    return int(buf.f_type)
+
+
+def release_file_page_cache(paths: Iterable[str], *, lustre_only: bool = False) -> int:
+    """Advise the kernel to drop the page cache of ``paths`` (``POSIX_FADV_DONTNEED``).
+
+    When ``lustre_only`` is True, checks each opened file descriptor's actual
+    filesystem via ``fstatfs`` before advising eviction and skips files not
+    backed by Lustre. Duplicate references to the same inode are advised once.
+
+    Returns the total size in bytes of the files advised, not the bytes
+    dropped: the kernel keeps pages that are dirty or mapped by a process.
+    Files that cannot be opened or advised are skipped.
+    """
+    advised_bytes = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            file_stat = os.fstat(fd)
+            inode_key = (file_stat.st_dev, file_stat.st_ino)
+            if inode_key in seen_inodes:
+                continue
+            seen_inodes.add(inode_key)
+            if lustre_only and _fd_fs_type(fd) != _LUSTRE_SUPER_MAGIC:
+                continue
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            advised_bytes += file_stat.st_size
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return advised_bytes
+
+
+def page_cache_bytes() -> int | None:
+    """Bytes of file data in the host's page cache (``Cached`` in ``/proc/meminfo``).
+
+    Returns None if it cannot be read.
+    """
+    try:
+        with open(_MEMINFO_PATH) as meminfo:
+            for line in meminfo:
+                if line.startswith("Cached:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _migrated_pages() -> int | None:
+    try:
+        with open(_VMSTAT_PATH) as vmstat:
+            for line in vmstat:
+                if line.startswith("pgmigrate_success "):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def wait_for_page_migration_to_settle(
+    max_wait_s: float = 120.0,
+    quiet_s: float = 5.0,
+    poll_s: float = 0.5,
+    max_bytes_per_s: float = 128 * 2**20,
+) -> float:
+    """Wait until the kernel has stopped migrating pages, or ``max_wait_s`` passes.
+
+    Freeing a large page cache at once leaves free memory fragmented, and the
+    kernel compacts it by migrating in-use pages. A thread that touches a page
+    under migration blocks until the copy finishes. Polls ``pgmigrate_success``
+    in ``/proc/vmstat`` until the migration rate, in bytes per second over the
+    measured interval between reads, stays at or below ``max_bytes_per_s`` for
+    ``quiet_s`` seconds.
+
+    Returns the seconds waited: 0 if ``pgmigrate_success`` cannot be read at
+    the start, and the time waited so far if a later read fails.
+    """
+    start = time.monotonic()
+    previous = _migrated_pages()
+    if previous is None:
+        return 0.0
+    previous_time = quiet_since = start
+    while True:
+        time.sleep(poll_s)
+        now = time.monotonic()
+        current = _migrated_pages()
+        if current is None:
+            return now - start
+        interval = now - previous_time
+        if interval > 0 and ((current - previous) * mmap.PAGESIZE / interval > max_bytes_per_s):
+            quiet_since = now
+        previous, previous_time = current, now
+        if now - quiet_since >= quiet_s or now - start >= max_wait_s:
+            return now - start
+
+
+def has_lustre_client() -> bool:
+    """Return whether the host exposes Lustre LDLM namespaces in sysfs."""
+    return os.path.isdir(_LUSTRE_LDLM_NAMESPACES_DIR)
+
+
+def lustre_lock_max_age_ms() -> int | None:
+    """Shortest idle-lock lifetime (``lru_max_age``, ms) of this node's Lustre client.
+
+    Returns None when no Lustre LDLM namespace exposes a readable integer age.
+    """
+    ages: list[int] = []
+    pattern = os.path.join(_LUSTRE_LDLM_NAMESPACES_DIR, "*", "lru_max_age")
+    for path in glob.glob(pattern):
+        try:
+            with open(path) as age_file:
+                ages.append(int(age_file.read().strip()))
+        except (OSError, ValueError):
+            continue
+    return min(ages) if ages else None

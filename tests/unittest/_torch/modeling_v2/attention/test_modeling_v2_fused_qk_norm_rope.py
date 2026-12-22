@@ -7,11 +7,9 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Cell
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.fused_qk_norm_rope import (
-    FusedQkNormRope,
-)
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.fused_qk_norm_rope import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import FusedQkNormRope
+from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import (  # noqa: E501
     fused_qk_norm_rope as op,
 )
 
@@ -162,10 +160,56 @@ _QWEN_MAIN = dict(num_heads_q=24, num_heads_k=2, num_heads_v=2, head_dim=256, **
 _QWEN_INDEX_HEADS = dict(num_heads_q=4, num_heads_k=1, num_heads_v=1, head_dim=128)
 _QWEN_INDEX_MROPE = dict(**_QWEN_INDEX_HEADS, **_QWEN_MROPE)
 _QWEN_INDEX_PLAIN = dict(**_QWEN_INDEX_HEADS, **_QWEN_ROPE)
+# One rank's main heads under attention TP2 / TP4 on the fused input projection row (the heads
+# after k pass as v and only set the row stride), and the MTP draft layer's compact TP4 row.
+_QWEN_TP2_ROW = dict(_QWEN_MAIN, num_heads_q=12, num_heads_k=1, num_heads_v=16)
+_QWEN_TP4_ROW = dict(_QWEN_MAIN, num_heads_q=6, num_heads_k=1, num_heads_v=10)
+_QWEN_TP4_MTP = dict(_QWEN_MAIN, num_heads_q=6, num_heads_k=1, num_heads_v=1)
+
+# Ergo's local layers ask for the RoPE half only (`is_qk_norm=False`), on adjacent pairs
+# (`is_neox=False`) over the whole head: head_dim 128, base 1e6, unscaled. One rank holds
+# 16 q / 2 k / 2 v heads at attention TP4, 8 / 1 / 1 at TP8 and all 64 / 8 / 8 under attention
+# DP. A prefill chunk runs at positions `0..T-1`; the decode cells draw theirs below
+# `max_position`.
+_ERGO_ROPE = dict(head_dim=128, rotary_dim=128, base=1e6, is_neox=False, is_qk_norm=False)
+_ERGO_TP4 = dict(num_heads_q=16, num_heads_k=2, num_heads_v=2, **_ERGO_ROPE)
+_ERGO_TP8 = dict(num_heads_q=8, num_heads_k=1, num_heads_v=1, **_ERGO_ROPE)
+_ERGO_DP = dict(num_heads_q=64, num_heads_k=8, num_heads_v=8, **_ERGO_ROPE)
+_ERGO_DECODE = dict(max_position=32768)
 
 # The shapes each shipped target calls this entry with, by target directory
 # under `models/`. The entry's own `CELLS` are the op's whoever calls it.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    # Two cells a layout: one of few rows at random positions, where a warp takes one head,
+    # and one prefill chunk, where it takes 9, 3 and 36 heads of the 18, 9 and 72 it rotates.
+    "ergo/ergo_mxfp4__sm_103__default": (
+        Cell(
+            why="ergo tp4 rope, 1 token: a local layer's decode step, adjacent pairs, "
+            "16q/2k/2v d128",
+            spec=dict(tokens=1, **_ERGO_TP4, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo tp4 rope, 2048 rows: a prefill chunk",
+            spec=dict(tokens=2048, **_ERGO_TP4),
+        ),
+        Cell(
+            why="ergo tp8 rope, 72 rows: a DSpark verify step of 8 requests, 8q/1k/1v d128",
+            spec=dict(tokens=72, **_ERGO_TP8, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo tp8 rope, 16384 rows: a max_num_tokens prefill chunk",
+            spec=dict(tokens=16384, **_ERGO_TP8),
+        ),
+        Cell(
+            why="ergo attention DP rope, 9 rows: a DSpark verify step of one request, "
+            "all 64q/8k/8v d128",
+            spec=dict(tokens=9, **_ERGO_DP, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo attention DP rope, 16384 rows: a max_num_tokens prefill chunk",
+            spec=dict(tokens=16384, **_ERGO_DP),
+        ),
+    ),
     "gpt_oss/gpt_oss_120b__sm_10x__default": (
         Cell(
             why="default target at attention TP8: 8q/1k/1v heads per rank",
@@ -180,7 +224,7 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             ),
         ),
     ),
-    "qwen4_exp/qwen3_8_flash_next_nvfp4__sm_103__tp1": (
+    "qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default": (
         Cell(
             why="qwen4_exp main rope, decode: one token, Gemma norm and interleaved mRoPE "
             "with three distinct position rows",
@@ -258,6 +302,29 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
         Cell(
             why="qwen4_exp index rope (plain), 8192-token prefill: under GEMMA_PREFILL_ATOL",
             spec=dict(tokens=8192, gemma_prefill_band=True, **_QWEN_INDEX_PLAIN),
+        ),
+    ),
+    # Its tp1 / dep2 / dep4 calls are the NVFP4 target's shapes above.
+    "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
+        Cell(
+            why="qwen4_exp tp2 fused-row main rope, 1 token: 12 q / 1 k, 16 tail heads",
+            spec=dict(tokens=1, **_QWEN_TP2_ROW),
+        ),
+        Cell(
+            why="qwen4_exp tp2 fused-row main rope, 8192-token prefill, under GEMMA_PREFILL_ATOL",
+            spec=dict(tokens=8192, gemma_prefill_band=True, **_QWEN_TP2_ROW),
+        ),
+        Cell(
+            why="qwen4_exp tp4 fused-row main rope, 1 token: 6 q / 1 k, 10 tail heads",
+            spec=dict(tokens=1, **_QWEN_TP4_ROW),
+        ),
+        Cell(
+            why="qwen4_exp tp4 fused-row main rope, 8192-token prefill, under GEMMA_PREFILL_ATOL",
+            spec=dict(tokens=8192, gemma_prefill_band=True, **_QWEN_TP4_ROW),
+        ),
+        Cell(
+            why="qwen4_exp tep4 MTP draft compact qkv 6 q / 1 k / 1 v, 1024 rows (128 x 8 verify)",
+            spec=dict(tokens=1024, **_QWEN_TP4_MTP),
         ),
     ),
 }
@@ -417,3 +484,39 @@ def test_guard_refuses_a_position_id_count_that_is_not_the_token_count() -> None
     with pytest.raises(AssertionError, match="one position per token"):
         with validating(op):
             op(qkv, **kwargs)
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability() != (10, 0), reason="the Kimi K3 cell is certified on sm_100"
+)
+def test_bf16_neox_kimi_k3_drafter() -> None:
+    torch.manual_seed(9)
+    for num_heads_q, num_heads_kv in ((6, 1), (24, 4)):
+        for num_tokens in (1, 8, 64):
+            qkv = torch.randn(
+                num_tokens,
+                (num_heads_q + 2 * num_heads_kv) * 64,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            kwargs: dict = dict(
+                num_heads_q=num_heads_q,
+                num_heads_k=num_heads_kv,
+                num_heads_v=num_heads_kv,
+                head_dim=64,
+                rotary_dim=64,
+                eps=1e-5,
+                q_weight=torch.randn(64, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0,
+                k_weight=torch.randn(64, dtype=torch.bfloat16, device="cuda") * 0.1 + 1.0,
+                base=10000.0,
+                is_neox=True,
+                position_ids=torch.randint(
+                    0, 32768, (num_tokens,), dtype=torch.int32, device="cuda"
+                ),
+            )
+            ref = op.reference(qkv, **kwargs)
+            v_start = (num_heads_q + num_heads_kv) * 64
+            v_before = qkv[:, v_start:].clone()
+            op(qkv, **kwargs)
+            torch.testing.assert_close(qkv, ref, rtol=1.6e-2, atol=0.02)
+            assert torch.equal(qkv[:, v_start:], v_before)

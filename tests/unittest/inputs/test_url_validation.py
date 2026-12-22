@@ -270,6 +270,29 @@ class TestAllowPrivateUrlsOptIn:
 
 
 class TestSafeRequestGet:
+    @pytest.mark.parametrize(
+        "url",
+        [
+            pytest.param(r"https://exa\mple.com/image.jpg", id="authority"),
+            pytest.param(r"http://127.0.0.1:9999\@example.com/secret", id="userinfo-authority"),
+            pytest.param(r"https://example.com/images\photo.jpg", id="path"),
+        ],
+    )
+    def test_rejects_backslashes_before_network_access(
+        self, url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOW_PRIVATE_URLS", "1")
+        with (
+            patch(
+                "tensorrt_llm.inputs.media_io.socket.getaddrinfo", return_value=PUBLIC_DNS
+            ) as dns,
+            patch("tensorrt_llm.inputs.media_io.requests.get") as fetch,
+        ):
+            with pytest.raises(RuntimeError, match="Backslashes are not allowed in media URLs"):
+                _safe_request_get(url)
+        dns.assert_not_called()
+        fetch.assert_not_called()
+
     @patch("tensorrt_llm.inputs.media_io.socket.getaddrinfo", return_value=PUBLIC_DNS)
     @patch("tensorrt_llm.inputs.media_io.requests.get")
     def test_returns_response_on_success(self, mock_get, _):
@@ -392,30 +415,25 @@ class TestSafeAiohttpGet:
         async def check():
             session = await media_io_module._get_aiohttp_session()
             try:
+                assert isinstance(session.connector, aiohttp.TCPConnector)
                 assert isinstance(session.connector._resolver, _ValidatingResolver)
             finally:
-                await session.close()
-                media_io_module._global_aiohttp_session = None
-                media_io_module._global_aiohttp_session_loop = None
+                await media_io_module._close_aiohttp_session()
 
         self._run(check())
 
-    def test_shared_session_is_recreated_for_a_new_event_loop(self):
+    def test_each_event_loop_closes_its_own_session(self):
         async def get_session():
-            return await media_io_module._get_aiohttp_session()
+            session = await media_io_module._get_aiohttp_session()
+            await media_io_module._close_aiohttp_session()
+            return session
 
         first = self._run(get_session())
-        second = None
-        try:
-            second = self._run(get_session())
-            assert second is not first
-            assert first.closed
-        finally:
-            session = second or first
-            if not session.closed:
-                self._run(session.close())
-            media_io_module._global_aiohttp_session = None
-            media_io_module._global_aiohttp_session_loop = None
+        second = self._run(get_session())
+
+        assert second is not first
+        assert first.closed
+        assert second.closed
 
     @patch("tensorrt_llm.inputs.media_io.socket.getaddrinfo", return_value=PUBLIC_DNS)
     def test_maps_timeout_to_fetch_error(self, _):

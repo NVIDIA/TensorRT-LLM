@@ -1,16 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import json
+import os
 from pathlib import Path
 from typing import Callable, Dict, Optional, Set
 
+import yaml
 from pydantic import AliasChoices, BaseModel, Field
 
 from tensorrt_llm import LLM as PyTorchLLM
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.bench.benchmark.utils.processes import IterationWriter
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
 from tensorrt_llm.bench.dataclasses.general import BenchmarkEnvironment
 from tensorrt_llm.bench.tuning.settings import get_model_config
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.commands.utils import \
     collect_explicit_cli_keys as _collect_explicit_cli_keys
+from tensorrt_llm.llmapi.utils import download_hf_model
 from tensorrt_llm.logger import logger
 
 # Map trtllm-bench Click parameter names to the LlmArgs field name (or
@@ -49,6 +57,9 @@ class GeneralExecSettings(BaseModel):
     beam_width: int = Field(default=1, description="Number of search beams")
     model_path: Optional[Path] = Field(default=None,
                                        description="Path to model checkpoint")
+    checkpoint_format: Optional[str] = Field(
+        default=None,
+        description="Checkpoint format that extra_llm_api_options names")
     concurrency: int = Field(
         default=-1, description="Desired concurrency rate, <=0 for no limit")
     dataset_path: Optional[Path] = Field(default=None,
@@ -93,11 +104,50 @@ class GeneralExecSettings(BaseModel):
 
     @property
     def model_type(self) -> str:
+        # A Mistral-native checkpoint keeps its configuration in params.json, which
+        # the Hugging Face config lookup does not read.
+        if self.checkpoint_format in (CheckpointFormat.MISTRAL,
+                                      CheckpointFormat.MISTRAL_LARGE_3):
+            return load_pretrained_config(
+                self.checkpoint_path,
+                trust_remote_code=True,
+                checkpoint_format=self.checkpoint_format).model_type
         return get_model_config(self.model, self.checkpoint_path).model_type
 
     @property
     def checkpoint_path(self) -> Path:
         return self.model_path or self.model
+
+
+_RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+
+
+def _release_checkpoint_page_cache_by_default(kwargs: dict) -> None:
+    """Release the checkpoint's page cache once it is loaded, before benchmarking.
+
+    Left cached, the checkpoint's pages are dropped at a time the benchmark does
+    not choose, for example by a Lustre client once their locks have been idle
+    for ``lru_max_age``, and the page migration that follows slows the steps
+    measured then. Setting ``TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1`` in
+    ``env_overrides``, which every rank applies before loading, moves both into
+    startup, at the cost of reading the checkpoint from storage again at the next
+    start. A value set in the environment or in ``env_overrides`` is kept.
+
+    Args:
+        kwargs: The keyword arguments of the LLM constructor, updated in place.
+    """
+    if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in os.environ:
+        return
+    env_overrides = kwargs.get("env_overrides") or {}
+    if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in env_overrides:
+        return
+    logger.info(
+        f"Setting {_RELEASE_CHECKPOINT_PAGE_CACHE_ENV}=1: the checkpoint's page "
+        "cache is released after loading, so that it is not dropped while the "
+        "benchmark measures. Set it to 0 to keep the checkpoint cached.")
+    kwargs["env_overrides"] = {
+        **env_overrides, _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: "1"
+    }
 
 
 def get_llm(runtime_config: RuntimeConfig, kwargs: dict):
@@ -115,6 +165,8 @@ def get_llm(runtime_config: RuntimeConfig, kwargs: dict):
     if runtime_config.iteration_log is not None:
         kwargs["enable_iter_perf_stats"] = True
 
+    _release_checkpoint_page_cache_by_default(kwargs)
+
     if runtime_config.backend == 'pytorch':
         llm_cls = PyTorchLLM
 
@@ -125,6 +177,10 @@ def get_llm(runtime_config: RuntimeConfig, kwargs: dict):
 def get_general_cli_options(
         params: Dict, bench_env: BenchmarkEnvironment) -> GeneralExecSettings:
     """Get general execution settings from command line parameters.
+
+    A Mistral-native checkpoint is read from its local files, as the LLM API reads
+    it. Without --model_path, its model name is therefore downloaded here, and
+    `bench_env.checkpoint_path` is set to the snapshot directory.
 
     Args:
         params: Dictionary of command line parameters.
@@ -144,6 +200,21 @@ def get_general_cli_options(
         "model_path": model_path,
         "model": model,
     })
+
+    # The checkpoint format extra_llm_api_options names decides how the model's
+    # config is read.
+    extra_llm_api_options = params.get("extra_llm_api_options")
+    if extra_llm_api_options:
+        with open(extra_llm_api_options) as f:
+            llm_args_dict = yaml.safe_load(f)
+        if isinstance(llm_args_dict, dict):
+            settings_dict["checkpoint_format"] = llm_args_dict.get(
+                "checkpoint_format")
+
+    if model_path is None and settings_dict.get("checkpoint_format") in (
+            CheckpointFormat.MISTRAL, CheckpointFormat.MISTRAL_LARGE_3):
+        bench_env.checkpoint_path = download_hf_model(model, bench_env.revision)
+        settings_dict["model_path"] = bench_env.checkpoint_path
 
     # Create and return the settings object, ignoring any extra fields
     return GeneralExecSettings(**settings_dict)

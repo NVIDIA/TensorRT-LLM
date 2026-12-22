@@ -14,17 +14,22 @@
 # limitations under the License.
 
 import contextlib
+import functools
 import importlib
 import os
 import pickle  # nosec B403
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from transformers import (AutoTokenizer, PreTrainedTokenizerBase,
                           PreTrainedTokenizerFast)
 
 from .._utils import nvtx_range_debug
 from ..logger import logger
+
+if TYPE_CHECKING:
+    import llguidance
 
 # Transformers 5.x moved ``bytes_to_unicode`` out of
 # ``transformers.models.gpt2.tokenization_gpt2`` into
@@ -67,6 +72,35 @@ except ImportError:
 
 class TokenizerBase(PreTrainedTokenizerBase):
     ''' This is a protocol for the tokenizer. Users can implement their own tokenizer by inheriting this class.  '''
+
+    # Guided decoding reads the vocabulary grammars are matched against from the
+    # Hugging Face tokenizer. A tokenizer with no Hugging Face tokenizer JSON
+    # describes it itself: it sets this and implements `xgrammar_tokenizer_info`
+    # and `llguidance_tokenizer`.
+    describes_grammar_vocabulary: bool = False
+
+    def xgrammar_tokenizer_info(self) -> Dict[str, Any]:
+        """The vocabulary xgrammar matches grammars against.
+
+        Called only when `describes_grammar_vocabulary` is set.
+
+        Returns:
+            The `encoded_vocab` and `stop_token_ids` of a guided decoding config.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not describe its grammar vocabulary")
+
+    def llguidance_tokenizer(self, n_vocab: int) -> "llguidance.LLTokenizer":
+        """The tokenizer llguidance compiles grammars against.
+
+        Called only when `describes_grammar_vocabulary` is set.
+
+        Args:
+            n_vocab: The vocabulary size the token bitmask covers (the model's
+                padded vocabulary size).
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not describe its grammar vocabulary")
 
     def __repr__(self) -> str:
         # PreTrainedTokenizerBase.__repr__ reads properties (e.g.
@@ -435,6 +469,12 @@ class TransformersTokenizer(TokenizerBase):
         else:
             return "".join(sub_texts)
 
+    @functools.cached_property
+    def keeps_trailing_whitespace(self) -> bool:
+        """Whether this tokenizer's byte decoder preserves trailing whitespace across chunks."""
+        return isinstance(getattr(self.tokenizer, "byte_decoder", None),
+                          Mapping)
+
     @nvtx_range_debug("decode_incrementally")
     def decode_incrementally(
             self,
@@ -446,7 +486,8 @@ class TransformersTokenizer(TokenizerBase):
             skip_special_tokens: bool = False,
             clean_up_tokenization_spaces: Optional[bool] = None,
             spaces_between_special_tokens: bool = True,
-            stream_interval: int = 1) -> Tuple[str, dict]:
+            stream_interval: int = 1,
+            hold_trailing_whitespace: bool = False) -> Tuple[str, dict]:
         """Incremental detokenization, typically used for streaming generation.
 
         Args:
@@ -458,6 +499,8 @@ class TransformersTokenizer(TokenizerBase):
             clean_up_tokenization_spaces (bool): Whether to clean up tokenization spaces.
             spaces_between_special_tokens (bool): Whether to add spaces between special tokens.
             stream_interval (int): The iteration interval to create responses under the streaming mode.
+            hold_trailing_whitespace (bool): Keep buffering trailing-whitespace-only tokens
+                (e.g. when a request has an excluded stop string starting with whitespace).
 
         Returns:
             text, states (Tuple[str, dict]): text is the current decoded text, states is the current incremental detokenization states.
@@ -475,7 +518,8 @@ class TransformersTokenizer(TokenizerBase):
                 flush=flush,
                 skip_special_tokens=skip_special_tokens,
                 clean_up_tokenization_spaces=clean_up_tokenization_spaces,
-                spaces_between_special_tokens=spaces_between_special_tokens)
+                spaces_between_special_tokens=spaces_between_special_tokens,
+                hold_trailing_whitespace=hold_trailing_whitespace)
         else:
             return self.hf_decode_incrementally(
                 token_ids,
@@ -494,7 +538,8 @@ class TransformersTokenizer(TokenizerBase):
             flush: bool = False,
             skip_special_tokens: bool = False,
             clean_up_tokenization_spaces: Optional[bool] = None,
-            spaces_between_special_tokens: bool = True) -> Tuple[str, dict]:
+            spaces_between_special_tokens: bool = True,
+            hold_trailing_whitespace: bool = False) -> Tuple[str, dict]:
         # Adapted from
         # https://github.com/vllm-project/vllm/blob/v0.6.3/vllm/transformers_utils/detokenizer.py#L238
         if prev_text is None:
@@ -528,8 +573,19 @@ class TransformersTokenizer(TokenizerBase):
             last_new_tokens + pending_tokens,
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=spaces_between_special_tokens)
-        if not flush and (len(curr_new_text.rstrip()) <= len(
-                last_new_text.rstrip()) or curr_new_text.endswith("�")):
+        if clean_up_tokenization_spaces is None:
+            clean_up_tokenization_spaces = self.clean_up_tokenization_spaces
+        # Release trailing whitespace immediately for byte-level tokenizers
+        # unless cleanup lookahead or a whitespace-prefixed stop string needs holdback.
+        release_trailing_whitespace = (not hold_trailing_whitespace
+                                       and not clean_up_tokenization_spaces
+                                       and self.keeps_trailing_whitespace)
+        compare_curr = (curr_new_text if release_trailing_whitespace else
+                        curr_new_text.rstrip())
+        compare_last = (last_new_text if release_trailing_whitespace else
+                        last_new_text.rstrip())
+        if not flush and (len(compare_curr) <= len(compare_last)
+                          or curr_new_text.endswith("\ufffd")):
             return prev_text, {
                 'last_new_tokens': last_new_tokens,
                 'pending_tokens': pending_tokens
@@ -537,8 +593,6 @@ class TransformersTokenizer(TokenizerBase):
 
         # Remove the part of last_new_text
         curr_new_text = curr_new_text[len(last_new_text):]
-        if clean_up_tokenization_spaces is None:
-            clean_up_tokenization_spaces = self.clean_up_tokenization_spaces
         if clean_up_tokenization_spaces:
             curr_new_text = self.clean_up_tokenization(curr_new_text)
         return prev_text + curr_new_text, {'last_new_tokens': pending_tokens}
@@ -635,6 +689,42 @@ class TransformersTokenizer(TokenizerBase):
         return self.tokenizer.decode(pending_ids, **kwargs)
 
 
+def _load_mistral_common_tokenizer(
+        model_dir: Union[str, Path],
+        trust_remote_code: bool = True,
+        use_fast: bool = True) -> Optional[TokenizerBase]:
+    """Load a Mistral-native checkpoint directory through ``MistralTokenizer``.
+
+    A directory that ships mistral-common's ``tekken.json`` is Mistral-native
+    unless it is also a complete HF checkpoint, with both ``config.json`` and
+    ``tokenizer.json``. A native directory is read through the
+    ``mistral_common`` alias, exactly as ``custom_tokenizer="mistral_common"``
+    would read it, even when it also ships HF tokenizer files, so that every
+    reader of the directory tokenizes as mistral-common does. AutoTokenizer
+    would convert a bare ``tekken.json`` into a fast tokenizer whose ids lack
+    the special-token offset and whose ``encode`` prepends no BOS.
+
+    Args:
+        model_dir: The checkpoint or tokenizer directory.
+        trust_remote_code: Whether to trust remote code.
+        use_fast: Whether to use the fast tokenizer.
+
+    Returns:
+        The ``MistralTokenizer`` of a Mistral-native directory, or None for any
+        other path, which keeps the AutoTokenizer route.
+    """
+    model_dir = Path(model_dir)
+    if not (model_dir / "tekken.json").is_file():
+        return None
+    if ((model_dir / "config.json").is_file()
+            and (model_dir / "tokenizer.json").is_file()):
+        return None
+    return load_custom_tokenizer("mistral_common",
+                                 str(model_dir),
+                                 trust_remote_code=trust_remote_code,
+                                 use_fast=use_fast)
+
+
 def tokenizer_factory(obj: Optional[Union[str, Path, PreTrainedTokenizerBase,
                                           TokenizerBase]] = None,
                       **kwargs) -> Optional[TokenizerBase]:
@@ -649,6 +739,11 @@ def tokenizer_factory(obj: Optional[Union[str, Path, PreTrainedTokenizerBase,
             'use_fast': True,
         }
         default_kwargs.update(kwargs)
+        if (tokenizer := _load_mistral_common_tokenizer(
+                obj,
+                trust_remote_code=default_kwargs['trust_remote_code'],
+                use_fast=default_kwargs['use_fast'])) is not None:
+            return tokenizer
         return TransformersTokenizer.from_pretrained(obj, **default_kwargs)
     elif isinstance(obj, TokenizerBase):
         return obj
@@ -656,6 +751,17 @@ def tokenizer_factory(obj: Optional[Union[str, Path, PreTrainedTokenizerBase,
         return TransformersTokenizer(obj)
     else:
         raise TypeError(f"Unrecognized tokenizer {obj}")
+
+
+def _is_byte_level_vocab(tokenizer) -> bool:
+    """Whether vocabulary strings use the byte-to-unicode mapping (" " is "Ġ").
+
+    Some tiktoken tokenizers (e.g. Kimi's) expose their vocabulary that way,
+    like byte-level BPE tokenizers; xgrammar must then decode it as byte-level
+    or no grammar can match a space or a multi-byte character.
+    """
+    ids = tokenizer.encode(" ", add_special_tokens=False)
+    return bool(ids) and tokenizer.convert_ids_to_tokens(ids)[0] == "Ġ"
 
 
 def _xgrammar_tokenizer_info(tokenizer):
@@ -687,8 +793,12 @@ def _xgrammar_tokenizer_info(tokenizer):
     elif ("vocab_file" in tokenizer.vocab_files_names
           and "tiktoken" in tokenizer.vocab_files_names["vocab_file"]):
         return {
-            "encoded_vocab": encoded_vocab,
-            "stop_token_ids": stop_token_ids
+            "encoded_vocab":
+            encoded_vocab,
+            "stop_token_ids":
+            stop_token_ids,
+            "vocab_type":
+            "byte_level" if _is_byte_level_vocab(tokenizer) else "raw",
         }
     else:
         raise ValueError(f"Unsupported tokenizer type: {type(tokenizer)}")
@@ -766,9 +876,18 @@ def load_hf_tokenizer(model_dir: str,
 
     Returns:
         A TransformersTokenizer object if the tokenizer is loaded successfully.
+        A Mistral-native directory (tekken.json, and not both config.json and
+        tokenizer.json) loads as MistralTokenizer, a TransformersTokenizer
+        subclass.
     '''
 
     _ensure_gpt2_bytes_to_unicode_compat()
+
+    if (tokenizer :=
+            _load_mistral_common_tokenizer(model_dir,
+                                           trust_remote_code=trust_remote_code,
+                                           use_fast=use_fast)) is not None:
+        return tokenizer
 
     try:
         tokenizer = TransformersTokenizer.from_pretrained(

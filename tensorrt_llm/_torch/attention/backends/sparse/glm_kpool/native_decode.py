@@ -29,6 +29,8 @@ class GlmKpoolNativeDecode:
         # Largest query rows and heads the sizes cover.
         self._covered_rows = 0
         self._covered_heads = 0
+        # Device zero for discarding empty rows; a Python 0 would be filled per call.
+        self._zero: torch.Tensor | None = None
 
     def prepare_workspace(
         self,
@@ -38,21 +40,27 @@ class GlmKpoolNativeDecode:
         max_query_rows: int = 8,
         query_dtype: torch.dtype | None = None,
     ) -> None:
-        from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
-
-        from ...fmha.flashinfer_trtllm_gen import _get_generation_workspace_layout
+        from ...fmha.utils import (
+            get_multi_ctas_kv_counter_size,
+            get_multi_processor_count_for_device,
+            get_trtllm_gen_generation_workspace_layout,
+            trtllm_gen_mla_workspace_bytes,
+        )
 
         capturing = torch.cuda.is_current_stream_capturing()
         rows = max(max_query_rows, self._covered_rows)
         heads = max(q.shape[1], self._covered_heads)
         if (rows, heads) != (self._covered_rows, self._covered_heads):
             # Host-side queries; rerun only when the rows or heads outgrow the sizes.
-            layout = _get_generation_workspace_layout(
+            layout = get_trtllm_gen_generation_workspace_layout(
                 query_dtype or q.dtype, rows, rows, heads, 512, 1, 0
             )
-            sm_count = torch.cuda.get_device_properties(q.device).multi_processor_count
-            self._workspace_size = int(layout["trtllm_gen_workspace_size"])
-            self._counter_size = get_trtllm_gen_multi_ctas_kv_counter_bytes(rows, heads, sm_count)
+            sm_count = get_multi_processor_count_for_device(q.get_device())
+            self._workspace_size = max(
+                int(layout["trtllm_gen_workspace_size"]),
+                trtllm_gen_mla_workspace_bytes(512, sm_count),
+            )
+            self._counter_size = get_multi_ctas_kv_counter_size(heads, rows, sm_count)
             self._covered_rows, self._covered_heads = rows, heads
         workspace = metadata.effective_workspace
         if workspace is None:
@@ -70,6 +78,10 @@ class GlmKpoolNativeDecode:
                 )
             # TRTLLM-GEN resets its counters after each invocation.
             self._counter = torch.zeros(self._counter_size, dtype=torch.uint8, device=q.device)
+        if self._zero is None:
+            if capturing:
+                raise RuntimeError("glm_kpool native decode zero must be allocated before capture")
+            self._zero = torch.zeros((), dtype=torch.bfloat16, device=q.device)
 
     def __call__(
         self,
@@ -82,7 +94,8 @@ class GlmKpoolNativeDecode:
         kv_scale: float | torch.Tensor = 1.0,
         bmm1_scale: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from flashinfer.mla import trtllm_batch_decode_with_kv_cache_mla
+        from ...fmha.trtllm_gen_prepared_decode import trtllm_gen_mla_decode
+        from ...fmha.utils import pdl_wait_barrier
 
         packed, lengths, nonempty = compact_sparse_rows(topk_rows)
         fp8 = kv_rows.dtype == torch.float8_e4m3fn
@@ -92,7 +105,10 @@ class GlmKpoolNativeDecode:
             query = q.clamp(min=-bound, max=bound).to(kv_rows.dtype)
         else:
             query = q
-        output = trtllm_batch_decode_with_kv_cache_mla(
+            # On the BF16 path compact_sparse_rows is the FMHA's direct predecessor; on FP8
+            # the clamp/cast kernels above already serialize the compacted table writes.
+            pdl_wait_barrier(packed)
+        output = trtllm_gen_mla_decode(
             query=query.unsqueeze(1),
             kv_cache=kv_rows.view(-1, 1, 32, 512),
             workspace_buffer=metadata.effective_workspace.view(torch.uint8),
@@ -105,11 +121,11 @@ class GlmKpoolNativeDecode:
             sparse_mla_top_k=packed.shape[1],
             bmm1_scale=scale * kv_scale if bmm1_scale is None else bmm1_scale,
             bmm2_scale=kv_scale,
-            backend="trtllm-gen",
             sparse_mla_top_k_lens=lengths,
             multi_ctas_kv_counter_buffer=self._counter,
-            use_fp16_softmax=False if fp8 else None,
-        ).squeeze(1)
+        )
+        assert isinstance(output, torch.Tensor)
+        output = output.squeeze(1)
         # Empty (padded) requests use a dummy selection to keep the kernel's
         # length positive; discard that output, matching FlashMLA's empty row.
-        return torch.where(nonempty[:, None, None], output, 0)
+        return torch.where(nonempty[:, None, None], output, self._zero)

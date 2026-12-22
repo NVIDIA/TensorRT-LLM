@@ -8,8 +8,10 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import (Any, Callable, ClassVar, Dict, Generic, Iterator, List,
-                    Literal, Optional, Tuple, Type, TypeVar, Union)
+from enum import Enum
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic,
+                    Iterator, List, Literal, Optional, Tuple, Type, TypeVar,
+                    Union)
 
 import torch
 from torch import nn
@@ -17,8 +19,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_any_only
 from tqdm import tqdm
 
+from tensorrt_llm._errors import (ConfigInputError, ModelLoadError,
+                                  UnsupportedError)
 from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
 from tensorrt_llm._utils import local_mpi_rank
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
 from ...logger import logger
@@ -33,8 +38,18 @@ from ..modules.logits_processor import LogitsProcessor
 from ..modules.rms_norm import RMSNorm
 from ..moe.fused_moe import MoE, VanillaMoE, is_moe_weight_owner
 from ..speculative import SpecMetadata
+from ..utils import split
 from ._arch_index import (MODEL_ARCH_TO_MODULE, SPEC_MODE_TO_MODULE,
                           is_builtin_zoo_module)
+
+if TYPE_CHECKING:
+    from ...llmapi.llm_args import TorchLlmArgs
+    from ..modeling_v2._router_index import RecurrentStateDtypePolicy
+    from ..recurrent_state_spec import RecurrentStateSpec
+    # The checkpoints package imports this module, so import its loader base
+    # classes for type checking only.
+    from .checkpoints.base_config_loader import BaseConfigLoader
+    from .checkpoints.base_weight_loader import BaseWeightLoader
 
 
 @contextlib.contextmanager
@@ -47,6 +62,22 @@ def timing_metric(metric_name: str, metric_dict: dict[str,
     finally:
         metric_dict[metric_name] = (metric_dict.get(metric_name, 0.0) +
                                     time.perf_counter() - start)
+
+
+class ModelLoaderMetricNames(Enum):
+    """Names of the model loader's startup timing metrics."""
+
+    TOTAL_MODEL_LOADING_SECONDS = "total_model_loading_seconds"
+    CHECKPOINT_PREPARATION_SECONDS = "checkpoint_preparation_seconds"
+    WEIGHT_POPULATION_SECONDS = "weight_population_seconds"
+    CHECKPOINT_FINALIZATION_SECONDS = "checkpoint_finalization_seconds"
+    DRAFT_CHECKPOINT_PREPARATION_SECONDS = (
+        "draft_checkpoint_preparation_seconds")
+    DRAFT_WEIGHT_POPULATION_SECONDS = "draft_weight_population_seconds"
+    DRAFT_CHECKPOINT_FINALIZATION_SECONDS = (
+        "draft_checkpoint_finalization_seconds")
+    POST_LOAD_PROCESSING_SECONDS = "post_load_processing_seconds"
+    WEIGHT_MANIFEST_SECONDS = "weight_manifest_seconds"
 
 
 @dataclass
@@ -106,6 +137,44 @@ class MetaInitMode(TorchDispatchMode):
             raise MetaInitException(
                 f"Meta tensor used in unsupported function: {func}")
         return func(*args, **kwargs)
+
+
+def concatenate_weights_by_tp_rank(components: list[torch.Tensor],
+                                   tp_size: int) -> torch.Tensor:
+    """Concatenate projection components in rank-major row order.
+
+    Args:
+        components: Tensors shaped ``[rows_i, ...]`` with matching trailing
+            dimensions. Each physical row count must be divisible by
+            ``tp_size``. Packed weights remain packed; callers must ensure
+            logical channel boundaries align with physical row boundaries.
+        tp_size: Number of tensor-parallel ranks.
+
+    Returns:
+        A tensor ordered as ``[c0_r0 | c1_r0 | ... | c0_r1 | c1_r1 | ...]``.
+        A contiguous row split gives each rank its slice of every component.
+        With one rank, this is a plain concatenation along dimension zero.
+    """
+    if not components:
+        raise ValueError("rank blocking requires at least one projection")
+    if tp_size <= 0:
+        raise ValueError(f"tp_size must be positive, got {tp_size}")
+    trailing_shape = components[0].shape[1:]
+    for component in components:
+        if component.ndim == 0 or component.shape[1:] != trailing_shape:
+            raise ValueError(
+                "rank-blocked projections must have matching trailing dimensions"
+            )
+        if component.shape[0] % tp_size:
+            raise ValueError(
+                f"projection rows {component.shape[0]} are not divisible by tp_size={tp_size}"
+            )
+    if tp_size == 1:
+        return torch.cat(components, dim=0)
+    rows: list[torch.Tensor] = []
+    for rank in range(tp_size):
+        rows.extend(split(c, tp_size, rank) for c in components)
+    return torch.cat(rows, dim=0)
 
 
 def duplicate_kv_weight(weight: torch.Tensor, num_kv_heads: int,
@@ -250,6 +319,8 @@ class DecoderModel(nn.Module, metaclass=PPInitCaller):
     embed_tokens: Embedding
     layers: nn.ModuleList
     norm: RMSNorm
+    # Whether a prefill forward can replay one captured graph of the whole body.
+    supports_prefill_cuda_graph: bool = True
 
     def __init__(self, model_config: ModelConfig):
         super().__init__()
@@ -388,6 +459,22 @@ def layerwise_moe_quant_config(quant_config_dict: dict[str, QuantConfig],
     return None
 
 
+def fused_checkpoint_names(module: nn.Module, name: str) -> list[str]:
+    """Checkpoint names of the projections fused into ``module``.
+
+    A fused ``Linear`` whose parts are not spelled ``gate_proj``/``up_proj`` or
+    ``q_proj``/``k_proj``/``v_proj`` declares their leaf names in a
+    ``fused_checkpoint_names`` attribute, e.g. ``("index_q_proj",
+    "index_k_proj")``. Both quantization passes match those names instead of
+    the fused module's own name. Returns an empty list when none are declared.
+    """
+    leaves = getattr(module, "fused_checkpoint_names", None)
+    if not leaves:
+        return []
+    prefix = name.rsplit('.', 1)[0]
+    return [f"{prefix}.{leaf}" for leaf in leaves]
+
+
 def apply_layerwise_quant_config(
         model_config: ModelConfig,
         named_modules: Iterator[tuple[str, nn.Module]]) -> None:
@@ -403,7 +490,20 @@ def apply_layerwise_quant_config(
             elif isinstance(module, Linear):
                 weight_mode = module.weights_loading_config.weight_mode
                 prefix_name = '.'.join(name.split('.')[:-1])
-                if weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
+                fused_names = fused_checkpoint_names(module, name)
+                if fused_names:
+                    # The parts load into one weight, so they must agree.
+                    configs = [quant_config_dict.get(n) for n in fused_names]
+                    if any(q is not None for q in configs):
+                        if any(q is None
+                               for q in configs) or any(q != configs[0]
+                                                        for q in configs[1:]):
+                            raise ValueError(
+                                f"{', '.join(fused_names)} load into one fused "
+                                f"projection and need the same quantization, "
+                                f"got {configs}.")
+                        module.quant_config = configs[0]
+                elif weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
                     for n, q in quant_config_dict.items():
                         # gate_proj and up_proj share the same quant config
                         if prefix_name + '.gate_proj' in n or prefix_name + '.gate_up_proj' in n:
@@ -443,7 +543,9 @@ def apply_quant_config_exclude_modules(
     kv_cache_quant_algo takes precedence over exclude_modules.
     kv_cache_quant_algo, if not None, is set for non-Attention
     modules too, which is the same practice as when there's no
-    exclude_modules.
+    exclude_modules. An excluded module that sets
+    _preserve_kv_cache_quant_algo keeps its own kv_cache_quant_algo
+    instead of the global one.
     """
     quant_config = model_config.quant_config
     kv_cache_quant_algo = None
@@ -472,12 +574,27 @@ def apply_quant_config_exclude_modules(
                             name.replace('qkv_proj', 'k_proj'),
                             name.replace('qkv_proj', 'v_proj')
                         ]
+                fused_names = fused_checkpoint_names(module, name)
+                fused_excluded = [
+                    quant_config.is_module_excluded_from_quantization(n)
+                    for n in fused_names
+                ]
+                if any(fused_excluded) and not all(fused_excluded):
+                    raise ValueError(
+                        f"{', '.join(fused_names)} load into one fused "
+                        f"projection, but exclude_modules excludes only some "
+                        f"of them.")
                 is_excluded = any(
                     quant_config.is_module_excluded_from_quantization(n)
-                    for n in candidates)
+                    for n in candidates) or any(fused_excluded)
                 if is_excluded and getattr(module, "quant_config",
                                            None) is not None:
-                    module.quant_config = new_config
+                    if getattr(module, '_preserve_kv_cache_quant_algo', False):
+                        module.quant_config = QuantConfig(
+                            kv_cache_quant_algo=module.quant_config.
+                            kv_cache_quant_algo)
+                    else:
+                        module.quant_config = new_config
                     # Reset _weights_created so create_weights() in
                     # __post_init__ will re-create this module's weights
                     # with the updated (non-quantized) config. Some
@@ -536,12 +653,62 @@ class PostInitCaller(type):
 TModel = TypeVar("TModel", bound=DecoderModel)
 
 
+def prompt_embeds_unsupported_reason(model: nn.Module) -> Optional[str]:
+    """Return why ``model`` cannot take ``prompt_embeds``, or None if it can.
+
+    A class opts in with ``supports_prompt_embeds``; ``prompt_embeds_config_unsupported_reason``
+    adds config-dependent refusals.
+    """
+    if not getattr(model, "supports_prompt_embeds", False):
+        return "its model class does not support prompt_embeds"
+    if type(model).__module__.startswith("tensorrt_llm._torch.modeling_v2."):
+        return "modeling_v2 implementations do not take engine-supplied embeddings yet"
+    return model.prompt_embeds_config_unsupported_reason()
+
+
 class DecoderModelForCausalLM(nn.Module,
                               Generic[TModel, TConfig],
                               metaclass=PostInitCaller):
 
     # Keep FX optimizations for decode and prefill above the PCG capture ceiling.
     use_fx_for_pcg_fallback: ClassVar[bool] = True
+    # True when a fresh cache slot's recurrent state is reset by the context
+    # forward and not by the decode forward. The CUDA-graph runner then keeps
+    # one-token context requests out of decode graphs.
+    resets_recurrent_state_in_context: ClassVar[bool] = False
+    # The model-specific TorchLlmArgs fields this model implements; the loader
+    # rejects a set one that is not listed.
+    model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # Set this flag when the model splits the sequence across Ulysses CP ranks.
+    # Ulysses does not prescribe the persistent KV cache layout. The default
+    # MHA/GQA cache manager assumes each rank stores the full sequence for
+    # its share of KV heads across TP x CP. For other layouts, a model can
+    # supply a compatible manager through ``RuntimeHooks.kv_cache_manager_cls``.
+    # Verify that KV estimation, allocation, and attention writes use the
+    # same layout on each rank.
+    supports_cp_ulysses: ClassVar[bool] = False
+    # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
+    # from ids and every layer that reads ids after the input embedding treats an
+    # embedding row like an image row (``prompt_embeds_model_inputs``).
+    supports_prompt_embeds: ClassVar[bool] = False
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Return why this opted-in model cannot take ``prompt_embeds`` in its config, or None."""
+        return None
+
+    def embed_prompt_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Return the input embeddings ``forward`` computes from ``input_ids``.
+
+        ``[N]`` int token ids on the model device -> ``[N, H]`` model-dtype
+        embeddings, including any scaling the embedding layer applies.
+        """
+        return self.model.embed_tokens(input_ids)
+
+    def prompt_embeds_model_inputs(
+            self, input_ids: torch.Tensor,
+            embed_rows: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Return extra ``forward`` kwargs; ``embed_rows`` ([K] int64) index ``input_ids`` ([N])."""
+        return {}
 
     @staticmethod
     def _checkpoint_has_lm_head_scale(
@@ -619,6 +786,7 @@ class DecoderModelForCausalLM(nn.Module,
         self.model = model
         self.pp_rank = config.mapping.pp_rank
         self.pp_size = config.mapping.pp_size
+        weight = None
         self.has_custom_lm_head = False
 
         # Quant config for lm_head (applies to both the attention-DP replicated
@@ -670,7 +838,7 @@ class DecoderModelForCausalLM(nn.Module,
                 output_dtype=config.lm_head_output_dtype,
             )
 
-            if self.has_custom_lm_head:
+            if weight is not None:
                 with torch.no_grad():
                     if config.mapping.tp_size > 1:
                         weight = split_matrix_tp(
@@ -778,6 +946,131 @@ class DecoderModelForCausalLM(nn.Module,
         """
         return None
 
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
+        """Return whether KV cache manager V2 is the model's only supported route.
+
+        Such a model is never demoted to V1: an explicit
+        ``kv_cache_config.use_kv_cache_manager_v2=False`` and a route that
+        cannot keep V2 are rejected.
+
+        Args:
+            pretrained_config: The loaded Hugging Face config.
+        """
+        return False
+
+    @staticmethod
+    def get_recurrent_state_dtype(
+            pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+            stochastic_rounding: bool) -> Optional[torch.dtype]:
+        """Choose or validate the SSM cache dtype during loading and plane construction.
+
+        Raise to reject a request. Returning None preserves an explicit
+        request and lets auto use checkpoint defaults. VLM wrappers forward
+        the request to the text model that declares their state.
+        """
+        return requested_dtype
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(
+            pretrained_config: Any) -> Optional[type]:
+        """Return the V2 cache manager class of the model's recurrent family.
+
+        An architecture that overrides :meth:`get_recurrent_state_spec`
+        overrides this too. A VLM wrapper forwards to the class of its
+        language model.
+
+        Args:
+            pretrained_config: The loaded Hugging Face config.
+
+        Returns:
+            ``None`` for an architecture without recurrent layers.
+        """
+        return None
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> Optional['RecurrentStateSpec']:
+        """Return the layer kinds and base recurrent state of the model.
+
+        Architectures whose layers carry recurrent state between steps
+        override this. The answer depends on the configuration alone, so it is
+        available before the model or its cache manager is built. A VLM
+        wrapper forwards to the class of its language model.
+
+        Args:
+            pretrained_config: The loaded Hugging Face config.
+            quant_config: Quantization config; it can select a state dtype.
+
+        Returns:
+            ``None`` for an architecture without recurrent layers. A recurrent
+            architecture whose configuration selects no recurrent layer
+            returns a declaration that has none.
+        """
+        return None
+
+    @staticmethod
+    def get_attention_backend_cls(
+            pretrained_config: Any,
+            attn_backend: str = "TRTLLM") -> Optional[type]:
+        """Return the attention backend class built by this model's layers.
+
+        Models whose layers instantiate a specialized backend directly override
+        this hook. VLM wrappers forward it to their text decoder.
+
+        Args:
+            pretrained_config: Loaded checkpoint configuration.
+            attn_backend: Configured attention backend name.
+
+        Returns:
+            The backend class that the model's layers build, or ``None`` to use
+            the default backend for ``attn_backend``.
+        """
+        return None
+
+    @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the nested language-model config for a composite VLM wrapper.
+
+        Receives the composite checkpoint config. Returns ``pretrained_config``
+        unchanged for text-only architectures.
+        """
+        return pretrained_config
+
+    @staticmethod
+    def get_num_mtp_layers(pretrained_config: Any) -> Optional[int]:
+        """Return the checkpoint's physical MTP layer count, or ``None``.
+
+        Receives the unwrapped language-model config. Override this when a
+        checkpoint stores fewer physical MTP layers than its config field. A VLM
+        wrapper forwards to the class of its language model.
+        """
+        return None
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the per-token hidden-state width passed to MTP layers, or ``None``.
+
+        Receives the model's pretrained config (composite or text). Return
+        ``None`` to use ``hidden_size``. A VLM wrapper forwards to the class of
+        its language model.
+        """
+        return None
+
+    @staticmethod
+    def get_mamba_lora_projection_dims(
+            pretrained_config: Any) -> Optional[tuple[int, int]]:
+        """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules.
+
+        Receives the model's pretrained config (composite or text). Return
+        ``None`` for models without Mamba2 LoRA projections. A VLM wrapper
+        forwards to the class of its language model.
+        """
+        return None
+
     @classmethod
     def get_preferred_transceiver_runtime(
             cls,
@@ -820,6 +1113,12 @@ class DecoderModelForCausalLM(nn.Module,
     @property
     def vocab_size_padded(self) -> int:
         return self.lm_head.vocab_size_padded
+
+    @property
+    def samples_from_vocab_shards(self) -> bool:
+        """Whether the speculative worker samples greedy and temperature-only target rows from
+        vocabulary shards; known after weight loading."""
+        return False
 
     def setup_aliases(self) -> None:
         """Wire structural Python references between modules.
@@ -1154,6 +1453,21 @@ def register_external_model_modules(arch_to_module: Dict[str, str]) -> None:
     _rebuild_arch_registries(declared)
 
 
+def _model_arch_provider(model_arch: str) -> Optional[str]:
+    """The module to import for ``model_arch``, or ``None`` if no source lists it.
+
+    External declarations take precedence over the static index of built-in
+    architectures. Imports nothing; ``_ensure_model_registered`` and
+    ``is_model_arch_known`` both resolve providers through this function.
+    """
+    full_name = _EXTERNAL_ARCH_TO_MODULE.get(model_arch)
+    if full_name is None:
+        module_name = MODEL_ARCH_TO_MODULE.get(model_arch)
+        if module_name is not None:
+            full_name = f"tensorrt_llm._torch.models.{module_name}"
+    return full_name
+
+
 def _ensure_model_registered(model_arch: str) -> None:
     """Import the module that provides ``model_arch``, if it isn't loaded yet.
 
@@ -1174,12 +1488,9 @@ def _ensure_model_registered(model_arch: str) -> None:
     registration decorator; the import itself is idempotent via
     ``sys.modules``.
     """
-    full_name = _EXTERNAL_ARCH_TO_MODULE.get(model_arch)
+    full_name = _model_arch_provider(model_arch)
     if full_name is None:
-        module_name = MODEL_ARCH_TO_MODULE.get(model_arch)
-        if module_name is None:
-            return
-        full_name = f"tensorrt_llm._torch.models.{module_name}"
+        return
     try:
         importlib.import_module(full_name)
     except ModuleNotFoundError as e:
@@ -1204,6 +1515,396 @@ def get_registered_model_class(model_arch: str) -> Optional[Type[nn.Module]]:
     if model_arch not in MODEL_CLASS_MAPPING:
         _ensure_model_registered(model_arch)
     return MODEL_CLASS_MAPPING.get(model_arch)
+
+
+def resolve_model_class(pretrained_config: Any) -> Optional[type]:
+    """Return the model class registered for a config's architecture name.
+
+    The name is ``pretrained_config.architectures[0]``. ``None`` means the
+    config names no architecture, or the name is not registered.
+    """
+    architectures = getattr(pretrained_config, 'architectures', None)
+    if not architectures:
+        return None
+    return get_registered_model_class(architectures[0])
+
+
+def _resolve_recurrent_state_dtype_provider(
+        pretrained_config: Any) -> "RecurrentStateDtypePolicy":
+    """Resolve the same callable for plane construction and cache invalidation."""
+    model_cls = resolve_model_class(pretrained_config)
+    default = DecoderModelForCausalLM.get_recurrent_state_dtype
+    policy = getattr(model_cls, "get_recurrent_state_dtype", default)
+    if policy is default:
+        from ..modeling_v2._router_index import get_recurrent_state_dtype_policy
+        return get_recurrent_state_dtype_policy(pretrained_config) or default
+    return policy
+
+
+def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool) -> Optional[torch.dtype]:
+    """Apply the registered model's cache policy, leaving None for the caller's auto fallback."""
+    policy = _resolve_recurrent_state_dtype_provider(pretrained_config)
+    return policy(pretrained_config, requested_dtype,
+                  stochastic_rounding) or requested_dtype
+
+
+def resolve_text_recurrent_state_dtype(
+        pretrained_config: Any,
+        requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool,
+        *,
+        text_field: str = "text_config") -> Optional[torch.dtype]:
+    """Prefer the selected decoder's model dtype after both cache declarations."""
+    from ..pyexecutor.config_utils import (resolve_hf_torch_dtype,
+                                           resolve_ssm_cache_dtype)
+
+    text_config = getattr(pretrained_config, text_field, None)
+    if text_config is None:
+        return requested_dtype
+    dtype = resolve_recurrent_state_dtype(text_config, requested_dtype,
+                                          stochastic_rounding)
+    if dtype is not None:
+        return dtype
+    cache_dtype = resolve_ssm_cache_dtype(pretrained_config,
+                                          text_config=text_config)
+    return (cache_dtype or resolve_hf_torch_dtype(text_config)
+            or resolve_hf_torch_dtype(pretrained_config))
+
+
+def _resolve_recurrent_state_spec_provider(
+    pretrained_config: Any
+) -> Optional[Callable[..., Optional['RecurrentStateSpec']]]:
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is not None:
+        return getattr(model_cls, 'get_recurrent_state_spec', None)
+
+    from ..modeling_v2._router_index import _get_recurrent_state_spec_provider
+
+    return _get_recurrent_state_spec_provider(pretrained_config)
+
+
+def resolve_recurrent_state_spec(
+    pretrained_config: Any,
+    *,
+    quant_config: Optional[QuantConfig] = None,
+) -> Optional['RecurrentStateSpec']:
+    """Return the recurrent-state declaration of the model class of a config.
+
+    The class is the one :func:`resolve_model_class` finds. A Modeling V2
+    family without a built-in model declares the state in its routing module.
+    ``None`` means that neither source declares recurrent state.
+    """
+    get_spec = _resolve_recurrent_state_spec_provider(pretrained_config)
+    if get_spec is None:
+        return None
+    return get_spec(pretrained_config, quant_config=quant_config)
+
+
+def _resolve_model_config_recurrent_state_spec(
+    pretrained_config: Any,
+    quant_config: Optional[QuantConfig],
+    target: Optional[type],
+) -> Optional['RecurrentStateSpec']:
+    """Resolve ``RecurrentStateSpec`` for a config, preferring a target's own declaration.
+
+    Resolution order:
+    1. If ``target`` (e.g. ``model_config.modeling_v2_target``) declares a non-``None``
+       ``get_recurrent_state_spec``, that declaration wins.
+    2. Otherwise resolve from the architecture class registered for ``pretrained_config``.
+    3. If that base spec is non-``None`` and ``target`` defines
+       ``transform_recurrent_state_spec(spec, pretrained_config, *, quant_config=None)``,
+       apply it so a ``modeling_v2`` target can specialize plane storage without calling
+       Modeling V1 model code directly.
+    """
+    from ..recurrent_state_spec import RecurrentStateSpec
+
+    if isinstance(target, type):
+        target_get_spec = getattr(target, 'get_recurrent_state_spec', None)
+        if target_get_spec is not None:
+            spec = target_get_spec(pretrained_config, quant_config=quant_config)
+            if spec is not None:
+                if not isinstance(spec, RecurrentStateSpec):
+                    raise TypeError(
+                        "get_recurrent_state_spec must return RecurrentStateSpec or None"
+                    )
+                return spec
+    spec = resolve_recurrent_state_spec(pretrained_config,
+                                        quant_config=quant_config)
+    if spec is not None and isinstance(target, type):
+        transform = getattr(target, 'transform_recurrent_state_spec', None)
+        if transform is not None:
+            transformed = transform(spec,
+                                    pretrained_config,
+                                    quant_config=quant_config)
+            if transformed is not None:
+                if not isinstance(transformed, RecurrentStateSpec):
+                    raise TypeError(
+                        "transform_recurrent_state_spec must return RecurrentStateSpec or None"
+                    )
+                return transformed
+    return spec
+
+
+def get_model_config_recurrent_state_spec(
+    model_config: Any,
+    *,
+    quant_config: Optional[QuantConfig] = None,
+) -> Optional['RecurrentStateSpec']:
+    """Return the cached declaration from a ``ModelConfig``, or resolve from a stub."""
+    if isinstance(model_config, ModelConfig):
+        if quant_config is None or quant_config is model_config.quant_config:
+            return model_config.get_recurrent_state_spec()
+        return _resolve_model_config_recurrent_state_spec(
+            model_config.pretrained_config,
+            quant_config,
+            getattr(model_config, 'modeling_v2_target', None),
+        )
+    pretrained_config = getattr(model_config, 'pretrained_config', None)
+    if pretrained_config is None:
+        return None
+    resolved_quant = (quant_config if quant_config is not None else getattr(
+        model_config, 'quant_config', None))
+    return _resolve_model_config_recurrent_state_spec(
+        pretrained_config,
+        resolved_quant,
+        getattr(model_config, 'modeling_v2_target', None),
+    )
+
+
+def declares_recurrent_state(config: Any) -> bool:
+    """Whether the model class of a config declares recurrent state.
+
+    Accepts a :class:`ModelConfig` (using its cached declaration resolved with
+    ``quant_config``), a lightweight config stand-in carrying
+    ``pretrained_config``, or a ``PretrainedConfig`` directly. True for every
+    declaration :func:`resolve_recurrent_state_spec` returns, including one
+    without a recurrent layer. False when that class declares no recurrent
+    state, or when no class can be found.
+    """
+    if isinstance(config, ModelConfig):
+        return config.declares_recurrent_state()
+    if hasattr(config, 'pretrained_config'):
+        return get_model_config_recurrent_state_spec(config) is not None
+    return resolve_recurrent_state_spec(config) is not None
+
+
+def _resolve_target_or_model_hook(
+    config: Any,
+    hook_name: str,
+    *args: Any,
+    **kwargs: Any,
+) -> tuple[Any, Optional[type], Optional[type]]:
+    """Call a hook on ``modeling_v2_target`` first, then the registered class.
+
+    Args:
+        config: ``ModelConfig``, a config stand-in carrying ``pretrained_config``
+            (and optionally ``modeling_v2_target``), or a ``PretrainedConfig``.
+        hook_name: Name of the staticmethod or classmethod hook to call.
+        *args: Positional arguments forwarded after ``pretrained_config``.
+        **kwargs: Keyword arguments forwarded to the hook.
+
+    Returns:
+        ``(value, declaring_cls, registered_cls)``. ``declaring_cls`` is the
+        class that returned a non-``None`` value, or ``None``.
+    """
+    target = None
+    if hasattr(config, 'pretrained_config'):
+        target = getattr(config, 'modeling_v2_target', None)
+        pretrained_config = config.pretrained_config
+    else:
+        pretrained_config = config
+
+    if isinstance(target, type):
+        target_hook = getattr(target, hook_name, None)
+        if target_hook is not None:
+            result = target_hook(pretrained_config, *args, **kwargs)
+            if result is not None:
+                return result, target, None
+
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is None:
+        return None, None, None
+    model_hook = getattr(model_cls, hook_name, None)
+    if model_hook is None:
+        return None, None, model_cls
+    result = model_hook(pretrained_config, *args, **kwargs)
+    return result, (model_cls if result is not None else None), model_cls
+
+
+def resolve_recurrent_kv_cache_manager_cls(config: Any) -> Optional[type]:
+    """Return the V2 recurrent KV cache manager class for a config.
+
+    Checks ``modeling_v2_target.get_recurrent_kv_cache_manager_cls`` first,
+    then the registered model class from :func:`resolve_model_class`. When no
+    built-in class is registered, falls back to the Modeling V2 routing
+    registry.
+
+    Args:
+        config: ``ModelConfig``, a config stand-in carrying ``pretrained_config``
+            (and optionally ``modeling_v2_target``), or a ``PretrainedConfig``.
+
+    Returns:
+        The declared V2 recurrent manager class, or ``None``.
+    """
+    manager_cls, _, model_cls = _resolve_target_or_model_hook(
+        config, 'get_recurrent_kv_cache_manager_cls')
+    if manager_cls is not None:
+        return manager_cls
+    if model_cls is None:
+        pretrained_config = (config.pretrained_config if hasattr(
+            config, 'pretrained_config') else config)
+        from tensorrt_llm._torch.modeling_v2 import \
+            modeling_v2_recurrent_kv_cache_manager_cls
+        return modeling_v2_recurrent_kv_cache_manager_cls(pretrained_config)
+    return None
+
+
+def resolve_requires_kv_cache_manager_v2(
+    model_config: Any, ) -> tuple[bool, Optional[type]]:
+    """Return whether ``model_config`` requires KV cache manager V2 and why.
+
+    Checks ``modeling_v2_target`` first (both ``requires_kv_cache_manager_v2``
+    and a target-specific ``get_recurrent_kv_cache_manager_cls`` override),
+    then the registered model class. Recurrent architectures without a built-in
+    model class require V2 when ``@recurrent_kv_cache_managers`` registers a
+    manager.
+
+    Args:
+        model_config: ``ModelConfig`` or a config stand-in carrying
+            ``pretrained_config``.
+
+    Returns:
+        ``(requires_v2, declaring_cls)``. ``declaring_cls`` is the target or
+        registered model class requiring V2, or ``None`` for a routing-only
+        family without a selected target.
+    """
+    pretrained_config = (model_config.pretrained_config if hasattr(
+        model_config, 'pretrained_config') else model_config)
+    target = (getattr(model_config, 'modeling_v2_target', None) if hasattr(
+        model_config, 'pretrained_config') else None)
+
+    if isinstance(target, type):
+        get_req = getattr(target, 'requires_kv_cache_manager_v2', None)
+        if get_req is not None and get_req(pretrained_config):
+            return True, target
+        get_mgr = getattr(target, 'get_recurrent_kv_cache_manager_cls', None)
+        if get_mgr is not None and get_mgr(pretrained_config) is not None:
+            return True, target
+
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is None:
+        from tensorrt_llm._torch.modeling_v2 import \
+            modeling_v2_recurrent_kv_cache_manager_cls
+        if modeling_v2_recurrent_kv_cache_manager_cls(
+                pretrained_config) is not None:
+            return True, (target if isinstance(target, type) else None)
+        return False, None
+    get_req = getattr(model_cls, 'requires_kv_cache_manager_v2', None)
+    if get_req is not None and get_req(pretrained_config):
+        return True, model_cls
+    return False, model_cls
+
+
+def resolve_attention_backend_cls(model_config: Any) -> Optional[type]:
+    """Return the model-declared attention backend class for workspace queries.
+
+    Checks ``modeling_v2_target.get_attention_backend_cls`` first, then the
+    registered model class. VLM wrappers forward the hook to their text
+    decoder.
+
+    Args:
+        model_config: ``ModelConfig`` or a config stand-in carrying
+            ``pretrained_config`` and ``attn_backend``.
+
+    Returns:
+        The backend class that the model's layers build, or ``None`` to use
+        the default backend for ``model_config.attn_backend``.
+    """
+    attn_backend = getattr(model_config, 'attn_backend', 'TRTLLM')
+    return _resolve_target_or_model_hook(model_config,
+                                         'get_attention_backend_cls',
+                                         attn_backend)[0]
+
+
+def _declared_by_model(
+    hook_name: str,
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+    *,
+    is_declared: Callable[[Any], bool] = lambda value: value is not None,
+    default: Any = None,
+) -> Any:
+    """Query ``hook_name`` on ``model_cls``, then on the config's registered class."""
+    if isinstance(model_cls, type):
+        hook = getattr(model_cls, hook_name, None)
+        if hook is not None:
+            value = hook(pretrained_config)
+            if is_declared(value):
+                return value
+    registered = resolve_model_class(pretrained_config)
+    if registered is not None and registered is not model_cls:
+        hook = getattr(registered, hook_name, None)
+        if hook is not None:
+            value = hook(pretrained_config)
+            if is_declared(value):
+                return value
+    return default
+
+
+def resolve_language_model_config(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Any:
+    """Return the language-model config for a composite config, or ``pretrained_config``."""
+    return _declared_by_model(
+        'get_language_model_config',
+        pretrained_config,
+        model_cls,
+        is_declared=lambda value: value is not None and value is
+        not pretrained_config,
+        default=pretrained_config,
+    )
+
+
+def resolve_num_mtp_layers(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Optional[int]:
+    """Return the model-declared physical MTP layer count, or ``None``."""
+    return _declared_by_model('get_num_mtp_layers', pretrained_config,
+                              model_cls)
+
+
+def resolve_mtp_hidden_size(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Optional[int]:
+    """Return the model-declared MTP hidden-state width, or ``None``."""
+    return _declared_by_model('get_mtp_hidden_size', pretrained_config,
+                              model_cls)
+
+
+def resolve_mamba_lora_projection_dims(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Optional[tuple[int, int]]:
+    """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules, or ``None``."""
+    return _declared_by_model('get_mamba_lora_projection_dims',
+                              pretrained_config, model_cls)
+
+
+def is_model_arch_known(model_arch: str) -> bool:
+    """Whether ``get_registered_model_class`` has a source for ``model_arch``.
+
+    Checks the registry and then ``_model_arch_provider``, the same steps as
+    the lookup, but imports nothing, so it is cheap enough for checks that run
+    before the model is built. A provider whose module later fails to import
+    still counts as known; that error surfaces where the model is built.
+    """
+    return (model_arch in MODEL_CLASS_MAPPING
+            or _model_arch_provider(model_arch) is not None)
 
 
 def _is_builtin_draft_model_builder(builder) -> bool:
@@ -1380,7 +2081,7 @@ def register_vision_encoder(
     return wrapper
 
 
-def register_mapper(format: str, name: Optional[str] = None):
+def register_mapper(format: CheckpointFormat | str, name: Optional[str] = None):
 
     def decorator(cls):
         if name is not None:
@@ -1394,7 +2095,7 @@ def register_mapper(format: str, name: Optional[str] = None):
     return decorator
 
 
-def register_checkpoint_weight_loader(name: str):
+def register_checkpoint_weight_loader(name: CheckpointFormat | str):
 
     def decorator(cls):
         MODEL_CLASS_CHECKPOINT_WEIGHT_LOADER_DEFAULT_MAPPING[name] = cls
@@ -1403,7 +2104,7 @@ def register_checkpoint_weight_loader(name: str):
     return decorator
 
 
-def register_checkpoint_loader(name: str):
+def register_checkpoint_loader(name: CheckpointFormat | str):
 
     def decorator(cls):
         CHECKPOINT_LOADER_FORMAT_DEFAULT_MAPPING[name] = cls
@@ -1412,7 +2113,7 @@ def register_checkpoint_loader(name: str):
     return decorator
 
 
-def register_config_loader(name: str):
+def register_config_loader(name: CheckpointFormat | str):
 
     def decorator(cls):
         MODEL_CLASS_CONFIG_LOADER_DEFAULT_MAPPING[name] = cls
@@ -1421,13 +2122,14 @@ def register_config_loader(name: str):
     return decorator
 
 
-def get_checkpoint_weight_loader(name: str) -> Type["BaseWeightLoader"]:
+def get_checkpoint_weight_loader(
+        name: CheckpointFormat | str) -> Type["BaseWeightLoader"]:
     if name not in MODEL_CLASS_CHECKPOINT_WEIGHT_LOADER_DEFAULT_MAPPING:
         raise ValueError(f"Default checkpoint weight loader {name} not found.")
     return MODEL_CLASS_CHECKPOINT_WEIGHT_LOADER_DEFAULT_MAPPING[name]
 
 
-def get_config_loader(name: str) -> Type["BaseConfigLoader"]:
+def get_config_loader(name: CheckpointFormat | str) -> Type["BaseConfigLoader"]:
     if name not in MODEL_CLASS_CONFIG_LOADER_DEFAULT_MAPPING:
         raise ValueError(f"Default config loader {name} not found.")
     return MODEL_CLASS_CONFIG_LOADER_DEFAULT_MAPPING[name]
@@ -1447,16 +2149,17 @@ def get_model_architecture(
             model_config.architectures) > 0:
         cls = get_registered_model_class(model_config.architectures[0])
     else:
-        raise RuntimeError("Model architecture is not provided.")
+        raise ModelLoadError("Model architecture is not provided.")
 
     if cls is None:
         arch = model_config.architectures[0]
         if arch in _GEMMA4_ARCHITECTURES:
-            raise RuntimeError(
+            raise ConfigInputError(
                 f"Gemma4 model support requires transformers>=5.5.0, "
                 f"please upgrade: pip install 'transformers>=5.5.0' "
-                f"(architecture: {arch}).")
-        raise RuntimeError(f"Unknown model architecture: {arch}")
+                f"(architecture: {arch}).",
+                reason="import")
+        raise UnsupportedError(f"Unknown model architecture: {arch}")
     return cls, model_config.architectures[0]
 
 
@@ -1524,6 +2227,11 @@ def filter_weights(prefix, weights: Dict):
 
 
 _TORCH_COMPILE_WRAPPER_ATTR = "_orig_mod"
+
+
+def model_class_of(model: Any) -> type:
+    """Return the model's class, unwrapping a ``torch.compile`` wrapper."""
+    return type(getattr(model, _TORCH_COMPILE_WRAPPER_ATTR, model))
 
 
 def strip_torch_compile_wrapper(name: str) -> str:

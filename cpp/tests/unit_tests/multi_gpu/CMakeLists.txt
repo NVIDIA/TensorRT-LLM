@@ -15,26 +15,39 @@
 
 add_subdirectory(kernels)
 
-add_tllm_gtest(cacheTransceiverTest SOURCES cacheTransceiverTest.cpp FULL_STACK
-               LABELS "unit;full-stack;gpu")
-target_link_libraries(cacheTransceiverTest PRIVATE ${Python3_LIBRARIES})
-
 add_tllm_gtest(
-  kvCacheManagerV2HostMemNumaTest
+  cacheTransceiverTest
   OWNER
   batch-manager
   SOURCES
-  kvCacheManagerV2HostMemNumaTest.cpp
+  cacheTransceiverTest.cpp
   LINK_LIBRARIES
-  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
-  FULL_STACK
+  tllm::batch_cache_transceiver
   LABELS
-  "unit;full-stack;batch-manager;gpu")
-target_include_directories(
-  kvCacheManagerV2HostMemNumaTest
-  PRIVATE ${PROJECT_SOURCE_DIR}/tensorrt_llm/batch_manager)
-# Queries libnuma and get_mempolicy directly to see where pages landed.
-target_link_libraries(kvCacheManagerV2HostMemNumaTest PRIVATE numa)
+  "unit;batch-manager;cache-transfer;integration;multi-gpu;gpu")
+foreach(wrapper IN ITEMS tensorrt_llm_ucx_wrapper tensorrt_llm_nixl_wrapper
+                         tensorrt_llm_mooncake_wrapper)
+  if(TARGET ${wrapper})
+    target_link_libraries(cacheTransceiverTest PRIVATE ${wrapper})
+  endif()
+endforeach()
+
+if(NOT WIN32)
+  add_tllm_gtest(
+    kvCacheManagerV2HostMemNumaTest
+    OWNER
+    batch-manager
+    SOURCES
+    kvCacheManagerV2HostMemNumaTest.cpp
+    LINK_LIBRARIES
+    tllm::kv_cache_host_memory
+    tllm::runtime_topology
+    CUDA::cudart
+    NUMA::NUMA
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+    LABELS
+    "unit;batch-manager;gpu")
+endif()
 
 add_tllm_gtest(
   mpiUtilsTest
@@ -50,16 +63,58 @@ add_tllm_gtest(
 if(ENABLE_MULTI_DEVICE)
   target_link_libraries(mpiUtilsTest PRIVATE ${NCCL_LIB})
 endif()
-add_tllm_gtest(userBufferTest SOURCES userBufferTest.cpp FULL_STACK LABELS
-               "unit;full-stack;gpu")
-add_tllm_gtest(ncclUtilsTest SOURCES ncclUtilsTest.cpp FULL_STACK LABELS
-               "unit;full-stack;gpu")
-target_link_libraries(ncclUtilsTest PRIVATE ${Python3_LIBRARIES})
+add_tllm_gtest(
+  userBufferTest
+  OWNER
+  kernel
+  SOURCES
+  userBufferTest.cpp
+  LINK_LIBRARIES
+  tllm::kernel_userbuffers
+  tllm::runtime_distributed
+  LABELS
+  "unit;kernels;userbuffers;multi-gpu;gpu")
+add_tllm_gtest(
+  ncclUtilsTest
+  OWNER
+  common
+  SOURCES
+  ncclUtilsTest.cpp
+  LINK_LIBRARIES
+  tllm::common_nccl_comm
+  tllm::runtime_memory
+  LABELS
+  "unit;common;nccl;multi-gpu;gpu")
 if(BUILD_PYT)
-  target_compile_definitions(cacheTransceiverTest PUBLIC BUILD_PYT)
-  target_link_libraries(cacheTransceiverTest PUBLIC ${TORCH_LIBRARIES})
+  target_compile_definitions(cacheTransceiverTest PRIVATE BUILD_PYT)
 endif()
 if(BUILD_PYT)
-  target_compile_definitions(ncclUtilsTest PUBLIC BUILD_PYT)
-  target_link_libraries(ncclUtilsTest PUBLIC ${TORCH_LIBRARIES})
+  target_compile_definitions(ncclUtilsTest PRIVATE BUILD_PYT)
+  target_link_libraries(ncclUtilsTest PRIVATE ${TORCH_LIBRARIES}
+                                              Python3::Python)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND ENABLE_MULTI_DEVICE
+   AND BUILD_PYT)
+  add_tllm_gtest(
+    reduceScatterPrefillTest
+    OWNER
+    common
+    SOURCES
+    reduceScatterPrefillTest.cpp
+    LINK_LIBRARIES
+    tllm::common_nccl_comm
+    tllm::common_environment
+    pg_utils
+    ${TORCH_LIBRARIES}
+    ${Python3_LIBRARIES}
+    ${CMAKE_DL_LIBS}
+    LABELS
+    "unit;multi-gpu;prefill-reducescatter;gpu")
+  target_compile_definitions(reduceScatterPrefillTest PRIVATE BUILD_PYT)
+  target_link_options(
+    reduceScatterPrefillTest PRIVATE
+    "-Wl,--export-dynamic-symbol=ncclGetVersion"
+    "-Wl,--export-dynamic-symbol=ncclReduceScatter")
 endif()

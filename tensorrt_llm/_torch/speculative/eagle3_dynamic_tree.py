@@ -21,10 +21,11 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import get_sm_version, nvtx_range
+from tensorrt_llm._utils import get_sm_version, is_sm_100f, nvtx_range
 
 from ..attention.backends import AttentionMetadata
 from .eagle3 import Eagle3OneModelWorker
+from .interface import _real_draft_rows
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import EagleDecodingConfig
@@ -176,6 +177,9 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
     dynamic tree draft loop, verification, and tree construction.
     """
 
+    # Tree verification reads the target logits of every tree node itself.
+    verifies_on_target_shard = False
+
     def __init__(
         self, spec_config: "EagleDecodingConfig", mapping, use_separate_draft_kv_cache: bool = False
     ):
@@ -312,9 +316,9 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             max_batch_size * buf_dim * mask_width, dtype=torch.int32, device="cuda"
         )
 
-        # sm>=100 (except 120/121): prepareCustomMask keeps padded 3D; no 1D repack.
+        # SM100 family: prepareCustomMask keeps padded 3D; no 1D repack.
         sm = get_sm_version()
-        self._needs_mask_repack = sm < 100 or sm in (120, 121)
+        self._needs_mask_repack = not is_sm_100f(sm)
 
         # No draft-side buffers needed: target-only rejection sampling does not
         # require unique draft logits, topk score indices, or draft prob indices.
@@ -322,7 +326,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
     def _repack_mask_padded_to_packed(self, mask_buf, n_req, n_tok):
         """XQA indexes mask flat via cuQSeqLens with per-request stride
         n_tok * ceil(n_tok/32) (C++ sets mPackedMaskMaxSeqLenQ from
-        spec_decoding_position_offsets_cpp.sizes()[1]).
+        the phase position-offset view's size(1)).
         The padded buffer is [n_req, buf_dim, ceil(buf_dim/32)] with a
         larger row stride, so when n_tok < buf_dim and n_req > 1 packed
         reads see misaligned rows. Copy the meaningful
@@ -339,9 +343,9 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
         flat[:total_elems] = scratch.view(-1)
 
     def _apply_spec_metadata(self, attn_metadata, batch_size, query_len):
-        """Set spec-dec gen lengths and refresh the C++ position-offset view."""
+        """Set the current speculative query lengths and position-offset layout."""
         attn_metadata.spec_decoding_generation_lengths[:batch_size] = query_len
-        attn_metadata.update_position_offsets_for_cpp(query_len)
+        attn_metadata.spec_decoding_query_len = query_len
 
     @nvtx_range("eagle3_dyn._ensure_spec_tree_manager")
     def _ensure_spec_tree_manager(self, resource_manager):
@@ -599,6 +603,8 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
         num_accepted_tokens,
         original_all_rank_num_tokens,
         resource_manager,
+        accepted_tokens,
+        pre_draft_seq_lens,
     ):
         """Dynamic tree draft loop with growing context."""
         spec_tree_manager = self.spec_tree_manager
@@ -759,7 +765,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             gen_slots = slot_storage.all_ids_buf[num_contexts:batch_size]
             spec_tree_manager.scatter_to_slot_storage(slot_storage, gen_slots, num_gens)
 
-        return real_draft_tokens
+        return real_draft_tokens, None
 
     def _sample_and_accept_dynamic_tree(
         self, logits, attn_metadata, spec_metadata, batch_size, num_contexts, num_gens
@@ -804,6 +810,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
         accepted_tokens[:num_contexts, 0].copy_(target_tokens[:num_contexts])
 
         # Generation requests: tree verification
+        tree_valid = None
         if num_gens > 0:
             spec_tree_manager = self.spec_tree_manager
 
@@ -854,6 +861,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             num_contexts,
             self.max_draft_len,
             spec_metadata=spec_metadata,
+            tree_valid=tree_valid,
         )
 
         return accepted_tokens, num_accepted_tokens
@@ -899,6 +907,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             )
             accepted_tokens[:num_contexts, 0].copy_(sampled_ctx)
 
+        tree_valid = None
         if num_gens > 0:
             spec_tree_manager = self.spec_tree_manager
 
@@ -963,11 +972,16 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
                 # We fill at most max_path_len-1 positions, taking the first ones from draft.
                 # All shapes are static Python ints: CUDA-graph-safe.
                 n_fill = accept_token.shape[1] - 1  # max_path_len - 1
-                accept_token[:, 1 : n_fill + 1].copy_(
-                    spec_metadata.draft_tokens.reshape(num_gens, N - 1)[:, :n_fill].to(
-                        accept_token.dtype
-                    )
+                fill = spec_metadata.draft_tokens.reshape(num_gens, N - 1)[:, :n_fill].to(
+                    accept_token.dtype
                 )
+                # Rows the override does not force keep their accepted path.
+                real_rows = _real_draft_rows(spec_metadata, num_gens, tree_valid)
+                if real_rows is not None:
+                    fill = torch.where(
+                        real_rows.unsqueeze(1), fill, accept_token[:, 1 : n_fill + 1]
+                    )
+                accept_token[:, 1 : n_fill + 1].copy_(fill)
 
             self._finalize_dynamic_tree_verify_outputs(
                 accept_index=accept_index,
@@ -986,6 +1000,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             num_contexts,
             self.max_draft_len,
             spec_metadata=spec_metadata,
+            tree_valid=tree_valid,
         )
 
         return accepted_tokens, num_accepted_tokens

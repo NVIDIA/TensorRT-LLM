@@ -80,6 +80,14 @@ class MultimodalKey(
 
     hash: str
     start_offset: int
+    uuid: str | None = None
+
+
+class ImageRoutingMetadata(msgspec.Struct, frozen=True, gc=False):
+    """Versioned digest-first image normalization metadata for KV routers."""
+
+    version: int
+    token_id_offset: int
 
 
 class BlockStored(KVCacheWireEvent):
@@ -99,6 +107,7 @@ class BlockStored(KVCacheWireEvent):
     locality: str | None = None
     # Aligned one-for-one with block_hashes when multimodal decoding is enabled.
     mm_keys: list[list[MultimodalKey]] | None = None
+    trtllm_image_routing: ImageRoutingMetadata | None = None
 
 
 class BlockRemoved(KVCacheWireEvent):
@@ -455,17 +464,26 @@ def validate_streaming_support(
     cp_size: int,
     ranks_per_host: int,
     data_parallel_size: int,
+    has_cp_ulysses: bool = False,
+    enable_attention_dp: bool = False,
 ) -> None:
     """Reject streaming-KV-event configurations the engine cannot honour.
 
     Split out of ``KVCacheManagerV2.__init__`` so the preconditions are testable
     without building a manager, which needs a GPU.
 
+    Ulysses CP without attention DP (e.g. CEP8/CEP16) replicates the full logical
+    token sequence on every rank, so rank 0 publishes exact full-sequence radix
+    blocks at ``_ledger_tokens_per_block`` granularity. Helix CP and CP+ADP remain
+    unsupported.
     """
     if pp_size > 1:
         raise ValueError("Streaming KV events do not support pipeline parallelism")
-    if cp_size > 1:
-        raise ValueError("Streaming KV events do not support context parallelism")
+    if cp_size > 1 and not (has_cp_ulysses and not enable_attention_dp and data_parallel_size == 1):
+        raise ValueError(
+            "Streaming KV events only support context parallelism with Ulysses CP and "
+            "enable_attention_dp=False"
+        )
     validate_endpoint_ranges(config, ranks_per_host, data_parallel_size)
 
 
@@ -551,6 +569,7 @@ class _StreamingEventSource:
             raise ValueError("mm_token_id_offset must be non-negative")
         self._block_size = block_size
         self._include_mm_keys = mm_token_id_offset is not None
+        self._mm_token_id_offset = mm_token_id_offset
         self._event_sink = kv_cache_manager_v2_runtime.StreamingEventSink(
             max_entries=max_entries,
             mm_token_id_offset=mm_token_id_offset,
@@ -567,6 +586,21 @@ class _StreamingEventSource:
         result: list[BlockStored | BlockRemoved | AllBlocksCleared] = []
         for event in self._event_sink.drain_iteration_events():
             if isinstance(event, kv_cache_manager_v2_runtime.StreamingBlockStoredData):
+                mm_keys = (
+                    [
+                        [
+                            MultimodalKey(
+                                hash=bytes(key[0]).hex(),
+                                start_offset=key[1],
+                                uuid=key[2] if len(key) >= 3 else None,
+                            )
+                            for key in block_keys
+                        ]
+                        for block_keys in event.mm_keys
+                    ]
+                    if self._include_mm_keys
+                    else None
+                )
                 result.append(
                     BlockStored(
                         block_hashes=list(event.block_hashes),
@@ -576,21 +610,22 @@ class _StreamingEventSource:
                         lora_id=event.lora_id,
                         medium="GPU",
                         lora_name=None,
-                        mm_keys=(
-                            [
-                                [
-                                    MultimodalKey(hash=bytes(key[0]).hex(), start_offset=key[1])
-                                    for key in block_keys
-                                ]
-                                for block_keys in event.mm_keys
-                            ]
-                            if self._include_mm_keys
+                        mm_keys=mm_keys,
+                        trtllm_image_routing=(
+                            ImageRoutingMetadata(
+                                version=1, token_id_offset=self._mm_token_id_offset
+                            )
+                            if mm_keys is not None
+                            and self._mm_token_id_offset is not None
+                            and any(mm_keys)
                             else None
                         ),
                     )
                 )
             elif isinstance(event, kv_cache_manager_v2_runtime.StreamingBlockRemovedData):
                 result.append(BlockRemoved(block_hashes=list(event.block_hashes), medium="GPU"))
+            elif isinstance(event, kv_cache_manager_v2_runtime.StreamingAllBlocksClearedData):
+                result.append(AllBlocksCleared())
             else:
                 raise TypeError(f"Unsupported native streaming KV event: {type(event)!r}")
         return result

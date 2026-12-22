@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import TYPE_CHECKING, Type, Union
+from typing import TYPE_CHECKING, Optional, Type, Union
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionBackend
@@ -11,6 +11,10 @@ if TYPE_CHECKING:
     from .params import SparseParams
 
     SparseAttentionConfig = Union[LlmSparseAttentionConfig, VisualGenSparseAttentionConfig]
+
+# Sparse algorithms whose own managers keep no recurrent state, yet whose backend
+# and metadata accept a model-declared V2 hybrid subclass (RuntimeHooks.kv_cache_manager_cls).
+_MODEL_DECLARED_HYBRID_SPARSE_ALGORITHMS = frozenset({"dsa"})
 
 # Imports of the concrete backends / cache managers are kept local to each
 # function: they pull in ``trtllm`` and ``resource_manager``, which import
@@ -25,25 +29,29 @@ def get_sparse_attn_kv_cache_manager(
     sparse_attention_config: "SparseAttentionConfig",
     use_kv_cache_manager_v2: bool = False,
 ) -> type:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 
     from .deepseek_v4 import DeepseekV4CacheManager
     from .dsa import DSACacheManager, DSACacheManagerV2
     from .minimax_m3 import MiniMaxM3KVCacheManagerV2
-    from .rocket import RocketKVCacheManager
+    from .rocket import RocketKVCacheManager, RocketKVCacheManagerV2
 
+    if getattr(sparse_attention_config, "uses_dense_kv_cache", False):
+        # The algorithm keeps the dense KV cache. get_kv_cache_manager_cls
+        # routes such models through the dense manager selection; this maps an
+        # already chosen version to its class.
+        return KVCacheManagerV2 if use_kv_cache_manager_v2 else KVCacheManager
     if sparse_attention_config.algorithm == "csa2":
         from .csa2.cache_manager import CSA2CacheManager
 
         return CSA2CacheManager
     if sparse_attention_config.algorithm == "rocket":
-        return RocketKVCacheManager
+        return RocketKVCacheManagerV2 if use_kv_cache_manager_v2 else RocketKVCacheManager
     elif sparse_attention_config.algorithm == "dsa":
         return DSACacheManagerV2 if use_kv_cache_manager_v2 else DSACacheManager
     elif sparse_attention_config.algorithm == "deepseek_v4":
         return DeepseekV4CacheManager
-    elif sparse_attention_config.algorithm == "skip_softmax":
-        return KVCacheManager
     elif sparse_attention_config.algorithm == "minimax_m3":
         return MiniMaxM3KVCacheManagerV2
     elif sparse_attention_config.algorithm == "qsa":
@@ -56,6 +64,88 @@ def get_sparse_attn_kv_cache_manager(
         raise ValueError(
             f"Unsupported sparse attention algorithm: {sparse_attention_config.algorithm}"
         )
+
+
+def resolve_sparse_attn_kv_cache_manager(
+    sparse_attention_config: "SparseAttentionConfig",
+    *,
+    use_kv_cache_manager_v2: bool,
+    hybrid_manager_cls: Optional[type] = None,
+    model_declares_manager: bool = False,
+) -> type:
+    """Resolve the sparse KV cache manager for non-hybrid and hybrid models.
+
+    Args:
+        sparse_attention_config: Sparse attention configuration selecting the
+            algorithm and KV cache layout.
+        use_kv_cache_manager_v2: Whether KV cache manager V2 is active.
+        hybrid_manager_cls: Model-declared V2 recurrent manager class for a
+            hybrid model, or ``None`` for non-hybrid models.
+        model_declares_manager: Whether the model provides its own
+            ``RuntimeHooks.kv_cache_manager_cls`` subclass for DSA.
+
+    Returns:
+        The KV cache manager class to instantiate.
+
+    Raises:
+        ValueError: When the algorithm is unknown.
+        ValueError: When a dense-KV algorithm requests a hybrid V1 manager.
+        ValueError: When a recurrent sparse algorithm has no hybrid model.
+        ValueError: When a sparse algorithm does not match the hybrid manager.
+        ValueError: When a hybrid sparse route sets
+            ``use_kv_cache_manager_v2=False``.
+    """
+    if getattr(sparse_attention_config, "uses_dense_kv_cache", False):
+        if hybrid_manager_cls is not None:
+            if not use_kv_cache_manager_v2:
+                raise ValueError(
+                    f"{sparse_attention_config.algorithm.upper()} keeps the dense KV "
+                    "cache; resolve hybrid V1 managers through get_kv_cache_manager_cls."
+                )
+            return hybrid_manager_cls
+        return get_sparse_attn_kv_cache_manager(
+            sparse_attention_config, use_kv_cache_manager_v2=use_kv_cache_manager_v2
+        )
+
+    algorithm = sparse_attention_config.algorithm
+    v2_manager_cls = get_sparse_attn_kv_cache_manager(
+        sparse_attention_config, use_kv_cache_manager_v2=True
+    )
+    keeps_recurrent = getattr(v2_manager_cls, "keeps_recurrent_state", False)
+
+    if hybrid_manager_cls is None:
+        if keeps_recurrent:
+            raise ValueError(
+                f"{algorithm.upper()} sparse attention requires a hybrid "
+                "Mamba / linear-attention model with at least one recurrent layer."
+            )
+        if use_kv_cache_manager_v2:
+            return v2_manager_cls
+        return get_sparse_attn_kv_cache_manager(
+            sparse_attention_config, use_kv_cache_manager_v2=False
+        )
+
+    if keeps_recurrent:
+        if not issubclass(v2_manager_cls, hybrid_manager_cls):
+            raise ValueError(
+                f"Sparse attention algorithm {algorithm!r} requires "
+                f"{v2_manager_cls.__name__}, which is incompatible with "
+                f"{hybrid_manager_cls.__name__}."
+            )
+        resolved_cls = v2_manager_cls
+    elif model_declares_manager and algorithm in _MODEL_DECLARED_HYBRID_SPARSE_ALGORITHMS:
+        resolved_cls = hybrid_manager_cls
+    else:
+        raise ValueError(
+            f"Sparse attention algorithm {algorithm!r} is not "
+            "supported with hybrid Mamba / linear-attention models."
+        )
+    if not use_kv_cache_manager_v2:
+        raise ValueError(
+            f"{algorithm.upper()} with hybrid Mamba / "
+            "linear-attention models requires use_kv_cache_manager_v2=True."
+        )
+    return resolved_cls
 
 
 def _resolve_minimax_m3_backend_cls(sparse_params: "SparseParams") -> Type["AttentionBackend"]:
@@ -83,6 +173,10 @@ def get_vanilla_sparse_attn_attention_backend(
 
     if sparse_params.algorithm == "rocket":
         return RocketVanillaAttention
+    elif sparse_params.algorithm == "dsa":
+        from .dsa import DSAVanillaAttention
+
+        return DSAVanillaAttention
     elif sparse_params.algorithm == "minimax_m3":
         return _resolve_minimax_m3_backend_cls(sparse_params)
     else:

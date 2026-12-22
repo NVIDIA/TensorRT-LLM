@@ -17,4 +17,17 @@
 # The parent defines th_common_moe; moeOp.cpp holds the primary
 # TORCH_LIBRARY(trtllm) block.
 file(GLOB_RECURSE SRC_CPP CONFIGURE_DEPENDS *.cpp)
+if(NOT "103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
+  list(REMOVE_ITEM SRC_CPP
+       "${CMAKE_CURRENT_SOURCE_DIR}/sm103LowM/sm103DraftMoeOp.cpp")
+endif()
 target_sources(th_common_moe PRIVATE ${SRC_CPP})
+
+tllm_extend_th_common_family(
+  th_common_moe
+  LINK_LIBRARIES
+  tllm::kernel_moe_prepare
+  tllm::kernel_moe_communication
+  tllm::kernel_moe_load_balance
+  tllm::runtime_moe_load_balance
+  tllm::runtime_host_accessible_memory)

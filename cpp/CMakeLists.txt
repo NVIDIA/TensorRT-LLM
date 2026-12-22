@@ -49,6 +49,12 @@ option(BUILD_DEEP_EP "Build the Deep EP module" ON)
 option(BUILD_NCCL_EXTENSIONS "Build the nccl-extensions Python wheel" ON)
 option(BUILD_DEEP_GEMM "Build the DeepGEMM module" ON)
 option(BUILD_FLASH_MLA "Build the FlashMLA module" ON)
+set(TRTLLM_MODELING_V2_TARGETS
+    "all"
+    CACHE
+      STRING
+      "modeling_v2 native targets to build: all, none, or a list of <family>/<target> globs"
+)
 option(BUILD_MICRO_BENCHMARKS "Build C++ micro benchmarks" OFF)
 option(NVTX_DISABLE "Disable all NVTX features" ON)
 option(WARNING_IS_ERROR "Treat all warnings as errors" OFF)
@@ -60,6 +66,21 @@ option(ENABLE_MULTI_DEVICE
        "Enable building with multi device support (requires NCCL, MPI,...)" ON)
 option(ENABLE_UCX "Enable building with UCX (Uniform Communication X) support"
        ON)
+option(TRTLLM_ENABLE_ENGINE_GRPC
+       "Enable building static insecure gRPC (trtllm_engine_grpc target)" OFF)
+option(ENABLE_NANOBIND_PROFILING
+       "Emit PyTorch profiler regions around TensorRT-LLM nanobind calls" OFF)
+option(ENABLE_NCCL_PROFILING
+       "Emit PyTorch profiler regions around NcclCommunicatorOp send/recv calls"
+       OFF)
+if(ENABLE_NANOBIND_PROFILING AND NOT BUILD_PYT)
+  message(FATAL_ERROR "ENABLE_NANOBIND_PROFILING requires BUILD_PYT=ON")
+endif()
+if(ENABLE_NCCL_PROFILING AND (NOT BUILD_PYT OR NOT ENABLE_MULTI_DEVICE))
+  message(
+    FATAL_ERROR
+      "ENABLE_NCCL_PROFILING requires BUILD_PYT=ON and ENABLE_MULTI_DEVICE=ON")
+endif()
 option(NVRTC_DYNAMIC_LINKING "Link against the dynamic NVRTC libraries" OFF)
 option(CUBLAS_DYNAMIC_LINKING
        "Link against the dynamic cublas/cublasLt libraries" ON)
@@ -280,6 +301,11 @@ FetchContent_MakeAvailable(nanobind)
 include_directories(${CMAKE_BINARY_DIR}/_deps/nanobind-src/include)
 
 FetchContent_MakeAvailable(cutlass cxxopts flashmla json msa xgrammar)
+# The MiniMax-M3.1 MSA index scorer and sparse prefill (Python packages).
+FetchContent_MakeAvailable(msa_vllm)
+# The MiniMax-M3.1 MSA v1 Q8KV4 sparse decode attention and decode indexer (a
+# Python package).
+FetchContent_MakeAvailable(msa_v1)
 
 # cppzmq (header-only) is the bounce v2 control-plane dependency AND the UCX
 # bootstrap dependency. Make it available whenever NIXL (-> bounce) or UCX is
@@ -489,6 +515,16 @@ else()
   # warning C4100: 'c': unreferenced formal parameter
 
   set(CMAKE_CXX_FLAGS "/wd4996 /wd4505 /wd4100 ${CMAKE_CXX_FLAGS}")
+endif()
+
+# GCC 15 and newer report -Warray-bounds and -Wstringop-overflow on code that
+# GCC 13 accepts. A report depends on the optimizer, so unrelated code in the
+# same function can add or remove it. These two warnings stay visible, and
+# WARNING_IS_ERROR does not make them errors.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION
+                                            VERSION_GREATER_EQUAL 15)
+  set(CMAKE_CXX_FLAGS
+      "-Wno-error=array-bounds -Wno-error=stringop-overflow ${CMAKE_CXX_FLAGS}")
 endif()
 
 # A Windows header file defines max() and min() macros, which break our macro

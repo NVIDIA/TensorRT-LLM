@@ -38,6 +38,10 @@ AUTOTUNER_BENIGN_TEXTS = [
     "out of memory",
 ]
 ENDPOINT_RETRY_MARKER = "is not ready, with exception:"
+# The tokenizer's warning that it loads PreTrainedTokenizerFast because AutoTokenizer failed. It
+# quotes the exception it recovered from (e.g. GLM-5.2's config ValueError) and ends the line
+# that holds that exception's last line.
+TOKENIZER_FALLBACK_MARKER = "Falling back to PreTrainedTokenizerFast"
 PIP_TIMEOUT_RETRY = re.compile(
     r"\s*WARNING: Retrying \(Retry\([^)]*\)\) after connection broken by "
     r"'(?:Read|Connect)TimeoutError\(.*\)': \S+\s*"
@@ -46,7 +50,7 @@ PIP_TIMEOUT_RETRY = re.compile(
 
 def is_benign_line(line: str) -> bool:
     """True for lines expected during a HEALTHY run despite an error keyword."""
-    if ENDPOINT_RETRY_MARKER in line:
+    if ENDPOINT_RETRY_MARKER in line or TOKENIZER_FALLBACK_MARKER in line:
         return True
     # pip has scheduled another download attempt. Terminal exceptions and
     # warning lines containing another error keyword must still fail the scan.

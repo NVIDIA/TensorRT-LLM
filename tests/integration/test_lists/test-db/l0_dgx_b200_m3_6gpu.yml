@@ -17,3 +17,4 @@ l0_dgx_b200_m3_6gpu:
       backend: pytorch
   tests:
   - accuracy/test_disaggregated_serving.py::TestMiniMaxM3::test_nvfp4_eagle3_disagg_head_mismatched_bounce
+  - disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-minimax_m3_nvfp4_eagle3_stress_short] TIMEOUT (60)

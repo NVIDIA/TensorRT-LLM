@@ -12,14 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for culprit attribution in the unittest integration wrapper."""
+"""Tests for unittest artifacts, culprit attribution, parallel config, phases, and stage selection."""
 
 import importlib.util
 import sys
 import types
+import warnings
 from pathlib import Path
+from subprocess import CalledProcessError
+from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import pytest
+
+pytestmark = pytest.mark.cpu_only
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _MODULE_PATH = _REPO_ROOT / "tests/integration/defs/test_unittests.py"
@@ -58,12 +64,105 @@ def _load_test_unittests_module() -> types.ModuleType:
 
 
 _TEST_UNITTESTS = _load_test_unittests_module()
+_junit_all_tests_skipped = _TEST_UNITTESTS._junit_all_tests_skipped
 _junit_culprits = _TEST_UNITTESTS._junit_culprits
 _fail_unittests = _TEST_UNITTESTS._fail_unittests
+_parallel_config_key = _TEST_UNITTESTS._parallel_config_key
+_read_no_xdist_tests = _TEST_UNITTESTS._read_no_xdist_tests
+_unittest_case_filename = _TEST_UNITTESTS._unittest_case_filename
+
+
+def test_junit_all_tests_skipped(tmp_path: Path) -> None:
+    report = tmp_path / "results.xml"
+    report.write_text(
+        """<testsuites>
+  <testsuite name="pytest" errors="0" failures="0" skipped="2" tests="2">
+    <testcase classname="pkg.test_awq" name="test_a"><skipped message="SM100" /></testcase>
+    <testcase classname="pkg.test_awq" name="test_b"><skipped message="SM100" /></testcase>
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    assert _junit_all_tests_skipped(str(report)) is True
+
+    report.write_text(
+        """<testsuites>
+  <testsuite name="pytest" errors="0" failures="0" skipped="1" tests="2">
+    <testcase classname="pkg.test_awq" name="test_a"><skipped message="SM100" /></testcase>
+    <testcase classname="pkg.test_awq" name="test_b" />
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    assert _junit_all_tests_skipped(str(report)) is False
+
+    report.write_text(
+        """<testsuites>
+  <testsuite name="pytest" errors="0" failures="0" skipped="0" tests="0" />
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    assert _junit_all_tests_skipped(str(report)) is False
+    assert _junit_all_tests_skipped(str(tmp_path / "missing.xml")) is False
+
+    report.write_text("<testsuites>", encoding="utf-8")
+    assert _junit_all_tests_skipped(str(report)) is False
+
+    # PeriodicJUnitXML always writes suite counts. A report without them still
+    # classifies from testcase nodes, which is the only path this helper uses.
+    report.write_text(
+        """<testsuites>
+  <testsuite name="pytest">
+    <testcase classname="pkg.test_awq" name="test_a"><skipped message="SM100" /></testcase>
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    assert _junit_all_tests_skipped(str(report)) is True
+
+    # Non-strict xfail is <skipped type="pytest.xfail"> and is included in the
+    # suite skipped count, but the test body ran.
+    report.write_text(
+        """<testsuites>
+  <testsuite name="pytest" errors="0" failures="0" skipped="2" tests="2">
+    <testcase classname="pkg.test_awq" name="test_a">
+      <skipped type="pytest.xfail" message="known" />
+    </testcase>
+    <testcase classname="pkg.test_awq" name="test_b">
+      <skipped type="pytest.xfail" message="known" />
+    </testcase>
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    assert _junit_all_tests_skipped(str(report)) is False
+
+    # A retry merge can leave suite skipped="0" while the kept testcase skipped.
+    report.write_text(
+        """<testsuites>
+  <testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1">
+    <testcase classname="pkg.test_awq" name="test_a">
+      <skipped type="pytest.skip" message="SM100" />
+    </testcase>
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    assert _junit_all_tests_skipped(str(report)) is True
 
 
 def test_junit_culprits_reports_failures_and_errors(tmp_path: Path) -> None:
-    report = tmp_path / "results.xml"
+    prefix = "unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_modeling_v2_attn_res"
+    case = f"{prefix}_fwd.py"
+    other_case = f"{prefix}_rmsnorm_fwd.py"
+    report = tmp_path / f"results-sub-unittests-{_unittest_case_filename(case)}.xml"
+    other_report = tmp_path / f"results-sub-unittests-{_unittest_case_filename(other_case)}.xml"
     report.write_text(
         """<testsuites>
   <testsuite>
@@ -77,6 +176,12 @@ def test_junit_culprits_reports_failures_and_errors(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Writing a second long-prefix case must not overwrite the first case's failures.
+    other_report.write_text(
+        '<testsuites><testsuite><testcase name="pass" /></testsuite></testsuites>'
+    )
+    assert len(_unittest_case_filename(case)) <= 80
+    assert _junit_culprits(str(other_report)) == []
     assert _junit_culprits(str(report)) == [
         "FAILED pkg.test_alpha::test_failure",
         "ERROR pkg.test_beta::test_error",
@@ -214,3 +319,513 @@ def test_fail_unittests_prioritizes_and_deduplicates_in_flight_culprits(
     assert "FAILED pkg::test_18" in message
     assert "FAILED pkg::test_19" not in message
     assert message.endswith("(+3 more)")
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("unittest/_torch/attention", "unittest/_torch/attention"),
+        (
+            "unittest/_torch/attention --ignore=unittest/_torch/attention/sparse/test_a.py"
+            " --ignore=unittest/_torch/attention/sparse/msa/test_b.py",
+            "unittest/_torch/attention",
+        ),
+        (
+            "unittest/_torch/modeling_v2 --ignore=unittest/_torch/modeling_v2/comm -k gpu",
+            "unittest/_torch/modeling_v2 -k gpu",
+        ),
+        (
+            'unittest/trt/attention/test_gpt_attention.py -k "partition0"',
+            'unittest/trt/attention/test_gpt_attention.py -k "partition0"',
+        ),
+    ],
+)
+def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: str) -> None:
+    assert _parallel_config_key(case) == expected
+
+
+def test_read_no_xdist_tests_consumes_the_list(tmp_path: Path) -> None:
+    listed = tmp_path / "no-xdist-tests.txt"
+    listed.write_text("CPU/unittest/a.py::test_alone\n\nCPU/unittest/b.py::TestB::test_x\n")
+
+    assert _read_no_xdist_tests(str(listed)) == [
+        "CPU/unittest/a.py::test_alone",
+        "CPU/unittest/b.py::TestB::test_x",
+    ]
+    assert not listed.exists()
+    # No file: the workers stopped before collection finished, so it is unknown.
+    assert _read_no_xdist_tests(str(listed)) is None
+
+
+def test_read_no_xdist_tests_empty_list_means_no_serial_phase(tmp_path: Path) -> None:
+    listed = tmp_path / "no-xdist-tests.txt"
+    listed.write_text("")
+
+    assert _read_no_xdist_tests(str(listed)) == []
+    assert not listed.exists()
+
+
+def test_unittests_exposes_only_generic_runner() -> None:
+    exported_tests = sorted(
+        name
+        for name, value in vars(_TEST_UNITTESTS).items()
+        if (name.startswith("test_") and callable(value))
+        or (name.startswith("Test") and isinstance(value, type))
+    )
+    assert exported_tests == ["test_unittests_v2"]
+
+
+def _write_junit(path: str, tests: dict[str, str]) -> None:
+    cases = "".join(
+        f'<testcase classname="test_fake" name="{name}" time="0.1">'
+        + ('<failure message="failed"/>' if outcome == "failed" else "")
+        + "</testcase>"
+        for name, outcome in tests.items()
+    )
+    failures = sum(outcome == "failed" for outcome in tests.values())
+    Path(path).write_text(
+        '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="0" '
+        f'failures="{failures}" skipped="0" tests="{len(tests)}" time="1.0">{cases}'
+        "</testsuite></testsuites>"
+    )
+
+
+def _report_outcomes(report: Path) -> dict[str, str]:
+    return {
+        case.get("name"): "failed" if case.find("failure") is not None else "passed"
+        for case in ElementTree.parse(report).getroot().iter("testcase")
+    }
+
+
+class _ScriptedVenv:
+    """Stands in for the inner pytest runs of the wrapper, one scripted run per call.
+
+    Each run may list the no_xdist node IDs a parallel phase leaves behind
+    (``serial_list``), the tests its JUnit report holds (``tests``; ``None`` writes
+    no report) and its exit code (``returncode``).
+    """
+
+    def __init__(self, runs: list[dict]) -> None:
+        self.runs = list(runs)
+        self.commands: list[list[str]] = []
+
+    def run_cmd(self, cmd, cwd=None, env=None) -> None:
+        self.commands.append(list(cmd))
+        run = self.runs.pop(0)
+        options = dict(arg.split("=", 1) for arg in cmd if arg.startswith("--") and "=" in arg)
+        if "serial_list" in run:
+            Path(options["--xdist-serial-tests"]).write_text(
+                "".join(f"{nodeid}\n" for nodeid in run["serial_list"])
+            )
+        if run.get("tests") is not None:
+            _write_junit(options["--periodic-junit-xmlpath"], run["tests"])
+        if run.get("returncode", 0):
+            raise CalledProcessError(run["returncode"], cmd)
+
+    def phases(self) -> list[str]:
+        """Each run's --xdist-phase, with " --lf" added for the rerun of failed tests."""
+        names = []
+        for cmd in self.commands:
+            phase = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--xdist-phase="))
+            names.append(f"{phase} --lf" if "--lf" in cmd else phase)
+        return names
+
+
+def _no_nvml() -> types.ModuleType:
+    module = types.ModuleType("pynvml")
+
+    class NVMLError(Exception):
+        pass
+
+    def nvml_init() -> None:
+        raise NVMLError("no NVML in this test")
+
+    module.NVMLError = NVMLError
+    module.nvmlInit = nvml_init
+    return module
+
+
+_FAKE_CASE = "unittest/fake"
+_FAKE_CASE_FN = _unittest_case_filename(_FAKE_CASE)
+
+
+def _run_wrapper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    venv: _ScriptedVenv,
+    workers: int = 2,
+    *,
+    case: str = _FAKE_CASE,
+    test_prefix: str | None = None,
+    markexpr: str | None = None,
+) -> Path:
+    """Run the wrapper on a fake case and return its final report."""
+    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
+    monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
+    options = {"--run-ray": False, "--test-prefix": test_prefix, "--unittest-markexpr": markexpr}
+    request = SimpleNamespace(
+        config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)),
+        node=SimpleNamespace(user_properties=[]),
+    )
+    output_dir = tmp_path / "output"
+    output_dir.mkdir(exist_ok=True)
+    with warnings.catch_warnings():
+        # The fake case has no parallel config entry; the override sets the workers.
+        warnings.filterwarnings(
+            "ignore", message="Cannot find parallel config entry", category=UserWarning
+        )
+        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, case, str(output_dir), request)
+    return output_dir / f"results-sub-unittests-{_unittest_case_filename(case)}.xml"
+
+
+@pytest.mark.parametrize(
+    ("case", "markexpr", "expected"),
+    [
+        (_FAKE_CASE, None, None),
+        (_FAKE_CASE, "(not cpu_only) and not post_merge", "(not cpu_only) and not post_merge"),
+        (f"{_FAKE_CASE} -m post_merge", None, "post_merge"),
+        (f"{_FAKE_CASE} -m post_merge", "not cpu_only", "(post_merge) and (not cpu_only)"),
+    ],
+)
+def test_wrapper_uses_explicit_marker_filters_with_a_reporting_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    markexpr: str | None,
+    expected: str | None,
+) -> None:
+    venv = _ScriptedVenv([{"tests": {"test_example": "passed"}}])
+    _run_wrapper(
+        tmp_path, monkeypatch, venv, workers=1, case=case, test_prefix="debug", markexpr=markexpr
+    )
+
+    command = venv.commands[0]
+    args = command[command.index("pytest") + 1 :]
+    assert "--test-prefix=debug/unittest" in args
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "-m"] == (
+        [] if expected is None else [expected]
+    )
+
+
+def test_worker_run_without_no_xdist_tests_is_one_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv([{"serial_list": [], "tests": {"t1": "passed", "t2": "passed"}}])
+
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel"]
+    assert venv.commands[0][venv.commands[0].index("-n") + 1] == "2"
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+    assert not list(report.parent.glob("no-xdist-tests-*"))
+
+
+def test_no_xdist_tests_run_serially_after_the_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "tests": {"t1": "passed"}},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+    serial = venv.commands[1]
+    assert "-n" not in serial and serial[serial.index("-p") + 1] == "no:xdist"
+    assert _report_outcomes(report) == {"t1": "passed", "test_alone": "passed"}
+    assert not list(report.parent.glob("no-xdist-tests-*"))
+
+
+def test_bundle_of_only_no_xdist_tests_reports_the_serial_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Deselecting every test leaves the parallel phase with exit code 5 and no report.
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "returncode": 5},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+    assert _report_outcomes(report) == {"test_alone": "passed"}
+
+
+def test_failed_parallel_phase_retries_before_the_serial_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {
+                "serial_list": ["unittest/fake/test_a.py::test_alone"],
+                "tests": {"t1": "passed", "t2": "failed"},
+                "returncode": 1,
+            },
+            {"tests": {"t2": "passed"}},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
+
+    # The retry keeps deselecting no_xdist tests, so they run once, in the serial phase.
+    assert venv.phases() == ["parallel", "parallel --lf", "serial"]
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed", "test_alone": "passed"}
+
+
+def test_failed_serial_phase_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "tests": {"t1": "passed"}},
+            {"tests": {"test_alone": "failed"}, "returncode": 1},
+        ]
+    )
+
+    with pytest.raises(AssertionError, match="failure reported in unittests") as error:
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert "FAILED test_fake::test_alone" in str(error.value)
+    assert venv.phases() == ["parallel", "serial"]
+
+
+def test_serial_phase_without_report_is_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "tests": {"t1": "passed"}},
+            {"returncode": 1},
+        ]
+    )
+
+    with pytest.raises(AssertionError, match=r"\(no_xdist phase\)"):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+
+
+def test_parallel_phase_without_report_or_no_xdist_tests_is_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv([{"serial_list": [], "returncode": 5}])
+
+    with pytest.raises(AssertionError, match=r"\(parallel phase\)"):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel"]
+
+
+def test_unlisted_no_xdist_tests_still_run_after_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The workers failed before writing the list, so the serial phase looks for the tests.
+    venv = _ScriptedVenv(
+        [
+            {"tests": {"t1": "passed", "t2": "failed"}, "returncode": 1},
+            {"tests": {"t2": "passed"}},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "parallel --lf", "serial"]
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed", "test_alone": "passed"}
+
+
+def test_unlisted_bundle_without_no_xdist_tests_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"tests": {"t1": "passed", "t2": "failed"}, "returncode": 1},
+            {"tests": {"t2": "passed"}},
+            {"returncode": 5},
+        ]
+    )
+
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "parallel --lf", "serial"]
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+
+
+def test_files_from_an_earlier_run_do_not_leak_into_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    _write_junit(str(output_dir / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"), {"old": "failed"})
+    for phase in ("parallel", "retry", "serial"):
+        _write_junit(
+            str(output_dir / f"{phase}-sub-results-unittests-{_FAKE_CASE_FN}.xml.intermediate"),
+            {f"stale_{phase}": "failed"},
+        )
+    (output_dir / f"no-xdist-tests-{_FAKE_CASE_FN}.txt").write_text(
+        "unittest/fake/test_old.py::x\n"
+    )
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "returncode": 5},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+    assert _report_outcomes(report) == {"test_alone": "passed"}
+    assert sorted(path.name for path in output_dir.iterdir()) == [report.name]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_report_from_an_earlier_run_is_not_blamed_for_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    stale = output_dir / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    _write_junit(str(stale), {"old": "failed"})
+    # With two workers, every test is no_xdist and the serial phase then crashes.
+    runs = [{"returncode": 1}]
+    if workers == 2:
+        runs = [{"serial_list": ["unittest/fake/test_a.py::test_alone"], "returncode": 5}] + runs
+    venv = _ScriptedVenv(runs)
+
+    with pytest.raises(AssertionError) as error:
+        _run_wrapper(tmp_path, monkeypatch, venv, workers=workers)
+
+    assert "old" not in str(error.value)
+    assert not stale.exists()
+
+
+def test_retry_skipping_a_failed_test_still_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {
+                "serial_list": [],
+                "tests": {"t1": "passed", "t2": "failed", "t3": "failed"},
+                "returncode": 1,
+            },
+            {"tests": {"t2": "passed"}},
+        ]
+    )
+
+    with pytest.raises(AssertionError, match=r"FAILED test_fake::t3"):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "parallel --lf"]
+    assert "--lfnf=none" in venv.commands[1]
+    report = tmp_path / "output" / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    suite = ElementTree.parse(report).find(".//testsuite")
+    assert suite is not None
+    assert suite.attrib["tests"] == "3"
+    assert suite.attrib["failures"] == "1"
+    assert suite.attrib["errors"] == "0"
+    assert suite.attrib["skipped"] == "0"
+
+
+def test_parallel_failure_without_failed_test_does_not_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": [], "tests": {"t1": "passed", "t2": "passed"}, "returncode": 3},
+        ]
+    )
+
+    with pytest.raises(
+        AssertionError, match=r"parallel phase exited with code 3 without a failed test"
+    ):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel"]
+    report = tmp_path / "output" / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+
+
+def test_serial_run_exiting_zero_with_failed_xml_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv([{"tests": {"t1": "passed", "t2": "failed"}, "returncode": 0}])
+
+    with pytest.raises(AssertionError, match=r"FAILED test_fake::t2"):
+        _run_wrapper(tmp_path, monkeypatch, venv, workers=1)
+
+
+@pytest.mark.parametrize("fault", ["interrupted", "missing", "entry", "attempt", "incomplete"])
+def test_visual_gen_serial_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", "1")
+    monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
+    output = tmp_path / "reports"
+    output.mkdir()
+    first = 'unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"'
+    second = 'unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -m "gpu8"'
+    options = {"--test-prefix": "DGX_B200-8_GPUs-PyTorch-2", "--unittest-markexpr": "not cpu_only"}
+    config = SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
+    attempts = []
+
+    def launch(cmd: list[str], cwd: str, env: dict[str, str]) -> None:
+        assert Path(cwd) != tmp_path
+        assert cmd[:2] == ["-m", "pytest"]
+        path = Path(
+            next(s.split("=", 1)[1] for s in cmd if s.startswith("--periodic-junit-xmlpath="))
+        )
+        assert path.parent == output and not path.exists()
+        entry, report_id = env["TRTLLM_UNITTEST_ENTRY"], env["TRTLLM_UNITTEST_REPORT_ID"]
+        attempts.append((entry, report_id))
+        if entry == first:
+            assert cmd[cmd.index("-k") + 1] == "nccl and [8]"
+        else:
+            combined = cmd[cmd.index("-m", 2) + 1]
+            assert combined.startswith("(gpu8) and (") and "not cpu_only" in combined
+        error = fault if len(attempts) == 2 else None
+        if error == "interrupted":
+            _write_junit(str(path), {"interrupted": "failed"})
+            raise CalledProcessError(-15, cmd)
+        if error == "missing":
+            return
+        _write_junit(str(path), {"inner": "passed"})
+        tree = ElementTree.parse(path)
+        suite = tree.find("testsuite")
+        assert suite is not None
+        props = ElementTree.SubElement(suite, "properties")
+        for name, value in {
+            "unittest_entry": first if error == "entry" else entry,
+            "unittest_report_id": attempts[0][1] if error == "attempt" else report_id,
+            "pytest_session_complete": "false" if error == "incomplete" else "true",
+        }.items():
+            ElementTree.SubElement(props, "property", name=name, value=value)
+        tree.write(path)
+
+    def run(case: str) -> None:
+        request = SimpleNamespace(config=config, node=SimpleNamespace(user_properties=[]))
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Cannot find parallel config entry")
+            _TEST_UNITTESTS.test_unittests_v2(
+                str(tmp_path), SimpleNamespace(run_cmd=launch), case, "reports", request
+            )
+        assert dict(request.node.user_properties)["unittest_report_id"] == attempts[-1][1]
+
+    run(first)
+    completed = output / f"results-sub-unittests-{_unittest_case_filename(first)}.xml"
+    saved = completed.read_bytes()
+    reason = {"interrupted": "interrupted", "missing": "Cannot read", "incomplete": "Incomplete"}
+    with pytest.raises(AssertionError, match=reason.get(fault, "Wrong unittest")):
+        run(second)
+    run(second)
+    assert [case for case, _ in attempts] == [first, second, second]
+    assert len({key for _, key in attempts}) == 3
+    assert completed.read_bytes() == saved

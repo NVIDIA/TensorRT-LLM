@@ -102,12 +102,6 @@ These options provide control over TensorRT LLM's behavior and are set within th
 
 &emsp;**Description:** Sets the **expert-parallel size** for Mixture-of-Experts (MoE) models. Like `tensor_parallel_size`, this should generally match the number of GPUs you're using. This setting has no effect on non-MoE models.
 
-#### `kv_cache_free_gpu_memory_fraction`
-
-&emsp;**Description:** A value between 0.0 and 1.0 that specifies the fraction of free GPU memory to reserve for the KV cache after the model is loaded. Since memory usage can fluctuate, this buffer helps prevent out-of-memory (OOM) errors.
-
-&emsp;**Recommendation:** If you experience OOM errors, try reducing this value to **0.8** or lower.
-
 #### `max_batch_size`
 
 &emsp;**Description:** The maximum number of user requests that can be grouped into a single batch for processing.
@@ -126,13 +120,27 @@ These options provide control over TensorRT LLM's behavior and are set within th
 
 #### `kv_cache_config`
 
-&emsp;**Description**: A section for configuring the Key-Value (KV) cache.
+* **Description**: A section for configuring the Key-Value (KV) cache.
 
-&emsp;**Options**:
+* **Options**:
 
-&emsp;&emsp;dtype: Sets the data type for the KV cache.
+  * `dtype`: Sets the data type for the KV cache.
+    **Default**: `"auto"` (uses the data type specified in the model checkpoint).
 
-&emsp;&emsp;**Default**: auto (uses the data type specified in the model checkpoint).
+  * `free_gpu_memory_fraction`: A value between `0.0` and `1.0` that specifies the fraction of free GPU memory to reserve for the KV cache after the model is loaded.
+    **Default**: `0.9`.
+
+    **Recommendation**: Start with the curated configuration's value. If you experience out-of-memory (OOM) errors, try reducing this value to `0.7` or lower.
+
+Update `free_gpu_memory_fraction` in the existing `kv_cache_config` mapping, preserving all other settings. Add the mapping only if it is absent. The following example shows an OOM mitigation setting of `0.7` alongside the existing `dtype: fp8`:
+
+```yaml
+kv_cache_config:
+  dtype: fp8
+  free_gpu_memory_fraction: 0.7
+```
+
+`trtllm-serve --kv_cache_free_gpu_memory_fraction` (alias `--free_gpu_memory_fraction`) sets the same field. When explicitly provided, the CLI flag overrides the YAML value without a warning. If also specified, `--set kv_cache_config.free_gpu_memory_fraction=...` takes precedence over the flag.
 
 #### `cuda_graph_config`
 
@@ -266,7 +274,7 @@ Sample result in Blackwell
 To benchmark the performance of your TensorRT LLM server you can leverage the built-in `benchmark_serving.py` script. To do this, first create a wrapper `bench.sh` script.
 
 ```shell
-cat <<EOF >  bench.sh
+cat <<'EOF' > bench.sh
 concurrency_list="1 2 4 8 16 32 64 128 256"
 multi_round=5
 isl=1024
@@ -348,25 +356,30 @@ P99 E2EL (ms):                            [result]
   * The typical time elapsed from when a request is sent until the first output token is generated.
 
 #### Time Per Output Token (TPOT) and Inter-Token Latency (ITL)
-  * TPOT is the typical time required to generate each token *after* the first one.
-  * ITL is the typical time delay between the completion of one token and the completion of the next.
-  * Both TPOT and ITL ignore TTFT.
 
-For a single request, ITLs are the time intervals between tokens, while TPOT is the average of those intervals:
+* TPOT is the typical time required to generate each token *after* the first one.
+* The streaming benchmark records ITLs as gaps between consecutive streamed response chunks. A chunk can contain multiple output tokens or no text.
+* Both TPOT and ITL exclude the initial wait represented by TTFT. With MTP or `stream_interval` greater than one, tokens can arrive in groups; use TPOT for per-token decode comparisons.
+
+For a successful streaming request with a measured TTFT and more than one output token, the benchmark computes:
 
 $$
-\text{TPOT (1 request)} = \text{Avg(ITL)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
+\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
 $$
 
-Across different requests, **average TPOT** is the mean of each request's TPOT (all requests weighted equally), while **average ITL** is token-weighted (all tokens weighted equally):
+TPOT equals Avg(ITL) only when there is one recorded interval per output token after the first, with matching measurement endpoints. Grouped tokens, empty content chunks, and the timing of final metadata events can break this equality.
+
+Across requests, **average TPOT** weights each request with a measured TPOT equally, while **average ITL** weights each recorded interval equally, so requests with more intervals count more:
 
 $$
 \text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}
 $$
 
 $$
-\text{Avg ITL (N requests)} = \frac{\text{Sum of all ITLs across requests}}{\text{Num Output Tokens across requests}}
+\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}
 $$
+
+Requests without a measured TTFT, including `--non-streaming` requests, have no TPOT statistic and report `N/A`. Requests with at most one output token are also excluded from TPOT statistics. When there are no recorded intervals, ITL statistics are unavailable.
 
 #### End-to-End (E2E) Latency
   * The typical total time from when a request is submitted until the final token of the response is received.
