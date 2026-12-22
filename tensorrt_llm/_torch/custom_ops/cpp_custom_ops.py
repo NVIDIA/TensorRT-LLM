@@ -1343,6 +1343,60 @@ def _register_fake():
             draft_token_ids.new_empty((batch_size, )),
         )
 
+    @torch.library.register_fake("trtllm::dspark_stage0_sm103")
+    def _fake_dspark_stage0_sm103(
+        bonus: torch.Tensor,
+        start: torch.Tensor,
+        embedding: torch.Tensor,
+        frequencies: torch.Tensor,
+        query_nope: torch.Tensor,
+        query_rope: torch.Tensor,
+        kv_nope: torch.Tensor,
+        kv_rope: torch.Tensor,
+        coefficients: torch.Tensor | None,
+        block: int,
+        hc: int,
+        noise: int,
+        modes: list[int],
+        pdl: bool,
+    ) -> list[torch.Tensor]:
+        heads, nope = query_nope.shape[1:]
+        rope = frequencies.shape[1]
+        rows = block if coefficients is not None else 0
+        return [
+            embedding.new_empty((1, block, hc, embedding.shape[1])),
+            bonus.new_empty((1, block)),
+            frequencies.new_empty((1, 1, rope // 2, 2)),
+            frequencies.new_empty((1, block, rope // 2, 2)),
+            frequencies.new_empty((1, block, hc, 1)),
+            embedding.new_empty((block, heads * (nope + rope))),
+            embedding.new_empty((1, 8, nope + rope)),
+            frequencies.new_empty((block, 2, rope // 2)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, hc)),
+        ]
+
+    if hasattr(torch.ops.trtllm, "dsv4_draft_moe_sm103"):
+
+        @torch.library.register_fake("trtllm::dsv4_draft_moe_sm103")
+        def _draft_moe_sm103(
+            x: torch.Tensor, scales: torch.Tensor, w1: torch.Tensor,
+            s1: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
+            clamp: Optional[torch.Tensor], ids: torch.Tensor,
+            weights: torch.Tensor, offset: int, local: int,
+            table: Optional[torch.Tensor]
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = x.shape[0]
+            # Each active expert needs one tile before any can fill another.
+            routes = rows * 3
+            used = torch.sym_min(local, routes)
+            tiles = used + (routes - used) // 8
+            output = weights.new_empty((tiles * 8, 5120))
+            if table is not None:
+                return output, weights.new_empty((0, 3)), ids.new_empty((0, 8))
+            return output, weights.new_empty((0, 3)), ids.new_empty((rows, 3))
+
     if hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"):
 
         @torch.library.register_fake("trtllm::dspark_markov_chain_sm103")
@@ -1650,8 +1704,15 @@ def _register_fake():
             num_non_exiting_tiles = torch.empty((1, ),
                                                 dtype=torch.int32,
                                                 device=device)
+            from ..moe.fused_moe.routing import RoutingMethodType
+
+            # MiniMax2 routing writes bf16 weights whatever the bias dtype.
+            if routing_method_type == int(RoutingMethodType.MiniMax2):
+                token_final_scales_dtype = torch.bfloat16
+            else:
+                token_final_scales_dtype = routing_bias_dtype
             new_token_final_scales = torch.empty((num_tokens, top_k),
-                                                 dtype=routing_bias_dtype,
+                                                 dtype=token_final_scales_dtype,
                                                  device=device)
             return [
                 tile_idx_to_expert_idx, tile_idx_to_mn_limit,

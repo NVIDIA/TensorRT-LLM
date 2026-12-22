@@ -93,6 +93,37 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "enable_work_aware_routing": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_work_aware_routing"
+            ]
+          },
+          "then": {
+            "properties": {
+              "enable_kv_balanced_admission": {
+                "not": {
+                  "const": true
+                }
+              },
+              "enable_kv_cache_aware_routing": {
+                "not": {
+                  "const": true
+                }
+              },
+              "kv_cache_routing_conversation_affinity": {
+                "not": {
+                  "const": true
+                }
+              }
+            }
+          }
         }
       ],
       "description": "Configuration for attention DP.",
@@ -109,9 +140,16 @@
           "title": "Enable Balance",
           "type": "boolean"
         },
+        "enable_cuda_graph_bucket_routing": {
+          "default": false,
+          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism). It also has no effect when enable_work_aware_routing builds the work-aware router.",
+          "status": "prototype",
+          "title": "Enable Cuda Graph Bucket Routing",
+          "type": "boolean"
+        },
         "enable_kv_balanced_admission": {
           "default": false,
-          "description": "Admit generation-only requests by per-rank KV load. When True and the first 32 queued requests are all generation-only requests without an attention_dp_rank, the attention DP router chooses which of them to admit and which rank takes each, keeping the largest per-rank request count and KV token count low, instead of admitting them in queue order. Request priorities are respected, and a request passed over in 64 admitting rounds is admitted next. Useful on disaggregated generation workers. Has no effect with kv_cache_routing_conversation_affinity, or with enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
+          "description": "Admit generation-only requests by per-rank KV load. When True and the first 32 queued requests are all generation-only requests without an attention_dp_rank, the attention DP router chooses which of them to admit and which rank takes each, keeping the largest per-rank request count and KV token count low, instead of admitting them in queue order. Request priorities are respected, and a request passed over in 64 admitting rounds is admitted next. Useful on disaggregated generation workers. Has no effect with kv_cache_routing_conversation_affinity, or with enable_kv_cache_aware_routing when KV cache block reuse is enabled. You cannot combine it with enable_work_aware_routing.",
           "status": "prototype",
           "title": "Enable Kv Balanced Admission",
           "type": "boolean"
@@ -126,6 +164,13 @@
           "default": false,
           "description": "Pack the per-iteration attention-DP host collectives of the disaggregated executor loops (error and KV-timeout votes, rank state, can-queue and the CUDA-graph padding vector) into two fixed-width all-gathers. Inactive, with an info log naming the reason, in modes the packing does not cover (for example PP or CP, speculative decoding, KV connectors, an aggregated executor). Every rank must see the same value.",
           "title": "Enable Packed Sync",
+          "type": "boolean"
+        },
+        "enable_work_aware_routing": {
+          "default": false,
+          "description": "Route attention-DP requests by estimated uncached prefill instead of prompt length. A request's estimate is its prompt length minus the longest of its conversation's last 8 prompt lengths that does not exceed it. A request without conversation_params.conversation_id, or without such a length, counts its whole prompt. A rank's load is the prefill that its context requests have left, including requests that wait for an asynchronous connector load. Before the connector answers for a request's allocation, the request counts the smaller of its estimate and its remaining context. Afterwards, it counts its remaining context. New requests go, largest first, to the least-loaded rank with room below max_num_active_requests for each of their sequences. An n>1 request adds its estimate for each sequence. Use it on context servers whose KV cache connector saves the prompts they compute to a pool that every attention-DP rank loads from. For mooncake-store, that is role 'both' without host_tier_chain, on a disaggregated server. Without such a connector, the server logs a warning and routes by load. You cannot combine it with enable_kv_cache_aware_routing, kv_cache_routing_conversation_affinity or enable_kv_balanced_admission.",
+          "status": "prototype",
+          "title": "Enable Work Aware Routing",
           "type": "boolean"
         },
         "kv_cache_routing_account_for_in_transfer": {
@@ -859,7 +904,8 @@
       "enum": [
         "auto",
         "native",
-        "rank_striped_read_ahead"
+        "rank_striped_read_ahead",
+        "model_streamer"
       ],
       "title": "CheckpointIOPolicy",
       "type": "string"
@@ -2389,7 +2435,7 @@
           "then": {
             "properties": {
               "context_parallel_size": {
-                "const": 1
+                "minimum": 1
               },
               "cuda_graph_config": {
                 "type": "null"
@@ -2410,7 +2456,26 @@
                 "type": "null"
               },
               "speculative_config": {
-                "type": "null"
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_kv_only": {
+                        "const": true
+                      },
+                      "decoding_type": {
+                        "const": "DSpark"
+                      }
+                    },
+                    "required": [
+                      "decoding_type",
+                      "context_kv_only"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "torch_compile_config": {
                 "type": "null"
@@ -2454,6 +2519,9 @@
         {
           "if": {
             "properties": {
+              "context_parallel_size": {
+                "minimum": 2
+              },
               "dwdp_config": {
                 "properties": {
                   "enable_experts": {
@@ -2467,7 +2535,50 @@
               }
             },
             "required": [
-              "dwdp_config"
+              "dwdp_config",
+              "context_parallel_size"
+            ]
+          },
+          "then": {
+            "properties": {
+              "cp_config": {
+                "properties": {
+                  "cp_type": {
+                    "const": "ULYSSES"
+                  }
+                },
+                "type": "object"
+              },
+              "enable_attention_dp": {
+                "const": false
+              },
+              "tensor_parallel_size": {
+                "const": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "dwdp_config": {
+                "properties": {
+                  "enable_experts": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_experts"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "dwdp_config",
+              "context_parallel_size"
             ]
           },
           "then": {
@@ -2477,6 +2588,74 @@
               },
               "tensor_parallel_size": {
                 "minimum": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "dwdp_config": {
+                "properties": {
+                  "enable_experts": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_experts"
+                ],
+                "type": "object"
+              },
+              "enable_attention_dp": {
+                "const": true
+              }
+            },
+            "required": [
+              "dwdp_config",
+              "enable_attention_dp"
+            ]
+          },
+          "then": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "tensor_parallel_size": {
+                "minimum": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "dwdp_config": {
+                "properties": {
+                  "enable_experts": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_experts"
+                ],
+                "type": "object"
+              },
+              "tensor_parallel_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "dwdp_config",
+              "tensor_parallel_size"
+            ]
+          },
+          "then": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "enable_attention_dp": {
+                "const": true
               }
             }
           }
@@ -2748,7 +2927,7 @@
         "checkpoint_io_policy": {
           "$ref": "#/$defs/CheckpointIOPolicy",
           "default": "auto",
-          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation.",
+          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
           "status": "prototype"
         },
         "checkpoint_loader": {
@@ -3125,6 +3304,13 @@
           "description": "Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. The output is identical to tokenizing the whole prompt.",
           "status": "prototype",
           "title": "Enable Tokenization Cache",
+          "type": "boolean"
+        },
+        "enable_tokenization_cache_split_encode": {
+          "default": false,
+          "description": "With enable_tokenization_cache, the cache cuts the text that it tokenizes before occurrences of the tokenizer's BOS token. The fast tokenizer encodes the pieces in parallel in one call. This helps only when a prompt contains the BOS token many times. Each piece but the last holds at least one eighth of the text. At startup, the cache checks a probe string against the tokenizer's own call. It checks the first prompt the same way. If either check fails, the cache tokenizes whole texts. Only the LLM's input processor applies this option; the disaggregated router and trtllm-render do not.",
+          "status": "prototype",
+          "title": "Enable Tokenization Cache Split Encode",
           "type": "boolean"
         },
         "encode_only": {
@@ -3952,7 +4138,23 @@
               "gemma4",
               "kimi_k2",
               "kimi_k25",
-              "k-exaone"
+              "k-exaone",
+              "beam_harmony_text",
+              "deepseek_v4",
+              "deepseek_v41",
+              "glm",
+              "glm45",
+              "glm47",
+              "glm_moe_dsa",
+              "inkling",
+              "kimi_k3",
+              "kimi_k31",
+              "minimax_m3",
+              "mistral_large_4",
+              "musespark",
+              "nemotron-v3",
+              "qwen4",
+              "ergo"
             ]
           },
           "title": "Reasoning Parser"
@@ -4017,6 +4219,33 @@
           "allOf": [
             {
               "if": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "active_kv_ttl_s"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "active_kv_inflight_weight"
+                    ]
+                  }
+                ]
+              },
+              "then": {
+                "properties": {
+                  "type": {
+                    "pattern": "^[cC][oO][nN][vV][eE][rR][sS][aA][tT][iI][oO][nN]$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            },
+            {
+              "if": {
                 "properties": {
                   "max_queue_wait_s": {
                     "type": "number"
@@ -4072,6 +4301,19 @@
             }
           ],
           "properties": {
+            "active_kv_inflight_weight": {
+              "default": 0.5,
+              "description": "Weight of normalized in-flight requests in the active KV score.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "active_kv_ttl_s": {
+              "default": 0,
+              "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "args": false,
             "max_queue_wait_s": {
               "description": "Pooled generation dispatch: seconds after which a waiting request goes first (needs max_requests_per_server).",
               "exclusiveMinimum": 0,
@@ -4881,7 +5123,7 @@
           ]
         }
       ],
-      "description": "Configuration for Distributed Weight Data Parallelism (DWDP).\n\nDWDP accelerates the context (prefill) phase of disaggregated MoE serving\nby combining data parallelism with NVLink-based expert weight sharing.\nEach worker holds a subset of experts locally and asynchronously prefetches\nthe remaining experts from peer workers via CUDA VMM + MNNVL fabric\nhandles (composite virtual-address layout with zero-copy local mapping and\nP2P remote prefetch slots), enabling fully asynchronous execution\nacross ranks without synchronization barriers.\n\nCurrently supported with the CuteDSL MoE backend and NVFP4 quantization\non MNNVL-connected multi-GPU systems (e.g., GB200).\n\nDense DWDP (enable_dense) also shards the replicated dense weights of the\nMoE decoder layers, over the DWDP group or, without expert DWDP\n(enable_experts=False), over the attention-DP ranks of one instance.",
+      "description": "Configuration for Distributed Weight Data Parallelism (DWDP).\n\nDWDP accelerates the context (prefill) phase of disaggregated MoE serving\nby combining data parallelism with NVLink-based expert weight sharing.\nEach worker holds a subset of experts locally and asynchronously prefetches\nthe remaining experts from peer workers via CUDA VMM + MNNVL fabric\nhandles (composite virtual-address layout with zero-copy local mapping and\nP2P remote prefetch slots), enabling fully asynchronous execution\nacross ranks without synchronization barriers.\n\nCurrently supported with the CuteDSL MoE backend and NVFP4 quantization\non MNNVL-connected multi-GPU systems (e.g., GB200).\n\nDense DWDP (enable_dense) also shards the replicated dense weights of the\nMoE decoder layers, over the DWDP group or, without expert DWDP\n(enable_experts=False), over the attention-DP or Ulysses context-parallel ranks of one instance.",
       "properties": {
         "contention_opt": {
           "default": false,
@@ -4916,14 +5158,14 @@
         },
         "enable_dense": {
           "default": false,
-          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Only for models whose decoder layers provide dense DWDP roots (Kimi-K3), on context servers: trtllm-serve refuses it on a generation server (--server_role GENERATION, TRTLLM_DISAGG_ROLE=generation, or a generation server of a disaggregated MPI launch) and warns on any other server without the context role, so launch context servers with --server_role CONTEXT (gRPC servers: TRTLLM_DISAGG_ROLE=context). Every server of the DWDP group must set the same value. It needs eager execution (no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA or speculative config, locality domains off, pipeline and context parallel size 1 and FABRIC peer handles; with expert DWDP also tensor parallel size 1 and disable_overlap_scheduler=True, without it enable_attention_dp with tensor_parallel_size > 1.",
+          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP or Ulysses context-parallel ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Only for models whose decoder provides dense DWDP roots (Kimi-K3), on context servers (trtllm-serve refuses it on generation servers and warns without --server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of the group must set the same value. Requires eager execution (no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep or LoRA, no speculative config except DSpark with context_kv_only=True, locality domains off, pipeline_parallel_size=1 and FABRIC peer handles.",
           "status": "prototype",
           "title": "Enable Dense",
           "type": "boolean"
         },
         "enable_experts": {
           "default": true,
-          "description": "Expert DWDP: each worker of the DWDP group stores a range of the routed experts and prefetches the others from its peers. Set it to False, with enable_dense, for dense DWDP alone on one attention-DP instance (enable_attention_dp with tensor_parallel_size > 1), whose dense weights are then sharded over the instance's attention-DP ranks; the expert DWDP fields (dwdp_size, num_groups, num_experts_per_worker, num_prefetch_experts, contention_opt, num_prefetch_slots) must then keep their defaults.",
+          "description": "Expert DWDP: each worker of the DWDP group stores a range of the routed experts and prefetches the others from its peers. Set it to False, with enable_dense, for dense DWDP alone on one attention-DP instance (enable_attention_dp with tensor_parallel_size > 1) or one Ulysses context-parallel instance (context_parallel_size > 1 at tensor_parallel_size 1), whose dense weights are then sharded over those ranks; the expert DWDP fields (dwdp_size, num_groups, num_experts_per_worker, num_prefetch_experts, contention_opt, num_prefetch_slots) must then keep their defaults.",
           "status": "prototype",
           "title": "Enable Experts",
           "type": "boolean"
@@ -6115,6 +6357,27 @@
         {
           "if": {
             "properties": {
+              "disagg_gen_prealloc_tokens": {
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "disagg_gen_prealloc_tokens"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "remote_cache_config": {
                 "properties": {
                   "level": {
@@ -6141,6 +6404,39 @@
               "enable_kv_pool_rebalance": {
                 "not": {
                   "const": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mamba_state_config": {
+                "properties": {
+                  "kda_2fp4_replay": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "kda_2fp4_replay"
+                ]
+              }
+            },
+            "required": [
+              "mamba_state_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "enable_kv_pool_rebalance": {
+                "not": {
+                  "const": true
+                }
+              },
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
                 }
               }
             }
@@ -6213,6 +6509,14 @@
           "status": "prototype",
           "title": "Defer Generation Only Release",
           "type": "boolean"
+        },
+        "disagg_gen_prealloc_tokens": {
+          "default": 0,
+          "description": "Extra KV cache tokens preallocated on disaggregated generation admission (default 0 disables preallocation). Consumed as credit across early decode steps, returning speculative rewind tokens to credit instead of shrinking preallocated blocks; falls back to the base target and reclaims unused preallocated blocks on demand under tight GPU memory. Only used by KV cache manager v2 (non-draft, without block reuse, pipeline parallelism, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV compression, or a custom gen-init admission gate); ignored with a warning on unsupported generation worker configurations.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Disagg Gen Prealloc Tokens",
+          "type": "integer"
         },
         "disk_cache_path": {
           "anyOf": [
@@ -6642,10 +6946,39 @@
       "title": "KvCacheConfig",
       "type": "object"
     },
+    "KvCacheConnectorAdmissionConfig": {
+      "additionalProperties": false,
+      "description": "Admission-time connector queries for the KVCacheManagerV2 scheduler.\n\nThe scheduler asks a connector that declares\n`KvCacheConnectorScheduler.supports_admission_query` for a first context\nchunk's prefix during admission. It asks after it sizes the chunk and\nallocates its pages, and then books the pages that a shifting offer needs.\nUnder enable_swa_scratch_reuse, or when a layer group has a sliding window,\nprepare_resources grows those pages instead. When the KV cache cannot give\nthose pages, the scheduler still admits the chunk in that iteration. If\nprepare_resources cannot grow them either, it serves only the whole blocks\nthat the chunk's pages hold.",
+      "properties": {
+        "max_uncharged_parks": {
+          "default": 0,
+          "description": "The maximum number of first context chunks per scheduling iteration that the scheduler admits without a charge to max_num_tokens. Each such chunk has at least two KV blocks, and the connector loads its prefix asynchronously. These chunks still take a batch slot and keep their pages. The cap limits the batch slots, KV pages and store reads that they use in each iteration. It has an effect only with a connector that loads asynchronously, for example mooncake-store with async_load: true. 0 charges every chunk.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Max Uncharged Parks",
+          "type": "integer"
+        }
+      },
+      "title": "KvCacheConnectorAdmissionConfig",
+      "type": "object"
+    },
     "KvCacheConnectorConfig": {
       "additionalProperties": false,
       "description": "Configuration for the KV Cache Connector.\n\nCan be configured either by specifying a named preset via ``connector``\n(e.g. ``\"lmcache\"``), or by providing explicit ``connector_module``,\n``connector_scheduler_class``, and ``connector_worker_class`` fields.\nWhen ``connector`` is set, the module/class fields are auto-populated\nfrom the preset registry and can be omitted.",
       "properties": {
+        "admission_query": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KvCacheConnectorAdmissionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ask the connector for a first context chunk's prefix while the scheduler admits it, instead of after the batch is final. None keeps final-batch queries. {} enables admission queries and page booking, with no booking under enable_swa_scratch_reuse or with a sliding-window layer group. max_uncharged_parks > 0 also admits chunks that park for an asynchronous load without a token charge. Requires KVCacheManagerV2 and disable_overlap_scheduler=True, which the server checks at startup. It also needs context chunking: enable_chunked_prefill=True, or the chunking that kv_cache_config.block_reuse_config.enable_branch_snapshot forces on a model with SWA layers. Without chunking it has no effect. The executor ignores it and logs a warning under attention DP, for a capacity-only role, for prefix-reservation connectors, and for connectors without supports_admission_query.",
+          "status": "prototype"
+        },
         "connector": {
           "anyOf": [
             {
@@ -7379,6 +7712,14 @@
           "title": "Enable Branch Snapshot",
           "type": "boolean"
         },
+        "kda_2fp4_replay": {
+          "default": false,
+          "description": "Enable native NVFP4 KDA replay for one-token decode or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 values with E4M3 block scales. Prefill reads and writes the packed checkpoint; decode uses native NVFP4 checkpoint projections and BF16 K/U plus FP32 cumulative-G history of length 16. Requires Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), SM100/SM103, and KV cache manager V2. Disabled by default.",
+          "status": "prototype",
+          "telemetry": {},
+          "title": "Kda 2Fp4 Replay",
+          "type": "boolean"
+        },
         "periodic_snapshot_interval": {
           "default": 0,
           "description": "The number of tokens between periodic snapshots in the Mamba prefix cache. Periodic snapshots are disabled by default; set this to a positive value to enable them.",
@@ -7940,7 +8281,7 @@
         },
         "megamoe_fuse_shared_expert": {
           "default": false,
-          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; ignored otherwise.",
+          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is ignored otherwise.",
           "status": "prototype",
           "title": "Megamoe Fuse Shared Expert",
           "type": "boolean"
@@ -7961,7 +8302,7 @@
         },
         "use_low_precision_moe_combine": {
           "default": false,
-          "description": "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance.",
+          "description": "Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput.",
           "title": "Use Low Precision Moe Combine",
           "type": "boolean"
         }
@@ -9776,6 +10117,26 @@
       "additionalProperties": false,
       "description": "Host memory this rank donates to remote cache levels.",
       "properties": {
+        "ranks": {
+          "anyOf": [
+            {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Per-server MPI ranks (`mapping.rank`) that donate host memory to remote cache levels (default None: all ranks donate). Ranks outside this list skip donation, and automatic host-tier sizing subtracts only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks across all servers.",
+          "status": "prototype",
+          "title": "Ranks"
+        },
         "size": {
           "description": "Bytes donated for the lifetime of the process, in whole 1 GiB chunks (a remainder below one chunk is not donated; the rank logs the size it donates).",
           "minimum": 1073741824,
@@ -9875,6 +10236,22 @@
           "description": "With it, the rank waits until these donors have reported and fails at once if they cannot cover the claims, instead of after a claim wait.",
           "status": "prototype"
         },
+        "io_threads": {
+          "default": 0,
+          "description": "Worker threads for asynchronous host-concluded (NIXL) remote cache I/O (0 to 256). 0 keeps NIXL transfers synchronous on the caller thread; values > 0 run a per-manager background worker pool with reads prioritized ahead of required writes and write-through. Only supported with the `nixl` transport. Operates independently of `write_through` and `keep_copy_after_restore`.",
+          "maximum": 256,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Io Threads",
+          "type": "integer"
+        },
+        "keep_copy_after_restore": {
+          "default": false,
+          "description": "Keep a committed page's remote copy after restoring it, so its next eviction back to the remote level reuses the slot without writing. Keep False (exclusive mode) for capacity-constrained or peer-donated RAM remote tiers comparable in size to local host memory: retained copies duplicate pages still resident in upper tiers and displace unique remote-only pages, reducing effective total capacity, prefix reuse, and throughput. Intended for oversized remote tiers (much larger than host memory) or write-bandwidth-limited backends.",
+          "status": "prototype",
+          "title": "Keep Copy After Restore",
+          "type": "boolean"
+        },
         "pool_ratio": {
           "anyOf": [
             {
@@ -9894,12 +10271,36 @@
           "status": "prototype",
           "title": "Pool Ratio"
         },
+        "protected_copy_fraction": {
+          "default": 1.0,
+          "description": "Share of this remote level's slots (0 to 1) that retained copies (from `keep_copy_after_restore` or `write_through`) may hold ahead of pages whose only copy is in the remote level. When full, copies beyond this share are dropped before unique remote-only pages, and write-through makes no copy beyond it. 1.0 protects copies ahead of all unique remote-only pages (which can fill a RAM-sized remote tier with duplicates of host memory); use lower values \u2014 or keep both retention options False \u2014 when remote capacity, not write bandwidth, limits reuse.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Protected Copy Fraction",
+          "type": "number"
+        },
         "size": {
           "description": "Bytes of the level. Pages are stored as the cold tiers store them: byte copies, or encoded by a lossy cold-page codec (kv_cache_compression_config) when one is set. It takes the disk level's place, so it cannot be combined with `disk_cache_size`.",
           "exclusiveMinimum": 0,
           "status": "prototype",
           "title": "Size",
           "type": "integer"
+        },
+        "staging_buffer_size": {
+          "default": 0,
+          "description": "Pinned host staging buffer size in bytes for remote page transfers. 0 uses the default (64 MiB). Larger sizes let more asynchronous NIXL batches stay in flight concurrently without stalling on staging reclamation.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Staging Buffer Size",
+          "type": "integer"
+        },
+        "write_through": {
+          "default": false,
+          "description": "Copy pages evicted GPU -> host to free remote slots in the background, behind restores and required writes. Requires the `nixl` transport and `io_threads > 0`; logs a warning and disables itself if there is no host cache tier right above this remote level. Keep False (exclusive mode) for capacity-constrained or peer-donated RAM remote tiers comparable in size to local host memory: duplicate copies consume remote slots up to `protected_copy_fraction` and reduce usable capacity and prefix reuse. Only enable when remote capacity greatly exceeds host memory and write bandwidth limits eviction; asynchronous NIXL I/O (`io_threads > 0`) works with `write_through=False`.",
+          "status": "prototype",
+          "title": "Write Through",
+          "type": "boolean"
         }
       },
       "required": [
@@ -9919,6 +10320,22 @@
           "status": "prototype",
           "title": "Kind",
           "type": "string"
+        },
+        "num_workers": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 64,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional worker thread count passed to the remote level's NIXL transfer agent (`backend_params['num_workers']`). None keeps NIXL's default (1).",
+          "status": "prototype",
+          "title": "Num Workers"
         },
         "transfer_timeout_s": {
           "default": 30.0,
@@ -11861,7 +12278,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc8/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc9/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -11925,7 +12342,7 @@
       "then": {
         "properties": {
           "context_parallel_size": {
-            "const": 1
+            "minimum": 1
           },
           "cuda_graph_config": {
             "type": "null"
@@ -11946,7 +12363,26 @@
             "type": "null"
           },
           "speculative_config": {
-            "type": "null"
+            "anyOf": [
+              {
+                "properties": {
+                  "context_kv_only": {
+                    "const": true
+                  },
+                  "decoding_type": {
+                    "const": "DSpark"
+                  }
+                },
+                "required": [
+                  "decoding_type",
+                  "context_kv_only"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "torch_compile_config": {
             "type": "null"
@@ -11990,6 +12426,9 @@
     {
       "if": {
         "properties": {
+          "context_parallel_size": {
+            "minimum": 2
+          },
           "dwdp_config": {
             "properties": {
               "enable_experts": {
@@ -12003,7 +12442,50 @@
           }
         },
         "required": [
-          "dwdp_config"
+          "dwdp_config",
+          "context_parallel_size"
+        ]
+      },
+      "then": {
+        "properties": {
+          "cp_config": {
+            "properties": {
+              "cp_type": {
+                "const": "ULYSSES"
+              }
+            },
+            "type": "object"
+          },
+          "enable_attention_dp": {
+            "const": false
+          },
+          "tensor_parallel_size": {
+            "const": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "dwdp_config": {
+            "properties": {
+              "enable_experts": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_experts"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "dwdp_config",
+          "context_parallel_size"
         ]
       },
       "then": {
@@ -12013,6 +12495,74 @@
           },
           "tensor_parallel_size": {
             "minimum": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "dwdp_config": {
+            "properties": {
+              "enable_experts": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_experts"
+            ],
+            "type": "object"
+          },
+          "enable_attention_dp": {
+            "const": true
+          }
+        },
+        "required": [
+          "dwdp_config",
+          "enable_attention_dp"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "tensor_parallel_size": {
+            "minimum": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "dwdp_config": {
+            "properties": {
+              "enable_experts": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_experts"
+            ],
+            "type": "object"
+          },
+          "tensor_parallel_size": {
+            "minimum": 2
+          }
+        },
+        "required": [
+          "dwdp_config",
+          "tensor_parallel_size"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "enable_attention_dp": {
+            "const": true
           }
         }
       }
@@ -12302,7 +12852,7 @@
     "checkpoint_io_policy": {
       "$ref": "#/$defs/CheckpointIOPolicy",
       "default": "auto",
-      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation.",
+      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
       "status": "prototype"
     },
     "checkpoint_loader": {
@@ -12747,6 +13297,13 @@
       "description": "Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. The output is identical to tokenizing the whole prompt.",
       "status": "prototype",
       "title": "Enable Tokenization Cache",
+      "type": "boolean"
+    },
+    "enable_tokenization_cache_split_encode": {
+      "default": false,
+      "description": "With enable_tokenization_cache, the cache cuts the text that it tokenizes before occurrences of the tokenizer's BOS token. The fast tokenizer encodes the pieces in parallel in one call. This helps only when a prompt contains the BOS token many times. Each piece but the last holds at least one eighth of the text. At startup, the cache checks a probe string against the tokenizer's own call. It checks the first prompt the same way. If either check fails, the cache tokenizes whole texts. Only the LLM's input processor applies this option; the disaggregated router and trtllm-render do not.",
+      "status": "prototype",
+      "title": "Enable Tokenization Cache Split Encode",
       "type": "boolean"
     },
     "encode_only": {
@@ -13646,7 +14203,23 @@
           "gemma4",
           "kimi_k2",
           "kimi_k25",
-          "k-exaone"
+          "k-exaone",
+          "beam_harmony_text",
+          "deepseek_v4",
+          "deepseek_v41",
+          "glm",
+          "glm45",
+          "glm47",
+          "glm_moe_dsa",
+          "inkling",
+          "kimi_k3",
+          "kimi_k31",
+          "minimax_m3",
+          "mistral_large_4",
+          "musespark",
+          "nemotron-v3",
+          "qwen4",
+          "ergo"
         ]
       },
       "title": "Reasoning Parser"
@@ -14129,6 +14702,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc8 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc9 trtllm-serve disaggregated --config",
   "type": "object"
 }

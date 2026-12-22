@@ -7772,11 +7772,13 @@ class TestNoBatching(_NoBatchingWorkload):
 
 
 class TestLivingKvCacheGuard(TestKVCacheManagerV2):
-    """Guard against clearing/freeing the reuse state while KV caches are still open.
+    """Living-cache handling of the two reuse-state entry points.
 
-    `clear_reusable_blocks()` detaches the whole radix tree and `shutdown()` frees the
-    storage the pages live in. A request that is still open keeps committing into the
-    detached subtree, which segfaults, so both entry points must reject the call instead.
+    `shutdown()` frees the storage the pages live in, so it must reject the call while a
+    KV cache is still open. `clear_reusable_blocks()` (reset_prefix_cache after a weight
+    refit, with requests in flight) instead keeps every open cache: the cache stays
+    active on its pages, stops committing (VIRTUAL_STOP), and only the reuse tree is
+    dropped -- the V1 manager's semantics.
     """
 
     # TLLM_CHECK_WITH_INFO throws a TllmException (a std::runtime_error), which nanobind
@@ -7808,27 +7810,270 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
             ReuseScope(lora_id=None), [self.next_token() for _ in range(64)]
         )
 
-    def test_clear_reusable_blocks_rejects_open_kv_cache(self) -> None:
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
-        prompt = self._seed_reusable_prompt()
-        kv_cache = self._open_cache()
+    def _open_and_commit(self, num_blocks: int, tpb: int = 32) -> tuple[_KVCache, list[TokenIdExt]]:
+        prompt = [self.next_token() for _ in range(num_blocks * tpb)]
+        stream = cast(CudaStream, CachedCudaStream().handle)
+        kv_cache = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        self.assertTrue(kv_cache.resume(stream))
+        self.assertTrue(kv_cache.resize(len(prompt)))
+        kv_cache.commit(prompt)
+        return kv_cache, prompt
+
+    def test_clear_reusable_blocks_keeps_open_kv_cache_and_clears_tree(self) -> None:
+        tpb = 32
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1, tokens_per_block=tpb)
+        kv_cache, prompt = self._open_and_commit(4, tpb)
         try:
-            with self.assertRaises(self.GuardError) as ctx:
-                self.manager.clear_reusable_blocks()
-            # The message must name the API the caller actually invoked, and report how
-            # many sequences are still open.
-            self.assertIn("clear_reusable_blocks()", str(ctx.exception))
-            self.assertIn("1 KV cache(s) still open", str(ctx.exception))
-            # The rejected call must be a no-op: the check runs before the tree is
-            # touched, so every block is still reusable.
-            self.assertEqual(self.manager.probe_reuse(input_tokens=prompt), 64)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt))
+            # Allowed with the cache open: the tree is dropped, the cache stays active.
+            self.manager.clear_reusable_blocks()
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            self.assertEqual(kv_cache.status, _KVCache.Status.ACTIVE)
+            # Further commits are no-ops for the tree: no stale block is re-registered.
+            extra = [self.next_token() for _ in range(tpb)]
+            self.assertTrue(kv_cache.resize(len(prompt) + tpb))
+            kv_cache.commit(extra)
+            self.assertEqual(self.manager.probe_reuse(None, prompt + extra), 0)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            # Tokens are still tracked as history so suspend()/close() invariants hold.
+            self.assertEqual(kv_cache.num_committed_tokens, len(prompt) + tpb)
+            self.assertEqual(kv_cache.history_length, len(prompt) + tpb)
+            kv_cache.suspend()
+            self.assertEqual(kv_cache.status, _KVCache.Status.SUSPENDED)
         finally:
             kv_cache.close()
 
-        # ...and once permitted it really does clear, which is what stops the assertion
-        # above from passing vacuously.
+        # A second clear with everything closed is still fine (idempotent).
         self.manager.clear_reusable_blocks()
-        self.assertEqual(self.manager.probe_reuse(input_tokens=prompt), 0)
+        self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+
+    def test_clear_reusable_blocks_then_same_prompt_reuses_nothing_and_commits_fresh(
+        self,
+    ) -> None:
+        tpb = 32
+        self.prepare(32 << 20, 0, 0, 4, 128, 1, tokens_per_block=tpb, kv_buf_size=32768)
+        req0, prompt = self._open_and_commit(2, tpb)
+        req1: _KVCache | None = None
+        try:
+            self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt))
+            self.manager.clear_reusable_blocks()  # req0 still open
+
+            # Same prompt again: nothing to reuse, and fresh commits rebuild the tree.
+            req1 = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+            self.assertEqual(req1.num_committed_tokens, 0)
+            stream = cast(CudaStream, CachedCudaStream().handle)
+            self.assertTrue(req1.resume(stream))
+            self.assertTrue(req1.resize(len(prompt)))
+            req1.commit(prompt)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), len(prompt))
+        finally:
+            if req1 is not None:
+                req1.close()
+            req0.close()
+
+    def test_clear_reusable_blocks_keeps_suspended_open_kv_cache(self) -> None:
+        tpb = 32
+        self.prepare(32 << 20, 0, 0, 4, 128, 1, tokens_per_block=tpb, kv_buf_size=32768)
+        prompt = self._seed_reusable_prompt()
+        # Create a cache that matches the reusable prefix while still SUSPENDED.
+        kv_cache = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        try:
+            self.assertEqual(kv_cache.status, _KVCache.Status.SUSPENDED)
+            self.assertEqual(kv_cache.num_committed_tokens, len(prompt))
+
+            self.manager.clear_reusable_blocks()
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            self.assertEqual(kv_cache.status, _KVCache.Status.SUSPENDED)
+
+            stream = cast(CudaStream, CachedCudaStream().handle)
+            self.assertTrue(kv_cache.resume(stream))
+            extra = [self.next_token() for _ in range(tpb)]
+            self.assertTrue(kv_cache.resize(len(prompt) + tpb))
+            kv_cache.commit(extra)
+            self.assertEqual(kv_cache.num_committed_tokens, len(prompt) + tpb)
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+            self.assertEqual(self.manager.probe_reuse(None, prompt + extra), 0)
+        finally:
+            kv_cache.close()
+
+        stats = self.manager.get_storage_statistics(GPU_LEVEL)
+        self.assertEqual([s.free for s in stats], [s.total for s in stats])
+
+    def test_clear_reusable_blocks_releases_stale_swa_pages(self) -> None:
+        # With commit_min_snapshot off (the default) a sliding-window layer keeps the
+        # out-of-window pages of its uncommitted blocks held while commits are allowed.
+        # Resetting ends that possibility, so it must release those held stale pages.
+        tpb = 32
+        self.prepare(32 << 20, 0, 0, 4, 128, 1, tokens_per_block=tpb, kv_buf_size=32768)
+        kv, _ = self._open_and_commit(4, tpb)
+        try:
+            # Generation-style growth with the commit deferred: at history 320 the live
+            # window is tokens 193..320, so SWA blocks 4 and 5 are uncommitted and held.
+            for capacity in range(tpb * 5, tpb * 11, tpb):
+                self.assertTrue(kv.resize(capacity, capacity - tpb))
+            self.assertTrue(kv.resize(tpb * 10, tpb * 10))
+            active_before = _introspection.active_page_stats(kv)
+
+            self.manager.clear_reusable_blocks()
+
+            # Held stale pages are gone: unavailable pages are strictly the live ones
+            # (SWA: sink + 4 window blocks = 5; full-attention: all 10 blocks).
+            swa_lcs = set(_introspection.swa_life_cycle_ids(self.manager))
+            pool_group_of = list(self.manager.get_life_cycle_pool_group_indices(GPU_LEVEL))
+
+            def unavailable_pages() -> list[int]:
+                return [
+                    s.total - s.free - s.evictable
+                    for s in self.manager.get_storage_statistics(GPU_LEVEL)
+                ]
+
+            expected = [0] * len(unavailable_pages())
+            for lc, pool_group in enumerate(pool_group_of):
+                expected[pool_group] += 5 if lc in swa_lcs else 10
+            self.assertEqual(unavailable_pages(), expected)
+            self.assertEqual(_introspection.active_page_stats(kv), active_before)
+            self.assertEqual(kv.status, _KVCache.Status.ACTIVE)
+
+            # Subsequent blocks leaving the SWA window are released immediately.
+            self.assertTrue(kv.resize(tpb * 11, tpb * 11))
+            for lc, pool_group in enumerate(pool_group_of):
+                expected[pool_group] += 0 if lc in swa_lcs else 1
+            self.assertEqual(unavailable_pages(), expected)
+            kv.suspend()
+            self.assertEqual(kv.status, _KVCache.Status.SUSPENDED)
+        finally:
+            kv.close()
+
+        stats = self.manager.get_storage_statistics(GPU_LEVEL)
+        self.assertEqual([s.free for s in stats], [s.total for s in stats])
+
+    def test_clear_reusable_blocks_blocks_plan_committed_block_drop_on_new_tree(self) -> None:
+        tpb = 32
+        self.manager = KVCacheManager(
+            KVCacheManagerConfig(
+                tokens_per_block=tpb,
+                cache_tiers=[GpuCacheTierConfig(quota=32 << 20)],
+                layers=[
+                    AttentionLayerConfig(
+                        layer_id=LayerId(0),
+                        buffers=[BufferConfig(role="kv", size=32768)],
+                    ),
+                    SsmLayerConfig(
+                        layer_id=LayerId(1),
+                        buffers=[BufferConfig(role="ssm_state", size=32768)],
+                    ),
+                ],
+                commit_min_snapshot=True,
+            )
+        )
+        prompt = [self.next_token() for _ in range(2 * tpb)]
+        stream = cast(CudaStream, CachedCudaStream().handle)
+
+        # Request A commits the first 32 tokens before the reset; A_stopped is
+        # already in USER_STOP when the reset occurs.
+        req_a = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        req_a_stopped = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+        req_b: _KVCache | None = None
+        try:
+            self.assertTrue(req_a.resume(stream))
+            self.assertTrue(req_a.resize(tpb, tpb))
+            req_a.commit(prompt[:tpb])
+
+            self.assertTrue(req_a_stopped.resume(stream))
+            self.assertTrue(req_a_stopped.resize(2 * tpb, 2 * tpb))
+            req_a_stopped.commit(prompt)
+            req_a_stopped.stop_committing()
+
+            # Reset while both A (ALLOWED) and A_stopped (USER_STOP) remain open.
+            self.manager.clear_reusable_blocks()
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 0)
+
+            # A commits the remaining 32 tokens privately and transitions to USER_STOP.
+            self.assertTrue(req_a.resize(2 * tpb, 2 * tpb))
+            req_a.commit(prompt[tpb:])
+            req_a.stop_committing()
+
+            # Request B recomputes the same 64-token prompt under the new weights and
+            # commits SSM snapshots at both 32-token block boundaries.
+            req_b = self.manager.create_kv_cache(ReuseScope(lora_id=None), prompt)
+            self.assertEqual(req_b.num_committed_tokens, 0)
+            self.assertTrue(req_b.resume(stream))
+            self.assertTrue(req_b.resize(tpb, tpb))
+            req_b.commit(prompt[:tpb])
+            self.assertTrue(req_b.resize(2 * tpb, 2 * tpb))
+            req_b.commit(prompt[tpb:])
+            req_b.stop_committing()
+            req_b.close()
+            req_b = None
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 2 * tpb)
+
+            # Neither stale cache may obtain a drop handle targeting B's new-tree pages.
+            self.assertIsNone(req_a.plan_committed_block_drop())
+            self.assertIsNone(req_a_stopped.plan_committed_block_drop())
+            self.assertEqual(self.manager.probe_reuse(None, prompt), 2 * tpb)
+        finally:
+            if req_b is not None:
+                req_b.close()
+            req_a_stopped.close()
+            req_a.close()
+
+    def test_resize_many(self) -> None:
+        tpb = 32
+        self.prepare(8 << 20, 0, 0, 2, None, 0, tokens_per_block=tpb, kv_buf_size=256 << 10)
+        self.assertEqual(self.manager.resize_many([], [], []), [])
+
+        stream = cast(CudaStream, CachedCudaStream().handle)
+        c0 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        c1 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        c2 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        other_cfg = KVCacheManagerConfig(
+            tokens_per_block=tpb,
+            cache_tiers=[GpuCacheTierConfig(quota=1 << 20)],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=LayerId(0),
+                    buffers=[BufferConfig(role=Role.KEY, size=16 << 10)],
+                )
+            ],
+        )
+        other_mgr = KVCacheManager(other_cfg)
+        foreign = other_mgr.create_kv_cache(ReuseScope(lora_id=None), [])
+        try:
+            for cache in (c0, c1, c2):
+                self.assertTrue(cache.resume(stream))
+
+            with self.assertRaisesRegex(RuntimeError, "same length"):
+                self.manager.resize_many([c0, c1], [tpb], [tpb, tpb])
+
+            with self.assertRaisesRegex(RuntimeError, "does not belong to this manager"):
+                self.manager.resize_many([c0, foreign], [tpb, tpb], [tpb, tpb])
+            # Ownership is validated before any cache in the batch is mutated.
+            self.assertEqual((c0.capacity, c0.history_length), (0, 0))
+
+            # Mixed capacities/history_lengths (including None) succeed together.
+            self.assertEqual(
+                self.manager.resize_many([c0, c1, c2], [tpb * 2, None, tpb], [tpb, None, tpb]),
+                [True, True, True],
+            )
+            self.assertEqual((c0.capacity, c0.history_length), (tpb * 2, tpb))
+            self.assertEqual((c1.capacity, c1.history_length), (0, 0))
+            self.assertEqual((c2.capacity, c2.history_length), (tpb, tpb))
+
+            # Partial OOM: an oversized resize returns False while siblings still succeed.
+            self.assertEqual(
+                self.manager.resize_many(
+                    [c0, c1, c2], [tpb * 3, tpb * 10000, tpb * 2], [tpb * 2, tpb * 10000, tpb * 2]
+                ),
+                [True, False, True],
+            )
+            self.assertEqual((c0.capacity, c0.history_length), (tpb * 3, tpb * 2))
+            self.assertEqual((c1.capacity, c1.history_length), (0, 0))
+            self.assertEqual((c2.capacity, c2.history_length), (tpb * 2, tpb * 2))
+        finally:
+            foreign.close()
+            other_mgr.shutdown()
+            for cache in (c0, c1, c2):
+                cache.close()
 
     def test_shutdown_rejects_open_kv_cache(self) -> None:
         self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
@@ -7861,12 +8106,10 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
         self.manager.mark_stats_excluded(123)
         stream_holder = CachedCudaStream()
         try:
-            # Stats exclusion alone must not permit a cache that can still commit.
-            with self.assertRaises(self.GuardError):
-                self.manager.clear_reusable_blocks()
             padding.stop_committing()
             self.assertTrue(padding.resume(cast(CudaStream, stream_holder.handle)))
             padding.capacity = 32
+            self.manager.clear_reusable_blocks()
             self.manager.clear_reusable_blocks()
             self.assertTrue(padding.is_active)
             self.assertEqual(padding.capacity, 32)
@@ -7877,7 +8120,7 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
             padding.close()
 
     def test_guard_counts_only_open_caches(self) -> None:
-        """The guard counts sequences still open, not objects still referenced."""
+        """The shutdown() guard counts sequences still open, not objects still referenced."""
         self.prepare(32 << 20, 32 << 20, 1 << 30, 4, 128, 1)
         caches = [
             self.manager.create_kv_cache(
@@ -7887,12 +8130,12 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
         ]
         try:
             with self.assertRaises(self.GuardError) as ctx:
-                self.manager.clear_reusable_blocks()
+                self.manager.shutdown()
             self.assertIn("3 KV cache(s) still open", str(ctx.exception))
 
             caches[0].close()
             with self.assertRaises(self.GuardError) as ctx:
-                self.manager.clear_reusable_blocks()
+                self.manager.shutdown()
             self.assertIn("2 KV cache(s) still open", str(ctx.exception))
         finally:
             # Close every cache, not just caches[1:]: if an assertion above fails before
@@ -7903,7 +8146,8 @@ class TestLivingKvCacheGuard(TestKVCacheManagerV2):
 
         # `caches` still holds all three references, so a passing call here proves the
         # guard tracks close() rather than object liveness.
-        self.manager.clear_reusable_blocks()
+        self.manager.shutdown()
+        del self.manager
 
 
 class TestBatching(TestKVCacheManagerV2):
@@ -8655,6 +8899,107 @@ class TestResizeQuota(TestKVCacheManagerV2):
             kv_cache.close()
         self.manager.shutdown()
 
+    def test_resize_quota_best_efforts_with_active_cache(self) -> None:
+        if self.disk_tier_options:
+            self.skipTest("GPU-only best-efforts resize test does not configure a disk tier")
+        self.prepare(64 << 20, 0, 0, 2, None, 0, tokens_per_block=32, kv_buf_size=262144)
+        gpu_level = CacheLevel(0)
+        tokens_per_block = self.cfg.tokens_per_block
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        initial_quota = self.manager.get_quota(gpu_level)
+        lg = self.manager.get_layer_group_id(LayerId(0))
+
+        # Hold low-index pages in an ACTIVE cache while committing DROPPABLE blocks into higher slots.
+        active = self.manager.create_kv_cache()
+        self.assertTrue(active.resume(stream))
+        self.assertTrue(active.resize(tokens_per_block * 2))
+        active_pages_before = list(active.get_base_page_indices(lg))
+
+        # Write a deterministic non-uniform pattern into active block 0's layer-0 K buffer and
+        # verify it survives both best-effort shrink and expansion untouched.
+        import cuda.bindings.runtime as cudart
+
+        kv_buf_bytes = 262144
+        key_base = self.manager.get_mem_pool_base_address(LayerId(0), "key")
+        key_stride = self.manager.get_page_stride(LayerId(0), "key")
+        key_page_indices = self.manager.get_page_index_converter(LayerId(0), "key")(
+            active_pages_before
+        )
+        active0_key_addr = key_base + key_page_indices[0] * key_stride
+        pattern = bytes((i * 31 + 7) & 0xFF for i in range(kv_buf_bytes))
+        src_buf = (ctypes.c_ubyte * kv_buf_bytes).from_buffer_copy(pattern)
+        (err,) = cudart.cudaMemcpy(
+            active0_key_addr,
+            ctypes.addressof(src_buf),
+            kv_buf_bytes,
+            cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+        )
+        self.assertEqual(int(err), 0)
+
+        def _assert_active0_key_intact() -> None:
+            dst_buf = (ctypes.c_ubyte * kv_buf_bytes)()
+            (copy_err,) = cudart.cudaMemcpy(
+                ctypes.addressof(dst_buf),
+                active0_key_addr,
+                kv_buf_bytes,
+                cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+            )
+            self.assertEqual(int(copy_err), 0)
+            self.assertEqual(bytes(dst_buf), pattern)
+
+        with self.assertRaises(RuntimeError):
+            self.manager.resize(gpu_level, 16 << 20, best_efforts=False)
+        self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+
+        seed = self.manager.create_kv_cache()
+        self.assertTrue(seed.resume(stream))
+        seed_tokens = [self.next_token() for _ in range(tokens_per_block * 24)]
+        for capacity in range(tokens_per_block, len(seed_tokens) + 1, tokens_per_block):
+            self.assertTrue(seed.resize(capacity))
+        seed.commit(seed_tokens)
+        seed.close()
+        self.assertEqual(self.manager.probe_reuse(input_tokens=seed_tokens), len(seed_tokens))
+
+        # Best-effort shrink with min_batch_constraints holds at least ceil(24 / 0.97) == 25 slots
+        # (25 MiB at 1 MiB/slot) even when requesting 16 MiB.
+        min_batch = [
+            BatchDesc(kv_caches=[KVCacheDesc(capacity=tokens_per_block * 24, history_length=0)])
+        ]
+        self.assertTrue(
+            self.manager.resize(
+                gpu_level, 16 << 20, best_efforts=True, min_batch_constraints=min_batch
+            )
+        )
+        floored_quota = self.manager.get_quota(gpu_level)
+        self.assertGreaterEqual(floored_quota, 25 << 20)
+        self.assertLess(floored_quota, initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+
+        self.assertTrue(self.manager.resize(gpu_level, 16 << 20, best_efforts=True))
+        shrunk_quota = self.manager.get_quota(gpu_level)
+        self.assertLess(shrunk_quota, floored_quota)
+        self.assertEqual(shrunk_quota, 16 << 20)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+        # Tail reusable blocks above the shrink cutoff are dropped, while prefix blocks below the
+        # cutoff remain reusable.
+        retained_reuse = self.manager.probe_reuse(input_tokens=seed_tokens)
+        self.assertGreater(retained_reuse, 0)
+        self.assertLess(retained_reuse, len(seed_tokens))
+
+        # Best-effort expand restores quota while the cache remains ACTIVE.
+        self.assertTrue(self.manager.resize(gpu_level, initial_quota, best_efforts=True))
+        self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+
+        active.close()
+        self.manager.shutdown()
+
 
 class TestHeteroTokensPerBlock(TestKVCacheManagerV2):
     def test_hetero_tokens_per_block(self) -> None:
@@ -8926,6 +9271,54 @@ class TestSSMSupport(unittest.TestCase):
         resumed_slot = kv_cache.get_ssm_block_base_index(ssm_lg)
         self.assertEqual(initial_slot, resumed_slot, "SSM slot unchanged after suspend/resume")
         kv_cache.close()
+
+    def test_get_ssm_block_base_indices(self) -> None:
+        """Batched SSM base index lookup matches scalar lookup and validates inputs."""
+        import numpy as np
+
+        cfg = self._make_ssm_config()
+        self.manager = KVCacheManager(cfg)
+        ssm_lg = next(
+            self.manager.get_layer_group_id(layer.layer_id)
+            for layer in cfg.layers
+            if isinstance(layer, SsmLayerConfig)
+        )
+        other_mgr = KVCacheManager(self._make_ssm_config())
+        stream = cast(CudaStream, CachedCudaStream().handle)
+        c0 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        c1 = self.manager.create_kv_cache(ReuseScope(lora_id=None), [])
+        foreign = other_mgr.create_kv_cache(ReuseScope(lora_id=None), [])
+        try:
+            self.assertTrue(c0.resume(stream))
+            self.assertTrue(c1.resume(stream))
+            self.assertTrue(foreign.resume(stream))
+
+            out = np.full(4, -99, dtype=np.int32)
+            self.manager.get_ssm_block_base_indices([c0, c1], ssm_lg, out)
+            expected = [
+                c0.get_ssm_block_base_index(ssm_lg),
+                c1.get_ssm_block_base_index(ssm_lg),
+            ]
+            self.assertEqual(out[:2].tolist(), expected)
+            self.assertNotIn(BAD_PAGE_INDEX, expected)
+            self.assertEqual(out[2:].tolist(), [-99, -99])
+
+            small = np.empty(1, dtype=np.int32)
+            with self.assertRaisesRegex(RuntimeError, "slots for 2 caches"):
+                self.manager.get_ssm_block_base_indices([c0, c1], ssm_lg, small)
+
+            with self.assertRaises(TypeError):
+                self.manager.get_ssm_block_base_indices([c0, c1], ssm_lg, out[::2])
+
+            out_before = np.full(2, -77, dtype=np.int32)
+            with self.assertRaisesRegex(RuntimeError, "does not belong to this manager"):
+                self.manager.get_ssm_block_base_indices([c0, foreign], ssm_lg, out_before)
+            self.assertEqual(out_before.tolist(), [-77, -77])
+        finally:
+            foreign.close()
+            other_mgr.shutdown()
+            c0.close()
+            c1.close()
 
     @parameterized.expand(
         [

@@ -26,7 +26,7 @@ import builtins
 import functools
 import random
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -486,12 +486,17 @@ def test_vanilla_generation_forward_respects_rope_and_cache_ownership(
         skip_mla_rope_generation=skip_rope,
         sparse_backend_args=DSABackendForwardArgs(topk_indices=topk),
     )
+    params = forward_args.sparse_runtime_params
+    params.sparse_attn_offsets = torch.tensor([0, 1], dtype=torch.int32)
+    global_topk = torch.tensor([[64]], dtype=torch.int32)
     expected = torch.empty(1, 1)
 
     with (
         patch.object(attention, "_apply_mla_rope") as apply_rope,
         patch.object(attention, "_select_local_topk", return_value=topk) as select_local_topk,
-        patch.object(attention, "_local_topk_to_global", return_value=topk) as local_topk_to_global,
+        patch.object(
+            attention, "_local_topk_to_global", return_value=global_topk
+        ) as local_topk_to_global,
         patch.object(attention, "_forward_sparse", return_value=expected) as forward_sparse,
     ):
         actual = attention.forward(
@@ -503,6 +508,10 @@ def test_vanilla_generation_forward_respects_rope_and_cache_ownership(
         )
 
     assert actual is expected
+    assert forward_args.sparse_runtime_params is params
+    torch.testing.assert_close(params.sparse_attn_indices, global_topk)
+    assert params.sparse_attn_offsets is None
+    assert forward_sparse.call_args.args[3] is topk
     assert apply_rope.call_count == expected_rope_calls
     if expected_rope_calls:
         # The single generation token follows three cached tokens.
@@ -540,9 +549,13 @@ def test_vanilla_fp4_cache_write_preserves_packed_scale_bytes():
 
 
 def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
+    attention = DSAVanillaAttention.__new__(DSAVanillaAttention)
+    attention.layer_idx = 1
     metadata = SimpleNamespace(
+        multi_item_part_lens=None,
         kv_cache_manager=SimpleNamespace(
-            get_primary_pool_page_index_params=lambda layer_idx: (2, layer_idx)
+            layer_offsets={1: 1},
+            get_primary_pool_page_index_params=lambda layer_idx: (2, layer_idx),
         ),
         _ensure_pool_view_cached=Mock(),
         _cached_tokens_per_block=64,
@@ -553,15 +566,22 @@ def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
     )
     local_topk = torch.tensor([[0, 65, -1], [63, 64, 130]], dtype=torch.int32)
 
-    actual = DSAVanillaAttention._local_topk_to_global(
-        local_topk,
-        metadata,
-        layer_idx=1,
-        is_generation=False,
+    args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        latent_cache=torch.empty(2, 1),
+        skip_mla_rope_generation=True,
+        sparse_backend_args=DSABackendForwardArgs(topk_indices=local_topk),
     )
+    params = args.sparse_runtime_params
+    params.sparse_attn_offsets = torch.tensor([0, 3, 6], dtype=torch.int32)
+    with patch.object(attention, "_forward_sparse") as forward_sparse:
+        attention.forward(torch.empty(2, 1), None, None, metadata, forward_args=args)
 
     expected = torch.tensor([[448, 961, -1], [767, 1216, -1]], dtype=torch.int32)
-    torch.testing.assert_close(actual, expected)
+    assert forward_sparse.call_args.args[3] is local_topk
+    assert args.sparse_runtime_params is params
+    torch.testing.assert_close(params.sparse_attn_indices, expected)
+    assert params.sparse_attn_offsets is None
     metadata._ensure_pool_view_cached.assert_called_once_with(local_layer_idx=1)
 
 
@@ -6261,3 +6281,50 @@ def test_mtp_shared_rows_are_the_inline_statements(
 
     assert torch.equal(seam_buffer, buffer)
     assert torch.equal(got.shared_topk_indices, expected.shared_topk_indices)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "pool_error,fail_default,retry",
+    [
+        (torch.OutOfMemoryError("allocation failed"), False, True),
+        (RuntimeError("CUDA driver error: out of memory"), False, True),
+        (RuntimeError("CUDA out of memory. Tried to allocate 1 GiB"), False, True),
+        (RuntimeError("CUDA driver error: invalid argument"), False, False),
+        (None, False, False),
+        (torch.OutOfMemoryError("allocation failed"), True, True),
+        (None, True, False),
+    ],
+)
+def test_compressed_prefill_retries_pool_oom_on_default_allocator(
+    monkeypatch, pool_error, fail_default, retry
+):
+    pool, scope = Mock(), MagicMock()
+    pools = {0: pool}
+    device = torch.device("cuda:0")
+    capturing = pool_error is None
+    use_pool = Mock(return_value=scope)
+    logits = torch.ones((1, 8))
+    default_error = torch.OutOfMemoryError("default allocator failed") if fail_default else None
+
+    def run():
+        if scope.__enter__.called and not scope.__exit__.called:
+            raise pool_error
+        if default_error is not None:
+            raise default_error
+        return logits
+
+    monkeypatch.setattr(dsa_indexer, "_MQA_LOGITS_POOLS", pools)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", use_pool)
+    compute = Mock(side_effect=run)
+    expected_error = pool_error if not retry and not capturing else default_error
+    if expected_error is None:
+        assert dsa_indexer._run_mqa_logits(device, 8, compute) is logits
+    else:
+        with pytest.raises(type(expected_error)) as raised:
+            dsa_indexer._run_mqa_logits(device, 8, compute)
+        assert raised.value is expected_error
+    assert compute.call_count == 1 + retry
+    assert pools == ({} if retry else {0: pool})
+    assert use_pool.call_args_list == ([] if capturing else [call(pool, device=device)])

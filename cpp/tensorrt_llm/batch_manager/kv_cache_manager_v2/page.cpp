@@ -20,6 +20,7 @@
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCache.h"        // for KvCache
 #include "kv_cache_manager_v2/storageManager.h" // for StorageManager
+#include "kv_cache_manager_v2/utils/prefetch.h"
 
 #include "tensorrt_llm/common/assert.h"
 
@@ -492,6 +493,57 @@ SharedPtr<Page> SharedPageLock::unlock(bool keepPageIndex)
     return p;
 }
 
+void SharedPageLock::prefetchForRelease(int stage) const noexcept
+{
+    UniqPageLock const* const ul = mUniqLock.get();
+    if (ul == nullptr)
+    {
+        return;
+    }
+    switch (stage)
+    {
+    case 0: prefetchObject(ul, sizeof(UniqPageLock)); return;
+    case 1:
+        prefetchObject(ul->holder.get());
+        if (isExternalStorage(ul->finishEvents))
+        {
+            prefetchObject(ul->finishEvents.data(), ul->finishEvents.size() * sizeof(CachedCudaEvent));
+        }
+        return;
+    case 2:
+        if (ul->holder)
+        {
+            prefetchObject(ul->holder->page.get(), sizeof(CommittedPage));
+        }
+        for (auto const& event : ul->finishEvents)
+        {
+            event.prefetch();
+        }
+        return;
+    case 3:
+        if (!ul->holder || !ul->holder->page)
+        {
+            return;
+        }
+        ul->holder->page->readyEvent.prefetch();
+        if (ul->holder->page->isCommitted())
+        {
+            prefetchObject(static_cast<CommittedPage const&>(*ul->holder->page).block);
+        }
+        return;
+    case 4:
+        if (ul->holder && ul->holder->page && ul->holder->page->isCommitted())
+        {
+            if (Block const* const block = static_cast<CommittedPage const&>(*ul->holder->page).block)
+            {
+                prefetchObject(block->storage.raw().data());
+            }
+        }
+        return;
+    default: return;
+    }
+}
+
 void SharedPageLock::acquirePageIndex()
 {
     auto* kvc = mUser.kvCache;
@@ -564,7 +616,9 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     {
         auto const& page = target.page;
         if (page->status() == PageStatus::LOCKED && page->cacheLevel != storeMgr->lockLevel(*page))
+        {
             throw LogicError("Cannot migrate a page locked by another owner");
+        }
         if (page->visitStamp != visit)
         {
             page->visitStamp = visit;

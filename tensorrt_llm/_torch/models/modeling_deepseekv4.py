@@ -4189,6 +4189,20 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     logits_processor_cls = DeepseekV4LogitsProcessor
     weight_loader_cls = DeepseekV4WeightLoader
 
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Engram configs stay refused until they are validated with embedding rows."""
+        if self.model.use_engram:
+            return "Engram has not been validated with prompt_embeds"
+        return None
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Hash routing reads ids; embedding rows route on their placeholder id."""
+        return {"orig_input_ids": input_ids}
+
     @classmethod
     def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
         """Validated with the DSpark draft embedded in the target checkpoint."""
@@ -4471,7 +4485,7 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
-        # The MTP and draft layers share the target's MegaMoE launch workspaces. A DSpark draft
+        # MegaMoE shares workspaces only for matching layouts and combine formats. A DSpark draft
         # decided for its stages at its own load, which comes first; the target follows it.
         draft = getattr(self, "draft_model", None)
         draft_layers = getattr(draft, "mtp_layers", None) or []

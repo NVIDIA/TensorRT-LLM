@@ -622,6 +622,16 @@ class PrimsTSSparseMlaFmha(Fmha):
         shared = metadata.fmha_plan_caches.setdefault(self.WORKSPACE_CACHE_KEY, {})
         workspace = shared.get("buffer")
         if workspace is None or workspace.numel() < required_bytes:
+            # Drop uncaptured cached plans before replacing the shared workspace
+            # so older profiles do not pin stale workspace allocations; CUDA graph
+            # metadata keeps its plans because captured graphs hold addresses in them.
+            if not getattr(metadata, "is_cuda_graph", False):
+                from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+                with release_guard():
+                    cache.clear()
+                    shared.pop("buffer", None)
+                    del workspace
             workspace = torch.empty((required_bytes,), device=device, dtype=torch.uint8)
             shared["buffer"] = workspace
         wrapper = mla_decode.BatchSparseMLADecodePagedTSWrapper(workspace_buffer=workspace)
