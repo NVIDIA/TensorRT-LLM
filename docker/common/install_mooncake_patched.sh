@@ -20,13 +20,16 @@
 #   install_mooncake_patched.sh store PATCH_DIR OUT
 #       OUT/*.whl: the mooncake-transfer-engine-cuda13 wheel (store client,
 #       transfer engine, Python package), to install over the PyPI pin.
+#   install_mooncake_patched.sh master PATCH_DIR OUT
+#       OUT/bin/mooncake_master, a Release build, with OUT/lib holding every
+#       library it needs beyond glibc and the C++ runtime (RPATH $ORIGIN/../lib).
 #
 # OUT/src/ keeps the patched source archive for /third-party-source.
 set -euo pipefail
 
-COMPONENT=${1:?usage: install_mooncake_patched.sh store PATCH_DIR OUT}
-PATCH_DIR=${2:?usage: install_mooncake_patched.sh store PATCH_DIR OUT}
-OUT=${3:?usage: install_mooncake_patched.sh store PATCH_DIR OUT}
+COMPONENT=${1:?usage: install_mooncake_patched.sh store|master PATCH_DIR OUT}
+PATCH_DIR=${2:?usage: install_mooncake_patched.sh store|master PATCH_DIR OUT}
+OUT=${3:?usage: install_mooncake_patched.sh store|master PATCH_DIR OUT}
 
 # Mooncake v0.3.14-pre-3, the base every patch in PATCH_DIR is made against.
 MOONCAKE_COMMIT=f3d81669b41b66028a6f2cab5d0abb1a0e5fa3d8
@@ -79,6 +82,27 @@ store)
     PYTHON_VERSION=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
     CU13_BUILD=1 bash scripts/build_wheel.sh "${PYTHON_VERSION}" dist-trtllm
     cp mooncake-wheel/dist-trtllm/*.whl "${OUT}/"
+    ;;
+master)
+    # shellcheck disable=SC2016 # $ORIGIN is for the linker, not the shell.
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF \
+        -DWITH_TE=OFF -DWITH_STORE=ON -DWITH_STORE_RUST=OFF -DWITH_RUST_EXAMPLE=OFF \
+        -DWITH_CONDUCTOR=OFF -DWITH_P2P_STORE=OFF -DUSE_CUDA=OFF -DUSE_MNNVL=OFF -DUSE_TENT=OFF \
+        -DUSE_NOF=OFF -DUSE_ETCD=OFF -DSTORE_USE_ETCD=OFF -DSTORE_USE_REDIS=OFF \
+        -DSTORE_USE_K8S_LEASE=OFF -DSTORE_USE_JEMALLOC=OFF \
+        -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARK=OFF -DBUILD_EXAMPLES=OFF \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib' \
+        -DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags
+    cmake --build build --target mooncake_master -j "$(nproc)"
+    mkdir -p "${OUT}/bin" "${OUT}/lib"
+    install -m 0755 build/mooncake-store/src/mooncake_master "${OUT}/bin/mooncake_master"
+    SYSTEM_LIBS='^(linux-vdso|ld-linux|libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|libstdc\+\+\.so|libgcc_s\.so)'
+    LD_LIBRARY_PATH="${SRC}/build/mooncake-common${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" ldd "${OUT}/bin/mooncake_master" \
+        | awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' | while read -r soname path; do
+            if ! [[ "${soname}" =~ ${SYSTEM_LIBS} ]]; then cp -L "${path}" "${OUT}/lib/${soname}"; fi
+        done
+    if env -u LD_LIBRARY_PATH ldd "${OUT}/bin/mooncake_master" | grep "not found"; then exit 1; fi
+    "${OUT}/bin/mooncake_master" --version
     ;;
 *)
     echo "unknown component ${COMPONENT}" >&2
