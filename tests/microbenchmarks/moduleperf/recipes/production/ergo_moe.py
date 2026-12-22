@@ -97,8 +97,11 @@ RECIPE = register(
     )
 )
 
-#: The routed experts are MXFP4 (E2M1 packed two per byte, one UE8M0 scale per 32 values).
-QUANT = "MXFP4"
+#: The row's FP4 lane-selection label.  The recipe measures the production MXFP4 experts
+#: (E2M1 codes packed two per byte, one UE8M0 scale per 32 values).  MXFP4 needs SM>=100, the
+#: same as NVFP4, so the row uses ``NVFP4``: the only FP4 label the lane selector's
+#: ``FP4_SM_RANGE`` records.
+QUANT = "NVFP4"
 
 
 def _geometry() -> SimpleNamespace:
