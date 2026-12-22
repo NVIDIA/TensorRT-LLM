@@ -257,9 +257,8 @@ class CSA2Metadata(Metadata):
     def exit_decoder_replay(self, plan: "DecoderReplayPlan") -> None:
         """Restore the rows of the step ``begin_decoder_replay`` described again.
 
-        Restores the host description and, when a replay prepare ran, puts the
-        step's own query lengths back on the device so post-decoder consumers
-        (such as logits gathering) read the original rows.
+        Restore the host description. Copy the original query lengths back to
+        the device only if replay prepared a shorter batch.
         """
         if plan.saved_all_rank_num_tokens is not None:
             self.all_rank_num_tokens = plan.saved_all_rank_num_tokens
@@ -271,7 +270,10 @@ class CSA2Metadata(Metadata):
         self.prompt_lens = plan.saved_prompt_lens
         core._set_rows(plan.saved_seq_lens, core.num_contexts)
         if plan.num_replay_tokens > 0:
-            core.restore_seq_lens(plan.saved_seq_lens)
+            if plan.replays_local_tokens:
+                core.restore_seq_lens(plan.saved_seq_lens)
+            else:
+                core.invalidate_step_caches()
         core.inputs = self._csa2_step_before_replay
         self._csa2_step_before_replay = None
         self.csa2_replay_query_rows = None

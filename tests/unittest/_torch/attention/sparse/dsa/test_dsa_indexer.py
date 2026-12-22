@@ -6305,9 +6305,9 @@ def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expans
     meta.kv_lens_expanded_cuda = torch.zeros(8, dtype=torch.int32)
     meta.block_table_expanded = torch.zeros((8, 2), dtype=torch.int32)
     meta.scheduler_metadata_buffer = torch.zeros((2, 2), dtype=torch.int32)
+    meta.scheduler_metadata_buffer_expanded = torch.zeros_like(meta.scheduler_metadata_buffer)
     meta.req_idx_per_token = torch.tensor([0, 0, 0, 1, 1, 2, 2], dtype=torch.int32)
     meta.kv_lens_cuda_2d = torch.full((2, 4), -1, dtype=torch.int32)
-    meta._schedule_expanded_rows = lambda num_rows: None
     meta._compute_kv_lens_row_reorder = lambda: None
     meta.prepare_dense_topk_indices = lambda kv_lens, device=False: None
     meta.ragged_row_kv_lens = lambda num_tokens: None
@@ -6365,6 +6365,17 @@ def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expans
         expected_bt = torch.tensor([[20, 21], [20, 21], [30, 31], [30, 31]], dtype=torch.int32)
         assert torch.equal(meta.block_table_expanded[:4], expected_bt)
         assert meta.kv_lens_expanded_cuda[:4].tolist() == [10, 10, 12, 12]
+
+        # The next one-token step keeps the split factor but reads the original table.
+        core.num_tokens = 5
+        core.seq_lens_cuda[1:] = 1
+        core.kv_lens_cuda[1:] += 1
+        meta.block_table_expanded.fill_(-1)
+        meta.scheduler_metadata_buffer_expanded.fill_(-1)
+        meta.derive_from_lengths()
+        assert (meta.block_table_expanded == -1).all()
+        assert meta.kv_lens_expanded_cuda[:4].tolist() == [11, 11, 13, 13]
+        assert (meta.scheduler_metadata_buffer_expanded == 0).all()
 
 
 @pytest.mark.cpu_only

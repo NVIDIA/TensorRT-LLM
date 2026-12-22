@@ -38,8 +38,6 @@ class SpecStepInputs:
     # Draft tokens verified per generation request in this step.
     runtime_draft_len: int
     max_total_draft_tokens: int
-    # Whether the attention kernels run in multi-query spec-dec mode.
-    attention_spec_dec_mode: bool = False
     is_spec_dec_tree: bool = False
     is_spec_dec_dynamic_tree: bool = False
     # Query tokens of each generation request; the verify layout is uniform.

@@ -14,6 +14,7 @@ import torch
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 
 
 class _ScaleKind(Enum):
@@ -118,7 +119,7 @@ def _context_profiles(
 
 def _context_plans(
     observed: _MlaContextPlan,
-    metadata: TrtllmAttentionMetadata,
+    metadata: TrtllmAttentionMetadata | TrtllmCoreMetadata,
     *,
     max_num_tokens: int,
     max_seq_len: int,
@@ -206,7 +207,7 @@ class PrimsTSDenseMlaWarmup:
     def run(
         self,
         model: torch.nn.Module,
-        metadata: TrtllmAttentionMetadata | None,
+        metadata: TrtllmAttentionMetadata | TrtllmCoreMetadata | None,
         *,
         max_batch_size: int,
         max_num_tokens: int,
@@ -221,6 +222,7 @@ class PrimsTSDenseMlaWarmup:
             TrtllmAttentionMetadata,
         )
         from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+        from tensorrt_llm._torch.attention.metadata.mla_context import MlaContextMetadata
         from tensorrt_llm._torch.attention.mla import MLA
         from tensorrt_llm.logger import logger
 
@@ -242,6 +244,16 @@ class PrimsTSDenseMlaWarmup:
                         decode_profiles.update(library._mla_decode_plan_profiles)
         context_profiles = {p for p in context_profiles if p.device.type == "cuda"}
         decode_profiles = {p for p in decode_profiles if p.device.type == "cuda"}
+        if (
+            context_profiles
+            and isinstance(metadata, TrtllmCoreMetadata)
+            and metadata.get_metadata(MlaContextMetadata) is None
+        ):
+            draft = getattr(metadata, "draft_metadata", None)
+            if draft is not None and draft.get_metadata(MlaContextMetadata) is not None:
+                metadata = draft
+            else:
+                context_profiles.clear()
         if not context_profiles and not decode_profiles:
             return 0, 0
         if torch.cuda.is_current_stream_capturing():

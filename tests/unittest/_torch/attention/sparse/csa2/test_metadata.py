@@ -3568,6 +3568,7 @@ def test_metadata_v2_replay_preserves_live_speculative_kv_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from dataclasses import replace
+    from unittest.mock import patch
 
     from tensorrt_llm._torch.attention.backends import interface as interface_module
     from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import DecoderReplayPlan
@@ -3735,6 +3736,27 @@ def test_metadata_v2_replay_preserves_live_speculative_kv_lifecycle(
     assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
     assert csa2.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 10]
     assert csa2.prompt_lens == [400, 7, 10]
+
+    chunk = BatchInputs(
+        seq_lens=torch.tensor([32], dtype=torch.int),
+        num_contexts=1,
+        request_ids=[1],
+        prompt_lens=[1024],
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[992]),
+    )
+    root.prepare_all(chunk)
+    csa2.decoder_context_ends = (1024,)
+    identity = plan_decoder_replay(root, 128, private_decoder=True)
+    assert identity is not None and identity.swa_floors == [896]
+    assert identity.num_replay_tokens == identity.num_encoder_tokens == 32
+    enter_decoder_replay(root, identity, first_layer=1)
+    core.fmha_step_caches["replay"] = {}
+    with patch.object(core_module.device_copy, "copy") as copy_buffer:
+        exit_decoder_replay(root, identity)
+        copy_buffer.assert_not_called()
+    assert core.inputs is chunk
+    assert core.prompt_lens == [1024]
+    assert not core.fmha_step_caches
 
 
 @pytest.mark.cpu_only

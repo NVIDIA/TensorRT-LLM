@@ -41,4 +41,4 @@ class DenseLinearDraftMetadata(DraftMetadata):
         self.draft_metadata = build_linear_draft_metadata(self, dense=True, shared_kv_cache=False)
 
     def init_cuda_graph_metadata(self, graph_metadata: DenseLinearDraftMetadata) -> None:
-        self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)
+        self.draft_metadata.init_cuda_graph_metadata_all(graph_metadata.draft_metadata)

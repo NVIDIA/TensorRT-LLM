@@ -488,8 +488,7 @@ class TrtllmCoreMetadata(Metadata):
             dataclasses.replace(self.config, is_cuda_graph=True, cuda_graph_buffers=buffers),
         ).get_metadata(TrtllmCoreMetadata)
         assert graph_metadata is not None
-        for metadata in self._registry.ordered:
-            metadata.init_cuda_graph_metadata(graph_metadata.get_metadata(type(metadata)))
+        self.init_cuda_graph_metadata_all(graph_metadata)
         graph_metadata._set_rows(
             torch.ones((max_batch_size,), dtype=torch.int) * (1 + max_draft_tokens), 0
         )

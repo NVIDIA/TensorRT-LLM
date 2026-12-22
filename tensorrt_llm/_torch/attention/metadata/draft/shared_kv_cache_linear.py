@@ -39,4 +39,4 @@ class SharedKVCacheLinearDraftMetadata(DraftMetadata):
         self.draft_metadata = build_linear_draft_metadata(self, dense=False, shared_kv_cache=True)
 
     def init_cuda_graph_metadata(self, graph_metadata: SharedKVCacheLinearDraftMetadata) -> None:
-        self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)
+        self.draft_metadata.init_cuda_graph_metadata_all(graph_metadata.draft_metadata)

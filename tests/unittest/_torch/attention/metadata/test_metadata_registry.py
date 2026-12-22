@@ -48,6 +48,8 @@ from tensorrt_llm._torch.attention.metadata.draft.standalone_dspark import (
 from tensorrt_llm._torch.attention.metadata.mla_context import MlaContextMetadata
 from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
 from tensorrt_llm._torch.attention.metadata.spec_decoding import SpecDecodingMetadata
+from tensorrt_llm._torch.memory.monitor import claims
+from tensorrt_llm._torch.memory.monitor.names import ATTENTION_WORKSPACE
 from tensorrt_llm._torch.metadata import KVCacheParams
 
 pytestmark = pytest.mark.cpu_only
@@ -381,6 +383,7 @@ def test_draft_cache_manager_compatibility_guards(
     expect_ok: bool,
 ) -> None:
     _patch_cpu_core_allocations(monkeypatch)
+    monkeypatch.setattr(claims, "_claimed_owners", {})
     target_mgr = _fake_kv_manager()
     draft_mgr = (
         None
@@ -400,6 +403,7 @@ def test_draft_cache_manager_compatibility_guards(
             build_metadata(types, cfg)
     else:
         core = build_metadata(types, cfg)
+        assert isinstance(core, TrtllmCoreMetadata)
         draft = core.get_metadata(draft_cls)
         assert draft is not None
         expected_mgr = draft_mgr if draft_mode == "separate" else target_mgr
@@ -408,11 +412,24 @@ def test_draft_cache_manager_compatibility_guards(
         graph = core.create_cuda_graph_metadata(1)
         assert graph.draft_metadata.workspace is None
         assert graph.draft_metadata.cuda_graph_workspace is core.cuda_graph_workspace
-        if draft_cls is SharedKVCacheLinearDraftMetadata:
-            assert draft.draft_metadata.fmha_plan_caches is core.fmha_plan_caches
-            sentinel = object()
-            core.fmha_plan_caches["sentinel"] = sentinel
-            assert draft.draft_metadata.fmha_plan_caches["sentinel"] is sentinel
+        for target in (core, graph):
+            _check_draft_workspace_claim(
+                target, shared=draft_cls is SharedKVCacheLinearDraftMetadata
+            )
+
+
+def _check_draft_workspace_claim(target: TrtllmCoreMetadata, *, shared: bool) -> None:
+    class FakeCudaBuffer(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    claims.claim_attention_metadata(target)
+    plans = target.draft_metadata.fmha_plan_caches
+    assert (plans is target.fmha_plan_caches) is shared
+    buffer = torch.empty(1).as_subclass(FakeCudaBuffer)
+    plans["prims_ts_sparse_mla.workspace"] = {"buffer": buffer}
+    assert claims.claimed_runtime_storages().count((buffer.data_ptr(), ATTENTION_WORKSPACE)) == 1
 
 
 @pytest.mark.parametrize("draft_cls", [DFlashDraftMetadata, StandaloneDSparkDraftMetadata])
@@ -441,9 +458,16 @@ def test_cuda_graph_returns_core_with_independent_draft(
 
 def test_draft_hooks_share_one_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_cpu_core_allocations(monkeypatch)
+    initialized = []
+
+    class DraftMode(SharedKVCacheDenseLinearDraftMetadata):
+        draft_requires = (MlaContextMetadata, *SharedKVCacheDenseLinearDraftMetadata.draft_requires)
 
     class DraftOnly(Metadata):
         requires = (TrtllmCoreMetadata,)
+
+        def init_cuda_graph_metadata(self, graph_metadata: Metadata) -> None:
+            initialized.append((self, graph_metadata))
 
     class DraftHook(DraftMetadata):
         requires = (LinearDraftLengthsMetadata,)
@@ -455,9 +479,7 @@ def test_draft_hooks_share_one_metadata(monkeypatch: pytest.MonkeyPatch) -> None
         max_num_sequences=1,
         kv_cache_manager=_fake_kv_manager(),
     )
-    core = build_metadata(
-        [TrtllmCoreMetadata, SharedKVCacheDenseLinearDraftMetadata, DraftHook], config
-    )
+    core = build_metadata([TrtllmCoreMetadata, DraftMode, DraftHook], config)
     lengths = core.get_metadata(LinearDraftLengthsMetadata)
     hook = core.get_metadata(DraftHook)
     assert lengths is not None and hook is not None
@@ -468,6 +490,22 @@ def test_draft_hooks_share_one_metadata(monkeypatch: pytest.MonkeyPatch) -> None
     assert draft.get_metadata(DraftOnly) is not None
     assert draft.attached_types().count(TrtllmCoreMetadata) == 1
     assert draft.get_metadata(DraftMetadata) is None
+    graph_draft = core.create_cuda_graph_metadata(1).draft_metadata
+    assert initialized == [(draft.get_metadata(DraftOnly), graph_draft.get_metadata(DraftOnly))]
+
+
+@pytest.mark.parametrize("requirements", [(), (DraftMetadata,)])
+def test_linear_draft_requires_core(
+    monkeypatch: pytest.MonkeyPatch, requirements: tuple[type[Metadata], ...]
+) -> None:
+    _patch_cpu_core_allocations(monkeypatch)
+
+    class DraftMode(SharedKVCacheDenseLinearDraftMetadata):
+        draft_requires = requirements
+
+    config = MetadataConfig(kv_cache_manager=_fake_kv_manager())
+    with pytest.raises(ValueError, match="DraftMode"):
+        build_metadata([TrtllmCoreMetadata, DraftMode], config)
 
 
 def test_core_metadata_two_stage_length_preparation(monkeypatch: pytest.MonkeyPatch) -> None:

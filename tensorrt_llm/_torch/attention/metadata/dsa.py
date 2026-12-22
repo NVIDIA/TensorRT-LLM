@@ -30,6 +30,8 @@ from tensorrt_llm._utils import get_sm_version, maybe_pin_memory, prefer_pinned
 from tensorrt_llm.deep_gemm import get_num_sms, get_paged_mqa_logits_metadata
 from tensorrt_llm.logger import logger
 
+from ...pyexecutor import device_copy
+from ...pyexecutor.device_copy import CopySite
 from .base import Metadata, UnsupportedMetadataConfiguration, _Registry
 from .core import TrtllmCoreMetadata
 from .mla_context import MlaContextMetadata
@@ -611,7 +613,8 @@ class DSAMetadata(Metadata):
             ),
             non_blocking=True,
         )
-        if self.gen_token_stride > 1 and not self.use_cute_dsl_paged_mqa_logits:
+        next_n = self.gen_token_stride
+        if next_n > 1 and not self.use_cute_dsl_paged_mqa_logits:
             self.scheduler_metadata_buffer_full_next_n.copy_(
                 get_paged_mqa_logits_metadata(
                     scheduler_context_lens.contiguous(), _DG_SCHEDULE_BLOCK_KV, self.num_sms
@@ -624,15 +627,20 @@ class DSAMetadata(Metadata):
             self.kv_lens_expanded_cuda[:num_rows].copy_(atom_lens.reshape(-1))
             self._schedule_expanded_rows(num_rows)
         if self.expand_for_dsl and self.dsl_expand_factor > 1:
-            num_rows = num_generations * self.dsl_expand_factor
-            self.kv_lens_expanded_cuda[:num_rows].copy_(
-                gen_indexer_kv_lens.repeat_interleave(self.dsl_expand_factor)
+            factor = self.dsl_expand_factor
+            num_rows = num_generations * factor
+            device_copy.copy(
+                CopySite.DSA_EXPANDED_KV_LENS,
+                self.kv_lens_expanded_cuda[:num_rows].view(num_generations, factor),
+                gen_indexer_kv_lens[:, None],
             )
-            self.block_table_expanded[:num_rows].copy_(
-                self.indexer_k_cache_block_offsets[
-                    core.num_contexts : core.num_seqs
-                ].repeat_interleave(self.dsl_expand_factor, dim=0)
-            )
+            # One-token draft steps use the original page table.
+            if next_n > 1:
+                device_copy.copy(
+                    CopySite.DSA_EXPANDED_BLOCK_TABLE,
+                    self.block_table_expanded[:num_rows].view(num_generations, factor, -1),
+                    self.indexer_k_cache_block_offsets[core.num_contexts : core.num_seqs, None, :],
+                )
             self._schedule_expanded_rows(num_rows)
 
     def _schedule_expanded_rows(self, num_rows: int) -> None:

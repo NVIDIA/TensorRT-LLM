@@ -557,8 +557,9 @@ def test_build_attention_metadata_v2_rejections(
             )
         )
 
-    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 90)
-    with pytest.raises(UnsupportedMetadataConfiguration, match="multi-query spec-dec"):
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    with pytest.raises(UnsupportedMetadataConfiguration, match="multi-query spec-dec.*SM90"):
         call_builder(
             spec_config=SimpleNamespace(
                 spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
@@ -575,7 +576,7 @@ def test_build_attention_metadata_v2_minimax_m3_eagle3(
     from tensorrt_llm._torch.attention.metadata.base import UnsupportedMetadataConfiguration
 
     build = Mock()
-    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
     monkeypatch.setattr("tensorrt_llm._torch.attention.metadata.base.build_metadata", build)
     build_m3 = partial(call_builder, attention_backend=MiniMaxM3MsaSparseAttention)
     eagle3 = SimpleNamespace(
@@ -640,7 +641,8 @@ def test_build_attention_metadata_v2_selects_draft(
     expected: type[DraftMetadata] | None,
 ) -> None:
     build = Mock()
-    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 90)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     monkeypatch.setattr("tensorrt_llm._torch.attention.metadata.base.build_metadata", build)
     target = SimpleNamespace()
     draft = {"absent": None, "identical": target, "separate": SimpleNamespace()}[cache]

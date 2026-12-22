@@ -243,11 +243,20 @@ def planners(
             chunked_prefill=True, chunk_size=2048, chunked_prefill_buffer_batch_size=4
         )
 
+    class MlaContextMetadata:
+        pass
+
     class CoreMetadata:
-        enable_context_mla_with_cached_kv = True
-        runtime_features = SimpleNamespace(
-            chunked_prefill=True, chunk_size=2048, chunked_prefill_buffer_batch_size=4
-        )
+        runtime_features = Metadata.runtime_features
+
+        def __init__(self, *, cached_context: bool | None) -> None:
+            self.features = {}
+            if cached_context is not None:
+                self.features[MlaContextMetadata] = MlaContextMetadata()
+                self.enable_context_mla_with_cached_kv = cached_context
+
+        def get_metadata(self, feature: type) -> MlaContextMetadata | None:
+            return self.features.get(feature)
 
     class PrimsTSFmha:
         pass
@@ -262,6 +271,9 @@ def planners(
     core_meta = ModuleType("tensorrt_llm._torch.attention.metadata.core")
     core_meta.TrtllmCoreMetadata = CoreMetadata
     monkeypatch.setitem(sys.modules, core_meta.__name__, core_meta)
+    mla_context = ModuleType("tensorrt_llm._torch.attention.metadata.mla_context")
+    mla_context.MlaContextMetadata = MlaContextMetadata
+    monkeypatch.setitem(sys.modules, mla_context.__name__, mla_context)
     mla = ModuleType("tensorrt_llm._torch.attention.mla")
     mla.MLA = MLA
     monkeypatch.setitem(sys.modules, mla.__name__, mla)
@@ -277,7 +289,7 @@ def planners(
         MLA=MLA,
         backend=TrtllmAttention,
         metadata=Metadata(),
-        core_metadata=CoreMetadata(),
+        CoreMetadata=CoreMetadata,
         provider=PrimsTSFmha,
     )
 
@@ -480,8 +492,30 @@ def test_core_metadata_is_admitted_for_startup_planning(planners: SimpleNamespac
     model, _, _ = _model(planners, contexts=(_geometry(),), decodes=(_decode_profile(),))
     assert warmer.run(
         model,
-        planners.core_metadata,
+        planners.CoreMetadata(cached_context=True),
         max_batch_size=4,
         max_num_tokens=2048,
         max_seq_len=4608,
     ) == (38, 4)
+
+
+@pytest.mark.parametrize(
+    ("target_cached_context", "expected_contexts"),
+    [(None, 3), (False, 1)],
+    ids=["gqa-target", "mla-target"],
+)
+def test_mla_draft_context_warmup(
+    planners: SimpleNamespace, target_cached_context: bool | None, expected_contexts: int
+) -> None:
+    target = planners.CoreMetadata(cached_context=target_cached_context)
+    target.draft_metadata = planners.CoreMetadata(cached_context=True)
+    profile = _geometry(q_dtype=torch.bfloat16, k_dtype=torch.bfloat16, v_dtype=torch.bfloat16)
+    model, _, _ = _model(planners, contexts=(profile,))
+    warmer = _warmup.PrimsTSDenseMlaWarmup()
+    assert warmer.run(model, target, max_batch_size=1, max_num_tokens=1, max_seq_len=2) == (
+        expected_contexts,
+        0,
+    )
+    assert any(c.kwargs["mask_type"] == "dense" for c in planners.context.plan.call_args_list) == (
+        target_cached_context is None
+    )

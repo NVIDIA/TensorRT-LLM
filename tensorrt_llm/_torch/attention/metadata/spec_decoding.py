@@ -20,8 +20,6 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version, is_sm_100f
-
 from .base import Metadata, UnsupportedMetadataConfiguration, _Registry
 from .core import TrtllmCoreMetadata
 
@@ -70,10 +68,6 @@ class SpecDecodingMetadata(Metadata):
             return
         if spec.is_spec_dec_tree or spec.is_spec_dec_dynamic_tree:
             raise UnsupportedMetadataConfiguration("tree speculative decoding")
-        if spec.attention_spec_dec_mode and not is_sm_100f(get_sm_version()):
-            raise UnsupportedMetadataConfiguration(
-                f"the multi-query spec-dec attention kernels of SM{get_sm_version()}"
-            )
         self.spec_dec_mode = spec.spec_dec_mode
         self.max_total_draft_tokens = spec.max_total_draft_tokens
         self.tokens_per_gen_step = spec.tokens_per_gen_step

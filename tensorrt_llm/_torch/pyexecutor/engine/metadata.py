@@ -234,7 +234,7 @@ def build_attention_metadata_v2(
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.locality_domain import (
         locality_domain_forkjoin_enabled,
     )
-    from tensorrt_llm._utils import get_sm_version, is_sm_100f
+    from tensorrt_llm._utils import is_sm_100f
 
     is_deepseek_v4 = issubclass(attention_backend, DeepseekV4TrtllmAttention)
     is_csa2 = issubclass(attention_backend, CSA2TrtllmAttention)
@@ -363,12 +363,13 @@ def build_attention_metadata_v2(
                 f"the speculative decoding mode {spec_dec_mode.name} (linear MTP-Eagle and "
                 "Eagle3 one-model, DFlash, DSpark and the suffix automaton are covered)"
             )
-        if spec_dec_mode.attention_need_spec_dec_mode(attention_backend) and not is_sm_100f(
-            get_sm_version()
-        ):
-            raise UnsupportedMetadataConfiguration(
-                f"the multi-query spec-dec attention kernels of SM{get_sm_version()}"
-            )
+        if spec_dec_mode.attention_need_spec_dec_mode(attention_backend):
+            major, minor = torch.cuda.get_device_capability()
+            sm_version = major * 10 + minor
+            if not is_sm_100f(sm_version):
+                raise UnsupportedMetadataConfiguration(
+                    f"the multi-query spec-dec attention kernels of SM{sm_version}"
+                )
         max_draft_tokens = spec_config.max_draft_len
 
     sparse_attention_config = model_config.sparse_attention_config

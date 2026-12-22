@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING
 
+from ....memory.monitor.claims import claim_attention_metadata
 from ..base import Metadata, _Registry, build_metadata
 from ..chunked_prefill import ChunkedPrefillMetadata
 from ..core import TrtllmCoreMetadata
@@ -74,8 +75,13 @@ def build_linear_draft_metadata(
                 and (features.cache_reuse or features.chunked_prefill)
             ),
         )
-    draft = build_metadata(list(dict.fromkeys(draft_types)), draft_config)
-    assert isinstance(draft, TrtllmCoreMetadata)
+    if not draft_types:
+        raise ValueError(f"{type(mode).__name__} has no draft metadata requirements")
+    draft = build_metadata(list(dict.fromkeys(draft_types)), draft_config).get_metadata(
+        TrtllmCoreMetadata
+    )
+    if draft is None:
+        raise ValueError(f"{type(mode).__name__} requires TrtllmCoreMetadata on the draft")
     # The target and draft kernels run sequentially in the same workspace.
     core = mode.get_metadata(TrtllmCoreMetadata)
     assert core is not None
@@ -83,6 +89,8 @@ def build_linear_draft_metadata(
     draft.cuda_graph_workspace = core.cuda_graph_workspace
     if shared_kv_cache and not dense:
         draft.fmha_plan_caches = core.fmha_plan_caches
+    else:
+        claim_attention_metadata(draft)
     return draft
 
 
@@ -98,4 +106,4 @@ class LinearDraftMetadata(DraftMetadata):
         self.draft_metadata = build_linear_draft_metadata(self, dense=False, shared_kv_cache=False)
 
     def init_cuda_graph_metadata(self, graph_metadata: LinearDraftMetadata) -> None:
-        self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)
+        self.draft_metadata.init_cuda_graph_metadata_all(graph_metadata.draft_metadata)

@@ -3578,9 +3578,6 @@ class DecoderInputPreparer:
                 spec_dec_mode=spec_dec_mode,
                 runtime_draft_len=host.runtime_draft_len,
                 max_total_draft_tokens=max_total_draft_tokens,
-                attention_spec_dec_mode=spec_dec_mode.attention_need_spec_dec_mode(
-                    self._config.attention_backend
-                ),
                 is_spec_dec_tree=not spec_config.is_linear_tree,
                 is_spec_dec_dynamic_tree=bool(getattr(spec_config, "use_dynamic_tree", False)),
                 tokens_per_gen_step=self.get_runtime_tokens_per_gen_step(host.runtime_draft_len),

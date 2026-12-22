@@ -190,6 +190,13 @@ class Metadata:
         create_cuda_graph_metadata, after the graph metadata are constructed.
         """
 
+    def init_cuda_graph_metadata_all(self, graph_metadata: Metadata) -> None:
+        """Initialize each feature in the graph registry in dependency order."""
+        for metadata in self._registry.ordered:
+            counterpart = graph_metadata.get_metadata(type(metadata))
+            assert counterpart is not None
+            metadata.init_cuda_graph_metadata(counterpart)
+
     def attached_types(self) -> List[Type["Metadata"]]:
         """The concrete types attached alongside this metadata, in prepare order."""
         return [type(metadata) for metadata in self._registry.ordered]
