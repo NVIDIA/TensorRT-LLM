@@ -165,6 +165,24 @@ _FATAL_PATTERNS = [
     'RuntimeError: [TensorRT-LLM][ERROR]',
 ]
 
+_REPORT_OUTPUT_LIMIT = 64 * 1024
+_TRUNCATION_MARKER = "\n... [command output truncated for pytest] ...\n"
+
+
+def _report_excerpt(output: str) -> str:
+    """Keep the start and end of a command log within 64 KiB of UTF-8."""
+    # Slice before encoding to avoid another full copy of a large log.
+    limit = _REPORT_OUTPUT_LIMIT
+    prefix = output[:limit].encode("utf-8")
+    if len(output) <= limit and len(prefix) <= limit:
+        return output
+
+    half = (limit - len(_TRUNCATION_MARKER)) // 2
+    head = prefix[:half].decode("utf-8", errors="ignore")
+    tail = output[-half:].encode("utf-8")[-half:].decode("utf-8",
+                                                         errors="ignore")
+    return head + _TRUNCATION_MARKER + tail
+
 
 def _run_command_with_captured_output(cmd: list[str],
                                       env: dict[str, str] | None = None) -> str:
@@ -173,7 +191,7 @@ def _run_command_with_captured_output(cmd: list[str],
     Compared to subprocess.check_output() this has two advantages:
     1. Output is accumulated incrementally, so even if the process is killed
        (by our stall detector or by pytest-timeout SIGALRM) the partial
-       output is available and forwarded to Allure.
+       output is available for failure diagnostics.
     2. A stall detector monitors the output stream.  If a fatal error pattern
        is seen and the process then produces no output for _ERROR_STALL_TIMEOUT
        seconds it is killed immediately instead of waiting for the full
@@ -707,14 +725,17 @@ class AbstractPerfScriptTestClass(abc.ABC):
                     if not is_setup_cmd:
                         self._check_benchmark_output_for_errors(output)
 
-                    if is_prepare_dataset_cmd:
-                        # For prepare_dataset commands, only print the prepare command info
-                        for line in buf.getvalue().split('\n'):
-                            if 'Now running prepare data command' in line:
-                                print(line)
-                    else:
-                        print(buf.getvalue())
+                    # Metrics can occur anywhere in the full command output.
                     outputs[cmd_idx] = buf.getvalue()
+                    if is_prepare_dataset_cmd:
+                        # Only report the command, not the generated dataset.
+                        report = '\n'.join(
+                            line for line in outputs[cmd_idx].split('\n')
+                            if 'Now running prepare data command' in line)
+                    else:
+                        report = outputs[cmd_idx]
+                    if report:
+                        print(_report_excerpt(report))
             else:
                 print_info(f"Reusing cached logs for command index {cmd_idx}.")
 
@@ -737,28 +758,18 @@ class AbstractPerfScriptTestClass(abc.ABC):
             self._result_state = "failed"
             self._error = e
             print_error(f"Test command failed. Error: {e}")
-            partial_output = None
             if isinstance(e, subprocess.CalledProcessError):
-                if e.stdout:
-                    partial_output = clean_myelin_time(
-                        e.stdout.decode("utf-8", errors="replace"))
+                partial_output = clean_myelin_time(
+                    (e.stdout or b"").decode("utf-8", errors="replace"))
+                if partial_output and cmd_idx not in outputs:
+                    outputs[cmd_idx] = partial_output
                 print_error("--- stdout ---")
-                print_error(partial_output if partial_output else "<empty>")
+                print_error(_report_excerpt(partial_output) or "<empty>")
                 print_error("--------------")
                 print_error("--- stderr ---")
-                print_error(
-                    e.stderr.decode("utf-8", errors="replace") if e.
-                    stderr else "<empty>")
+                stderr = (e.stderr or b"").decode("utf-8", errors="replace")
+                print_error(_report_excerpt(stderr) or "<empty>")
                 print_error("--------------")
-            if partial_output and cmd_idx not in outputs:
-                outputs[cmd_idx] = partial_output
-                print(f"\n{'=' * 60}")
-                print(
-                    f"PARTIAL OUTPUT (captured before failure, cmd_idx={cmd_idx}):"
-                )
-                print(f"{'=' * 60}")
-                print(partial_output)
-                print(f"{'=' * 60}\n")
 
         # Include both command exceptions and failed requests reported by clients.
         if self._result_state == "failed" and isinstance(
