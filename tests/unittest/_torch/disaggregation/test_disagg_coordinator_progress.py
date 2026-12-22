@@ -295,5 +295,6 @@ def test_free_seat_and_attention_dp_force_poll(monkeypatch) -> None:
     h.coordinator.poll_gen_transfers(batch_full=False)
     assert h.transceiver.call_log.count("check_gen_transfer_status:0") == 1
     adp = CoordinatorHarness(enable_attention_dp=True)
+    monkeypatch.setattr(adp.transceiver, "gen_poll_idle", lambda: True)
     adp.coordinator.poll_gen_transfers(batch_full=True)
     assert adp.transceiver.call_log.count("check_gen_transfer_status:0") == 1

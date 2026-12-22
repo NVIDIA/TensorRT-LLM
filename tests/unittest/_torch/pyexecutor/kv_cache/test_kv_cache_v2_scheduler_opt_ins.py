@@ -306,3 +306,25 @@ def test_prefetch_reverts_when_one_free_page_cannot_finish_a_decode() -> None:
     assert not out.fitting_disagg_gen_init_requests
     manager.prefetch_growth_fits.assert_called_once_with(requests, 1)
     manager.revert_allocate_context.assert_called_once_with(requests[1])
+
+
+@pytest.mark.parametrize(
+    "state",
+    [None, DISAGG_GEN_TRANS_IN_PROGRESS, LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value],
+)
+def test_receives_hold_a_seat_before_the_first_decode(state) -> None:
+    manager = make_kv_cache_manager()
+    sched = make_scheduler(manager, max_batch_size=2)
+    sched.set_prefetch_batch_size(2)
+    manager.num_free_gpu_blocks.side_effect = [5, 1]
+    candidate = make_disagg_request(2)
+    requests = [make_gen_request(0), candidate]
+    if state is not None:
+        requests.insert(1, _gen(1, state))
+    out = sched.schedule_request(requests, set())
+    if state is None:
+        assert ids(out.fitting_disagg_gen_init_requests) == [2]
+        manager.revert_allocate_context.assert_not_called()
+    else:
+        assert not out.fitting_disagg_gen_init_requests
+        manager.revert_allocate_context.assert_called_once_with(candidate)
