@@ -1851,26 +1851,19 @@ class KVCacheV2Scheduler(RequestScheduler):
                     failed_allocation_tokens,
                 )
                 failed_allocation_tokens = None
-                if action is ScheduleAction.STOP:
+                if action is ScheduleAction.SCHEDULED:
+                    scheduled_gen.append(req)
+                    budget.commit(req, tokens, peft_pages)
+                elif action is ScheduleAction.STOP:
                     stalled_gen = req
                     break
-                if action is ScheduleAction.INSUFFICIENT_TOKENS:
-                    if self._gen_handoff_seat and not evicted:
-                        # Forward token budget could not fit the next decode request, but a
-                        # later receive-only INIT can still occupy the reserved handoff seat.
-                        forward_stopped = True
-                        req_it += 1
-                        continue
-                    break
-                if action is ScheduleAction.KV_BLOCKED:
+                elif action is ScheduleAction.INSUFFICIENT_TOKENS:
+                    if not self._gen_handoff_seat or evicted:
+                        break
+                    # A receive-only INIT can still occupy the handoff seat.
+                    forward_stopped = True
+                elif action is ScheduleAction.KV_BLOCKED:
                     blocked[req.py_request_id] = (request_lifetime(req), self._short_manager)
-                    req_it += 1
-                    continue
-                if action is ScheduleAction.SKIP:
-                    req_it += 1
-                    continue
-                scheduled_gen.append(req)
-                budget.commit(req, tokens, peft_pages)
 
             req_it += 1
 
