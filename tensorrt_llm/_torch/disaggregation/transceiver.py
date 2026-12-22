@@ -542,6 +542,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 for field in (
                     "nixl_progress_thread_delay_us",
                     "nixl_num_workers",
+                    "ucx_devices",
                     "enable_nixl_numa_affinity",
                 )
                 if field in explicit_fields
@@ -578,6 +579,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     cache_transceiver_config.nixl_progress_thread_delay_us
                 ),
                 agent_num_workers=cache_transceiver_config.nixl_num_workers,
+                ucx_devices=cache_transceiver_config.ucx_devices,
                 agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(

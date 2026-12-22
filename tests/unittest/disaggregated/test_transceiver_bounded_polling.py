@@ -961,6 +961,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         agent_bounce_params=None,
         nixl_progress_thread_delay_us=2000,
         nixl_num_workers=None,
+        ucx_devices=None,
         enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
     )
@@ -1186,11 +1187,13 @@ def test_transceiver_routes_nixl_tuning_to_worker_config(
         _make_cache_config(
             nixl_progress_thread_delay_us=delay_us,
             nixl_num_workers=num_workers,
+            ucx_devices={0: "mlx5_7"},
             enable_nixl_numa_affinity=enable_numa,
         ),
     )
     assert worker_config.agent_progress_thread_delay_us == delay_us
     assert worker_config.agent_num_workers == num_workers
+    assert worker_config.ucx_devices == {0: "mlx5_7"}
     assert worker_config.agent_enable_numa_affinity is enable_numa
 
 

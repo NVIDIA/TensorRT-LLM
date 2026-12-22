@@ -69,6 +69,10 @@ class TestRemoteUcxDevices(unittest.TestCase):
             )
         nvml.assert_called_once_with(1)
 
+    def test_missing_physical_gpu_raises(self):
+        with _visible("3,1"), self.assertRaisesRegex(ValueError, "physical GPU 3"):
+            resolve_ucx_devices({0: "mlx5_7"}, device=0)
+
     def test_unresolvable_tokens_raise(self):
         cases = [
             ("rdma_vf_rail{GPU}:1", "0"),  # device 1 not visible
@@ -154,14 +158,13 @@ class TestNixlUcxBackendParams(unittest.TestCase):
         directory = tempfile.mkdtemp(prefix="kvcm2_ucx_devices_")
         try:
             tiers = []
-            manager._add_remote_level(
-                RemoteCacheConfig(
-                    directory=directory,
-                    level={"size": 1 << 30},
-                    transport={"kind": "nixl", "ucx_devices": "mlx5_0:1,mlx5_3:1"},
-                ),
-                tiers,
+            config = RemoteCacheConfig(
+                directory=directory,
+                level={"size": 1 << 30},
+                transport={"kind": "nixl", "ucx_devices": {2: "mlx5_0:1,mlx5_3:1"}},
             )
+            with _visible("2,3"), mock.patch("torch.cuda.current_device", return_value=0):
+                manager._add_remote_level(config, tiers)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(tiers), 1)

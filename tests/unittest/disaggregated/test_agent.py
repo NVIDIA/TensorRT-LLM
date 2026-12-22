@@ -486,12 +486,26 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent),
             patch.dict(
                 os.environ,
-                {"TRTLLM_NIXL_KVCACHE_BACKEND": "UCX", "TRTLLM_NIXL_NUM_THREADS": "8"},
+                {
+                    "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
+                    "TRTLLM_NIXL_NUM_THREADS": "8",
+                    "CUDA_VISIBLE_DEVICES": "3,1",
+                },
                 clear=False,
             ),
+            patch.object(torch.cuda, "current_device", return_value=0),
         ):
             os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
-            transfer_mod._create_nixl_agent("ucx_agent", rank=0, world_size=1, num_workers=4)
+            transfer_mod._create_nixl_agent(
+                "ucx_agent",
+                rank=5,
+                world_size=8,
+                num_workers=4,
+                ucx_devices={1: "mlx5_0", 3: "mlx5_7:1,mlx5_2:1"},
+            )
+            self.assertEqual(
+                base_config.call_args.kwargs["backend_params"]["device_list"], "mlx5_7, mlx5_2"
+            )
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 2000)
             self.assertEqual(base_config.call_args.kwargs["num_workers"], 12)
             self.assertFalse(base_config.call_args.kwargs["enable_numa_affinity"])
@@ -508,7 +522,10 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         ):
             os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
             base_config.reset_mock()
-            transfer_mod._create_nixl_agent("efa_default", rank=0, world_size=1)
+            transfer_mod._create_nixl_agent(
+                "efa_default", rank=0, world_size=1, ucx_devices="mlx5_0"
+            )
+            self.assertNotIn("device_list", base_config.call_args.kwargs["backend_params"])
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 0)
             self.assertEqual(warnings, [])
 

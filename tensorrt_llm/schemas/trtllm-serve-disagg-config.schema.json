@@ -874,6 +874,32 @@
           "default": "PYTHON",
           "description": "The runtime implementation. 'PYTHON' (default) selects the Python transceiver, while 'CPP' selects the C++ transceiver and requires kv_cache_config.use_kv_cache_manager_v2=False with a model that supports V1. 'auto' adopts the model's preferred runtime when it declares one; otherwise it selects the Python transceiver, falling back to the C++ transceiver only when this config itself rules it out (non-NIXL backend or a null kv_transfer_timeout_ms) \u2014 any other incompatibility fails at transceiver creation. The fallback is decided independently on each server and is only logged, not surfaced, so keep context and generation server configurations consistent. None is equivalent to 'CPP'. 'auto' is resolved on the PyTorch backend's standard model-loading path. The C++ transceiver ('CPP' and None) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period.",
           "title": "Transceiver Runtime"
+        },
+        "ucx_devices": {
+          "anyOf": [
+            {
+              "pattern": "^\\s*[^\\s,:][^,:]*(:1?)?\\s*(,\\s*[^\\s,:][^,:]*(:1?)?\\s*)*$",
+              "type": "string"
+            },
+            {
+              "additionalProperties": {
+                "pattern": "^\\s*[^\\s,:][^,:]*(:1?)?\\s*(,\\s*[^\\s,:][^,:]*(:1?)?\\s*)*$",
+                "type": "string"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Select devices for the Python transceiver's C++ NIXL UCX agent. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active physical GPU index on the node to a list. Only port 1 is supported. {GPU} expands to the physical index and {SIBLING_GPU} to that index XOR 1. None keeps the UCX defaults.",
+          "status": "prototype",
+          "title": "Ucx Devices"
         }
       },
       "title": "CacheTransceiverConfig",
@@ -10353,11 +10379,22 @@
               "type": "string"
             },
             {
+              "additionalProperties": {
+                "pattern": "^\\s*[^\\s,:][^,:]*(:1?)?\\s*(,\\s*[^\\s,:][^,:]*(:1?)?\\s*)*$",
+                "type": "string"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "type": "object"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Comma-separated UCX devices of the remote level's and the donor's NIXL agents (for example 'mlx5_0:1'), each '<device>' or '<device>:1' (NIXL's UCX backend uses port 1); '{GPU}' is replaced by the rank's physical GPU index. None uses the process's UCX environment.",
+          "description": "Select devices for the remote cache reader and donor. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active physical GPU index on the node to a list. Only port 1 is supported. {GPU} expands to the physical index and {SIBLING_GPU} to that index XOR 1. None keeps the UCX defaults.",
           "status": "prototype",
           "title": "Ucx Devices"
         }

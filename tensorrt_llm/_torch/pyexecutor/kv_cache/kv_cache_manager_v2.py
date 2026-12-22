@@ -13344,7 +13344,6 @@ class KVCacheManagerV2(BaseResourceManager):
             ensure_rendezvous_directory,
             nixl_ucx_backend_params,
             resolve_rendezvous_directory,
-            resolve_ucx_devices,
             start_donation,
         )
 
@@ -13352,13 +13351,11 @@ class KVCacheManagerV2(BaseResourceManager):
         ensure_rendezvous_directory(remote_dir)
         transport = remote_config.transport
         nixl = isinstance(transport, RemoteNixlTransportConfig)
-        agent_backend_params = (
-            nixl_ucx_backend_params(resolve_ucx_devices(transport.ucx_devices))
-            if isinstance(transport, RemoteNixlTransportConfig)
-            else {}
-        )
-        if isinstance(transport, RemoteNixlTransportConfig) and transport.num_workers is not None:
-            agent_backend_params["num_workers"] = str(transport.num_workers)
+        agent_backend_params = {}
+        if remote_config.level is not None and nixl:
+            agent_backend_params = nixl_ucx_backend_params(transport.ucx_devices)
+            if transport.num_workers is not None:
+                agent_backend_params["num_workers"] = str(transport.num_workers)
         if remote_config.donor is not None and self._remote_donor is None:
             if _donor_skipped_for_rank(self.mapping, remote_config):
                 logger.info(

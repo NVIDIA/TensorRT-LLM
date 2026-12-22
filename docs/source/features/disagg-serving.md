@@ -162,6 +162,7 @@ cache_transceiver_config:
   kv_cache_bounce_size_mb: <int>
   nixl_progress_thread_delay_us: <int>
   nixl_num_workers: <int>
+  ucx_devices: <string or mapping>
   enable_nixl_numa_affinity: <bool>
 ```
 
@@ -226,6 +227,28 @@ The following `cache_transceiver_config` fields configure the C++ NIXL bindings 
 - `nixl_progress_thread_delay_us` (default `null`, range `0..2147483647`): sets the event-wait timeout (in microseconds) for the disaggregated transceiver's NIXL progress thread. When `null` (default), it resolves to `2000` us on UCX and `0` us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so `null` keeps `0` us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to `0` for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep `0` us polling.
 - `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
 - `enable_nixl_numa_affinity` (default `false`): opt-in NUMA pinning for `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (`TLLM_NUMA_AWARE_WORKER_AFFINITY=0`); when worker-level affinity is active (unset or `1`), the worker affinity policy already governs thread placement and setting this flag to `true` logs a one-time warning and has no effect.
+
+#### Select UCX devices by GPU
+
+Set `cache_transceiver_config.ucx_devices` for KV handoff with the Python transceiver and the C++ NIXL UCX agent.
+Set `kv_cache_config.remote_cache_config.transport.ucx_devices` independently for remote cache reads and writes.
+Omit either field to keep the UCX settings for that agent.
+
+Each field accepts a comma-separated device string or a mapping from physical GPU indices to device strings.
+NIXL uses port 1. For example, on a worker with `CUDA_VISIBLE_DEVICES=3,1`, CUDA device 0 selects the entry for GPU 3.
+
+```yaml
+cache_transceiver_config:
+  backend: NIXL
+  ucx_devices:
+    "1": "mlx5_0:1,mlx5_4:1"
+    "3": "mlx5_7:1,mlx5_2:1"
+```
+
+Include every GPU that uses the agent. A missing entry fails initialization.
+Workers can share this mapping across nodes with the same GPU and NIC layout.
+The mapping limits the devices available to each agent. It does not balance traffic between them.
+Compare throughput and tail latency with the UCX defaults for each workload, especially when GPUs share NICs.
 
 #### KV transfer lifecycle enforcement (PACT)
 

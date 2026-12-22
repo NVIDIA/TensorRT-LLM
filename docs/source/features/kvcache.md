@@ -600,7 +600,8 @@ or write into it: a user who can write one of its parent directories can move it
 aside before a rank opens it.
 
 **Transport.** `transport: {kind: nixl}` (the default) moves pages with one-sided
-NIXL RDMA; its `ucx_devices` selects the UCX devices of the agents.
+NIXL RDMA. Set `transport.ucx_devices` to a device string or a
+[per-GPU mapping](disagg-serving.md#select-ucx-devices-by-gpu) for the reader and donor.
 `transport: {kind: fabric}` donates CUDA fabric memory, which claimants in the
 same multi-node NVLink domain copy over NVLink. A fabric donation fills the GPU's
 host NUMA node first, then the other nodes, keeping `donor_reserve_size` bytes

@@ -54,7 +54,11 @@ from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Optional
 
-from tensorrt_llm.llmapi.llm_args import REMOTE_CACHE_CHUNK_BYTES, REMOTE_CACHE_DONOR_RESERVE_BYTES
+from tensorrt_llm.llmapi.llm_args import (
+    REMOTE_CACHE_CHUNK_BYTES,
+    REMOTE_CACHE_DONOR_RESERVE_BYTES,
+    UcxDevices,
+)
 from tensorrt_llm.logger import logger
 
 from .host_memory import (
@@ -116,8 +120,10 @@ def _physical_gpu_index(device: Optional[int]) -> int:
     return _nvml_gpu_index(device)
 
 
-def resolve_ucx_devices(devices: Optional[str], device: Optional[int] = None) -> Optional[str]:
-    """Replace ``{GPU}`` and ``{SIBLING_GPU}`` in `devices` with this rank's physical GPU index
+def resolve_ucx_devices(devices: UcxDevices | None, device: Optional[int] = None) -> Optional[str]:
+    """Select the device list for this node's physical GPU and expand GPU tokens.
+
+    Replace ``{GPU}`` and ``{SIBLING_GPU}`` in `devices` with this rank's physical GPU index
     and its paired sibling (``phys_gpu ^ 1``), resolved through ``CUDA_VISIBLE_DEVICES`` for CUDA
     device `device` (default: the current one).
 
@@ -126,11 +132,18 @@ def resolve_ucx_devices(devices: Optional[str], device: Optional[int] = None) ->
     matching sibling RDMA devices visible to the rank) to steer remote KV RDMA traffic off the
     GPU's primary GPUDirect rail.
     """
+    phys_gpu = None
+    if isinstance(devices, dict):
+        phys_gpu = _physical_gpu_index(device)
+        if phys_gpu not in devices:
+            raise ValueError(f"ucx_devices has no entry for physical GPU {phys_gpu}")
+        devices = devices[phys_gpu]
     if not devices or ("{" not in devices and "}" not in devices):
         return devices
     resolved = devices
     if "{GPU}" in resolved or "{SIBLING_GPU}" in resolved:
-        phys_gpu = _physical_gpu_index(device)
+        if phys_gpu is None:
+            phys_gpu = _physical_gpu_index(device)
         resolved = resolved.replace("{GPU}", str(phys_gpu)).replace(
             "{SIBLING_GPU}", str(phys_gpu ^ 1)
         )
@@ -141,12 +154,12 @@ def resolve_ucx_devices(devices: Optional[str], device: Optional[int] = None) ->
     return resolved
 
 
-def nixl_ucx_backend_params(devices: Optional[str]) -> dict:
-    """The NIXL UCX backend parameters that restrict an agent to `devices` (UCX_NET_DEVICES form, e.g.
-    "mlx5_0:1,mlx5_1:1", ``{GPU}`` and ``{SIBLING_GPU}`` already resolved); empty for None.
+def nixl_ucx_backend_params(devices: UcxDevices | None, device: int | None = None) -> dict:
+    """Resolve the UCX devices for one NIXL agent. None keeps the process settings.
 
     NIXL's UCX backend reads only ``device_list``: device names split on ", ", each given port 1 (``ucx_devices``, the
     key its plugin lists, is never read). A device on another port cannot be expressed and raises."""
+    devices = resolve_ucx_devices(devices, device)
     if not devices:
         return {}
     names = []
@@ -830,7 +843,7 @@ class AgentDonorTransport(DonorTransport):
     calls are unavailable, placement falls back to first touch."""
 
     kind = "nixl"
-    ucx_devices: Optional[str] = None
+    ucx_devices: UcxDevices | None = None
     _map: Optional[mmap.mmap] = None
     _address: int = 0
     _nbytes: int = 0  # the registered donation
@@ -843,7 +856,7 @@ class AgentDonorTransport(DonorTransport):
     def __init__(
         self,
         *,
-        ucx_devices: Optional[str] = None,
+        ucx_devices: UcxDevices | None = None,
         make_agent: Callable[[str, dict], "BaseTransferAgent"] = _make_nixl_agent,
     ) -> None:
         self.ucx_devices = ucx_devices
@@ -868,9 +881,7 @@ class AgentDonorTransport(DonorTransport):
         )
 
         ensure_rendezvous_directory(donor.directory)
-        backend_params = nixl_ucx_backend_params(
-            resolve_ucx_devices(self.ucx_devices, donor.device)
-        )
+        backend_params = nixl_ucx_backend_params(self.ucx_devices, donor.device)
         self._name = donor.name
         self._nbytes = donor.nbytes
         self._device = donor.device

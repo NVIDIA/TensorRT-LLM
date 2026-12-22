@@ -762,6 +762,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
         ignored_nixl_fields = sorted(field for field in (
             "nixl_progress_thread_delay_us",
             "nixl_num_workers",
+            "ucx_devices",
             "enable_nixl_numa_affinity",
         ) if field in explicit_fields or (
             field == "nixl_num_workers"

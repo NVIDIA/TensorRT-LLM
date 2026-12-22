@@ -31,7 +31,7 @@ from typing import (TYPE_CHECKING, Annotated, Any, Callable, ClassVar, Dict,
 
 import torch
 import yaml
-from pydantic import AliasChoices, BaseModel, ConfigDict
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict
 from pydantic import Field as PydanticField
 from pydantic import (NonNegativeFloat, NonNegativeInt, PositiveInt,
                       PrivateAttr, SerializerFunctionWrapHandler, StrictInt,
@@ -7275,11 +7275,42 @@ class KvPoolRebalanceConfig(StrictBaseModel):
 REMOTE_CACHE_CHUNK_BYTES = 1 << 30
 # Default of RemoteCacheConfig.donor_reserve_size.
 REMOTE_CACHE_DONOR_RESERVE_BYTES = 24 << 30
-# One RemoteCacheConfig.ucx_devices entry, stripped: a name without ':' or ',',
-# then optionally ':' or ':1' (NIXL's UCX backend uses port 1 of each device).
+# NIXL uses port 1 for each device.
 _UCX_DEVICE_ENTRY = r"\s*[^\s,:][^,:]*(:1?)?\s*"
-REMOTE_CACHE_UCX_DEVICES_PATTERN = (
-    rf"^{_UCX_DEVICE_ENTRY}(,{_UCX_DEVICE_ENTRY})*$")
+_UcxDeviceList = Annotated[
+    str,
+    PydanticField(pattern=rf"^{_UCX_DEVICE_ENTRY}(,{_UCX_DEVICE_ENTRY})*$")]
+_GPU_INDEX_PATTERN = r"^(0|[1-9][0-9]*)$"
+
+
+def _normalize_gpu_keys(value: object) -> object:
+    """Accept integer YAML keys and their decimal JSON representation."""
+    if not isinstance(value, dict):
+        return value
+    devices = {}
+    for key, entry in value.items():
+        if isinstance(key, str) and re.fullmatch(_GPU_INDEX_PATTERN, key):
+            key = int(key)
+        if key in devices:
+            raise ValueError(f"Duplicate GPU index {key} in ucx_devices")
+        devices[key] = entry
+    return devices
+
+
+_UcxDeviceMap = Annotated[
+    dict[_StrictNonNegativeInt, _UcxDeviceList],
+    PydanticField(
+        min_length=1,
+        json_schema_extra={"propertyNames": {
+            "pattern": _GPU_INDEX_PATTERN
+        }}),
+    BeforeValidator(_normalize_gpu_keys)]
+UcxDevices: TypeAlias = _UcxDeviceList | _UcxDeviceMap
+_UCX_DEVICES_DESCRIPTION = (
+    "Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') "
+    "or map each active physical GPU index on the node to a list. "
+    "Only port 1 is supported. {GPU} expands to the physical index and "
+    "{SIBLING_GPU} to that index XOR 1. None keeps the UCX defaults.")
 
 
 class RemoteNixlTransportConfig(StrictBaseModel):
@@ -7291,15 +7322,11 @@ class RemoteNixlTransportConfig(StrictBaseModel):
         description="Selects this transport. Every rank sharing `directory` "
         "must use the same transport.")
 
-    ucx_devices: Optional[str] = Field(
+    ucx_devices: Optional[UcxDevices] = Field(
         default=None,
-        pattern=REMOTE_CACHE_UCX_DEVICES_PATTERN,
         status="prototype",
-        description=
-        "Comma-separated UCX devices of the remote level's and the donor's NIXL "
-        "agents (for example 'mlx5_0:1'), each '<device>' or '<device>:1' "
-        "(NIXL's UCX backend uses port 1); '{GPU}' is replaced by the rank's "
-        "physical GPU index. None uses the process's UCX environment.")
+        description="Select devices for the remote cache reader and donor. " +
+        _UCX_DEVICES_DESCRIPTION)
 
     transfer_timeout_s: _RemoteTimeoutSeconds = Field(
         default=30.0,
@@ -8481,6 +8508,13 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "latency. Upper bound 2,147,483,647 matches NIXL UCX's signed 32-bit "
         "poll timeout. Set to 0 for zero-timeout spin-polling; scoped per "
         "agent so remote-cache NIXL agents keep 0 us polling.")
+
+    ucx_devices: Optional[UcxDevices] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "Select devices for the Python transceiver's C++ NIXL UCX agent. " +
+        _UCX_DEVICES_DESCRIPTION)
 
     nixl_num_workers: Optional[PositiveInt] = Field(
         default=None,

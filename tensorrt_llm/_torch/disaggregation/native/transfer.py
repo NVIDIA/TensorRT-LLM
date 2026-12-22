@@ -125,6 +125,7 @@ from tensorrt_llm._utils import CUASSERT, nvtx_range
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.inputs.prompt_embeds import prompt_embeds_transfer_identity
+from tensorrt_llm.llmapi.llm_args import UcxDevices
 from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 if TYPE_CHECKING:
@@ -7059,6 +7060,7 @@ def _create_nixl_agent(
     progress_thread_delay_us: Optional[int] = None,
     num_workers: Optional[int] = None,
     enable_numa_affinity: bool = False,
+    ucx_devices: UcxDevices | None = None,
 ) -> NixlTransferAgent:
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
     normalize = getattr(NixlTransferAgent, "normalize_backend", None)
@@ -7080,6 +7082,10 @@ def _create_nixl_agent(
         # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
         resolved_num_workers = num_threads + num_workers
     kwargs = {}
+    if ucx_devices is not None and backend == "UCX" and normalize is not None:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import nixl_ucx_backend_params
+
+        kwargs.update(nixl_ucx_backend_params(ucx_devices))
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
     return NixlTransferAgent(
@@ -7137,6 +7143,7 @@ class TransferWorkerConfig:
     agent_progress_thread_delay_us: Optional[int] = None
     # Number of shared UCX workers for the C++ NIXL agent (None = env / backend default).
     agent_num_workers: Optional[int] = None
+    ucx_devices: UcxDevices | None = None
     # Pin NIXL agent/backend initialization to the active GPU's local host NUMA node (only applied
     # when worker-level TLLM_NUMA_AWARE_WORKER_AFFINITY is opted out, e.g. =0).
     agent_enable_numa_affinity: bool = False
@@ -7344,6 +7351,7 @@ class TransferWorker:
             agent_bounce_params=self._config.agent_bounce_params,
             progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
             num_workers=self._config.agent_num_workers,
+            ucx_devices=self._config.ucx_devices,
             enable_numa_affinity=effective_enable_numa,
         )
 
