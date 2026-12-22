@@ -3485,7 +3485,7 @@ _TEP_FINAR_SHARED_ROWS = (
     32,
 )  # capacity: fixed: a dispatch table (12/16/32 on FlashInfer split-K)
 #: Row counts served by SM103 PDL sharded shared-expert kernels (`TEP_FINAR_SHARED_PDL_ENV=1`).
-_TEP_FINAR_SHARED_PDL_ROWS = (4, 8, 12, 16, 32)
+_TEP_FINAR_SHARED_PDL_ROWS = (4, 8, 12, 16, 20, 24, 28, 32)
 #: Opt-in (`=1`, default off): fused BF16 GEMV + 1-shot Lamport AllReduce (Track T5).
 TEP_GEMV_AR_ENV = _TEP_GEMV_AR.TEP_GEMV_AR_ENV
 #: Opt-in (`=1`, default off): SM103 CuTeDSL high-BW BF16 LM-head argmax + TPKeyExchange (Track T1).
@@ -4260,12 +4260,13 @@ def _gdn_rnorm_bind(core, cm, max_requests: int) -> None:
                 configs={n: _gdn_replay_map(n) for n in took} if core.gdn_replay_map else None,
                 norm_counts=tuple(took),
             )
-            if gdn_1launch_enabled() and (_tep_lb or lo <= 4):
+            _gdn1l_cap = 12 if core.num_k_heads <= 4 else 4
+            if gdn_1launch_enabled() and (_tep_lb or lo <= _gdn1l_cap):
                 gdn_1launch_precompile(
                     p,
                     core.num_k_heads,
                     core.num_v_heads,
-                    max_requests=min(4, hi),
+                    max_requests=min(_gdn1l_cap, hi),
                     pdl=_GDN_REPLAY_PDL,
                     separate_replay_slots=_has_replay_slots(mm),
                     commit=True,
@@ -9945,6 +9946,7 @@ class _RouteFront:
         self.fast2: dict = {}
         # `DP_ROUTE_FRONT_EARLY_ENV`: the row counts compiled with the release after the wait.
         self.early: set = set()
+        self.route_only: set = set()
         # `DP_MOE_LOWM_FC2_ENV`: per row count whose un-finalized calls run FC2 on
         # `moe_lowm_fc2`, the tile K of the FC2 cubin it reproduces.
         self.lowm: dict = {}
@@ -10134,6 +10136,18 @@ def _route_front_run(
             core.expert_offset,
             core.local_experts,
         )
+    elif fp4 is not None and rows in st.route_only:
+        ids, wts = _route_front_only(
+            logits,
+            st.flats[rows][layer],
+            tile,
+            core.expert_offset,
+            core.local_experts,
+            core.hidden,
+            st.fast2.get(rows, 0),
+            early=rows in st.early,
+        )
+        xq, xsf = fp4
     else:
         xq, xsf, ids, wts = moe_route_front(
             logits,
@@ -10470,13 +10484,6 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
                 if lowm is not None:
                     return lowm
             return (*_route_front_w64_tactic(runner, core, rows), None)
-        if not dp and rows > 16:
-            # Sharded TEP expert windows (64 or 128 local experts) must use their window-certified
-            # route-front tactics (`(8, 53)` for <96, `(16, 32)` for <192), NEVER 512-expert `tp1`
-            # `DECODE_TACTICS` (which pinned slow 2-CTA `(16, 38)` / `(16, 36)` at rows 64/128).
-            if core.local_experts == _ROUTE_FRONT_WINDOWS[8]:
-                return (*_route_front_w64_tactic(runner, core, rows), None)
-            return (_route_front_tactic(runner, core, rows), None, None)
         if (t7_on and rows <= t7_max_m) or (w2b_on and rows <= w2b_max_m):
             valid = [
                 tuple(int(v) for v in t)
@@ -10486,6 +10493,13 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
             ]
             if tuple(_TINY_M_FC1_TACTIC) in valid:
                 return (tuple(_TINY_M_FC1_TACTIC), None, None)
+        if not dp and rows > 16:
+            # Sharded TEP expert windows (64 or 128 local experts) must use their window-certified
+            # route-front tactics (`(8, 53)` for <96, `(16, 32)` for <192), NEVER 512-expert `tp1`
+            # `DECODE_TACTICS` (which pinned slow 2-CTA `(16, 38)` / `(16, 36)` at rows 64/128).
+            if core.local_experts == _ROUTE_FRONT_WINDOWS[8]:
+                return (*_route_front_w64_tactic(runner, core, rows), None)
+            return (_route_front_tactic(runner, core, rows), None, None)
         return (
             (_route_front_tactic if dp else _tep_route_front_tactic)(runner, core, rows),
             None,
@@ -10526,6 +10540,17 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
                 early=True,
             ):
                 st.early.add(rows)
+            if not dp and _route_front_compile(
+                rows,
+                core.hidden,
+                core.hidden,
+                core.local_experts,
+                int(tactic[0]),
+                st.fast2.get(rows, 0),
+                route_only=True,
+                early=rows in st.early,
+            ):
+                st.route_only.add(rows)
             n = sum(table_sizes(rows, core.topk, core.local_experts, int(tactic[0])))
             fill = (torch.arange(n, device=device) % rows).to(torch.int32)
             st.tactics[rows] = tactic
@@ -10557,6 +10582,7 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
                     table.pop(rows, None)
                 st.fast2.pop(rows, None)
                 st.early.discard(rows)
+                st.route_only.discard(rows)
                 continue
             if bad and (rows in st.fast2 or rows in st.early):
                 logger.warning(

@@ -214,7 +214,7 @@ def test_tep_finar_shared_modes_and_served_collective_free(monkeypatch):
 
     monkeypatch.setenv(sh_fused.SHARED_1LAUNCH_ENV, "1")
     assert M._tep_finar_shared_modes(core) == (False, True)
-    served_1l = M._tep_finar_shared_served(core, (1, 4, 8, 12, 16, 32))
+    served_1l = M._tep_finar_shared_served(core, (1, 4, 8, 12, 16, 20, 24, 28, 32))
     assert served_1l == M._TEP_FINAR_SHARED_PDL_ROWS
 
 

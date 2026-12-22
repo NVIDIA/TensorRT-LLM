@@ -63,7 +63,9 @@ except ImportError:  # older CuTe DSL
     from cutlass.utils import SmemAllocator as _SmemAllocator
 
 #: Largest row count one launch serves (m16n8k16 n=8 tile; tuned for M in 1..4).
-MAX_ROWS = 4
+MAX_ROWS = 8
+_EXCH_OFF = MAX_ROWS
+_WARP_RED_OFF = MAX_ROWS + MAX_ROWS * 16
 _PDL = bool(get_env_enable_pdl())
 #: Preserved scratch capacity constant for backward compatibility with ``make_scratch`` callers.
 MAX_SCRATCH_CTAS = 4096
@@ -811,7 +813,7 @@ class _Bf16LmHeadArgmaxKernel:
 
     def smem_bytes(self) -> int:
         in_bytes = -(-(self.m * self.smem_row_bytes) // 128) * 128
-        red_bytes = (self.warps * self.m + 72) * 8 + 128
+        red_bytes = (self.warps * self.m + _WARP_RED_OFF + 4) * 8 + 128
         return in_bytes + -(-red_bytes // 128) * 128 + 128
 
     @cute.jit
@@ -881,7 +883,7 @@ class _Bf16LmHeadArgmaxKernel:
                 sd = Int64(0)
                 if seed_ptr != Int64(0):
                     sd = _ld_global_u64(seed_ptr)
-                _st_shared_u64(sred_base + Int32((W * M + 68) * 8), sd)
+                _st_shared_u64(sred_base + Int32((W * M + _WARP_RED_OFF) * 8), sd)
             if tidx < M:
                 it = Float32(1.0)
                 if temp_ptr != Int64(0):
@@ -898,7 +900,7 @@ class _Bf16LmHeadArgmaxKernel:
         invt_e = Float32(0.0)
         invt_o = Float32(0.0)
         if const_expr(self.gumbel):
-            sd = _ld_shared_u64(sred_base + Int32((W * M + 68) * 8))
+            sd = _ld_shared_u64(sred_base + Int32((W * M + _WARP_RED_OFF) * 8))
             seed_lo, seed_hi = _split_i64(sd)
             if (2 * q) < M:
                 invt_e = _ld_shared_f32(sinvt_base + Int32((2 * q) * 4))
@@ -965,11 +967,11 @@ class _Bf16LmHeadArgmaxKernel:
                             c0 = _round_bf16_f32(c0)
                             c1 = _round_bf16_f32(c1)
                         p0, p1, p2, p3 = _philox4x32_10(
-                            g_lo, Int32(0), Int32(0), Int32(0), seed_lo, seed_hi
+                            g_lo, q >> Int32(1), Int32(0), Int32(0), seed_lo, seed_hi
                         )
                         u_even = p0
                         u_odd = p1
-                        if q != Int32(0):
+                        if (q & Int32(1)) != Int32(0):
                             u_even = p2
                             u_odd = p3
                         sc0 = c0
@@ -987,11 +989,11 @@ class _Bf16LmHeadArgmaxKernel:
                             c2 = _round_bf16_f32(c2)
                             c3 = _round_bf16_f32(c3)
                         p0, p1, p2, p3 = _philox4x32_10(
-                            g_hi, Int32(0), Int32(0), Int32(0), seed_lo, seed_hi
+                            g_hi, q >> Int32(1), Int32(0), Int32(0), seed_lo, seed_hi
                         )
                         u_even = p0
                         u_odd = p1
-                        if q != Int32(0):
+                        if (q & Int32(1)) != Int32(0):
                             u_even = p2
                             u_odd = p3
                         sc2 = c2
@@ -1026,16 +1028,16 @@ class _Bf16LmHeadArgmaxKernel:
         best_o = _warp_max_u64_stride4(best_o)
         if r == 0:
             if (2 * q) < M:
-                _st_shared_u64(sred_base + Int32((Int32(68) + warp * M + 2 * q) * 8), best_e)
+                _st_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + warp * M + 2 * q) * 8), best_e)
             if (2 * q + 1) < M:
-                _st_shared_u64(sred_base + Int32((Int32(68) + warp * M + 2 * q + 1) * 8), best_o)
+                _st_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + warp * M + 2 * q + 1) * 8), best_o)
         cute.arch.sync_threads()
 
         if tidx < M:
-            cta_b = _ld_shared_u64(sred_base + Int32((Int32(68) + tidx) * 8))
+            cta_b = _ld_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + tidx) * 8))
             for w_i in cutlass.range_constexpr(W - 1):
                 cta_b = _max_u64(
-                    cta_b, _ld_shared_u64(sred_base + Int32((Int32(68) + (w_i + 1) * M + tidx) * 8))
+                    cta_b, _ld_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + (w_i + 1) * M + tidx) * 8))
                 )
             _st_shared_u64(sred_base + Int32(tidx * 8), cta_b)
         cute.arch.sync_threads()
@@ -1098,11 +1100,11 @@ class _Bf16LmHeadArgmaxKernel:
             Int32, cute.make_layout(((M * SROW_BYTES) // 4,)), byte_alignment=128
         )
         sin_base = _smem_addr(s_in.iterator)
-        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + 72,)), byte_alignment=16)
+        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + _WARP_RED_OFF + 4,)), byte_alignment=16)
         sred_base = _smem_addr(s_red.iterator)
         s_flag = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
         sflag_base = _smem_addr(s_flag.iterator)
-        s_invt = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
+        s_invt = smem.allocate_tensor(Float32, cute.make_layout((MAX_ROWS,)), byte_alignment=16)
         sinvt_base = _smem_addr(s_invt.iterator)
 
         is_last = self._gemv_and_cta_reduce(
@@ -1218,11 +1220,11 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
             Int32, cute.make_layout(((M * SROW_BYTES) // 4,)), byte_alignment=128
         )
         sin_base = _smem_addr(s_in.iterator)
-        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + 72,)), byte_alignment=16)
+        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + _WARP_RED_OFF + 4,)), byte_alignment=16)
         sred_base = _smem_addr(s_red.iterator)
         s_flag = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
         sflag_base = _smem_addr(s_flag.iterator)
-        s_invt = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
+        s_invt = smem.allocate_tensor(Float32, cute.make_layout((MAX_ROWS,)), byte_alignment=16)
         sinvt_base = _smem_addr(s_invt.iterator)
 
         is_last = self._gemv_and_cta_reduce(
@@ -1290,7 +1292,7 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
                         glo = _ld_volatile_u64(recv_addr)
                         ghi = _ld_volatile_u64(recv_addr + Int64(8))
                         ready, rkey = _unpack_exchange_check(glo, ghi, epoch)
-                    _st_shared_u64(sred_base + Int32((Int32(4) + tidx) * 8), rkey)
+                    _st_shared_u64(sred_base + Int32((Int32(_EXCH_OFF) + tidx) * 8), rkey)
                 cute.arch.sync_threads()
                 if tidx < M:
                     gk = Int64(0)
@@ -1298,7 +1300,7 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
                     while rr < nranks:
                         gk = _max_u64(
                             gk,
-                            _ld_shared_u64(sred_base + Int32((Int32(4) + tidx * nranks + rr) * 8)),
+                            _ld_shared_u64(sred_base + Int32((Int32(_EXCH_OFF) + tidx * nranks + rr) * 8)),
                         )
                         rr = rr + Int32(1)
                     _st_global_u32(out_id_ptr + Int64(tidx * 4), _key_to_token(gk))

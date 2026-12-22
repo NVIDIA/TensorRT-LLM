@@ -79,11 +79,12 @@ def gdn_1launch_supported(
     head_v_dim: int = V,
     history_size: int = HIST,
     *,
-    max_n: int = 4,
+    max_n: int = 12,
 ) -> bool:
     """Whether single-launch fused GDN conv+replay+norm supports this verify geometry."""
+    eff_max_n = max_n if num_k_heads <= 4 else min(max_n, 4)
     return (
-        1 <= n <= max_n
+        1 <= n <= eff_max_n
         and 2 <= t <= 8
         and t % 2 == 0
         and head_k_dim == K
@@ -2693,7 +2694,7 @@ def precompile(
     t: int,
     h: int,
     hv: int,
-    max_requests: int = 4,
+    max_requests: int = 12,
     *,
     pdl: bool = True,
     separate_replay_slots: bool = True,

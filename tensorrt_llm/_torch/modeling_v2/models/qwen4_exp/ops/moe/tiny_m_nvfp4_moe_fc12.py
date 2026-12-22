@@ -96,7 +96,7 @@ TINY_M_MOE_FC1_ENV = "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC1"
 _PDL = bool(get_env_enable_pdl())
 
 #: Default maximum token rows handled by the tiny-M MoE path when enabled.
-DEFAULT_MAX_M = 16
+DEFAULT_MAX_M = 32
 
 TILE_M = 128
 TILE_N = 8
@@ -2870,7 +2870,11 @@ def select_tiny_m_fc2_plan(rows: int, local_experts: int) -> tuple[int, int]:
       - `E >= 128 and rows > 12` (multi-wave 480+ FC2 tiles): `(2, 4)` (overlaps wave-1 TMA
         with wave-0 MMA; +43.4 us Mode A, +54.9 us Mode B).
     """
-    if rows <= 4 or (local_experts <= 64 and rows <= 8) or (local_experts >= 128 and rows > 12):
+    if (
+        rows <= 4
+        or (local_experts <= 64 and (rows <= 8 or rows >= 24))
+        or (local_experts >= 128 and rows > 12)
+    ):
         return (2, 4)
     return (3, 3)
 
@@ -2899,7 +2903,7 @@ def tiny_m_nvfp4_moe_fc2(
     inter = 2 * half_i
     max_ctas = int(cta_batch.numel())
     if ctas_per_sm is None or num_stages is None:
-        r_hint = rows_hint if rows_hint is not None else max(1, min(16, max_ctas // 4))
+        r_hint = rows_hint if rows_hint is not None else max(1, min(32, max_ctas // 4))
         auto_csm, auto_st = select_tiny_m_fc2_plan(r_hint, e_local)
         ctas_per_sm = auto_csm if ctas_per_sm is None else ctas_per_sm
         num_stages = auto_st if num_stages is None else num_stages
@@ -3078,11 +3082,12 @@ def select_tiny_m_fc1_plan(rows: int, local_experts: int) -> tuple[int, int, int
         `TinyMTcgen05Fc2Kernel` without Cycle-0 contention: `7` for `rows <= 4`, `6` for
         `5 <= rows <= 8`, and `5` for `rows > 8`.
     """
-    _ = local_experts
     if rows <= 4:
         return (1, _FC1_MAX_STAGES, 7)
     if rows <= 8:
         return (1, _FC1_MAX_STAGES, 6)
+    if local_experts >= 128 and rows >= 16:
+        return (1, _FC1_MAX_STAGES, 0)
     return (1, _FC1_MAX_STAGES, 5)
 
 

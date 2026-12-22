@@ -70,6 +70,12 @@ def test_gdn_1launch_supported_geometries():
             assert fused.gdn_1launch_supported(n, 2, h, hv) is True
     assert fused.gdn_1launch_supported(0, 4, 2, 6) is False
     assert fused.gdn_1launch_supported(5, 4, 2, 6, max_n=4) is False
+    for h, hv in ((2, 6), (4, 12)):
+        for n in (6, 8, 12):
+            assert fused.gdn_1launch_supported(n, 4, h, hv) is True
+    assert fused.gdn_1launch_supported(13, 4, 4, 12) is False
+    for h, hv in ((8, 24), (16, 48)):
+        assert fused.gdn_1launch_supported(5, 4, h, hv) is False
     assert fused.gdn_1launch_supported(1, 3, 2, 6) is False
     assert fused.gdn_1launch_supported(1, 4, 3, 9) is False
     assert fused.gdn_1launch_supported(1, 4, 2, 6, history_size=8) is False
