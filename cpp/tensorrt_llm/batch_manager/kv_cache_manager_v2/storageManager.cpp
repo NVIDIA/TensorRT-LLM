@@ -4861,8 +4861,17 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
             auto const pg = getPoolGroupIndex(dstLevel, lc);
             for (CacheLevel src = dstLevel + 1; src < numCacheLevels(); ++src)
             {
-                auto const count = slotCountValueFromSize(pages.at(lc).at(src).size());
+                auto const& batch = pages.at(lc).at(src);
+                auto const count = slotCountValueFromSize(batch.size());
                 if (count > storage.numFreeSlots(pg, domain) - numSlotsToMigrate.at(pg))
+                {
+                    return 0;
+                }
+                // A restore may have to wait for the source write. Never do
+                // that on behalf of a speculative read under the API lock.
+                if (!batch.empty() && cacheTier(src) == CacheTier::DISK
+                    && std::any_of(
+                        batch.begin(), batch.end(), [](auto const& page) { return !page->readyEvent.queryComplete(); }))
                 {
                     return 0;
                 }
