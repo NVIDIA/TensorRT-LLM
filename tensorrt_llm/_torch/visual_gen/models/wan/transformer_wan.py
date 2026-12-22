@@ -1083,6 +1083,10 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 timestep_seq_len=ts_seq_len,
             )
         )
+        if ts_seq_len is None:
+            # Broadcast shared conditioning before selecting the token layout.
+            temb = temb.expand(B, -1)
+            temb_proj = temb_proj.expand(B, -1)
         # Reshape temb_proj based on whether timesteps were expanded
         if ts_seq_len is not None:
             # batch_size, seq_len, 6, hidden_size

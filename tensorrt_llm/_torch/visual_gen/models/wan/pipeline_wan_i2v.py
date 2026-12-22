@@ -609,10 +609,9 @@ class WanImageToVideoPipeline(BasePipeline):
             Both Wan 2.1 and Wan 2.2 14B use concatenation approach: [latents, condition].
             Difference: Wan 2.1 passes image_embeds, Wan 2.2 passes None.
             """
+            current_t = timestep if timestep.dim() == 0 else timestep[0]
             # Select model based on timestep (if two-stage denoising is enabled)
             if boundary_timestep is not None and self.transformer_2 is not None:
-                # Extract scalar timestep for comparison
-                current_t = timestep if timestep.dim() == 0 else timestep[0]
                 if current_t >= boundary_timestep:
                     current_model = self.transformer
                     model_name = "transformer"
@@ -638,7 +637,7 @@ class WanImageToVideoPipeline(BasePipeline):
                 condition_to_use = condition_data
 
             latent_model_input = torch.cat([latents_input, condition_to_use], dim=1).to(self.dtype)
-            timestep_input = timestep.expand(latents_input.shape[0])
+            timestep_input = current_t.reshape(1)
 
             # Forward pass with I2V conditioning
             # Wan 2.1: image_embeds is not None (CLIP embeddings)
