@@ -4016,21 +4016,26 @@ class TestMultimodalConfig:
         with pytest.raises(ValidationError):
             MultimodalConfig(vision_gpu_normalize=value)
 
-    @pytest.mark.parametrize("enabled", [False, True])
-    @pytest.mark.parametrize("encoder_only", [False, True])
-    def test_vision_gpu_normalize_reaches_input_processor(
-            self, enabled: bool, encoder_only: bool):
+    @staticmethod
+    def _input_processor_kwargs_from_build(*,
+                                           encoder_only: bool = False,
+                                           vision_gpu_normalize: bool = False,
+                                           mm_encoder_only: bool | None = None):
         from tensorrt_llm.llmapi.llm import BaseLLM
 
         cls = public_llmapi.MultimodalEncoder if encoder_only else TorchLLM
         llm = cls.__new__(cls)
         llm.shutdown = lambda: None
-        llm.args = SimpleNamespace(
-            multimodal_config=MultimodalConfig(vision_gpu_normalize=enabled),
+        args_kwargs = dict(
+            multimodal_config=MultimodalConfig(
+                vision_gpu_normalize=vision_gpu_normalize),
             trust_remote_code=True,
             enable_tokenization_cache=False,
             prompt_token_cache_config=None,
         )
+        if mm_encoder_only is not None:
+            args_kwargs["mm_encoder_only"] = mm_encoder_only
+        llm.args = SimpleNamespace(**args_kwargs)
         llm._hf_model_dir = "unused"
         for method in ("_try_load_tokenizer", "_try_load_hf_model_config",
                        "_capture_usage_startup",
@@ -4047,9 +4052,31 @@ class TestMultimodalConfig:
                  side_effect=ValueError("input processor boundary")) as factory:
             with pytest.raises(ValueError, match="input processor boundary"):
                 llm._build_model()
-        kwargs = factory.call_args.kwargs
+        return factory.call_args.kwargs
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    @pytest.mark.parametrize("encoder_only", [False, True])
+    def test_vision_gpu_normalize_reaches_input_processor(
+            self, enabled: bool, encoder_only: bool):
+        kwargs = self._input_processor_kwargs_from_build(
+            encoder_only=encoder_only,
+            vision_gpu_normalize=enabled,
+        )
         assert kwargs.get("vision_gpu_normalize", False) is enabled
         assert ("vision_gpu_normalize" in kwargs) is enabled
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        "mm_encoder_only",
+        [True, False],
+        ids=["torch_llm_mm_encoder_only", "torch_llm_full"],
+    )
+    def test_mm_encoder_only_reaches_input_processor(self,
+                                                     mm_encoder_only: bool):
+        kwargs = self._input_processor_kwargs_from_build(
+            mm_encoder_only=mm_encoder_only, )
+        assert kwargs.get("mm_encoder_only", False) is mm_encoder_only
+        assert ("mm_encoder_only" in kwargs) is mm_encoder_only
 
     @pytest.mark.parametrize(
         "parallel_args,error_match",
