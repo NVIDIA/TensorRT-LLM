@@ -324,13 +324,23 @@ def test_attention_dp_runs_every_gathered_row_through_the_experts_once(
     assert torch.equal(shared, _rows(tokens, rank, _SHARED))
 
 
-def test_attention_dp_join_reads_the_completed_shared_rows(monkeypatch):
+@pytest.mark.parametrize(
+    "layout, counts, decode",
+    [
+        (_DEP16, [9] * 16, True),
+        (_DEP8, [_BOUND // 8] * 8, False),
+        (_DEP8, [_BOUND // 2, _BOUND // 2 - 5] + [1] * 6, False),
+    ],
+    ids=["decode", "prefill-full-chunk", "prefill-one-above"],
+)
+def test_attention_dp_join_reads_the_completed_shared_rows(monkeypatch, layout, counts, decode):
     """A stream sees the producer's rows only after it waits for the producer."""
-    rank, tokens = 2, 9
+    rank = 2
+    tokens = counts[rank]
     _MoeStandIns(monkeypatch, rank)
-    core = _core(_DEP16, rank)
+    core = _core(layout, rank)
     core.post_load_weights()
-    target = core._decode
+    target = core._decode if decode else core._prefill
     x = _rows(tokens, rank)
     ready = torch.zeros_like(x)
     pending = torch.zeros_like(x)
@@ -346,7 +356,13 @@ def test_attention_dp_join_reads_the_completed_shared_rows(monkeypatch):
 
     monkeypatch.setattr(modeling, "ergo_relu2", activate)
     routed, result = target._moe_feed_forward(
-        target._layers[1], x, torch.zeros_like(x), target._next_norm[1], tokens, None, True
+        target._layers[1],
+        x,
+        torch.zeros_like(x),
+        target._next_norm[1],
+        tokens,
+        core._dp_sizes(_counts(counts), tokens),
+        decode,
     )
     assert torch.equal(routed, _rows(tokens, rank, _ROUTED))
     assert torch.equal(result, _rows(tokens, rank, _SHARED))
