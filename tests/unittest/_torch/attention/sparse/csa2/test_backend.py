@@ -3009,14 +3009,10 @@ def test_fixed_plan_ignores_dirty_workspace_padding(monkeypatch):
         return tensor
 
     monkeypatch.setattr(torch, "empty", dirty_workspace)
-    CSA2FlashInfer.release_shared_workspaces()
-    try:
-        attn = CSA2FlashInfer()
-        result = attn(q, kv, valid, sink, 512**-0.5)
-        torch.cuda.synchronize()
-        torch.testing.assert_close(result, torch.zeros_like(q), atol=0, rtol=0)
-    finally:
-        CSA2FlashInfer.release_shared_workspaces()
+    attn = CSA2FlashInfer()
+    result = attn(q, kv, valid, sink, 512**-0.5)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(result, torch.zeros_like(q), atol=0, rtol=0)
 
 
 @skip_pre_blackwell
@@ -4166,73 +4162,42 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
         return helper.forward_generation(query, metadata, args)
 
     key = lambda n: (n, heads, width, torch.device("cpu"), 512**-0.5)  # noqa: E731
-    CSA2FlashInfer.release_shared_workspaces()
-    try:
+    phase(3, contexts=1)
+    capturing[0] = True
+    phase(3, contexts=1, graph_reserved=True)  # captured: must survive later eviction
+    capturing[0] = False
+    captured = helper._paged_plans[key(3)]
+    phase(1, contexts=0, graph_reserved=True)  # graph generation plan is protected as well
+    generation = helper._paged_plans[key(1)]
+    # Alternating two eager query counts reuse both plans without rebuilding.
+    for n in (6, 7, 6, 7, 6, 7):
+        phase(n, contexts=0)
+    assert set(helper._paged_plans) == {key(3), key(1), key(6), key(7)}
+    # A third eager shape overflows the unprotected bound and clears stale eager entries.
+    phase(2, contexts=1)
+    assert set(helper._paged_plans) == {key(3), key(1), key(2)}
+    phase(4, contexts=1)
+    assert set(helper._paged_plans) == {key(3), key(1), key(2), key(4)}
+    phase(5, contexts=1)
+    assert set(helper._paged_plans) == {key(3), key(1), key(5)}
+    # Hits on protected plans must not scan or evict cached plans.
+    evict_calls = []
+    orig_evict = helper._evict_unprotected_plans
+    monkeypatch.setattr(
+        helper,
+        "_evict_unprotected_plans",
+        lambda *a, **kw: (evict_calls.append(a), orig_evict(*a, **kw))[1],
+    )
+    for _ in range(3):
+        phase(1, contexts=0)
         phase(3, contexts=1)
-        capturing[0] = True
-        phase(3, contexts=1, graph_reserved=True)  # captured: must survive later eviction
-        capturing[0] = False
-        captured = helper._paged_plans[key(3)]
-        phase(1, contexts=0, graph_reserved=True)  # graph generation plan is protected as well
-        generation = helper._paged_plans[key(1)]
-        # Pure eager generation steps must also evict previous unprotected plans.
-        for n in (6, 7):
-            phase(n, contexts=0)
-            assert set(helper._paged_plans) == {key(3), key(1), key(n)}
-        for n in (2, 4, 5):
-            phase(n, contexts=1)
-            assert set(helper._paged_plans) == {key(3), key(1), key(n)}
-        assert helper._paged_plans[key(3)] is captured
-        assert helper._paged_plans[key(1)] is generation
-        assert plans == [3, 1, 6, 7, 2, 4, 5]
-
-        # Multiple CSA2FlashInfer layer instances on the same stream share one workspace tensor.
-        second_helper = CSA2FlashInfer()
-        second_helper.attention = helper.attention
-        selection[0] = torch.arange(2 * width, dtype=torch.int32).reshape(2, width) % 7
-        second_helper.forward_generation(
-            torch.zeros(2, heads * 512, dtype=torch.bfloat16),
-            SimpleNamespace(num_contexts=0, shared_plan=True, _csa2_graph_reserved=False),
-            AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only),
-        )
-        assert second_helper._workspaces is helper._workspaces
-        assert len(CSA2FlashInfer._shared_workspaces) == 1
-        assert len(seen_workspaces) >= 2
-        assert all(ws is seen_workspaces[0] for ws in seen_workspaces)
-        # Distinct execution streams on the same CUDA device stay isolated.
-        stream_id = [101]
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(
-            torch.cuda,
-            "current_stream",
-            lambda _dev=None: SimpleNamespace(cuda_stream=stream_id[0]),
-        )
-        ws_cpu = CSA2FlashInfer._get_workspace(torch.device("cpu"))
-        assert ws_cpu is seen_workspaces[0]
-        assert CSA2FlashInfer._workspace_key(torch.device("cuda", 0)) == (
-            torch.device("cuda", 0),
-            101,
-        )
-        orig_empty = torch.empty
-        monkeypatch.setattr(
-            torch,
-            "empty",
-            lambda *args, device=None, **kwargs: orig_empty(*args, device="cpu", **kwargs),
-        )
-        ws_stream1 = CSA2FlashInfer._get_workspace(torch.device("cuda", 0))
-        stream_id[0] = 202
-        assert CSA2FlashInfer._workspace_key(torch.device("cuda", 0)) == (
-            torch.device("cuda", 0),
-            202,
-        )
-        ws_stream2 = CSA2FlashInfer._get_workspace(torch.device("cuda", 0))
-        assert ws_stream1 is not ws_stream2
-        assert len(CSA2FlashInfer._shared_workspaces) == 3
-        CSA2FlashInfer.release_shared_workspaces(device_index=0)
-        assert list(CSA2FlashInfer._shared_workspaces) == [(torch.device("cpu"), 0)]
-    finally:
-        CSA2FlashInfer.release_shared_workspaces()
-        assert len(CSA2FlashInfer._shared_workspaces) == 0
+    assert evict_calls == []
+    assert helper._paged_plans[key(3)] is captured
+    assert helper._paged_plans[key(1)] is generation
+    assert plans == [3, 1, 6, 7, 2, 4, 5]
+    assert seen_workspaces and all(
+        ws.nbytes == CSA2FlashInfer._FLOAT_WORKSPACE_PLACEHOLDER_BYTES for ws in seen_workspaces
+    )
 
 
 @skip_pre_blackwell

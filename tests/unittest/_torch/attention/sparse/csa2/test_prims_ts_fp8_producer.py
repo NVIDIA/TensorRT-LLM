@@ -2101,7 +2101,7 @@ def test_prims_ts_compaction_claims_dedup_owners(
 def test_prims_ts_selection_bank_storage_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
     """The selection bank is sized once for its largest planned tile and never moves under it.
 
-    An eager-only replacement drops the old storage instead of pinning it; a storage
+    An eager-only replacement drops the old storage instead of pinning it. A storage
     referenced during CUDA Graph capture is retired on growth and freed by
     ``clear_retired_main_arenas`` once graphs are cleared.
     """

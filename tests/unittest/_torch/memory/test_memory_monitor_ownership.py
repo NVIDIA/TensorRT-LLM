@@ -650,7 +650,6 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     from tensorrt_llm._torch.attention.backends.fmha import gqa_kv_replica_fused as gqa_rep_mod
     from tensorrt_llm._torch.attention.backends.fmha import gqa_split_kv_decode as gqa_split_mod
     from tensorrt_llm._torch.attention.backends.sparse import mixed_precision_high_rows as mp_mod
-    from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend_mod
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core as qsa_mod
 
@@ -705,12 +704,6 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     )
     monkeypatch.setattr(
         mp_mod, "_overlay_claims", {0: (_fake_cuda(mp_overlay_addr, nbytes=size), 1)}
-    )
-    csa2_fi_addr = 0x2F600000
-    monkeypatch.setattr(
-        csa2_backend_mod.CSA2FlashInfer,
-        "_shared_workspaces",
-        {(torch.device("cuda", 0), 0): _fake_cuda(csa2_fi_addr, nbytes=size)},
     )
     bs_wrapper = SimpleNamespace(
         plan_state=SimpleNamespace(
@@ -788,7 +781,6 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (fmha_sp_empty_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_sp_prefix_q_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fmha_sp_tail_split_addr, ATTENTION_WORKSPACE) in backend_claims
-    assert (csa2_fi_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (beam_ws_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (other_beam_ws_addr, ATTENTION_WORKSPACE) not in backend_claims
     assert (gqa_split_addr, ATTENTION_WORKSPACE) in backend_claims
