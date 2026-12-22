@@ -3756,7 +3756,7 @@ def test_attached_frontend_local_death_keeps_request_sender_open_for_deferred_ab
     import pickle
     import queue
     import time
-    from typing import Callable, List, Optional, Tuple, Union
+    from typing import Any, Callable, List, Optional, Tuple, Union
 
     _, front_cls, cancel_cls = _extract_proxy_abort_classes()
     proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
@@ -3764,7 +3764,7 @@ def test_attached_frontend_local_death_keeps_request_sender_open_for_deferred_ab
     class _RawServeEngineFrame:
         pass
 
-    sender_ns = {
+    sender_ns: dict[str, Any] = {
         "Callable": Callable,
         "IpcQueue": object,
         "List": List,
