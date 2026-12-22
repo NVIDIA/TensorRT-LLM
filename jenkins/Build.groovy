@@ -765,7 +765,7 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     }
 
     // install python package
-    trtllm_utils.llmExecStepWithRetry(pipeline, script: "${shellHeader}cd ${LLM_ROOT} && pip3 install ${pipArgs} -r requirements-dev.txt -r ${env.TRTLLM_PIP_INDEX_FILE}")
+    trtllm_utils.llmExecStepWithRetry(pipeline, script: "${shellHeader}cd ${LLM_ROOT} && pip3 install ${pipArgs} -r requirements-dev.txt -r jenkins/requirements-index.txt")
 
     int buildJobs = (buildFlags[BUILD_JOBS_FOR_CONFIG] ?: BUILD_JOBS) as int
     def cppTestArgs = buildFlags[CPP_TEST_BUNDLE] ? "--extra-cmake-vars TRTLLM_BUILD_CPP_TEST_BUNDLE=ON --extra-make-targets google-tests" : ""
