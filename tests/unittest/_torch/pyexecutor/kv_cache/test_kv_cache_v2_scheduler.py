@@ -905,13 +905,18 @@ def test_generation_prefix_preserves_kv_blocked_decode(monkeypatch, blocked: int
     assert ids(output.generation_requests) == [rid for rid in range(3) if rid != blocked]
     assert output.kv_blocked_ids == {blocked}
     manager.prepare_disagg_gen_init.assert_not_called()
-    assert scheduler._defer_new_gen_init
+
+    # A new transfer at the head must not get ahead of the blocked decode.
+    output = scheduler.schedule_request([init, decodes[blocked]], set())
+    assert output.kv_blocked_ids == {blocked}
+    manager.prepare_disagg_gen_init.assert_not_called()
 
     manager.try_allocate_generation.side_effect = lambda req: True
-    output = scheduler.schedule_request([decodes[blocked], init], set())
+    output = scheduler.schedule_request([init, decodes[blocked]], set())
     assert ids(output.generation_requests) == [blocked]
     assert ids(output.fitting_disagg_gen_init_requests) == [3]
-    assert not output.kv_blocked_ids and not scheduler._defer_new_gen_init
+    assert not output.kv_blocked_ids
+    manager.prepare_disagg_gen_init.assert_called_once_with(init)
 
 
 @pytest.mark.parametrize("refused", [0, 2], ids=["head", "native"])
