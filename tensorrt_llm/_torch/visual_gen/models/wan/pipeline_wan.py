@@ -605,6 +605,7 @@ class WanPipeline(BasePipeline):
         i2v_condition = None
         i2v_first_frame_mask = None
         if is_i2v:
+            self.validate_parallel_vae_resolution(height, width)
             latents, i2v_condition, i2v_first_frame_mask = self._prepare_latents_wan22_5B_i2v(
                 batch_size, image, height, width, num_frames, generator
             )
@@ -612,6 +613,7 @@ class WanPipeline(BasePipeline):
             latents = fixed_latent.to(device=self.device, dtype=self.dtype)
         else:
             latents = self._prepare_latents(batch_size, height, width, num_frames, generator)
+        self.validate_parallel_vae_resolution(latents.shape[-2], latents.shape[-1], latent=True)
         logger.debug(f"Latents shape: {latents.shape}")
 
         self.scheduler.set_timesteps(num_inference_steps, device=self.device)
