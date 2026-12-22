@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -715,6 +716,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             extra_state_bytes_per_rank=cls._extra_state_bytes_per_rank(
                 model_config, mapping, **kwargs
             ),
+            states_bytes_per_layer=lambda params: cls._states_bytes_per_layer(
+                params, mapping, kv_cache_config=kv_cache_config
+            ),
             include_explicit_snapshots=True,
             cap_partial_attention_snapshots=True,
             attention_slope_override=attention_slope_override,
@@ -729,7 +733,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             kv_cache_config=kv_cache_config,
             **kwargs,
         )
-        return slope, intercept + attention_intercept + fixed_region_bytes
+        reserved_bytes = cls._estimate_reserved_device_bytes(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            **kwargs,
+        )
+        return slope, intercept + attention_intercept + fixed_region_bytes + reserved_bytes
 
     @classmethod
     def _estimate_attention_cache_cost(
@@ -768,6 +779,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return 0
 
     @classmethod
+    def _states_bytes_per_layer(
+        cls,
+        params: RecurrentStateSpec | MambaKVCacheParams,
+        mapping: Mapping,
+        *,
+        kv_cache_config: KvCacheConfig,
+    ) -> int | None:
+        """Override one recurrent layer's base storage size, or use the model declaration."""
+        return None
+
+    @classmethod
     def _estimate_fixed_region_bytes(
         cls,
         model_config,
@@ -783,6 +805,19 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         bytes those regions will take; the cost estimate adds them to its fixed
         cost as they are, like the quota does.
         """
+        return 0
+
+    @classmethod
+    def _estimate_reserved_device_bytes(
+        cls,
+        model_config,
+        mapping: Mapping,
+        *,
+        max_batch_size: int,
+        kv_cache_config: KvCacheConfig,
+        **kwargs,
+    ) -> int:
+        """Estimated ``_get_reserved_device_bytes()`` of a manager not yet built."""
         return 0
 
     def _recurrent_role_geometry(self) -> tuple[tuple[int, ...], int]:

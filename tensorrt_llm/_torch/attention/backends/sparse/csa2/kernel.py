@@ -5725,7 +5725,8 @@ def _cache_kernels():
         Each CTA decodes ``rows_per_cta`` destination rows of one query. CTA ``(q, 0)``
         also publishes the query's ``lengths`` entry (``max(counts[q], 1)``) and native
         ``indices``; CTA ``(0, 0)`` resets the scheduler counter and derives the
-        FP8 BMM scales. Each warp stages ``rows_per_cta // 4`` rows and issues all
+        FP8 BMM scales. Dynamic gen_fmha uses this reset on each replay.
+        Each warp stages ``rows_per_cta // 4`` rows and issues all
         their loads before converting any; each lane reads its sixteen channels with
         one payload and one scale load. With ``dedup``, rows
         whose ``refs`` entry names an anchor row are not staged and their indices
@@ -6703,6 +6704,7 @@ def _cache_kernels():
         scale; every launch records its scale in ``main_scales[1 - parity]``. CTA 0 also
         resets the scheduler counter and derives the FP8 BMM scales from the staging
         scales, which are final by the time this launch runs.
+        Dynamic attention can reuse this reset on each replay.
         """
 
         THREADS = 256

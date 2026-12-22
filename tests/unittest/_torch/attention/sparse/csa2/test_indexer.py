@@ -1194,7 +1194,7 @@ def test_packed_prefill_logits_schedule_matches_grid_stride(monkeypatch):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def _single_request_state(heads=8, two_owners=False):
+def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
     layout = (
         CSA2Layout((2, 1), (0, 1), (0, 1), index_topk=32)
         if two_owners
@@ -1210,7 +1210,7 @@ def _single_request_state(heads=8, two_owners=False):
             1: _index_pages_from_rows(pack_rows(-keys, "index")),
         }
         manager.get_index_pages = lambda layer: manager.owner_buffers[layout.layer(layer).kv_source]
-    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=1)
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=max_num_tokens)
     metadata.kv_cache_manager = manager
     metadata.mapping = Mapping()
     metadata.csa2_kv_sources = {i: i for i in layout.kv_source_layer_ids}
@@ -1725,7 +1725,9 @@ def test_live_acceptance_graph_refreshes_native_paged_indexer(monkeypatch, query
     )
     from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 
-    layout, manager, metadata, state = _single_request_state(32, two_owners=True)
+    layout, manager, metadata, state = _single_request_state(
+        32, two_owners=True, max_num_tokens=query_width
+    )
     manager.max_total_draft_tokens = query_width - 1
     metadata.is_cuda_graph = True
     metadata._num_tokens = query_width
