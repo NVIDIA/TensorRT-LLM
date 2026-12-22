@@ -1746,6 +1746,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         sh "nvidia-smi && nvidia-smi -q && nvidia-smi topo -m"
                         // Use single quotes to avoid Jenkins variable expansion
                         sh 'echo "CUDA_VISIBLE_DEVICES: $CUDA_VISIBLE_DEVICES"'
+                        sh 'echo "NVIDIA_VISIBLE_DEVICES: $NVIDIA_VISIBLE_DEVICES"'
                         sh 'echo "NV_GPU: $NV_GPU"'
 
                         // Dynamically set GPU arguments based on environment variables
@@ -1754,6 +1755,11 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         dockerArgs = sh(script: """
                             if [ -n "\$NV_GPU" ]; then
                                 echo "--gpus '\\"device=\$NV_GPU\\"'"
+                            elif [ -n "\$NVIDIA_VISIBLE_DEVICES" ] &&
+                                [ "\$NVIDIA_VISIBLE_DEVICES" != "all" ] &&
+                                [ "\$NVIDIA_VISIBLE_DEVICES" != "none" ] &&
+                                [ "\$NVIDIA_VISIBLE_DEVICES" != "void" ]; then
+                                echo "--gpus '\\"device=\$NVIDIA_VISIBLE_DEVICES\\"'"
                             elif [ -n "\$CUDA_VISIBLE_DEVICES" ]; then
                                 echo "--gpus '\\"device=\$CUDA_VISIBLE_DEVICES\\"'"
                             else
