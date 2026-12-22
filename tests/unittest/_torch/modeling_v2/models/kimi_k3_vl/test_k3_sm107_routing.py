@@ -496,6 +496,18 @@ def test_ull_declines_the_implicit_moe_split() -> None:
             _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "context"}),
             "disaggregated generation server",
         ),
+        (
+            _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "CONTEXT"}),
+            "disaggregated generation server",
+        ),
+        (
+            _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "ctx0"}),
+            "disaggregated generation server",
+        ),
+        (
+            _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "coordinator"}),
+            "disaggregated generation server",
+        ),
         (_ull_args(disable_overlap_scheduler=True), "disable_overlap_scheduler=False"),
         (_ull_args(cuda_graph_config=None), "cuda_graph_config"),
         (_ull_args(guided_decoding_backend="xgrammar"), "guided_decoding_backend"),
@@ -528,6 +540,14 @@ def test_ull_declines_other_generation_steps(llm_args, match):
 def test_ull_accepts_a_transceiver_when_the_launcher_does_not_forward_the_role(monkeypatch):
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     args = _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"})
+    assert _route_name(_model_config(_helix16_moetp16()), args).endswith("__helix16_moetp16ep1")
+
+
+@pytest.mark.parametrize("role", ["generation", "GENERATION", "gen0"])
+def test_ull_accepts_normalized_generation_roles(role: str):
+    args = _ull_args(
+        env_overrides={"TRTLLM_DISAGG_ROLE": role, "TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"}
+    )
     assert _route_name(_model_config(_helix16_moetp16()), args).endswith("__helix16_moetp16ep1")
 
 

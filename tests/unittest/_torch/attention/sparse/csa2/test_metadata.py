@@ -1416,6 +1416,65 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     assert len(calls) == len(widths)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "raw_role,expects_decode_pool",
+    [
+        ("context", False),
+        ("CONTEXT", False),
+        ("ctx0", False),
+        ("generation", True),
+        ("gen0", True),
+        (None, True),
+    ],
+)
+def test_runtime_workspace_normalizes_context_disagg_role(
+    monkeypatch: pytest.MonkeyPatch, raw_role: str | None, expects_decode_pool: bool
+) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "")
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    if raw_role is not None:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_role)
+    monkeypatch.setattr(backend, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(backend, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=148, major=10, minor=0),
+    )
+    layout = CSA2Layout((0, 1), (1,), (1,))
+    config_layout = vars(layout).copy()
+    config_layout["sliding_window"] = config_layout.pop("window_size")
+    config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(**config_layout, num_attention_heads=128),
+        sparse_attention_config=SimpleNamespace(use_fp8_staging=True),
+        spec_config=None,
+        extra_attrs={"kv_cache_dtype": "auto"},
+    )
+    mapping = SimpleNamespace(enable_attention_dp=False, tp_size=2)
+    kwargs = dict(max_batch_size=2, max_num_tokens=8, max_seq_len=512, enable_cuda_graph=False)
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    context_bytes = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+        config, mapping, **kwargs
+    )
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    generation_bytes = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+        config, mapping, **kwargs
+    )
+    assert generation_bytes > context_bytes
+
+    if raw_role is None:
+        monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_role)
+    actual = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
+    assert actual == (generation_bytes if expects_decode_pool else context_bytes)
+
+
 @pytest.fixture
 def replay_metadata(monkeypatch):
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")

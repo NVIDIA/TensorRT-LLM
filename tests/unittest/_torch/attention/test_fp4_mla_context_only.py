@@ -84,6 +84,27 @@ def test_layout_and_estimate_follow_worker_role(monkeypatch, role, is_disagg, fu
     assert intercept == 2 * 16 * 576 * 2
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "role,expected",
+    [
+        ("CONTEXT", True),
+        ("ctx0", True),
+        ("GENERATION", False),
+        ("gen0", False),
+        ("coordinator", False),
+        (None, False),
+    ],
+)
+def test_fp4_mla_context_only_normalizes_role(monkeypatch, role, expected):
+    monkeypatch.setenv(DISAGG_ROLE_ENV, "")
+    monkeypatch.delenv(DISAGG_ROLE_ENV, raising=False)
+    if role is not None:
+        monkeypatch.setenv(DISAGG_ROLE_ENV, role)
+    assert is_fp4_mla_context_only_cache(True) is expected
+    assert is_fp4_mla_context_only_cache(False) is False
+
+
 @pytest.mark.parametrize("reported", [False, True])
 def test_context_only_kv_cache_predicate(reported: bool) -> None:
     assert is_context_only_kv_cache(SimpleNamespace(is_context_only_cache=reported)) is reported

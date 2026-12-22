@@ -2086,7 +2086,10 @@ def _make_policy_case() -> tuple[DeepseekV41Model, SimpleNamespace]:
     "role,allowed",
     [
         ("generation", True),
+        ("GEN0", True),
         ("context", True),
+        ("CONTEXT", True),
+        ("ctx0", True),
         (None, False),
         ("unknown", False),
     ],
@@ -2793,9 +2796,12 @@ def test_context_decoder_skipping_requires_bounded_replay(
     "role,remote,bounded,expected",
     [
         ("context", "1", "1", True),
+        ("CONTEXT", "1", "1", True),
+        ("ctx0", "1", "1", True),
         ("context", "0", "1", False),
         ("context", "1", "0", False),
         ("generation", "1", "1", False),
+        ("gen0", "1", "1", False),
         (None, "1", "1", False),
     ],
 )
