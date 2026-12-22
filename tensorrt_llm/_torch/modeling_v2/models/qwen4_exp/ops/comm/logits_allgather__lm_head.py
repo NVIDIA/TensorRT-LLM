@@ -117,6 +117,19 @@ def _ld_acquire_sys_b64(ptr, mask):
 
 
 @triton.jit
+def _trap():
+    """Unconditional PTX trap (independent of Triton debug mode)."""
+    tl.inline_asm_elementwise(
+        "trap; mov.u32 $0, 0;",
+        "=r",
+        [],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
 def _store_widened(dst, f, e, elems, src_rank, shard_cols, row_cols, mk):
     """Shard element `f` (bf16 bits `e`, zero-extended) of rank `src_rank` to its fp32 column."""
     m = mk & (f < elems)
@@ -197,7 +210,8 @@ def _logits_allgather_kernel(
                     v = _ld_acquire_sys_b64(slot_ptr, mk)
                     pending = tl.sum(((((v >> 48) & 0xFFFF) != tag) & mk).to(tl.int32), axis=0)
                     polls += 1
-                tl.device_assert(pending == 0, "logits_allgather peer poll timeout")
+                if pending != 0:
+                    _trap()
                 tl.store(slot_ptr, tl.zeros([BLOCK], dtype=tl.int64), mask=mk)
                 f0 = 3 * k
                 _store_widened(dst, f0, v & 0xFFFF, elems, q, shard_cols, row_cols, mk)

@@ -671,6 +671,10 @@ def _cells():
             why="Qwen4 tp4 MTP-3 verify, 4 requests x 4 rows (2048 -> 3088, conv 2048)",
             spec=dict(requests=4, p=4, geom=(2048, 3088, 2048)),
         ),
+        Cell(
+            why="Qwen4 tp1 MTP-3 verify, 1 request x 4 rows (8192 -> 12352, conv 8192)",
+            spec=dict(requests=1, p=4, geom=(8192, 12352, 2048)),
+        ),
     )
 
 

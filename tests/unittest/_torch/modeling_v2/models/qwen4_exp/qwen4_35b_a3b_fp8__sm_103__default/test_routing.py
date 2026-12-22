@@ -207,8 +207,9 @@ def test_set_guided_decoder_forwards_to_spec_worker():
     assert seen == [sentinel]
 
 
-def test_nvfp4_rowtile_scratch_cap_and_balanced_groups():
-    """3 GiB NVFP4 row-tile scratch cap vs 1 GiB FP8 cap, and balanced >3 GiB request groups."""
+def test_nvfp4_rowtile_scratch_cap_and_balanced_groups(monkeypatch):
+    """3 GiB NVFP4 row-tile scratch cap (bounded by free CUDA HBM) vs 1 GiB FP8 cap, and balanced
+    >3 GiB request groups."""
     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default import (  # noqa: E501
         modeling as M,
     )
@@ -238,3 +239,19 @@ def test_nvfp4_rowtile_scratch_cap_and_balanced_groups():
     groups = M._rowtile_scratch_groups(md, page_bytes, M._NVFP4_ROWTILE_MAX_SCRATCH)
     assert groups == ((0, 4096, 30000), (4096, 8192, 30000))
     assert M._rowtile_takes(nv, 512, 30000, grouped=True) is True
+
+    gib = 1 << 30
+    cuda = torch.device("cuda:0")
+    fixed = M._NVFP4_ROWTILE_MAX_SCRATCH
+    mem = {}
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (mem["free"], 0))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: mem["reserved"])
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: mem["allocated"])
+    assert M._nvfp4_rowtile_scratch_cap(None) == fixed
+    assert M._nvfp4_rowtile_scratch_cap(torch.device("cpu")) == fixed
+    mem.update(free=100 * gib, reserved=0, allocated=0)
+    assert M._nvfp4_rowtile_scratch_cap(cuda) == fixed
+    mem.update(free=2 * gib, reserved=0, allocated=0)
+    assert M._nvfp4_rowtile_scratch_cap(cuda) == gib
+    mem.update(free=2 * gib, reserved=2 * gib, allocated=1 * gib)
+    assert M._nvfp4_rowtile_scratch_cap(cuda) == (3 * gib) // 2

@@ -307,36 +307,41 @@ def self_check(
         geometry = next(g for g in GEOMETRIES.values() if g.hidden == lam.hidden)
     dist = Distributed.get(mapping)
     dev = torch.device("cuda", torch.cuda.current_device())
-    prep_err, blocks, sh_gu, sh_gl, sh_dn = None, None, None, None, None
+    prep_err, blocks, sh_gu, sh_gl, sh_dn, steps = None, None, None, None, None, None
     try:
         blocks, sh_gu, sh_gl, sh_dn = check_lamport_blocks(geometry, lam.rank, seed, dev)
+        steps = [
+            (
+                cycle,
+                rows,
+                check_lamport_step(rows, geometry, seed + 100 * cycle + rows, dev),
+            )
+            for cycle in range(2)
+            for rows in range(1, lam.max_rows + 1)
+        ]
         torch.cuda.synchronize(dev)
     except Exception as exc:  # noqa: BLE001 - coordinate allocation failure before collective launch
         prep_err = f"{type(exc).__name__}: {exc}"
     prep_errs = dist.tp_allgather(prep_err)
     bad_prep = [(r, e) for r, e in enumerate(prep_errs) if e is not None]
     if bad_prep:
-        del blocks, sh_gu, sh_gl, sh_dn
+        del blocks, sh_gu, sh_gl, sh_dn, steps
         raise RuntimeError(f"moe_tpb_decode lamport self-check prep failed: {bad_prep}")
     vs_stock, vs_reference, ref_points = [], [], []
     probe = {(False, 1), (False, 4), (False, MAX_ROWS), (True, 4), (True, MAX_ROWS)}
-    for cycle in range(2):
-        for rows in range(1, lam.max_rows + 1):
-            logits, xq, xsf, sh_x = check_lamport_step(
-                rows, geometry, seed + 100 * cycle + rows, dev
-            )
-            modes = (False, True) if rows >= 3 else (False,)
-            for fold in modes:
-                shared = SharedBlocks(sh_x, sh_gu, sh_gl, sh_dn) if fold else None
-                got = moe_tpb_decode(logits, xq, xsf, blocks, shared, lam)
-                want = stock(logits, xq, xsf, blocks, shared)
-                vs_stock.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
-                if cycle == 0 and (fold, rows) in probe:
-                    part = moe_tpb_decode(logits, xq, xsf, blocks, shared)
-                    parts = [p.to(dev) for p in dist.tp_allgather(part.cpu())]
-                    ref = lamport_reference(parts)
-                    vs_reference.append(int((got.view(torch.int16) != ref.view(torch.int16)).sum()))
-                    ref_points.append((fold, rows))
+    for cycle, rows, (logits, xq, xsf, sh_x) in steps:
+        modes = (False, True) if rows >= 3 else (False,)
+        for fold in modes:
+            shared = SharedBlocks(sh_x, sh_gu, sh_gl, sh_dn) if fold else None
+            got = moe_tpb_decode(logits, xq, xsf, blocks, shared, lam)
+            want = stock(logits, xq, xsf, blocks, shared)
+            vs_stock.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
+            if cycle == 0 and (fold, rows) in probe:
+                part = moe_tpb_decode(logits, xq, xsf, blocks, shared)
+                parts = [p.to(dev) for p in dist.tp_allgather(part.cpu())]
+                ref = lamport_reference(parts)
+                vs_reference.append(int((got.view(torch.int16) != ref.view(torch.int16)).sum()))
+                ref_points.append((fold, rows))
     torch.cuda.synchronize(dev)
     return {"stock": vs_stock, "reference": vs_reference, "reference_rows": ref_points}
 
