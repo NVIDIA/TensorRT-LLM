@@ -31,7 +31,6 @@ import com.nvidia.bloom.FailureEvidenceCollector
 import com.nvidia.bloom.SshAuthMethod
 import org.jenkinsci.plugins.workflow.cps.CpsThread
 import org.jenkinsci.plugins.workflow.steps.FlowInterruptedException
-import org.jenkinsci.plugins.workflow.steps.TimeoutStepExecution.ExceededTimeout
 import org.jsoup.Jsoup
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils as jUtils
 import trtllm.FailureClassifier
@@ -8062,25 +8061,9 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
-            int timeoutMinutes = 30
-            boolean nestedInterruption = false
-            try {
-                timeout(time: timeoutMinutes, unit: 'MINUTES') {
-                    try {
-                        sh "rm -rf **/*.xml *.tar.gz"
-                        runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
-                    } catch (FlowInterruptedException e) {
-                        // A nested timeout has already cleared actualInterruption. The Docs timeout clears it on exit.
-                        nestedInterruption = !e.isActualInterruption()
-                        throw e
-                    }
-                }
-            } catch (FlowInterruptedException e) {
-                if (nestedInterruption || e.isActualInterruption() ||
-                    e.causes.size() != 1 || !(e.causes[0] instanceof ExceededTimeout)) {
-                    throw e
-                }
-                error("Documentation build timed out after ${timeoutMinutes} minutes")
+            timeout(time: 30, unit: 'MINUTES') {
+                sh "rm -rf **/*.xml *.tar.gz"
+                runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
             }
         }],
     ]
