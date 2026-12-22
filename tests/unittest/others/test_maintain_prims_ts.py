@@ -17,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import Mock
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 import pytest
 
@@ -391,13 +391,20 @@ class World(m.GitHub):
                     self.get(f"repos/{_CONSUMER}/pulls/17"),
                     *copy.deepcopy(list(self.prs.values())),
                 ]
-            return copy.deepcopy(list(self.prs.values()))
+            filters = dict(parse_qsl(route.split("?", 1)[1]))
+            return [
+                copy.deepcopy(pr)
+                for pr in self.prs.values()
+                if pr["head"]["label"] == filters["head"]
+                and ("base" not in filters or filters["base"] == pr["base"]["ref"])
+                and filters.get("state", "open") in ("all", pr["state"])
+            ]
         if route.startswith("pulls/") and "/files?" in route:
             return [{"filename": self.lock}]
         if route == "pulls" and method == "POST":
             if self.fail_create:
                 raise RuntimeError("simulated PR creation failure")
-            branch = payload["head"].split(":")[1]
+            owner, branch = payload["head"].split(":", 1)
             head = _git(self.fork, "rev-parse", f"refs/heads/{branch}")
             self.prs[99] = dict(
                 number=99,
@@ -405,7 +412,12 @@ class World(m.GitHub):
                 state="open",
                 merged=False,
                 user={"login": "maintainer"},
-                head={"sha": head},
+                head={
+                    "sha": head,
+                    "ref": branch,
+                    "label": payload["head"],
+                    "repo": {"full_name": f"{owner}/{payload['head_repo']}"},
+                },
                 base={"ref": payload["base"]},
                 updated_at="2020-01-01T00:00:00Z",
                 html_url="https://github.com/NVIDIA/TensorRT-LLM/pull/99",
@@ -2187,7 +2199,10 @@ def test_ci_comment_failure_is_resumable_without_duplicates(world: World, after:
 
 
 @pytest.mark.parametrize("same_actor", [False, True])
-def test_ci_comment_search_paginates_and_checks_author(world: World, same_actor: bool) -> None:
+@pytest.mark.parametrize("retarget", [False, True], ids=["unchanged", "retarget-on-page-two"])
+def test_ci_comment_search_paginates_and_checks_author(
+    world: World, same_actor: bool, retarget: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     world.comments = [{"body": "unrelated", "user": {"login": "maintainer"}}] * 100
     world.comments.append(
         {
@@ -2196,8 +2211,22 @@ def test_ci_comment_search_paginates_and_checks_author(world: World, same_actor:
         }
     )
     args = world.args(publish=True)
-    m._publish(args, world, m._make_plan(args, world))
-    assert len(world.comments) == (101 if same_actor else 102)
+    plan = m._make_plan(args, world)
+    if retarget:
+        api = world.api
+
+        def retarget_on_page_two(endpoint: str, **kwargs: object) -> dict | list:
+            result = api(endpoint, **kwargs)
+            if endpoint.endswith("/issues/99/comments?per_page=100&page=2"):
+                world.prs[99]["base"]["ref"] = "release/other"
+            return result
+
+        monkeypatch.setattr(world, "api", retarget_on_page_two)
+        with pytest.raises(ValueError, match="closed or changed"):
+            m._publish(args, world, plan)
+    else:
+        m._publish(args, world, plan)
+    assert len(world.comments) == (101 if same_actor or retarget else 102)
     assert any("comments?per_page=100&page=2" in route for _, route, _ in world.calls)
 
 
@@ -2434,7 +2463,26 @@ def test_bot_recovers_publication_after_cache_loss(
     store.close()
 
 
-@pytest.mark.parametrize("tamper", ["identity", "diff", "dco", "canonical", "closed"])
+def test_retargeted_followup_stops_recovery_without_creating_another_pr(world: World) -> None:
+    args = world.args(publish=True, auto_merge=True)
+    plan = m._make_plan(args, world)
+    created = Mock()
+    m._publish(args, world, plan, on_created=created)
+    m._publish(args, world, plan, on_created=created)
+    live = world.prs[99]
+    live["base"]["ref"] = "release/other"
+    checkpoint = len(world.calls)
+    with pytest.raises(ValueError, match="base changed"):
+        m._recover_plan(world.args(), world, plan)
+    assert live["auto_merge"] and not world.writes_since(checkpoint)
+    with pytest.raises(ValueError, match="base changed"):
+        m._publish(args, world, plan, on_created=created)
+    assert live["auto_merge"] is None
+    assert not any(route.endswith("/pulls") for _, route, _ in world.writes_since(checkpoint))
+    created.assert_called_once_with(99)
+
+
+@pytest.mark.parametrize("tamper", ["identity", "diff", "dco", "canonical", "closed", "fork"])
 def test_recovery_rejects_changed_artifacts_without_writes(world: World, tamper: str) -> None:
     args = world.args(publish=True)
     original = m._make_plan(args, world)
@@ -2452,6 +2500,8 @@ def test_recovery_rejects_changed_artifacts_without_writes(world: World, tamper:
         commit["commit"]["message"] = m._record_text(original.record)
     elif tamper == "canonical":
         _advance_canonical(world)
+    elif tamper == "fork":
+        pr["head"]["repo"]["full_name"] = "maintainer/other"
     else:
         pr["state"] = "closed"
     world.overrides[endpoint] = commit

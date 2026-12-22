@@ -280,6 +280,14 @@ request entering the queue. If GitHub cannot confirm cancellation after bounded
 attempts, the error identifies the follow-up for operator inspection. Dry runs
 report verification failures without changing either state.
 
+**Unattended publishing without a merge queue:** Require server-side rules that
+let the publishing identity merge only into the planned destination branch.
+Rules on the planned branch alone do not restrict other destinations.
+GitHub checks the expected head SHA, but its merge mutation cannot bind the base branch.
+A retarget after the final check can therefore send a merge to another branch.
+The monitor cannot undo a completed merge. If you cannot enforce this restriction,
+leave the monitor in dry-run mode and publish manually without `--auto-merge`.
+
 ```bash
 python scripts/vendor/bot.py status --workdir /path/to/private/vendor-bot-state
 python scripts/vendor/bot.py stop --workdir /path/to/private/vendor-bot-state
@@ -489,7 +497,10 @@ even if SQLite is missing. It preserves those artifacts and refuses unrelated
 files and symlinks. A new empty workdir also works; existing registered Git
 worktrees are validated and reused, or recreated when their directories are gone.
 
-Recovery checks the deterministic promotion PR/branch and its signed-off commit
+Recovery searches all PR states and target branches for the deterministic
+promotion head. It verifies the exact publishing fork and branch. If someone
+retargets the PR, recovery stops instead of creating a second PR.
+Recovery checks the promotion PR and its signed-off commit
 before parsing the source PR description or consulting upstream PR heads. It
 verifies the operation identity, lock-only diff, and provenance, then resumes
 the recorded operation. Completed promotions are verified against their squash
@@ -617,6 +628,11 @@ python scripts/vendor/promote.py promote \
   --from-pr-description \
   --publish --auto-merge
 ```
+
+Manual publication also removes `INFERENCE_API_KEY` from the environments of
+Git, `gh`, and Git hooks. Configure a separate credential setting for any
+local hook that requires one. Without a merge queue, apply the server-side
+destination restrictions above before using `--auto-merge` unattended.
 
 Omit the final flags for a dry run. Alternatively supply repeated `--upstream-pr`
 with `--auto-match`, or an explicit `--unpaired-reason`. The existing

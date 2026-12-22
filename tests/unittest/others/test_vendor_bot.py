@@ -1875,7 +1875,8 @@ def test_promotion_identity_and_followup_keep_consumer_base(
 
     def followups(endpoint: str):
         query = parse_qs(endpoint.split("?", 1)[1])
-        assert query["base"] == [base_branch]
+        assert "base" not in query
+        assert query["state"] == ["all"]
         assert query["head"] == [f"operator:{plan.branch}"]
         return []
 
