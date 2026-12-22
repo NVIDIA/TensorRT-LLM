@@ -1154,7 +1154,7 @@ by scheduler metadata rather than mapping values.
 """
 
 
-class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
+class Sm107KimiK3FusedFc12Kernel:
     """Rubin (SM107) fused FC1+FC2 persistent MoE kernel.
 
     The initial executable skeleton retains the proven 128dp FC1 data path.
@@ -5828,8 +5828,10 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         )
 
 
-Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.kernel.set_name_prefix(
-    Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.__name__,
+Sm107KimiK3FusedFc12Kernel.kernel.set_name_prefix(
+    Sm107KimiK3FusedFc12Kernel.__name__,
     remove_cutlass_symbol=True,
     keep_mangled_name=False,
 )
+
+Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel = Sm107KimiK3FusedFc12Kernel

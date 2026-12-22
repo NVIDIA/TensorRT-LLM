@@ -56,6 +56,11 @@ parser_keywords = [
     ("cutlassGemm", "GemmUniversal"),
     ("CuteDSLMoePermute", "cute_dsl::moePermuteKernel"),
     ("CuteDSLGemm", "Sm100BlockScaledPersistentDenseGemmKernel"),
+    ("CuteDSLGemm", "Sm100MoeDenseFc1Kernel"),
+    ("CuteDSLGemm", "Sm100MoeDenseFc2Kernel"),
+    ("CuteDSLGemm", "Sm107Mxfp8FusedFc12Kernel"),
+    ("CuteDSLGemm", "Sm107KimiK3FusedFc12Kernel"),
+    ("CuteDSLGemm", "Sm107KimiK31FusedFc12Kernel"),
     ("CuteDSLGroupedGemmSwiglu", "Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel"),
     ("CuteDSLGroupedGemmFinalize", "Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel"),
     # Older profiles identify the kernel by its defining module.
