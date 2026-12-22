@@ -137,6 +137,20 @@ def setup_case(tmp_path: Path) -> Case:
             "from typing import TYPE_CHECKING\n",
         ),
         ("from ops import registrations, stable\n", "from ops import stable\n"),
+        ("VALUE = 1\n", "from __future__ import annotations\nVALUE = 1\n"),
+        (
+            "from __future__ import annotations\nfrom typing import TYPE_CHECKING, List\n"
+            "from . import sibling\n",
+            "from typing import TYPE_CHECKING\nfrom . import sibling\n",
+        ),
+        (
+            "from . import sibling\nfrom ops import registrations, stable\n",
+            "from . import sibling\nfrom ops import stable\n",
+        ),
+        (
+            "from . import sibling\nregister()\nfrom ops import old, stable\n",
+            "from . import sibling\nfrom ops import new, stable\n",
+        ),
         (
             "register()\nfrom ops import old, stable\n",
             "from ops import stable, new\n",
@@ -882,6 +896,43 @@ def test_helper_in_fixture_without_collection_hook_keeps_coverage(tmp_path: Path
         [path], {path: _diff("VALUE = factory(1)\n", source.read_text())}
     )
     assert result.ok, result.reason
+
+
+@pytest.mark.parametrize(
+    "before, after, provider",
+    [
+        (
+            "from .lib import ops_mod, stable\ndef caller(): return ops_mod.foo()\n",
+            "from .lib import stable\nfrom .lib.helpers import new\ndef caller(): return new()\n",
+            "",
+        ),
+        (
+            "from .lib import ops_mod, stable\ndef caller(): return ops_mod.foo()\n",
+            "from .lib import new, stable\ndef caller(): return new()\n",
+            "def __getattr__(name): return load(name)\n",
+        ),
+        (
+            "from .lib import ops_mod\nfrom .lib import stable\n",
+            "from .lib import stable, new\n",
+            "",
+        ),
+    ],
+)
+def test_removed_dynamic_import_requires_full_run(
+    setup_case: Case, tmp_path: Path, before: str, after: str, provider: str
+) -> None:
+    path, source, index, stages = setup_case
+    package = source.parent / "lib"
+    package.mkdir()
+    (package / "__init__.py").write_text("stable = 1\ndef new(): return 2\n" + provider)
+    if not provider:
+        (package / "ops_mod.py").write_text("register()\n")
+    (package / "helpers.py").write_text("def new(): return 2\n")
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(before, after)})
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, _DB())
+    assert tier is None
+    assert "ops_mod" in note
 
 
 @pytest.mark.parametrize(

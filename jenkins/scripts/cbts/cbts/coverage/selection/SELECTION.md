@@ -125,6 +125,10 @@ These names must occur only in supported function annotations or trusted `TYPE_C
 The previous module must neither bind nor reference these names.
 Outside `typing` and `collections.abc`, the provider must define the class directly without a module `__getattr__`.
 A shortened import can leave only unchanged names when the same function switches to a new helper.
+If a repository module does not bind an added or removed name statically, CBTS requires a full run.
+The import can load a submodule or invoke the provider's `__getattr__`.
+When CBTS cannot compare all imports, deleted lines at a replacement must match the original import statement.
+Changes to `__future__` imports require a full run.
 Removing an import solely for registration or deleting a module call next to the import requires a full run.
 Mixed edits can add new functions to a literal export list or add private fields with constant defaults and simple annotations.
 They retain runtime hits and package sanity.
