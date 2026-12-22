@@ -1153,4 +1153,98 @@ TEST(DiskIoCoreTest, StagingWorkerSpliceAndInlineQueueOomAccountingSafe)
     wb.unregisterInstance(std::move(inst));
 }
 
+TEST(DiskIoCoreTest, ZeroQuotaFastPathAndResolvedHelpersSixteenThreadBatch)
+{
+    constexpr size_t kNumPages = 64;
+    TempFile posFile(static_cast<size_t>(kTestPageBytes) * 4);
+    TempFile zeroFile(static_cast<size_t>(kTestPageBytes) * kNumPages);
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kTestPageBytes, &wb);
+    ASSERT_EQ(pool.start(16, /*maxWriters=*/8, /*detach=*/false), 16u);
+
+    auto posInst = wb.registerInstance(static_cast<size_t>(kTestPageBytes) * 4);
+    auto zeroInst = wb.registerInstance(0);
+    uint64_t const posGen = wb.registerFile(posFile.fd(), posInst);
+    uint64_t const zeroGen = wb.registerFile(zeroFile.fd(), zeroInst);
+
+    // Stage one page on the positive instance so hasTrackedState() is true process-wide.
+    pool.delayFlushes(std::chrono::hours(1));
+    auto const posData = makePattern(kTestPageBytes, 201);
+    auto posWrite = makeTrackedWriteTransfer(wb, posFile.fd(), 0, posData.data(), kTestPageBytes, true, true);
+    ASSERT_TRUE(posWrite->staged);
+    pool.submit(posWrite);
+    posWrite->wait();
+    ASSERT_TRUE(posWrite->ok.load());
+    ASSERT_TRUE(wb.hasTrackedState());
+    ASSERT_TRUE(wb.isCleanZeroQuotaInstance(zeroInst));
+
+    // Resolve once for the zero-quota file and verify multi-page async writes + reads bypass slot/pin tracking.
+    uint64_t resolvedGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+    wb.resolveFile(zeroFile.fd(), resolvedGen, resolvedInst);
+    ASSERT_EQ(resolvedGen, zeroGen);
+    ASSERT_TRUE(wb.isCleanZeroQuotaInstance(resolvedInst));
+
+    std::vector<std::vector<std::byte>> srcPages;
+    srcPages.reserve(kNumPages);
+    for (size_t i = 0; i < kNumPages; ++i)
+    {
+        srcPages.push_back(makePattern(kTestPageBytes, static_cast<uint8_t>(i + 1)));
+    }
+
+    auto writeTransfer = std::make_shared<DiskIoTransfer>();
+    writeTransfer->isRead = false;
+    writeTransfer->writeBehind = &wb;
+    writeTransfer->numBytes = kTestPageBytes;
+    writeTransfer->writes.reserve(kNumPages);
+    for (size_t i = 0; i < kNumPages; ++i)
+    {
+        ssize_t const pos = static_cast<ssize_t>(i) * kTestPageBytes;
+        ASSERT_EQ(
+            wb.prepareWriteSlotResolved(zeroFile.fd(), pos, /*requireSlot=*/false, resolvedGen, resolvedInst), nullptr);
+        writeTransfer->writes.push_back(
+            DiskIoWriteTask{zeroFile.fd(), pos, srcPages[i].data(), resolvedGen, nullptr, 0});
+    }
+    pool.submit(writeTransfer);
+    writeTransfer->wait();
+    ASSERT_TRUE(writeTransfer->ok.load());
+    EXPECT_EQ(zeroInst->trackedSlots.load(std::memory_order_acquire), 0u);
+
+    std::vector<std::vector<std::byte>> dstPages(kNumPages, std::vector<std::byte>(kTestPageBytes, std::byte{0xCC}));
+    auto readTransfer = std::make_shared<DiskIoTransfer>();
+    readTransfer->isRead = true;
+    readTransfer->writeBehind = &wb;
+    readTransfer->numBytes = kTestPageBytes;
+    readTransfer->reads.reserve(kNumPages);
+    for (size_t i = 0; i < kNumPages; ++i)
+    {
+        ssize_t const pos = static_cast<ssize_t>(i) * kTestPageBytes;
+        ASSERT_TRUE(wb.preflightReadSourceResolved(zeroFile.fd(), pos, resolvedGen, resolvedInst));
+        readTransfer->reads.push_back(DiskIoReadTask{dstPages[i].data(), zeroFile.fd(), pos, nullptr, resolvedGen});
+    }
+    pool.submit(readTransfer);
+    readTransfer->wait();
+    ASSERT_TRUE(readTransfer->ok.load());
+    for (size_t i = 0; i < kNumPages; ++i)
+    {
+        EXPECT_EQ(dstPages[i], srcPages[i]) << "mismatch at page " << i;
+    }
+
+    // Even if an untracked write with fileGeneration == 0 fails, recordUntrackedWriteFailure resolves the live
+    // fileGeneration and marks the instance tracked so subsequent reads fail closed instead of taking the fast path.
+    wb.recordUntrackedWriteFailure(zeroFile.fd(), /*fileGeneration=*/0, /*pos=*/0);
+    EXPECT_FALSE(wb.isCleanZeroQuotaInstance(zeroInst));
+    EXPECT_FALSE(wb.preflightReadSourceResolved(zeroFile.fd(), 0, resolvedGen, resolvedInst));
+
+    pool.delayFlushes(std::chrono::seconds(0));
+    pool.waitIdle();
+    wb.discardPages(zeroFile.fd(), 0, zeroGen);
+    wb.discardPages(posFile.fd(), 0, posGen);
+    wb.unregisterFile(zeroFile.fd(), zeroGen);
+    wb.unregisterFile(posFile.fd(), posGen);
+    wb.unregisterInstance(std::move(zeroInst));
+    wb.unregisterInstance(std::move(posInst));
+}
+
 } // namespace

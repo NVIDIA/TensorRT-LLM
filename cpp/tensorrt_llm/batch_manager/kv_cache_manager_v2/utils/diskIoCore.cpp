@@ -327,6 +327,7 @@ std::shared_ptr<DiskWriteBehindInstance> DiskWriteBehindCore::registerInstance(s
                 if (!mTestOverrideActive)
                 {
                     mCapacity = requestedBytes;
+                    mCapacityAtomic.store(mCapacity, std::memory_order_release);
                 }
             }
             else if (requestedBytes != mProcessConfiguredCap)
@@ -431,6 +432,7 @@ void DiskWriteBehindCore::setCapacityForTesting(size_t bytes) noexcept
         std::lock_guard<std::mutex> lock(mQuotaMutex);
         mTestOverrideActive = (bytes > 0);
         mCapacity = bytes;
+        mCapacityAtomic.store(mCapacity, std::memory_order_release);
         if (bytes == 0)
         {
             mProcessConfiguredCap = 0;
@@ -752,14 +754,18 @@ std::shared_ptr<DiskPageSlotState> DiskWriteBehindCore::prepareWriteSlot(
     int fd, ssize_t pos, bool requireSlot, uint64_t& fileGenOut, std::shared_ptr<DiskWriteBehindInstance>& instOut)
 {
     resolveFile(fd, fileGenOut, instOut);
-    bool const zeroQuota = (instOut != nullptr && instOut->effectiveLimit == 0);
-    if (!requireSlot && zeroQuota && instOut->trackedSlots.load(std::memory_order_acquire) == 0
-        && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    return prepareWriteSlotResolved(fd, pos, requireSlot, fileGenOut, instOut);
+}
+
+std::shared_ptr<DiskPageSlotState> DiskWriteBehindCore::prepareWriteSlotResolved(
+    int fd, ssize_t pos, bool requireSlot, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst)
+{
+    if (!requireSlot && isCleanZeroQuotaInstance(inst))
     {
         return nullptr;
     }
 
-    DiskPageKey const key{fd, fileGenOut, pos};
+    DiskPageKey const key{fd, fileGen, pos};
     std::unique_lock<std::mutex> lock(mPageMutex);
     auto it = mPages.find(key);
     while (it != mPages.end() && it->second->retiring)
@@ -778,12 +784,12 @@ std::shared_ptr<DiskPageSlotState> DiskWriteBehindCore::prepareWriteSlot(
     }
     auto slot = std::make_shared<DiskPageSlotState>();
     slot->key = key;
-    slot->ownerInstance = instOut;
+    slot->ownerInstance = inst;
     slot->enqueuedWrites = 1;
     mPages.emplace(key, slot);
-    if (instOut != nullptr)
+    if (inst != nullptr)
     {
-        instOut->trackedSlots.fetch_add(1, std::memory_order_release);
+        inst->trackedSlots.fetch_add(1, std::memory_order_release);
     }
     mTrackedPages.store(mPages.size(), std::memory_order_release);
     return slot;
@@ -886,8 +892,13 @@ bool DiskWriteBehindCore::preflightReadSource(int fd, ssize_t pos) noexcept
     uint64_t fileGen = 0;
     std::shared_ptr<DiskWriteBehindInstance> inst;
     resolveFile(fd, fileGen, inst);
-    if (inst != nullptr && inst->effectiveLimit == 0 && inst->trackedSlots.load(std::memory_order_acquire) == 0
-        && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    return preflightReadSourceResolved(fd, pos, fileGen, inst);
+}
+
+bool DiskWriteBehindCore::preflightReadSourceResolved(
+    int fd, ssize_t pos, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst) noexcept
+{
+    if (!hasTrackedState() || isCleanZeroQuotaInstance(inst))
     {
         return true;
     }
@@ -948,8 +959,7 @@ bool DiskWriteBehindCore::preflightReadSource(int fd, ssize_t pos) noexcept
 
 size_t DiskWriteBehindCore::processCapacityBytes() const noexcept
 {
-    std::lock_guard<std::mutex> lock(mQuotaMutex);
-    return mCapacity;
+    return mCapacityAtomic.load(std::memory_order_acquire);
 }
 
 uint64_t DiskWriteBehindCore::activateStagedWrite(std::shared_ptr<DiskPageSlotState> const& slot) noexcept
@@ -1203,7 +1213,7 @@ void DiskWriteBehindCore::endFlush(std::shared_ptr<DiskPageSlotState> const& slo
 }
 
 DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
-    std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut) noexcept
+    std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut, uint64_t preResolvedFileGeneration) noexcept
 {
     if (pin.singlePiece && !hasTrackedState())
     {
@@ -1236,15 +1246,16 @@ DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, D
         }
     }
 
-    uint64_t fileGen = 0;
-    std::shared_ptr<DiskWriteBehindInstance> inst;
-    resolveFile(fd, fileGen, inst);
-    if (pin.singlePiece && inst != nullptr && inst->effectiveLimit == 0
-        && inst->trackedSlots.load(std::memory_order_acquire) == 0
-        && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    uint64_t fileGen = preResolvedFileGeneration;
+    if (fileGen == 0)
     {
-        pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
-        return DiskReadBeginStatus::kReadFromDisk;
+        std::shared_ptr<DiskWriteBehindInstance> inst;
+        resolveFile(fd, fileGen, inst);
+        if (pin.singlePiece && isCleanZeroQuotaInstance(inst))
+        {
+            pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
+            return DiskReadBeginStatus::kReadFromDisk;
+        }
     }
     DiskPageKey const key{fd, fileGen, pos};
 
@@ -1352,6 +1363,10 @@ void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGener
     uint64_t resolvedGen = 0;
     std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
     resolveFile(fd, resolvedGen, resolvedInst);
+    if (fileGeneration == 0 && resolvedGen != 0)
+    {
+        fileGeneration = resolvedGen;
+    }
     if (resolvedGen != fileGeneration)
     {
         resolvedInst.reset();
@@ -2976,7 +2991,7 @@ void DiskIoPoolCore::runReadInline(
             for (;;)
             {
                 uint64_t observedEpoch = 0;
-                status = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch);
+                status = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration);
                 if (status != DiskReadBeginStatus::kWaitOlder)
                 {
                     break;
@@ -3032,7 +3047,8 @@ bool DiskIoPoolCore::executeReadPieceWorker(std::list<Piece>& node) noexcept
     {
         std::shared_ptr<StagedDiskPage> staged;
         uint64_t observedEpoch = 0;
-        DiskReadBeginStatus const status = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch);
+        DiskReadBeginStatus const status
+            = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration);
         if (status == DiskReadBeginStatus::kWaitOlder)
         {
             parkBlockedPiece(node, /*isWrite=*/false, observedEpoch);

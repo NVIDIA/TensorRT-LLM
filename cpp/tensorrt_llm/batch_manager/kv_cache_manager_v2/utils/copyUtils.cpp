@@ -99,11 +99,6 @@ struct SyncDiskToDiskData
     ssize_t numBytes = 0;
 };
 
-bool preflightDiskReadSources(int fd, ssize_t pos) noexcept
-{
-    return diskWriteBehind().preflightReadSource(fd, pos);
-}
-
 struct CompletionFlags
 {
     uint64_t* host = nullptr;
@@ -661,21 +656,47 @@ void configureAsyncDiskIo(size_t numThreads) noexcept
     TLLM_LOG_INFO("[kvCacheManagerV2Utils] async disk I/O: threads=%zu max_write_threads=%zu", started, maxWriters);
 }
 
+namespace
+{
+struct ResolvedFileCache
+{
+    int lastFd = -1;
+    uint64_t lastGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> lastInst;
+
+    void resolve(DiskWriteBehindCore const& wb, int fd) noexcept
+    {
+        if (fd != lastFd)
+        {
+            lastFd = fd;
+            wb.resolveFile(fd, lastGen, lastInst);
+        }
+    }
+};
+} // namespace
+
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept
 {
     if (tasks.empty() || numBytes <= 0)
     {
         return CUDA_SUCCESS;
     }
-    for (auto const& task : tasks)
+
+    auto& wb = diskWriteBehind();
+    bool const tracked = wb.hasTrackedState();
+    if (tracked)
     {
-        if (!preflightDiskReadSources(task.src.fd, task.src.pos))
+        ResolvedFileCache srcCache;
+        for (auto const& task : tasks)
         {
-            return CUDA_ERROR_UNKNOWN;
+            srcCache.resolve(wb, task.src.fd);
+            if (!wb.preflightReadSourceResolved(task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst))
+            {
+                return CUDA_ERROR_UNKNOWN;
+            }
         }
     }
 
-    auto& wb = diskWriteBehind();
     std::vector<std::shared_ptr<DiskPageSlotState>> preparedSlots;
     auto rollbackPrepared = [&]() noexcept
     {
@@ -693,18 +714,37 @@ CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize
         auto data = std::make_unique<SyncDiskToDiskData>();
         data->numBytes = numBytes;
         data->tasks.reserve(tasks.size());
-        preparedSlots.reserve(tasks.size());
         bool const forceSlot = injectedDiskWriteFailuresRemaining() > 0;
-        for (auto const& task : tasks)
+        size_t const processCap = wb.processCapacityBytes();
+        if (!forceSlot && processCap == 0 && !tracked)
         {
-            uint64_t fileGen = 0;
-            std::shared_ptr<DiskWriteBehindInstance> inst;
-            wb.resolveFile(task.dst.fd, fileGen, inst);
-            bool const requireSlot
-                = forceSlot || (inst != nullptr ? inst->effectiveLimit > 0 : wb.processCapacityBytes() > 0);
-            auto slot = wb.prepareWriteSlot(task.dst.fd, task.dst.pos, requireSlot, fileGen, inst);
-            preparedSlots.push_back(slot);
-            data->tasks.push_back(SyncDiskToDiskTask{task.dst, task.src, fileGen, std::move(slot)});
+            for (auto const& task : tasks)
+            {
+                data->tasks.push_back(SyncDiskToDiskTask{task.dst, task.src, 0, nullptr});
+            }
+        }
+        else
+        {
+            ResolvedFileCache dstCache;
+            preparedSlots.reserve(tasks.size());
+            for (auto const& task : tasks)
+            {
+                dstCache.resolve(wb, task.dst.fd);
+                if (!forceSlot && wb.isCleanZeroQuotaInstance(dstCache.lastInst))
+                {
+                    data->tasks.push_back(SyncDiskToDiskTask{task.dst, task.src, dstCache.lastGen, nullptr});
+                    continue;
+                }
+                bool const requireSlot = forceSlot
+                    || (dstCache.lastInst != nullptr ? dstCache.lastInst->effectiveLimit > 0 : processCap > 0);
+                auto slot = wb.prepareWriteSlotResolved(
+                    task.dst.fd, task.dst.pos, requireSlot, dstCache.lastGen, dstCache.lastInst);
+                if (slot != nullptr)
+                {
+                    preparedSlots.push_back(slot);
+                }
+                data->tasks.push_back(SyncDiskToDiskTask{task.dst, task.src, dstCache.lastGen, std::move(slot)});
+            }
         }
         CUresult const result = cuLaunchHostFunc(stream, hostFnDiskToDiskCopy, data.get());
         if (result == CUDA_SUCCESS)
@@ -728,29 +768,61 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
     {
         return CUDA_SUCCESS;
     }
-    for (auto const& task : tasks)
-    {
-        if (!preflightDiskReadSources(task.src.fd, task.src.pos))
-        {
-            return CUDA_ERROR_UNKNOWN;
-        }
-    }
+
+    auto& wb = diskWriteBehind();
+    bool const tracked = wb.hasTrackedState();
     try
     {
         if (asyncDiskIo())
         {
             auto transfer = std::make_shared<DiskIoTransfer>();
             transfer->isRead = true;
-            transfer->writeBehind = &diskWriteBehind();
+            transfer->writeBehind = &wb;
             transfer->reads.reserve(tasks.size());
-            for (auto const& task : tasks)
+            if (!tracked)
             {
-                auto pin = std::make_shared<DiskReadTaskPin>();
-                transfer->reads.push_back(
-                    DiskIoReadTask{reinterpret_cast<void*>(task.dst), task.src.fd, task.src.pos, std::move(pin)});
+                for (auto const& task : tasks)
+                {
+                    transfer->reads.push_back(
+                        DiskIoReadTask{reinterpret_cast<void*>(task.dst), task.src.fd, task.src.pos, nullptr, 0});
+                }
+            }
+            else
+            {
+                ResolvedFileCache srcCache;
+                for (auto const& task : tasks)
+                {
+                    srcCache.resolve(wb, task.src.fd);
+                    if (wb.isCleanZeroQuotaInstance(srcCache.lastInst))
+                    {
+                        transfer->reads.push_back(DiskIoReadTask{
+                            reinterpret_cast<void*>(task.dst), task.src.fd, task.src.pos, nullptr, srcCache.lastGen});
+                        continue;
+                    }
+                    if (!wb.preflightReadSourceResolved(task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst))
+                    {
+                        return CUDA_ERROR_UNKNOWN;
+                    }
+                    auto pin = std::make_shared<DiskReadTaskPin>();
+                    transfer->reads.push_back(DiskIoReadTask{reinterpret_cast<void*>(task.dst), task.src.fd,
+                        task.src.pos, std::move(pin), srcCache.lastGen});
+                }
             }
             transfer->numBytes = numBytes;
             return launchDiskTransfer(std::move(transfer), stream);
+        }
+
+        if (tracked)
+        {
+            ResolvedFileCache srcCache;
+            for (auto const& task : tasks)
+            {
+                srcCache.resolve(wb, task.src.fd);
+                if (!wb.preflightReadSourceResolved(task.src.fd, task.src.pos, srcCache.lastGen, srcCache.lastInst))
+                {
+                    return CUDA_ERROR_UNKNOWN;
+                }
+            }
         }
         using Data = UserData<MemAddress, DiskAddress>;
         auto data = std::make_unique<Data>(Data{std::move(tasks), numBytes});
@@ -790,6 +862,10 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
     try
     {
         bool const forceSlot = injectedDiskWriteFailuresRemaining() > 0;
+        size_t const processCap = wb.processCapacityBytes();
+        bool const tracked = wb.hasTrackedState();
+        bool const pureZeroFastPath = !forceSlot && processCap == 0 && !tracked;
+
         if (asyncDiskIo())
         {
             auto transfer = std::make_shared<DiskIoTransfer>();
@@ -797,56 +873,133 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
             transfer->writeBehind = &wb;
             transfer->numBytes = numBytes;
             transfer->writes.reserve(tasks.size());
-            preparedSlots.reserve(tasks.size());
 
             bool const isBackground = (tBackgroundDiskWrites != nullptr);
-            std::shared_ptr<DiskWriteBehindInstance> commonInst;
-            bool stagingEligible = !isBackground;
-            std::vector<uint64_t> fileGens;
-            std::vector<std::shared_ptr<DiskWriteBehindInstance>> insts;
-            fileGens.reserve(tasks.size());
-            insts.reserve(tasks.size());
-
-            for (size_t i = 0; i < tasks.size(); ++i)
-            {
-                uint64_t fileGen = 0;
-                std::shared_ptr<DiskWriteBehindInstance> inst;
-                wb.resolveFile(tasks[i].dst.fd, fileGen, inst);
-                if (i == 0)
-                {
-                    commonInst = inst;
-                }
-                else if (inst != commonInst)
-                {
-                    stagingEligible = false;
-                }
-                bool const instCanStage
-                    = (inst != nullptr) ? (inst->effectiveLimit > 0) : (wb.processCapacityBytes() > 0);
-                if (!instCanStage)
-                {
-                    stagingEligible = false;
-                }
-                fileGens.push_back(fileGen);
-                insts.push_back(std::move(inst));
-            }
-
             size_t const totalBytes = static_cast<size_t>(numBytes) * tasks.size();
-            if (stagingEligible && wb.tryReserveStaging(commonInst, totalBytes))
-            {
-                transfer->staged = true;
-                transfer->stagedInstance = commonInst;
-                transfer->unconsumedStagingBytes.store(totalBytes, std::memory_order_relaxed);
-            }
 
-            for (size_t i = 0; i < tasks.size(); ++i)
+            if (pureZeroFastPath)
             {
-                bool const instTracks
-                    = (insts[i] != nullptr) ? (insts[i]->effectiveLimit > 0) : (wb.processCapacityBytes() > 0);
-                bool const requireSlot = transfer->staged || instTracks || forceSlot;
-                auto slot = wb.prepareWriteSlot(tasks[i].dst.fd, tasks[i].dst.pos, requireSlot, fileGens[i], insts[i]);
-                preparedSlots.push_back(slot);
-                transfer->writes.push_back(DiskIoWriteTask{tasks[i].dst.fd, tasks[i].dst.pos,
-                    reinterpret_cast<void const*>(tasks[i].src), fileGens[i], std::move(slot), 0});
+                for (auto const& task : tasks)
+                {
+                    transfer->writes.push_back(DiskIoWriteTask{
+                        task.dst.fd, task.dst.pos, reinterpret_cast<void const*>(task.src), 0, nullptr, 0});
+                }
+            }
+            else
+            {
+                ResolvedFileCache cache;
+                cache.resolve(wb, tasks[0].dst.fd);
+                bool singleFd = true;
+                for (size_t i = 1; i < tasks.size(); ++i)
+                {
+                    if (tasks[i].dst.fd != cache.lastFd)
+                    {
+                        singleFd = false;
+                        break;
+                    }
+                }
+
+                if (singleFd && !forceSlot && wb.isCleanZeroQuotaInstance(cache.lastInst))
+                {
+                    for (auto const& task : tasks)
+                    {
+                        transfer->writes.push_back(DiskIoWriteTask{task.dst.fd, task.dst.pos,
+                            reinterpret_cast<void const*>(task.src), cache.lastGen, nullptr, 0});
+                    }
+                }
+                else if (singleFd)
+                {
+                    bool const instTracks
+                        = (cache.lastInst != nullptr) ? (cache.lastInst->effectiveLimit > 0) : (processCap > 0);
+                    if (!isBackground && instTracks && wb.tryReserveStaging(cache.lastInst, totalBytes))
+                    {
+                        transfer->staged = true;
+                        transfer->stagedInstance = cache.lastInst;
+                        transfer->unconsumedStagingBytes.store(totalBytes, std::memory_order_relaxed);
+                    }
+                    bool const requireSlot = transfer->staged || instTracks || forceSlot;
+                    preparedSlots.reserve(tasks.size());
+                    for (auto const& task : tasks)
+                    {
+                        auto slot = wb.prepareWriteSlotResolved(
+                            task.dst.fd, task.dst.pos, requireSlot, cache.lastGen, cache.lastInst);
+                        if (slot != nullptr)
+                        {
+                            preparedSlots.push_back(slot);
+                        }
+                        transfer->writes.push_back(DiskIoWriteTask{task.dst.fd, task.dst.pos,
+                            reinterpret_cast<void const*>(task.src), cache.lastGen, std::move(slot), 0});
+                    }
+                }
+                else
+                {
+                    std::shared_ptr<DiskWriteBehindInstance> commonInst = cache.lastInst;
+                    bool stagingEligible = !isBackground;
+                    bool allCleanZero = !forceSlot;
+                    std::vector<uint64_t> fileGens;
+                    std::vector<std::shared_ptr<DiskWriteBehindInstance>> insts;
+                    fileGens.reserve(tasks.size());
+                    insts.reserve(tasks.size());
+                    for (size_t i = 0; i < tasks.size(); ++i)
+                    {
+                        cache.resolve(wb, tasks[i].dst.fd);
+                        if (cache.lastInst != commonInst)
+                        {
+                            stagingEligible = false;
+                        }
+                        bool const instCanStage
+                            = (cache.lastInst != nullptr) ? (cache.lastInst->effectiveLimit > 0) : (processCap > 0);
+                        if (!instCanStage)
+                        {
+                            stagingEligible = false;
+                        }
+                        if (allCleanZero && !wb.isCleanZeroQuotaInstance(cache.lastInst))
+                        {
+                            allCleanZero = false;
+                        }
+                        fileGens.push_back(cache.lastGen);
+                        insts.push_back(cache.lastInst);
+                    }
+
+                    if (allCleanZero)
+                    {
+                        for (size_t i = 0; i < tasks.size(); ++i)
+                        {
+                            transfer->writes.push_back(DiskIoWriteTask{tasks[i].dst.fd, tasks[i].dst.pos,
+                                reinterpret_cast<void const*>(tasks[i].src), fileGens[i], nullptr, 0});
+                        }
+                    }
+                    else
+                    {
+                        if (stagingEligible && wb.tryReserveStaging(commonInst, totalBytes))
+                        {
+                            transfer->staged = true;
+                            transfer->stagedInstance = commonInst;
+                            transfer->unconsumedStagingBytes.store(totalBytes, std::memory_order_relaxed);
+                        }
+                        preparedSlots.reserve(tasks.size());
+                        for (size_t i = 0; i < tasks.size(); ++i)
+                        {
+                            if (!forceSlot && wb.isCleanZeroQuotaInstance(insts[i]))
+                            {
+                                transfer->writes.push_back(DiskIoWriteTask{tasks[i].dst.fd, tasks[i].dst.pos,
+                                    reinterpret_cast<void const*>(tasks[i].src), fileGens[i], nullptr, 0});
+                                continue;
+                            }
+                            bool const instTracks
+                                = (insts[i] != nullptr) ? (insts[i]->effectiveLimit > 0) : (processCap > 0);
+                            bool const requireSlot = transfer->staged || instTracks || forceSlot;
+                            auto slot = wb.prepareWriteSlotResolved(
+                                tasks[i].dst.fd, tasks[i].dst.pos, requireSlot, fileGens[i], insts[i]);
+                            if (slot != nullptr)
+                            {
+                                preparedSlots.push_back(slot);
+                            }
+                            transfer->writes.push_back(DiskIoWriteTask{tasks[i].dst.fd, tasks[i].dst.pos,
+                                reinterpret_cast<void const*>(tasks[i].src), fileGens[i], std::move(slot), 0});
+                        }
+                    }
+                }
             }
 
             if (isBackground)
@@ -877,17 +1030,35 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
         auto data = std::make_unique<SyncHostToDiskData>();
         data->numBytes = numBytes;
         data->tasks.reserve(tasks.size());
-        preparedSlots.reserve(tasks.size());
-        for (auto const& task : tasks)
+        if (pureZeroFastPath)
         {
-            uint64_t fileGen = 0;
-            std::shared_ptr<DiskWriteBehindInstance> inst;
-            wb.resolveFile(task.dst.fd, fileGen, inst);
-            bool const requireSlot
-                = forceSlot || (inst != nullptr ? inst->effectiveLimit > 0 : wb.processCapacityBytes() > 0);
-            auto slot = wb.prepareWriteSlot(task.dst.fd, task.dst.pos, requireSlot, fileGen, inst);
-            preparedSlots.push_back(slot);
-            data->tasks.push_back(SyncHostToDiskTask{task.dst, task.src, fileGen, std::move(slot)});
+            for (auto const& task : tasks)
+            {
+                data->tasks.push_back(SyncHostToDiskTask{task.dst, task.src, 0, nullptr});
+            }
+        }
+        else
+        {
+            ResolvedFileCache cache;
+            preparedSlots.reserve(tasks.size());
+            for (auto const& task : tasks)
+            {
+                cache.resolve(wb, task.dst.fd);
+                if (!forceSlot && wb.isCleanZeroQuotaInstance(cache.lastInst))
+                {
+                    data->tasks.push_back(SyncHostToDiskTask{task.dst, task.src, cache.lastGen, nullptr});
+                    continue;
+                }
+                bool const requireSlot
+                    = forceSlot || (cache.lastInst != nullptr ? cache.lastInst->effectiveLimit > 0 : processCap > 0);
+                auto slot = wb.prepareWriteSlotResolved(
+                    task.dst.fd, task.dst.pos, requireSlot, cache.lastGen, cache.lastInst);
+                if (slot != nullptr)
+                {
+                    preparedSlots.push_back(slot);
+                }
+                data->tasks.push_back(SyncHostToDiskTask{task.dst, task.src, cache.lastGen, std::move(slot)});
+            }
         }
         CUresult const result = cuLaunchHostFunc(stream, hostFnHostToDiskCopy, data.get());
         if (result == CUDA_SUCCESS)

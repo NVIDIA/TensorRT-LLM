@@ -309,6 +309,10 @@ public:
     [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlot(
         int fd, ssize_t pos, bool requireSlot, uint64_t& fileGenOut, std::shared_ptr<DiskWriteBehindInstance>& instOut);
 
+    //! Variant of prepareWriteSlot() reusing a caller-cached (fileGen, inst) resolution without relocking mQuotaMutex.
+    [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlotResolved(
+        int fd, ssize_t pos, bool requireSlot, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst);
+
     //! Cancel a prepared write slot that never activated (optionally marking the slot failed).
     void cancelPreparedWrite(std::shared_ptr<DiskPageSlotState> const& slot, bool markFailed) noexcept;
 
@@ -325,11 +329,29 @@ public:
     //! copyDiskToHost / copyDiskToDisk can return an error synchronously before downstream H2D / decode is enqueued.
     [[nodiscard]] bool preflightReadSource(int fd, ssize_t pos) noexcept;
 
+    //! Variant of preflightReadSource() reusing a caller-cached (fileGen, inst) resolution without relocking
+    //! mQuotaMutex.
+    [[nodiscard]] bool preflightReadSourceResolved(
+        int fd, ssize_t pos, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst) noexcept;
+
     //! Return the active process-wide write-behind staging cap in bytes (0 if disabled / unconfigured).
     [[nodiscard]] size_t processCapacityBytes() const noexcept;
 
     //! Fast check for whether any page state or emergency failure is tracked.
     [[nodiscard]] bool hasTrackedState() const noexcept;
+
+    //! Fast check for whether any fail-closed emergency failure entry is active.
+    [[nodiscard]] bool hasEmergencyFailure() const noexcept
+    {
+        return mHasEmergencyFailure.load(std::memory_order_acquire);
+    }
+
+    //! Fast check for whether \p inst is a zero-quota instance with no tracked slots and no emergency failure.
+    [[nodiscard]] bool isCleanZeroQuotaInstance(std::shared_ptr<DiskWriteBehindInstance> const& inst) const noexcept
+    {
+        return inst != nullptr && inst->effectiveLimit == 0 && inst->trackedSlots.load(std::memory_order_acquire) == 0
+            && !mHasEmergencyFailure.load(std::memory_order_acquire);
+    }
 
     //! Activate a staged write on \p slot and return its monotonic write sequence.
     [[nodiscard]] uint64_t activateStagedWrite(std::shared_ptr<DiskPageSlotState> const& slot) noexcept;
@@ -364,7 +386,8 @@ public:
 
     //! Attempt to pin and start a read piece using per-task \p pin.
     [[nodiscard]] DiskReadBeginStatus tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
-        std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut) noexcept;
+        std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut,
+        uint64_t preResolvedFileGeneration = 0) noexcept;
 
     //! Complete one piece of a read task, releasing its pin once all pieces finish.
     void endReadTaskPiece(DiskReadTaskPin& pin) noexcept;
@@ -428,6 +451,7 @@ private:
     // Leaf lock 1: process cap, logical reservations, instances, and fd registry.
     mutable std::mutex mQuotaMutex;
     size_t mCapacity = 0;
+    std::atomic<size_t> mCapacityAtomic{0};
     size_t mProcessConfiguredCap = 0;
     bool mTestOverrideActive = false;
     size_t mLogicalReservedTotal = 0;
@@ -477,6 +501,7 @@ struct DiskIoReadTask
     int fd = -1;
     ssize_t pos = 0;
     std::shared_ptr<DiskReadTaskPin> pin;
+    uint64_t fileGeneration = 0;
 };
 
 struct DiskIoWriteTask
