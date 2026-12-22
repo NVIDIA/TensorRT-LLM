@@ -113,6 +113,7 @@ from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, per
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
+from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import nixl_ucx_backend_params
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
@@ -7083,8 +7084,6 @@ def _create_nixl_agent(
         resolved_num_workers = num_threads + num_workers
     kwargs = {}
     if ucx_devices is not None and backend == "UCX" and normalize is not None:
-        from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import nixl_ucx_backend_params
-
         kwargs.update(nixl_ucx_backend_params(ucx_devices))
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])

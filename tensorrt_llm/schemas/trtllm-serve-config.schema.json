@@ -897,7 +897,7 @@
             }
           ],
           "default": null,
-          "description": "Select devices for the Python transceiver's C++ NIXL UCX agent. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active physical GPU index on the node to a list. Only port 1 is supported. {GPU} expands to the physical index and {SIBLING_GPU} to that index XOR 1. None keeps the UCX defaults.",
+          "description": "Select devices for the Python transceiver's C++ NIXL UCX agent. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Only port 1 is supported. {GPU} uses the map key or the original CUDA_VISIBLE_DEVICES numbering for a string. {SIBLING_GPU} uses that index XOR 1. None keeps the UCX defaults.",
           "status": "prototype",
           "title": "Ucx Devices"
         }
@@ -7992,7 +7992,7 @@
             }
           ],
           "default": null,
-          "description": "Select devices for the remote cache reader and donor. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active physical GPU index on the node to a list. Only port 1 is supported. {GPU} expands to the physical index and {SIBLING_GPU} to that index XOR 1. None keeps the UCX defaults.",
+          "description": "Select devices for the remote cache reader and donor. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Only port 1 is supported. {GPU} uses the map key or the original CUDA_VISIBLE_DEVICES numbering for a string. {SIBLING_GPU} uses that index XOR 1. None keeps the UCX defaults.",
           "status": "prototype",
           "title": "Ucx Devices"
         }

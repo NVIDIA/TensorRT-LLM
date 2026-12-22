@@ -27,11 +27,7 @@ import signal
 import sys
 import threading
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
-    TRANSPORTS,
-    make_donor,
-    resolve_ucx_devices,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import TRANSPORTS, make_donor
 from tensorrt_llm.llmapi.llm_args import REMOTE_CACHE_CHUNK_BYTES
 
 
@@ -71,7 +67,7 @@ def main(argv=None) -> int:
     # The transport's own options: only NIXL takes UCX devices.
     options = {}
     if args.ucx_devices is not None:
-        options["ucx_devices"] = resolve_ucx_devices(args.ucx_devices, args.device)
+        options["ucx_devices"] = args.ucx_devices
     donor = make_donor(
         args.dir,
         nbytes,

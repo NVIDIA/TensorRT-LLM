@@ -7308,9 +7308,10 @@ _UcxDeviceMap = Annotated[
 UcxDevices: TypeAlias = _UcxDeviceList | _UcxDeviceMap
 _UCX_DEVICES_DESCRIPTION = (
     "Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') "
-    "or map each active physical GPU index on the node to a list. "
-    "Only port 1 is supported. {GPU} expands to the physical index and "
-    "{SIBLING_GPU} to that index XOR 1. None keeps the UCX defaults.")
+    "or map each active GPU's local nvidia-smi index to a list. "
+    "Only port 1 is supported. {GPU} uses the map key or the original "
+    "CUDA_VISIBLE_DEVICES numbering for a string. {SIBLING_GPU} uses "
+    "that index XOR 1. None keeps the UCX defaults.")
 
 
 class RemoteNixlTransportConfig(StrictBaseModel):

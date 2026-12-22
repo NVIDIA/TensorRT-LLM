@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""remote_cache_config.transport.ucx_devices: the {GPU} token and the NIXL backend parameter. No GPU needed."""
+"""UCX device selection and NIXL backend parameters for remote cache."""
 
 import os
 import shutil
@@ -24,12 +24,12 @@ from unittest import mock
 
 import pytest
 
-from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor
-from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
-    make_donor,
+from tensorrt_llm._torch.disaggregation.nixl import ucx_devices
+from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import (
     nixl_ucx_backend_params,
     resolve_ucx_devices,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import make_donor
 
 
 def _visible(value=None):
@@ -54,6 +54,11 @@ class TestRemoteUcxDevices(unittest.TestCase):
             self.assertEqual(
                 resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=1), "rdma_vf_rail3:1"
             )
+            self.assertEqual(resolve_ucx_devices("rail{SIBLING_GPU}", device=0), "rail3")
+            self.assertEqual(resolve_ucx_devices("rail{SIBLING_GPU}", device=1), "rail2")
+            self.assertEqual(
+                resolve_ucx_devices("rail{GPU},rail{SIBLING_GPU}", device=1), "rail3,rail2"
+            )
         with _visible():
             self.assertEqual(
                 resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=2), "rdma_vf_rail2:1"
@@ -62,7 +67,7 @@ class TestRemoteUcxDevices(unittest.TestCase):
     def test_gpu_token_maps_a_uuid_through_the_pci_bus_id(self):
         with (
             _visible("GPU-1a2b,GPU-3c4d"),
-            mock.patch.object(remote_donor, "_nvml_gpu_index", return_value=5) as nvml,
+            mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=5) as nvml,
         ):
             self.assertEqual(
                 resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=1), "rdma_vf_rail5:1"
@@ -70,13 +75,15 @@ class TestRemoteUcxDevices(unittest.TestCase):
         nvml.assert_called_once_with(1)
 
     def test_missing_physical_gpu_raises(self):
-        with _visible("3,1"), self.assertRaisesRegex(ValueError, "physical GPU 3"):
-            resolve_ucx_devices({0: "mlx5_7"}, device=0)
+        with _visible(), mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=3):
+            with self.assertRaisesRegex(ValueError, "physical GPU 3"):
+                resolve_ucx_devices({0: "mlx5_7"}, device=0)
 
     def test_unresolvable_tokens_raise(self):
         cases = [
             ("rdma_vf_rail{GPU}:1", "0"),  # device 1 not visible
             ("rdma_vf_rail{RANK}:1", None),
+            ("rdma_vf_railGPU}:1", None),
         ]
         for devices, visible in cases:
             with self.subTest(devices=devices, visible=visible), _visible(visible):
@@ -137,11 +144,17 @@ class TestNixlUcxBackendParams(unittest.TestCase):
                 4 << 20,
                 transport="nixl",
                 chunk_bytes=2 << 20,
-                ucx_devices="mlx5_0:1,mlx5_3:1",
+                device=0,
+                ucx_devices={3: "mlx5_0:1,mlx5_3:1"},
             )
-            with mock.patch.dict(sys.modules, {binding.__name__: binding}):
+            with (
+                mock.patch.dict(sys.modules, {binding.__name__: binding}),
+                mock.patch("torch.cuda.current_device", return_value=1),
+                mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=3) as nvml,
+            ):
                 donor.start()
                 donor.close()
+            nvml.assert_called_once_with(0)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(configs), 1)
@@ -163,8 +176,12 @@ class TestNixlUcxBackendParams(unittest.TestCase):
                 level={"size": 1 << 30},
                 transport={"kind": "nixl", "ucx_devices": {2: "mlx5_0:1,mlx5_3:1"}},
             )
-            with _visible("2,3"), mock.patch("torch.cuda.current_device", return_value=0):
+            with (
+                mock.patch("torch.cuda.current_device", return_value=0),
+                mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=2) as nvml,
+            ):
                 manager._add_remote_level(config, tiers)
+            nvml.assert_called_once_with(0)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(tiers), 1)

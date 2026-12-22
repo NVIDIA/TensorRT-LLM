@@ -54,6 +54,7 @@ from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Optional
 
+from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import nixl_ucx_backend_params
 from tensorrt_llm.llmapi.llm_args import (
     REMOTE_CACHE_CHUNK_BYTES,
     REMOTE_CACHE_DONOR_RESERVE_BYTES,
@@ -78,100 +79,6 @@ if TYPE_CHECKING:
         BaseTransferAgent,
         NixlTransferAgent,
     )
-
-
-def _nvml_gpu_index(device: int) -> int:
-    """NVML's index (nvidia-smi's numbering) of CUDA device `device`, found by its PCI bus id."""
-    import pynvml
-    from cuda.bindings import driver as drv
-
-    _cuda_check(drv.cuInit(0))
-    bus_id = _cuda_check(drv.cuDeviceGetPCIBusId(32, _cuda_check(drv.cuDeviceGet(device))))
-    if isinstance(bus_id, bytes):
-        bus_id = bus_id.decode()
-    pynvml.nvmlInit()
-    try:
-        return pynvml.nvmlDeviceGetIndex(
-            pynvml.nvmlDeviceGetHandleByPciBusId(bus_id.rstrip("\x00"))
-        )
-    finally:
-        pynvml.nvmlShutdown()
-
-
-def _physical_gpu_index(device: Optional[int]) -> int:
-    """The physical index of CUDA device `device` (default: the current one): a plain index in CUDA_VISIBLE_DEVICES
-    directly, any other entry (a UUID or MIG id) through the device's PCI bus id."""
-    if device is None:
-        import torch
-
-        device = torch.cuda.current_device()
-    visible = [
-        v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if v.strip()
-    ]
-    if not visible:
-        return device
-    if device >= len(visible):
-        raise ValueError(
-            f"cannot map CUDA device {device} to a GPU index through "
-            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}"
-        )
-    if visible[device].isdigit():
-        return int(visible[device])
-    return _nvml_gpu_index(device)
-
-
-def resolve_ucx_devices(devices: UcxDevices | None, device: Optional[int] = None) -> Optional[str]:
-    """Select the device list for this node's physical GPU and expand GPU tokens.
-
-    Replace ``{GPU}`` and ``{SIBLING_GPU}`` in `devices` with this rank's physical GPU index
-    and its paired sibling (``phys_gpu ^ 1``), resolved through ``CUDA_VISIBLE_DEVICES`` for CUDA
-    device `device` (default: the current one).
-
-    For example, ``"rdma_vf_rail{GPU}:1"`` picks the rail next to the rank's GPU, whereas
-    ``"rdma_vf_rail{SIBLING_GPU}:1"`` picks the sibling rail (assuming paired GPUs per socket with
-    matching sibling RDMA devices visible to the rank) to steer remote KV RDMA traffic off the
-    GPU's primary GPUDirect rail.
-    """
-    phys_gpu = None
-    if isinstance(devices, dict):
-        phys_gpu = _physical_gpu_index(device)
-        if phys_gpu not in devices:
-            raise ValueError(f"ucx_devices has no entry for physical GPU {phys_gpu}")
-        devices = devices[phys_gpu]
-    if not devices or ("{" not in devices and "}" not in devices):
-        return devices
-    resolved = devices
-    if "{GPU}" in resolved or "{SIBLING_GPU}" in resolved:
-        if phys_gpu is None:
-            phys_gpu = _physical_gpu_index(device)
-        resolved = resolved.replace("{GPU}", str(phys_gpu)).replace(
-            "{SIBLING_GPU}", str(phys_gpu ^ 1)
-        )
-    if "{" in resolved or "}" in resolved:
-        raise ValueError(
-            f"UCX devices {devices!r}: unknown token (known: {{GPU}}, {{SIBLING_GPU}})"
-        )
-    return resolved
-
-
-def nixl_ucx_backend_params(devices: UcxDevices | None, device: int | None = None) -> dict:
-    """Resolve the UCX devices for one NIXL agent. None keeps the process settings.
-
-    NIXL's UCX backend reads only ``device_list``: device names split on ", ", each given port 1 (``ucx_devices``, the
-    key its plugin lists, is never read). A device on another port cannot be expressed and raises."""
-    devices = resolve_ucx_devices(devices, device)
-    if not devices:
-        return {}
-    names = []
-    for entry in devices.split(","):
-        name, _, port = entry.strip().partition(":")
-        if not name or port not in ("", "1"):
-            raise ValueError(
-                f"UCX devices {devices!r}: {entry.strip()!r} is not '<device>' or '<device>:1' (NIXL's UCX "
-                "backend uses port 1 of each device)"
-            )
-        names.append(name)
-    return {"device_list": ", ".join(names)}
 
 
 def _log(message: str) -> None:

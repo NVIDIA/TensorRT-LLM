@@ -45,6 +45,7 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
+from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import nixl_ucx_backend_params
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
@@ -13342,7 +13343,6 @@ class KVCacheManagerV2(BaseResourceManager):
         from .remote_donor import (
             check_remote_capacity,
             ensure_rendezvous_directory,
-            nixl_ucx_backend_params,
             resolve_rendezvous_directory,
             start_donation,
         )

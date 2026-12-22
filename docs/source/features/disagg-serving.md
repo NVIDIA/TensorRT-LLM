@@ -234,8 +234,9 @@ Set `cache_transceiver_config.ucx_devices` for KV handoff with the Python transc
 Set `kv_cache_config.remote_cache_config.transport.ucx_devices` independently for remote cache reads and writes.
 Omit either field to keep the UCX settings for that agent.
 
-Each field accepts a comma-separated device string or a mapping from physical GPU indices to device strings.
-NIXL uses port 1. For example, on a worker with `CUDA_VISIBLE_DEVICES=3,1`, CUDA device 0 selects the entry for GPU 3.
+Each field accepts a comma-separated device string or a mapping keyed by the local GPU indices shown by `nvidia-smi`.
+NIXL uses port 1. The mapping uses the GPU's PCI bus ID to look up its index through NVML.
+For example, if a worker's CUDA device 0 is physical GPU 3, it selects the entry for GPU 3 regardless of rank.
 
 ```yaml
 cache_transceiver_config:
@@ -247,6 +248,11 @@ cache_transceiver_config:
 
 Include every GPU that uses the agent. A missing entry fails initialization.
 Workers can share this mapping across nodes with the same GPU and NIC layout.
+
+A fixed string gives each agent the same device list. Existing string templates keep their numbering.
+`{GPU}` uses the numeric entry in `CUDA_VISIBLE_DEVICES`, the CUDA ordinal if unset, or the NVML index for UUIDs.
+`{SIBLING_GPU}` applies XOR 1 to that number. Within a map entry, both tokens use the selected map key.
+
 The mapping limits the devices available to each agent. It does not balance traffic between them.
 Compare throughput and tail latency with the UCX defaults for each workload, especially when GPUs share NICs.
 
