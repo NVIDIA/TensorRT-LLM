@@ -28,6 +28,8 @@ from typing import Tuple
 
 import torch
 
+from tensorrt_llm.logger import logger
+
 from . import later_key_merge
 
 #: FlashInfer's BF16-query / FP8-KV transform mode its decode picks for an FP8 E4M3 cache ("separate_kv").
@@ -99,6 +101,10 @@ def decode_merge(
     ):
         return False
     B, blk, num_heads, head_dim = query.shape
+    logger.info_once(
+        f"[M3.1 DEP] drafter decode + later-key merge: two launches per windowed layer at block {blk}",
+        key=("m31_dep_decode_merge_block", blk),
+    )
     workspace = draft_model._dflash_trtllm_gen_workspace
     pdl = 0 < B <= pdl_max_requests
     _Ops.decode_stats(

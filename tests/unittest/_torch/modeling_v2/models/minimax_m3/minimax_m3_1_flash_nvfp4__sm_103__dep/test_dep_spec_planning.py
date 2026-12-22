@@ -111,15 +111,25 @@ def test_renorm_launches_cover_every_row_once(rows):
         assert ctas == 1 or ctas * (end - start) <= sms
 
 
-def _merge_operands(batch):
-    query = torch.zeros(batch, 8, 64, 128, dtype=torch.bfloat16)
-    key = torch.zeros(batch, 8, 4, 128, dtype=torch.bfloat16)
-    value = torch.zeros(batch, 8, 4, 128, dtype=torch.bfloat16)
+def _merge_operands(batch, blk=8):
+    query = torch.zeros(batch, blk, 64, 128, dtype=torch.bfloat16)
+    key = torch.zeros(batch, blk, 4, 128, dtype=torch.bfloat16)
+    value = torch.zeros(batch, blk, 4, 128, dtype=torch.bfloat16)
     cache = torch.zeros(2 * batch, 2, 4, 32, 128, dtype=torch.bfloat16)
     tables = torch.arange(2 * batch, dtype=torch.int32).view(batch, 2)
     seq_lens = torch.full((batch,), 40, dtype=torch.int32)
-    out = torch.full((batch * 8, 64, 128), 7.0, dtype=torch.bfloat16)
+    out = torch.full((batch * blk, 64, 128), 7.0, dtype=torch.bfloat16)
     return query, key, value, cache, tables, seq_lens, out
+
+
+@pytest.mark.parametrize("blk, taken", [(1, False), (6, False), (7, True), (8, True), (9, False)])
+def test_merge_hooks_take_only_the_tested_blocks(blk, taken):
+    """Both merges take the blocks their GPU tests cover, DSpark's 7 (its max_draft_len in every recipe) and 8, and
+    decline the others."""
+    query, key, value, cache, tables, seq_lens, out = _merge_operands(3, blk)
+    assert later_key_merge.takes(out, query, key, value) is taken
+    window = (4095, 4095)
+    assert decode_merge.takes(query, key, value, cache, tables, seq_lens, window, out) is taken
 
 
 @pytest.mark.parametrize("batch", [24, 25])

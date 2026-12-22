@@ -9,9 +9,11 @@ the per-element accumulation, in fp32. `_merge_kernel` evaluates the same expres
 the q.k reduction laid out as one of the compiled reduction's launch configs (heads per program, warps, chunk). Its
 summation order follows the chunk and the rows per warp, so the output bits depend on the layout.
 
-`LAYOUT` is the layout of every shape this ModelCore runs: block 8, 64 query heads over 4 KV heads, head 128, 1 to 24
-requests per rank. On sm_103 it is the config whose outputs are bitwise those of the compiled merge where any config
-is. At the other shapes it is the config with the fewest differing outputs.
+`LAYOUT` is the layout of every shape this ModelCore runs: the blocks in `BLOCKS` (DSpark's block is its max_draft_len,
+7 in every recipe), 64 query heads over 4 KV heads, head 128, 1 to 24 requests per rank. The compiled merge's own config
+follows the shape and the compile mode (sm_103, torch 2.15, compiled per shape: `LAYOUT` at 1 to 2 requests, 1 to 3 at
+block 7, and 16 heads per program, 4 warps, chunk 64 above); the configs evaluate the same expression and differ only in
+the last bit of a few outputs per million.
 
 `launch` takes the causal attention's statistics either as the base-2 log-sum-exp per row or as the decode's float2
 (max, sum) softmax stats per row; from the stats it computes the log-sum-exp with the instructions of FlashInfer's
@@ -29,10 +31,12 @@ import triton.language as tl
 from torch._inductor.runtime.triton_helpers import libdevice
 from torch._inductor.runtime.triton_helpers import math as tl_math
 
-#: Query heads per KV head, head size and block size of this ModelCore's drafter.
+#: Query heads per KV head and head size of this ModelCore's drafter.
 GROUP = 16
 HEAD_DIM = 128
-BLOCK_SIZE = 8
+#: The blocks the merge takes, each tested bit for bit against the stock path: DSpark's (its max_draft_len, 7 in
+#: every recipe) and 8, the block it took first.
+BLOCKS = (7, 8)
 #: The largest batch (requests per rank) the merge takes.
 MAX_BATCH = 24
 #: (heads per program, num_warps, reduction chunk) of the compiled q.k reduction.
@@ -228,13 +232,13 @@ def _merge_kernel(
 def takes(out, query, block_key, block_value) -> bool:
     """Whether the merge takes these operands: bf16 contiguous `query` [B, blk, 16 * Hkv, 128] and `block_key`
     [B, blk, Hkv, 128], `block_value` of that shape with unit inner stride, contiguous bf16 `out`
-    [B * blk, 16 * Hkv, 128], blk `BLOCK_SIZE` and B 1 to `MAX_BATCH`. Shapes, dtypes and layouts only."""
+    [B * blk, 16 * Hkv, 128], blk in `BLOCKS` and B 1 to `MAX_BATCH`. Shapes, dtypes and layouts only."""
     if query.dim() != 4 or block_key.dim() != 4 or block_value.dim() != 4:
         return False
     B, blk, num_heads, head_dim = query.shape
     num_kv_heads = block_key.shape[2]
     return (
-        blk == BLOCK_SIZE
+        blk in BLOCKS
         and 1 <= B <= MAX_BATCH
         and num_kv_heads > 0
         and num_heads == GROUP * num_kv_heads

@@ -27,9 +27,8 @@ lines run:
 * `later_key_merge.merge_later_keys` (`DFlashForCausalLM._dflash_merge_future_op`): the later-key merge in one
   launch where the stock decode runs.
 
-The two later-key merges are the exception to "exactly": they reproduce the inductor-compiled merge, not the stock eager
-merge. `later_key_merge` gives that compiled merge's bits at the shapes where one of its reduction configs does, and
-the nearest config at the other shapes.
+The two later-key merges are the exception to "exactly": they evaluate the inductor-compiled merge's expression, not the
+stock eager merge's, with one reduction layout for every shape (`later_key_merge`).
 
 Programmatic dependent launch of the drafter forward at 32 ranks: a drafter forward of at most
 `DRAFT_PDL_MAX_REQUESTS` requests launches its q / k norm + RoPE (+ append), its index prelude, its windowed decode
@@ -50,6 +49,10 @@ from . import ctx_store, decode_merge, forward_indices, later_key_merge, qk_norm
 
 #: Requests per step the one-CTA advance and inputs kernels take.
 _BB = 256
+#: Entries per tile and warps of `_refresh_kernel`'s program. A row spans the draft pool's blocks per sequence
+#: (32772 at max_seq_len 1M and 32-token pages), one dependent tile load at a time: 9 loads of 4096, not 33 of 1024.
+_REFRESH_BLOCK = 4096
+_REFRESH_WARPS = 16
 #: The world sizes whose drafter forward runs the one-launch index prelude.
 FORWARD_INDICES_WORLDS = (32,)
 #: Per world size, the largest drafter forward (in requests) whose own launches take PDL (0: none).
@@ -237,8 +240,8 @@ def refresh_tables(offsets, pool_idx, num_seqs, divisor, tables, counts) -> bool
         counts,
         width,
         divisor,
-        BLOCK=1024,
-        num_warps=4,
+        BLOCK=_REFRESH_BLOCK,
+        num_warps=_REFRESH_WARPS,
     )
     return True
 

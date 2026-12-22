@@ -18,6 +18,8 @@
   counter, and `_prepare_kv_for_draft_forward`' increment and rewind amount.
 * The q / k norm + RoPE append writes an FP8 E4M3 draft pool exactly as flashinfer's append of the saturating
   FP8 conversion does.
+* The drafter's block-table refresh (`glue.refresh_tables`) gives `decode_draft_block_table`'s tables and extent
+  counts on the DEP recipes' table width (32772 entries) and a narrow one, with gaps and empty rows.
 * The drafter forward's fused index prelude gives `dflash_paged_indices`' seven tensors across a page boundary and
   with strided query positions, and declines strided context lengths.
 * The vocab-parallel LM head's shard GEMM, at the cuBLASLt configuration its setup fixes for each row count, gives the
@@ -26,11 +28,13 @@
   the current stream reuses that output.
 * The fused fp32 LM head gives `lm_head(x).float()` bit for bit at this ModelCore's head shape for the row counts
   it takes, and declines one row and a head that writes fp32 logits.
-* `later_key_merge.merge_later_keys` agrees with a float64 merge of the same operands, and FP8 E4M3 block keys and
+* `later_key_merge.merge_later_keys`, at DSpark's block 7 and at block 8, agrees with a float64 merge of the same
+  operands and with the stock `dflash_merge_future_block_attention` at 1 to 24 requests, and FP8 E4M3 block keys and
   values give the bits of their bf16 widening. On FP8 E4M3 block keys and values with a finite right window, it
-  agrees with the stock `dflash_merge_future_block_attention` at the PDL request limit and one request past it.
+  agrees with the stock merge at the PDL request limit and one request past it.
 * `decode_merge.decode_merge` gives, bit for bit, FlashInfer's trtllm-gen decode with `return_lse` followed by
-  `later_key_merge.launch` on that log-sum-exp, on bf16 and FP8 E4M3 draft pools, without and with PDL.
+  `later_key_merge.launch` on that log-sum-exp, at blocks 7 and 8, on bf16 and FP8 E4M3 draft pools, without and with
+  PDL.
 """
 
 import pytest
@@ -44,6 +48,7 @@ try:
         decode_merge,
         forward_indices,
         fused_lmhead,
+        glue,
         later_key_merge,
         lmhead_tp,
         qk_norm_rope,
@@ -54,7 +59,10 @@ except NoTarget as exc:
 
 from tensorrt_llm._torch.speculative import block_verification as stock_bv
 from tensorrt_llm._torch.speculative.fused_accept import fused_strict_accept
-from tensorrt_llm._torch.speculative.spec_tail_kernels import strict_accept
+from tensorrt_llm._torch.speculative.spec_tail_kernels import (
+    decode_draft_block_table,
+    strict_accept,
+)
 
 
 def _sm103() -> bool:
@@ -394,6 +402,33 @@ def test_forward_indices_match_stock():
 
 
 @needs_sm103
+@pytest.mark.parametrize("width", [32772, 300])
+@pytest.mark.parametrize("rows", [1, 3, 24])
+def test_refresh_tables_match_stock_block_table(width, rows):
+    g = torch.Generator(device="cuda")
+    g.manual_seed(width + rows)
+    pools, max_rows, divisor = 2, 25, 2
+    offsets = torch.full((pools, max_rows, 2, width), -1, dtype=torch.int32, device="cuda")
+    used = torch.randint(1, width + 1, (max_rows,), device="cuda", generator=g).tolist()
+    used[1] = 0  # an empty row: extent 0
+    for r, n in enumerate(used):
+        offsets[1, r, :, :n] = torch.randint(
+            0, 1 << 20, (n,), device="cuda", generator=g, dtype=torch.int32
+        )
+        # A released entry (-1) below the extent, as a sliding-window pool leaves.
+        if n > 2:
+            offsets[1, r, 0, n // 2] = -1
+    expected_tables = torch.zeros(max_rows, width, dtype=torch.int32, device="cuda")
+    expected_counts = torch.zeros(max_rows, dtype=torch.int64, device="cuda")
+    decode_draft_block_table(offsets[1, :rows, 0], divisor, expected_tables, expected_counts)
+    tables = torch.full_like(expected_tables, 7)
+    counts = torch.full_like(expected_counts, 7)
+    assert glue.refresh_tables(offsets, 1, rows, divisor, tables, counts)
+    assert torch.equal(tables[:rows], expected_tables[:rows])
+    assert torch.equal(counts[:rows], expected_counts[:rows])
+
+
+@needs_sm103
 @pytest.mark.parametrize("fused", [True, False])
 def test_deferred_kv_rewind_replays_as_stock(fused):
     # MV2-EXCEPTION(unit-test): the step tail defers the rewind only while a decode graph is captured, so the deferred
@@ -485,7 +520,9 @@ def test_discarded_pull_finishes_before_the_output_is_reused(monkeypatch):
 
 # -- drafter later-key merge and windowed decode -----------------------------------------------------------------------
 
-HQ, HKV, HD, BLK, PAGE = 64, 4, 128, 8, 32
+HQ, HKV, HD, PAGE = 64, 4, 128, 32
+#: Every block the merges take: DSpark's 7 (its max_draft_len in every recipe) and 8.
+BLOCKS = later_key_merge.BLOCKS
 SCALE = HD**-0.5
 WINDOW = (4095, 4095)
 
@@ -494,33 +531,33 @@ def _bits_equal(a, b):
     return torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
-def _merge_operands(batch, seed):
+def _merge_operands(batch, blk, seed):
     g = torch.Generator(device="cuda")
     g.manual_seed(seed)
-    query = torch.randn(batch, BLK, HQ, HD, device="cuda", generator=g).bfloat16()
-    key = torch.randn(batch, BLK, HKV, HD, device="cuda", generator=g).bfloat16()
-    qkv = torch.randn(batch * BLK, (HQ + 2 * HKV) * HD, device="cuda", generator=g).bfloat16()
-    value = qkv[:, (HQ + HKV) * HD :].reshape(batch, BLK, HKV, HD)
-    out = (torch.randn(batch * BLK, HQ, HD, device="cuda", generator=g) * 0.05).bfloat16()
-    lse_log2 = torch.randn(batch * BLK, HQ, device="cuda", generator=g) * 3.0 + 2.0
+    query = torch.randn(batch, blk, HQ, HD, device="cuda", generator=g).bfloat16()
+    key = torch.randn(batch, blk, HKV, HD, device="cuda", generator=g).bfloat16()
+    qkv = torch.randn(batch * blk, (HQ + 2 * HKV) * HD, device="cuda", generator=g).bfloat16()
+    value = qkv[:, (HQ + HKV) * HD :].reshape(batch, blk, HKV, HD)
+    out = (torch.randn(batch * blk, HQ, HD, device="cuda", generator=g) * 0.05).bfloat16()
+    lse_log2 = torch.randn(batch * blk, HQ, device="cuda", generator=g) * 3.0 + 2.0
     return out, lse_log2, query, key, value
 
 
 def _float64_merge(out, lse_log2, query, key, value, window_right):
     """The causal output `out` merged with the later keys j < k <= j + window_right, in float64."""
-    batch = query.shape[0]
+    batch, blk = query.shape[:2]
     q = query.double()
     k = key.double().repeat_interleave(HQ // HKV, dim=2)
     v = value.double().repeat_interleave(HQ // HKV, dim=2)
     logits = torch.einsum("bjhd,bkhd->bjhk", q, k) * SCALE
-    j = torch.arange(BLK, device="cuda")[:, None]
-    distance = torch.arange(BLK, device="cuda")[None, :] - j
+    j = torch.arange(blk, device="cuda")[:, None]
+    distance = torch.arange(blk, device="cuda")[None, :] - j
     later = (distance > 0) & (distance <= window_right)
     logits = logits.masked_fill(~later[None, :, None, :], float("-inf"))
     later_lse = torch.logsumexp(logits, -1)
     probs = torch.nan_to_num(torch.softmax(logits, -1))
     later_out = torch.einsum("bjhk,bkhd->bjhd", probs, v)
-    causal_lse = lse_log2.double().view(batch, BLK, HQ) * torch.log(
+    causal_lse = lse_log2.double().view(batch, blk, HQ) * torch.log(
         torch.tensor(2.0, dtype=torch.float64)
     )
     weight = torch.where(
@@ -528,15 +565,18 @@ def _float64_merge(out, lse_log2, query, key, value, window_right):
         torch.sigmoid(later_lse - causal_lse),
         torch.zeros_like(later_lse),
     )[..., None]
-    merged = (1 - weight) * out.double().view(batch, BLK, HQ, HD) + weight * later_out
-    return merged.reshape(batch * BLK, HQ, HD)
+    merged = (1 - weight) * out.double().view(batch, blk, HQ, HD) + weight * later_out
+    return merged.reshape(batch * blk, HQ, HD)
 
 
 @needs_sm103
+@pytest.mark.parametrize("blk", BLOCKS)
 @pytest.mark.parametrize("batch", [1, 24])
 @pytest.mark.parametrize("window_right", [3, 4095])
-def test_later_key_merge_matches_float64_and_widens_fp8_keys(batch, window_right):
-    out, lse_log2, query, key, value = _merge_operands(batch, 11 * batch + window_right)
+def test_later_key_merge_matches_float64_and_widens_fp8_keys(blk, batch, window_right):
+    out, lse_log2, query, key, value = _merge_operands(
+        batch, blk, 11 * batch + window_right + 1000 * (8 - blk)
+    )
     merged = out.clone()
     assert later_key_merge.merge_later_keys(
         merged, lse_log2, query, key, value, SCALE, window_right, pdl_max_requests=0
@@ -559,11 +599,32 @@ def test_later_key_merge_matches_float64_and_widens_fp8_keys(batch, window_right
 
 
 @needs_sm103
-@pytest.mark.parametrize("batch", [7, 8])
-def test_later_key_merge_on_fp8_block_matches_stock_merge(batch):
+@pytest.mark.parametrize("blk", BLOCKS)
+@pytest.mark.parametrize("batch", range(1, 25))
+def test_later_key_merge_matches_stock_merge(blk, batch):
+    """The drafter's merge at its window (4095) against the stock eager merge it replaces and a float64 merge: both
+    round the same merge to bf16, so they agree within bf16 rounding."""
     from tensorrt_llm._torch.models.modeling_dflash import dflash_merge_future_block_attention
 
-    out, lse_log2, query, key, value = _merge_operands(batch, 3 * batch)
+    out, lse_log2, query, key, value = _merge_operands(batch, blk, 5 * batch + 1000 * blk)
+    merged = out.clone()
+    assert later_key_merge.merge_later_keys(
+        merged, lse_log2, query, key, value, SCALE, WINDOW[1], pdl_max_requests=7
+    )
+    lse = lse_log2 * torch.log(torch.tensor(2.0)).item()
+    stock = dflash_merge_future_block_attention(out, lse, query, key, value, SCALE, WINDOW[1])
+    torch.testing.assert_close(merged.float(), stock.float(), atol=2e-2, rtol=2e-2)
+    expected = _float64_merge(out, lse_log2, query, key, value, WINDOW[1])
+    torch.testing.assert_close(merged.double(), expected, atol=2e-2, rtol=2e-2)
+
+
+@needs_sm103
+@pytest.mark.parametrize("blk", BLOCKS)
+@pytest.mark.parametrize("batch", [7, 8])
+def test_later_key_merge_on_fp8_block_matches_stock_merge(blk, batch):
+    from tensorrt_llm._torch.models.modeling_dflash import dflash_merge_future_block_attention
+
+    out, lse_log2, query, key, value = _merge_operands(batch, blk, 3 * batch + 1000 * (8 - blk))
     key8 = _kv_for_pool(key, torch.float8_e4m3fn)
     value8 = _kv_for_pool(value, torch.float8_e4m3fn)
     window_right = 3
@@ -571,7 +632,7 @@ def test_later_key_merge_on_fp8_block_matches_stock_merge(batch):
     assert later_key_merge.merge_later_keys(
         merged, lse_log2, query, key8, value8, SCALE, window_right, pdl_max_requests=7
     )
-    lse = lse_log2.view(batch * BLK, HQ) * torch.log(torch.tensor(2.0)).item()
+    lse = lse_log2.view(batch * blk, HQ) * torch.log(torch.tensor(2.0)).item()
     expected = dflash_merge_future_block_attention(
         out, lse, query, key8, value8, SCALE, window_right
     )
@@ -587,33 +648,33 @@ class _Drafter:
         self._dflash_trtllm_gen_sm_count = torch.cuda.get_device_properties(0).multi_processor_count
 
 
-def _decode_operands(batch, cache_dtype, seed):
-    """A layer cache holding each request's context, then its block K / V (in the pool's dtype) at the last BLK
+def _decode_operands(batch, blk, cache_dtype, seed):
+    """A layer cache holding each request's context, then its block K / V (in the pool's dtype) at the last `blk`
     positions; the block K / V are returned in bf16, as the drafter hands them to the hook."""
     g = torch.Generator(device="cuda")
     g.manual_seed(seed)
     cached = torch.randint(1, 3 * WINDOW[0], (batch,), device="cuda", generator=g).tolist()
-    pages_per = -(-(max(cached) + BLK) // PAGE)
+    pages_per = -(-(max(cached) + blk) // PAGE)
     pages = batch * pages_per + 3
     cache = torch.randn(pages, 2, HKV, PAGE, HD, device="cuda", generator=g).bfloat16()
     tables = torch.randperm(pages, device="cuda", generator=g)[: batch * pages_per].int()
     tables = tables.view(batch, pages_per).contiguous()
-    query = (torch.randn(batch, BLK, HQ, HD, device="cuda", generator=g) * 2).bfloat16()
-    key = (torch.randn(batch, BLK, HKV, HD, device="cuda", generator=g) * 2).bfloat16()
-    qkv = torch.randn(batch * BLK, (HQ + 2 * HKV) * HD, device="cuda", generator=g).bfloat16()
-    value = qkv[:, (HQ + HKV) * HD :].reshape(batch, BLK, HKV, HD)
+    query = (torch.randn(batch, blk, HQ, HD, device="cuda", generator=g) * 2).bfloat16()
+    key = (torch.randn(batch, blk, HKV, HD, device="cuda", generator=g) * 2).bfloat16()
+    qkv = torch.randn(batch * blk, (HQ + 2 * HKV) * HD, device="cuda", generator=g).bfloat16()
+    value = qkv[:, (HQ + HKV) * HD :].reshape(batch, blk, HKV, HD)
     cache = _kv_for_pool(cache, cache_dtype)
     pool_key, pool_value = (
         _kv_for_pool(key, cache_dtype),
         _kv_for_pool(value, cache_dtype),
     )
     for b, c in enumerate(cached):
-        pos = torch.arange(c, c + BLK, device="cuda")
+        pos = torch.arange(c, c + blk, device="cuda")
         page_ids = tables[b, pos // PAGE].long()
         for h in range(HKV):
             cache[page_ids, 0, h, pos % PAGE] = pool_key[b, :, h]
             cache[page_ids, 1, h, pos % PAGE] = pool_value[b, :, h]
-    seq_lens = torch.tensor([c + BLK for c in cached], dtype=torch.int32, device="cuda")
+    seq_lens = torch.tensor([c + blk for c in cached], dtype=torch.int32, device="cuda")
     return query, key, value, cache, tables, seq_lens, pages_per * PAGE
 
 
@@ -626,6 +687,7 @@ def _bind_native_ops():
 
 
 @needs_sm103
+@pytest.mark.parametrize("blk", BLOCKS)
 @pytest.mark.parametrize(
     "cache_dtype, batch, pdl_max_requests",
     [
@@ -635,21 +697,21 @@ def _bind_native_ops():
         (torch.bfloat16, 24, 0),
     ],
 )
-def test_decode_merge_matches_decode_with_lse_and_merge(cache_dtype, batch, pdl_max_requests):
+def test_decode_merge_matches_decode_with_lse_and_merge(blk, cache_dtype, batch, pdl_max_requests):
     import flashinfer.decode
 
     _bind_native_ops()
     drafter = _Drafter()
     query, key, value, cache, tables, seq_lens, max_seq_len = _decode_operands(
-        batch, cache_dtype, 100 * batch + pdl_max_requests
+        batch, blk, cache_dtype, 100 * batch + pdl_max_requests + 1000 * (8 - blk)
     )
     pdl = batch <= pdl_max_requests
-    expected = torch.empty(batch * BLK, HQ, HD, dtype=torch.bfloat16, device="cuda")
+    expected = torch.empty(batch * blk, HQ, HD, dtype=torch.bfloat16, device="cuda")
     _, lse_log2 = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
         query=query.view(-1, HQ, HD), kv_cache=(cache[:, 0], cache[:, 1]),
         workspace_buffer=drafter._dflash_trtllm_gen_workspace, block_tables=tables, seq_lens=seq_lens,
         max_seq_len=max_seq_len, bmm1_scale=SCALE, bmm2_scale=1.0, window_left=WINDOW[0], out=expected,
-        sinks=None, enable_pdl=pdl, kv_layout="HND", backend="trtllm-gen", q_len_per_req=BLK, max_q_len=None,
+        sinks=None, enable_pdl=pdl, kv_layout="HND", backend="trtllm-gen", q_len_per_req=blk, max_q_len=None,
         cum_seq_lens_q=None, kv_cache_sf=None, uses_shared_paged_kv_idx=True, bmm1_scale_log2=None,
         return_lse=True, multi_ctas_kv_counter_buffer=drafter._dflash_trtllm_gen_counters,
     )  # fmt: skip
