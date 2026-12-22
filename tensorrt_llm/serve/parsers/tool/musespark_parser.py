@@ -121,9 +121,11 @@ class _Invoke:
     closed: bool = False
     # Whether the body is a bare JSON object. None until the first non-space character arrives.
     json_body: Optional[bool] = None
-    # How far `_BlockScan` has read the parameter tags, and whether a value is open there.
-    tags_to: int = 0
-    in_value: bool = False
+    # How far `_BlockScan` has read the parameters. In a parameter, the text that ends the part
+    # that the scan is in: the quote that closes the name, the `>` that closes the opening tag,
+    # or `</atem:parameter>`. None outside the parameters.
+    params_to: int = 0
+    param_until: Optional[str] = None
 
 
 class _BlockScan:
@@ -158,10 +160,13 @@ class _BlockScan:
     `<|start|>assistant to=NAME<|message|>` or `<|start|>assistant<|message|>`.
     The block ends before the header, or before an `<|eom|>` or `<|eot|>`
     right before the header. Without a header after them, `<|eom|>`, `<|eot|>`
-    and `<|start|>` do not end the block. A parameter value of the last invoke
-    can quote a whole header, so a header in it does not end the block either.
-    A value runs from `<atem:parameter` to the next `</atem:parameter>`. Thus a
-    value that does not close keeps the next message in the block.
+    and `<|start|>` do not end the block. A parameter of the last invoke can
+    quote a whole header in its name or value, so a header in it does not end
+    the block either. A parameter runs from `<atem:parameter` to the first
+    `</atem:parameter>` after its opening tag. As in
+    `MuseSparkToolParser._PARAM_RE`, a quoted name runs to its closing quote,
+    and the opening tag ends at the first `>` after the name. Thus a parameter
+    that does not close keeps the next message in the block.
 
     `scan` continues from where the previous call stopped, so it reads a
     streamed body only once. Only the header of a next message, which is
@@ -199,8 +204,9 @@ class _BlockScan:
     _STRING_RE = re.compile(r'["\\\x00-\x1f]')
     _NON_SPACE_RE = re.compile(r"\S")
     _MARKERS = (_BLOCK_END, _INVOKE_END, _INVOKE_OPEN, *MESSAGE_ENDS)
-    # The tags that open and close a parameter value.
-    _PARAM_TAG_RE = re.compile(re.escape(_PARAM_OPEN) + "|" + re.escape(_PARAM_END))
+    # The start of a quoted name after `<atem:parameter`, as `MuseSparkToolParser._PARAM_RE`
+    # reads it.
+    _QUOTED_NAME_RE = re.compile(r"\s+name=([\"'])")
     # The header of a next message. Before `to=` it takes white space, as
     # `MuseSparkToolParser._HEADER_RE` does. A longer white-space run or recipient name does
     # not make a header, so a header that the scan holds while it arrives stays short.
@@ -238,7 +244,7 @@ class _BlockScan:
         """Continue the scan over `body`, which can only have grown since the last call.
 
         Unless `final`, the scan holds a marker that can still be arriving, an opening
-        tag whose `>` has not arrived, and an end of a message outside a value whose
+        tag whose `>` has not arrived, and an end of a message outside a parameter whose
         next header can still be arriving. The next call continues at it.
         """
         i = self.pos
@@ -328,7 +334,7 @@ class _BlockScan:
                 continue
             i = m.end()
             if marker in self.MESSAGE_ENDS:
-                if self._in_value(body, m.start()):
+                if self._in_parameter(body, m.start()):
                     continue
                 starts = self._next_message_starts(body, m, final)
                 if starts is None:
@@ -349,19 +355,41 @@ class _BlockScan:
                 self.end_len = len(_BLOCK_END)
         self.pos = i
 
-    def _in_value(self, body: str, at: int) -> bool:
-        """Whether `at` is in a parameter value of the last invoke, if its parameters are XML.
+    def _in_parameter(self, body: str, at: int) -> bool:
+        """Whether `at` is in a parameter of the last invoke, if its parameters are XML.
 
-        It reads the parameter tags of the invoke from where the previous call stopped, so
-        it reads each tag once.
+        It reads the parameters of the invoke from where the previous call stopped, so it
+        does not read the text before that point again.
         """
         if not self.invokes or self.invokes[-1].json_body:
             return False
         invoke = self.invokes[-1]
-        for m in self._PARAM_TAG_RE.finditer(body, max(invoke.tags_to, invoke.start), at):
-            invoke.in_value = m.group() != _PARAM_END
-        invoke.tags_to = max(invoke.tags_to, at)
-        return invoke.in_value
+        i = max(invoke.params_to, invoke.start)
+        while i < at:
+            if invoke.param_until is None:
+                start = body.find(_PARAM_OPEN, i, at)
+                if start < 0:
+                    break
+                i = start + len(_PARAM_OPEN)
+                name = self._QUOTED_NAME_RE.match(body, i, at)
+                if name is None:
+                    invoke.param_until = ">"
+                else:
+                    invoke.param_until = name.group(1)
+                    i = name.end()
+                continue
+            end = body.find(invoke.param_until, i, at)
+            if end < 0:
+                break
+            i = end + len(invoke.param_until)
+            if invoke.param_until == _PARAM_END:
+                invoke.param_until = None
+            elif invoke.param_until == ">":
+                invoke.param_until = _PARAM_END
+            else:
+                invoke.param_until = ">"
+        invoke.params_to = max(invoke.params_to, at)
+        return invoke.param_until is not None
 
     @classmethod
     def _may_open_marker(cls, tail: str) -> bool:

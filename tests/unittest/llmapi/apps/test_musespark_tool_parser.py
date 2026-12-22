@@ -220,6 +220,52 @@ def musespark_xml_code_call(value: str) -> str:
     )
 
 
+def musespark_xml_parameter_call(attributes: str, value: str) -> str:
+    """A call with one parameter, `<atem:parameter {attributes}>{value}`, then the answer."""
+    return (
+        f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+        f"<atem:parameter {attributes}>{value}</atem:parameter>\n</atem:invoke>\n"
+        f"</atem:function_calls>{MS_DONE}"
+    )
+
+
+# Opening tags that quote a parameter end or a header, and the arguments that they give: (text,
+# arguments). A quoted name runs to its closing quote, and the opening tag ends at the first `>`
+# after the name. Thus the parameter end there does not close the value.
+_MS_HEADER = f"{MS_S}assistant to=get_time{MS_M}"
+MS_OPENING_TAG_TEXTS = {
+    "end_in_double_quoted_name": (
+        musespark_xml_parameter_call('name="key</atem:parameter>"', f"a{_MS_HEADER}b"),
+        {"key</atem:parameter>": f"a{_MS_HEADER}b"},
+    ),
+    "gt_and_end_in_double_quoted_name": (
+        musespark_xml_parameter_call('name="k>v</atem:parameter>"', f"a{_MS_HEADER}b"),
+        {"k>v</atem:parameter>": f"a{_MS_HEADER}b"},
+    ),
+    "gt_and_end_in_single_quoted_name": (
+        musespark_xml_parameter_call("name='k>v</atem:parameter>'", f"a{_MS_HEADER}b"),
+        {"k>v</atem:parameter>": f"a{_MS_HEADER}b"},
+    ),
+    "header_in_quoted_name": (
+        musespark_xml_parameter_call(f'name="a{_MS_HEADER}b"', "v"),
+        {f"a{_MS_HEADER}b": "v"},
+    ),
+    "end_in_attribute": (
+        musespark_xml_parameter_call('name="key" note="</atem:parameter>"', f"a{_MS_HEADER}b"),
+        {"key": f'">a{_MS_HEADER}b'},
+    ),
+    "end_in_attribute_after_unquoted_name": (
+        musespark_xml_parameter_call('name=key note="</atem:parameter>"', f"a{_MS_HEADER}b"),
+        {"key": f'">a{_MS_HEADER}b'},
+    ),
+    # The `>` of `<|start|>` ends the tag.
+    "header_in_attribute": (
+        musespark_xml_parameter_call(f'name="key" note="{_MS_HEADER}"', "v"),
+        {"key": f'assistant to=get_time{MS_M}">v'},
+    ),
+}
+
+
 # An XML-parameter call with an odd quote in a value, both closers on its line, then the answer.
 MS_ODD_QUOTE_TEXT = (
     f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather">\n'
@@ -263,20 +309,13 @@ def musespark_calls_as_dicts(calls):
     return [(c.tool_index, c.name, json.loads(c.parameters)) for c in calls]
 
 
-def musespark_stream_chunks(musespark_parser, tools, text, chunks):
-    """Feed `text` in chunks; return (normal_text, [(idx, name, args_json)])."""
-    text_parts = []
+def musespark_join_stream(results):
+    """Join streamed results into (normal_text, [(idx, name, args_json)]).
+
+    Each call must send its name once, with empty parameters, before its arguments.
+    """
     names, args = {}, {}
-    pos = 0
-    results = []
-    for n in chunks:
-        results.append(musespark_parser.parse_streaming_increment(text[pos : pos + n], tools))
-        pos += n
-    if pos < len(text):
-        results.append(musespark_parser.parse_streaming_increment(text[pos:], tools))
-    results.append(musespark_parser.finish(tools))
     for r in results:
-        text_parts.append(r.normal_text)
         for c in r.calls:
             if c.name is not None:
                 assert c.tool_index not in names, "name sent twice"
@@ -286,7 +325,20 @@ def musespark_stream_chunks(musespark_parser, tools, text, chunks):
                 assert c.tool_index in names, "arguments before name"
                 args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
     assembled = [(i, names[i], args.get(i, "")) for i in sorted(names)]
-    return "".join(text_parts), assembled
+    return "".join(r.normal_text for r in results), assembled
+
+
+def musespark_stream_chunks(musespark_parser, tools, text, chunks):
+    """Feed `text` in chunks; return (normal_text, [(idx, name, args_json)])."""
+    pos = 0
+    results = []
+    for n in chunks:
+        results.append(musespark_parser.parse_streaming_increment(text[pos : pos + n], tools))
+        pos += n
+    if pos < len(text):
+        results.append(musespark_parser.parse_streaming_increment(text[pos:], tools))
+    results.append(musespark_parser.finish(tools))
+    return musespark_join_stream(results)
 
 
 # ------------------------------------------------------------- has_tool_call
@@ -800,6 +852,29 @@ def test_musespark_message_framing_in_an_xml_value_is_argument_text(
 
 
 @pytest.mark.parametrize(
+    "text, arguments", list(MS_OPENING_TAG_TEXTS.values()), ids=list(MS_OPENING_TAG_TEXTS)
+)
+def test_musespark_opening_tag_is_read_before_its_value(
+    text: str, arguments: dict[str, Any], musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """A value starts after its whole opening tag.
+
+    A quoted name runs to its closing quote, and the tag ends at the first `>`
+    after the name. Thus a parameter end in the tag does not close the value,
+    and a header in the tag or in the value does not end the block.
+    """
+    expected = [(0, "get_weather", arguments)]
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    assert r.normal_text == "Done."
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [3] * (len(text) // 3)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal.strip() == "Done."
+
+
+@pytest.mark.parametrize(
     "text, split_after, expected",
     list(MS_SPLIT_TAG_TEXTS.values()),
     ids=list(MS_SPLIT_TAG_TEXTS),
@@ -1192,39 +1267,51 @@ def test_musespark_text_searched_again_is_not_read_as_json(
     assert len(scanned) <= 10 * invokes
 
 
-class _SpanRecorder:
-    """Wraps a compiled pattern and records how many characters each `finditer` reads."""
+class _FindRecorder(str):
+    """A `str` that records how many characters each `find` reads."""
 
-    def __init__(self, pattern, spans):
-        self._pattern, self._spans = pattern, spans
+    def __new__(cls, text: str, reads: list[int]) -> "_FindRecorder":
+        recorder = super().__new__(cls, text)
+        recorder.reads = reads
+        return recorder
 
-    def finditer(self, text, pos, endpos):
-        self._spans.append(endpos - pos)
-        return self._pattern.finditer(text, pos, endpos)
+    def find(self, sub, start=None, end=None):
+        found = super().find(sub, start, end)
+        start = 0 if start is None else start
+        stop = found + len(sub) if found >= 0 else len(self) if end is None else end
+        self.reads.append(stop - start)
+        return found
 
 
 def test_musespark_headers_in_a_value_are_read_once(
     monkeypatch: pytest.MonkeyPatch, musespark_sample_tools: list[ChatCompletionToolsParam]
 ) -> None:
-    """The scan reads each parameter tag once, however many headers a value quotes.
+    """The scan reads the parameters once, however many headers a value quotes.
 
     A search back to the start of the invoke for each header would take time
     quadratic in the number of headers.
     """
-    spans = []
-    monkeypatch.setattr(_BlockScan, "_PARAM_TAG_RE", _SpanRecorder(_BlockScan._PARAM_TAG_RE, spans))
+    reads = []
+    in_parameter = _BlockScan._in_parameter
+    monkeypatch.setattr(
+        _BlockScan,
+        "_in_parameter",
+        lambda scan, body, at: in_parameter(scan, _FindRecorder(body, reads), at),
+    )
     value = f"x{MS_S}assistant to=get_time{MS_M}" * 500
     text = musespark_xml_code_call(value)
     expected = [(0, "get_weather", {"code": value})]
     r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
     assert musespark_calls_as_dicts(r.calls) == expected
-    assert sum(spans) <= len(text)
-    spans.clear()
+    assert len(reads) >= value.count(MS_S)
+    assert sum(reads) <= len(text)
+    reads.clear()
     _, calls = musespark_stream_chunks(
         MuseSparkToolParser(), musespark_sample_tools, text, [7] * (len(text) // 7)
     )
     assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
-    assert sum(spans) <= len(text)
+    assert len(reads) >= value.count(MS_S)
+    assert sum(reads) <= len(text)
 
 
 def _stream_through_reasoning_parser(tool_parser, tools, text, chunk=4):
@@ -1252,15 +1339,8 @@ def _stream_through_both_parsers(
     ]
     results.append(tp.parse_streaming_increment(rp.finish().content or "", tools))
     results.append(tp.finish(tools))
-    names, args = {}, {}
-    for r in results:
-        for c in r.calls:
-            if c.name:
-                names[c.tool_index] = c.name
-            else:
-                args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
-    calls = [(i, names[i], json.loads(args[i])) for i in sorted(names)]
-    return "".join(r.normal_text for r in results), calls
+    normal, calls = musespark_join_stream(results)
+    return normal, [(i, name, json.loads(args)) for i, name, args in calls]
 
 
 _WHITESPACE_RUN_STREAMS = {
@@ -1417,6 +1497,7 @@ EQUIV_TEXTS = [
     *MS_QUOTED_END_TEXTS.values(),
     *MS_STRAY_END_TEXTS.values(),
     *(musespark_xml_code_call(value) for value in [*MS_MESSAGE_END_VALUES, *MS_HEADER_VALUES]),
+    *(text for text, _ in MS_OPENING_TAG_TEXTS.values()),
     MS_ODD_QUOTE_TEXT,
     f" to=get_time{MS_M}{MS_STRICT_TIME.begin}",
 ]
