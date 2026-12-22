@@ -139,6 +139,8 @@ class CopySite(CopySiteEnum):
     DSA_EXPANDED_KV_LENS = ("dsa.expanded_kv_lens", Direction.D2D)
     DSA_EXPANDED_BLOCK_TABLE = ("dsa.expanded_block_table", Direction.D2D)
     # FlashInferAttentionMetadata.
+    ATTN_MULTI_ITEM_PREFIX_LENS = ("attn.multi_item_prefix_lens", Direction.H2D)
+    ATTN_MULTI_ITEM_MAX_LENS = ("attn.multi_item_max_lens", Direction.H2D)
     ATTN_MULTI_ITEM_MASK = ("attn.multi_item_mask", Direction.D2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
