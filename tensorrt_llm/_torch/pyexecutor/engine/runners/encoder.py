@@ -9,7 +9,7 @@ import gc
 import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from typing import Any
 
 import torch
@@ -973,6 +973,29 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             sequence_lengths=sequence_lengths,
         )
 
+    @cached_property
+    def _has_dynamic_per_tensor_scales(self) -> bool:
+        """Check the loaded linear layers once, on the first padded graph hit."""
+        from tensorrt_llm._torch.modules.linear import (
+            FP8QDQLinearMethod,
+            NVFP4LinearMethod,
+            W4A8MXFP4FP8LinearMethod,
+            W4A8NVFP4FP8LinearMethod,
+        )
+
+        for layer in self._model.modules():
+            method = getattr(layer, "quant_method", None)
+            # Weight-only and block-scaled subclasses use different activation paths.
+            if type(method) is FP8QDQLinearMethod:
+                if method.get_static_input_scale(layer) is None:
+                    return True
+            elif type(method) in (NVFP4LinearMethod, W4A8NVFP4FP8LinearMethod):
+                if layer.input_scale is None or layer.force_dynamic_quantization:
+                    return True
+            elif type(method) is W4A8MXFP4FP8LinearMethod:
+                return True
+        return False
+
     def _prepare_multi_item_graph_inputs(
         self,
         input_ids: list[int],
@@ -998,6 +1021,9 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             return None
 
         needs_padding = tuple(seq_lens) != key.seq_lens
+        # Dummy tokens can change the activation maximum used to quantize real tokens.
+        if needs_padding and self._has_dynamic_per_tensor_scales:
+            return None
         # The ordinary extra-input buffer only pads the end of a tensor.
         if needs_padding and any(
             spec.symbolic_dim()[0] == "num_tokens" for spec in runner.extra_input_specs

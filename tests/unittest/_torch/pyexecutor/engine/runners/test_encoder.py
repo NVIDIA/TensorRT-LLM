@@ -18,6 +18,15 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.modules.linear import (
+    FP8QDQLinearMethod,
+    LinearMethodBase,
+    NVFP4LinearMethod,
+    W4A8MXFP4FP8LinearMethod,
+    W4A8MXFP4MXFP8LinearMethod,
+    W4A8NVFP4FP8LinearMethod,
+    W8A16FP8LinearMethod,
+)
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import EncoderCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners import encoder as encoder_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder import (
@@ -405,6 +414,7 @@ def _graph_enabled_runner(
 ) -> EncoderRunner:
     """An EncoderRunner whose graph runner is enabled but has no declared extra inputs."""
     runner = object.__new__(EncoderRunner)
+    runner._model = torch.nn.Module()
     runner._encoder_cuda_graph_runner = SimpleNamespace(
         enabled=True,
         extra_input_specs=[],
@@ -445,6 +455,51 @@ def test_multi_item_graph_pads_whole_items(parts: list[int], padding: list[int])
     runner._stage_encoder_tokens.assert_called_once_with(
         tokens + [0] * (20 - length), (20,), [padded]
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "has_scale", "force_dynamic", "width", "expect_eager"),
+    [
+        (FP8QDQLinearMethod(), True, True, 8, True),
+        (FP8QDQLinearMethod(), False, False, 8, True),
+        (FP8QDQLinearMethod(), True, False, 8, False),
+        (FP8QDQLinearMethod(), True, True, 4, False),
+        (W8A16FP8LinearMethod(), False, False, 8, False),
+        (NVFP4LinearMethod(), True, True, 8, True),
+        (NVFP4LinearMethod(), True, False, 8, False),
+        (W4A8NVFP4FP8LinearMethod(), False, False, 8, True),
+        (W4A8MXFP4FP8LinearMethod(), True, False, 8, True),
+        (W4A8MXFP4MXFP8LinearMethod(), False, False, 8, False),
+    ],
+)
+def test_multi_item_graph_padding_with_activation_scales(
+    method: LinearMethodBase, has_scale: bool, force_dynamic: bool, width: int, expect_eager: bool
+) -> None:
+    runner = _graph_enabled_runner()
+    layer = torch.nn.Module()
+    layer.quant_method = method
+    layer.input_scale = torch.ones(1) if has_scale else None
+    layer.force_dynamic_quantization = force_dynamic
+    runner._model.add_module("proj", layer)
+    metadata = Mock()
+    key = encoder_module.MultiItemEncoderKey((width,))
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(metadata, key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+    tokens = [11, 12, 13, 14]
+
+    prepared = runner._prepare_inputs(
+        PackedInputs(tokens, [4], [[1, 1]], gather_context_logits=True)
+    )
+
+    if expect_eager:
+        metadata.update_multi_item_cuda_graph.assert_not_called()
+        runner._stage_encoder_tokens.assert_not_called()
+        runner._prepare_encoder_batch.assert_called_once_with(
+            tokens, [4], multi_item_part_lens=[[1, 1]], model_inputs={}, allow_cuda_graph=False
+        )
+    else:
+        assert prepared.multi_item_graph_key == key
+        runner._prepare_encoder_batch.assert_not_called()
 
 
 def test_multi_item_graph_validates_declared_inputs_before_eager_fallback() -> None:
