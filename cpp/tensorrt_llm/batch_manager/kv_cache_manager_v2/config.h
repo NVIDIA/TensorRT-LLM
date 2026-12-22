@@ -510,7 +510,7 @@ inline std::vector<BufferConfig> const& layerBuffers(LayerConfig const& layer)
 enum class RegionAllocationUnit : std::uint8_t
 {
     kRequest,    //!< One slot per KV cache and beam, held for the cache's lifetime.
-    kTokenBlock, //!< One page per token block. Not supported yet.
+    kTokenBlock, //!< One page per token block, as an attention layer's buffers have.
 };
 
 //! One buffer of a region. The layer id places the buffer in the per-layer address
@@ -521,12 +521,16 @@ struct RegionBuffer
     BufferConfig buffer;
 };
 
-//! Buffers that share a life cycle of the region's own. The life cycle is never merged
-//! with another one, even one whose parameters are equal.
+//! A region groups buffers that the manager allocates and releases together.
+//! Each region has its own lifecycle, even when two regions have equal parameters.
 //!
-//! Only request regions with the PRIVATE reuse policy are supported: one slot per living
-//! KV cache and beam, never published for reuse, returned when the cache closes. Each
-//! buffer sits on a layer that has an SsmLayerConfig.
+//! A request region holds one working slot per living KV cache and beam on SsmLayerConfig layers.
+//! PRIVATE state stays with its request. Each REQUIRED group can save checkpoints at different positions.
+//! Reuse requires a checkpoint at the same exact token position for every REQUIRED SSM group.
+//!
+//! A token-block region holds one page per block on AttentionLayerConfig layers.
+//! Its REQUIRED attention lifecycle covers the full history or a trailing window, without sink blocks.
+//! Each layer config can be empty when regions own all its buffers.
 struct RegionConfig
 {
     std::string name;
@@ -534,11 +538,16 @@ struct RegionConfig
     ReusePolicy reusePolicy = ReusePolicy::PRIVATE;
     std::vector<RegionBuffer> buffers;
 
+    //! Sliding window of a token-block region, in tokens; nullopt keeps every block. Unset on a
+    //! request region.
+    std::optional<int> windowSize;
+
     //! GPU slot count of the region's pool group. When set, the region's life cycle gets a
     //! pool group of its own with exactly this many hot-tier slots; ratio-based sizing at
     //! construction, in resize() and adjust(), and in tuner targets leaves that group at
     //! this size. A GPU quota too small to hold it is raised, as for the constraint floors.
-    //! When unset, the region is sized by ratio like any other life cycle.
+    //! When unset, the region is sized by ratio like any other life cycle. Unset on a
+    //! token-block region.
     std::optional<std::int64_t> fixedSlotCount;
 
     //! Checks of the region alone; KVCacheManagerConfig::validate() checks it against the layers.

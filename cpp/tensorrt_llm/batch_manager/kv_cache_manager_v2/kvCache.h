@@ -389,6 +389,9 @@ public:
     // stopped, or an exception). Cannot be combined with isEnd.
     void commit(TokenSpan tokens, bool isEnd = false, bool ssmFromPending = false);
 
+    //! Commit tokens and snapshot only these live, non-private request groups at the endpoint.
+    void commitWithSnapshots(TokenSpan tokens, std::vector<LifeCycleId> const& groups, bool isEnd = false);
+
     // Stop committing (called by close() automatically).
     void stopCommitting();
 
@@ -403,7 +406,7 @@ public:
     // releaseSsmSnapshotSlot(), and on suspend(), stopCommitting() and close().
     //
     // Returns the slot id (the index space of getSsmBlockBaseIndex()), or nullopt if
-    // committing has stopped or no GPU page is available, even after eviction.
+    // committing has stopped, no GPU page is available, or several groups need a snapshot.
     // Throws LogicError if the cache is not active, a page is already pending, or the
     // manager has no SSM life cycle.
     std::optional<int> acquireSsmSnapshotSlot();
@@ -776,7 +779,8 @@ private:
     // Snapshot a partial (non-full) final block at `ordinal` into the radix tree,
     // copying partial attention pages and optionally the SSM snapshot (from the
     // pending snapshot page if `ssmFromPending`).
-    void _snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, bool ssmFromPending = false);
+    void _snapshotPartialBlockToTree(
+        BlockOrdinal ordinal, Span<LifeCycleId const> snapshots, bool ssmFromPending = false);
     // Returns [stale_begin, stale_end) block ordinal range for a SWA lifecycle.
     HalfOpenRange<BlockOrdinal> _getStaleRange(int historyLength, LifeCycle const& lc) const;
 
@@ -837,12 +841,13 @@ private:
     // `isLast` mirrors Python's is_last parameter: when True (or on VIRTUAL_STOP),
     // transitions to USER_STOP and calls _onStopCommitting() internally.
     // Caller must have recordEventScope() open so finishEvent() works.
-    // `commitSsm` snapshots the current SSM state for this block; `moveSsm`
+    // `snapshots` selects the SSM groups to save at this endpoint. `moveSsm`
     // moves (vs copies) the live SSM page into the tree (caller must guarantee
     // no later writes to this KvCache's memory); `ssmFromPending` takes the
     // snapshot from the pending SSM snapshot page instead of the live page.
     // Mirrors Python's _commit_block.
-    void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false, bool ssmFromPending = false);
+    void _commitBlock(int ord, bool isLast, Span<LifeCycleId const> snapshots = {}, bool moveSsm = false,
+        bool ssmFromPending = false);
 
     //! Lock a freshly committed page, skipping redundant same-stream event waits when its
     //! readyEvent is the active recordEventScope()'s finish event on the same CUDA stream.
@@ -850,7 +855,7 @@ private:
 
     // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
     // The caller holds the API lock.
-    void _commit(TokenSpan tokens, bool isEnd, bool ssmFromPending);
+    void _commit(TokenSpan tokens, bool isEnd, bool ssmFromPending, Span<LifeCycleId const> snapshots);
 
     // Release the pending SSM snapshot page, if any. Its lock records the cache's finish
     // event: the current one inside a recordEventScope(), else a new one on the cache stream.

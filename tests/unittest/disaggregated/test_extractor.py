@@ -57,7 +57,13 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     Mapping,
 )
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig as KvCacheConfigV2
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, LayerId, SsmLayerConfig
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttnLifeCycle,
+    CacheTier,
+    LayerId,
+    SsmLayerConfig,
+    SsmLifeCycle,
+)
 
 
 class DummyRankInfo:
@@ -268,6 +274,22 @@ def test_layer_group_meta_serialization():
     assert KVCachePageTable.from_dict(d).layer_groups[0].pool_views[0].num_kv_heads is None
 
 
+def _fake_group_life_cycle(impl):
+    """Derive the group's lifecycle from its first layer, including recurrent groups."""
+
+    def get_group_life_cycle(group_id: int) -> AttnLifeCycle | SsmLifeCycle:
+        layers = impl.init_config.layers
+        first = int(impl.buffer_grouping[group_id][0].layer_id)
+        if first >= len(layers):
+            return AttnLifeCycle(None, 0)
+        layer = layers[first]
+        if isinstance(layer, SsmLayerConfig):
+            return SsmLifeCycle(layer.reuse_policy)
+        return AttnLifeCycle(layer.window_size, 0)
+
+    return get_group_life_cycle
+
+
 def _make_fake_v2_manager(
     attrs,
     role_mapper_kinds,
@@ -338,10 +360,17 @@ def _make_fake_v2_manager(
         ),
         pool_group_descs=[pg_desc],
     )
+    impl.get_group_life_cycle = _fake_group_life_cycle(impl)
+
+    def group_window_size(group: int) -> int | None:
+        lifecycle = impl.get_group_life_cycle(group)
+        return lifecycle.window_size if isinstance(lifecycle, AttnLifeCycle) else None
+
     return Mock(
         spec=KVCacheManagerV2,
         dkv=None,
         independent_draft_layer_ids=frozenset(),
+        layer_group_window_size=group_window_size,
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,
@@ -1031,6 +1060,7 @@ def _make_fake_v2_mamba_manager(*, ple_on_layer=1):
         ),
         pool_group_descs=[recurrent_pg, attention_pg],
     )
+    manager.impl.get_group_life_cycle = _fake_group_life_cycle(manager.impl)
     manager.pp_layers = [0, 1, 2]
     manager._mamba_layer_mask = [True, True, False]
     manager.local_num_mamba_layers = 2

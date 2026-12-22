@@ -1925,7 +1925,7 @@ void KvCache::_reattachOrphanTreeBlocks(BlockOrdinal lastOrdinal, RootBlock& roo
 // tree. Mirrors Python's _snapshot_partial_block_to_tree.
 // ---------------------------------------------------------------------------
 
-void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, bool ssmFromPending)
+void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, Span<LifeCycleId const> snapshots, bool ssmFromPending)
 {
     int const start = ordinal.value() * mTokensPerBlock;
     int const end = std::min(start + mTokensPerBlock, static_cast<int>(mCommittedTokens.size()));
@@ -1978,10 +1978,9 @@ void KvCache::_snapshotPartialBlockToTree(BlockOrdinal ordinal, bool commitSsm, 
             attachedLcs.push_back(lcIdx);
         }
     }
-    if (commitSsm)
+    for (auto const lcId : snapshots)
     {
-        for (auto lcId : mManager->lifeCycles().ssmLifeCycleIds())
-            _snapshotSsmToTreeBlock(treeBlock, lcId, start + numTokens, /*move=*/false, ssmFromPending);
+        _snapshotSsmToTreeBlock(treeBlock, lcId, start + numTokens, /*move=*/false, ssmFromPending);
     }
     if (treeBlock->eventSink)
     {
@@ -2827,7 +2826,7 @@ SharedPageLock KvCache::_lockCommittedPage(
 // calls _onStopCommitting() — callers do not need post-call cleanup.
 // ---------------------------------------------------------------------------
 
-void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, bool ssmFromPending)
+void KvCache::_commitBlock(int ord, bool isLast, Span<LifeCycleId const> snapshots, bool moveSsm, bool ssmFromPending)
 {
     TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
     TLLM_CHECK_DEBUG(ord == mNumCommittedBlocks);
@@ -3041,11 +3040,13 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
     }
     TLLM_CHECK_DEBUG(!didCommit || _getTreeBlock(static_cast<BlockOrdinal>(ord)) == newBlock);
 
-    if (didCommit && commitSsm)
+    if (didCommit)
     {
-        for (auto lcId : mManager->lifeCycles().ssmLifeCycleIds())
+        for (auto const lcId : snapshots)
+        {
             _snapshotSsmToTreeBlock(
                 newBlock, lcId, start + static_cast<int>(tokenBlock.size()), moveSsm, ssmFromPending);
+        }
     }
 
     if (sb.isCommitted())
@@ -3095,7 +3096,7 @@ void KvCache::commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     auto const apiLock = mManager->lockExclusive();
     if (!ssmFromPending)
     {
-        _commit(tokens, isEnd, /*ssmFromPending=*/false);
+        _commit(tokens, isEnd, /*ssmFromPending=*/false, toSpan(mManager->lifeCycles().ssmLifeCycleIds()));
         return;
     }
     if (isEnd)
@@ -3105,7 +3106,7 @@ void KvCache::commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     // The pending page is released on every outcome that does not move it into the tree.
     try
     {
-        _commit(tokens, isEnd, /*ssmFromPending=*/true);
+        _commit(tokens, isEnd, /*ssmFromPending=*/true, toSpan(mManager->lifeCycles().ssmLifeCycleIds()));
     }
     catch (...)
     {
@@ -3115,7 +3116,29 @@ void KvCache::commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
     _dropPendingSsmSnapshot();
 }
 
-void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
+void KvCache::commitWithSnapshots(TokenSpan tokens, std::vector<LifeCycleId> const& groups, bool isEnd)
+{
+    KVCM2_API_GUARD();
+    TLLM_CHECK(isActive());
+    auto const apiLock = mManager->lockExclusive();
+    auto const& registry = mManager->lifeCycles();
+    // Validate the complete selection before advancing the request history.
+    for (auto it = groups.begin(); it != groups.end(); ++it)
+    {
+        auto const id = *it;
+        if (id.value() < 0 || id >= registry.size() || !registry.isSsm(id) || isPrivateLifeCycle(registry[id]))
+        {
+            throw LogicError("snapshot_groups must contain only non-private request groups");
+        }
+        if (std::find(groups.begin(), it, id) != it)
+        {
+            throw LogicError("snapshot_groups contains a duplicate group");
+        }
+    }
+    _commit(tokens, isEnd, /*ssmFromPending=*/false, toSpan(groups));
+}
+
+void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending, Span<LifeCycleId const> snapshots)
 {
     if (tokens.size() == 0)
     {
@@ -3171,9 +3194,9 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
         auto scope = recordEventScope();
         for (int ordinal = numCommittedBlocksBefore; ordinal < newNumFullBlocks; ++ordinal)
         {
-            bool const commitSsm
-                = commitMinSnapshot && mManager->lifeCycles().hasSSM() && ordinal == ssmSnapshotOrdinal;
-            _commitBlock(ordinal, /*isLast=*/false, commitSsm, /*moveSsm=*/isEnd, ssmFromPending);
+            auto const selected
+                = commitMinSnapshot && ordinal == ssmSnapshotOrdinal ? snapshots : Span<LifeCycleId const>{};
+            _commitBlock(ordinal, /*isLast=*/false, selected, /*moveSsm=*/isEnd, ssmFromPending);
             // _commitBlock transitions to USER_STOP on VIRTUAL_STOP internally.
             if (mCommitState != CommitState::ALLOWED)
                 break;
@@ -3183,13 +3206,11 @@ void KvCache::_commit(TokenSpan tokens, bool isEnd, bool ssmFromPending)
             BlockOrdinal const partialOrdinal{newNumFullBlocks};
             if (isEnd && mManager->enablePartialCommit())
             {
-                _commitBlock(newNumFullBlocks, /*isLast=*/true, /*commitSsm=*/mManager->lifeCycles().hasSSM(),
-                    /*moveSsm=*/mManager->lifeCycles().hasSSM());
+                _commitBlock(newNumFullBlocks, /*isLast=*/true, snapshots, /*moveSsm=*/true);
             }
             else if (!isEnd)
             {
-                _snapshotPartialBlockToTree(
-                    partialOrdinal, /*commitSsm=*/mManager->lifeCycles().hasSSM(), ssmFromPending);
+                _snapshotPartialBlockToTree(partialOrdinal, snapshots, ssmFromPending);
             }
         }
     }
@@ -3268,7 +3289,10 @@ std::optional<int> KvCache::acquireSsmSnapshotSlot()
         if (isPrivateLifeCycle(mManager->lifeCycles()[lcId]))
             continue;
         if (ssmLcId.has_value())
-            throw LogicError("acquire_ssm_snapshot_slot() requires exactly one shared SSM life cycle");
+        {
+            // A single in-forward page cannot represent multiple independent states.
+            return std::nullopt;
+        }
         ssmLcId = lcId;
     }
     if (!ssmLcId.has_value())
@@ -3770,7 +3794,10 @@ void KvCache::_setupForReuse(BlockRadixTree::ReuseMatch const& match, bool claim
         auto& snapshotBlock = *matched.back();
         auto* snapshotPage = snapshotBlock.storage[lcId];
         TLLM_CHECK_WITH_INFO(snapshotPage, "Last matched block must have SSM snapshot after truncation");
-        ssmLevel = snapshotPage->cacheLevel;
+        if (!ssmLevel || snapshotPage->cacheLevel > *ssmLevel)
+        {
+            ssmLevel = snapshotPage->cacheLevel;
+        }
         mSsmBlocks[kDefaultBeamIndex][lcId] = snapshotPage->hold();
         if (claimRetention)
         {
