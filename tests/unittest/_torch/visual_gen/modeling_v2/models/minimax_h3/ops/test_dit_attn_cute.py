@@ -822,7 +822,9 @@ def test_h3_cute_adapter_forward_and_last_head_apart_match_bit_for_bit():
     v[:, valid_seq_len:] = 100.0
 
     adapter = H3CuteFMHAAttention(None, num_heads=heads, head_dim=kernel_mod.D, runtime=runtime)
-    assert adapter.last_head_apart_decline(q, k[:, :valid_seq_len]) is None
+    split_key = fa4_catalog_mod.flash_attention_4.split_key_available()
+    decline = adapter.last_head_apart_decline(q, k[:, :valid_seq_len])
+    assert (decline is None) == split_key
     assert adapter.last_head_apart_decline(q, k[:, :1024]) is not None
 
     seen_first: list[torch.Tensor] = []
@@ -833,7 +835,7 @@ def test_h3_cute_adapter_forward_and_last_head_apart_match_bit_for_bit():
         )
 
     assert len(seen_first) == 1
-    if fa4_catalog_mod.flash_attention_4.split_key_available():
+    if split_key:
         assert tail is not None
         main_rows = seen_first[0].shape[1]
         assert main_rows == (sms // 2) * kernel_mod.CLUSTER_M
