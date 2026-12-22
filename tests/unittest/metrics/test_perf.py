@@ -337,6 +337,33 @@ def test_logger_reports_unavailable_kv_as_na(capacity: int | None) -> None:
     assert "kv_cache_util = N/A" in messages[0]
 
 
+@pytest.mark.parametrize(
+    ("snapshot", "expected_field"),
+    [
+        ({}, None),
+        ({"numPausedRequests": 0}, "num_paused_requests = 0"),
+        ({"kvCacheStorageStats": []}, "kv_pool_group_ids = []"),
+    ],
+)
+def test_logger_omits_only_unavailable_kv_diagnostics(
+    snapshot: dict, expected_field: str | None
+) -> None:
+    collector = PerfMetricsCollector()
+    collector.collect_rank(snapshot, capture_iter=0)
+    messages = []
+    LoggerExposure(messages.append).emit(collector.collect_loop(_loop()))
+
+    (line,) = messages
+    if expected_field is None:
+        assert line.endswith("kv_movement_fresh = false")
+        assert "num_paused_requests" not in line
+        assert "kv_pool_group_ids" not in line
+        assert "kv_free_blocks" not in line
+    else:
+        assert expected_field in line
+        assert "kv_free_blocks = " in line
+
+
 def test_prometheus_missing_used_count_does_not_infer_utilization() -> None:
     prom = _prometheus()
     prom.emit(
