@@ -875,6 +875,15 @@ protected:
                                          << iterId;
             EXPECT_EQ(statisticEnabled != 0, expectedStatisticEnabled)
                 << "Layer " << layerId << " statistic enabled mismatch at iteration " << iterId;
+            int const lastLayerId = static_cast<int>(mLayers.size()) - 1;
+            bool const expectedHandsBack = layerId == 0 || layerId == lastLayerId
+                || (expectedUpdateWeightsEnabled
+                    && std::find(expectedUpdatedLayers.begin(), expectedUpdatedLayers.end(), layerId)
+                        != expectedUpdatedLayers.end());
+            bool const actualHandsBack
+                = (signal->stepAndOwner & tensorrt_llm::kernels::MoeLoadBalanceSingleLayerSignal::kSkipCpuStage) == 0;
+            EXPECT_EQ(actualHandsBack, expectedHandsBack)
+                << "Layer " << layerId << " kSkipCpuStage mismatch at iteration " << iterId;
 
             // If not the first iteration, verify the current layer's weight updates from the previous iteration
             if (mLastIterId >= 0)
@@ -1165,19 +1174,3 @@ INSTANTIATE_TEST_SUITE_P(MoeLoadBalancerTests, MoeLoadBalancerTest,
                 {true, true},
                 {true, true},
             }}));
-
-TEST(MoeLoadBalancerCopyThreadsTest, ScalesCapBySlotCountPerRank)
-{
-    // Wide EP (<= 16 slots/rank) caps at 8 threads on high-core-count hosts.
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/9), 8);
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/16), 8);
-    // Medium EP (17..24 slots/rank) caps at 12 threads.
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/18), 12);
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/24), 12);
-    // Narrow EP (> 24 slots/rank) keeps the 16-thread cap.
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/36), 16);
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/0), 16);
-    // Smaller hosts stay bounded by max(4, cpuCountPerGpu / 2).
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/16, /*maxSlotCountPerRank=*/36), 8);
-    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/4, /*maxSlotCountPerRank=*/9), 4);
-}

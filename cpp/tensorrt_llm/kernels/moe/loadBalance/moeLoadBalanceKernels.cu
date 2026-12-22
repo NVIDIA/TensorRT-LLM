@@ -217,14 +217,17 @@ __global__ void statisticKernel(MoeLoadBalanceMetaInfo metaInfo, int* expertToke
     int* const enabled, int* const gatheredRawExpertIds)
 {
     extern __shared__ int sharedExpertCount[];
+    if constexpr (SINGLE_BLOCK_FIRST_STAGE)
+    {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
     if (*enabled == 0)
     {
         if constexpr (SINGLE_BLOCK_FIRST_STAGE)
         {
-#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-            cudaGridDependencySynchronize();
-            cudaTriggerProgrammaticLaunchCompletion();
-#endif
             for (int i = threadIdx.x; i < metaInfo.expertCount; i += blockDim.x)
             {
                 expertTokenCount[i] = 0;
@@ -237,10 +240,13 @@ __global__ void statisticKernel(MoeLoadBalanceMetaInfo metaInfo, int* expertToke
         sharedExpertCount[i] = 0;
     }
     __syncthreads();
+    if constexpr (!SINGLE_BLOCK_FIRST_STAGE)
+    {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-    cudaGridDependencySynchronize();
-    cudaTriggerProgrammaticLaunchCompletion();
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
 #endif
+    }
     for (int idx = threadIdx.x + blockIdx.x * blockDim.x; idx < totalEltCount; idx += gridDim.x * blockDim.x)
     {
         int expertId = gatheredRawExpertIds[idx];
@@ -342,7 +348,7 @@ void moeStatisticDevice(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatistic
         int threadCount = 128;
         int blockCount = (metaInfo.expertCount + threadCount - 1) / threadCount;
         launchWithPdlWhenEnabled("updateLoadFactor", updateLoadFactorKernel, blockCount, threadCount, 0, stream,
-            metaInfo, statisticInfo, statisticInfo.expertTokenCount, enabled, 1);
+            metaInfo, statisticInfo, statisticInfo.expertTokenCount, enabled, /*numRanks=*/1);
     }
 }
 
@@ -351,9 +357,9 @@ void moeHierarchicalStatisticLocalDevice(MoeLoadBalanceMetaInfo metaInfo, int nu
     cudaStream_t stream)
 {
     static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
-    int const statThreadCount = 1024;
+    int const kStatThreadCount = 1024;
     int const totalEltCount = numTotalTokens * metaInfo.topK;
-    int statBlockCount = numTotalTokens > 0 ? (totalEltCount + statThreadCount - 1) / statThreadCount : 0;
+    int statBlockCount = numTotalTokens > 0 ? (totalEltCount + kStatThreadCount - 1) / kStatThreadCount : 0;
     if (statBlockCount > smCount)
     {
         statBlockCount = smCount;
@@ -362,8 +368,8 @@ void moeHierarchicalStatisticLocalDevice(MoeLoadBalanceMetaInfo metaInfo, int nu
     if (isFirstStage && statBlockCount == 1)
     {
         int sharedMemorySize = metaInfo.expertCount * sizeof(int);
-        launchWithPdlWhenEnabled("statisticKernel", statisticKernel<true>, 1, statThreadCount, sharedMemorySize, stream,
-            metaInfo, localExpertTokenCount, totalEltCount, enabled, localRawExpertIds);
+        launchWithPdlWhenEnabled("statisticKernel", statisticKernel<true>, 1, kStatThreadCount, sharedMemorySize,
+            stream, metaInfo, localExpertTokenCount, totalEltCount, enabled, localRawExpertIds);
         return;
     }
 
@@ -396,18 +402,18 @@ void moeHierarchicalStatisticLocalDevice(MoeLoadBalanceMetaInfo metaInfo, int nu
     {
         // do the statistic into expertTokenCount and maybe also expertLoadFactor;
         int sharedMemorySize = metaInfo.expertCount * sizeof(int);
-        launchWithPdlWhenEnabled("statisticKernel", statisticKernel<false>, statBlockCount, statThreadCount,
+        launchWithPdlWhenEnabled("statisticKernel", statisticKernel<false>, statBlockCount, kStatThreadCount,
             sharedMemorySize, stream, metaInfo, localExpertTokenCount, totalEltCount, enabled, localRawExpertIds);
     }
 }
 
 void moeHierarchicalStatisticUpdate(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatisticInfo statisticInfo,
-    int* globalExpertTokenCount, int* const enabled, cudaStream_t stream, int numRanks)
+    int* expertTokenCounts, int* const enabled, cudaStream_t stream, int numRanks)
 {
     int threadCount = 128;
     int blockCount = (metaInfo.expertCount + threadCount - 1) / threadCount;
     launchWithPdlWhenEnabled("updateLoadFactor", updateLoadFactorKernel, blockCount, threadCount, 0, stream, metaInfo,
-        statisticInfo, globalExpertTokenCount, enabled, numRanks);
+        statisticInfo, expertTokenCounts, enabled, numRanks);
 }
 
 template <int MAX_EXPERT_COUNT = 1024, int THREAD_COUNT = 256, int ITEM_PER_THREAD = 4>

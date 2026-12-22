@@ -38,6 +38,11 @@ cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 pytestmark = pytest.mark.threadleak(enabled=False)
 
+_EPLB_RANK_OFFSET = 1_000
+_EPLB_ROUND_OFFSET = 100_000
+_EPLB_GRAPH_REPLAY_OFFSET = 1_000_000
+_EPLB_GRAPH_REPLAYS = 3
+
 
 @dataclass(frozen=True)
 class ModelShape:
@@ -358,9 +363,9 @@ def _run_worker(case: Case) -> dict:
         if case.eplb:
             base_stats = (
                 torch.arange(case.model.num_experts // 2, dtype=torch.int32, device="cuda")
-                + rank * 1000
+                + rank * _EPLB_RANK_OFFSET
             )
-            stats_per_round = [base_stats + i * 100000 for i in range(len(case.rounds))]
+            stats_per_round = [base_stats + i * _EPLB_ROUND_OFFSET for i in range(len(case.rounds))]
         dispatch_op = torch.ops.trtllm.moe_a2a_dispatch
         combine_op = torch.ops.trtllm.moe_a2a_combine
         launches = []
@@ -389,11 +394,11 @@ def _run_worker(case: Case) -> dict:
                     torch.cuda._sleep(200_000)
                 stats = None if stats_per_round is None else stats_per_round[i]
                 recv = comm.dispatch(payload, sf, slots, weights, counts, eplb_local_stats=stats)
-                # Combine clears dispatch state; consume statistics at the same
-                # point as the MoE scheduler, before starting expert computation.
-                eplb = comm.get_eplb_gathered_statistics().clone() if case.eplb else None
                 if rank == spec.delay_rank:
                     torch.cuda._sleep(200_000)
+                # Read gathered statistics after the delay so a fast peer that advances
+                # to a later fence dispatch would overwrite shared storage before this clone.
+                eplb = comm.get_eplb_gathered_statistics().clone() if case.eplb else None
                 # Detailed dispatch snapshots are omitted in the race sequence;
                 # even device copies can perturb the overlap being exercised.
                 snapshot = (
@@ -425,10 +430,10 @@ def _run_worker(case: Case) -> dict:
                 with torch.cuda.graph(graph):
                     outputs = sequence()
                 launches = launches[-2 * len(inputs) :]
-                for _ in range(3):
+                for _ in range(_EPLB_GRAPH_REPLAYS):
                     if stats_per_round is not None:
                         for stats in stats_per_round:
-                            stats.add_(1_000_000)
+                            stats.add_(_EPLB_GRAPH_REPLAY_OFFSET)
                     graph.replay()
             else:
                 outputs = sequence()
@@ -554,12 +559,12 @@ def _assert_results(case: Case, results: list[dict]) -> None:
             sentinel = max(spec.tokens) <= sentinel_max_tokens
             expected_launches.extend((("dispatch", sentinel), ("combine", sentinel)))
             if case.eplb:
-                replay_offset = 3_000_000 if case.graph else 0
+                replay_offset = _EPLB_GRAPH_REPLAYS * _EPLB_GRAPH_REPLAY_OFFSET if case.graph else 0
                 expected = torch.stack(
                     [
                         torch.arange(case.model.num_experts // 2, dtype=torch.int32)
-                        + r * 1000
-                        + i * 100000
+                        + r * _EPLB_RANK_OFFSET
+                        + i * _EPLB_ROUND_OFFSET
                         + replay_offset
                         for r in range(case.ep_size)
                     ]
@@ -790,7 +795,7 @@ CASES = [
                 Round(tokens=(18, 4, 0, 2), routing=Routing.LOCAL, delay_rank=-1),
                 Round(tokens=(5, 5, 5, 5), routing=Routing.SPREAD, delay_rank=0),
             ),
-            mode="auto",
+            mode="sentinel",
             payload_in_workspace=False,
             fp8_combine=False,
             graph=True,

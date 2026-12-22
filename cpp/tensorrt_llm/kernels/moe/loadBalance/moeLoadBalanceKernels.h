@@ -92,13 +92,13 @@ void moeHierarchicalStatisticLocalDevice(MoeLoadBalanceMetaInfo metaInfo, int nu
 //
 // @param metaInfo: the meta info
 // @param statisticInfo: the statistic info
-// @param globalExpertTokenCount: either [metaInfo.expertCount] (numRanks == 1) or
-//        [numRanks, metaInfo.expertCount] gathered per-rank token counts to reduce on the fly
+// @param expertTokenCounts: either [metaInfo.expertCount] (numRanks == 1) or
+//        [numRanks, metaInfo.expertCount] per-rank token counts to sum on the fly
 // @param enabled: flag on device memory to indicate if the statistic is enabled
 // @param stream: the CUDA stream to be used
-// @param numRanks: number of rank rows to sum in globalExpertTokenCount (default 1)
+// @param numRanks: number of rank rows to sum in expertTokenCounts (default 1)
 void moeHierarchicalStatisticUpdate(MoeLoadBalanceMetaInfo metaInfo, MoeLoadBalanceStatisticInfo statisticInfo,
-    int* globalExpertTokenCount, int* const enabled, cudaStream_t stream, int numRanks = 1);
+    int* expertTokenCounts, int* const enabled, cudaStream_t stream, int numRanks = 1);
 
 // @brief compute the route
 //

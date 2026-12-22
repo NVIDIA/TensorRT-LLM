@@ -202,6 +202,7 @@ private:
     int64_t mIterId = -1;
     bool mStatisticEnabled = true;
     bool mUpdateWeightsEnabled = true;
+    bool mExpectsCpuStage = false;
 
     void copyPlacementInfoToGpu();
     void copyPlacementInfoToGpuByCpu();
@@ -348,11 +349,6 @@ private:
     std::unique_ptr<std::thread> mComputeAndUpdateThread;
 
     std::unique_ptr<MultiThreadWorker> mMultiThreadWorker;
-    int mCpuCountPerGpu = 0;
-    int mCurrentGpuNumaId = -1;
-    int mNumaCpuCount = 0;
-    std::string mCpuArch;
-    int mNumCopyThreadsFromEnv = 0;
 
     std::mutex mDeadRankMaskMutex;
     std::vector<uint8_t> mDeadRankMask;
@@ -366,8 +362,6 @@ private:
 };
 
 // functions exposed for testing
-int computeDefaultCopyThreadCount(int cpuCountPerGpu, int maxSlotCountPerRank);
-
 void doReplication(tensorrt_llm::kernels::MoeLoadBalanceMetaInfo metaInfo, float* const expertLoadFactor,
     MoePlacementCpuInfo* cpuPlacement, std::vector<uint8_t> const* deadRankMask = nullptr);
 

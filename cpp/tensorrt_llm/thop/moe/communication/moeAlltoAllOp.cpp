@@ -305,6 +305,7 @@ SentinelBytesPerRow sentinelBytesPerRow(int64_t topK, SentinelRowBytes const& ro
 struct SentinelRegionBytes
 {
     int64_t state;
+    int64_t eplbGatheredStats;
     int64_t payload, scale, weights, eplbStatsSet, idsSet; // landing row groups
     int64_t landing;                                       // all of them
     int64_t combine;
@@ -319,6 +320,7 @@ SentinelRegionBytes sentinelRegionBytes(int64_t epSize, int64_t maxNumTokens, in
     auto const perRow = sentinelBytesPerRow(topK, row, hiddenSize);
     SentinelRegionBytes bytes{};
     bytes.state = kSentinelSourceMaskOffset + maxNumTokens * static_cast<int64_t>(sizeof(uint64_t));
+    bytes.eplbGatheredStats = epSize * eplbStatsNumExperts * static_cast<int64_t>(sizeof(int32_t));
     bytes.payload = aligned(rows * perRow.payload);
     bytes.scale = aligned(rows * perRow.scale);
     bytes.weights = aligned(rows * perRow.weights);
@@ -362,6 +364,7 @@ void appendSentinelRegions(
         offset += size;
     };
     reserve(SENTINEL_STATE_OFFSET_INDEX, bytes.state);
+    reserve(SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX, bytes.eplbGatheredStats);
     reserve(SENTINEL_LANDING_OFFSET_INDEX, bytes.landing);
     reserve(SENTINEL_COMBINE_LANDING_OFFSET_INDEX, bytes.combine);
     reserve(SENTINEL_RECV_OFFSET_INDEX, bytes.recv);
@@ -621,7 +624,8 @@ void sentinelDispatch(torch::Tensor const& tokenSelectedExperts, std::vector<tor
     if (eplbStatsNumExperts > 0)
     {
         params.eplbLocalStats = eplbLocalStats.value().data_ptr<int32_t>();
-        params.eplbGatheredStats = reinterpret_cast<int32_t*>(rankWorkspace + layout[EPLB_GATHERED_STATS_OFFSET_INDEX]);
+        params.eplbGatheredStats
+            = reinterpret_cast<int32_t*>(rankWorkspace + layout[SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX]);
         params.eplbStatsNumExperts = static_cast<int>(eplbStatsNumExperts);
         params.eplbLandingRowVectors = sentinel::topkRowVectors(static_cast<int>(layout[EPLB_STATS_NUM_EXPERTS_INDEX]));
     }
@@ -862,8 +866,9 @@ std::tuple<std::vector<torch::Tensor>, int64_t, torch::Tensor> moeA2ADispatchOp(
     {
         if (enableEplb)
         {
-            int* gatheredStatsPtr
-                = reinterpret_cast<int*>(rankWorkSpacePtr + offsets[EPLB_GATHERED_STATS_OFFSET_INDEX]);
+            int64_t const statsOffset
+                = offsets[useSentinel ? SENTINEL_EPLB_GATHERED_STATS_OFFSET_INDEX : EPLB_GATHERED_STATS_OFFSET_INDEX];
+            int* gatheredStatsPtr = reinterpret_cast<int*>(rankWorkSpacePtr + statsOffset);
             auto statsOptions = workspace.options().dtype(torch::kInt32);
             return torch::from_blob(gatheredStatsPtr,
                 {static_cast<int64_t>(epSize), static_cast<int64_t>(eplbStatsNumExperts)}, statsOptions);

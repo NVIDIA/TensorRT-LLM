@@ -671,9 +671,9 @@ __device__ __forceinline__ void receiveTokenSlot(DispatchParams const& p, int to
     }
 }
 
-// Push this rank's EPLB expert-count histogram to every alive peer's landing row (epRank) in the
-// current epoch's set (non-negative int32 counts never equal kDataSentinel = 0xFFFFFFFF); this
-// rank's own row goes straight into eplbGatheredStats.
+// Push this rank's EPLB expert counts to every alive peer's landing row (epRank) in the current epoch set.
+// Non-negative int32 counts never equal kDataSentinel (0xFFFFFFFF).
+// This rank writes its own row directly into eplbGatheredStats.
 template <bool ENABLE_RANK_MASK>
 __device__ __forceinline__ void pushEplbStats(DispatchParams const& p, int64_t statsSetOffset)
 {
@@ -711,8 +711,9 @@ __device__ __forceinline__ void pushEplbStats(DispatchParams const& p, int64_t s
     }
 }
 
-// Poll every peer's EPLB stats row in the current epoch's set, copy out into eplbGatheredStats,
-// and re-arm the landing vector immediately (each (source, vec) item has a single reader).
+// Poll every peer's EPLB stats row in the current epoch set.
+// Copy each arrived vector into eplbGatheredStats and re-arm the landing vector.
+// Each (source, vec) item has a single reader.
 template <bool ENABLE_RANK_MASK>
 __device__ __forceinline__ void receiveEplbStats(DispatchParams const& p, int64_t statsSetOffset)
 {

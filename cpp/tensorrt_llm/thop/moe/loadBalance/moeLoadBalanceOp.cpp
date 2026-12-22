@@ -120,12 +120,12 @@ void moeHierarchicalStatisticLocalDevice(torch::Tensor localRawExpertIds, torch:
 }
 
 void moeHierarchicalStatisticUpdate(
-    torch::Tensor globalExpertTokenCount, torch::Tensor enabled, int64_t singleLayerLoadBalancerPtr)
+    torch::Tensor expertTokenCounts, torch::Tensor enabled, int64_t singleLayerLoadBalancerPtr)
 {
-    CHECK_INPUT(globalExpertTokenCount, torch::kInt32);
+    CHECK_INPUT(expertTokenCounts, torch::kInt32);
     CHECK_INPUT(enabled, torch::kInt32);
-    TORCH_CHECK(globalExpertTokenCount.dim() == 1 || globalExpertTokenCount.dim() == 2,
-        "globalExpertTokenCount must be a 1D or 2D tensor");
+    TORCH_CHECK(
+        expertTokenCounts.dim() == 1 || expertTokenCounts.dim() == 2, "expertTokenCounts must be a 1D or 2D tensor");
     TORCH_CHECK(enabled.dim() == 1, "enabled must be a 1D tensor");
     TORCH_CHECK(enabled.size(0) == 1, "enabled must have 1 element");
     TORCH_CHECK(singleLayerLoadBalancerPtr != 0, "singleLayerLoadBalancerPtr must be non-null");
@@ -136,12 +136,12 @@ void moeHierarchicalStatisticUpdate(
     tensorrt_llm::kernels::MoeLoadBalanceMetaInfo metaInfo = loadBalancer->getMetaInfo();
     auto statisticInfo = loadBalancer->getStatisticInfo();
 
-    int const numRanks = globalExpertTokenCount.dim() == 2 ? static_cast<int>(globalExpertTokenCount.size(0)) : 1;
-    int const expertDim = globalExpertTokenCount.dim() == 2 ? 1 : 0;
-    TORCH_CHECK(globalExpertTokenCount.size(expertDim) == metaInfo.expertCount,
-        "globalExpertTokenCount should have last dim %d", metaInfo.expertCount);
+    int const numRanks = expertTokenCounts.dim() == 2 ? static_cast<int>(expertTokenCounts.size(0)) : 1;
+    int const expertDim = expertTokenCounts.dim() == 2 ? 1 : 0;
+    TORCH_CHECK(expertTokenCounts.size(expertDim) == metaInfo.expertCount, "expertTokenCounts must be [",
+        metaInfo.expertCount, "] or [num_ranks, ", metaInfo.expertCount, "], got ", expertTokenCounts.sizes());
     tensorrt_llm::kernels::moeHierarchicalStatisticUpdate(
-        metaInfo, *statisticInfo, globalExpertTokenCount.data_ptr<int>(), enabled.data_ptr<int>(), stream, numRanks);
+        metaInfo, *statisticInfo, expertTokenCounts.data_ptr<int>(), enabled.data_ptr<int>(), stream, numRanks);
 }
 
 torch::Tensor moeLoadBalanceRouting(
