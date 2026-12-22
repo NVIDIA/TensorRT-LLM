@@ -46,6 +46,7 @@ __all__ = [
     'QuantConfig',
     'LayerQuantConfig',
     'QuantAlgo',
+    'module_name_matches',
 ]
 
 
@@ -127,17 +128,7 @@ class SpeculativeDecodingMode(IntFlag):
 def module_name_matches(name: str, patterns: Sequence[str]) -> bool:
     """Check if a module name matches one of the patterns.
 
-    A name matches if the name or any ancestor (split on ``.``) matches a
-    pattern via ``fnmatch`` or a ``re:`` prefixed regex. The ancestor walk
-    means that a pattern which names a parent module (without a glob suffix)
-    also matches all of its children.
-
-    A trailing ``.*`` subtree wildcard also matches the parent node itself,
-    so a pattern like ``model.layers.1.*`` matches both ``model.layers.1``
-    and everything under it. This keeps a subtree pattern consistent
-    regardless of whether the producer wrote it as ``model.layers.1`` /
-    ``model.layers.1*`` / ``model.layers.1.*`` (modelopt mixes these forms
-    within a single checkpoint).
+    ``QuantConfig.is_module_excluded_from_quantization`` gives the rules.
 
     Args:
         name (str): The name of the module.
@@ -284,7 +275,18 @@ class QuantConfig(StrictBaseModel):
     def is_module_excluded_from_quantization(self, name: str) -> bool:
         """Check if the module is excluded from quantization.
 
-        ``exclude_modules`` holds the patterns of ``module_name_matches``.
+        A module is excluded if its own name or any ancestor (split on
+        ``.``) matches an entry in ``exclude_modules`` via ``fnmatch`` or
+        a ``re:`` prefixed regex. The ancestor walk means listing a parent
+        module (without a glob suffix) implicitly excludes all of its
+        children.
+
+        A trailing ``.*`` subtree wildcard also matches the parent node
+        itself, so an entry like ``model.layers.1.*`` excludes both
+        ``model.layers.1`` and everything under it. This keeps a subtree
+        exclusion consistent regardless of whether the producer wrote it as
+        ``model.layers.1`` / ``model.layers.1*`` / ``model.layers.1.*``
+        (modelopt mixes these forms within a single checkpoint).
 
         Args:
             name (str): The name of the module.
