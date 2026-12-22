@@ -45,6 +45,8 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import mbarrier_wait_acquire_cluster
+
 #: Per-CTA SMEM capacity reported by CuTeDSL on SM100/SM103.
 _SMEM_CAPACITY_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
 
@@ -484,25 +486,6 @@ def _store_shared_remote_v4(
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
-
-
-@cute.jit
-def _mbarrier_wait_acquire_cluster(mbar_ptr: cute.Pointer, phase: cutlass.Constexpr[int]) -> None:
-    """Spin until ``phase`` of a local mbarrier completes and acquire the peers' payload at cluster scope.
-
-    ``cute.arch.mbarrier_wait`` acquires at CTA scope. A barrier completed by peer CTAs'
-    ``st.async ... mbarrier::complete_tx`` (``_store_shared_remote_v4``) is released at
-    cluster scope, so the wait has to synchronize at cluster scope before the reads that
-    follow it. A ``.acquire.cluster`` wait makes ptxas invalidate L1 after every poll; a
-    relaxed cluster-scope wait followed by ``fence.acquire.sync_restrict::shared::cluster``
-    is the PTX ISA's acquire pattern for shared memory published through the generic proxy
-    and costs no extra instruction.
-    """
-    while not prims.mbarrier_try_wait_parity(
-        mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
-    ):
-        pass
-    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
 
 
 @dsl_user_op
@@ -1351,9 +1334,11 @@ class SplitKDenseGemmKernel:
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
         # Peers publish FP32 partials; only rank 0 reduces and stores.
@@ -1383,7 +1368,7 @@ class SplitKDenseGemmKernel:
                         bar_reduce, self.expected_transaction_bytes
                     )
                 # The peers' st.async complete-tx releases at cluster scope.
-                _mbarrier_wait_acquire_cluster(bar_reduce, 0)
+                mbarrier_wait_acquire_cluster(bar_reduce, 0)
                 for peer in cutlass.range_constexpr(self.split_k - 1):
                     for value_idx in cutlass.range_constexpr(values_per_thread):
                         rAcc[value_idx] = (
@@ -1451,6 +1436,13 @@ class SplitKDenseGemmKernel:
                         _store_global_v4(
                             lamport_buffer + offset, words[0], words[1], words[2], words[3]
                         )
+
+
+SplitKDenseGemmKernel.kernel.set_name_prefix(
+    SplitKDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)

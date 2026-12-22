@@ -33,6 +33,7 @@ from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 _SMEM_CAPACITY_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
 
@@ -1956,9 +1957,11 @@ class SplitKDenseGemmKernel:
             )
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
         # Peers publish FP32 partials; only rank 0 reduces and stores.
@@ -2087,6 +2090,13 @@ class SplitKDenseGemmKernel:
                         _store_global_v4(
                             lamport_buffer + offset, words[0], words[1], words[2], words[3]
                         )
+
+
+SplitKDenseGemmKernel.kernel.set_name_prefix(
+    SplitKDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)

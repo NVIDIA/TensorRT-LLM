@@ -31,6 +31,8 @@ import torch
 from cuda.bindings import driver as cuda
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import mbarrier_wait_relaxed_cluster
+
 
 @cute.kernel
 def shared_projection_kernel(
@@ -192,8 +194,8 @@ def shared_projection_kernel(
             slot = tile_iteration % 2
             if tile_iteration >= 2:
                 phase = ((tile_iteration - 2) // 2) % 2
-                while not prims.mbarrier_try_wait_parity(acc_empty.subview(slot), phase):
-                    pass
+                mbarrier_wait_relaxed_cluster(acc_empty.subview(slot), phase)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             acc_pointer = prims.TmemAddr.from_row_col(
                 prims.TmemAddr(tmem_raw).row_id,
                 prims.TmemAddr(tmem_raw).col_id + slot * tile_n,
@@ -234,8 +236,8 @@ def shared_projection_kernel(
         for work in cutlass.range(group_id, total_tiles, groups):
             slot = tile_iteration % 2
             phase = (tile_iteration // 2) % 2
-            while not prims.mbarrier_try_wait_parity(acc_full.subview(slot), phase):
-                pass
+            mbarrier_wait_relaxed_cluster(acc_full.subview(slot), phase)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             coord_n = (work % n_tiles) * tile_n
             for chunk in cutlass.range_constexpr(tile_n // chunk_in):
                 c_slot = c_ordinal % 2
