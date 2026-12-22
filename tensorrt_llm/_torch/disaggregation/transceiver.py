@@ -725,11 +725,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _init_sync_policy(self):
         m = self._mapping
         # Every context rank of a request must hold the peer info before any of them sends.
-        # Those are the TP ranks of one DP group. Helix CP ranks are not among them: helix
+        # Those are the attention TP ranks of one DP group, which include the Ulysses CP ranks
+        # (Mapping rejects Ulysses with attention DP). Helix CP ranks are not among them: helix
         # pairs a cp=1 context instance with a cp=N generation instance (see attention/peer.py
         # validate_topology).
-        self._ctx_allgather = self._dist.tp_allgather
-        self._ctx_need_tp_sync = m.tp_size > 1 and not m.enable_attention_dp
+        self._ctx_allgather = (
+            self._dist.tp_cp_allgather if m.has_cp_ulysses() else self._dist.tp_allgather
+        )
+        self._ctx_need_tp_sync = m.attn_tp_size // m.dp_size > 1
         self._ctx_need_pp_sync = m.pp_size > 1
         if m.enable_attention_dp:
             # DP groups schedule independently, but the PP or helix CP ranks of
@@ -1027,7 +1030,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         )
 
     def _global_prompt_len(self, req: LlmRequest) -> int:
-        """The prompt length across all CP ranks; a Helix rank's ``prompt_len`` is its slice."""
+        """The prompt length across all CP ranks; a Helix rank's ``prompt_len`` is its slice.
+
+        RankInfo keeps only Helix CP; Ulysses CP folds into attention TP.
+        """
         return req.total_input_len_cp if self._rank_info.cp_size > 1 else req.prompt_len
 
     @staticmethod
@@ -3402,12 +3408,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     def _check_compatible(self):
         m = self._mapping
-        if m.cp_size > 1 and not m.has_cp_helix():
-            # Helix CP ranks deal pages.
+        if m.cp_size > 1 and not (m.has_cp_helix() or m.has_cp_ulysses()):
+            # Helix CP ranks deal pages; Ulysses CP ranks fold into attention TP (RankInfo).
             raise ValueError(
                 "Unsupported context parallelism for Python KV transfer "
                 f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}). "
-                "Python transfer supports only cp_size == 1 or Helix CP."
+                "Python transfer supports only cp_size == 1, Helix or Ulysses CP."
             )
         # Under attention-DP the gen-side completion consensus spans the helix CP
         # ranks of a DP group, so they must admit the same gen-init requests in

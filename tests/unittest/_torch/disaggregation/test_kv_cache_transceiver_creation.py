@@ -104,16 +104,15 @@ def test_cpp_transceiver_rejects_ulysses_at_creation() -> None:
         )
 
 
-def test_python_transceiver_rejects_ulysses_at_creation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The Python transceiver routes only Helix CP ranks, which deal pages."""
-    with pytest.raises(ValueError, match="supports only cp_size == 1 or Helix CP"):
-        _python_creation_passes_check(monkeypatch, _ulysses_mapping(), Mock(spec=KVCacheManagerV2))
+def test_python_transceiver_accepts_ulysses_at_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ulysses CP ranks fold into attention TP, so the Python transceiver routes their heads."""
+    _python_creation_passes_check(monkeypatch, _ulysses_mapping(), Mock(spec=KVCacheManagerV2))
 
 
 def test_python_transceiver_rejects_ring_cp_at_creation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only Helix CP ranks deal pages."""
+    """Only Helix CP ranks deal pages and only Ulysses CP ranks fold into attention TP."""
     mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "RING"})
-    with pytest.raises(ValueError, match="supports only cp_size == 1 or Helix CP"):
+    with pytest.raises(ValueError, match="supports only cp_size == 1, Helix or Ulysses CP"):
         _python_creation_passes_check(monkeypatch, mapping, Mock(spec=KVCacheManagerV2))
 
 

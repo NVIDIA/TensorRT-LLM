@@ -88,8 +88,8 @@ def make_dkv(mapping: Mapping, tokens_per_block: int) -> Dkv:
         raise ValueError("DKV does not support attention DP or pipeline parallelism")
     dist = Distributed.get(mapping)
     return Dkv(
-        mapping.tp_size * mapping.cp_size,
-        mapping.tp_rank * mapping.cp_size + mapping.cp_rank,
+        mapping.attn_tp_size,
+        mapping.attn_tp_rank,
         tokens_per_block,
         dist.tp_cp_allgather,
     )

@@ -850,7 +850,7 @@ class DisaggTransferCoordinator:
             # prepared request is left in DISAGG_GENERATION_INIT.
             for req in admitted:
                 self._transceiver.request_and_receive_sync(req)
-            self._align_sync_receive_failures_across_cp(admitted)
+            self._align_sync_receive_failures(admitted)
             for req in admitted:
                 if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE:
                     self._record_transfer_outcome(req, "success")
@@ -935,18 +935,18 @@ class DisaggTransferCoordinator:
         self._stamp_gen_transfer_start(admitted)
         self.reap_gen_receives(0)
 
-    def _align_sync_receive_failures_across_cp(self, admitted: List[LlmRequest]) -> None:
-        """Fail on this CP rank every request whose blocking receive failed on any CP rank.
+    def _align_sync_receive_failures(self, admitted: List[LlmRequest]) -> None:
+        """Fail on this rank every request whose blocking receive failed on a batch peer.
 
-        This is a CP collective. A blocking receive settles each request on its
-        own rank, with no cross-rank consensus like the one ``reap_gen_receives``
-        runs on the asynchronous path. If one CP rank fails a request and its
-        peer receives it, the peer decodes it alone and the helix all-to-all sees
-        different batches. TP ranks are not aligned here: without attention DP a
-        request can still fail on one TP rank and survive on another, as it can
-        without CP.
+        This is a collective over the ranks that decode one generation batch
+        (``_batch_allgather``). A blocking receive settles each request on its own rank, with no
+        cross-rank consensus like the one ``reap_gen_receives`` runs on the asynchronous path.
+        If one rank fails a request and a peer rank receives it, the peer decodes it alone.
+        Then the Helix all-to-all or the Ulysses head split gets different batches. Without CP
+        the ranks are not aligned: a request can still fail on one TP rank and survive on
+        another.
 
-        Every CP rank reaches the gather with the same ``admitted`` requests: the
+        Every rank reaches the gather with the same ``admitted`` requests: the
         pp=1 loops align them with ``align_gen_admission_across_cp``, and the PP
         loop broadcasts CP rank 0's schedule to its peers. The exception is the PP
         loop under attention DP with tp_size > 1, where each first-stage rank
@@ -971,7 +971,8 @@ class DisaggTransferCoordinator:
                 or getattr(req, "kv_cache_transfer_timed_out", False) is True
             )
         ]
-        outcomes = self._dist.cp_allgather((local_failed_ids, local_timeouts), small_payload=True)
+        gather = self._batch_allgather()
+        outcomes = gather((local_failed_ids, local_timeouts), small_payload=True)
         failed_ids = {rid for peer_failed, _ in outcomes for rid in peer_failed}
         timed_out_ids = {rid for _, peer_timed_out in outcomes for rid in peer_timed_out}
         for req in admitted:
@@ -984,7 +985,7 @@ class DisaggTransferCoordinator:
         ]
         if failed_on_a_peer_only:
             logger.warning(
-                "Failing generation requests whose KV receive failed on a peer CP rank: "
+                "Failing generation requests whose KV receive failed on a peer rank: "
                 f"{[req.py_request_id for req in failed_on_a_peer_only]}"
             )
         for req in failed_on_a_peer_only:

@@ -21,7 +21,8 @@ group; otherwise one CP rank can start decoding a request whose KV its
 partner has not received yet and the helix all-to-all deadlocks.
 Attention-DP with both helix CP and pp_size > 1 is rejected.
 
-The file also checks the request byte metrics under helix CP.
+The file also checks the request byte metrics under helix CP and the context
+readiness vote under Ulysses CP.
 """
 
 from __future__ import annotations
@@ -38,6 +39,8 @@ from tensorrt_llm._torch.disaggregation.native.extent import Chunk
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -59,6 +62,10 @@ def _transceiver(mapping, dist) -> KvCacheTransceiverV2:
 def _mapping(**overrides) -> SimpleNamespace:
     base = dict(tp_size=1, pp_size=1, cp_size=1, world_size=1, enable_attention_dp=False)
     base.update(overrides)
+    # Helix layouts: attention TP is the TP group; attention DP splits it into DP groups.
+    base.setdefault("attn_tp_size", base["tp_size"])
+    base.setdefault("dp_size", base["tp_size"] if base["enable_attention_dp"] else 1)
+    base.setdefault("has_cp_ulysses", lambda: False)
     return SimpleNamespace(**base)
 
 
@@ -352,3 +359,38 @@ def test_chunk_bytes_counts_paged_per_page_and_state_once() -> None:
 
     # A single rank: the request total is this rank's bytes.
     assert transceiver_module._chunk_bytes(info, chunk) == (2 * 10 + 100, 2 * 10 + 100)
+
+
+def test_ulysses_waits_for_context_peers_before_scheduling() -> None:
+    """Ulysses CP ranks share a request, so the context readiness vote spans TP x CP."""
+    gather = "tp_cp_allgather"
+    mapping = Mapping(
+        world_size=4, rank=0, tp_size=2, cp_size=2, cp_config={"cp_type": CpType.ULYSSES}
+    )
+    dist = SimpleNamespace(
+        allgather=Mock(),
+        pp_allgather=Mock(),
+        cp_allgather=Mock(),
+        tp_allgather=Mock(),
+        tp_cp_allgather=Mock(),
+    )
+    getattr(dist, gather).side_effect = lambda ready: [ready, [3]]
+    tc = _transceiver(mapping, dist)
+    tc._check_compatible()
+    tc._transfer_worker = SimpleNamespace(agent_available=True)
+    params = DisaggregatedParams(schedule_style=DisaggScheduleStyle.CONTEXT_FIRST)
+    ready, waiting = [
+        SimpleNamespace(
+            state=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER, py_disaggregated_params=params
+        )
+        for _ in range(2)
+    ]
+    tc._wait_reqs = {3: ready, 4: waiting}
+
+    tc.prepare_context_requests([])
+
+    getattr(dist, gather).assert_called_once_with([3, 4])
+    for other in {"tp_allgather", "cp_allgather", "tp_cp_allgather"} - {gather}:
+        getattr(dist, other).assert_not_called()
+    assert ready.state == LlmRequestState.CONTEXT_INIT
+    assert waiting.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER

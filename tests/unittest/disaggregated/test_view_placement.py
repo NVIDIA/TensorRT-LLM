@@ -44,6 +44,7 @@ from tensorrt_llm._torch.disaggregation.resource.placement import (
     share_offsets,
     uncovered_part,
 )
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -301,6 +302,36 @@ def test_uncovered_part_names_pages_outside_the_connected_senders():
         uncovered_part(every_sender, DKV_PLACEMENT, _topology(1, 0, 2, 1), ATTENTION_PLACEMENT)
         is None
     )
+
+
+def _ulysses(tp, cp, rank):
+    return Mapping(
+        world_size=tp * cp, rank=rank, tp_size=tp, cp_size=cp, cp_config={"cp_type": CpType.ULYSSES}
+    )
+
+
+def test_attention_ranks_fold_ulysses_cp_into_tp():
+    for rank in range(8):
+        mapping = _ulysses(2, 4, rank)
+        assert mapping.attn_tp_size == 8
+        assert mapping.attn_tp_rank == mapping.tp_rank * 4 + mapping.cp_rank
+        assert (mapping.attn_cp_size, mapping.attn_cp_rank) == (1, 0)
+    helix = Mapping(world_size=4, rank=3, tp_size=2, cp_size=2, cp_config={"cp_type": CpType.HELIX})
+    assert (helix.attn_tp_rank, helix.attn_cp_rank) == (helix.tp_rank, helix.cp_rank)
+
+
+def test_attention_ranks_reject_an_overridden_split():
+    mapping = Mapping(
+        world_size=4,
+        rank=1,
+        tp_size=1,
+        cp_size=4,
+        cp_config={"cp_type": CpType.HELIX},
+        attn_tp_size=4,
+        attn_cp_size=1,
+    )
+    with pytest.raises(ValueError, match="override"):
+        _ = mapping.attn_tp_rank
 
 
 def test_uncovered_part_names_heads_outside_the_connected_senders():
