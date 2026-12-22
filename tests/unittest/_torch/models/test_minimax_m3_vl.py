@@ -2741,9 +2741,15 @@ def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
 
     off, _ = _tokenizer_only_processor(monkeypatch, MiniMaxVLProcessor(), tokenizer=plain)
     assert off.processor.tokenizer is plain
-    proc, loads = _tokenizer_only_processor(
-        monkeypatch, MiniMaxVLProcessor(), tokenizer=plain, enable_tokenization_cache=True
+    slow = SimpleNamespace(
+        is_fast=False,
+        num_special_tokens_to_add=plain.num_special_tokens_to_add,
+        convert_tokens_to_ids=plain.convert_tokens_to_ids,
     )
+    proc, loads = _tokenizer_only_processor(
+        monkeypatch, MiniMaxVLProcessor(), tokenizer=slow, enable_tokenization_cache=True
+    )
+    assert proc.get_prefix_token_cache() is None
     assert not loads
     cached = proc.processor.tokenizer
     parts = ["system text]~b]", "user" + start, "]<]image[>[" * 3 + end, "describe"]
@@ -2759,6 +2765,22 @@ def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
         [prompt], truncation=True, max_length=3
     )
     assert cached._cache.requests == 4
+
+    adds_bos = PreTrainedTokenizerFast(**options)
+    adds_bos.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single="]~b] $A", special_tokens=[("]~b]", plain.convert_tokens_to_ids("]~b]"))]
+    )
+    assert adds_bos.num_special_tokens_to_add() == 1
+    for inner in (plain, adds_bos):
+        hf = MiniMaxVLProcessor()
+        hf.tokenizer = inner
+        owner, _ = _tokenizer_only_processor(
+            monkeypatch, hf, tokenizer=adds_bos, enable_tokenization_cache=True
+        )
+        assert owner.get_prefix_token_cache() is None
+        actual = owner.processor.tokenizer
+        assert isinstance(actual, type(cached)) == (inner is plain)
+        assert actual([prompt]).input_ids == inner([prompt]).input_ids
 
     class OtherTokenizer(PreTrainedTokenizerFast):
         pass

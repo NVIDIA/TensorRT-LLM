@@ -604,9 +604,12 @@ def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter.install(hf)
     assert type(hf.tokenizer) is CustomTokenizer
     hf.tokenizer = tokenizer
+    slow = Mock(is_fast=False)
+    slow.num_special_tokens_to_add.return_value = 0
     processor = Glm5NextInputProcessor(
-        "unused", _config(), tokenizer=_MergeTokenizer(), enable_tokenization_cache=True
+        "unused", _config(), tokenizer=slow, enable_tokenization_cache=True
     )
+    assert processor.get_prefix_token_cache() is None
     with patch("transformers.AutoProcessor.from_pretrained", return_value=hf):
         plain = Glm5NextInputProcessor("unused", _config(), tokenizer=_MergeTokenizer())
         assert plain.processor is hf and hf.tokenizer is tokenizer
@@ -639,9 +642,27 @@ def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     result = cached(["".join(markers) + "tail"], **options)
     assert isinstance(result, BatchEncoding) and isinstance(result.input_ids, torch.Tensor)
     assert set(markers) <= cached._cache._segments.keys()
-    options.update(truncation=True, max_length=8)
-    torch.testing.assert_close(dict(cached(prompt, **options)), dict(tokenizer(prompt, **options)))
+    truncated = dict(options, truncation=True, max_length=8)
+    torch.testing.assert_close(
+        dict(cached(prompt, **truncated)), dict(tokenizer(prompt, **truncated))
+    )
     assert cached._cache.requests == 3
+
+    adds_bos = PreTrainedTokenizerFast(**tokens)
+    adds_bos.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single="[MASK] $A", special_tokens=[("[MASK]", adds_bos.pad_token_id)]
+    )
+    assert adds_bos.num_special_tokens_to_add() == 1
+    for inner in (tokenizer, adds_bos):
+        hf = _Glm5NextProcessor(inner)
+        with patch("transformers.AutoProcessor.from_pretrained", return_value=hf):
+            proc = Glm5NextInputProcessor(
+                "unused", _config(), tokenizer=adds_bos, enable_tokenization_cache=True
+            )
+            assert proc.get_prefix_token_cache() is None
+            actual = getattr(proc.processor, "tokenizer")
+        assert isinstance(actual, adapter) == (inner is tokenizer)
+        assert torch.equal(actual(prompt, **options).input_ids, inner(prompt, **options).input_ids)
 
 
 @pytest.mark.cpu_only

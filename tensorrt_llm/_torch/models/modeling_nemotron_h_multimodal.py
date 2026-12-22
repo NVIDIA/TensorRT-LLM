@@ -1311,7 +1311,6 @@ class NemotronHMultimodalInputProcessor(
     ):
         # Extract video_pruning_rate before passing kwargs to parent
         video_pruning_rate = kwargs.pop("video_pruning_rate", None) or 0.0
-        enable_tokenization_cache = kwargs.pop("enable_tokenization_cache", False)
 
         super().__init__(
             model_path=model_path,
@@ -1331,7 +1330,7 @@ class NemotronHMultimodalInputProcessor(
                 model_path, trust_remote_code=trust_remote_code, use_fast=self.use_fast
             )
         )
-        if enable_tokenization_cache:
+        if self._tokenization_cache_requested:
             wrapped = self._tokenizer if type(self._tokenizer) is TransformersTokenizer else None
             # The caller can share the tokenizer with the chat renderer.
             owner = SimpleNamespace(

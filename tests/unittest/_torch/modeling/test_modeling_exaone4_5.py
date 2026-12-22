@@ -275,7 +275,11 @@ def test_exaone_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> Non
         assert custom.tokenizer is original
 
     processor = Processor(tokenizer)
-    adapter.install(processor)
+    config = SimpleNamespace(torch_dtype=torch.float32, vision_config=SimpleNamespace())
+    with patch.object(AutoProcessor, "from_pretrained", return_value=processor):
+        off = Exaone4_5InputProcessor("unused", config, tokenizer, enable_tokenization_cache=False)
+        assert getattr(off.processor, "tokenizer") is tokenizer
+        Exaone4_5InputProcessor("unused", config, tokenizer, enable_tokenization_cache=True)
     cached = getattr(processor, "tokenizer")
     options = dict(padding=True, padding_side="right", return_tensors="pt")
     image = "<vision><|image_pad|></vision>"

@@ -494,6 +494,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                          config=config,
                          tokenizer=tokenizer,
                          trust_remote_code=trust_remote_code,
+                         enable_tokenization_cache=enable_tokenization_cache,
                          **kwargs)
         self._dtype = self._config.torch_dtype
         self._tokenizer: PreTrainedTokenizerBase = (
@@ -511,8 +512,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             model_path,
             use_fast=self.use_fast,
             trust_remote_code=trust_remote_code)
-        if enable_tokenization_cache:
-            self._init_media_tokenization_cache(self._processor)
+        self._init_media_tokenization_cache(self._processor)
 
         # temporal patch size for video frames
         self.temporal_patch_size = getattr(self.config.vision_config,

@@ -1096,6 +1096,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
         self._tokenizer: PreTrainedTokenizerBase = (
@@ -1170,8 +1171,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
                 break
             special_token_ids.append(int(tok_id))
         self._mm_special_token_ids = special_token_ids
-        if enable_tokenization_cache:
-            self._init_media_tokenization_cache(self._processor)
+        self._init_media_tokenization_cache(self._processor)
 
     # ------- BaseMultimodalInputProcessor required properties -------------
 

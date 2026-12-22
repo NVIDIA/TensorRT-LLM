@@ -1833,6 +1833,7 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
 
@@ -1848,12 +1849,10 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
         # Loaded on the first image/video request; text requests need only
         # the tokenizer (see ``processor``).
         self._processor = None
-        # The HF processor tokenizes with add_special_tokens=True and the cache with False,
-        # so their ids match only if the tokenizer adds no special tokens.
+        # Text-only requests can add special tokens. The cache encodes without them.
         if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
             logger.warning(
-                "enable_tokenization_cache is ignored: the MiniMax-M3 tokenizer adds "
-                "special tokens, so cached ids would differ from the HF processor's."
+                "Disabling the text-only cache because the tokenizer adds special tokens."
             )
             enable_tokenization_cache = False
         self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
@@ -1940,8 +1939,7 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
                             "example, processor code registered through an auto_map entry)."
                         )
                     owner = typing.cast("BaseMultimodalInputProcessor", self)
-                    if owner._prefix_token_cache is not None:
-                        owner._init_media_tokenization_cache(processor)
+                    owner._init_media_tokenization_cache(processor)
                     self._processor = processor
         return self._processor
 

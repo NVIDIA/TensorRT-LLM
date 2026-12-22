@@ -370,6 +370,9 @@ class BaseMultimodalInputProcessor(ABC):
                  vision_gpu_normalize: bool = False,
                  mm_encoder_only: bool = False,
                  **kwargs) -> None:
+        # The processor can use a different tokenizer from the text path.
+        self._tokenization_cache_requested = kwargs.pop(
+            "enable_tokenization_cache", False)
         super().__init__(**kwargs)
         self._config = config
         self._model_path = model_path
@@ -393,7 +396,8 @@ class BaseMultimodalInputProcessor(ABC):
 
     def _init_media_tokenization_cache(self, processor: "ProcessorMixin") -> None:
         """Cache expanded media text with the processor's own tokenizer."""
-        if self.media_tokenizer is None:
+        if (not self._tokenization_cache_requested
+                or self.media_tokenizer is None):
             return
         reason = self.media_tokenizer.install(processor)
         if reason:

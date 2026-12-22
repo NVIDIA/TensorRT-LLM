@@ -944,6 +944,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
         text_config = unwrap_glm5_next_text_config(config)
@@ -957,8 +958,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         # none: the chat template writes [gMASK]<sop>).
         if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
             logger.warning(
-                "enable_tokenization_cache is ignored: the tokenizer adds special tokens, so "
-                "cached ids would differ from the full tokenization's."
+                "Disabling the text-only cache because the tokenizer adds special tokens."
             )
             enable_tokenization_cache = False
         self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
@@ -992,8 +992,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             processor = AutoProcessor.from_pretrained(
                 self.model_path, use_fast=self._use_fast, trust_remote_code=self._trust_remote_code
             )
-            if self._prefix_token_cache is not None:
-                self._init_media_tokenization_cache(processor)
+            self._init_media_tokenization_cache(processor)
             self._processor = processor
         return self._processor
 

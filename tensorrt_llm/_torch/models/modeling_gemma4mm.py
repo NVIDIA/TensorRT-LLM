@@ -378,6 +378,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
             config=config,
             tokenizer=tokenizer,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=enable_tokenization_cache,
             **kwargs,
         )
         self._config = config
@@ -410,7 +411,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 "Image preprocessing will use manual fallback."
             )
 
-        if enable_tokenization_cache:
+        if self._processor is not None:
             self._init_media_tokenization_cache(self._processor)
 
         self._image_processor = None

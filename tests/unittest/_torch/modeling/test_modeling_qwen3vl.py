@@ -1724,6 +1724,14 @@ def test_qwen_media_prefix_cache(model: str, monkeypatch: pytest.MonkeyPatch) ->
     assert cache.hits == 8
 
 
+def _install_qwen_media_tokenizer(
+    processor: modeling_qwen2vl.Qwen2VLInputProcessorBase,
+) -> MediaTokenizer:
+    assert processor.media_tokenizer is not None
+    assert processor.media_tokenizer.install(processor.processor) is None
+    return getattr(processor.processor, "tokenizer")
+
+
 @pytest.mark.cpu_only
 def test_qwen2_media_prefix_cache_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     from transformers import AutoTokenizer
@@ -1741,8 +1749,7 @@ def test_qwen2_media_prefix_cache_checkpoint(monkeypatch: pytest.MonkeyPatch) ->
     first = "<|im_start|>user\nDescribe <|vision_start|><|image_pad|><|vision_end|>"
     turns = [first, first + "<|im_end|><|im_start|>assistant\nAn image."]
     expected = [processor._preprocess(text, media, {}) for text in turns]
-    processor._init_media_tokenization_cache(processor.processor)
-    adapter = getattr(processor.processor, "tokenizer")
+    adapter = _install_qwen_media_tokenizer(processor)
     assert isinstance(adapter, MediaTokenizer)
     for text, plain in zip(turns, expected, strict=True):
         actual = processor._preprocess(text, media, {})
@@ -1755,8 +1762,7 @@ def test_qwen_media_prefix_cache_segments(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
     off = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
     on = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
-    on._init_media_tokenization_cache(on.processor)
-    adapter = getattr(on.processor, "tokenizer")
+    adapter = _install_qwen_media_tokenizer(on)
     cache = adapter._cache
     image = Image.new("RGB", (64, 64))
     large = Image.new("RGB", (128, 64))
@@ -1818,8 +1824,7 @@ def test_qwen_media_prefix_cache_call_options(monkeypatch: pytest.MonkeyPatch) -
     processor.media_tokenizer.install(custom)
     assert custom.tokenizer is tokenizer
 
-    processor._init_media_tokenization_cache(hf)
-    adapter = getattr(hf, "tokenizer")
+    adapter = _install_qwen_media_tokenizer(processor)
     reference = copy.deepcopy(tokenizer)
     parts = ["system " * 4 + "<|im_start|>", "user<|vision_start|>", "<|image_pad|><|vision_end|>"]
     parts.append("tail")
@@ -1875,8 +1880,7 @@ def test_qwen_media_prefix_cache_decline_warning(monkeypatch: pytest.MonkeyPatch
     with patch.object(modeling_qwen2vl.logger, "warning") as warn:
         for count in (1, 2):
             processor = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
-            processor._init_media_tokenization_cache(processor.processor)
-            adapter = getattr(processor.processor, "tokenizer")
+            adapter = _install_qwen_media_tokenizer(processor)
             adapter(["system " * 8 + "<|im_start|>"], padding=False)
             adapter([frame], padding=True)
             adapter([frame + " Describe this image."], padding=True)
@@ -1964,7 +1968,12 @@ def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> Non
     image = Image.new("RGB", (64, 64))
     options = dict(images=[image], padding=True, do_resize=False, return_tensors="pt")
     expected = processor(text=[prompt], **options)
-    adapter.install(processor)
+    config = _make_qwen_media_processor("qwen3").config
+    original = getattr(processor, "tokenizer")
+    with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=processor):
+        off = Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=False)
+        assert getattr(off.processor, "tokenizer") is original
+        Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=True)
     for _ in range(2):
         actual = processor(text=[prompt], **options)
         torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
