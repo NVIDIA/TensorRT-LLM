@@ -3468,7 +3468,7 @@ def test_recovery_gen_cancellation_preserves_tp_retirement_vote(monkeypatch) -> 
         )
 
     for rank, (receiver, _, gen, _) in enumerate(ranks):
-        receiver.send_cancel_to_senders = Mock()
+        receiver.send_cancel_to_senders = Mock(return_value=set())
         gen._agent_recovery = gen._gen_need_sync = True
         gen._gen_allgather = lambda value, rank=rank: allgather(rank, value)
 
@@ -4320,6 +4320,8 @@ def test_owned_kv_build_failure_settles_every_published_peer(monkeypatch) -> Non
             block_ids_per_layer_groups=[],
             unique_rid=rid,
             slice_id=rank,
+            # An unset sender style schedules as context_first, so its peers must too.
+            context_first=True,
         )
         for rank in (1, 2)
     }

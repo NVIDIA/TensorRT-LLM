@@ -3179,13 +3179,14 @@ class Sender(SenderBase):
     ) -> bool:
         """Refuse a publication whose schedule style or prompt_embeds differ from the sender's.
 
-        A context_first sender never writes the auxiliary first token a
-        generation_first receiver waits for, so the sender refuses that pairing. A
-        generation_first sender refuses a peer whose prompt_embeds differ.
-        Absent prompt_embeds on one side only is a mismatch. So a context_first
-        publication, which carries no digest, cannot take KV derived from
-        prompt_embeds. The first refusal of a peer reports a terminal failure
-        to it and fails the session.
+        The two phases of a request must share a schedule style, so the sender
+        refuses a publication of the other style. A context_first sender never
+        writes the auxiliary first token a generation_first receiver waits for.
+        A generation_first sender could write its first token into an auxiliary
+        slot that a context_first receiver has already freed. A
+        generation_first sender also refuses a peer whose prompt_embeds differ.
+        Absent prompt_embeds on one side only is a mismatch. The first refusal
+        of a peer reports a terminal failure to it and fails the session.
 
         Args:
             task: The task about to be written to ``info``.
@@ -3200,7 +3201,7 @@ class Sender(SenderBase):
         if sender_context_first and info.context_first:
             # A matching context_first pair has no digests to compare.
             return False
-        schedule_mismatch = sender_context_first
+        schedule_mismatch = sender_context_first != info.context_first
         if session is None:
             with self._sessions_lock:
                 session = self._get_session(task._unique_rid)
@@ -3218,8 +3219,10 @@ class Sender(SenderBase):
                 )
         if not first:
             return True
-        if schedule_mismatch:
+        if schedule_mismatch and sender_context_first:
             detail = "context_first context request, generation_first generation request"
+        elif schedule_mismatch:
+            detail = "generation_first context request, context_first generation request"
         elif session._prompt_embeds_digest is None:
             detail = "only the generation request carries prompt_embeds"
         elif info.prompt_embeds_digest is None:
@@ -6745,7 +6748,7 @@ class RxSession(RxSessionBase):
                 sent = self._receiver.send_cancel_to_senders(
                     self.disagg_request_id, sender_endpoints
                 )
-            if self._enforce_physical_ownership and sent:
+            if sent:
                 self._cancelled_sender_endpoints.update(sent)
         finally:
             self._publication_lock.release()
