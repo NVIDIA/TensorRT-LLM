@@ -124,7 +124,7 @@ Dropping an image or editing a message preserves reuse of unchanged segments on 
 The processor tokenizes all distinct missing segments in one batch. It still processes the media on every request.
 Unsupported tokenizers and custom text options, such as truncation, use the original tokenizer call.
 If an adapter cannot handle a checkpoint, the processor logs the reason once for that checkpoint.
-Each installed adapter warns on the first declined call that contains a vision marker.
+Each installed adapter warns once, on the first call it declines for its options when the prompt is long enough to cache.
 Every 1000 eligible requests, the `Media token cache` log reports reused segments, total segments and cache occupancy.
 The counts exclude a bare opening marker that unrelated prompts can share.
 
