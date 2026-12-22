@@ -109,6 +109,10 @@ class ErgoCollectiveExperts(OpWrapper):
         Cell(why="one speculative block using replica slots", spec=dict(tokens=9, replicas=True)),
         Cell(why="four rows of owner-routed partials", spec=dict(tokens=4, replicas=False)),
         Cell(
+            why="the shared expert runs on a second stream during TEP8 route reduction",
+            spec=dict(tokens=36, replicas=False),
+        ),
+        Cell(
             why="two-shot exchange with the eight route norms folded into the join",
             spec=dict(tokens=27, replicas=True),
         ),
@@ -192,7 +196,7 @@ class ErgoCollectiveExperts(OpWrapper):
         t, h = residual.shape
         dev = residual.device
         if shared_stream is not None:
-            assert plan.ranks == 16 and t == 9 and shared_stream.device == dev
+            assert shared_stream.device == dev
         e = experts.local_experts
         local = 256 // plan.ranks
         assert e == plan.local_experts and e in (local, 2 * local)

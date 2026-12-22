@@ -368,6 +368,65 @@ def test_attention_dp_join_reads_the_completed_shared_rows(monkeypatch, layout, 
     assert torch.equal(result, _rows(tokens, rank, _SHARED))
 
 
+@pytest.mark.parametrize("tokens", [9, 36, 45], ids=["fold", "reduce", "append"])
+def test_attention_tp_join_reads_the_completed_shared_rows(monkeypatch, tokens):
+    """Each consumer must read the shared result after both streams exchange their inputs."""
+    import sys
+
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm import ergo_collective_join
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe import ergo_mxfp4_experts
+
+    rank = 1
+    _MoeStandIns(monkeypatch, rank)
+    core = _core(_TEP8, rank)
+    core.post_load_weights()
+    target = core._decode
+    x = _rows(tokens, rank)
+    ready = torch.zeros_like(x)
+    pending = torch.zeros_like(x)
+    shared = torch.zeros_like(x)
+    target._shared_stream = SimpleNamespace(wait_stream=lambda _: ready.copy_(x))
+    main = SimpleNamespace(wait_stream=lambda _: shared.copy_(pending))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: main)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+
+    def activate(_):
+        pending.copy_(_as(_SHARED, ready))
+        return shared
+
+    def combine(rows, *args, append, **kwargs):
+        return rows if append is None else torch.cat((rows, append))
+
+    def join(routed, shared, *args, fold):
+        return (routed if fold is None else fold[0]), shared.clone()
+
+    # Run the real expert ops. Only the GPU kernels and the collective use stand-ins.
+    monkeypatch.setattr(modeling, "ergo_relu2", activate)
+    monkeypatch.setattr(modeling, "ergo_mxfp4_experts", ergo_mxfp4_experts.ergo_mxfp4_experts)
+    for module in (ergo_collective_join, ergo_mxfp4_experts):
+        monkeypatch.setattr(module, "combine_routes", combine)
+    quantizer = SimpleNamespace(mxfp8_quantize=lambda data, *args, **kwargs: (data, None))
+    monkeypatch.setitem(sys.modules, "flashinfer", quantizer)
+    target._decode_expert_plan = SimpleNamespace(
+        routed_rows=lambda data, *args: (_as(_ROUTED, data), None)
+    )
+    plan = SimpleNamespace(local_offset=0, fold_limit=27, eps=1e-6, moe=join)
+    collective = plan if tokens <= 36 else None
+    routed, result = target._moe_feed_forward(
+        target._layers[1],
+        x,
+        torch.zeros_like(x),
+        target._next_norm[1],
+        tokens,
+        None,
+        True,
+        (x, None) if collective is not None else None,
+        collective,
+    )
+    assert torch.equal(routed, _rows(tokens, rank, _ROUTED))
+    assert torch.equal(result, _rows(tokens, rank, _SHARED))
+
+
 # --- the drafter's config
 
 

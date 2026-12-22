@@ -255,7 +255,8 @@ class ErgoMxfp4Experts(OpWrapper):
     """`x` `[T, H]` BF16 or (MXFP8 data, linear UE8M0 scales), `topk_ids` `[T, top_k]` int32
     (global expert ids), `topk_weights` `[T, top_k]` fp32, and this rank's kernel-layout weights
     produce the partial routed sum `[T, H]` in `out_dtype`. With `append`, the result has
-    `[2 T, H]` rows: the sums followed by `append`."""
+    `[2 T, H]` rows: the sums followed by `append`. If `append_stream` produces those rows,
+    the op waits for it after computing the routed experts."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -331,6 +332,20 @@ class ErgoMxfp4Experts(OpWrapper):
             ),
         ),
         Cell(
+            why="TEP8 appends shared rows for the first batch above the collective limit",
+            spec=dict(
+                tokens=45,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=2,
+                append=True,
+                fused=True,
+            ),
+        ),
+        Cell(
             why="a TP16 owner appends shared rows after nine speculative rows",
             spec=dict(
                 tokens=9,
@@ -402,6 +417,7 @@ class ErgoMxfp4Experts(OpWrapper):
         enable_pdl: bool,
         *,
         decode_plan: DecodeExpertPlan | None = None,
+        append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         import flashinfer
 
@@ -440,6 +456,9 @@ class ErgoMxfp4Experts(OpWrapper):
                 local_num_experts=local_num_experts,
                 enable_pdl=enable_pdl,
             )
+        # The shared rows are first read when the combine appends them.
+        if append_stream is not None:
+            torch.cuda.current_stream(data.device).wait_stream(append_stream)
         # `expanded_to_permuted[t * top_k + j]` is the row of `rows` that holds token t's j-th
         # route, or -1 when that expert is not this rank's.
         return combine_routes(
@@ -478,6 +497,7 @@ class ErgoMxfp4Experts(OpWrapper):
         enable_pdl: bool,
         *,
         decode_plan: DecodeExpertPlan | None = None,
+        append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         """fp32 products of the dequantized weights on the MXFP8-rounded input, rounded to
         `out_dtype`, with `append`'s rows behind them.
@@ -508,6 +528,8 @@ class ErgoMxfp4Experts(OpWrapper):
                 y = y * expert_norm_scale[local].float() * topk_weights[t, j, None].float()
                 out.index_add_(0, t, y)
         out = out.to(out_dtype)
+        if append_stream is not None:
+            torch.cuda.current_stream(out.device).wait_stream(append_stream)
         return out if append is None else torch.cat([out, append], 0)
 
     def is_valid(
@@ -532,6 +554,7 @@ class ErgoMxfp4Experts(OpWrapper):
         enable_pdl: bool,
         *,
         decode_plan: DecodeExpertPlan | None = None,
+        append_stream: torch.cuda.Stream | None = None,
     ) -> None:
         if isinstance(x, tuple):
             x, scales = x
@@ -541,6 +564,8 @@ class ErgoMxfp4Experts(OpWrapper):
         else:
             assert x.dtype == torch.bfloat16, "unquantized expert input must be bf16"
         hidden = x.shape[1]
+        if append_stream is not None:
+            assert append is not None and append.device == append_stream.device == x.device
         if decode_plan is not None:
             assert top_k == 8 and x.shape[1] == 8192 and intermediate_size == 4096
             assert (
