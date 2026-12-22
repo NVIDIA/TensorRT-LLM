@@ -8061,7 +8061,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
-            timeout(time: 30, unit: 'MINUTES') {
+            LocalTimeout.run(pipeline, 30, "CPU-Build_Docs") {
                 sh "rm -rf **/*.xml *.tar.gz"
                 runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
             }
