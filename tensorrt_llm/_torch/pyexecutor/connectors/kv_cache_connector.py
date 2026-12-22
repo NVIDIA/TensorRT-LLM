@@ -310,6 +310,24 @@ class KvCacheConnectorWorker(ABC):
         `accepts_cache_tiers_below_gpu`."""
 
     @property
+    def shares_prefixes_across_ranks(self) -> bool:
+        """Whether the prompts this server computes load back on every attention-DP rank.
+
+        True promises that this worker saves the prompts this server computes
+        to storage that every rank shares, except for requests it skips. It
+        saves a prompt when the forward pass computes it, not when a cache tier
+        below GPU drops it. Every rank loads prefixes from that storage, and a
+        prefix stays there after one rank loads it. mooncake-store, for
+        example, skips LoRA requests and, under attention DP, requests that are
+        not context-only. `WorkAwareADPRouter` relies on this answer: it
+        charges a request only its prompt growth over an earlier request of
+        the same conversation. It therefore undercharges the follow-ups of
+        requests that the worker skips, and requests that the pool does not
+        serve. The answer must match on every rank.
+        """
+        return False
+
+    @property
     def pinned_host_bytes(self) -> int:
         """Host memory this worker pins per rank once the KV cache manager is built.
 
@@ -550,10 +568,23 @@ class KvCacheConnectorScheduler(ABC):
     #: independent block-key hits do not prove that. Save only blocks this pass
     #: computed, since allocated draft slots can extend past the computed range.
     supports_speculative_prefill: bool = False
-    #: Whether offered prefixes load asynchronously; None leaves it undeclared.
-    #: An explicit True also lets the runtime park a request at admission, which
-    #: needs `dispatch_async_loads`.
-    loads_async: Optional[bool] = None
+    #: Whether `get_num_new_matched_tokens` may be asked while the KV cache
+    #: manager V2 scheduler is still admitting the request, before the batch is
+    #: final (`kv_connector_config.admission_query`). The contract:
+    #: - the answer has no effect beyond itself until `update_state_after_alloc`;
+    #: - asking again for the same allocation replaces the earlier answer;
+    #: - the runtime may call `request_reset` between two queries, with no
+    #:   `update_state_after_alloc` in between. It does so when the KV cache
+    #:   manager frees the allocation (`free_resources`), for example from
+    #:   `KVCacheV2Scheduler.release_context_admission`.
+    #: A request asked at admission can still be dropped before
+    #: `prepare_resources` (by the disaggregated benchmark gate, batch waiting
+    #: for generation requests, the total-KV cap, the multimodal scheduler
+    #: wrapper, or a batch that cannot be queued) and is then asked again on a
+    #: later iteration. A connector that starts a transfer inside
+    #: `get_num_new_matched_tokens` must not declare it. Read from the class,
+    #: so every tensor-parallel rank agrees.
+    supports_admission_query: bool = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -590,6 +621,20 @@ class KvCacheConnectorScheduler(ABC):
         Get the number of tokens that can be loaded from remote KV cache.
         This does not include the tokens already matched on device (indicated by `num_computed_tokens`).
 
+        The runtime asks at most once per KV allocation, after the batch is
+        final. With `kv_connector_config.admission_query` set, the KV cache
+        manager V2 scheduler may also ask a scheduler that declares
+        `supports_admission_query` while it admits the request. It can then
+        ask again for the same allocation, and the newest answer replaces
+        earlier ones. The runtime can also call `request_reset` between two
+        queries, with no `update_state_after_alloc` in between. Such a
+        connector's answer must therefore have no effect beyond itself, and
+        must start no transfer, before `update_state_after_alloc`. A later
+        query may replace the per-request state it keeps. A connector that
+        does not declare it keeps the legacy contract. The runtime asks it
+        once per allocation, and it may start an asynchronous transfer inside
+        the query (see `commit_new_matched_tokens`).
+
         After a reported load failure the runtime sets
         `request.py_connector_load_failed` for the rest of the request's
         lifetime. A scheduler supporting failed-load recovery must then decline
@@ -623,22 +668,6 @@ class KvCacheConnectorScheduler(ABC):
             now, or None when it cannot tell without querying.
         """
         return None
-
-    def dispatch_async_loads(self, fence: AllocationFence) -> None:
-        """Hand the asynchronous loads queued since the last metadata build to this rank's worker.
-
-        Needed for early admission when `loads_async` is True; without it the
-        runtime keeps the final-batch query. The runtime calls it on the rank
-        that owns the pages, for a request parked at admission. An iteration
-        with nothing to run builds no metadata to carry that load.
-
-        Args:
-            fence: The KV cache manager's allocation fence covering the pages.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__} declares loads_async=True but does not implement "
-            "dispatch_async_loads"
-        )
 
     def reserve_prefix(
         self, request: LlmRequest, num_computed_tokens: int, reservation_id: int
@@ -1010,6 +1039,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
     requires_block_aligned_reuse: bool = False
     drops_reuse_match_backoff: bool = False
     requires_completion_reservation: bool = False
+    shares_prefixes_across_ranks: bool = False
 
     def __init__(
         self,
@@ -1019,6 +1049,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         enable_attention_dp: bool = False,
         context_only: bool = False,
         speculative_prefill_only: bool = False,
+        supports_admission_query: bool = False,
     ) -> None:
         """Bind the connector halves and the modes they run in.
 
@@ -1033,6 +1064,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 refusing every request that is not context-only, which keeps
                 the connector's page lists append-only. Both halves must
                 declare `supports_speculative_prefill`.
+            supports_admission_query: The connector scheduler declares
+                `KvCacheConnectorScheduler.supports_admission_query`; only an
+                explicit True counts. Decided from the scheduler class, which
+                every rank resolves, because under tensor parallelism only
+                rank 0 holds an instance.
 
         Raises:
             ValueError: When a failure-reporting worker omits a required hook.
@@ -1058,6 +1094,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: The server runs context phases only (a disaggregated context server);
         #: see `KvCacheConnectorConfig.context_only`.
         self.context_only = context_only is True
+        #: Whether the KV cache manager may ask the connector while the
+        #: scheduler admits a request; see
+        #: `KvCacheConnectorScheduler.supports_admission_query`. Off under
+        #: attention DP, where page booking and uncharged parks lack validation
+        #: against attention-DP balancing (`PyExecutor._balance_adp_requests`)
+        #: and the batch-start status vote and padding
+        #: (`PyExecutor._kv_connector_start_batch`).
+        self.admission_query_capable = supports_admission_query is True and not enable_attention_dp
         #: See `KvCacheConnectorWorker.reports_failed_loads`. Compared against
         #: True like `capacity_only`, and off for a role that loads nothing.
         self.reports_failed_loads = worker.reports_failed_loads is True and not self.capacity_only
@@ -1067,6 +1111,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: See `KvCacheConnectorWorker.accepts_cache_tiers_below_gpu`.
         self.accepts_cache_tiers_below_gpu = (
             worker.accepts_cache_tiers_below_gpu is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.shares_prefixes_across_ranks`; gates
+        #: `WorkAwareADPRouter` in `ADPRouter.create`.
+        self.shares_prefixes_across_ranks = (
+            getattr(worker, "shares_prefixes_across_ranks", False) is True
+            and not self.capacity_only
         )
         #: See `KvCacheConnectorWorker.pinned_host_bytes`.
         pinned = getattr(worker, "pinned_host_bytes", 0)
@@ -1079,10 +1129,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         )
         if self.reports_failed_loads:
             self._validate_failed_load_reporting(worker)
-        #: The first error a parked load's dispatch raised. Its request stays
-        #: loading, and no worker reports a load it never received, so
-        #: `get_finished` raises this from then on.
-        self._parked_dispatch_error: Optional[Exception] = None
         if speculative_prefill_only and not self.declares_speculative_prefill(
             type(worker), None if scheduler is None else type(scheduler)
         ):
@@ -1167,16 +1213,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             getattr(cls, "supports_speculative_prefill", False) is True
             for cls in (worker_cls, scheduler_cls)
             if cls is not None
-        )
-
-    @staticmethod
-    def _dispatches_async_loads(scheduler: KvCacheConnectorScheduler) -> bool:
-        """Whether `scheduler` overrides `dispatch_async_loads`."""
-        method = getattr(scheduler, "dispatch_async_loads", None)
-        implementation = getattr(method, "__func__", method)
-        return (
-            callable(method)
-            and implementation is not KvCacheConnectorScheduler.dispatch_async_loads
         )
 
     @staticmethod
@@ -1439,52 +1475,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             or request_id in self.local_finished_async_requests.loading
         )
 
-    def can_park_async_loads(self) -> bool:
-        """Whether a first chunk whose load is asynchronous may be parked at admission.
-
-        Parking queries the connector inside the scheduling pass, and ranks call
-        it in different orders there. So only the request's owner may run the
-        query: attention DP or a single rank (see `_run_on_leader`). The
-        scheduler must also declare `loads_async` and implement
-        `dispatch_async_loads`; without the method it keeps the final-batch
-        query and logs a warning.
-        """
-        if (
-            self.scheduler is None
-            or getattr(self.scheduler, "loads_async", None) is not True
-            or not (bool(self.enable_attention_dp) or mpi_world_size() == 1)
-        ):
-            return False
-        if not self._dispatches_async_loads(self.scheduler):
-            logger.warning(
-                f"KV connector: {type(self.scheduler).__name__} declares loads_async=True "
-                "but does not implement dispatch_async_loads, so early admission stays off."
-            )
-            return False
-        return True
-
-    def start_parked_load(self, request: LlmRequest, fence: AllocationFence) -> None:
-        """Start the asynchronous load of a request parked at admission.
-
-        This iteration may build no scheduler output, so this drops the
-        request's matched-token adjustment, as a built output would for a
-        loading request. It never raises, so a scheduling pass cannot fail on
-        one attention-DP rank alone. A dispatch that raises leaves the request
-        loading with no worker to report it, so the error is kept and the next
-        `get_finished` fails the executor with it, through the same path as a
-        worker that fails there.
-        """
-        self.scheduler_output_manager.external_loads.pop(request.request_id, None)
-        try:
-            self.scheduler.dispatch_async_loads(fence)
-        except Exception as exc:  # noqa: BLE001 - re-raised by get_finished
-            logger.error(
-                f"KV connector: asynchronous load dispatch failed for request "
-                f"{request.request_id}: {type(exc).__name__}: {exc}"
-            )
-            if self._parked_dispatch_error is None:
-                self._parked_dispatch_error = exc
-
     def has_pending_loads(self) -> bool:
         return bool(
             self._prefix_load_requests
@@ -1575,7 +1565,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         The connector ABC promises one query per allocation, so a caller must
         reach this at most once per request per allocation whatever it does with
-        the result. A caller that cannot consume the whole answer -- one
+        the result. The one exception is a scheduler that declares
+        `KvCacheConnectorScheduler.supports_admission_query`: a request asked
+        while it is admitted and then dropped before `prepare_resources` is
+        asked again, and the new answer replaces the old one. A caller that
+        cannot consume the whole answer -- one
         allocating per context chunk, where an offer can outrun the reserved
         pages -- records only the part it honours via
         ``commit_new_matched_tokens``.
@@ -1614,21 +1608,22 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         connector releases the whole request at ``request_finished``. Must run
         in the iteration the request is scheduled, because every
         ``build_scheduler_output`` consumes and clears ``external_loads`` and
-        reads ``new_async_requests.loading``. Early admission also calls it in
-        the scheduling pass; ``start_parked_load`` then drops the entry of a
-        parked request, which no output reports. A chunk the executor drops
-        after this call loses its allocation, and `reset_request` its entry.
+        reads ``new_async_requests.loading``.
 
         ``load_kv_async`` passes through unmodified even on a short honour, and
         even when nothing is honoured at all -- the one pair
         ``query_num_new_matched_tokens`` rejects on the way in. A connector that
-        answered asynchronously has already started the transfer, because a
-        parked request is skipped by ``build_scheduler_output`` and so never
-        reaches ``start_load_kv``; dropping the flag would leave the request in
-        the batch and let prefill write those pages concurrently. So a connector
-        must tolerate a load whose result is discarded: the runtime parks the
-        request, waits for the load, then computes the range locally and
-        overwrites it. There is no way to say otherwise -- the ABC has no
+        answered asynchronously runs that transfer itself:
+        ``build_scheduler_output`` skips a parked request, so it never reaches
+        ``start_load_kv``. A connector that does not declare
+        ``supports_admission_query`` may start it inside the query. One that
+        declares it starts it no earlier than ``update_state_after_alloc``;
+        mooncake-store dispatches it in the next ``build_connector_meta``.
+        Dropping the flag would leave the request in the batch and let prefill
+        write those pages concurrently. So a connector must tolerate a load
+        whose result is discarded: the runtime parks the request, waits for the
+        load, then computes the range locally and overwrites it. There is no
+        way to say otherwise -- the ABC has no
         ``cancel_load``, and a parked request carries no honoured count into
         ``build_connector_meta``.
         """
@@ -1642,11 +1637,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         # TODO(jthomson04): This part is a bit ugly.
         # When the connector indicates that a request will be loaded
-        # asynchronously, we need to suspend its execution. On the
-        # final-batch path the request has already been scheduled, so it
-        # must leave the scheduled list (see
-        # `take_scheduled_requests_pending_load`). Early admission parks it
-        # before it joins the batch.
+        # asynchronously, we need to suspend its execution. This is
+        # problematic, since at the point when this function is called,
+        # the request has already been scheduled! Because of this, we
+        # need to remove it from our list of scheduled requests
+        # (see `take_scheduled_requests_pending_load`).
         if load_kv_async:
             self.new_async_requests.loading[request.request_id] = request
 
@@ -2122,11 +2117,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # the list of requests that have finished saving and loading.
         local_error: Optional[Exception] = None
         try:
-            if self._parked_dispatch_error is not None:
-                raise RuntimeError(
-                    "KV connector: a load parked at admission could not be dispatched, so its "
-                    "request would wait for a completion that never comes"
-                ) from self._parked_dispatch_error
             (finished_saving, finished_loading) = self.worker.get_finished(
                 finished_gen_req_ids, started_loading_req_ids
             )

@@ -66,6 +66,8 @@ option(ENABLE_MULTI_DEVICE
        "Enable building with multi device support (requires NCCL, MPI,...)" ON)
 option(ENABLE_UCX "Enable building with UCX (Uniform Communication X) support"
        ON)
+option(TRTLLM_ENABLE_ENGINE_GRPC
+       "Enable building static insecure gRPC (trtllm_engine_grpc target)" OFF)
 option(ENABLE_NANOBIND_PROFILING
        "Emit PyTorch profiler regions around TensorRT-LLM nanobind calls" OFF)
 option(ENABLE_NCCL_PROFILING
@@ -301,6 +303,9 @@ include_directories(${CMAKE_BINARY_DIR}/_deps/nanobind-src/include)
 FetchContent_MakeAvailable(cutlass cxxopts flashmla json msa xgrammar)
 # The MiniMax-M3.1 MSA index scorer and sparse prefill (Python packages).
 FetchContent_MakeAvailable(msa_vllm)
+# The MiniMax-M3.1 MSA v1 Q8KV4 sparse decode attention and decode indexer (a
+# Python package).
+FetchContent_MakeAvailable(msa_v1)
 
 # cppzmq (header-only) is the bounce v2 control-plane dependency AND the UCX
 # bootstrap dependency. Make it available whenever NIXL (-> bounce) or UCX is

@@ -566,8 +566,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: drafter whose KV lives anywhere else.
     supports_speculative_prefill = True
     #: Registering pages drops the automatic host tier, and a prefix restore is
-    #: chosen only once a first chunk has pages (at admission with early
-    #: admission, else after the final batch), so on a disaggregated server the
+    #: chosen only after the final batch, so on a disaggregated server the
     #: pages each admitted request needs to finish have to stay free.
     requires_completion_reservation = True
 
@@ -864,6 +863,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def accepts_cache_tiers_below_gpu(self) -> bool:
         """In chain mode a writing role keeps the host tier and puts what it drops to the pool."""
         return self._host_tier_chain and self._config.role.saves
+
+    @property
+    def shares_prefixes_across_ranks(self) -> bool:
+        """Whether this server's own prompts reach the pool and load back on any rank.
+
+        Only role `both` without `host_tier_chain` qualifies. A `consumer`
+        never saves the prompts this server computes, and a `producer` never
+        loads. Under the chain, a page reaches the pool only when the host tier
+        drops it, and an exclusive pool removes the copy a rank loads.
+        `validate_attention_dp_config` rejects role `both` on aggregated
+        attention DP, so under attention DP only a disaggregated server
+        reports True.
+        """
+        role = self._config.role
+        return role.saves and role.loads and not self._host_tier_chain
 
     def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
         self._kv_cache_manager = kv_cache_manager
@@ -2013,20 +2027,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return
         queued = list(async_loads)
         metadata.async_loads = []
-        # Bound by `handle_metadata` just before this metadata, for the batch
-        # that allocated the destination pages.
-        self.queue_async_loads(queued, self.get_allocation_fence())
-
-    def queue_async_loads(
-        self, queued: List[RequestTransfers], fence: Optional[AllocationFence]
-    ) -> None:
-        """Start parked requests' loads behind `fence`; never raises, like `bind_connector_meta`.
-
-        Also reached outside a batch through
-        `MooncakeStoreConnectorScheduler.dispatch_async_loads`.
-        """
-        if not queued:
-            return
         if not self._async_load:
             self._stash_load_error(
                 RuntimeError(
@@ -2042,6 +2042,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
             )
             return
+        # Bound by `handle_metadata` just before this metadata, for the batch
+        # that allocated the destination pages.
+        fence = self.get_allocation_fence()
         for transfers in queued:
             self._start_async_load(transfers, fence)
 
