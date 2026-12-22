@@ -122,6 +122,35 @@ def test_context_only_preemption_never_frees_pages_still_in_use(monkeypatch, pro
         mgr.preempt_request.assert_not_called()
 
 
+@pytest.mark.parametrize("opted_in", [True, False])
+def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in):
+    """A context-only first chunk whose prepare fails frees pages, or every slot can wait."""
+    if opted_in:
+        _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    sched = make_scheduler(mgr, max_num_tokens=1000, enable_recompute_pause=False)
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+
+    sched.schedule_request([requester, _started(1, 128, context_only=True)], set())
+
+    assert _victims(mgr) == ([1] if opted_in else [])
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, 120.0), (30.0, 30.0)])
+def test_srpt_max_wait_seconds_come_from_the_scheduler_config(configured, expected):
+    sched = make_scheduler(
+        make_kv_cache_manager(),
+        context_scheduling_policy=SRPT,
+        srpt_aging=True,
+        srpt_max_wait_s=configured,
+    )
+    assert sched._ctx_srpt_max_wait_s == expected
+
+
 # ---- context fill and store-aware ranking ----
 
 

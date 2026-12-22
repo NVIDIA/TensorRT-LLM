@@ -876,16 +876,17 @@ class ZeroMqQueue:
         hmac_verified: bool,
         return_identity: bool,
     ) -> tuple[bool, Any]:
-        if wait_parse_gate:
-            self._wait_for_parse_gate()
-        if (self.use_hmac_encryption and not hmac_verified
-                and self._is_bound_listener()):
-            if not self._is_hmac_valid(data):
+        # The HMAC check runs before the parse gate: it releases the GIL, so
+        # it overlaps the gate's wait instead of extending the parse after it.
+        if self.use_hmac_encryption and not hmac_verified:
+            hmac_verified = self._is_hmac_valid(data)
+            if not hmac_verified and self._is_bound_listener():
                 logger.warning(
                     f"Dropping unauthenticated IPC frame ({len(data)} bytes) "
                     f"on queue [{self.name}]")
                 return False, None
-            hmac_verified = True
+        if wait_parse_gate:
+            self._wait_for_parse_gate()
         obj = self._parse_data(data, _hmac_verified=hmac_verified)
         if self.socket_type == zmq.ROUTER:
             self._last_identity = identity

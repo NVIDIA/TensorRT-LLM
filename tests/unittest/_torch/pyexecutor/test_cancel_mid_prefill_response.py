@@ -104,6 +104,25 @@ def _executor():
     return executor, enqueued
 
 
+def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch):
+    executor, enqueued = _executor()
+    request = _ctx_only_request()
+    executor.active_requests = [request]
+    executor.canceled_req_ids = [request.py_request_id]
+    executor._handle_canceled_requests()
+    monkeypatch.setattr(
+        executor, "_create_request_response", Mock(side_effect=RuntimeError("no result"))
+    )
+
+    executor._handle_responses()
+
+    ((req_id, response),) = enqueued
+    assert req_id == request.py_request_id and response.has_error()
+    # Retired without a free: the save still reads the pages.
+    assert executor.active_requests == []
+    executor._do_terminate_request.assert_not_called()
+
+
 def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
     executor, enqueued = _executor()
     request = _ctx_only_request()
@@ -131,3 +150,28 @@ def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
     assert executor.async_transfer_manager.end_transfer(request) is True
     executor.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(BLOCK_ID)
     assert request.state == LlmRequestState.DISAGG_CONTEXT_COMPLETE
+
+
+@pytest.mark.parametrize(
+    ("enabled", "attention_dp", "overlap", "waits"),
+    [
+        (True, False, True, True),
+        (True, True, True, False),
+        (True, False, False, False),
+        (False, False, True, False),
+    ],
+)
+def test_release_waits_for_the_device_only_when_enabled_under_overlap_without_attention_dp(
+    monkeypatch, enabled, attention_dp, overlap, waits
+):
+    executor = object.__new__(PyExecutor)
+    executor._wait_device_on_release = enabled
+    executor.enable_attention_dp = attention_dp
+    executor.disable_overlap_scheduler = not overlap
+    synchronize = Mock()
+    cuda = "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda"
+    monkeypatch.setattr(f"{cuda}.is_available", lambda: True)
+    monkeypatch.setattr(f"{cuda}.is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(f"{cuda}.synchronize", synchronize)
+    executor._wait_device_before_release(SimpleNamespace(is_dummy_request=False))
+    assert synchronize.called is waits

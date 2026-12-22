@@ -51,6 +51,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheRegion,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import gpudirect as gpudirect_module
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as worker_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.addressing import (
@@ -124,6 +125,8 @@ class FakeStore:
         #: The arguments of every put past the three buffers, as `(args, kwargs)`.
         self.put_options = []
         self.get_calls = []
+        #: The positional arguments of every get past the sizes (Mooncake's grouping flag).
+        self.get_grouped = []
         self.exist_calls = []
         self.closed = False
         #: Keys whose get fails as a miss found before any transfer.
@@ -157,8 +160,9 @@ class FakeStore:
         self.objects.update(keys)
         return [sum(size) for size in sizes]
 
-    def batch_get_into_multi_buffers(self, keys, addresses, sizes):
+    def batch_get_into_multi_buffers(self, keys, addresses, sizes, *grouped):
         self.get_calls.append((list(keys), [list(a) for a in addresses], [list(s) for s in sizes]))
+        self.get_grouped.append(grouped)
         return [
             TRANSFER_FAIL
             if key in self.fail_transfers_for
@@ -1319,21 +1323,28 @@ def test_worker_reports_a_request_finished_once_its_saves_drain(store_config, fa
         assert worker.get_finished([], []) == ([], [])
 
 
+@pytest.mark.parametrize("raising_call", ["batch_is_exist", "batch_put_from_multi_buffers"])
 def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
-    store_config, fake_store, monkeypatch
+    store_config, fake_store, monkeypatch, raising_call
 ):
     """A write that did not land costs a cache miss, not the server.
 
     Failing the batch instead would also strand the request whose pages it was
     pinned on, which is what a thread that stops draining its queue leaves
-    behind.
+    behind. A store call that raises ends the pass at once: no retry runs.
     """
+    calls = []
 
-    def refuse(_keys):
+    def refuse(*_args, **_kwargs):
+        calls.append(raising_call)
         raise RuntimeError("store RPC failed")
 
+    errors = []
+    monkeypatch.setattr(worker_module.logger, "error", errors.append)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
+    set_pool_setting(store_config, transfer_batch_size=1)
     with make_worker(fake_store, layout=make_layout()) as worker:
-        monkeypatch.setattr(fake_store, "batch_is_exist", refuse)
+        monkeypatch.setattr(fake_store, raising_call, refuse)
 
         # What `wait_for_save` hands the thread, minus the CUDA event this host
         # has no device for.
@@ -1342,7 +1353,11 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
         worker._save_queue.put(
             (
                 SimpleNamespace(synchronize=lambda: None),
-                [RequestTransfers(42, [PageTransfer(b"\x01" * 16, 0, 1)])],
+                [
+                    RequestTransfers(
+                        42, [PageTransfer(b"\x01" * 16, 0, 1), PageTransfer(b"\x02" * 16, 0, 2)]
+                    )
+                ],
             )
         )
 
@@ -1351,6 +1366,8 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
             time.sleep(0.01)
 
         assert worker.get_finished([42], []) == ([42], [])
+    assert calls == [raising_call]
+    assert any("dropped a save batch" in message for message in errors)
 
 
 def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatch):
@@ -1413,6 +1430,206 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
         worker.bind_connector_meta(MooncakeStoreMetadata(saves=saves, confirms=[4]))
         worker.wait_for_save(None)
         assert worker.take_submitted_saves() == {4, 7}
+
+
+# ---- put retries ----
+
+
+def _fail_puts(fake_store, monkeypatch, answer, *, puts=1, store=False):
+    """Answer the first ``puts`` puts with ``answer(keys, results)``; later puts succeed.
+
+    The pages are stored only when ``store`` is set, as by a put that landed
+    but answered badly.
+    """
+    store_put = fake_store.batch_put_from_multi_buffers
+
+    def put(keys, *args, **kwargs):
+        results = store_put(keys, *args, **kwargs)
+        if len(fake_store.put_calls) > puts:
+            return results
+        if not store:
+            fake_store.objects.difference_update(keys)
+        return answer(keys, results)
+
+    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
+    # Keep the retry window open however slow the test runs, with no pause.
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.0)
+
+
+def _fail_first_put(fake_store, monkeypatch, index):
+    """Refuse key ``index`` of the first put; later puts succeed."""
+    store_put = fake_store.batch_put_from_multi_buffers
+
+    def put(keys, *args, **kwargs):
+        results = store_put(keys, *args, **kwargs)
+        if len(fake_store.put_calls) == 1:
+            fake_store.objects.discard(keys[index])
+            results[index] = -200
+        return results
+
+    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.0)
+
+
+def test_worker_retries_only_a_refused_page(store_config, fake_store, monkeypatch):
+    _fail_first_put(fake_store, monkeypatch, 1)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+        first, retry = fake_store.put_calls
+        # The retry carries the refused page's own key, address and size.
+        assert retry == tuple(part[1:] for part in first)
+        assert set(first[0]) <= fake_store.objects
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(lambda keys, results: results[:1], id="wrong_length"),
+        pytest.param(lambda keys, results: [True] * len(keys), id="booleans"),
+        pytest.param(lambda keys, results: None, id="not_a_list"),
+    ],
+)
+def test_worker_probes_an_unreadable_put_before_retrying(
+    store_config, fake_store, monkeypatch, answer
+):
+    """An unreadable answer is no success: the probe finds the page that landed."""
+    _fail_puts(fake_store, monkeypatch, answer, store=True)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        probes = len(fake_store.exist_calls)
+        _save_two_pages(worker)
+        # Both pages landed, so the retry's probe ends it with no second put.
+        assert len(fake_store.put_calls) == 1
+        assert len(fake_store.exist_calls) == probes + 2
+
+
+def test_worker_stops_after_the_attempt_limit_and_reports_the_unsaved_pages(
+    store_config, fake_store, monkeypatch
+):
+    _fail_puts(fake_store, monkeypatch, lambda keys, results: [-200] * len(keys), puts=99)
+    warnings = []
+    monkeypatch.setattr(worker_module.logger, "warning", warnings.append)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+    assert len(fake_store.put_calls) == worker_module.MAX_PUT_ATTEMPTS
+    assert any("failed to save 2 of 2 pages" in message for message in warnings)
+
+
+def test_worker_retry_keeps_a_page_one_put_stored(store_config, fake_store, monkeypatch):
+    """A put that stores one page and refuses the other retries only the other."""
+
+    def refuse_second(keys, results):
+        fake_store.objects.add(keys[0])
+        return [0, -200]
+
+    _fail_puts(fake_store, monkeypatch, refuse_second)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+        first, retry = fake_store.put_calls
+        assert retry == tuple(part[1:] for part in first)
+        assert set(first[0]) <= fake_store.objects
+
+
+def test_an_unreadable_put_does_not_blame_the_soft_pin(store_config, fake_store, monkeypatch):
+    """Only pages the pool refused with a status count toward the soft-pin warning."""
+    _record_put_configs(monkeypatch)
+    _fail_puts(fake_store, monkeypatch, lambda keys, results: None, puts=99)
+    set_pool_setting(store_config, soft_pin_ttl_ms=5000)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        blamed = []
+        monkeypatch.setattr(worker, "_warn_soft_pin_refused", lambda: blamed.append(True))
+        _save_two_pages(worker)
+    assert blamed == []
+
+
+def test_worker_retry_pauses_then_probes_only_unreadable_pages(
+    store_config, fake_store, monkeypatch
+):
+    """A refused page is retried unprobed; an unreadable one is probed first.
+
+    The window starts when the first put answers, so a slow first put still
+    gets its retry, after one pause.
+    """
+    clock = [0.0]
+    sleeps, probes, put_times = [], [], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker_module.time, "sleep", sleep)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.1)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.02)
+    store_put = fake_store.batch_put_from_multi_buffers
+    store_probe = fake_store.batch_is_exist
+
+    def put(keys, *args, **kwargs):
+        put_times.append(clock[0])
+        results = store_put(keys, *args, **kwargs)
+        if len(fake_store.put_calls) > 1:
+            return results
+        clock[0] += 0.5  # a slow first put
+        fake_store.objects.difference_update(keys)
+        return [-200, None]  # refused, then unreadable
+
+    def probe(keys):
+        probes.append(list(keys))
+        return store_probe(keys)
+
+    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        monkeypatch.setattr(fake_store, "batch_is_exist", probe)
+        _save_two_pages(worker)
+        first, retry = fake_store.put_calls
+    # The existence filter, then a probe of the unreadable page alone.
+    assert probes[1:] == [[first[0][1]]]
+    assert sleeps == [0.02]
+    assert put_times == [0.0, pytest.approx(0.52)]
+    assert retry == first
+
+
+def test_worker_starts_no_put_once_the_pause_and_probe_pass_the_window(
+    store_config, fake_store, monkeypatch
+):
+    """The window bounds when a retry put may start, after its pause and its probe."""
+    clock = [0.0]
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker_module.time, "sleep", lambda seconds: None)
+    _fail_puts(fake_store, monkeypatch, lambda keys, results: None, puts=99)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.1)
+
+    def slow_probe(keys):
+        # The retry's probe ends past the window.
+        if fake_store.put_calls:
+            clock[0] += 0.2
+        return [0] * len(keys)
+
+    monkeypatch.setattr(fake_store, "batch_is_exist", slow_probe)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+        assert len(fake_store.put_calls) == 1
+
+
+def test_worker_starts_no_retry_past_the_window(store_config, fake_store, monkeypatch):
+    _fail_first_put(fake_store, monkeypatch, 1)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.0)
+    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.01)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        _save_two_pages(worker)
+        assert len(fake_store.put_calls) == 1
+
+
+def test_worker_retry_names_only_the_retried_pages_groups(store_config, fake_store, monkeypatch):
+    built = _record_put_configs(monkeypatch)
+    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
+    _fail_first_put(fake_store, monkeypatch, 0)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        hashes = [bytes([index]) * 16 for index in range(2)]
+        _save_two_pages(worker)
+        groups = [worker._namespaces[0].group(digest) for digest in hashes]
+    assert [entry.group_ids for entry in built] == [["probe"], groups, groups[:1]]
 
 
 # ---- soft-pinned and grouped puts ----
@@ -1658,6 +1875,20 @@ def test_worker_counts_a_single_block_hole(store_config, fake_store):
         assert "holes=1" in line
         assert f"holed_tokens={2 * TOKENS_PER_BLOCK}" in line
         assert stats.lookups == 0
+
+
+def test_worker_probe_lookup_leaves_the_hole_stats_alone(store_config, fake_store):
+    """`record_stats=False` answers the same prefix and records nothing."""
+    set_pool_setting(store_config, stats_interval=60)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        hashes = [bytes([index]) * 16 for index in range(3)]
+        # Stored, missing, stored: a hole the statistics would count.
+        _store_blocks(fake_store, worker, hashes, [0, 2])
+        assert worker.count_prefix_hit(hashes, record_stats=False) == 1
+        assert worker._hole_stats.lookups == 0
+        assert worker._hole_stats.holes == 0
+        assert worker.count_prefix_hit(hashes) == 1
+        assert (worker._hole_stats.lookups, worker._hole_stats.holes) == (1, 1)
 
 
 def test_worker_hole_stats_ignore_a_clean_prefix(store_config, fake_store):
@@ -2074,6 +2305,22 @@ def _untranslated_max_concurrency():
     config = Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft", max_concurrency=4)
     object.__setattr__(config, "draft_len_schedule", None)
     return config
+
+
+@pytest.mark.parametrize(
+    "role, async_load, expected",
+    [
+        ("both", True, True),
+        ("producer", True, False),
+        ("both", False, False),
+    ],
+)
+def test_scheduler_loads_async_follows_async_load_and_role(
+    store_config, role, async_load, expected
+):
+    set_pool_setting(store_config, role=role, async_load=async_load)
+    scheduler = make_scheduler(store_config)
+    assert scheduler.loads_async is expected
 
 
 def test_mooncake_declares_speculative_prefill_support():
@@ -2576,6 +2823,22 @@ def test_worker_starts_async_loads_from_metadata(store_config, fake_store):
         assert fence.waited_for == [{9}]
         _saving, finished = worker.get_finished([], [9, 10])
         assert sorted(finished) == [9, 10]
+        assert worker.take_failed_async_load_requests() == set()
+
+
+def test_worker_queues_async_loads_handed_over_directly(store_config, fake_store):
+    """The scheduler adapter's early dispatch starts loads behind the fence it passes."""
+    enable_async_load(store_config)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        block_hash = b"\x0b" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        fence = AllocationFence(worker._store)
+        worker.queue_async_loads([RequestTransfers(5, [PageTransfer(block_hash, 0, 3)])], fence)
+        wait_async_idle(worker)
+
+        assert fence.waited_for == [{5}]
+        _saving, finished = worker.get_finished([], [5])
+        assert finished == [5]
         assert worker.take_failed_async_load_requests() == set()
 
 
@@ -3205,6 +3468,29 @@ def test_shutdown_of_a_partly_constructed_worker_is_a_no_op() -> None:
     assert worker.shutdown() is True
 
 
+def test_pages_refused_for_full_owner_staging_are_read_again(monkeypatch) -> None:
+    """An SSD-tier owner refuses a page with -10 before any transfer: it is read
+    again after a pause, and a page still refused is a clean miss."""
+    monkeypatch.setattr(worker_module, "OWNER_STAGING_RETRY_DELAYS_S", (0.0, 0.0))
+    answers = iter([[16, -10, -10], [16, -10], [-10]])
+    calls = []
+
+    def get(keys, addresses, sizes, *flags):
+        calls.append((list(keys), [a[0] for a in addresses], flags))
+        return next(answers)
+
+    worker = object.__new__(MooncakeStoreConnectorWorker)
+    worker._store = SimpleNamespace(batch_get_into_multi_buffers=get)
+    results = worker._get_with_staging_retry((["a", "b", "c"], [[1], [2], [3]], [[16]] * 3, True))
+    assert results == [16, 16, -10]
+    assert calls == [
+        (["a", "b", "c"], [1, 2, 3], (True,)),
+        (["b", "c"], [2, 3], (True,)),
+        (["c"], [3], (True,)),
+    ]
+    assert worker_module._OWNER_STAGING_FULL in worker_module._QUIESCENT_GET_FAILURES
+
+
 def _blocking_store_get(fake_store):
     """Make the store's get block until released, and say when it is reading."""
     reading = threading.Event()
@@ -3326,18 +3612,26 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
+        #: The `record_stats` of each query, in order.
+        self.recorded = []
         #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
         self.submitted = set()
+        #: Every `queue_async_loads` call: the transfers and the fence.
+        self.queued_async = []
 
-    def count_prefix_hit(self, block_hashes):
+    def count_prefix_hit(self, block_hashes, *, record_stats=True):
         self.queries.append(list(block_hashes))
+        self.recorded.append(record_stats)
         return min(self.hit_blocks, len(block_hashes))
 
     def take_submitted_saves(self):
         submitted, self.submitted = self.submitted, set()
         return submitted
+
+    def queue_async_loads(self, queued, fence):
+        self.queued_async.append((list(queued), fence))
 
 
 def submit_saves(scheduler, metadata):
@@ -4219,6 +4513,29 @@ def test_scheduler_sends_async_loads_through_metadata(store_config):
     assert take_async_loads(scheduler) == []
 
 
+def test_scheduler_dispatches_async_loads_to_its_own_worker_once(store_config):
+    """A load dispatched outside a batch goes to this rank's worker and leaves the metadata."""
+    scheduler = make_async_scheduler(store_config, hit_blocks=2)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (2 * TOKENS_PER_BLOCK, True)
+    settle_offer(scheduler, request, 2 * TOKENS_PER_BLOCK, [10, 11, 12, 13, 14])
+
+    def fence(request_ids):
+        return None
+
+    scheduler.dispatch_async_loads(fence)
+
+    ((queued, queued_fence),) = scheduler._worker.queued_async
+    (transfers,) = queued
+    assert transfers.request_id == 1
+    assert [page.page_index for page in transfers.pages] == [10, 11]
+    assert queued_fence is fence
+    # Neither the next metadata nor a second dispatch carries it again.
+    assert take_async_loads(scheduler) == []
+    scheduler.dispatch_async_loads(fence)
+    assert len(scheduler._worker.queued_async) == 1
+
+
 def test_scheduler_repeated_query_replaces_the_answer_and_queues_one_load(store_config):
     """Only the last answer counts, and exactly one asynchronous load is queued."""
     scheduler = make_async_scheduler(store_config, hit_blocks=2)
@@ -4400,6 +4717,92 @@ def test_scheduler_recomputes_after_failed_load_despite_persistent_store_hit(
     # The fallback belongs to this request, not the pool or other requests.
     healthy = make_request(2, tokens)
     assert scheduler.get_num_new_matched_tokens(healthy, 0) == (2 * TOKENS_PER_BLOCK, async_load)
+
+
+# ---- prefix probe ----
+
+
+@pytest.mark.parametrize("local", [0, TOKENS_PER_BLOCK])
+def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config, local):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    probed = make_scheduler(store_config, hit_blocks=3)
+    looked_up = make_scheduler(store_config, hit_blocks=3)
+    offered, _ = looked_up.get_num_new_matched_tokens(make_request(1, tokens), local)
+    assert probed.probe_num_matched_tokens(make_request(1, tokens), local) == offered > 0
+    assert probed._worker.queries == looked_up._worker.queries
+    # The probe leaves the hit statistics alone; the lookup counts its hit.
+    assert set(probed._worker.recorded) == {False}
+    assert set(looked_up._worker.recorded) == {True}
+    assert probed._requests == {}
+
+
+@pytest.mark.parametrize("refusal", ["load_failed", "producer"])
+def test_probe_offers_nothing_where_the_lookup_would_not(store_config, refusal):
+    if refusal == "producer":
+        set_pool_setting(store_config, role="producer")
+    scheduler = make_scheduler(store_config, hit_blocks=3)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    if refusal == "load_failed":
+        request.py_connector_load_failed = True
+    assert scheduler.probe_num_matched_tokens(request, 0) == 0
+    assert scheduler._worker.queries == []
+
+
+@pytest.mark.parametrize("forget", ["request_finished", "request_reset"])
+def test_lookup_reuses_the_probe_chain_until_the_request_ends(store_config, forget):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    request = make_request(1, tokens)
+    scheduler.probe_num_matched_tokens(request, 0)
+    chain = scheduler._probe_chains[1]
+    # The lookup asks only past the probe's hit, and block 2 is still missing.
+    scheduler._worker.hit_blocks = 0
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 2 * TOKENS_PER_BLOCK
+    assert scheduler._requests[1].chain is chain and scheduler._probe_chains == {}
+
+    other = make_request(2, tokens)
+    scheduler.probe_num_matched_tokens(other, 0)
+    if forget == "request_finished":
+        scheduler.request_finished(other, [])
+    else:
+        scheduler.request_reset(other)
+    assert scheduler._probe_chains == {}
+
+
+@pytest.mark.parametrize(("probe_hit", "tail_hit"), [(9, 0), (2, 1)], ids=["full", "partial"])
+def test_lookup_reuses_a_fresh_probe_answer(store_config, probe_hit, tail_hit):
+    """A full probe answer stands in for the lookup; after a partial one only the tail is asked."""
+    scheduler = make_scheduler(store_config, hit_blocks=probe_hit)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    scheduler.probe_num_matched_tokens(request, 0)
+    scheduler._worker.hit_blocks = tail_hit
+    offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
+    hit = min(probe_hit, 4)
+    assert offered == (hit + tail_hit) * TOKENS_PER_BLOCK
+    assert [len(query) for query in scheduler._worker.queries] == [4] + (
+        [4 - hit] if hit < 4 else []
+    )
+    assert scheduler._probe_results == {}
+
+
+@pytest.mark.parametrize("why", ["stale", "other_window"])
+def test_lookup_queries_the_store_past_a_stale_or_mismatched_probe(store_config, monkeypatch, why):
+    if why == "stale":
+        monkeypatch.setattr(scheduler_module, "PROBE_REUSE_MAX_AGE_S", -1.0)
+    scheduler = make_scheduler(store_config, hit_blocks=9)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    scheduler.probe_num_matched_tokens(request, 0)
+    local = TOKENS_PER_BLOCK if why == "other_window" else 0
+    scheduler.get_num_new_matched_tokens(request, local)
+    assert [len(query) for query in scheduler._worker.queries] == [4, 4 - local // TOKENS_PER_BLOCK]
+
+
+def test_probe_chain_cache_is_bounded(store_config, monkeypatch):
+    monkeypatch.setattr(scheduler_module, "PROBE_CHAIN_CACHE_SIZE", 2)
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    for request_id in (1, 2, 3):
+        scheduler.probe_num_matched_tokens(make_request(request_id, list(range(20))), 0)
+    assert list(scheduler._probe_chains) == [2, 3]
 
 
 # ---- cold-page codec ----
@@ -5451,6 +5854,24 @@ def test_codec_save_soft_pins_and_groups_like_a_raw_save(store_config, fake_stor
     assert len(built) == 2
 
 
+def test_codec_save_retries_only_the_refused_encoded_page(store_config, fake_store, monkeypatch):
+    """A refused encoded page is put again from the same arena bytes, with its own group."""
+    built = _record_put_configs(monkeypatch)
+    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
+    _fail_first_put(fake_store, monkeypatch, 1)
+    codec = FakeCodec({0: 24, 1: 40})
+    with make_worker(fake_store, layout=codec_layout(codec, num_groups=2)) as worker:
+        hashes = [b"\x53" * 16, b"\x54" * 16]
+        worker._put(
+            [RequestTransfers(1, [PageTransfer(hashes[0], 0, 1), PageTransfer(hashes[1], 0, 3)])]
+        )
+        groups = [worker._namespaces[0].group(block_hash) for block_hash in hashes]
+    first, retry = fake_store.put_calls
+    assert retry == tuple(part[1:] for part in first)
+    # The construction-time probe, the first put, then the retry.
+    assert [entry.group_ids for entry in built[1:]] == [groups, groups[1:]]
+
+
 # ---- encoded batch planning ----
 
 
@@ -5525,3 +5946,435 @@ def test_encoded_key_namespace_adds_the_encoding_last():
     assert namespace.prefix == (
         "trtllm/m/k2/w2r1/lg0/t32b1168/equantization_for_cold_page-0011223344556677.r4096"
     )
+
+
+# ---- the store over NVLink with EGM segments ----
+
+
+@pytest.fixture
+def egm_env(monkeypatch):
+    """Turn the EGM store on for this test, from a process with no client yet."""
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    monkeypatch.setenv(shd.STORE_EGM_ENV, "1")
+    for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+        # setenv first, so teardown restores keys the latch creates.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setitem(shd._EGM_STATE, "clients", 0)
+    # Saves build a put config, which needs the bindings' ReplicateConfig.
+    _fake_mooncake_store(
+        monkeypatch, ReplicateConfig=_ReplicateConfig, SoftPinAction=_SoftPinAction
+    )
+    monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size, *pool, **_kw: size)
+    monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
+
+
+def test_store_transport_must_agree_across_ranks(monkeypatch):
+    def resolve(protocol):
+        return lambda: (SimpleNamespace(protocol=protocol), 1)
+
+    monkeypatch.setattr(worker_module, "mpi_allgather", lambda answer: [answer, ("nvlink", None)])
+    agree = worker_module._agreed_store_transport(resolve("nvlink"), 2)
+    assert agree[0].protocol == "nvlink"
+    with pytest.raises(ValueError, match="disagree"):
+        worker_module._agreed_store_transport(resolve("rdma"), 2)
+    # A rank that fails alone still joins the exchange, so its peers fail too.
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: [("rdma", None), (None, "half-switched")]
+    )
+    with pytest.raises(RuntimeError, match="rank 1: half-switched"):
+        worker_module._agreed_store_transport(resolve("rdma"), 2)
+
+
+@contextlib.contextmanager
+def make_async_worker(fake_store, store_config, **settings):
+    enable_async_load(store_config)
+    if settings:
+        set_pool_setting(store_config, **settings)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        yield worker
+
+
+def _put_pages(worker, fake_store, hashes):
+    for block_hash in hashes:
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+
+
+def _load_parked(worker, request_id, hashes):
+    """Park one request's pages on the load threads and report it finished."""
+    pages = [PageTransfer(block_hash, 0, index) for index, block_hash in enumerate(hashes)]
+    queue_async(worker, RequestTransfers(request_id, pages))
+    wait_async_idle(worker)
+    _saving, finished = worker.get_finished([], [request_id])
+    return finished
+
+
+def test_worker_over_egm_shares_a_failed_setup_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A rank whose node budget refuses the segment still joins the setup
+    # exchange, so the ranks that passed fail with it instead of waiting.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def refuse(config, **_kw):
+        raise ValueError("node cannot afford the segment")
+
+    monkeypatch.setattr(worker_module, "validate_node_budget", refuse)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+    with pytest.raises(ValueError, match="cannot afford"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "ValueError: node cannot afford the segment")
+
+    # A rank whose own setup passed still raises when a peer's failed, and
+    # never opens the store.
+    sent.clear()
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda config, **_kw: None)
+
+    def peer_fails_setup(answer):
+        sent.append(answer)
+        # The transport exchange agrees; the setup exchange carries the peer's failure.
+        peer = answer if len(sent) == 1 else (None, "ValueError: node cannot afford the segment")
+        return [answer, peer]
+
+    monkeypatch.setattr(worker_module, "mpi_allgather", peer_fails_setup)
+    with pytest.raises(RuntimeError, match="Mooncake store setup failed on other ranks: rank 1"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None)
+
+
+def test_worker_over_egm_counts_no_segment_once_lending_stopped(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    budgets, adopted = [], []
+    monkeypatch.setattr(worker_module, "egm_lending_stopped", lambda: True)
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **_kw: budgets.append(config.global_segment_size),
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "adopt_store_segment",
+        lambda size, *pool, **_kw: adopted.append(size) or size,
+    )
+    with make_worker(fake_store):
+        pass
+    assert budgets == [0] and adopted == []
+
+
+def test_worker_over_egm_shares_a_failed_adoption_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A rank whose donor cannot provide its segment joins the setup exchange
+    # before raising, so its peers fail with it.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def no_room(size, *pool, **_kw):
+        raise MemoryError("no room for the segment")
+
+    monkeypatch.setattr(worker_module, "adopt_store_segment", no_room)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+    with pytest.raises(MemoryError, match="no room"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "MemoryError: no room for the segment")
+
+
+def test_a_worker_off_egm_shares_its_setup_outcome_too(store_config, fake_store, monkeypatch):
+    # Off EGM a failed setup still joins the exchange, and a healthy rank
+    # fails with a peer instead of continuing into later startup collectives.
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    monkeypatch.delenv(shd.STORE_EGM_ENV, raising=False)
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+
+    def refuse(config, **_kw):
+        raise ValueError("node cannot afford the segment")
+
+    monkeypatch.setattr(worker_module, "validate_node_budget", refuse)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+    with pytest.raises(ValueError, match="cannot afford"):
+        with make_worker(fake_store):
+            pass
+    assert sent == [("tcp", None), (None, "ValueError: node cannot afford the segment")]
+
+    sent.clear()
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda config, **_kw: None)
+    monkeypatch.setattr(
+        worker_module,
+        "mpi_allgather",
+        lambda answer: sent.append(answer) or [answer, answer if len(sent) == 1 else (None, "x")],
+    )
+    with pytest.raises(RuntimeError, match="setup failed on other ranks: rank 1: x"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None)
+
+
+def test_open_store_closes_a_client_whose_setup_failed(monkeypatch):
+    closed = []
+
+    class Store:
+        def setup(self, *args, **kwargs):
+            return -1
+
+        def close(self):
+            closed.append(True)
+
+    _fake_mooncake_store(monkeypatch, MooncakeDistributedStore=Store)
+    config = SimpleNamespace(
+        protocol="tcp",
+        local_hostname="10.0.0.2",
+        tenant_id=None,
+        metadata_server="P2PHANDSHAKE",
+        global_segment_size=1 << 30,
+        local_buffer_size=0,
+        device_name="",
+        master_server_address="10.0.0.1:50051",
+    )
+    with pytest.raises(RuntimeError, match="status -1"):
+        worker_module._open_store(config)
+    assert closed == [True]
+
+
+def test_a_rank_whose_store_open_fails_still_joins_the_open_exchange(
+    store_config, fake_store, monkeypatch
+):
+    # Connecting can fail on one rank alone; that rank joins the exchange
+    # before raising, and a healthy rank closes its store and fails with it.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def refuse(config):
+        raise RuntimeError("setup failed with status -1")
+
+    monkeypatch.setattr(worker_module, "_open_store", refuse)
+    with pytest.raises(RuntimeError, match="status -1"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "RuntimeError: setup failed with status -1")
+
+    sent.clear()
+    monkeypatch.setattr(worker_module, "_open_store", lambda _config: (fake_store, "10.0.0.1"))
+    monkeypatch.setattr(
+        worker_module,
+        "mpi_allgather",
+        lambda answer: sent.append(answer) or [answer, answer if len(sent) < 3 else (None, "x")],
+    )
+    with pytest.raises(RuntimeError, match="open failed on other ranks: rank 1: x"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None) and fake_store.closed
+
+
+@pytest.mark.parametrize("broken", ["no_model_key", "unreadable_manifest"])
+def test_a_rank_whose_config_fails_still_joins_the_transport_exchange(
+    store_config, fake_store, monkeypatch, broken
+):
+    # Reading, validating and keying the config are voted with the transport,
+    # so a rank that fails there fails its peers instead of stranding them.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer]
+    )
+    monkeypatch.setattr(
+        worker_module, "validate_node_budget", lambda *_a, **_kw: pytest.fail("budget checked")
+    )
+    if broken == "no_model_key":
+        set_pool_setting(store_config, model_key="")
+    else:
+        monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(store_config) + ".missing")
+    with pytest.raises(Exception) as raised:
+        with make_worker(fake_store):
+            pass
+    assert sent == [(None, f"{type(raised.value).__name__}: {raised.value}")]
+
+
+def test_worker_over_egm_moves_its_segment_to_the_donor(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    opened, adopted, budgets, recorded = [], [], [], []
+    monkeypatch.setattr(
+        worker_module, "_open_store", lambda config: opened.append(config) or (fake_store, "h")
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "adopt_store_segment",
+        lambda size, *pool, hostname=None: adopted.append((size, hostname)) or size - (1 << 20),
+    )
+    monkeypatch.setattr(
+        worker_module, "validate_node_budget", lambda config, **_kw: budgets.append(config)
+    )
+    monkeypatch.setattr(
+        worker_module, "record_segment", lambda *_a, **kw: recorded.append(kw["segment_size"])
+    )
+    with make_worker(fake_store):
+        pass
+    (config,) = opened
+    assert (config.protocol, config.device_name, config.global_segment_size) == ("nvlink", "", 0)
+    assert not config.stage_through_host and os.environ["MC_USE_TENT"] == "0"
+    # The donor provides the segment; the ledger records what it mounted and
+    # the node budget still counts the store bytes this rank stands for.
+    # Adopted under the address the worker registers and records this rank by.
+    assert adopted == [(1 << 30, worker_module.local_address(config.master_server_address))]
+    assert recorded == [(1 << 30) - (1 << 20)]
+    assert budgets[0].global_segment_size == 1 << 30
+
+
+def test_egm_copies_go_straight_to_the_kv_pages_grouped_by_segment(
+    store_config, fake_store, egm_env
+):
+    hashes = [bytes([index]) * 16 for index in range(1, 4)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=2) as worker:
+        assert worker.wants_private_loop_stream
+        assert worker._async_stagings == [] and worker._save_staging is None
+        _put_pages(worker, fake_store, hashes)
+        assert _load_parked(worker, 7, hashes) == [7]
+        loaded = [worker._addressing.buffers(0, index)[0] for index in range(len(hashes))]
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 3)])])
+        saved = worker._addressing.buffers(0, 3)[0]
+    assert fake_store.registered == []
+    assert [len(keys) for keys, _, _ in fake_store.get_calls] == [2, 1]
+    assert [a for _, addresses, _ in fake_store.get_calls for a in addresses] == loaded
+    assert fake_store.get_grouped == [(True,), (True,)]
+    ((_, addresses, _),) = fake_store.put_calls
+    # Saves keep the store's placement: no same-node preference, which would
+    # make every writer that sorts next to a node write into it at once.
+    assert addresses == [saved] and fake_store.put_options == [((), {})]
+
+
+def test_off_egm_loads_and_saves_are_unchanged(store_config, fake_store):
+    block_hash = b"\x07" * 16
+    with make_async_worker(fake_store, store_config) as worker:
+        assert not worker.wants_private_loop_stream and not worker._egm_direct
+        _put_pages(worker, fake_store, [block_hash])
+        assert _load_parked(worker, 7, [block_hash]) == [7]
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 3)])])
+    assert fake_store.get_grouped == [()] and fake_store.put_options == [((), {})]
+
+
+def test_fanout_ranges_split_evenly_and_keep_small_loads_whole(monkeypatch):
+    assert list(worker_module._fanout_ranges(40, 2)) == [(0, 40)]
+    assert list(worker_module._fanout_ranges(64, 4)) == [(0, 32), (32, 64)]
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    assert list(worker_module._fanout_ranges(7, 3)) == [(0, 3), (3, 5), (5, 7)]
+
+
+def test_egm_fanout_merges_both_ranges(store_config, fake_store, monkeypatch, egm_env):
+    # Two ranges, each grouped; the page missing from the second range fails
+    # the request, which a merge that kept one range's result would miss.
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes[:3])
+        queue_async(
+            worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+        )
+        wait_async_idle(worker)
+        assert worker.get_finished([], [7]) == ([], [7])
+        assert worker.take_failed_async_load_requests() == {7}
+    assert sorted(len(keys) for keys, _, _ in fake_store.get_calls) == [2, 2]
+    assert fake_store.get_grouped == [(True,), (True,)]
+
+
+def test_egm_load_settings_shape_the_store_calls(store_config, fake_store, monkeypatch, egm_env):
+    # One stream keeps the load whole; the direct batch then splits it into store calls.
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    with make_async_worker(
+        fake_store, store_config, transfer_batch_size=8, egm_load_streams=1, egm_direct_batch=3
+    ) as worker:
+        _put_pages(worker, fake_store, hashes)
+        assert _load_parked(worker, 7, hashes) == [7]
+        assert worker.take_failed_async_load_requests() == set()
+    assert [len(keys) for keys, _, _ in fake_store.get_calls] == [3, 1]
+
+
+@pytest.mark.parametrize("status", [-703, -710, -712])
+def test_a_failed_replica_lookup_is_a_clean_miss(store_config, fake_store, monkeypatch, status):
+    """The master answers these before any copy starts, so the request recomputes."""
+    block_hash = b"\x61" * 16
+    with make_async_worker(fake_store, store_config) as worker:
+        _put_pages(worker, fake_store, [block_hash])
+        monkeypatch.setattr(
+            fake_store, "batch_get_into_multi_buffers", lambda keys, *_: [status] * len(keys)
+        )
+        assert _load_parked(worker, 7, [block_hash]) == [7]
+        assert worker.take_failed_async_load_requests() == {7}
+        assert worker.shutdown() is True
+
+
+def test_egm_refuses_a_cold_page_codec(store_config, fake_store, egm_env):
+    # Over EGM the store copies straight into the KV pages, so a codec is
+    # refused even without async_load, before any encoded staging opens.
+    with pytest.raises(NotImplementedError, match="EGM"):
+        with make_worker(fake_store, layout=codec_layout(FakeCodec({0: 24}))):
+            pass
+
+
+def test_egm_fanout_retires_every_range_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    calls = []
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes)
+        broken_key = worker._namespaces[0].key(hashes[0])
+
+        failed, release = threading.Event(), threading.Event()
+
+        def get(keys, addresses, sizes, *grouped):
+            calls.append(list(keys))
+            if broken_key in keys:
+                failed.set()
+                raise RuntimeError("transport lost")
+            # The healthy range still writes its pages after its sibling failed.
+            assert release.wait(10)
+            return [sum(size) for size in sizes]
+
+        fake_store.batch_get_into_multi_buffers = get
+        # Set once the failed range has unwound and the load thread waits on
+        # its sibling.
+        joining = threading.Event()
+
+        class CheckpointedThread(threading.Thread):
+            def join(self, timeout=None):
+                if self.name.startswith("mooncake-store-fanout"):
+                    joining.set()
+                super().join(timeout)
+
+        monkeypatch.setattr(worker_module.threading, "Thread", CheckpointedThread)
+        try:
+            queue_async(
+                worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+            )
+            assert failed.wait(10)
+            assert joining.wait(10)
+            # Its sibling still owns pages, so neither the error nor the request surfaces.
+            assert 7 not in worker.get_finished([], [7])[1]
+        finally:
+            release.set()
+        wait_async_idle(worker)
+        assert sorted(len(keys) for keys in calls) == [2, 2]
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [7])

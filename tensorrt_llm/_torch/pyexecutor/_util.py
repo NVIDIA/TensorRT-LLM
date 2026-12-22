@@ -1879,6 +1879,14 @@ class KvCacheCreator:
 
         before_fraction = total_gpu_memory - peak_memory + allocated_bytes
         available_kv_mem = before_fraction * fraction
+        min_free = self._kv_cache_config.context_server_free_gpu_memory_bytes
+        if (min_free > 0 and self._is_context_server()
+                and available_kv_mem > before_fraction - min_free):
+            logger.info(
+                f"Context server: KV cache memory lowered from {available_kv_mem / GB:.2f} "
+                f"GiB to keep {min_free / GB:.2f} GiB free after setup "
+                "(kv_cache_config.context_server_free_gpu_memory_bytes).")
+            available_kv_mem = max(0, before_fraction - min_free)
         logger.info(
             f"Peak memory during memory usage profiling (torch + non-torch): {peak_memory / (GB):.2f} GiB, "
             f"available KV cache memory when calculating max tokens: {available_kv_mem / (GB):.2f} GiB, "
@@ -3889,6 +3897,20 @@ class KvCacheCreator:
             return False
         return self._draft_kv_opt_ins.get("draft_pool_fixes", False)
 
+    def _trims_idle_draft_mirrors(self) -> bool:
+        """Whether the executor trims each standalone-drafter mirror to its
+        window after every context forward (``KVCacheManagerV2.trim_context_mirrors``).
+
+        Only on a disaggregated context server: there a mirror that waits for
+        its next chunk or for its KV transfer computes nothing, and the separate
+        draft pool is never transferred.
+        """
+        return self._is_standalone_draft_pool() and self._is_context_server()
+
+    def _is_context_server(self) -> bool:
+        """Whether this executor serves only the disaggregated context phase."""
+        return self._is_disagg and _disagg_role(self._llm_args) == "context"
+
     def _standalone_draft_mirror_window(self, kv_cache_config: KvCacheConfig,
                                         tokens_per_block: int) -> Optional[int]:
         """The largest attention window the standalone drafter's pool keeps,
@@ -4004,6 +4026,22 @@ class KvCacheCreator:
             if not kv_cache_config.enable_block_reuse:
                 return per_token_cost
             tokens_per_mirror = self._max_seq_len + headroom
+        elif self._trims_idle_draft_mirrors():
+            # An idle mirror keeps only its window. Only the chunks of the batch
+            # being prepared and of the batch in flight hold more, at most
+            # 2 x max_num_tokens together. The pool funds a share of the
+            # admissible mirrors; the pool's max_util_for_resume gate defers
+            # a mirror past them like any other KV refusal.
+            num_mirrors = max(
+                1, math.ceil(_TRIMMED_DRAFT_MIRROR_SHARE * num_mirrors))
+            per_mirror = window + 2 * headroom + 3 * tokens_per_block
+            pages = (num_mirrors *
+                     (math.ceil(per_mirror / tokens_per_block) + 1) +
+                     math.ceil(2 * self._max_num_tokens / tokens_per_block))
+            return self._standalone_draft_pool_worst_case_cost(
+                per_token_cost.slope, tokens_per_block,
+                pages * tokens_per_block, 1,
+                kv_cache_config.max_util_for_resume)
         else:
             tokens_per_mirror = (window + self._max_num_tokens + 2 * headroom +
                                  tokens_per_block)
@@ -4164,6 +4202,8 @@ class KvCacheCreator:
             remote_donor=remote_donor,
             **self._draft_kv_opt_ins,
         )
+        draft_kv_cache_manager.trims_idle_context_mirrors = (
+            self._trims_idle_draft_mirrors())
         _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
                                     self._model_engine.model)
         return draft_kv_cache_manager
@@ -6468,6 +6508,8 @@ def create_py_executor_resources(
             preempt_least_prefill_progress=model_hooks.ctx_only_preemption
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
+            srpt_max_wait_s=(scheduler_config.context_srpt_max_wait_s
+                             if scheduler_config is not None else None),
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
             native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
@@ -6944,6 +6986,21 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 
 
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
+# Share of the admissible mirrors a standalone-drafter pool funds when the
+# executor trims idle mirrors to their window (a disaggregated context server).
+_TRIMMED_DRAFT_MIRROR_SHARE = 0.75
+
+
+def torch_mem_safety_margin(model_margin: Optional[int],
+                            kv_cache_config: KvCacheConfig,
+                            context_server: bool) -> Optional[int]:
+    """The PyTorch cap margin: the model's margin (None: 1 GiB), raised on a
+    disaggregated context server to
+    ``kv_cache_config.context_server_torch_memory_margin_bytes``."""
+    floor = kv_cache_config.context_server_torch_memory_margin_bytes
+    if floor <= 0 or not context_server:
+        return model_margin
+    return max(model_margin or _DEFAULT_TORCH_MEM_SAFETY_MARGIN, floor)
 
 
 def _adjust_torch_mem_fraction(

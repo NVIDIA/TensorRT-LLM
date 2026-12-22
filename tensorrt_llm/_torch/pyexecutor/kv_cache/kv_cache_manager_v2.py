@@ -2866,6 +2866,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
     _draft_pool_fixes: bool = False
+    #: Set by the KV cache creator on a standalone drafter's pool whose idle
+    #: mirrors the executor trims after each context forward (trim_context_mirrors).
+    trims_idle_context_mirrors: bool = False
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -7687,10 +7690,14 @@ class KVCacheManagerV2(BaseResourceManager):
         Setting an active cache's stream makes the new stream wait for the old
         one, so the forward pass stays ordered behind the allocation.
         """
+        self._adopt_allocation_stream_ids(
+            [req.py_request_id for req in scheduled_batch.context_requests]
+        )
+
+    def _adopt_allocation_stream_ids(self, request_ids: Iterable[int]) -> None:
+        """Adopt the side-stream caches of ``request_ids``; see `_adopt_allocation_stream`."""
         adopted = [
-            req.py_request_id
-            for req in scheduled_batch.context_requests
-            if req.py_request_id in self._on_allocation_stream
+            request_id for request_id in request_ids if request_id in self._on_allocation_stream
         ]
         if not adopted:
             return
@@ -7702,6 +7709,54 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache = self.kv_cache_map.get(request_id)
             if kv_cache is not None:
                 kv_cache.cuda_stream = self._stream.cuda_stream
+
+    # ---- KV connector early admission ----
+
+    def can_park_for_connector_load(self) -> bool:
+        """Whether `park_for_async_connector_load` may run in a scheduling pass.
+
+        The park queries the connector there, so that query must enter no
+        collective (`KvCacheConnectorManager.can_park_async_loads`). Prefix
+        reservations accept their loads only once the batch is final, so they
+        keep the final-batch query.
+        """
+        connector = self.kv_connector_manager
+        return (
+            connector is not None
+            and not self.is_draft
+            and not connector.capacity_only
+            and not connector.prefix_reservations_enabled
+            and connector.can_park_async_loads()
+        )
+
+    def park_for_async_connector_load(self, req: LlmRequest) -> bool:
+        """Run the final-batch connector query for a just-allocated first chunk now.
+
+        If the connector loads the prefix asynchronously, the request keeps its
+        pages and moves to the loading state, and its load starts at once. It
+        re-enters scheduling when the load lands, as from the final-batch path.
+        Otherwise it stays in the batch with its allocation reported and kept.
+
+        Returns:
+            Whether the request was parked.
+        """
+        if req.py_connector_allocation_reported:
+            return False
+        self._report_connector_allocation(req)
+        connector = self.kv_connector_manager
+        if req.request_id not in connector.new_async_requests.loading:
+            if req.py_connector_allocation_reported:
+                # The executor can still drop this chunk after the pass. The
+                # connector holds its page IDs now, so a revert must not
+                # shrink them.
+                self.keep_context_allocation(req)
+            return False
+        # No batch reports this cache, so adopt it here: the load's allocation
+        # fence then waits for its allocation alone.
+        self._adopt_allocation_stream_ids((req.py_request_id,))
+        req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        connector.start_parked_load(req, self.wait_allocation_fences)
+        return True
 
     def is_attention_layer(self, layer_idx: int) -> bool:
         """Return whether ``layer_idx`` uses attention KV cache storage."""
@@ -8073,6 +8128,12 @@ class KVCacheManagerV2(BaseResourceManager):
         for pool_id in self.impl.get_life_cycle_pool_group_indices(GPU_LEVEL):
             counts[int(pool_id)] += 1
         return dict(counts)
+
+    def num_gpu_pool_blocks(self) -> int:
+        """Blocks the smallest GPU pool group holds, counted per block as each of its life cycles takes a slot."""
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        slots = self._gpu_slots_per_block()
+        return min((int(stats[pool].total) // count for pool, count in slots.items()), default=0)
 
     def get_num_free_blocks(self) -> int:
         """Estimate warmup block capacity under the active hot-reload keep-cache budget."""
@@ -8447,7 +8508,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
         The connector already holds its page IDs, and shrinking could free pages a
         retry then replaces unnoticed. `resize_context` never shrinks, so the retry
-        reuses or extends this allocation.
+        reuses or extends this allocation. Early admission also calls this for a
+        first chunk it reported, so a later drop of that chunk keeps its pages.
         """
         if self.is_draft:
             req.py_draft_ctx_pre_resize_cap = None
@@ -9974,29 +10036,29 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def _release_failed_disagg_init(self, req: LlmRequest) -> bool:
-        """Free a failed disagg generation init's pages under a completion ledger.
+        """Free a failed disagg generation init's pages.
 
         Without a cache tier below GPU a suspended cache cannot leave the GPU, so
         a generation-init request whose admission failed after matching a reused
         prefix (or after a partial resize) keeps those pages while it waits, out
         of every completion bound. Admitted generation requests then cannot grow
         and the V2 scheduler declares a deadlock. Freeing them lets the next
-        attempt match again. Under the disaggregated completion reservation the
-        request is also rewound, since `_settle_context_cursor` moved its cursor
-        onto the prefix this frees. Under GUARANTEED_NO_EVICT, whose ledger
-        counted those pages as free, the request also holds newer arrivals behind
-        it, as a bound that does not fit does.
+        attempt match again. Outside GUARANTEED_NO_EVICT the request is also
+        rewound, since `_settle_context_cursor` moved its cursor onto the prefix
+        this frees. Under GUARANTEED_NO_EVICT, whose ledger counted those pages
+        as free, the request also holds newer arrivals behind it, as a bound
+        that does not fit does.
 
         Returns:
-            True when a ledger applies: the cache was released, or the ledger
-            holds the request back.
+            True when the cache was released or a ledger holds the request
+            back; False when a tier below GPU can take the suspended pages.
         """
         if self._reserves_completion:
             if req.py_request_id in self.kv_cache_map:
                 self.free_resources(req)
             self._wait_for_completion_headroom(req)
             return True
-        if not self._reserves_disagg_completion:
+        if not self._reserves_disagg_completion and (self.can_evict or self.is_draft):
             return False
         if req.py_request_id in self.kv_cache_map:
             self.drop_context_allocation(req)
@@ -10335,29 +10397,7 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         served_any = False
         for request in scheduled_batch.context_requests:
-            # An allocation is asked about and reported exactly once, and it
-            # takes all three guards. The first two describe a fresh allocation
-            # -- a request whose asynchronous load has completed re-enters on
-            # its first chunk with the same pages and nothing left to load.
-            # `should_add_sequence` only goes false once that load *completes*,
-            # so a batch dropped between here and the forward pass brings every
-            # context request back with both predicates still true; the memo is
-            # what stops `update_state_after_alloc` reporting the same pages
-            # twice.
-            if not request.is_first_context_chunk:
-                continue
-            if not self.kv_connector_manager.should_add_sequence(request):
-                continue
-            if request.py_connector_allocation_reported:
-                continue
-            served_any |= self._apply_connector_matched_prefix(request)
-            request.py_connector_allocation_reported = True
-            # Both forms are offered; the manager picks the one this connector
-            # implements. With several layer groups the flat list is empty,
-            # because a page index is scoped to a group.
-            by_group = self.get_page_indices_by_layer_group(request)
-            flat = by_group[0] if len(by_group) == 1 else []
-            self.kv_connector_manager.update_state_after_alloc(request, flat, by_group)
+            served_any |= self._report_connector_allocation(request)
 
         if served_any:
             # A served prefix can carry a request past its last chunk boundary,
@@ -10365,6 +10405,36 @@ class KVCacheManagerV2(BaseResourceManager):
             # `context_requests_last_chunk`. `build_scheduler_output` walks
             # those two lists, so the split has to be rebuilt before it runs.
             scheduled_batch.reset_context_requests()
+
+    def _report_connector_allocation(self, request: LlmRequest) -> bool:
+        """Query the connector for a first chunk's allocation and report it, once.
+
+        Returns whether a served prefix moved the request's chunk.
+        """
+        # An allocation is asked about and reported exactly once, and it
+        # takes all three guards. The first two describe a fresh allocation
+        # -- a request whose asynchronous load has completed re-enters on
+        # its first chunk with the same pages and nothing left to load.
+        # `should_add_sequence` only goes false once that load *completes*,
+        # so a batch dropped between here and the forward pass brings every
+        # context request back with both predicates still true; the memo is
+        # what stops `update_state_after_alloc` reporting the same pages
+        # twice.
+        if (
+            not request.is_first_context_chunk
+            or not self.kv_connector_manager.should_add_sequence(request)
+            or request.py_connector_allocation_reported
+        ):
+            return False
+        served = self._apply_connector_matched_prefix(request)
+        request.py_connector_allocation_reported = True
+        # Both forms are offered; the manager picks the one this connector
+        # implements. With several layer groups the flat list is empty,
+        # because a page index is scoped to a group.
+        by_group = self.get_page_indices_by_layer_group(request)
+        flat = by_group[0] if len(by_group) == 1 else []
+        self.kv_connector_manager.update_state_after_alloc(request, flat, by_group)
+        return served
 
     def report_batch_to_connector(
         self, scheduled_batch: ScheduledRequests, *, finalize_prefix_reservations: bool = True
@@ -13570,6 +13640,23 @@ class KVCacheManagerV2(BaseResourceManager):
         Overrides must call wait_for_input_copy before changing host page tables
         that the model's input preparation may still be copying to the device.
         """
+
+    def trim_context_mirrors(self, scheduled_batch: ScheduledRequests) -> None:
+        """Advance each executed chunk's draft mirror history to the chunk end.
+
+        This is the history the mirror's next context resize commits
+        (``_resize_draft_context``), committed right after the forward instead.
+        A mirror that waits for its next chunk or for its KV transfer then keeps
+        only its window. No page is allocated, and later forwards run after this
+        one on the same stream.
+        """
+        for req in scheduled_batch.context_requests:
+            kv_cache = self.kv_cache_map.get(req.py_request_id)
+            if kv_cache is None or not kv_cache.is_active:
+                continue
+            history = min(req.context_current_position, kv_cache.capacity)
+            if history > kv_cache.history_length:
+                self._resize_context_history(req, kv_cache, history)
 
     def update_context_resources(self, scheduled_batch: ScheduledRequests):
         """Update KV cache for context requests in the current batch.

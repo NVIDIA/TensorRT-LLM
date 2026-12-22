@@ -171,3 +171,21 @@ def test_guarded_copies_leave_the_bytes_of_always_copying(seed, patch):
     if patch:
         # The pinned staging ring wrapped around.
         assert manager.block_offset_patches > manager.BLOCK_OFFSET_PATCH_SLOTS
+
+
+@pytest.mark.cpu_only
+def test_trim_context_mirrors_commits_the_chunk_end_as_history():
+    """An executed chunk's mirror keeps only its window; a suspended mirror is left alone."""
+    active, suspended = _Cache(capacity=96, history_length=0), _Cache(96, 0)
+    active.is_active, suspended.is_active = True, False
+    manager = object.__new__(kvm.KVCacheManagerV2)
+    manager.kv_cache_map = {3: active, 4: suspended}
+    batch = SimpleNamespace(
+        context_requests=[
+            SimpleNamespace(py_request_id=request_id, context_current_position=64)
+            for request_id in (3, 4, 5)
+        ]
+    )
+    manager.trim_context_mirrors(batch)
+    assert active.calls == [(None, 64)]
+    assert suspended.calls == []

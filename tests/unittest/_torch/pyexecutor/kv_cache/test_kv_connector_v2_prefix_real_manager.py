@@ -20,6 +20,7 @@ These tests allocate device memory pools.
 """
 
 import gc
+from collections import OrderedDict
 from collections.abc import Iterable
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -1331,6 +1332,7 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
     store_scheduler._chunk_tail_breaks_draft_kv = False
     store_scheduler._attention_dp = False
     store_scheduler._requests = {}
+    store_scheduler._probe_chains = OrderedDict()
     store_scheduler._worker = SimpleNamespace(
         _chain=None, take_submitted_saves=lambda: submitted.pop(0) if submitted else set()
     )

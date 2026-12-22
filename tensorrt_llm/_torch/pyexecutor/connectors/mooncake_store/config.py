@@ -23,6 +23,7 @@ server is the traffic it drives and the memory it lends. `master.provision_pool`
 merges the two into the file this reads back.
 """
 
+import dataclasses
 import json
 import math
 import os
@@ -30,7 +31,7 @@ import re
 import socket
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Literal, Mapping, Optional, Tuple
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig, TorchLlmArgs
@@ -369,6 +370,13 @@ class MooncakeStoreConnectorConfig:
     #: own CUDA stream and, under `stage_through_host`, an equal share of
     #: `staging_buffer_bytes`.
     async_load_workers: int = 1
+    #: Copy threads one asynchronous load over EGM is spread over. Mooncake
+    #: issues a caller's NVLink copies on that thread's own stream, and one
+    #: stream does not reach the link's bandwidth.
+    egm_load_streams: int = 2
+    #: Pages per store call on the load threads over EGM, or `None` for
+    #: `transfer_batch_size`.
+    egm_direct_batch: Optional[int] = None
     #: Soft-pin every page this server writes for this many milliseconds, or
     #: `None` to leave pages unpinned. Mooncake's first eviction pass refills a
     #: shortfall in shard order rather than by age, which punches holes into
@@ -397,6 +405,10 @@ class MooncakeStoreConnectorConfig:
             raise ValueError("staging_buffer_bytes must be > 0")
         if self.async_load_workers < 1:
             raise ValueError("async_load_workers must be >= 1")
+        if self.egm_load_streams < 1:
+            raise ValueError("egm_load_streams must be >= 1")
+        if self.egm_direct_batch is not None and self.egm_direct_batch <= 0:
+            raise ValueError("egm_direct_batch must be > 0, or absent for transfer_batch_size")
         if self.soft_pin_ttl_ms is not None and self.soft_pin_ttl_ms <= 0:
             raise ValueError(
                 f"soft_pin_ttl_ms must be > 0, or absent to leave pages unpinned; "
@@ -450,6 +462,8 @@ class MooncakeStoreConnectorConfig:
             ),
             async_load=_json_bool(raw, "async_load", False, path),
             async_load_workers=_json_int(raw, "async_load_workers", 1, path),
+            egm_load_streams=_json_int(raw, "egm_load_streams", 2, path),
+            egm_direct_batch=_json_int(raw, "egm_direct_batch", None, path, optional=True),
             soft_pin_ttl_ms=_json_int(raw, "soft_pin_ttl_ms", None, path, optional=True),
             group_blocks=_json_bool(raw, "group_blocks", False, path),
             stats_interval=_json_number(raw, "stats_interval", path),
@@ -477,6 +491,66 @@ class MooncakeStoreConnectorConfig:
                 "since it cannot inherit the path."
             )
         return MooncakeStoreConnectorConfig.from_file(path)
+
+    def with_store_transport(
+        self, rank: int, environ: Optional[Mapping[str, str]] = None
+    ) -> Tuple["MooncakeStoreConnectorConfig", int]:
+        """This config as the store's transport needs it, and the store bytes
+        this rank stands for.
+
+        Under ``TLLM_MOONCAKE_STORE_EGM=1`` the connector speaks ``nvlink``,
+        mounts no segment of its own (the store host donor provides those bytes
+        as EGM, see `store_host_donor.adopt_store_segment`) and copies pages
+        between EGM and the KV pool directly, with no staging. Every changed
+        key is logged. Otherwise the config comes back unchanged, and one that
+        asks for ``nvlink`` is refused as a half-switched deployment.
+        """
+        from tensorrt_llm.logger import logger
+
+        from ...store_host_donor import (
+            EGM_PROTOCOL,
+            EGM_TAG,
+            STORE_EGM_ENV,
+            latch_egm_environment,
+            store_egm_enabled,
+        )
+
+        if not store_egm_enabled(environ):
+            if self.protocol == EGM_PROTOCOL:
+                raise ValueError(
+                    f"The Mooncake config asks for protocol={EGM_PROTOCOL!r} but "
+                    f"{STORE_EGM_ENV} is off; set both or neither, since a store "
+                    "with mixed protocols places pages where readers cannot reach them"
+                )
+            return self, self.global_segment_size
+        if self.tenant_id:
+            raise ValueError(
+                f"{STORE_EGM_ENV}=1 serves the pool from store host donor clients, "
+                "which carry no tenant_id; drop tenant_id"
+            )
+        latched = latch_egm_environment(None if environ is None else dict(environ))
+        overrides = {
+            "protocol": EGM_PROTOCOL,
+            "device_name": "",
+            # Zero keeps Mooncake off its CPU memcpy path, which a GPU page
+            # cannot take.
+            "global_segment_size": 0,
+            "stage_through_host": False,
+        }
+        changed = {
+            key: [getattr(self, key), value]
+            for key, value in overrides.items()
+            if getattr(self, key) != value
+        }
+        record = {
+            "role": "connector",
+            "rank": rank,
+            "store_bytes": self.global_segment_size,
+            "changed": changed,
+            "env": latched,
+        }
+        logger.warning(f"{EGM_TAG}_ENGAGED {json.dumps(record, sort_keys=True)}")
+        return dataclasses.replace(self, **overrides), self.global_segment_size
 
     def resolve_model_key(self, model: Any) -> str:
         """The model identity to namespace keys by.

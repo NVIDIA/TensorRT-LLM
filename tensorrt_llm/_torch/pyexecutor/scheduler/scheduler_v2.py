@@ -19,7 +19,7 @@ import time
 from collections import Counter
 from typing import Callable, Optional
 
-from tensorrt_llm._utils import env_switch
+from tensorrt_llm._utils import env_switch, mpi_rank
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkCapConfig,
@@ -27,6 +27,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextSchedulingPolicy,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 
 from ...disaggregation import diagnostics as disagg_diagnostics
@@ -64,6 +65,10 @@ from .scheduler import (
 # Off by default; on by model opt-in (RuntimeHooks.ctx_oop_retry_gate);
 # TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.
 _OOP_GATE_MAX_SKIP = 16
+# Share of the rank's GPU KV pool that parked first chunks (loading their
+# connector prefix) may hold. A first chunk with a known store hit is not
+# parked while the parked requests' pages plus its own would exceed it.
+_PARKED_LOAD_POOL_SHARE = 0.6
 
 
 class ScheduleAction(enum.Enum):
@@ -312,6 +317,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
         srpt_aging: Optional[bool] = None,
+        srpt_max_wait_s: Optional[float] = None,
         ctx_oop_retry_gate: Optional[bool] = None,
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
@@ -656,11 +662,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Shortest-uncached-first aging, off by default; the constructor argument (a model's
         # RuntimeHooks.ctx_srpt_aging) turns it on, and TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it
         # either way (0 disables). A context request that has waited that many scheduling passes
-        # since it first waited in the context state, or 120 s where each rank schedules its own
-        # requests (a clock is read per rank), is aged until its prefill completes: the oldest
-        # aged request goes ahead of the shortest-first order, so a long cold prompt cannot be
-        # crowded out indefinitely, and the rest follow it in arrival order. Aging also keeps
-        # unstarted requests from preempting started ones (see preempt_for_pages).
+        # since it first waited in the context state, or srpt_max_wait_s (default 120 s) where
+        # each rank schedules its own requests (a clock is read per rank), is aged until its
+        # prefill completes: the oldest aged request goes ahead of the shortest-first order, so
+        # a long cold prompt cannot be crowded out indefinitely, and the rest follow it in
+        # arrival order. Aging also keeps unstarted requests from preempting started ones (see
+        # preempt_for_pages).
         max_wait_passes = os.environ.get("TLLM_CTX_SRPT_MAX_WAIT_PASSES", "").strip()
         self._ctx_srpt_max_wait_passes = (
             max(int(max_wait_passes) if max_wait_passes else (600 if srpt_aging else 0), 0)
@@ -672,7 +679,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Pass at which each waiting context request started waiting.
         self._ctx_srpt_waiting_since: dict[int, int] = {}
         self._ctx_srpt_max_wait_s = (
-            120.0
+            (120.0 if srpt_max_wait_s is None else float(srpt_max_wait_s))
             if ctx_srpt_aging and self._ranks_schedule_independently(kv_cache_manager)
             else 0.0
         )
@@ -689,7 +696,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Context fill: a first chunk whose store probe predicts a connector-served prefix is
         # charged only the tokens its forward pass can compute (see _ctx_fill_chunk). Without
         # it an asynchronously loaded store hit leaves the batch after scheduling and the
-        # budget it was charged stays unused for that step.
+        # budget it was charged stays unused for that step. Early admission parks such hits
+        # before they are charged; the fill still sizes hits past its per-pass bound and
+        # every hit where early admission is off.
         # TRTLLM_DISABLE_CTX_FILL=1 (alias TRTLLM_M31_DISABLE_CTXFILL=1) charges the full chunk.
         self._ctx_fill = self._ctx_store_aware and not any(
             env_switch(name) is True
@@ -732,6 +741,20 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_decoder_held = False
         self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
+        # Whether a first chunk whose prefix the KV connector loads
+        # asynchronously is parked as soon as its pages are allocated
+        # (KVCacheManagerV2.park_for_async_connector_load), taking no batch
+        # slot or token budget. Resolved on the first pass with context work,
+        # once the connector's mode is final.
+        # TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION=1 keeps the final-batch query.
+        self._early_admission: Optional[bool] = None
+        self._early_admission_disabled = _env_switch(
+            "TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION", False
+        )
+        # Parked first chunks by id, until they leave the loading state.
+        self._early_parked: dict[int, LlmRequest] = {}
+        # _PARKED_LOAD_POOL_SHARE of the GPU pool in blocks; resolved on first use.
+        self._parked_load_cap_blocks: Optional[int] = None
 
     def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
         try:
@@ -982,6 +1005,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._failed_requests: RequestList = []
         if self._store_probes:
             self._prune_store_probes(active_requests)
+        if self._early_parked:
+            self._track_early_parked()
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
         if self._ctx_srpt_max_wait_passes > 0:
             self._advance_ctx_srpt_clock(active_requests)
@@ -1537,6 +1562,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             else frozenset()
         )
 
+        if self._early_admission is None and pending_ctx:
+            self._early_admission = self._resolve_early_admission()
         if self._ctx_shortest_first and len(pending_ctx) > 1:
             pending_ctx = self._order_ctx_shortest_first(pending_ctx)
         starved_ctx: RequestList = []
@@ -1713,6 +1740,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                     scheduled_encoder.append(req)
                     budget.commit(req, tokens, peft_pages)
                 else:
+                    if (
+                        self._early_admission
+                        and not starved_pass
+                        and remote_mode is None
+                        and self._parked_loads_full(req, budget)
+                    ):
+                        # Held back before anything is allocated for it.
+                        uncount(req)
+                        continue
                     try:
                         action, tokens, chunking_flag = self._try_schedule_context(
                             req, budget, preempt_for_pages, token_cap
@@ -1737,6 +1773,27 @@ class KVCacheV2Scheduler(RequestScheduler):
                             uncounted_ids.discard(req.py_request_id)
                             eligible_left += 1
                         ctx_requests.append(req)
+                        continue
+                    # A starved request keeps its held slot: it takes the
+                    # final-batch query, since no later pass reuses the slot.
+                    if (
+                        self._early_admission
+                        and not starved_pass
+                        and remote_mode is None
+                        and self._may_hit_store(req)
+                        and self.kv_cache_manager.park_for_async_connector_load(req)
+                    ):
+                        # Its pages stay held, but it takes no slot, tokens,
+                        # prefix contribution or snapshot row this pass.
+                        # Defensive: startup rejects a KV connector beside
+                        # recurrent-state caches, so no snapshot row is held.
+                        if (
+                            self._inforward_snapshot_rows
+                            and req.py_mamba_inforward_snapshot_point is not None
+                        ):
+                            req.py_mamba_inforward_snapshot_point = None
+                            self._inforward_snapshot_rows_left += 1
+                        self._early_parked[req.py_request_id] = req
                         continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
@@ -1834,6 +1891,65 @@ class KVCacheV2Scheduler(RequestScheduler):
             disagg_candidates,
             has_chunking,
         )
+
+    def _resolve_early_admission(self) -> bool:
+        """Whether admitted first chunks may be parked for their connector load."""
+        enabled = (
+            not self._early_admission_disabled
+            and self.cross_kv_cache_manager is None
+            and self.peft_cache_manager is None
+            and not self.has_cp_helix
+            and self.kv_cache_manager.can_park_for_connector_load() is True
+        )
+        if enabled:
+            logger.info(f"KV connector early admission enabled on rank {mpi_rank()}")
+        return enabled
+
+    def _may_hit_store(self, req: LlmRequest) -> bool:
+        """Whether an admitted *req* is worth an admission-time connector query.
+
+        Only a first chunk is queried. A request whose store-aware ranking probe
+        found nothing to load would park nothing, so it takes the final-batch
+        query instead.
+        """
+        if not req.is_first_context_chunk:
+            return False
+        request_id = req.py_request_id
+        return request_id not in self._store_probes or self._store_probes[request_id] is not None
+
+    def _parked_loads_full(self, req: LlmRequest, budget: BudgetTracker) -> bool:
+        """Whether parking *req*, a first chunk with a known store hit, must wait.
+
+        A parked request needs a batch slot when its load lands, so it is not
+        parked while the parked requests plus this pass's scheduled requests
+        fill max_num_requests. Its pages are not parked either while the parked
+        requests' pages plus its own exceed _PARKED_LOAD_POOL_SHARE of the GPU
+        pool. One load may always start, and the request is ranked again in the
+        next pass. Only the order changes: no page is read or computed differently.
+        """
+        if not self._early_parked or not req.is_first_context_chunk:
+            return False
+        store_end = self._store_probes.get(req.py_request_id)
+        if not store_end:
+            return False
+        if len(self._early_parked) + budget.num_requests >= self.max_num_requests:
+            return True
+        if self._parked_load_cap_blocks is None:
+            self._parked_load_cap_blocks = int(
+                self.kv_cache_manager.num_gpu_pool_blocks() * _PARKED_LOAD_POOL_SHARE
+            )
+        if self._parked_load_cap_blocks <= 0:
+            return False
+        cache_map = self.kv_cache_manager.kv_cache_map
+        held = sum(int(cache_map[rid].num_blocks) for rid in self._early_parked if rid in cache_map)
+        return held + ceil_div(store_end, self.tokens_per_block) > self._parked_load_cap_blocks
+
+    def _track_early_parked(self) -> None:
+        """Forget the parked requests that left the loading state since the last pass."""
+        loading = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value
+        for request_id, req in list(self._early_parked.items()):
+            if req.state_value != loading:
+                del self._early_parked[request_id]
 
     # ---- Long-prefill demotion ----
 
@@ -2077,8 +2193,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _ctx_fill_chunk(self, req: LlmRequest, chunk_size: int) -> int:
         """Size a first chunk whose ranked store probe predicts a connector-served prefix.
 
-        The connector is queried only after the batch is final, and the prefix it serves
-        is never computed: an asynchronous load takes the request out of this step's
+        Here the connector is queried only after the batch is final (a request early
+        admission parks is never charged this size), and the prefix it serves is never
+        computed: an asynchronous load takes the request out of this step's
         forward pass, and a synchronous one shifts the chunk to start at the served end.
         Either way the forward pass computes at most ``context_chunk_size`` tokens, so a
         smaller chunk keeps the budget charge an upper bound even when the store answers
@@ -2727,14 +2844,24 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _preempt_for_resume(
         self, req: LlmRequest, preempt_for_pages: Callable[[LlmRequest], bool]
     ) -> bool:
-        """Free GPU pages for a suspended mid-prefill request that could not resume.
+        """Free GPU pages for a context request whose prepare_context failed.
 
         Under helix, bringing a suspended request's pages back can fail once
         newer requests have taken the GPU pages, for example after its pages
         moved to a tier below GPU. Like a failed resize, give up a newer
         started request so the older one is not left waiting behind it.
+
+        Where context-only preemption applies, a context-only request whose
+        prepare fails, first chunk or not, preempts too. Otherwise every slot
+        can wait in prepare while the started requests keep their pages.
         """
+        if self._prepare_failure_preempts(req):
+            return preempt_for_pages(req)
         return self.has_cp_helix and not req.is_first_context_chunk and preempt_for_pages(req)
+
+    def _prepare_failure_preempts(self, req: LlmRequest) -> bool:
+        """Whether a failed prepare_context of *req* preempts on a context worker."""
+        return self._ctx_only_preempt and getattr(req, "is_context_only_request", False) is True
 
     def _try_schedule_context_chunked(
         self,
@@ -2770,8 +2897,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
-            # A first chunk never preempts here (_preempt_for_resume needs a started
-            # request), so the retry gate replays this failure as a plain SKIP.
+            # The retry gate replays this failure; a replay preempts as this attempt
+            # would have (see _oop_gate_check).
             self._oop_gate_fail_kind = "prepare"
             self._oop_gate_fail_chunk = 0
             return ScheduleAction.SKIP, 0, False
@@ -4426,9 +4553,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             reason = "guard"
         if reason is not None:
             return None
-        if kind_rec == "alloc" and preempt_for_pages(req):
-            # An attempt reaches the out-of-pages branch and preempts the same victim; it ends
-            # the pass and the next pass attempts for real.
+        if (
+            kind_rec == "alloc" or (kind_rec == "prepare" and self._prepare_failure_preempts(req))
+        ) and preempt_for_pages(req):
+            # An attempt reaches the out-of-pages branch (or, on a context worker, the failed
+            # prepare) and preempts the same victim; it ends the pass and the next pass
+            # attempts for real.
             self._oop_gate_sig_cache = None
             del self._oop_gate_fail[rid]
             return ScheduleAction.STOP

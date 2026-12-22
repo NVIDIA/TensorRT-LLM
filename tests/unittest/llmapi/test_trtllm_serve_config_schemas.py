@@ -2074,6 +2074,8 @@ def test_mooncake_chain_options_need_the_chain(
             assert validator.is_valid({"generation_servers": config}) == valid
 
 
+_DONOR_SSD_TIER = {"root": "/ssd", "node_capacity": "6400GiB", "dram_per_node": "896GiB"}
+
 _DONOR_LATE_AUTO = {
     "host_budget_per_gpu": "256GiB",
     "store_per_gpu": "192GiB",
@@ -2099,6 +2101,9 @@ _DONOR_LATE_AUTO = {
         ({"startup_size_per_node": "64GiB", "master_timeout": -1}, False),
         ({"startup_size_per_node": "64GiB", "local_buffer_size": 0}, False),
         ({"startup_size_per_node": -1}, False),
+        ({"hbm_lend_size_per_gpu": "16GiB"}, True),
+        ({"startup_size_per_node": "64GiB", "hbm_lend_size_per_gpu": 0}, True),
+        ({"hbm_lend_size_per_gpu": -1}, False),
         (
             {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "granularity": 0}},
             False,
@@ -2115,6 +2120,22 @@ _DONOR_LATE_AUTO = {
             {"late_size_per_node": "auto", "late_auto": {**_DONOR_LATE_AUTO, "head_hosts": ["h"]}},
             True,
         ),
+        ({"late_size_per_node": "auto", "late_measured": {}}, True),
+        ({"late_size_per_node": "auto", "late_measured": {"budget_per_gpu": "339GiB"}}, True),
+        ({"late_size_per_node": "auto", "late_measured": {"budget_per_gpu": 0}}, False),
+        ({"late_size_per_node": "auto", "late_measured": {"buffer_per_gpu": -1}}, False),
+        ({"late_size_per_node": "auto", "late_measured": {"head_hosts": []}}, False),
+        ({"late_size_per_node": "64GiB", "late_measured": {}}, False),
+        (
+            {"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO, "late_measured": {}},
+            False,
+        ),
+        ({"startup_size_per_node": "64GiB", "ssd_tier": _DONOR_SSD_TIER}, True),
+        (
+            {"startup_size_per_node": "64GiB", "ssd_tier": {**_DONOR_SSD_TIER, "dram_per_node": 0}},
+            False,
+        ),
+        ({"startup_size_per_node": "64GiB", "ssd_tier": {"root": "/ssd"}}, False),
     ],
 )
 def test_store_host_donor_rules_match_runtime(

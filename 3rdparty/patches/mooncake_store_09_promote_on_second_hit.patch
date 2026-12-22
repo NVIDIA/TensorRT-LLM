@@ -1,0 +1,103 @@
+diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
+index f49bf581..f27b6797 100644
+--- a/mooncake-store/include/file_storage.h
++++ b/mooncake-store/include/file_storage.h
+@@ -4,6 +4,7 @@
+ #include <deque>
+ #include <functional>
+ #include <mutex>
++#include <unordered_map>
+ #include <optional>
+ #include <unordered_set>
+ #include "ssd_restore_cache.h"
+@@ -398,6 +399,17 @@ class FileStorage {
+         par_alloc_fail_{0}, par_fail_{0}, par_drop_age_{0}, par_drop_full_{0},
+         par_drop_pressure_{0}, par_drop_staging_{0};
+     std::atomic<int64_t> par_pressure_until_ns_{0};
++    // [PAR] second-hit doorkeeper (MOONCAKE_PAR_SECOND_HIT_MS, default 30000;
++    // 0 = promote every served page). A page is queued only when this owner
++    // already served it within the window: two banks of key-hash -> last
++    // served time, rotated every window (bounded by MOONCAKE_PAR_GHOST_MAX),
++    // guarded by par_mu_. A hash collision only promotes a page early.
++    int64_t par_second_hit_ns_ = 30'000'000'000LL;
++    size_t par_ghost_max_ = 4'000'000;
++    std::unordered_map<uint64_t, int64_t> par_ghost_cur_, par_ghost_prev_;
++    int64_t par_ghost_rot_ns_ = 0;
++    std::atomic<uint64_t> par_skip_first_{0};
++    bool ParSecondHitLocked(const std::string& storage_key, int64_t now_ns);
+     std::atomic<int64_t> par_last_log_ns_{0};
+     void ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch);
+     void ParWorker();
+diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
+index 6093bd50..dd1ae3c7 100644
+--- a/mooncake-store/src/file_storage.cpp
++++ b/mooncake-store/src/file_storage.cpp
+@@ -184,11 +184,20 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+         if (const char* n = std::getenv("MOONCAKE_PAR_THREADS")) {
+             par_threads_n_ = std::max(1, std::atoi(n));
+         }
++        if (const char* s = std::getenv("MOONCAKE_PAR_SECOND_HIT_MS")) {
++            par_second_hit_ns_ = std::max(0LL, std::atoll(s)) * 1'000'000LL;
++        }
++        if (const char* g = std::getenv("MOONCAKE_PAR_GHOST_MAX")) {
++            par_ghost_max_ = static_cast<size_t>(std::max(1024LL, std::atoll(g)));
++        }
+         LOG(WARNING) << "[PAR] promote-at-restore "
+                      << (par_enabled_ ? "ON (MOONCAKE_PROMOTE_AT_RESTORE=1)" : "OFF")
+                      << " queue_pages=" << par_max_queue_
+                      << " max_age_ms=" << par_max_age_.count()
+-                     << " threads=" << par_threads_n_;
++                     << " threads=" << par_threads_n_
++                     << " second_hit_ms=" << par_second_hit_ns_ / 1'000'000
++                     << (par_second_hit_ns_ > 0 ? " (2nd SSD hit admission)"
++                                                : " (every served page)");
+     }
+     if (promotion_local_only_) {
+         LOG(WARNING) << "[SsdRdma] promotions local-only (CPU memcpy into "
+@@ -2173,6 +2182,10 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
+     {
+         std::lock_guard<std::mutex> lk(par_mu_);
+         for (const auto& [storage_key, slice] : batch->slices) {
++            if (par_second_hit_ns_ > 0 && !ParSecondHitLocked(storage_key, now_ns)) {
++                par_skip_first_.fetch_add(1, std::memory_order_relaxed);
++                continue;
++            }
+             if (now_ns < par_pressure_until_ns_.load(std::memory_order_relaxed)) {
+                 par_drop_pressure_.fetch_add(1, std::memory_order_relaxed);
+                 continue;
+@@ -2187,6 +2200,27 @@ void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
+     par_cv_.notify_all();
+ }
+ 
++bool FileStorage::ParSecondHitLocked(const std::string& storage_key,
++                                     int64_t now_ns) {
++    if (now_ns - par_ghost_rot_ns_ >= par_second_hit_ns_ ||
++        par_ghost_cur_.size() >= par_ghost_max_) {
++        par_ghost_prev_.swap(par_ghost_cur_);
++        par_ghost_cur_.clear();
++        par_ghost_rot_ns_ = now_ns;
++    }
++    const uint64_t h = std::hash<std::string>{}(storage_key);
++    for (auto* bank : {&par_ghost_cur_, &par_ghost_prev_}) {
++        auto it = bank->find(h);
++        if (it == bank->end()) continue;
++        const bool hit = now_ns - it->second <= par_second_hit_ns_;
++        bank->erase(it);
++        if (hit) return true;  // 2nd serve within the window: promote
++        break;                 // stale: this serve becomes the new 1st
++    }
++    par_ghost_cur_[h] = now_ns;
++    return false;
++}
++
+ size_t FileStorage::ParDropAll() {
+     std::deque<ParItem> dropped;
+     {
+@@ -2230,6 +2264,7 @@ void FileStorage::ParMaybeLog(bool force) {
+     if (!force && now - last < 10'000'000'000LL) return;
+     if (!force && !par_last_log_ns_.compare_exchange_strong(last, now)) return;
+     LOG(WARNING) << "[PAR] promoted=" << par_promoted_.load()
++                 << " skip_first=" << par_skip_first_.load()
+                  << " exists=" << par_exists_.load()
+                  << " not_ready=" << par_not_ready_.load()
+                  << " alloc_fail=" << par_alloc_fail_.load()

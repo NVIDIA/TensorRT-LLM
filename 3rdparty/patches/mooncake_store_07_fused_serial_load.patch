@@ -1,0 +1,115 @@
+diff --git a/mooncake-store/src/offset_parallel_load.h b/mooncake-store/src/offset_parallel_load.h
+index 2c0a0d18..aa276ab6 100644
+--- a/mooncake-store/src/offset_parallel_load.h
++++ b/mooncake-store/src/offset_parallel_load.h
+@@ -33,6 +33,19 @@ inline bool offset_serial_batchload_requested() {
+     return !(v && std::strcmp(v, "0") == 0);
+ }
+ 
++// [SsdFuse] serial BatchLoad (the default): per page ONE submission of
++// two reads, the aligned record head (header + key) into a thread-local scratch
++// and the value straight into the destination, instead of three reads one
++// after another (header bounce, key bounce, value). Same bytes, same checks.
++// Kill switch: MOONCAKE_OFFSET_SERIAL_FUSED=0. Read once per process.
++inline bool offset_serial_fused_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("MOONCAKE_OFFSET_SERIAL_FUSED");
++        return !(v && std::strcmp(v, "0") == 0);
++    }();
++    return on;
++}
++
+ inline bool offset_load_aligned(uint64_t v) {
+     return v % kOffsetLoadAlignment == 0;
+ }
+diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
+index 40197c7a..e556925b 100644
+--- a/mooncake-store/src/storage_backend.cpp
++++ b/mooncake-store/src/storage_backend.cpp
+@@ -5783,8 +5783,86 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
+         }
+         return {};
+     }
++    // [SsdFuse] serial path, aligned pages: head + value in one submission.
++    static const bool serial_fused = [] {
++        const bool on = detail::offset_serial_fused_enabled();
++        LOG(WARNING) << "[SsdFuse] serial BatchLoad head+value per page in one "
++                        "submission: "
++                     << (on ? "ON" : "OFF (MOONCAKE_OFFSET_SERIAL_FUSED=0)");
++        return on;
++    }();
++    constexpr size_t kFuseHeadMax = 64 * 1024;
++    struct FuseScratch {
++        char* p = nullptr;
++        ~FuseScratch() { free(p); }
++    };
++    thread_local FuseScratch fuse_scratch;
+ #endif
+     for (const auto& plan : read_plans) {
++#ifdef USE_URING
++        if (serial_fused) {
++            auto* uf = dynamic_cast<UringFile*>(plan.data_file.get());
++            const uint32_t key_len = static_cast<uint32_t>(plan.key.size());
++            const auto pg = detail::plan_offset_page(
++                plan.offset, RecordHeader::ValueOffsetInRecord(key_len),
++                plan.dest_slice.ptr, plan.value_size);
++            if (uf && pg.value_direct && pg.head_len <= kFuseHeadMax &&
++                plan.dest_slice.size == plan.value_size) {
++                if (!fuse_scratch.p &&
++                    posix_memalign(reinterpret_cast<void**>(&fuse_scratch.p),
++                                   detail::kOffsetLoadAlignment,
++                                   kFuseHeadMax) != 0) {
++                    fuse_scratch.p = nullptr;
++                }
++            }
++            if (uf && fuse_scratch.p && pg.value_direct &&
++                pg.head_len <= kFuseHeadMax &&
++                plan.dest_slice.size == plan.value_size) {
++                UringFile::ReadDesc d[2] = {
++                    {fuse_scratch.p, static_cast<size_t>(pg.head_len),
++                     static_cast<off_t>(pg.head_off)},
++                    {plan.dest_slice.ptr, plan.dest_slice.size,
++                     static_cast<off_t>(pg.value_off)}};
++                auto r = uf->batch_read(d, 2);
++                if (!r) {
++                    LOG(ERROR) << "[SsdFuse] read failed for key: " << plan.key
++                               << " head_err=" << d[0].error
++                               << " value_err=" << d[1].error;
++                    return tl::make_unexpected(r.error());
++                }
++                if (!d[0].completed || d[0].bytes_read != d[0].len) {
++                    LOG(ERROR) << "Header read size mismatch for key: "
++                               << plan.key;
++                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
++                }
++                RecordHeader header = RecordHeader::ReadFrom(fuse_scratch.p);
++                if (!header.ValidateAgainstMetadata(plan.value_size)) {
++                    LOG(ERROR) << "Stored value_len mismatch for key: "
++                               << plan.key << ", metadata: " << plan.value_size
++                               << ", header: " << header.value_len;
++                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
++                }
++                if (header.key_len != key_len) {
++                    LOG(ERROR) << "Key length mismatch for key: " << plan.key
++                               << ", stored: " << header.key_len;
++                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
++                }
++                std::string stored_key(fuse_scratch.p + RecordHeader::SIZE,
++                                       header.key_len);
++                auto validate_result = header.ValidateKey(plan.key, stored_key);
++                if (!validate_result) {
++                    return tl::make_unexpected(validate_result.error());
++                }
++                if (!d[1].completed || d[1].bytes_read != header.value_len) {
++                    LOG(ERROR) << "Value read size mismatch for key: "
++                               << plan.key << ", expected: " << header.value_len
++                               << ", got: " << d[1].bytes_read;
++                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
++                }
++                continue;
++            }
++        }
++#endif
+         // Read header first.  The CRC is NOT verified here: records are
+         // CRC-validated once during recovery, and during normal operation
+         // a key only becomes visible after its write completed, so the
