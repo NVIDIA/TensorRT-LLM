@@ -234,9 +234,13 @@ For a single-GPU FlashInfer token encoder without MLA, set
 packed requests in that order. Call `llm.encode(..., batch_indexed_model_output=False)`
 for per-token logits. With `enable_padding=True`, each request width rounds up to
 the next bucket. Batches without a matching ordered layout run eagerly.
-When linear layers compute a per-tensor activation scale across tokens, padding
-can change real-token logits. These models use exact-width graphs and run
-requests that need padding eagerly.
+
+Padding is available for `Qwen3ForCausalLM` with padding-safe activation scales.
+Other scoring heads must explicitly declare `supports_multi_item_padding = True`
+on the concrete model class to use padded layouts. Only declare this if adding
+trailing items leaves every real token's logits unchanged. Requests that need
+padding run eagerly if the scorer lacks this guarantee or if linear layers
+compute a per-tensor activation scale across tokens.
 
 Even layouts within the encoder's shape limits can exhaust GPU memory during
 capture and prevent the worker from starting. Restart with fewer or smaller

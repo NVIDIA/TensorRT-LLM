@@ -974,6 +974,12 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         )
 
     @cached_property
+    def _supports_multi_item_padding(self) -> bool:
+        # A subclass can replace the scoring head. Require the concrete model to opt in.
+        model = getattr(self._model, "_orig_mod", self._model)
+        return vars(type(model)).get("supports_multi_item_padding") is True
+
+    @cached_property
     def _has_dynamic_per_tensor_scales(self) -> bool:
         """Check the loaded linear layers once, on the first padded graph hit."""
         from tensorrt_llm._torch.modules.linear import (
@@ -1022,7 +1028,9 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
 
         needs_padding = tuple(seq_lens) != key.seq_lens
         # Dummy tokens can change the activation maximum used to quantize real tokens.
-        if needs_padding and self._has_dynamic_per_tensor_scales:
+        if needs_padding and (
+            not self._supports_multi_item_padding or self._has_dynamic_per_tensor_scales
+        ):
             return None
         # The ordinary extra-input buffer only pads the end of a tensor.
         if needs_padding and any(
