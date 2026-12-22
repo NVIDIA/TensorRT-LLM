@@ -37,6 +37,7 @@ from tensorrt_llm._torch.models.checkpoints.hf.exaone4_5_weight_mapper import (
 from tensorrt_llm._torch.models.modeling_exaone4_5 import (
     Exaone4_5_ForConditionalGeneration,
     Exaone4_5Config,
+    Exaone4_5InputProcessor,
 )
 from tensorrt_llm._utils import get_sm_version
 
@@ -229,6 +230,76 @@ def test_exaone4_construction_and_forward() -> None:
     assert not torch.allclose(logits[-1].float(), changed_logits[-1].float(), rtol=1e-2, atol=1e-2)
     bypass_logits = model.lm_head(model.model.norm(embeddings))
     assert not torch.allclose(logits[-1].float(), bypass_logits[-1].float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.cpu_only
+def test_exaone_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+    from unittest.mock import patch
+
+    import transformers
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
+
+    # Older Transformers releases do not ship the EXAONE processor.
+    class Processor(ProcessorMixin):
+        def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+            self.tokenizer = tokenizer
+
+    class CustomProcessor(Processor):
+        pass
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    monkeypatch.setattr(transformers, "Exaone4_5_Processor", Processor, raising=False)
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    markers = ["<|endofturn|>", "<vision>", "</vision>"]
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
+    )
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    tokens = dict(
+        tokenizer_object=backend,
+        pad_token="[PAD]",
+        additional_special_tokens=[*markers, "<|image_pad|>"],
+    )
+    tokenizer = PreTrainedTokenizerFast(**tokens)
+    adapter = Exaone4_5InputProcessor.media_tokenizer
+    assert adapter is not None
+    for custom in (CustomProcessor(tokenizer), Processor(CustomTokenizer(**tokens))):
+        original = custom.tokenizer
+        adapter.install(custom)
+        assert custom.tokenizer is original
+
+    processor = Processor(tokenizer)
+    adapter.install(processor)
+    cached = getattr(processor, "tokenizer")
+    options = dict(padding=True, padding_side="right", return_tensors="pt")
+    image = "<vision><|image_pad|></vision>"
+    for first in (image, "omitted"):
+        prompt = [f"question {first}<|endofturn|>reply<|endofturn|>{image}"]
+        actual = cached(prompt, **options)
+        assert isinstance(actual, BatchEncoding)
+        torch.testing.assert_close(dict(actual), dict(tokenizer(prompt, **options)))
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    cached(["".join(markers) + "tail"], **options)
+    assert set(markers) <= cached._cache._segments.keys()
+    with patch.object(cached, "_tokenizer") as original:
+        assert cached(["short"], **options) is original.return_value
+        for override in (
+            {"padding": False},
+            {"padding_side": "left"},
+            {"padding_side": UserString("right")},
+            {"return_tensors": "np"},
+            {"return_tensors": UserString("pt")},
+            {"truncation": True},
+        ):
+            kwargs = {**options, **override}
+            assert cached(prompt, **kwargs) is original.return_value
+            original.assert_called_with(prompt, **kwargs)
 
 
 @pytest.mark.cpu_only
