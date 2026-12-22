@@ -19,6 +19,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock
@@ -1659,6 +1660,7 @@ def _make_owned_sender() -> transfer_mod.Sender:
     sender._peer_requests_lock = threading.Lock()
     sender._peer_requests = {}
     sender._peer_requests_timestamps = {}
+    sender._held_requests = weakref.WeakValueDictionary()
     sender._pre_cancelled_rids = {}
     sender._retired_rids = {}
     sender._shutdown = sender._shutdown_requested = False
@@ -2074,7 +2076,8 @@ def test_legacy_routed_cancel_drains_admitted_writes_and_fences_late_writes(aux)
         sender._submit_transfer(task, 1, request, session=session)
     sender._agent.submit_transfer_requests.assert_called_once_with(request)
     assert session.close()
-    sender._retired_rids[rid] = time.monotonic() - sender._RETIRED_SESSION_TTL_S - 1
+    expired_at = time.monotonic() - sender._RETIRED_SESSION_TTL_S - 1
+    sender._retired_rids[rid] = sender._routed_cancels[rid] = expired_at
     sender.sweep_stale_req_infos()
     assert rid not in sender._routed_cancels
     assert rid not in sender._pre_cancelled_rids
@@ -2187,7 +2190,7 @@ def test_bounce_cancel_settles_parked_write_with_original_token(evict_route):
 
 
 @pytest.mark.cpu_only
-def test_unclaimed_routed_cancel_reclaims_extra_state_but_keeps_the_fence(monkeypatch):
+def test_unclaimed_routed_cancel_fence_expires(monkeypatch) -> None:
     sender = _make_legacy_sender()
     sender._get_or_connect_thread_dealer = Mock(return_value=Mock())
     now = time.monotonic()
@@ -2196,14 +2199,25 @@ def test_unclaimed_routed_cancel_reclaims_extra_state_but_keeps_the_fence(monkey
         sender._handle_cancel_session([MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"])
         assert sender._send_session_quiesced(sender._send_task_queues[0].get_nowait())
 
-    now += sender._RETIRED_SESSION_TTL_S + 1
+    now += sender._RETIRED_SESSION_TTL_S - 1
     sender.sweep_stale_req_infos()
-    assert not sender._routed_cancels
     assert set(sender._pre_cancelled_rids) == set(range(5))
     session = transfer_mod.TxSession(
         4, DisaggregatedParams(disagg_request_id=4), sender, prompt_embeds_digest=None
     )
     assert session.has_failed()
+
+    now += 2
+    sender.sweep_stale_req_infos()
+    assert set(sender._pre_cancelled_rids) == {4}
+    assert session.close()
+    sender.sweep_stale_req_infos()
+    # The late session retired its request, so that retirement bounds the fence.
+    assert set(sender._pre_cancelled_rids) == {4}
+    now += sender._RETIRED_SESSION_TTL_S + 1
+    sender.sweep_stale_req_infos()
+    assert not sender._pre_cancelled_rids
+    assert not sender._routed_cancels
 
 
 def _make_bounce_ctx_sender() -> transfer_mod.Sender:
@@ -2431,21 +2445,147 @@ def test_healthy_adp_candidate_fence_expires_on_the_unselected_rank(monkeypatch)
 
 
 @pytest.mark.cpu_only
-def test_explicit_routed_cancel_keeps_a_candidate_fence(monkeypatch):
-    rid = 211
+def test_explicit_routed_cancel_restarts_a_candidate_fence_window(monkeypatch) -> None:
+    rid, other, retired = 211, 215, 217
+    sender = _make_bounce_ctx_sender()
+    sender._get_or_connect_thread_dealer = Mock(return_value=Mock())
+    now = 1000.0
+    monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now)
+
+    def cancel(unique_rid: int) -> None:
+        sender._handle_cancel_session(
+            [MessageType.CANCEL_SESSION, str(unique_rid).encode(), b"gen", b"0"]
+        )
+        for item in _drain_queue(sender):
+            if isinstance(item, transfer_mod._SessionQuiescence):
+                assert sender._send_session_quiesced(item)
+
+    params = DisaggregatedParams(disagg_request_id=retired)
+    assert transfer_mod.TxSession(retired, params, sender, prompt_embeds_digest=None).close()
+    assert retired in sender._retired_rids
+    sender._add_req_info(rid, 0, _bounce_publication(rid))
+    now += sender._STALE_REQ_INFO_TTL_S + 1
+    sender.sweep_stale_req_infos()
+    now += sender._RETIRED_SESSION_TTL_S - 1
+    cancel(rid)
+    now += 10
+    cancel(other)
+    cancel(retired)
+    # The candidate and retirement windows have passed, but not those of the cancels.
+    sender.sweep_stale_req_infos()
+    assert set(sender._pre_cancelled_rids) == {rid, other, retired}
+    now += 10
+    cancel(rid)
+    assert list(sender._routed_cancels) == [other, retired, rid]
+
+    # Each request expires on its own, just after 600 s from its latest cancel.
+    now += sender._RETIRED_SESSION_TTL_S - 10
+    sender.sweep_stale_req_infos()
+    assert set(sender._pre_cancelled_rids) == {rid, other, retired}
+    now += 1
+    sender.sweep_stale_req_infos()
+    assert set(sender._pre_cancelled_rids) == {rid}
+    now += 9
+    sender.sweep_stale_req_infos()
+    assert set(sender._pre_cancelled_rids) == {rid}
+    now += 1
+    sender.sweep_stale_req_infos()
+    assert not (sender._pre_cancelled_rids or sender._routed_cancels or sender._retired_rids)
+
+
+def _drain_queue(sender: transfer_mod.Sender) -> list:
+    items = []
+    while not sender._send_task_queues[0].empty():
+        items.append(sender._send_task_queues[0].get_nowait())
+    return items
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("ownership", ["none", "fp4", "context_first"])
+@pytest.mark.parametrize("age_s", [10, 130, 730])
+def test_session_after_an_acknowledged_routed_cancel_never_writes(
+    monkeypatch, ownership: str, age_s: int
+) -> None:
+    """GEN may reuse its pages once CTX acknowledges the cancel, however late the session is."""
+    rid = 212
+    sender = _make_bounce_ctx_sender()
+    sender._enforce_physical_ownership = ownership == "fp4"
+    sender._context_first_ownership = ownership == "context_first"
+    sender._get_or_connect_thread_dealer = Mock(return_value=Mock())
+    sender._submit_transfer = Mock(return_value=(True, None))
+    _capture_bounce_results(sender, monkeypatch)
+    now = time.monotonic()
+    monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now)
+    info = _bounce_publication(rid)
+    info.context_first = False
+    info.wants_no_submission_result = ownership != "fp4"
+    sender._add_req_info(rid, 0, info)
+    sender._handle_cancel_session([MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"])
+    assert sender._send_session_quiesced(_drain_queue(sender)[0])
+    for _ in range(age_s // 10):
+        now += 10
+        sender.sweep_stale_req_infos()
+    _drain_queue(sender)
+    assert (rid in sender._peer_requests) is (age_s == 10)
+    expired = ownership == "none" and age_s == 730
+    assert (rid not in sender._pre_cancelled_rids) is expired
+
+    params = DisaggregatedParams(
+        disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+    )
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
+    sender._build_kv_write_meta = Mock(
+        side_effect=lambda *_: _bounce_kv_write_meta(session, rid, 0, expected_transfers=1)
+    )
+    del sender.dispatch_task  # The real dispatch replaces the helper's mock.
+    session.send(_sole_piece())
+    for item in _drain_queue(sender):
+        if isinstance(item, SimpleNamespace):
+            sender._deliver_kv_to_agent(item)
+
+    sender._submit_transfer.assert_not_called()
+    if age_s > 10:
+        sender._build_kv_write_meta.assert_not_called()
+    assert session.status is (SessionStatus.INIT if expired else SessionStatus.CANCELLED)
+
+
+@pytest.mark.cpu_only
+def test_routed_cancel_fence_outlasts_a_parked_publication(monkeypatch) -> None:
+    rid = 213
     sender = _make_bounce_ctx_sender()
     sender._get_or_connect_thread_dealer = Mock(return_value=Mock())
     now = time.monotonic()
     monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now)
     sender._add_req_info(rid, 0, _bounce_publication(rid))
-    now += sender._STALE_REQ_INFO_TTL_S + 1
+    sender._handle_cancel_session([MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"])
+    marker = _drain_queue(sender)[0]
+
+    # The executor was busy, so this sweep still finds the publication parked.
+    now += sender._RETIRED_SESSION_TTL_S + 1
+    assert sender._send_session_quiesced(marker)
     sender.sweep_stale_req_infos()
+    assert not sender._peer_requests
+    assert rid in sender._pre_cancelled_rids
+    sender.sweep_stale_req_infos()
+    assert not sender._pre_cancelled_rids
+    assert not sender._routed_cancels
+
+
+@pytest.mark.cpu_only
+def test_routed_cancel_fence_outlasts_an_unsent_acknowledgment(monkeypatch) -> None:
+    rid = 214
+    sender = _make_legacy_sender()
+    sender._get_or_connect_thread_dealer = Mock(return_value=Mock())
+    now = time.monotonic()
+    monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now)
     sender._handle_cancel_session([MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"])
 
     now += sender._RETIRED_SESSION_TTL_S + 1
     sender.sweep_stale_req_infos()
-    assert rid in sender._pre_cancelled_rids
-    assert not sender._expired_publication_fences
+    # The acknowledgment is only sent for a fenced request.
+    assert sender._send_session_quiesced(_drain_queue(sender)[0])
+    sender.sweep_stale_req_infos()
+    assert not sender._pre_cancelled_rids
 
 
 @pytest.mark.cpu_only

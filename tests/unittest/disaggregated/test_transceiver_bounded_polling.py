@@ -495,9 +495,9 @@ def test_context_transfer_status_skips_consensus_when_never_sent() -> None:
     assert transceiver._transfer_worker.sweep_count == 1
 
 
-def test_context_transfer_status_never_sent_no_sync_is_a_noop() -> None:
-    # With no tp/pp sync (e.g. attention_dp), a never-sent worker skips the consensus and the sweep,
-    # unchanged from before -- a true no-op, so the fix can't slow attention_dp workers.
+def test_context_transfer_status_never_sent_no_sync_still_sweeps() -> None:
+    # With no tp/pp sync (e.g. attention_dp), a never-sent worker skips the consensus. It still
+    # sweeps, because an attention_dp rank that is never selected holds publications and fences.
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._ever_had_send_session = False
     transceiver._ctx_need_tp_sync = False
@@ -510,7 +510,7 @@ def test_context_transfer_status_never_sent_no_sync_is_a_noop() -> None:
     assert transceiver.check_context_transfer_status(at_least_request_num=0) == ([], [])
     transceiver._ctx_consensus.assert_not_called()
     assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
-    assert transceiver._transfer_worker.sweep_count == 0  # matches the original early-out exactly
+    assert transceiver._transfer_worker.sweep_count == 1
 
 
 def test_gen_transfer_status_enters_consensus_when_sync_required() -> None:

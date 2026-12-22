@@ -18,8 +18,14 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 import zmq
+from _torch.pyexecutor.kv_cache.test_kv_cache_v2_first_new_block_probe import make_stub_manager
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness
+from disaggregated.test_transfer_ownership_regressions import (
+    _bounce_publication,
+    _make_legacy_sender,
+    _sole_piece,
+)
 from fake_dist import FakeDistGroup, FakeDistRank
 from test_common.interface_checks import verify_instance
 
@@ -27,6 +33,7 @@ from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
 from tensorrt_llm._torch.disaggregation.base import TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import BindKvCacheTransceiver
+from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
 from tensorrt_llm._torch.disaggregation.native.extent import Cancelled, Chunk, Failed
 from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
@@ -44,6 +51,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellationVote,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
@@ -62,6 +70,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
 from tensorrt_llm._torch.pyexecutor.sampler import (
     SampleStateTensorsHostTorch,
@@ -356,7 +365,9 @@ def test_worker_abort_settles_context_waiting_from_previous_pass(
     transceiver._ctx_need_tp_sync = False
     transceiver._ctx_need_pp_sync = False
     peer_ready = Mock(return_value=False)
-    transceiver._transfer_worker = SimpleNamespace(has_all_peer_req_infos_for_send=peer_ready)
+    transceiver._transfer_worker = SimpleNamespace(
+        has_all_peer_req_infos_for_send=peer_ready, hold_req_infos=Mock()
+    )
     executor.disagg.prepare_context_schedulable([cancelled, healthy])
     assert transceiver._wait_reqs == {1: cancelled, 2: healthy}
     assert cancelled.state == healthy.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
@@ -380,6 +391,110 @@ def test_worker_abort_settles_context_waiting_from_previous_pass(
     assert healthy.state == LlmRequestState.CONTEXT_INIT
     assert executor.active_requests == [healthy]
     _assert_released_once(executor, cancelled)
+
+
+@pytest.mark.parametrize("sent_before", [False, True])
+@pytest.mark.parametrize("reused_tokens", [0, 4])
+@pytest.mark.parametrize("ending", ["final_chunk", "cancel", "error"])
+def test_admitted_request_keeps_its_publication_until_it_ends(
+    executor: PyExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+    reused_tokens: int,
+    sent_before: bool,
+) -> None:
+    """A prefill may outlast the publication TTL; termination ends the hold."""
+    rid = 1
+    now = 1000.0
+    monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now)
+    sender = _make_legacy_sender()
+    peer = SimpleNamespace(self_endpoint="0", dp_rank=0)
+    sender._registrar = SimpleNamespace(
+        self_rank_info=SimpleNamespace(device_id=0, instance_rank=0),
+        get_peer_rank_info=lambda _name, _rank: peer,
+        get_peer_overlap=lambda _peer, _dp_rank: SimpleNamespace(ranks=[0]),
+    )
+    sender.dispatch_task = Mock()
+    transceiver = _require_v2_transceiver(executor)
+    worker = transceiver._transfer_worker
+    worker._sender = sender
+    worker._aux_buffer = transfer_mod.AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=1)
+    worker._config = SimpleNamespace(tx_timeout_s=None, tx_overall_timeout_s=None)
+    transceiver._fp4_mla_bridge_enabled = False
+    transceiver._ctx_need_tp_sync = transceiver._ctx_need_pp_sync = False
+    transceiver._ever_had_send_session = sent_before
+    transceiver._sender_future_timeout_ms = None
+    transceiver._enable_pipelined_transfer = False
+    transceiver._context_info_endpoint, transceiver._dp_rank = None, 0
+    transceiver._describe_local = lambda _req: _sole_piece()
+    pool = Mock(spec=["store_blocks_for_reuse", "unpin_blocks_by_id"])
+    transfers = AsyncTransferManager(
+        SimpleNamespace(resource_managers={ResourceManagerType.KV_CACHE_MANAGER: pool})
+    )
+    executor.async_transfer_manager = executor.disagg._transfers = transfers
+    executor.dist.tp_allgather = Mock(side_effect=AssertionError("unexpected collective"))
+    executor.disable_overlap_scheduler, executor._is_kv_manager_v2 = True, False
+    executor._fatal_error = None
+    executor.perf_manager = Mock(enabled=False)
+    executor.force_terminate_ctx_for_partial_reuse = False
+    cache = make_stub_manager()
+    cache.last_n, cache._mixed_precision_high_groups = 0, ()
+    cache.impl.create_kv_cache.return_value.num_committed_tokens = reused_tokens
+
+    request = _request(rid, context=True)
+    request.state = LlmRequestState.CONTEXT_INIT
+    executor.active_requests = [request]
+    executor.disagg.prepare_context_schedulable([request])
+    assert request.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+    info = _bounce_publication(rid)
+    info.context_first = info.wants_no_submission_result = False
+    sender._add_req_info(rid, 0, info)
+    executor.disagg.prepare_context_schedulable([])
+    assert request.state == LlmRequestState.CONTEXT_INIT
+
+    assert cache.prepare_context(request)
+    assert request.context_current_position == reused_tokens
+    batch = SimpleNamespace(context_requests=[request], all_requests=lambda: [request])
+    if not reused_tokens:
+        request.context_chunk_size = 4
+        executor._update_request_states_tp(batch)
+        assert request.state == LlmRequestState.CONTEXT_INIT
+    assert request.context_remaining_length == 4
+    executor.previous_batch = BatchState(scheduled_requests=batch, sample_state=None)
+    now += sender._STALE_REQ_INFO_TTL_S + 1
+    executor.disagg.reap_context_sends()
+    assert rid in sender._peer_requests
+
+    if ending == "final_chunk":
+        request.context_chunk_size = request.context_remaining_length
+        executor._update_request_states_tp(batch)
+        executor.disagg.send_completed_context([request])
+        session = transceiver._send_sessions[rid]
+        assert isinstance(session, transfer_mod.TxSession)
+        assert session.status is SessionStatus.READY
+        now += sender._STALE_REQ_INFO_TTL_S + 1
+        executor.disagg.reap_context_sends()
+        assert rid in sender._peer_requests
+        for task in (*session.kv_tasks, session.aux_task):
+            task.complete()
+        executor.disagg.reap_context_sends()
+        assert not transceiver._send_sessions
+        assert not transfers.has_any_inflight_requests()
+        executor._flush_pending_transfer_responses()
+    elif ending == "cancel":
+        _abort(executor, request)
+        executor._handle_canceled_requests()
+        assert request.is_finished_due_to_cancellation
+        executor._handle_responses()
+    else:
+        executor._handle_errors("prefill failed", requests=[request], charge_budget=False)
+
+    # The last batch still refers to the request, so only its termination ends the hold.
+    assert request.py_request_terminated
+    now += 2
+    executor.disagg.reap_context_sends()
+    assert not sender._peer_requests
+    assert not sender._peer_requests_timestamps
 
 
 def test_cancellation_beats_late_transfer_readiness(executor: PyExecutor) -> None:

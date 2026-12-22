@@ -2361,10 +2361,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         # A worker that never sends KV has nothing to reconcile here, so skip the consensus. Safe
         # because the flag flips together on every rank and never resets, so they all skip in step;
         # gating on the live session dict instead would not be, since a cancel clears it per-rank.
-        # Keep the original sweep (only when tp/pp sync is on) so nothing is leaked.
+        # Still sweep: an ADP rank that is never selected parks publications and cancel fences too.
         if not self._ever_had_send_session:
-            if self._ctx_need_tp_sync or self._ctx_need_pp_sync:
-                self._transfer_worker.sweep_stale_req_infos()
+            self._transfer_worker.sweep_stale_req_infos()
             return CtxTransferStatus([], [])
         block_all = at_least_request_num is None
         wait_num = at_least_request_num if not block_all else 0
@@ -3375,6 +3374,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             rid = get_unique_rid(req)
             if rid not in self._send_sessions:
                 self._wait_reqs[rid] = req
+                self._transfer_worker.hold_req_infos(rid, req)
                 req.state = LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
 
         # Nothing waiting on any rank, so skip the consensus. The waiting set is the same on every

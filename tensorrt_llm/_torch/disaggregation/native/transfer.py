@@ -975,6 +975,11 @@ class Sender(SenderBase):
         self._enforce_physical_ownership = enforce_physical_ownership
         self._context_first_ownership = context_first_ownership
         self._retirement_watchdog = retirement_watchdog
+        # unique_rid -> context request whose publications stay parked until it
+        # terminates. The weak reference does not extend the request's lifetime.
+        self._held_requests: weakref.WeakValueDictionary[int, LlmRequest] = (
+            weakref.WeakValueDictionary()
+        )
         self._peer_requests: dict = {}
         self._peer_requests_timestamps: dict[int, float] = {}  # unique_rid -> insert time
         self._peer_requests_lock = threading.Lock()
@@ -988,8 +993,10 @@ class Sender(SenderBase):
         # transfer error, our own side's is an ordinary end.
         # Ownership mode also fences existing sessions: keep one entry per
         # cancelled immutable ID until Sender teardown, not merely metadata TTL.
+        # Otherwise sweep_stale_req_infos drops the entry of a routed cancel.
         self._pre_cancelled_rids: dict[int, bool] = {}
         self._pending_session_quiescence: dict[tuple[int, int], _SessionQuiescence] = {}
+        # unique_rid -> time of its latest routed cancel, oldest first.
         self._routed_cancels: dict[int, float] = {}
         self._expired_bounce_requests: dict[tuple[int, int], tuple[float, int, bytes]] = {}
         # unique_rid -> fence time, for fences installed only because a bounce
@@ -1137,8 +1144,14 @@ class Sender(SenderBase):
             self._peer_requests.pop(unique_rid, None)
             self._peer_requests_timestamps.pop(unique_rid, None)
 
+    def hold_req_infos(self, unique_rid: int, request: LlmRequest) -> None:
+        """Keep the publications of ``unique_rid`` parked until ``request`` terminates."""
+        self._held_requests[unique_rid] = request
+
     def sweep_stale_req_infos(self):
         """Evict RecvReqInfo entries that have no matching TxSession and exceed the TTL.
+
+        Entries of a held request stay, because its prefill can outlast the TTL.
 
         Called from the executor's context-status poll. With gen-first ADP
         broadcast, non-assigned DP ranks accumulate entries that are never
@@ -1164,14 +1177,18 @@ class Sender(SenderBase):
                 if expired or expired_routed or expired_candidates
                 else set()
             )
+            keeps_fences = self.ownership_enabled(context_first=True)
             for rid in expired_routed:
-                if (
-                    rid not in pending_rids
-                    and rid not in self._sessions
-                    and rid not in self._retired_rids
-                ):
-                    # The pre-cancel record still fences a late session or publication.
-                    routed.pop(rid, None)
+                if rid in pending_rids or rid in self._sessions or rid in self._retired_rids:
+                    continue
+                if not keeps_fences:
+                    # A late session can only write to a parked publication.
+                    # Without one, the fence has nothing left to protect.
+                    with self._peer_requests_lock:
+                        if rid in self._peer_requests:
+                            continue
+                    self._pre_cancelled_rids.pop(rid, None)
+                del routed[rid]
             for rid in expired_candidates:
                 if rid in pending_rids:
                     continue
@@ -1189,17 +1206,21 @@ class Sender(SenderBase):
             for key in _expired_oldest_first(proofs, now, self._RETIRED_SESSION_TTL_S):
                 del proofs[key]
             for rid in expired:
-                if rid in pending_rids:
+                # A routed cancel after the retirement keeps its own full window.
+                routed_at = routed.get(rid, float("-inf"))
+                if rid in pending_rids or now - routed_at <= self._RETIRED_SESSION_TTL_S:
                     continue
                 del self._retired_rids[rid]
                 if rid in getattr(self, "_routed_cancels", ()):
                     self._routed_cancels.pop(rid, None)
                     self._pre_cancelled_rids.pop(rid, None)
+        held = getattr(self, "_held_requests", {})
         with self._peer_requests_lock:
             stale_rids = [
                 rid
                 for rid, ts in self._peer_requests_timestamps.items()
                 if now - ts > self._STALE_REQ_INFO_TTL_S
+                and ((request := held.get(rid)) is None or request.py_request_terminated)
             ]
         if not stale_rids:
             return
@@ -3397,10 +3418,12 @@ class Sender(SenderBase):
                 if session is not None
                 else self.ownership_enabled(context_first=False)
             )
-            # An explicit cancellation keeps its fence beyond the expiry bound.
+            # The fence now expires with this cancellation, not with the publication.
             getattr(self, "_expired_publication_fences", {}).pop(unique_rid, None)
             if routed and not owned:
-                self._routed_cancels.setdefault(unique_rid, time.monotonic())
+                # Re-insert so the dict stays ordered by cancellation time.
+                self._routed_cancels.pop(unique_rid, None)
+                self._routed_cancels[unique_rid] = time.monotonic()
             if session is None or owned or routed:
                 self._pre_cancelled_rids.setdefault(unique_rid, True)
             if marker is not None:
@@ -7302,6 +7325,10 @@ class TransferWorker:
 
     def has_all_peer_req_infos_for_send(self, unique_rid: int) -> bool:
         return self._sender.has_all_peer_req_infos(unique_rid)
+
+    def hold_req_infos(self, unique_rid: int, request: LlmRequest) -> None:
+        """Forward to Sender to keep an admitted request's publications parked."""
+        self._sender.hold_req_infos(unique_rid, request)
 
     def sweep_stale_req_infos(self):
         """Forward to Sender to evict orphaned RecvReqInfo from ADP broadcast."""
