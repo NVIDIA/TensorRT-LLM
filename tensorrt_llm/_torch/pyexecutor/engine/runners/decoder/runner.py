@@ -301,6 +301,7 @@ class DecoderRunner(ScheduledModelRunner):
                     early_copy=self.runtime_hooks.pack_early_copy,
                     step_epoch=self.runtime_hooks.pack_step_epoch,
                     prologue_op=self.runtime_hooks.pack_prologue_op,
+                    numa_local_pinned_buffers=self.runtime_hooks.numa_local_pinned_buffers,
                 )
         if self._step_pack is not None and self._step_pack.parallel_scatter:
             logger.info("[M3 host] step-input pack: parallel scatter for non-overlapping copies")
@@ -323,7 +324,11 @@ class DecoderRunner(ScheduledModelRunner):
         self.copy_plan = copy_plan_of(model)
         check_one_copy_path(model, self.copy_plan, self.runtime_hooks)
         self._copier = (
-            DeviceCopier(self.copy_plan, torch.device("cuda", torch.cuda.current_device()))
+            DeviceCopier(
+                self.copy_plan,
+                torch.device("cuda", torch.cuda.current_device()),
+                numa_local_pinned_buffers=self.runtime_hooks.numa_local_pinned_buffers,
+            )
             if self.copy_plan
             else None
         )
@@ -574,7 +579,7 @@ class DecoderRunner(ScheduledModelRunner):
 
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
-            self._host_uploader.synchronize()
+            self._host_uploader.clear()
         if self._h2d_cache is not None:
             # Its shadows keep destinations' storages alive; clear before the
             # graphs' private metadata buffers are released below.

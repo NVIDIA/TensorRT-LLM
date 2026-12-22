@@ -42,6 +42,7 @@ from .._torch.pyexecutor.request_inputs import (ExecutorRequest,
                                                 PythonRequestInputs)
 from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
                       nvtx_range_debug)
+from .._whisper_logits import _WhisperSuppressTokensLogitsProcessor
 from ..bindings import executor as tllm
 from ..bindings.BuildInfo import check_cuda_architecture_supported
 from ..disaggregated_params import DisaggScheduleStyle
@@ -621,6 +622,20 @@ class BaseWorker(GenerationExecutor):
         return isinstance(getattr(self.engine, "kv_cache_manager", None),
                           KVCacheManagerV2)
 
+    def _request_logits_processors(self,
+                                   sampling_params: SamplingParams) -> list:
+        processors = sampling_params.logits_processor
+        callbacks = processors if isinstance(
+            processors, list) else ([processors] if processors else [])
+        if begin_suppress := sampling_params._begin_suppress_token_ids:
+            return [
+                *callbacks,
+                _WhisperSuppressTokensLogitsProcessor(
+                    suppress_token_ids=(),
+                    begin_suppress_token_ids=begin_suppress)
+            ]
+        return callbacks
+
     def _enqueue_request(self,
                          request: GenerationRequest,
                          result_wait_queue=None) -> int:
@@ -842,7 +857,6 @@ class BaseWorker(GenerationExecutor):
             if request.multimodal_params is not None:
                 # Resolve worker-handoff handles before constructing the input envelope.
                 request.multimodal_params.to_tensor("multimodal_data")
-            processors = request.sampling_params.logits_processor
             executor_request = ExecutorRequest(
                 executor_request,
                 PythonRequestInputs(
@@ -865,9 +879,8 @@ class BaseWorker(GenerationExecutor):
                     multimodal_data=(request.multimodal_params.multimodal_data
                                      if request.multimodal_params is not None
                                      else None),
-                    logits_post_processors=(processors if isinstance(
-                        processors, list) else [processors])
-                    if processors else None,
+                    logits_post_processors=self._request_logits_processors(
+                        request.sampling_params) or None,
                     scheduling_params=request.scheduling_params,
                     conversation_params=request.conversation_params,
                     kv_hints=request.kv_hints,
@@ -902,6 +915,11 @@ class BaseWorker(GenerationExecutor):
     def _is_checkpoint_leader(self) -> bool:
         """Keep rank-zero response and cancellation handling alive while admission is closed."""
         return self.rank == 0 and self._native_checkpoint() is not None
+
+    def _is_forward_hot_reload_leader(self) -> bool:
+        """Keep rank-zero IPC response delivery alive while hot-reload admission is closed."""
+        return (self.rank == 0 and getattr(self.engine, "_forward_hot_reload",
+                                           None) is not None)
 
     def _require_native_checkpoint(self) -> "NativeCheckpoint":
         """Return enabled native controls, or reject unsupported worker RPCs."""
@@ -1070,6 +1088,63 @@ class BaseWorker(GenerationExecutor):
         self._handle_background_error()
 
         return result
+
+    def _get_forward_hot_reload_control(self):
+        control = getattr(self.engine, "_forward_hot_reload", None)
+        if control is None:
+            raise RuntimeError(
+                "Forward hot reload is disabled; install a trusted startup adapter with "
+                "TLLM_FORWARD_HOT_RELOAD_ADAPTER")
+        return control
+
+    def forward_hot_reload_install(
+            self,
+            source: bytes,
+            sha256: str,
+            operation_id: str,
+            transaction_id: Optional[str] = None) -> dict:
+        """Install trusted source on every worker through authenticated RPC."""
+        return self._get_forward_hot_reload_control().submit(
+            "install",
+            operation_id,
+            source=source,
+            sha256=sha256,
+            transaction_id=transaction_id)
+
+    def forward_hot_reload_restore(
+            self,
+            operation_id: str,
+            transaction_id: Optional[str] = None) -> dict:
+        """Restore the startup forward and recapture graphs on every rank."""
+        return self._get_forward_hot_reload_control().submit(
+            "restore", operation_id, transaction_id=transaction_id)
+
+    def forward_hot_reload_hold(self, operation_id: str) -> dict:
+        """Drain and hold admission for a coordinated PD experiment."""
+        return self._get_forward_hot_reload_control().hold(operation_id)
+
+    def forward_hot_reload_release(self, transaction_id: str,
+                                   expected_version: str) -> dict:
+        """Release a held group only at the coordinator's confirmed version."""
+        return self._get_forward_hot_reload_control().release(
+            transaction_id, expected_version)
+
+    def forward_hot_reload_fence(
+        self,
+        reason: str,
+        expected_transaction_id: Optional[str] = None,
+    ) -> dict:
+        """Fail closed after an ambiguous cross-group transaction outcome."""
+        control = self._get_forward_hot_reload_control()
+        control.fence(
+            RuntimeError(reason),
+            expected_transaction_id=expected_transaction_id,
+        )
+        return control.status()
+
+    def forward_hot_reload_status(self) -> dict:
+        """Read rank-zero state without waiting for an in-flight control action."""
+        return self._get_forward_hot_reload_control().status()
 
     def _check_sleep_wakeup_preconditions(self, method: str) -> None:
         """Validate preconditions shared by sleep() and wakeup().

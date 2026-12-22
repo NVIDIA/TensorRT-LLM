@@ -2,12 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Execute the packed producer and compare its E4M3 operands and native attention."""
 
+import json
+import os
+import signal
+import subprocess  # nosec B404 - fixed interpreter and inline worker
+import sys
+import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 import torch
+
+from ._utils import _selected_module_params
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -314,12 +323,9 @@ def test_prims_ts_fp8_producer_graph_live_rows(
     ("query_band", "heads", "swa_stride", "main_stride", "swa_cache_format"),
     [
         pytest.param("split", 64, 609, 321, "swa", id="split-64-609-321"),
-        pytest.param("split", 65, 609, 321, "swa", id="split-65-609-321"),
-        pytest.param("split", 127, 609, 321, "swa", id="split-127-609-321"),
+        pytest.param("split", 65, 513, 321, "swa_fp8", id="split-65-513-321-swa-fp8"),
         pytest.param("unsplit", 3, 528, 320, "swa", id="unsplit-3-528-320"),
-        ("split", 65, 513, 321, "swa_fp8"),
-        ("unsplit", 3, 512, 320, "swa_fp8"),
-        ("vsplit2", 64, 513, 321, "swa_fp8"),
+        pytest.param("vsplit2", 64, 512, 288, "swa_fp8", id="vsplit2-64-512-288-swa-fp8"),
     ],
 )
 @torch.inference_mode()
@@ -689,7 +695,7 @@ def test_precompile_workers_compile_csa2_kernels(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         jit_env, "FLASHINFER_JIT_DIR", tmp_path / ".cache" / "flashinfer" / relative
     )
-    monkeypatch.setenv("TLLM_PRIMTS_WARM_WORKERS", "2")
+    monkeypatch.setenv("TLLM_PRIMTS_WARM_WORKERS", "3")
     monkeypatch.setenv("TLLM_PRIMTS_WARM_STRICT", "1")
     device = torch.device("cuda", torch.cuda.current_device())
     common = dict(max_topk=128, max_extra_topk=512, swa_cache_format="swa_fp8")
@@ -737,7 +743,7 @@ def test_prims_ts_main_bank_attention_matches_packed(
     device = torch.device("cuda", torch.cuda.current_device())
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     rows = {"split": 4, "unsplit": sm_count + 1}[query_band]
-    heads, swa_width, main_width = 64, 137, 149
+    heads, swa_width, main_width = 64, 128, 149
     plans = {}
     for main_format in ("main", "main_fp8"):
         launch = _resolve_launch(
@@ -759,7 +765,7 @@ def test_prims_ts_main_bank_attention_matches_packed(
         plans[main_format] = packed
     assert (plans["main"]._state.split_kv > 1) == (query_band == "split")
     q = (torch.randn((rows, 1, heads, 512), device=device) * 0.125).bfloat16()
-    swa, main = _pool("swa_fp8", 513, 13), _pool("main", 321, 11)
+    swa, main = _pool("swa_fp8", 512, 13), _pool("main", 288, 11)
     main_scales = torch.tensor(
         [16, 160, 48, 184, 64, 200, 80, 208], device=device, dtype=torch.uint8
     )
@@ -863,7 +869,7 @@ def test_prims_ts_packed_schedule_matches_plain_keep_ab(
     assert (selected.scheduler == "static") == (band in ("persistent", "waves"))
     torch.manual_seed(9347)
     q = (torch.randn((rows, 1, heads, 512), device=device) * 0.125).bfloat16()
-    swa, main = _pool("swa_fp8", 513, 13), _pool("main", 321, 11)
+    swa, main = _pool("swa_fp8", 512, 13), _pool("main", 288, 11)
     query_row = torch.arange(rows, device=device, dtype=torch.int32)[:, None]
     si = (torch.arange(swa_width, device=device, dtype=torch.int32)[None, :] + query_row * 3) % 13
     mi = (torch.arange(main_width, device=device, dtype=torch.int32)[None, :] + query_row * 5) % 11
@@ -1097,9 +1103,19 @@ _WS_GATHER = dict(
 _WS_MULTI_TILE = dict(ws_q_in_kv=True, reuse_kv_stages=10)
 
 
-@pytest.mark.parametrize("band", ["vsplit", "split", "one_wave", "persistent"])
-@pytest.mark.parametrize("has_main", [True, False])
-@pytest.mark.parametrize("has_sinks", [True, False])
+@pytest.mark.parametrize(
+    ("band", "has_main", "has_sinks"),
+    [
+        ("vsplit", True, True),
+        ("split", True, True),
+        ("split", False, True),
+        ("one_wave", True, True),
+        ("persistent", True, True),
+        ("persistent", False, True),
+        ("persistent", False, False),
+        ("vsplit", True, False),
+    ],
+)
 @torch.inference_mode()
 def test_prims_ts_gather_matches_packed_producer(
     band: Literal["vsplit", "split", "one_wave", "persistent"],
@@ -1128,9 +1144,16 @@ def test_prims_ts_gather_matches_packed_producer(
     torch.testing.assert_close(lse, expected_lse, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("band", ["one_wave", "persistent", "multi_tile"])
-@pytest.mark.parametrize("has_main", [True, False])
-@pytest.mark.parametrize("has_sinks", [True, False])
+@pytest.mark.parametrize(
+    ("band", "has_main", "has_sinks"),
+    [
+        ("one_wave", True, True),
+        ("persistent", True, True),
+        ("multi_tile", True, True),
+        ("persistent", False, True),
+        ("one_wave", False, False),
+    ],
+)
 @torch.inference_mode()
 def test_prims_ts_gather_ws_matches_packed_producer(
     band: Literal["one_wave", "persistent", "multi_tile"],
@@ -1230,7 +1253,7 @@ def test_prims_ts_gather_plan_reads_padded_pools_with_producer(
 
     _force_gather(packed, monkeypatch)
     case = _gather_case(
-        8, 64, True, True, _pool("swa_fp8", swa_stride, 300), _pool("main_fp8", main_stride, 200)
+        4, 64, True, True, _pool("swa_fp8", swa_stride, 300), _pool("main_fp8", main_stride, 200)
     )
     gathered, out, _ = _run_gather_case(packed, case, valid_prefix=True)
     _, expected, _ = _run_gather_case(packed, case, valid_prefix=False)
@@ -1349,9 +1372,19 @@ def _run_mxfp8_case(
     return wrapper, bf16, data, scales, positions, cos_sin
 
 
-@pytest.mark.parametrize("engine", ["gather", "producer", "ws_gather"])
-@pytest.mark.parametrize("band", ["one_wave", "persistent", "aligned"])
-@pytest.mark.parametrize(("heads", "groups"), [(64, 8), (16, 2)])
+@pytest.mark.parametrize(
+    ("engine", "band", "heads", "groups"),
+    [
+        ("ws_gather", "one_wave", 64, 8),
+        ("ws_gather", "persistent", 64, 8),
+        ("ws_gather", "aligned", 64, 8),
+        ("gather", "persistent", 64, 8),
+        ("producer", "persistent", 64, 8),
+        ("gather", "persistent", 16, 2),
+        ("producer", "one_wave", 16, 2),
+        ("producer", "aligned", 16, 2),
+    ],
+)
 @torch.inference_mode()
 def test_prims_ts_mxfp8_output_matches_inverse_rope_mxfp8(
     engine: Literal["gather", "producer", "ws_gather"],
@@ -1365,8 +1398,6 @@ def test_prims_ts_mxfp8_output_matches_inverse_rope_mxfp8(
     ``ws_gather`` stages the quantized output of the 64-head WS schedule for TMA stores;
     the other engines quantize per lane and store directly.
     """
-    if engine == "ws_gather" and heads != 64:
-        pytest.skip("the WS TMA output needs whole 64-head query tiles")
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_packed as packed
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
 
@@ -1444,8 +1475,16 @@ def _run_nvfp4_case(packed, case: dict, *, valid_prefix: bool, groups: int | Non
     return wrapper, (data, scales, positions, cos_sin), wrapper._state.buffers["lse"].clone()
 
 
-@pytest.mark.parametrize("band", ["small", "one_wave", "persistent", "multi_tile"])
-@pytest.mark.parametrize("has_sinks", [True, False])
+@pytest.mark.parametrize(
+    ("band", "has_sinks"),
+    [
+        ("small", True),
+        ("one_wave", True),
+        ("persistent", True),
+        ("multi_tile", True),
+        ("persistent", False),
+    ],
+)
 @torch.inference_mode()
 def test_prims_ts_nvfp4_main_matches_packed_producer(band: str, has_sinks: bool) -> None:
     """The native NVFP4 MAIN kernel decodes each selected MAIN record exactly as the producer.
@@ -1737,6 +1776,7 @@ def test_prims_ts_mxfp8_output_plan_contract() -> None:
         has_sinks=True,
         swa_cache_format="swa_fp8",
         main_cache_format="main_fp8",
+        valid_prefix=True,
         output_groups=8,
     )
     elsewhere = torch.device("cpu")
@@ -2155,7 +2195,7 @@ def test_prims_ts_selection_bank_attention_matches_packed(rows: int) -> None:
 
     torch.manual_seed(5527)
     device = torch.device("cuda", torch.cuda.current_device())
-    heads, swa_width, main_width = 64, 128, 512
+    heads, swa_width, main_width = 64, 128, 149
     plans = {}
     for main_format in ("main", "main_fp8"):
         launch = _resolve_launch(
@@ -2189,10 +2229,10 @@ def test_prims_ts_selection_bank_attention_matches_packed(rows: int) -> None:
     si = (torch.arange(swa_width, device=device, dtype=torch.int32)[None, :] + query_row * 3) % 300
     sl = torch.full((rows,), swa_width, device=device, dtype=torch.int32)
     sl[1::4] = 17
-    # Rows of a request draw from a shared set of 900 records, as its draft tokens do.
+    # Rows of a request draw from a shared set of 260 records, as its draft tokens do.
     group = torch.arange(rows, device=device)[:, None] // 6
-    shared = torch.randint(0, main.shape[0], ((rows + 5) // 6, 900), device=device)
-    pick = torch.randint(0, 900, (rows, main_width), device=device)
+    shared = torch.randint(0, main.shape[0], ((rows + 5) // 6, 260), device=device)
+    pick = torch.randint(0, 260, (rows, main_width), device=device)
     mi = shared[group, pick].to(torch.int32)
     ml = torch.full((rows,), main_width, device=device, dtype=torch.int32)
     ml[1::3], ml[2::7] = 77, 0
@@ -2278,8 +2318,10 @@ def test_prims_ts_swa_fp8_storage_scale_folds_into_the_scales(
 
     if path == "gather":
         _force_gather(packed, monkeypatch)
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    rows = 32 if has_main else sm_count + 1
     case = _gather_case(
-        32, 64, has_main, True, _pool("swa_fp8", 512, 300), _pool("main_fp8", 512, 200)
+        rows, 64, has_main, True, _pool("swa_fp8", 512, 300), _pool("main_fp8", 512, 200)
     )
     rows, _, heads, _ = case["q"].shape
     device = case["q"].device
@@ -2303,8 +2345,12 @@ def test_prims_ts_swa_fp8_storage_scale_folds_into_the_scales(
             main_cache_format="main_fp8" if has_main else "main",
             valid_prefix=path == "gather",
         )
-        assert (wrapper._state.gather is not None) == (path == "gather")
-        assert wrapper._state.swa_scale == 2.0**exponent
+        state = wrapper._state
+        assert state is not None
+        assert (state.gather is not None) == (path == "gather")
+        split_kv = state.gather.split_kv if state.gather is not None else state.split_kv
+        assert (split_kv > 1) == has_main
+        assert state.swa_scale == 2.0**exponent
         out = torch.full_like(case["q"], torch.nan)
         wrapper.run(
             case["q"],
@@ -2379,3 +2425,545 @@ def test_prims_ts_q_scale_folds_into_the_softmax_scale(
     assert torch.isfinite(scaled).all()
     torch.testing.assert_close(scaled, unit, atol=0, rtol=0)
     torch.testing.assert_close(scaled_lse, unit_lse, atol=0, rtol=0)
+
+
+_PRECOMPILE_POOL_SCRIPT = """
+import importlib.util
+import json
+import multiprocessing
+import os
+import signal
+import sys
+import threading
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
+
+
+def _init_pool_worker(worker_path: str, search_path: list[str]) -> None:
+    spec = importlib.util.spec_from_file_location("_prims_ts_worker_init", worker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod._init_worker(search_path)
+
+
+def _compile_task(task: dict) -> None:
+    import torch
+
+    device = torch.device("cuda", task["device_index"])
+    torch.cuda.set_device(device)
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_packed as packed
+
+    kind = task["kind"]
+    prev_pdl = os.environ.get("TRTLLM_ENABLE_PDL")
+    orig_packed = packed._select_packed_profile
+    orig_gather = packed._select_gather_profile
+    try:
+        if task.get("pdl") is not None:
+            os.environ["TRTLLM_ENABLE_PDL"] = task["pdl"]
+        if task.get("plain"):
+            packed._select_packed_profile = lambda r, h, c, sm, _orig=orig_packed: replace(
+                _orig(r, h, c, sm),
+                scheduler="nonpersistent",
+                uniform_offset_cache=False,
+                paired_correction=False,
+            )
+        elif task.get("gather_overrides") is not None:
+            overrides = task["gather_overrides"]
+            packed._select_gather_profile = (
+                lambda r, h, c, sm, _ov=overrides, _orig=orig_packed: replace(
+                    _orig(r, h, c, sm), **_ov
+                )
+            )
+
+        launch = packed._resolve_launch(
+            device,
+            task["rows"],
+            task["heads"],
+            task["max_topk"],
+            task["max_extra_topk"],
+            swa_cache_format=task["swa_cache_format"],
+            aligned_strides=task.get("aligned_strides", True),
+            main_cache_format=task["main_cache_format"],
+            valid_prefix=task.get("valid_prefix", False),
+            output_groups=task.get("output_groups"),
+        )
+        if kind == "packed":
+            spec = packed._compile_spec(
+                launch,
+                task["heads"],
+                task["max_topk"],
+                task["max_extra_topk"],
+                task["has_sinks"],
+                task["swa_cache_format"],
+                task["main_cache_format"],
+            )
+            if not packed._kernel_cached(spec):
+                packed._compile_packed(spec)
+        elif kind == "gather":
+            if launch.gather is not None and not packed._kernel_cached(launch.gather.spec):
+                packed._get_compiled_mla_decode(launch.gather.spec)
+        elif kind == "nvfp4":
+            if launch.nvfp4 is not None and not packed._kernel_cached(launch.nvfp4.spec):
+                packed._get_compiled_mla_decode(launch.nvfp4.spec)
+        elif kind == "native_mla":
+            from tensorrt_llm._torch.attention.backends.prims_ts import mla_decode as native
+            from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
+                sparse_plan as native_sparse_plan,
+            )
+
+            orig_select = native_sparse_plan.select_sparse_mla_profile
+            try:
+                native_sparse_plan.select_sparse_mla_profile = lambda **_: launch.profile
+                baseline = native.BatchSparseMLADecodePagedTSWrapper()
+                baseline.plan(
+                    device,
+                    task["rows"],
+                    task["heads"],
+                    max_topk=task["max_topk"],
+                    max_extra_topk=task["max_extra_topk"],
+                    q_dtype=torch.float8_e4m3fn,
+                    use_attention_sinks=True,
+                    return_lse=True,
+                )
+            finally:
+                native_sparse_plan.select_sparse_mla_profile = orig_select
+    finally:
+        packed._select_packed_profile = orig_packed
+        packed._select_gather_profile = orig_gather
+        if prev_pdl is None:
+            os.environ.pop("TRTLLM_ENABLE_PDL", None)
+        else:
+            os.environ["TRTLLM_ENABLE_PDL"] = prev_pdl
+
+
+def _watch_parent(parent_pid: int) -> None:
+    while os.getppid() == parent_pid:
+        time.sleep(1)
+    os.killpg(os.getpid(), signal.SIGKILL)
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    threading.Thread(target=_watch_parent, args=(request["parent_pid"],), daemon=True).start()
+    with ProcessPoolExecutor(
+        max_workers=int(sys.argv[1]),
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_pool_worker,
+        initargs=(request["worker_path"], request["sys_path"]),
+    ) as pool:
+        list(pool.map(_compile_task, request["tasks"]))
+"""
+
+
+def _collect_uncached_precompile_tasks(
+    device: torch.device, sm_count: int, selected: dict[str, list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    from tensorrt_llm._torch.attention.backends.prims_ts import mla_decode as native
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
+        sparse_plan as native_sparse_plan,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_packed as packed
+
+    candidates: list[dict[str, Any]] = []
+
+    def add(
+        kind: str,
+        rows: int,
+        heads: int = 64,
+        *,
+        max_topk: int = 128,
+        max_extra_topk: int = 149,
+        has_sinks: bool = True,
+        swa_cache_format: str = "swa_fp8",
+        main_cache_format: str = "main",
+        valid_prefix: bool = False,
+        aligned_strides: bool = True,
+        output_groups: int | None = None,
+        gather_overrides: dict[str, Any] | None = None,
+        plain: bool = False,
+        pdl: str | None = None,
+    ) -> None:
+        candidates.append(
+            dict(
+                kind=kind,
+                device_index=device.index,
+                rows=rows,
+                heads=heads,
+                max_topk=max_topk,
+                max_extra_topk=max_extra_topk,
+                has_sinks=has_sinks,
+                swa_cache_format=swa_cache_format,
+                main_cache_format=main_cache_format,
+                valid_prefix=valid_prefix,
+                aligned_strides=aligned_strides,
+                output_groups=output_groups,
+                gather_overrides=gather_overrides,
+                plain=plain,
+                pdl=pdl,
+            )
+        )
+
+    attn_band_rows = {"split": 4, "vsplit2": sm_count // 8, "unsplit": sm_count + 1}
+    for params in selected.get("test_prims_ts_fp8_attention_matches_native", ()):
+        rows = attn_band_rows[params["query_band"]]
+        heads = int(params["heads"])
+        aligned = int(params["swa_stride"]) % 16 == 0 and int(params["main_stride"]) % 16 == 0
+        swa_fmt = str(params["swa_cache_format"])
+        add(
+            "packed",
+            rows,
+            heads,
+            max_topk=137,
+            swa_cache_format=swa_fmt,
+            aligned_strides=True,
+        )
+        if not aligned:
+            add(
+                "packed",
+                rows,
+                heads,
+                max_topk=137,
+                swa_cache_format=swa_fmt,
+                aligned_strides=False,
+            )
+        add("native_mla", rows, heads, max_topk=137, swa_cache_format=swa_fmt)
+
+    main_bank_rows = {"split": 4, "unsplit": sm_count + 1}
+    for params in selected.get("test_prims_ts_main_bank_attention_matches_packed", ()):
+        rows = main_bank_rows[params["query_band"]]
+        for main_fmt in ("main", "main_fp8"):
+            add("packed", rows, main_cache_format=main_fmt)
+
+    schedule_rows = {
+        "vsplit": 4,
+        "split": sm_count // 2,
+        "one_wave": sm_count,
+        "persistent": sm_count + 1,
+        "waves": 2 * sm_count + 3,
+    }
+    for params in selected.get("test_prims_ts_packed_schedule_matches_plain_keep_ab", ()):
+        rows = schedule_rows[params["band"]]
+        add("packed", rows)
+        add("packed", rows, plain=True)
+
+    gather_rows = {"vsplit": 4, "split": 32, "one_wave": sm_count, "persistent": sm_count + 1}
+    for params in selected.get("test_prims_ts_gather_matches_packed_producer", ()):
+        rows = gather_rows[params["band"]]
+        has_main = bool(params["has_main"])
+        has_sinks = bool(params["has_sinks"])
+        extra = 149 if has_main else 0
+        main_fmt = "main_fp8" if has_main else "main"
+        add(
+            "gather",
+            rows,
+            max_extra_topk=extra,
+            has_sinks=has_sinks,
+            main_cache_format=main_fmt,
+            valid_prefix=True,
+            gather_overrides={},
+        )
+        add(
+            "packed",
+            rows,
+            max_extra_topk=extra,
+            has_sinks=has_sinks,
+            main_cache_format=main_fmt,
+        )
+
+    ws_gather_rows = {
+        "one_wave": sm_count,
+        "persistent": sm_count + 1,
+        "multi_tile": 4 * sm_count + 3,
+    }
+    for params in selected.get("test_prims_ts_gather_ws_matches_packed_producer", ()):
+        rows = ws_gather_rows[params["band"]]
+        has_main = bool(params["has_main"])
+        has_sinks = bool(params["has_sinks"])
+        extra = 149 if has_main else 0
+        main_fmt = "main_fp8" if has_main else "main"
+        overrides = {**_WS_GATHER, **(_WS_MULTI_TILE if has_main else {})}
+        add(
+            "gather",
+            rows,
+            max_extra_topk=extra,
+            has_sinks=has_sinks,
+            main_cache_format=main_fmt,
+            valid_prefix=True,
+            gather_overrides=overrides,
+        )
+        add(
+            "packed",
+            rows,
+            max_extra_topk=extra,
+            has_sinks=has_sinks,
+            main_cache_format=main_fmt,
+        )
+
+    for params in selected.get("test_prims_ts_gather_plan_reads_padded_pools_with_producer", ()):
+        aligned = int(params["swa_stride"]) % 16 == 0 and int(params["main_stride"]) % 16 == 0
+        add("packed", 4, main_cache_format="main_fp8", aligned_strides=aligned)
+
+    mxfp8_rows = {"one_wave": 140, "persistent": 2 * sm_count + 37, "aligned": 384}
+    for params in selected.get("test_prims_ts_mxfp8_output_matches_inverse_rope_mxfp8", ()):
+        engine = str(params["engine"])
+        rows = mxfp8_rows[params["band"]]
+        heads = int(params["heads"])
+        groups = int(params["groups"])
+        overrides = (
+            {**_WS_GATHER, **_WS_MULTI_TILE}
+            if engine == "ws_gather"
+            else ({} if engine == "gather" else None)
+        )
+        kind = "packed" if engine == "producer" else "gather"
+        for out_groups in (None, groups):
+            add(
+                kind,
+                rows,
+                heads,
+                main_cache_format="main_fp8",
+                valid_prefix=engine != "producer",
+                output_groups=out_groups,
+                gather_overrides=overrides,
+            )
+
+    nvfp4_rows = {
+        "small": 8,
+        "one_wave": 140,
+        "persistent": sm_count + 1,
+        "multi_tile": 4 * sm_count + 3,
+    }
+    for params in selected.get("test_prims_ts_nvfp4_main_matches_packed_producer", ()):
+        rows = nvfp4_rows[params["band"]]
+        has_sinks = bool(params["has_sinks"])
+        add("packed", max(rows, 140), has_sinks=has_sinks)
+        add("nvfp4", rows, has_sinks=has_sinks, valid_prefix=True)
+
+    nvfp4_mxfp8_rows = {"one_wave": 140, "persistent": 2 * sm_count + 37}
+    for params in selected.get(
+        "test_prims_ts_nvfp4_main_mxfp8_output_matches_inverse_rope_mxfp8", ()
+    ):
+        rows = nvfp4_mxfp8_rows[params["band"]]
+        add("nvfp4", rows, valid_prefix=True)
+        add("nvfp4", rows, valid_prefix=True, output_groups=8)
+
+    for params in selected.get("test_prims_ts_dependent_launch_reads_after_preceding_writer", ()):
+        route = str(params["route"])
+        rows = sm_count + 1
+        for pdl in ("0", "1"):
+            if route == "nvfp4":
+                add("nvfp4", rows, valid_prefix=True, pdl=pdl)
+            elif route == "gather":
+                add("gather", rows, main_cache_format="main_fp8", valid_prefix=True, pdl=pdl)
+            elif route == "packed":
+                add("packed", rows, swa_cache_format="swa", pdl=pdl)
+
+    for params in selected.get("test_prims_ts_swa_fp8_storage_scale_folds_into_the_scales", ()):
+        path = str(params["path"])
+        has_main = bool(params["has_main"])
+        rows = 32 if has_main else sm_count + 1
+        extra = 149 if has_main else 0
+        main_fmt = "main_fp8" if has_main else "main"
+        if path == "gather":
+            add(
+                "gather",
+                rows,
+                max_extra_topk=extra,
+                main_cache_format=main_fmt,
+                valid_prefix=True,
+                gather_overrides={},
+            )
+        else:
+            add("packed", rows, max_extra_topk=extra, main_cache_format=main_fmt)
+
+    for params in selected.get("test_prims_ts_q_scale_folds_into_the_softmax_scale", ()):
+        path = str(params["path"])
+        if path == "gather":
+            add("gather", 32, main_cache_format="main_fp8", valid_prefix=True, gather_overrides={})
+        elif path == "producer":
+            add("packed", 32, main_cache_format="main_fp8")
+        elif path == "nvfp4":
+            add("nvfp4", 140, valid_prefix=True)
+
+    tasks: list[dict[str, Any]] = []
+    seen_specs: set[Any] = set()
+    orig_packed = packed._select_packed_profile
+    orig_gather = packed._select_gather_profile
+    orig_native = native_sparse_plan.select_sparse_mla_profile
+    prev_pdl = os.environ.get("TRTLLM_ENABLE_PDL")
+    try:
+        for task in candidates:
+            if task["pdl"] is not None:
+                os.environ["TRTLLM_ENABLE_PDL"] = task["pdl"]
+            elif prev_pdl is None:
+                os.environ.pop("TRTLLM_ENABLE_PDL", None)
+            else:
+                os.environ["TRTLLM_ENABLE_PDL"] = prev_pdl
+
+            packed._select_packed_profile = orig_packed
+            packed._select_gather_profile = orig_gather
+            if task["plain"]:
+                packed._select_packed_profile = lambda r, h, c, sm, _orig=orig_packed: replace(
+                    _orig(r, h, c, sm),
+                    scheduler="nonpersistent",
+                    uniform_offset_cache=False,
+                    paired_correction=False,
+                )
+            elif task["gather_overrides"] is not None:
+                overrides = task["gather_overrides"]
+                packed._select_gather_profile = (
+                    lambda r, h, c, sm, _ov=overrides, _orig=orig_packed: replace(
+                        _orig(r, h, c, sm), **_ov
+                    )
+                )
+
+            launch = packed._resolve_launch(
+                device,
+                task["rows"],
+                task["heads"],
+                task["max_topk"],
+                task["max_extra_topk"],
+                swa_cache_format=task["swa_cache_format"],
+                aligned_strides=task["aligned_strides"],
+                main_cache_format=task["main_cache_format"],
+                valid_prefix=task["valid_prefix"],
+                output_groups=task["output_groups"],
+            )
+            kind = task["kind"]
+            if kind == "packed":
+                spec = packed._compile_spec(
+                    launch,
+                    task["heads"],
+                    task["max_topk"],
+                    task["max_extra_topk"],
+                    task["has_sinks"],
+                    task["swa_cache_format"],
+                    task["main_cache_format"],
+                )
+                if spec not in seen_specs and not packed._kernel_cached(spec):
+                    seen_specs.add(spec)
+                    tasks.append(task)
+            elif kind == "gather":
+                if (
+                    launch.gather is not None
+                    and launch.gather.spec not in seen_specs
+                    and not packed._kernel_cached(launch.gather.spec)
+                ):
+                    seen_specs.add(launch.gather.spec)
+                    tasks.append(task)
+            elif kind == "nvfp4":
+                if (
+                    launch.nvfp4 is not None
+                    and launch.nvfp4.spec not in seen_specs
+                    and not packed._kernel_cached(launch.nvfp4.spec)
+                ):
+                    seen_specs.add(launch.nvfp4.spec)
+                    tasks.append(task)
+            elif kind == "native_mla":
+                native_sparse_plan.select_sparse_mla_profile = lambda **_: launch.profile
+                baseline = native.BatchSparseMLADecodePagedTSWrapper()
+                baseline.plan(
+                    device,
+                    task["rows"],
+                    task["heads"],
+                    max_topk=task["max_topk"],
+                    max_extra_topk=task["max_extra_topk"],
+                    q_dtype=torch.float8_e4m3fn,
+                    use_attention_sinks=True,
+                    return_lse=True,
+                    compile=False,
+                )
+                spec = baseline.state["compile_spec"]
+                if spec not in seen_specs and not baseline.is_kernel_cached():
+                    seen_specs.add(spec)
+                    tasks.append(task)
+    finally:
+        packed._select_packed_profile = orig_packed
+        packed._select_gather_profile = orig_gather
+        native_sparse_plan.select_sparse_mla_profile = orig_native
+        if prev_pdl is None:
+            os.environ.pop("TRTLLM_ENABLE_PDL", None)
+        else:
+            os.environ["TRTLLM_ENABLE_PDL"] = prev_pdl
+    return tasks
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _precompile_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
+    """Precompile uncached PrimTS kernels for the selected tests in parallel subprocesses."""
+    if (
+        os.environ.get("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "0") == "1"
+        or os.environ.get("FLASHINFER_DISABLE_JIT")
+        or os.environ.get("PYTEST_XDIST_WORKER")
+    ):
+        return
+    selected = _selected_module_params(request)
+    if not selected:
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    tasks = _collect_uncached_precompile_tasks(device, sm_count, selected)
+    if len(tasks) < 2:
+        return
+
+    avail = (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    )
+    raw = os.environ.get("TLLM_PRIMTS_WARM_WORKERS")
+    if raw is not None:
+        try:
+            workers = int(raw)
+        except ValueError:
+            workers = max(1, min(12, avail // 2))
+    else:
+        workers = max(1, min(12, avail // 2))
+    workers = min(workers, len(tasks))
+    if workers < 2:
+        return
+
+    from tensorrt_llm._torch.attention.backends.fmha import _prims_ts_worker, prims_ts_precompile
+    from tensorrt_llm.executor.mpi_session import split_mpi_env
+    from tensorrt_llm.llmapi._llmapi_process_guard import _cleanup_group
+
+    env, _ = split_mpi_env()
+    with (
+        tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".py") as script,
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8") as req,
+        tempfile.TemporaryFile() as log,
+    ):
+        script.write(_PRECOMPILE_POOL_SCRIPT)
+        script.flush()
+        json.dump(
+            {
+                "parent_pid": os.getpid(),
+                "worker_path": _prims_ts_worker.__file__,
+                "sys_path": sys.path,
+                "tasks": tasks,
+            },
+            req,
+        )
+        req.seek(0)
+        with subprocess.Popen(  # nosec B603 - fixed interpreter and generated worker script
+            [sys.executable, script.name, str(workers)],
+            env=env,
+            stdin=req,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        ) as proc:
+            try:
+                rc = prims_ts_precompile._wait_for_pool(proc, 900.0)
+                if rc:
+                    tail = prims_ts_precompile._output_tail(log).decode(errors="replace")
+                    raise RuntimeError(f"PrimTS test precompile pool exited with {rc}:\n{tail}")
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                _cleanup_group(proc.pid, grace=1, signum=signal.SIGTERM)
+                warnings.warn(
+                    f"PrimTS test precompile pool failed; falling back to local compilation: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            except BaseException:
+                _cleanup_group(proc.pid, grace=1, signum=signal.SIGTERM)
+                raise

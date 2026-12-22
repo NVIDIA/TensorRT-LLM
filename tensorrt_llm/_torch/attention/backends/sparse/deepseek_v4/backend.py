@@ -379,13 +379,13 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             attention_input_type == AttentionInputType.generation_only
             and has_fp8_kv_cache
             and forward_args.fmha_scheduler_counter is not None
-            and forward_args.mla_bmm1_scale is not None
-            and forward_args.mla_bmm2_scale is not None
+            and forward_args.bmm1_scale is not None
+            and forward_args.bmm2_scale is not None
         ):
             sched_kwargs = dict(
                 fmha_tile_counter=forward_args.fmha_scheduler_counter,
-                bmm1_scale=forward_args.mla_bmm1_scale,
-                bmm2_scale=forward_args.mla_bmm2_scale,
+                bmm1_scale=forward_args.bmm1_scale,
+                bmm2_scale=forward_args.bmm2_scale,
                 # Mirrors attentionOp.cpp: quant_scale_o is the attention-output
                 # quant scale, and both dequant scales are the KV cache scale.
                 # The Triton kernel always dereferences quant_scale_o, so an absent

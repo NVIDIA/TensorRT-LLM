@@ -39,6 +39,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -234,10 +235,13 @@ void trimRetainedPageIndices(std::vector<PageIndexPair>& pageIndices)
 void sortFallenPagesByPriority(
     TypedVec<LifeCycleId, std::deque<SharedPtr<Page>, PoolAllocator<SharedPtr<Page>>>>& fallenPages)
 {
+    auto const byPriority = [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); };
     for (auto& pages : fallenPages)
     {
-        std::stable_sort(pages.begin(), pages.end(),
-            [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); });
+        if (!std::is_sorted(pages.begin(), pages.end(), byPriority))
+        {
+            std::stable_sort(pages.begin(), pages.end(), byPriority);
+        }
     }
 }
 
@@ -302,6 +306,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
     : mEnableStats(enableStats)
+    , mUsesDefaultConcatCodec(coldPageCodec == nullptr)
     , mLifeCycles(lifeCycles)
     , mEventSink(std::move(eventSink))
     , mColdTierOffloadMinPriority(coldTierOffloadMinPriority)
@@ -354,7 +359,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     // Build one CacheLevelManager per tier.
     TLLM_CHECK_DEBUG(!config.cacheTiers.empty());
-    bool const needsPageStaging = config.cacheTiers.size() > CacheLevel{1}
+    bool const hasExternalTier = config.cacheTiers.size() > CacheLevel{1}
         && std::any_of(config.cacheTiers.begin() + 1, config.cacheTiers.end(),
             [](CacheTierConfig const& tierConfig) { return !isGpuAccessibleMemory(cacheTierOf(tierConfig)); });
     TLLM_CHECK_DEBUG_WITH_INFO(
@@ -548,12 +553,25 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         mPageIndexLocations[lifeCycle] = pageIndexLocation;
     }
 
+    size_t requestedPageStagingBytes = 0;
+    int remoteIoThreads = 0;
+    for (auto const& tier : config.cacheTiers)
+    {
+        if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&tier))
+        {
+            requestedPageStagingBytes = std::max(requestedPageStagingBytes, remote->stagingBufferBytes);
+            remoteIoThreads = std::max(remoteIoThreads, remote->numIoThreads);
+        }
+    }
+
     size_t pageStagingBytes = 0;
-    if (needsPageStaging)
+    if (hasExternalTier)
     {
         TLLM_CHECK_WITH_INFO(maxColdPageBytes <= std::numeric_limits<size_t>::max() / kPageStagingDepth,
             "Cold-page staging size overflow");
-        pageStagingBytes = std::max(kDefaultPageStagingBytes, kPageStagingDepth * maxColdPageBytes);
+        size_t const baseStagingBytes
+            = requestedPageStagingBytes > 0 ? requestedPageStagingBytes : kDefaultPageStagingBytes;
+        pageStagingBytes = std::max(baseStagingBytes, kPageStagingDepth * maxColdPageBytes);
     }
 
     for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
@@ -676,7 +694,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         TLLM_CHECK_DEBUG(numPoolGroups(level) == poolGroupMapping(level).numPoolGroups());
     }
 
-    if (needsPageStaging)
+    // Only a single mapped client can handle every remote migration directly.
+    bool const directRemote
+        = mUsesDefaultConcatCodec && mRemoteClients->size() == 1 && mRemoteClients->front()->isMapped();
+    if (pageStagingBytes > 0 && !directRemote)
     {
         mPageStagingManager
             = std::make_unique<StagingBufferManager>(pageStagingBytes, StagingBufferMemory::kPinnedHost);
@@ -684,12 +705,24 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     mCopyEngine = std::make_unique<CopyEngine>(mPageStagingManager.get());
 
-    // A remote level moves its pages between the page staging buffer and remote memory, so the staging buffer is
-    // registered with each client once, for the life of this manager.
-    for (auto const& client : mRemoteClients)
+    if (mPageStagingManager != nullptr)
     {
-        TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
-        client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        for (auto const& client : *mRemoteClients)
+        {
+            client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        }
+    }
+    if (remoteIoThreads > 0 && !RemoteIoPool::completionFlagsAvailable())
+    {
+        TLLM_LOG_WARNING(
+            "[kvCacheManagerV2] Cannot pin completion flags for remote NIXL tiers. "
+            "Using synchronous remote I/O for this manager.");
+    }
+    else if (remoteIoThreads > 0)
+    {
+        mRemoteIoPool = std::make_unique<RemoteIoPool>(remoteIoThreads);
+        TLLM_LOG_INFO("[kvCacheManagerV2] async remote NIXL I/O pool enabled: num_io_threads=%d staging_bytes=%zu",
+            remoteIoThreads, pageStagingBytes);
     }
     mLastLiveLevel = numCacheLevels() - 1;
 
@@ -698,10 +731,12 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         mNumRetainedCopies[level].resize(numPoolGroups(level), 0);
     }
-    // The options are per disk tier: a tier that does not set them gets neither retained copies nor write-through.
+    // The options are per cold (disk or remote) tier: a tier that does not set them gets neither retained copies nor
+    // write-through.
     mKeepCopyAfterRestoreAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mProtectedCopyFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 1.0F);
     mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
+    bool hasDiskWriteThrough = false;
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
     {
         if (auto const* disk = std::get_if<DiskCacheTierConfig>(&config.cacheTiers[level]))
@@ -719,26 +754,58 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                     static_cast<int>(level.value()));
             }
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
-            mDiskWriteThrough = mDiskWriteThrough || mWriteThroughAt[level];
+            hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
+            mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
             configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
         }
+        else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&config.cacheTiers[level]))
+        {
+            mKeepCopyAfterRestoreAt[level] = remote->keepCopyAfterRestore;
+            mProtectedCopyFractionAt[level] = remote->protectedCopyFraction;
+            bool const hostAbove
+                = level.value() >= 1 && cacheTier(CacheLevel{level.value() - 1}) == CacheTier::HOST_MEM;
+            if (remote->writeThrough && !hostAbove)
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] remote tier %d: write_through needs a host tier right above it; disabled",
+                    static_cast<int>(level.value()));
+            }
+            bool const canWriteThrough = remote->writeThrough && hostAbove && mRemoteIoPool != nullptr
+                && remote->transfer.transport == RemoteTransport::kNixl;
+            if (remote->writeThrough && hostAbove && !canWriteThrough)
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] remote tier %d: write_through requires NIXL async I/O (num_io_threads > 0); "
+                    "disabled",
+                    static_cast<int>(level.value()));
+            }
+            mWriteThroughAt[level] = canWriteThrough;
+            mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
+        }
     }
-    if (mDiskWriteThrough && !asyncDiskIoEnabled())
+    if (hasDiskWriteThrough && !asyncDiskIoEnabled())
     {
         // Write-through copies are background writes; without the I/O pool they would run on the stream's host
         // function, ahead of restores.
         TLLM_LOG_WARNING("[kvCacheManagerV2] disk write_through needs async disk I/O (num_io_threads > 0); disabled");
-        mDiskWriteThrough = false;
-        mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
+        for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+        {
+            if (cacheTier(level) == CacheTier::DISK)
+            {
+                mWriteThroughAt[level] = false;
+            }
+        }
+        mColdWriteThrough = std::any_of(mWriteThroughAt.begin(), mWriteThroughAt.end(), [](bool v) { return v; });
     }
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
     {
         if (mKeepCopyAfterRestoreAt[level] || mWriteThroughAt[level])
         {
+            char const* const tierName = cacheTier(level) == CacheTier::REMOTE ? "remote" : "disk";
             TLLM_LOG_INFO(
-                "[kvCacheManagerV2] disk tier %d: keep_copy_after_restore=%d write_through=%d "
+                "[kvCacheManagerV2] %s tier %d: keep_copy_after_restore=%d write_through=%d "
                 "protected_copy_fraction=%g",
-                static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
+                tierName, static_cast<int>(level.value()), static_cast<int>(mKeepCopyAfterRestoreAt[level]),
                 static_cast<int>(mWriteThroughAt[level]), static_cast<double>(mProtectedCopyFractionAt[level]));
         }
     }
@@ -752,7 +819,7 @@ SharedPtr<RemoteMemClient> StorageManager::remoteClientFor(CacheTierConfig const
         return nullptr;
     }
     RemoteMemOptions options{remote->path, remote->waitTimeoutMs, remote->expectedDonors};
-    for (auto const& client : mRemoteClients)
+    for (auto const& client : *mRemoteClients)
     {
         if (client->directory() != remote->path)
         {
@@ -764,7 +831,7 @@ SharedPtr<RemoteMemClient> StorageManager::remoteClientFor(CacheTierConfig const
             remote->path.c_str());
         return client;
     }
-    return mRemoteClients.emplace_back(makeRemoteMemClient(std::move(options), remote->transfer));
+    return mRemoteClients->emplace_back(makeRemoteMemClient(std::move(options), remote->transfer));
 }
 
 RemoteCacheLevelStorage* StorageManager::remoteLevel(CacheLevel level) const
@@ -776,19 +843,20 @@ RemoteCacheLevelStorage* StorageManager::remoteLevel(CacheLevel level) const
 bool StorageManager::anyRemoteLevelFailed() const noexcept
 {
     return std::any_of(
-        mRemoteClients.begin(), mRemoteClients.end(), [](auto const& client) { return client->failed(); });
+        mRemoteClients->begin(), mRemoteClients->end(), [](auto const& client) { return client->failed(); });
 }
 
 size_t StorageManager::numFailedRemoteClients() const noexcept
 {
     return static_cast<size_t>(std::count_if(
-        mRemoteClients.begin(), mRemoteClients.end(), [](auto const& client) { return client->failed(); }));
+        mRemoteClients->begin(), mRemoteClients->end(), [](auto const& client) { return client->failed(); }));
 }
 
 bool StorageManager::remoteLevelFailed(CacheLevel level) const
 {
     // One flag per client while none has failed: this runs whenever a page is scheduled for eviction.
-    if (std::none_of(mRemoteClients.begin(), mRemoteClients.end(), [](auto const& client) { return client->failed(); }))
+    if (std::none_of(
+            mRemoteClients->begin(), mRemoteClients->end(), [](auto const& client) { return client->failed(); }))
     {
         return false;
     }
@@ -816,7 +884,7 @@ std::vector<SharedPtr<Page>> StorageManager::queuedPages(CacheLevel level, PageS
 
 void StorageManager::dropPagesOfFailedRemoteLevels()
 {
-    if (!mUnquiescedRemoteTransfers.empty())
+    if (mRemoteIoPool != nullptr || !mUnquiescedRemoteTransfers->empty())
     {
         reapQuiescedRemoteTransfers();
     }
@@ -826,6 +894,8 @@ void StorageManager::dropPagesOfFailedRemoteLevels()
         {
             continue;
         }
+        // Retained copies (from keepCopyAfterRestore or writeThrough) belong to pages living above this level.
+        releaseAllRetainedCopies(level);
         auto const dropped = queuedPages(level, PageStatus::DROPPABLE);
         for (auto const& page : dropped)
         {
@@ -860,6 +930,57 @@ StorageManager::~StorageManager()
     KVCM2_POISON_ON_EXCEPT([this]() { destroy(); });
     if (Poison::poisoned())
     {
+        bool unsafeToFreeRemote = mLeakPageStaging;
+        if (mRemoteIoPool != nullptr)
+        {
+            if (!mRemoteIoPool->tryDrainAndStop(mPoisonTeardownTimeout))
+            {
+                unsafeToFreeRemote = true;
+                static_cast<void>(mRemoteIoPool.release());
+            }
+            else
+            {
+                reapCompletedAsyncRemoteStaging();
+                mRemoteIoPool.reset();
+            }
+        }
+        unsafeToFreeRemote = unsafeToFreeRemote || mLeakPageStaging;
+        if (!unsafeToFreeRemote && mUnquiescedRemoteTransfers != nullptr && !mUnquiescedRemoteTransfers->empty())
+        {
+            reapQuiescedRemoteTransfers();
+            if (!mUnquiescedRemoteTransfers->empty())
+            {
+                unsafeToFreeRemote = true;
+            }
+        }
+        if (unsafeToFreeRemote)
+        {
+            // Lock-free abandon: safe even if a stuck worker holds RemoteMemClient::mMutex inside submit().
+            if (mRemoteClients != nullptr)
+            {
+                for (auto const& client : *mRemoteClients)
+                {
+                    client->abandon();
+                }
+            }
+            if (mUnquiescedRemoteTransfers != nullptr)
+            {
+                for (auto const& transfer : *mUnquiescedRemoteTransfers)
+                {
+                    if (transfer.client != nullptr)
+                    {
+                        transfer.client->abandon();
+                    }
+                }
+            }
+            // Release pre-owned containers without allocating: unquiesced RDMA or stuck workers may still reference
+            // these attempts, staging leases, clients/mutexes/donors/claims, and pinned StaticHostMem.
+            static_cast<void>(mUnquiescedRemoteTransfers.release());
+            static_cast<void>(mRemoteClients.release());
+            static_cast<void>(mPageStagingManager.release());
+            // cuMemFree can wait for a stream blocked on the abandoned worker's completion flag.
+            static_cast<void>(mIndexStagingManager.release());
+        }
         // destroy() was skipped or abandoned: a consumer may still read drained ring slots and ring copies may still
         // be queued, so the ring and what they use are leaked with the rest of the teardown.
         _leakHostDropResources();
@@ -868,36 +989,66 @@ StorageManager::~StorageManager()
 
 void StorageManager::destroy()
 {
+    if (mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->drainAndStop();
+        reapCompletedAsyncRemoteStaging();
+        mRemoteIoPool.reset();
+    }
     // A transfer that missed its deadline gets one more transfer timeout to quiesce. One that still has not may yet
     // access its staging lease, its chunks and its client's registrations: all of them are leaked rather than reused.
-    bool leakStaging = false;
-    for (auto& transfer : mUnquiescedRemoteTransfers)
+    // Concurrent transfers share the same grace period, even when we check them sequentially.
+    auto const drainStart = std::chrono::steady_clock::now();
+    for (auto& transfer : *mUnquiescedRemoteTransfers)
     {
-        auto const deadline = remoteDeadlineAfter(transfer.client->transferConfig().timeoutMs);
-        while (!transfer.attempt->quiesced() && std::chrono::steady_clock::now() < deadline)
+        auto const deadline = remoteDeadlineAfter(transfer.client->transferConfig().timeoutMs, drainStart);
+        while (!queryQuiescedSafe(*transfer.attempt) && std::chrono::steady_clock::now() < deadline)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        if (!transfer.attempt->quiesced())
+        if (!queryQuiescedSafe(*transfer.attempt))
         {
-            TLLM_LOG_ERROR(
-                "KVCM2 remote level %s: a transfer never quiesced; its staging, claims and transport are leaked",
-                transfer.client->directory().c_str());
             transfer.client->abandon();
             static_cast<void>(transfer.attempt.release());
             static_cast<void>(transfer.staging.release());
-            leakStaging = true;
+            if (transfer.asyncStaging != nullptr)
+            {
+                static_cast<void>(transfer.asyncStaging->staging.release());
+            }
+            mLeakPageStaging = true;
+            try
+            {
+                TLLM_LOG_ERROR(
+                    "KVCM2 remote level %s: a transfer never quiesced; its staging, claims and transport are leaked",
+                    transfer.client->directory().c_str());
+            }
+            catch (...)
+            {
+            }
+        }
+        else if (transfer.asyncStaging != nullptr
+            && transfer.asyncStaging->activeOwners.fetch_sub(1, std::memory_order_acq_rel) == 1
+            && transfer.asyncStaging->staging != nullptr)
+        {
+            if (transfer.asyncStaging->hasFinishEvent)
+            {
+                transfer.asyncStaging->staging->setCompletionEvent(std::move(transfer.asyncStaging->finishEvent));
+            }
+            transfer.asyncStaging->staging.reset();
         }
     }
-    mUnquiescedRemoteTransfers.clear();
+    mUnquiescedRemoteTransfers->clear();
     // Before the levels go: the last level holding a client destroys it, and the staging must be deregistered first,
     // after every stream-ordered transfer that uses it has finished.
-    for (auto const& client : mRemoteClients)
+    for (auto const& client : *mRemoteClients)
     {
         client->drain();
-        client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        if (mPageStagingManager != nullptr)
+        {
+            client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        }
     }
-    mRemoteClients.clear();
+    mRemoteClients->clear();
     releaseAllRetainedCopies(/*level=*/std::nullopt);
     _releaseHostDropResources();
     for (auto& lvl : mLevels)
@@ -910,26 +1061,232 @@ void StorageManager::destroy()
 
     mIndexStagingManager.reset();
     mCopyEngine.reset();
-    if (leakStaging)
+    if (mLeakPageStaging)
     {
         static_cast<void>(mPageStagingManager.release());
     }
     mPageStagingManager.reset();
 }
 
+void StorageManager::reapCompletedAsyncRemoteStaging() noexcept
+{
+    if (mRemoteIoPool == nullptr)
+    {
+        return;
+    }
+    auto handles = mRemoteIoPool->takeReapableStaging();
+    for (auto& handle : handles)
+    {
+        if (handle != nullptr && handle->staging != nullptr)
+        {
+            if (handle->hasFinishEvent)
+            {
+                handle->staging->setCompletionEvent(std::move(handle->finishEvent));
+            }
+            handle->staging.reset();
+        }
+    }
+    // Splice preallocated list nodes directly without allocating so unquiesced transfers and their staging leases can
+    // never be dropped on OOM.
+    auto unquiesced = mRemoteIoPool->takeUnquiescedTransfers();
+    mUnquiescedRemoteTransfers->splice(mUnquiescedRemoteTransfers->end(), unquiesced);
+    if (size_t const skipped = mRemoteIoPool->takeQuarantinedSkipCount(); skipped > 0)
+    {
+        try
+        {
+            TLLM_LOG_WARNING(
+                "KVCM2 remote level: skipped %zu asynchronous transfer(s) on quarantined staging buffer(s)", skipped);
+        }
+        catch (...)
+        {
+        }
+    }
+    for (auto const& client : *mRemoteClients)
+    {
+        client->logPendingFailure();
+    }
+}
+
 size_t StorageManager::reapQuiescedRemoteTransfers() noexcept
 {
-    auto const quiesced = [](UnquiescedRemoteTransfer& transfer) { return transfer.attempt->quiesced(); };
-    mUnquiescedRemoteTransfers.erase(
-        std::remove_if(mUnquiescedRemoteTransfers.begin(), mUnquiescedRemoteTransfers.end(), quiesced),
-        mUnquiescedRemoteTransfers.end());
-    return mUnquiescedRemoteTransfers.size();
+    reapCompletedAsyncRemoteStaging();
+    auto const quiesced = [](UnquiescedRemoteTransfer& transfer) noexcept
+    {
+        if (!queryQuiescedSafe(*transfer.attempt))
+        {
+            return false;
+        }
+        if (transfer.asyncStaging != nullptr)
+        {
+            if (transfer.asyncStaging->activeOwners.fetch_sub(1, std::memory_order_acq_rel) == 1
+                && transfer.asyncStaging->staging != nullptr)
+            {
+                if (transfer.asyncStaging->hasFinishEvent)
+                {
+                    transfer.asyncStaging->staging->setCompletionEvent(std::move(transfer.asyncStaging->finishEvent));
+                }
+                transfer.asyncStaging->staging.reset();
+            }
+        }
+        return true;
+    };
+    mUnquiescedRemoteTransfers->remove_if(quiesced);
+    return mUnquiescedRemoteTransfers->size();
+}
+
+size_t StorageManager::asyncRemoteBatchCap(size_t pageBytes) const noexcept
+{
+    if (mPageStagingManager == nullptr || mRemoteIoPool == nullptr || pageBytes == 0)
+    {
+        return std::numeric_limits<size_t>::max();
+    }
+    size_t const slices = std::clamp<size_t>(static_cast<size_t>(mRemoteIoPool->numWorkers()) * 2u, 2u, 8u);
+    size_t const sliceBytes = (mPageStagingManager->totalSize() / slices / pageBytes) * pageBytes;
+    return std::max(pageBytes, sliceBytes);
+}
+
+size_t StorageManager::backgroundRemoteWriteBudget() const noexcept
+{
+    if (mRemoteIoPool == nullptr || mPageStagingManager == nullptr)
+    {
+        return 0;
+    }
+    // Reserve at least half of the staging buffer as headroom for restores (reads) and required writes so
+    // best-effort background write-through never exhausts staging or stalls the caller thread.
+    size_t const stagingBytes = mPageStagingManager->totalSize();
+    size_t const maxBackgroundBytes = stagingBytes / 2;
+    size_t const queued = mRemoteIoPool->backgroundWriteBytes();
+    if (queued >= maxBackgroundBytes)
+    {
+        return 0;
+    }
+    size_t const freeBytes = mPageStagingManager->freeBytes();
+    size_t const reserveBytes = stagingBytes - maxBackgroundBytes;
+    if (freeBytes <= reserveBytes)
+    {
+        return 0;
+    }
+    return std::min(maxBackgroundBytes - queued, freeBytes - reserveBytes);
+}
+
+std::unique_ptr<StagingBuffer> StorageManager::acquireAsyncRemoteStaging(size_t minBytes, size_t maxBytes,
+    size_t sizeGranularity, size_t alignment, CUstream stream, RemoteMemClient const* srcClient,
+    RemoteMemClient const* dstClient)
+{
+    while (true)
+    {
+        reapQuiescedRemoteTransfers();
+        if (auto staging = mPageStagingManager->tryAcquire(
+                minBytes, maxBytes, sizeGranularity, alignment, std::optional<CUstream>{stream}))
+        {
+            return staging;
+        }
+        if (srcClient != nullptr)
+        {
+            srcClient->checkUsable();
+        }
+        if (dstClient != nullptr)
+        {
+            dstClient->checkUsable();
+        }
+        if (mRemoteIoPool != nullptr)
+        {
+            mRemoteIoPool->promoteAllBackground();
+            if (mRemoteIoPool->waitForReapableOrIdle())
+            {
+                continue;
+            }
+        }
+        // Nothing is in flight in the async pool; fall back to StagingBuffer constructor for standard diagnostics.
+        return std::make_unique<StagingBuffer>(
+            *mPageStagingManager, minBytes, maxBytes, sizeGranularity, alignment, std::optional<CUstream>{stream});
+    }
+}
+
+void StorageManager::setBackgroundRemoteWriteDelayForTesting(std::chrono::nanoseconds delay)
+{
+    if (mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->setBackgroundWriteDelayForTesting(delay);
+    }
+}
+
+void StorageManager::injectRemoteWriteFailuresForTesting(size_t count) noexcept
+{
+    if (mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->injectWriteFailuresForTesting(count);
+    }
+}
+
+void StorageManager::injectRemoteAdmissionFailuresForTesting(size_t count, size_t skip) noexcept
+{
+    if (mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->injectAdmissionFailuresForTesting(count, skip);
+    }
+}
+
+void StorageManager::injectRemoteWaitFailuresForTesting(size_t count, size_t skip) noexcept
+{
+    if (mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->injectWaitFailuresForTesting(count, skip);
+    }
+}
+
+void StorageManager::injectRetainedCopyInsertFailureForTesting(
+    RetainedCopyInsertFaultStage stage, size_t count, size_t skip) noexcept
+{
+    mRetainedCopyFaultStage = stage;
+    mRetainedCopyFaultSkips = skip;
+    mRetainedCopyFaultCount = count;
+}
+
+bool StorageManager::consumeInjectedRetainedCopyInsertFailure(RetainedCopyInsertFaultStage stage) noexcept
+{
+    if (mRetainedCopyFaultStage != stage || mRetainedCopyFaultCount == 0)
+    {
+        return false;
+    }
+    if (mRetainedCopyFaultSkips > 0)
+    {
+        --mRetainedCopyFaultSkips;
+        return false;
+    }
+    --mRetainedCopyFaultCount;
+    return true;
+}
+
+void StorageManager::setPoisonTeardownTimeoutForTesting(std::chrono::milliseconds timeout) noexcept
+{
+    mPoisonTeardownTimeout = timeout;
+}
+
+void StorageManager::waitRemoteIoIdle()
+{
+    if (mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->waitIdle();
+        reapQuiescedRemoteTransfers();
+    }
 }
 
 void StorageManager::runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios,
     size_t bytes, CUstream stream, std::unique_ptr<StagingBuffer>& staging)
 {
+    // Preallocate the unquiesced tracking list node BEFORE submit() so an OOM or exception after submit() can never
+    // drop the attempt or release its live staging lease.
+    std::list<UnquiescedRemoteTransfer> syncUnquiescedNode;
+    if (!client.streamOrdered())
+    {
+        syncUnquiescedNode.emplace_back();
+    }
     auto attempt = client.submit(write, ios, bytes, stream);
+    if (attempt == nullptr)
+    {
+        client.fail("KVCM2 remote level: backend returned null transfer attempt");
+    }
     if (client.streamOrdered())
     {
         // Concluded at once; the staging lease, retired on the stream, is reused only after the copies have run.
@@ -940,17 +1297,70 @@ void StorageManager::runRemoteTransfer(RemoteMemClient& client, bool write, std:
         }
         return;
     }
+    bool provenQuiesced = false;
+    auto quarantineIfUnquiesced = FuncGuard(
+        [&]() noexcept
+        {
+            if (!provenQuiesced && attempt != nullptr)
+            {
+                *syncUnquiescedNode.begin()
+                    = UnquiescedRemoteTransfer{std::move(attempt), std::move(staging), nullptr, &client};
+                mUnquiescedRemoteTransfers->splice(mUnquiescedRemoteTransfers->end(), syncUnquiescedNode);
+            }
+        });
     int64_t const timeoutMs = client.transferConfig().timeoutMs;
-    auto const outcome = attempt->wait(timeoutMs);
-    if (!attempt->quiesced())
+    auto const failTimeout = [&]()
     {
-        mUnquiescedRemoteTransfers.push_back({std::move(attempt), std::move(staging), &client});
+        // Format on the stack so OOM cannot throw before client.fail() records mFailed = true.
+        char msgBuf[256];
+        int const n = std::snprintf(msgBuf, sizeof(msgBuf),
+            "KVCM2 remote level: a %s of %zu page(s) x %zu B timed out after %lld ms", write ? "WRITE" : "READ",
+            ios.size(), bytes, static_cast<long long>(timeoutMs));
+        if (n > 0)
+        {
+            size_t const len = std::min(static_cast<size_t>(n), sizeof(msgBuf) - 1);
+            client.fail(std::string_view(msgBuf, len));
+        }
+        client.fail("KVCM2 remote level: remote transfer timed out");
+    };
+    std::optional<RemoteTransferOutcome> outcome;
+    try
+    {
+        outcome = attempt->wait(timeoutMs);
+        provenQuiesced = queryQuiescedSafe(*attempt);
     }
+    catch (std::exception const& e)
+    {
+        provenQuiesced = queryQuiescedSafe(*attempt);
+        // Run explicitly rather than relying on ~FuncGuard, which skips cleanup when KVCM2 is poisoned.
+        quarantineIfUnquiesced.run();
+        client.fail(e.what());
+    }
+    catch (...)
+    {
+        provenQuiesced = queryQuiescedSafe(*attempt);
+        quarantineIfUnquiesced.run();
+        client.fail("KVCM2 remote level: unexpected error waiting for remote transfer");
+    }
+    if (!provenQuiesced)
+    {
+        // Splice before throwing so mUnquiescedRemoteTransfers owns attempt + staging immediately, and reject even
+        // outcome->ok() when !quiesced so callers never dereference the moved-from staging unique_ptr.
+        quarantineIfUnquiesced.run();
+        if (!outcome.has_value())
+        {
+            failTimeout();
+        }
+        if (!outcome->ok())
+        {
+            client.fail(outcome->fault);
+        }
+        client.fail("KVCM2 remote level: transfer did not quiesce after returning");
+    }
+    quarantineIfUnquiesced.cancel();
     if (!outcome.has_value())
     {
-        client.fail("KVCM2 remote level: a " + std::string(write ? "WRITE" : "READ") + " of "
-            + std::to_string(ios.size()) + " page(s) x " + std::to_string(bytes) + " B timed out after "
-            + std::to_string(timeoutMs) + " ms");
+        failTimeout();
     }
     if (!outcome->ok())
     {
@@ -1714,7 +2124,7 @@ bool StorageManager::decodeColdPages(
 }
 
 void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-    PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
+    PageIndexPair const* pageIndices, size_t numPages, CUstream stream, bool requireRemoteWriteConfirm)
 {
     TLLM_CHECK_DEBUG(pageIndices != nullptr && numPages > 0);
     PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
@@ -1728,7 +2138,8 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
     {
         if (!srcIsHot && (remoteLevel(srcLevel) != nullptr || remoteLevel(dstLevel) != nullptr))
         {
-            submitRemoteColdMigration(dstLevel, srcLevel, dstPgIdx, srcPgIdx, pageIndices, numPages, stream);
+            submitRemoteColdMigration(
+                dstLevel, srcLevel, dstPgIdx, srcPgIdx, pageIndices, numPages, stream, requireRemoteWriteConfirm);
             return;
         }
         auto const srcSizes = slotSize(srcLevel, srcPgIdx);
@@ -1755,7 +2166,8 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
 
     if (remoteLevel(srcIsHot ? dstLevel : srcLevel) != nullptr)
     {
-        submitRemoteHotMigration(dstLevel, srcLevel, batchingLayerGroupId, pageIndices, numPages, stream);
+        submitRemoteHotMigration(
+            dstLevel, srcLevel, batchingLayerGroupId, pageIndices, numPages, stream, requireRemoteWriteConfirm);
         return;
     }
 
@@ -1844,13 +2256,43 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
 }
 
 void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel srcLevel,
-    LayerGroupId batchingLayerGroupId, PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
+    LayerGroupId batchingLayerGroupId, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+    bool requireRemoteWriteConfirm)
 {
-    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     bool const srcIsHot = srcLevel == kHotLevel;
     CacheLevel const coldLevel = srcIsHot ? dstLevel : srcLevel;
     PoolGroupIndex const coldPgIdx = getPoolGroupIndex(coldLevel, batchingLayerGroupId);
     size_t const coldPageBytes = slotSize(coldLevel, coldPgIdx).at(PoolIndex{0});
+    RemoteRange& range = remoteLevel(coldLevel)->remoteRange(coldPgIdx, PoolIndex{0});
+    RemoteMemClient& client = range.client();
+    // Before any staging lease: a failed level's unquiesced transfer may hold all of it, and the lease would then fail
+    // with a plain exception instead of the RemoteMemError that costs only this request.
+    client.checkUsable();
+    if (mUsesDefaultConcatCodec && client.isMapped())
+    {
+        // Mirror the default codec's concatenation order. A custom codec can change bytes even at equal sizes.
+        auto const hotGroup = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
+        auto const& sizes = slotSize(kHotLevel, hotGroup);
+        TLLM_CHECK(std::accumulate(sizes.begin(), sizes.end(), size_t{0}) == coldPageBytes);
+        auto const hotBases = poolGroup(kHotLevel, hotGroup).slotAddress(SlotId{0});
+        MappedCopyBatch batch(client, stream);
+        for (size_t i = 0; i < numPages; ++i)
+        {
+            auto const& pair = pageIndices[i];
+            auto cold = range.locate(toSlotId(srcIsHot ? pair.dst : pair.src)).second;
+            auto const hotSlot = static_cast<size_t>(srcIsHot ? pair.src : pair.dst);
+            for (PoolIndex pool{0}; pool < sizes.size(); ++pool)
+            {
+                size_t const bytes = sizes.at(pool);
+                auto const hot = std::get<MemAddress>(hotBases.at(pool)) + hotSlot * bytes;
+                batch.add(srcIsHot ? cold : hot, srcIsHot ? hot : cold, bytes);
+                cold += bytes;
+            }
+        }
+        batch.flush();
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "The remote codec path needs page staging");
     auto encodeBatch = [this, batchingLayerGroupId](
                            void* dstBasePtr, PageIndexPair const* indices, size_t count, CUstream batchStream)
     { return encodeColdPages(batchingLayerGroupId, dstBasePtr, indices, count, batchStream); };
@@ -1862,16 +2304,235 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
     thread_local std::vector<PageIndexPair> stagingPageIndices;
     size_t remaining = numPages;
     size_t offset = 0;
-    // Remote level: the codec runs against the page staging buffer, and the client moves the bytes between
-    // staging and the remote slots, on the stream or on the host (a failure then throws before _batchedMigrate
-    // points any page at its new slot).
-    RemoteRange& range = remoteLevel(coldLevel)->remoteRange(coldPgIdx, PoolIndex{0});
-    RemoteMemClient& client = range.client();
-    // Before any staging lease: a failed level's unquiesced transfer may hold all of it, and the lease would then fail
-    // with a plain exception instead of the RemoteMemError that costs only this request.
-    client.checkUsable();
     bool const streamOrdered = client.streamOrdered();
+    bool const useAsyncRemoteIo = mRemoteIoPool != nullptr && !streamOrdered;
     std::vector<RemoteIo> ios;
+
+    if (useAsyncRemoteIo)
+    {
+        size_t const batchCap = asyncRemoteBatchCap(coldPageBytes);
+        if (srcIsHot)
+        {
+            // Hot -> remote (async): encode batches into pipelined staging slices and enqueue non-blocking NIXL
+            // WRITEs on the stream. Reserve capacity up front so push_back cannot throw after admission. When moving
+            // HELD pages (requireRemoteWriteConfirm), wait on host and confirm every leg succeeded before letting
+            // _batchedMigrate release the original local slots.
+            std::vector<RemoteIoTicket> pendingTickets;
+            pendingTickets.reserve(numPages);
+            size_t waitedCount = 0;
+            bool streamWaitFailed = false;
+            auto finalizePendingWritesOnUnwind = FuncGuard(
+                [&]() noexcept
+                {
+                    if (requireRemoteWriteConfirm || streamWaitFailed)
+                    {
+                        for (size_t i = waitedCount; i < pendingTickets.size(); ++i)
+                        {
+                            mRemoteIoPool->waitOnHost(pendingTickets[i].ticket);
+                        }
+                        reapQuiescedRemoteTransfers();
+                    }
+                    else
+                    {
+                        for (size_t i = waitedCount; i < pendingTickets.size(); ++i)
+                        {
+                            try
+                            {
+                                if (mRemoteIoPool->waitOnStream(stream, pendingTickets[i].ticket) != CUDA_SUCCESS)
+                                {
+                                    streamWaitFailed = true;
+                                    mRemoteIoPool->waitOnHost(pendingTickets[i].ticket);
+                                }
+                            }
+                            catch (...)
+                            {
+                                streamWaitFailed = true;
+                                mRemoteIoPool->waitOnHost(pendingTickets[i].ticket);
+                            }
+                        }
+                    }
+                });
+            while (remaining > 0)
+            {
+                size_t const rawMax = remaining > std::numeric_limits<size_t>::max() / coldPageBytes
+                    ? std::numeric_limits<size_t>::max()
+                    : coldPageBytes * remaining;
+                size_t const maxStagingBytes = std::min(rawMax, batchCap);
+                auto staging = acquireAsyncRemoteStaging(
+                    coldPageBytes, maxStagingBytes, coldPageBytes, 16, stream, nullptr, &client);
+                MemAddress const base = staging->address();
+                size_t const batchSize = std::min(remaining, staging->size() / coldPageBytes);
+                auto handle = std::make_shared<AsyncRemoteStagingHandle>();
+                handle->staging = std::move(staging);
+                AsyncStagingSetupGuard guard(handle, stream);
+
+                stagingPageIndices.resize(batchSize);
+                for (size_t index = 0; index < batchSize; ++index)
+                {
+                    stagingPageIndices[index]
+                        = PageIndexPair{static_cast<int32_t>(index), pageIndices[offset + index].src};
+                }
+                TLLM_CHECK_WITH_INFO(
+                    encodeBatch(reinterpret_cast<void*>(base), stagingPageIndices.data(), batchSize, stream),
+                    "Cold-page codec rejected a migration batch");
+                ios.clear();
+                ios.reserve(batchSize);
+                for (size_t index = 0; index < batchSize; ++index)
+                {
+                    auto const [donor, remoteAddr] = range.locate(toSlotId(pageIndices[offset + index].dst));
+                    ios.push_back(RemoteIo{base + index * coldPageBytes, donor, remoteAddr});
+                }
+                RemoteIoTicket sub;
+                cuCheck(mRemoteIoPool->enqueueOnStream(client, /*write=*/true, std::move(ios), coldPageBytes,
+                    client.transferConfig().timeoutMs, stream, handle, sub));
+                pendingTickets.push_back(std::move(sub));
+                guard.markNoPostTransferGpuUse();
+                offset += batchSize;
+                remaining -= batchSize;
+            }
+            if (requireRemoteWriteConfirm)
+            {
+                finalizePendingWritesOnUnwind.cancel();
+                auto const result = mRemoteIoPool->waitForAll(pendingTickets);
+                reapQuiescedRemoteTransfers();
+                result.check(client, "KVCM2 remote level: asynchronous remote write failed");
+            }
+            else
+            {
+                for (; waitedCount < pendingTickets.size(); ++waitedCount)
+                {
+                    try
+                    {
+                        CUresult const res = mRemoteIoPool->waitOnStream(stream, pendingTickets[waitedCount].ticket);
+                        if (res != CUDA_SUCCESS)
+                        {
+                            streamWaitFailed = true;
+                            cuCheck(res);
+                        }
+                    }
+                    catch (...)
+                    {
+                        streamWaitFailed = true;
+                        throw;
+                    }
+                }
+                finalizePendingWritesOnUnwind.cancel();
+            }
+        }
+        else
+        {
+            // Remote -> hot (async): enqueue all RDMA READ legs of a wave in parallel across worker threads, wait and
+            // validate every leg's per-leg success on the host, and ONLY THEN schedule GPU decodeBatch consumers.
+            // On failure or unquiesced timeout, zero decodeBatch calls are enqueued on the stream.
+            size_t const maxWaveBatches
+                = std::clamp<size_t>(static_cast<size_t>(mRemoteIoPool->numWorkers()) * 2u, 2u, 8u);
+
+            struct ReadBatch
+            {
+                std::shared_ptr<AsyncRemoteStagingHandle> handle;
+                std::unique_ptr<AsyncStagingSetupGuard> guard;
+                MemAddress base{0};
+                size_t offset{0};
+                size_t batchSize{0};
+                RemoteIoTicket ticket;
+            };
+
+            while (remaining > 0)
+            {
+                std::vector<ReadBatch> wave;
+                wave.reserve(maxWaveBatches);
+                auto abortWaveOnUnwind = FuncGuard(
+                    [&]() noexcept
+                    {
+                        for (auto& batch : wave)
+                        {
+                            mRemoteIoPool->waitOnHost(batch.ticket.ticket);
+                            batch.guard->markNoPostTransferGpuUse();
+                        }
+                        wave.clear();
+                        reapQuiescedRemoteTransfers();
+                    });
+                while (remaining > 0 && wave.size() < maxWaveBatches)
+                {
+                    size_t const rawMax = remaining > std::numeric_limits<size_t>::max() / coldPageBytes
+                        ? std::numeric_limits<size_t>::max()
+                        : coldPageBytes * remaining;
+                    size_t const maxStagingBytes = std::min(rawMax, batchCap);
+                    std::unique_ptr<StagingBuffer> staging;
+                    if (wave.empty())
+                    {
+                        staging = acquireAsyncRemoteStaging(
+                            coldPageBytes, maxStagingBytes, coldPageBytes, 16, stream, &client, nullptr);
+                    }
+                    else
+                    {
+                        reapQuiescedRemoteTransfers();
+                        staging = mPageStagingManager->tryAcquire(
+                            coldPageBytes, maxStagingBytes, coldPageBytes, 16, std::optional<CUstream>{stream});
+                        if (staging == nullptr)
+                        {
+                            break;
+                        }
+                    }
+                    MemAddress const base = staging->address();
+                    size_t const batchSize = std::min(remaining, staging->size() / coldPageBytes);
+                    auto handle = std::make_shared<AsyncRemoteStagingHandle>();
+                    handle->staging = std::move(staging);
+                    auto guard = std::make_unique<AsyncStagingSetupGuard>(handle, stream);
+                    ios.clear();
+                    ios.reserve(batchSize);
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        auto const [donor, remoteAddr] = range.locate(toSlotId(pageIndices[offset + index].src));
+                        ios.push_back(RemoteIo{base + index * coldPageBytes, donor, remoteAddr});
+                    }
+                    RemoteIoTicket sub;
+                    cuCheck(mRemoteIoPool->enqueueOnStream(client, /*write=*/false, std::move(ios), coldPageBytes,
+                        client.transferConfig().timeoutMs, stream, handle, sub));
+                    wave.push_back(
+                        ReadBatch{std::move(handle), std::move(guard), base, offset, batchSize, std::move(sub)});
+                    offset += batchSize;
+                    remaining -= batchSize;
+                }
+                RemoteIoResult result;
+                for (auto const& batch : wave)
+                {
+                    result.merge(mRemoteIoPool->waitForResult(batch.ticket));
+                }
+                abortWaveOnUnwind.cancel();
+                if (!result.succeeded || client.failed())
+                {
+                    for (auto& batch : wave)
+                    {
+                        batch.guard->markNoPostTransferGpuUse();
+                    }
+                    wave.clear();
+                    reapQuiescedRemoteTransfers();
+                    result.check(client, "KVCM2 remote level: asynchronous remote read failed");
+                }
+                // Every READ leg in this wave has concluded, passed its memory barrier (dmb oshst + release/acquire),
+                // and succeeded; it is now safe to schedule GPU decodeBatch consumers against staging.
+                for (auto& batch : wave)
+                {
+                    stagingPageIndices.resize(batch.batchSize);
+                    for (size_t index = 0; index < batch.batchSize; ++index)
+                    {
+                        stagingPageIndices[index]
+                            = PageIndexPair{pageIndices[batch.offset + index].dst, static_cast<int32_t>(index)};
+                    }
+                    TLLM_CHECK_WITH_INFO(decodeBatch(reinterpret_cast<void const*>(batch.base),
+                                             stagingPageIndices.data(), batch.batchSize, stream),
+                        "Cold-page codec rejected a migration batch");
+                    batch.guard->recordCompletionEvent();
+                }
+                wave.clear();
+                reapQuiescedRemoteTransfers();
+            }
+        }
+        trimRetainedPageIndices(stagingPageIndices);
+        return;
+    }
+
     while (remaining > 0)
     {
         size_t const maxStagingBytes = remaining > std::numeric_limits<size_t>::max() / coldPageBytes
@@ -1943,9 +2604,9 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
 }
 
 void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
-    PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
+    PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+    bool requireRemoteWriteConfirm)
 {
-    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     auto* const srcRemote = remoteLevel(srcLevel);
     auto* const dstRemote = remoteLevel(dstLevel);
     auto const sizes = slotSize(srcLevel, srcPgIdx);
@@ -1958,8 +2619,7 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t const pageBytes = sizes.at(poolIdx);
         RemoteRange* const srcRange = srcRemote != nullptr ? &srcRemote->remoteRange(srcPgIdx, poolIdx) : nullptr;
         RemoteRange* const dstRange = dstRemote != nullptr ? &dstRemote->remoteRange(dstPgIdx, poolIdx) : nullptr;
-        // The local side is copied to or from staging by the GPU's batched copy kernel, which needs memory the GPU
-        // can address (the host level's pinned pages are).
+        // Both direct and staged copies require a GPU-addressable local endpoint.
         TLLM_CHECK_WITH_INFO(srcRange != nullptr || isGpuAccessibleMemory(poolMedium(srcLevel, srcPgIdx, poolIdx)),
             "Remote level: unsupported source medium");
         TLLM_CHECK_WITH_INFO(dstRange != nullptr || isGpuAccessibleMemory(poolMedium(dstLevel, dstPgIdx, poolIdx)),
@@ -1976,10 +2636,331 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 remoteRange->client().checkUsable();
             }
         }
+        // A single failed CUDA copy cannot identify which of two clients to retire.
+        auto& client = (dstRange ? dstRange : srcRange)->client();
+        bool const sameClient = !srcRange || !dstRange || &srcRange->client() == &dstRange->client();
+        if (sameClient && client.isMapped())
+        {
+            // Cold pages are already encoded. Copy the complete representation between mapped slots.
+            auto const address = [poolIdx](RemoteRange const* range, auto& group, SlotId slot) -> CUdeviceptr
+            { return range ? range->locate(slot).second : std::get<MemAddress>(group.slotAddress(slot).at(poolIdx)); };
+            MappedCopyBatch batch(client, stream);
+            for (size_t i = 0; i < numPages; ++i)
+            {
+                batch.add(address(dstRange, dstGroup, toSlotId(pageIndices[i].dst)),
+                    address(srcRange, srcGroup, toSlotId(pageIndices[i].src)), pageBytes);
+            }
+            batch.flush();
+            continue;
+        }
+        TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "This remote migration needs page staging");
+        bool const useAsyncRemoteIo = mRemoteIoPool != nullptr && !streamOrdered;
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;
         size_t remaining = numPages;
         size_t offset = 0;
+
+        if (useAsyncRemoteIo)
+        {
+            size_t const batchCap = asyncRemoteBatchCap(pageBytes);
+            if (srcRange == nullptr && dstRange != nullptr)
+            {
+                // Host -> remote (async): copyHostToDevice + pipelined non-blocking NIXL WRITEs.
+                // Background write-through uses best-effort tryAcquire with read headroom and never blocks or
+                // promotes other background work. Required writes of HELD pages wait and confirm success on host.
+                RemoteMemClient& dstClient = dstRange->client();
+                bool const isBackgroundWrite = RemoteIoPool::inBackgroundWriteScope();
+                size_t const reserveBytes = mPageStagingManager->totalSize() - (mPageStagingManager->totalSize() / 2);
+                std::vector<RemoteIoTicket> pendingTickets;
+                pendingTickets.reserve(numPages);
+                size_t waitedCount = 0;
+                bool streamWaitFailed = false;
+                auto finalizePendingWritesOnUnwind = FuncGuard(
+                    [&]() noexcept
+                    {
+                        if (requireRemoteWriteConfirm || streamWaitFailed)
+                        {
+                            for (size_t i = waitedCount; i < pendingTickets.size(); ++i)
+                            {
+                                mRemoteIoPool->waitOnHost(pendingTickets[i].ticket);
+                            }
+                            reapQuiescedRemoteTransfers();
+                        }
+                        else
+                        {
+                            for (size_t i = waitedCount; i < pendingTickets.size(); ++i)
+                            {
+                                try
+                                {
+                                    if (mRemoteIoPool->waitOnStream(stream, pendingTickets[i].ticket) != CUDA_SUCCESS)
+                                    {
+                                        streamWaitFailed = true;
+                                        mRemoteIoPool->waitOnHost(pendingTickets[i].ticket);
+                                    }
+                                }
+                                catch (...)
+                                {
+                                    streamWaitFailed = true;
+                                    mRemoteIoPool->waitOnHost(pendingTickets[i].ticket);
+                                }
+                            }
+                        }
+                    });
+                while (remaining > 0)
+                {
+                    size_t const rawMax = remaining > std::numeric_limits<size_t>::max() / pageBytes
+                        ? std::numeric_limits<size_t>::max()
+                        : pageBytes * remaining;
+                    size_t const maxStagingBytes = std::min(rawMax, batchCap);
+                    std::unique_ptr<StagingBuffer> staging;
+                    if (isBackgroundWrite)
+                    {
+                        reapQuiescedRemoteTransfers();
+                        size_t const freeBytes = mPageStagingManager->freeBytes();
+                        size_t const avail = freeBytes > reserveBytes ? freeBytes - reserveBytes : 0;
+                        if (avail >= pageBytes)
+                        {
+                            staging = mPageStagingManager->tryAcquire(pageBytes, std::min(maxStagingBytes, avail),
+                                pageBytes, 16, std::optional<CUstream>{stream});
+                        }
+                        if (staging == nullptr)
+                        {
+                            throw OutOfMemoryError(
+                                "KVCM2 remote write-through skipped: staging headroom reserved for reads");
+                        }
+                    }
+                    else
+                    {
+                        staging = acquireAsyncRemoteStaging(
+                            pageBytes, maxStagingBytes, pageBytes, 16, stream, nullptr, &dstClient);
+                    }
+                    size_t const batchSize = std::min(remaining, staging->size() / pageBytes);
+                    MemAddress const base = staging->address();
+                    auto handle = std::make_shared<AsyncRemoteStagingHandle>();
+                    handle->staging = std::move(staging);
+                    AsyncStagingSetupGuard guard(handle, stream);
+
+                    tasks.clear();
+                    tasks.reserve(batchSize);
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        tasks.push_back({base + index * pageBytes,
+                            std::get<MemAddress>(
+                                srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx))});
+                    }
+                    cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), stream));
+
+                    ios.clear();
+                    ios.reserve(batchSize);
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        auto const [donor, remoteAddr] = dstRange->locate(toSlotId(pageIndices[offset + index].dst));
+                        ios.push_back(RemoteIo{base + index * pageBytes, donor, remoteAddr});
+                    }
+                    RemoteIoTicket sub;
+                    cuCheck(mRemoteIoPool->enqueueOnStream(dstClient, /*write=*/true, std::move(ios), pageBytes,
+                        dstClient.transferConfig().timeoutMs, stream, handle, sub));
+                    pendingTickets.push_back(std::move(sub));
+                    guard.markNoPostTransferGpuUse();
+                    offset += batchSize;
+                    remaining -= batchSize;
+                }
+                if (requireRemoteWriteConfirm)
+                {
+                    finalizePendingWritesOnUnwind.cancel();
+                    auto const result = mRemoteIoPool->waitForAll(pendingTickets);
+                    reapQuiescedRemoteTransfers();
+                    result.check(dstClient, "KVCM2 remote level: asynchronous remote write failed");
+                }
+                else
+                {
+                    for (; waitedCount < pendingTickets.size(); ++waitedCount)
+                    {
+                        try
+                        {
+                            CUresult const res
+                                = mRemoteIoPool->waitOnStream(stream, pendingTickets[waitedCount].ticket);
+                            if (res != CUDA_SUCCESS)
+                            {
+                                streamWaitFailed = true;
+                                cuCheck(res);
+                            }
+                        }
+                        catch (...)
+                        {
+                            streamWaitFailed = true;
+                            throw;
+                        }
+                    }
+                    finalizePendingWritesOnUnwind.cancel();
+                }
+            }
+            else if (srcRange != nullptr && dstRange == nullptr)
+            {
+                // Remote -> host (async): enqueue all RDMA READ legs in a wave in parallel across worker threads,
+                // wait and validate every leg's success on the host, and ONLY THEN schedule GPU copyHostToDevice.
+                RemoteMemClient& srcClient = srcRange->client();
+                size_t const maxWaveBatches
+                    = std::clamp<size_t>(static_cast<size_t>(mRemoteIoPool->numWorkers()) * 2u, 2u, 8u);
+
+                struct ColdReadBatch
+                {
+                    std::shared_ptr<AsyncRemoteStagingHandle> handle;
+                    std::unique_ptr<AsyncStagingSetupGuard> guard;
+                    MemAddress base{0};
+                    size_t offset{0};
+                    size_t batchSize{0};
+                    RemoteIoTicket ticket;
+                };
+
+                while (remaining > 0)
+                {
+                    std::vector<ColdReadBatch> wave;
+                    wave.reserve(maxWaveBatches);
+                    auto abortWaveOnUnwind = FuncGuard(
+                        [&]() noexcept
+                        {
+                            for (auto& batch : wave)
+                            {
+                                mRemoteIoPool->waitOnHost(batch.ticket.ticket);
+                                batch.guard->markNoPostTransferGpuUse();
+                            }
+                            wave.clear();
+                            reapQuiescedRemoteTransfers();
+                        });
+                    while (remaining > 0 && wave.size() < maxWaveBatches)
+                    {
+                        size_t const rawMax = remaining > std::numeric_limits<size_t>::max() / pageBytes
+                            ? std::numeric_limits<size_t>::max()
+                            : pageBytes * remaining;
+                        size_t const maxStagingBytes = std::min(rawMax, batchCap);
+                        std::unique_ptr<StagingBuffer> staging;
+                        if (wave.empty())
+                        {
+                            staging = acquireAsyncRemoteStaging(
+                                pageBytes, maxStagingBytes, pageBytes, 16, stream, &srcClient, nullptr);
+                        }
+                        else
+                        {
+                            reapQuiescedRemoteTransfers();
+                            staging = mPageStagingManager->tryAcquire(
+                                pageBytes, maxStagingBytes, pageBytes, 16, std::optional<CUstream>{stream});
+                            if (staging == nullptr)
+                            {
+                                break;
+                            }
+                        }
+                        size_t const batchSize = std::min(remaining, staging->size() / pageBytes);
+                        MemAddress const base = staging->address();
+                        auto handle = std::make_shared<AsyncRemoteStagingHandle>();
+                        handle->staging = std::move(staging);
+                        auto guard = std::make_unique<AsyncStagingSetupGuard>(handle, stream);
+                        ios.clear();
+                        ios.reserve(batchSize);
+                        for (size_t index = 0; index < batchSize; ++index)
+                        {
+                            auto const [donor, remoteAddr]
+                                = srcRange->locate(toSlotId(pageIndices[offset + index].src));
+                            ios.push_back(RemoteIo{base + index * pageBytes, donor, remoteAddr});
+                        }
+                        RemoteIoTicket sub;
+                        cuCheck(mRemoteIoPool->enqueueOnStream(srcClient, /*write=*/false, std::move(ios), pageBytes,
+                            srcClient.transferConfig().timeoutMs, stream, handle, sub));
+                        wave.push_back(ColdReadBatch{
+                            std::move(handle), std::move(guard), base, offset, batchSize, std::move(sub)});
+                        offset += batchSize;
+                        remaining -= batchSize;
+                    }
+                    RemoteIoResult result;
+                    for (auto const& batch : wave)
+                    {
+                        result.merge(mRemoteIoPool->waitForResult(batch.ticket));
+                    }
+                    abortWaveOnUnwind.cancel();
+                    if (!result.succeeded || srcClient.failed())
+                    {
+                        for (auto& batch : wave)
+                        {
+                            batch.guard->markNoPostTransferGpuUse();
+                        }
+                        wave.clear();
+                        reapQuiescedRemoteTransfers();
+                        result.check(srcClient, "KVCM2 remote level: asynchronous remote read failed");
+                    }
+                    for (auto& batch : wave)
+                    {
+                        tasks.clear();
+                        tasks.reserve(batch.batchSize);
+                        for (size_t index = 0; index < batch.batchSize; ++index)
+                        {
+                            tasks.push_back(
+                                {std::get<MemAddress>(
+                                     dstGroup.slotAddress(toSlotId(pageIndices[batch.offset + index].dst)).at(poolIdx)),
+                                    batch.base + index * pageBytes});
+                        }
+                        cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), stream));
+                        batch.guard->recordCompletionEvent();
+                    }
+                    wave.clear();
+                    reapQuiescedRemoteTransfers();
+                }
+            }
+            else
+            {
+                // Remote -> remote (async): validate source READ on host BEFORE enqueuing destination WRITE so a
+                // failed or unquiesced read never submits a destination WRITE (even when srcClient != dstClient).
+                RemoteMemClient& srcClient = srcRange->client();
+                RemoteMemClient& dstClient = dstRange->client();
+                while (remaining > 0)
+                {
+                    size_t const rawMax = remaining > std::numeric_limits<size_t>::max() / pageBytes
+                        ? std::numeric_limits<size_t>::max()
+                        : pageBytes * remaining;
+                    size_t const maxStagingBytes = std::min(rawMax, batchCap);
+                    auto staging = acquireAsyncRemoteStaging(
+                        pageBytes, maxStagingBytes, pageBytes, 16, stream, &srcClient, &dstClient);
+                    size_t const batchSize = std::min(remaining, staging->size() / pageBytes);
+                    MemAddress const base = staging->address();
+                    auto handle = std::make_shared<AsyncRemoteStagingHandle>();
+                    handle->staging = std::move(staging);
+                    AsyncStagingSetupGuard guard(handle, stream);
+
+                    std::vector<RemoteIo> srcIos;
+                    srcIos.reserve(batchSize);
+                    std::vector<RemoteIo> dstIos;
+                    dstIos.reserve(batchSize);
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        auto const [srcDonor, srcAddr] = srcRange->locate(toSlotId(pageIndices[offset + index].src));
+                        srcIos.push_back(RemoteIo{base + index * pageBytes, srcDonor, srcAddr});
+                        auto const [dstDonor, dstAddr] = dstRange->locate(toSlotId(pageIndices[offset + index].dst));
+                        dstIos.push_back(RemoteIo{base + index * pageBytes, dstDonor, dstAddr});
+                    }
+                    RemoteIoTicket readSub;
+                    cuCheck(mRemoteIoPool->enqueueOnStream(srcClient, /*write=*/false, std::move(srcIos), pageBytes,
+                        srcClient.transferConfig().timeoutMs, stream, handle, readSub));
+                    auto const readResult = mRemoteIoPool->waitForResult(readSub);
+                    if (!readResult.succeeded || srcClient.failed())
+                    {
+                        guard.markNoPostTransferGpuUse();
+                        reapQuiescedRemoteTransfers();
+                        readResult.check(srcClient, "KVCM2 remote level: asynchronous remote-to-remote read failed");
+                    }
+
+                    RemoteIoTicket writeSub;
+                    cuCheck(mRemoteIoPool->enqueueOnStream(dstClient, /*write=*/true, std::move(dstIos), pageBytes,
+                        dstClient.transferConfig().timeoutMs, stream, handle, writeSub));
+                    auto const writeResult = mRemoteIoPool->waitForResult(writeSub);
+                    guard.markNoPostTransferGpuUse();
+                    reapQuiescedRemoteTransfers();
+                    writeResult.check(dstClient, "KVCM2 remote level: asynchronous remote-to-remote write failed");
+                    offset += batchSize;
+                    remaining -= batchSize;
+                }
+            }
+            continue;
+        }
+
         while (remaining > 0)
         {
             size_t const maxStagingBytes = remaining > std::numeric_limits<size_t>::max() / pageBytes
@@ -2158,26 +3139,46 @@ SlotCount StorageManager::protectedCopyShare(CacheLevel level, PoolGroupIndex pg
 }
 
 void StorageManager::addRetainedCopy(
-    Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot, std::shared_ptr<BackgroundDiskWrites const> write)
+    Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot, RetainedCopyWrite write)
 {
-    // With several disk levels a page may still retain a copy at another level; keep only the newest.
+    auto releaseSlotOnThrow = FuncGuard(
+        [&]() noexcept
+        {
+            if (slot.hasValidSlot())
+            {
+                mLevels.at(level).storage->release(pgIdx, std::move(slot));
+            }
+        });
+    // With several cold levels a page may still retain a copy at another level; keep only the newest.
     if (auto it = mRetainedByPage.find(&page); it != mRetainedByPage.end())
     {
         eraseRetainedCopy(it->second);
         ++mDiskCopyCounters.reclaimed;
     }
-    mRetainedCopies.push_back(RetainedCopy{&page, level, pgIdx, std::move(slot), false, std::move(write)});
+    if (consumeInjectedRetainedCopyInsertFailure(RetainedCopyInsertFaultStage::kListAlloc))
+    {
+        throw std::bad_alloc();
+    }
+    // Allocate the list node before moving slot so a bad_alloc cannot destroy an unreleased Slot.
+    RetainedCopyList node;
+    node.emplace_back(RetainedCopy{&page, level, pgIdx, Slot{}, false, std::move(write)});
+    node.front().slot = std::move(slot);
     try
     {
-        mRetainedByPage.emplace(&page, std::prev(mRetainedCopies.end()));
+        if (consumeInjectedRetainedCopyInsertFailure(RetainedCopyInsertFaultStage::kMapEmplace))
+        {
+            throw std::bad_alloc();
+        }
+        mRetainedByPage.emplace(&page, node.begin());
     }
     catch (...)
     {
-        // Without its map entry the node would outlive the page; give the slot back instead.
-        mLevels.at(level).storage->release(pgIdx, std::move(mRetainedCopies.back().slot));
-        mRetainedCopies.pop_back();
+        // Restore slot to the caller-owned parameter so releaseSlotOnThrow returns it to storage cleanly.
+        slot = std::move(node.front().slot);
         throw;
     }
+    mRetainedCopies.splice(mRetainedCopies.end(), node);
+    releaseSlotOnThrow.cancel();
     ++mNumRetainedCopies.at(level).at(pgIdx);
     ++mDiskCopyCounters.created;
 }
@@ -2194,15 +3195,29 @@ bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
     // event, as for any slot. Once the write has finished, the copy is usable only if it did not fail. A failure is
     // recorded before the transfer publishes completion, so a finished event means the record is in place.
     bool const finished = copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete();
-    bool usable = true;
-    if (finished)
+    bool usable = !remoteLevelFailed(copy.level);
+    if (finished && usable)
     {
-        copy.write.reset();
-        Address const address = slotAddress(copy.level, copy.pgIdx, copy.slot.slotId(), PoolIndex{0});
-        if (auto const* disk = std::get_if<DiskAddress>(&address); disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+        if (cacheTier(copy.level) == CacheTier::REMOTE)
         {
-            TLLM_LOG_WARNING("[kvCacheManagerV2] discarding a disk copy whose write failed; the page is written again");
-            usable = false;
+            if (auto const* remoteWrites = std::get_if<std::shared_ptr<BackgroundRemoteWrites const>>(&copy.write);
+                remoteWrites != nullptr && *remoteWrites != nullptr && mRemoteIoPool != nullptr
+                && !mRemoteIoPool->allSucceeded(**remoteWrites))
+            {
+                usable = false;
+            }
+        }
+        copy.write = std::monostate{};
+        if (cacheTier(copy.level) == CacheTier::DISK)
+        {
+            Address const address = slotAddress(copy.level, copy.pgIdx, copy.slot.slotId(), PoolIndex{0});
+            if (auto const* disk = std::get_if<DiskAddress>(&address);
+                disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] discarding a disk copy whose write failed; the page is written again");
+                usable = false;
+            }
         }
     }
     if (!usable)
@@ -2257,26 +3272,32 @@ bool StorageManager::promoteIfPending(RetainedCopy const& copy) const
     {
         return false;
     }
-    if (copy.write)
+    if (auto const* diskWrites = std::get_if<std::shared_ptr<BackgroundDiskWrites const>>(&copy.write);
+        diskWrites != nullptr && *diskWrites != nullptr)
     {
-        promoteBackgroundDiskWrites(*copy.write);
+        promoteBackgroundDiskWrites(**diskWrites);
+    }
+    else if (auto const* remoteWrites = std::get_if<std::shared_ptr<BackgroundRemoteWrites const>>(&copy.write);
+             remoteWrites != nullptr && *remoteWrites != nullptr && mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->promote(**remoteWrites);
     }
     return true;
 }
 
 void StorageManager::eraseRetainedCopy(RetainedCopyList::iterator iter)
 {
-    // Whoever reuses the released disk slot (or the page's host slot, below) waits for a write still in flight, so it
+    // Whoever reuses the released cold slot (or the page's host slot, below) waits for a write still in flight, so it
     // must not wait behind other background writes.
     promoteIfPending(*iter);
     // A write-through may still be reading the page's host slot, and its completion is tracked only here. Move it
     // onto the page so whoever later releases the host slot waits for it.
-    if (mDiskWriteThrough)
+    if (mColdWriteThrough)
     {
         Page& page = *iter->page;
         if (page.cacheLevel != kHotLevel && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM)
         {
-            if (auto pending = pendingDiskWrite(page); !pending.isClosed())
+            if (auto pending = pendingColdWrite(page); !pending.isClosed())
             {
                 std::vector<CachedCudaEvent> events{page.readyEvent, std::move(pending)};
                 page.readyEvent = mergeEvents(events);
@@ -2336,7 +3357,7 @@ void StorageManager::onPageDestroyed(Page& page) noexcept
         });
 }
 
-CachedCudaEvent StorageManager::pendingDiskWrite(Page const& page) const
+CachedCudaEvent StorageManager::pendingColdWrite(Page const& page) const
 {
     auto it = mRetainedByPage.find(&page);
     if (it != mRetainedByPage.end() && promoteIfPending(*it->second))
@@ -2346,13 +3367,25 @@ CachedCudaEvent StorageManager::pendingDiskWrite(Page const& page) const
     return CachedCudaEvent::makeNull();
 }
 
-void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages)
+void StorageManager::writeThroughToCold(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages)
 {
-    CacheLevel const diskLevel = hostLevel + 1;
-    if (diskLevel >= numCacheLevels() || cacheTier(hostLevel) != CacheTier::HOST_MEM
-        || cacheTier(diskLevel) != CacheTier::DISK || !mWriteThroughAt.at(diskLevel))
+    CacheLevel const coldLevel = hostLevel + 1;
+    if (coldLevel >= numCacheLevels() || cacheTier(hostLevel) != CacheTier::HOST_MEM || !mWriteThroughAt.at(coldLevel))
     {
         return;
+    }
+    CacheTier const coldTier = cacheTier(coldLevel);
+    if (coldTier != CacheTier::DISK && coldTier != CacheTier::REMOTE)
+    {
+        return;
+    }
+    if (coldTier == CacheTier::REMOTE)
+    {
+        reapQuiescedRemoteTransfers();
+        if (remoteLevelFailed(coldLevel))
+        {
+            return;
+        }
     }
     std::map<LayerGroupId, std::vector<SharedPtr<Page>>> batches;
     for (auto const& page : pages)
@@ -2360,22 +3393,24 @@ void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<Shared
         if (page->cacheLevel == hostLevel && hasFinalContent(*page)
             && mRetainedByPage.find(page.get()) == mRetainedByPage.end())
         {
-            batches[getMigrationBatchingLayerGroupId(diskLevel, hostLevel, page->lifeCycle)].push_back(page);
+            batches[getMigrationBatchingLayerGroupId(coldLevel, hostLevel, page->lifeCycle)].push_back(page);
         }
     }
     for (auto& [batchingLayerGroupId, batch] : batches)
     {
-        PoolGroupIndex const pgIdx = getPoolGroupIndex(diskLevel, batchingLayerGroupId);
-        // A write-through copy only saves a later write, so it never makes room: it takes free disk slots only,
+        PoolGroupIndex const pgIdx = getPoolGroupIndex(coldLevel, batchingLayerGroupId);
+        // A write-through copy only saves a later write, so it never makes room: it takes free cold slots only,
         // stays within the background write budget so it cannot build up a backlog, and stays within the tier's
         // protected copy share, since a copy beyond it would be the first to go when the tier runs short.
-        SlotCount const free = poolGroup(diskLevel, pgIdx).numFreeSlots();
-        SlotCount const share = protectedCopyShare(diskLevel, pgIdx);
-        SlotCount const copies = numRetainedCopies(diskLevel, pgIdx);
-        size_t const pageBytes = slotSize(diskLevel, pgIdx).at(PoolIndex{0});
+        SlotCount const free = poolGroup(coldLevel, pgIdx).numFreeSlots();
+        SlotCount const share = protectedCopyShare(coldLevel, pgIdx);
+        SlotCount const copies = numRetainedCopies(coldLevel, pgIdx);
+        size_t const pageBytes = slotSize(coldLevel, pgIdx).at(PoolIndex{0});
+        size_t const budgetBytes
+            = coldTier == CacheTier::DISK ? backgroundDiskWriteBudget() : backgroundRemoteWriteBudget();
         size_t const take = std::min({batch.size(), static_cast<size_t>(std::max<SlotCount>(free, 0)),
             static_cast<size_t>(share > copies ? share - copies : SlotCount{0}),
-            pageBytes == 0 ? batch.size() : backgroundDiskWriteBudget() / pageBytes});
+            pageBytes == 0 ? batch.size() : budgetBytes / pageBytes});
         mDiskCopyCounters.writeThroughSkipped += batch.size() - take;
         if (take == 0)
         {
@@ -2384,39 +3419,88 @@ void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<Shared
         batch.resize(take);
         // Copy without moving. The page's ready event is left alone, so host -> GPU restores don't wait for this
         // write; its completion lives on the retained slot, and releases of the host slot merge it in
-        // (pendingDiskWrite).
+        // (pendingColdWrite).
         // The required GPU -> host eviction has already succeeded, so a failure here only costs the early copy:
-        // give back the disk slots not yet retained and let these pages be written on their host -> disk eviction.
+        // give back the cold slots not yet retained and let these pages be written on their host -> cold eviction.
         std::optional<std::vector<Slot>> slots;
+        CachedCudaEvent writeFinishEvent{CachedCudaEvent::makeNull()};
+        std::shared_ptr<BackgroundDiskWrites const> diskWrites;
+        std::shared_ptr<BackgroundRemoteWrites> remoteWrites;
         size_t added = 0;
         try
         {
-            std::shared_ptr<BackgroundDiskWrites const> writes;
+            RetainedCopyWrite writeHandle = std::monostate{};
+            if (coldTier == CacheTier::DISK)
             {
                 BackgroundDiskWriteScope background;
-                slots = _batchedMigrate(diskLevel, hostLevel, batch, /*updateSrc=*/false, MigrationRecorder{});
-                writes = background.takeWrites();
+                slots = _batchedMigrate(coldLevel, hostLevel, batch, /*updateSrc=*/false, MigrationRecorder{});
+                diskWrites = background.takeWrites();
+                writeHandle = diskWrites;
+            }
+            else
+            {
+                remoteWrites = std::make_shared<BackgroundRemoteWrites>();
+                {
+                    BackgroundRemoteWriteScope background(*remoteWrites);
+                    slots = _batchedMigrate(coldLevel, hostLevel, batch, /*updateSrc=*/false, MigrationRecorder{});
+                }
+                writeHandle = std::shared_ptr<BackgroundRemoteWrites const>(remoteWrites);
             }
             TLLM_CHECK(slots.has_value() && slots->size() == take);
+            // Preserve the common completion event before moving any Slot into addRetainedCopy so an insertion failure
+            // (after std::move empties slots->at(added)) still fences that exact HOST source page.
+            for (auto const& s : *slots)
+            {
+                if (!s.readyEvent.isClosed())
+                {
+                    writeFinishEvent = s.readyEvent;
+                    break;
+                }
+            }
             for (; added < take; ++added)
             {
-                addRetainedCopy(*batch[added], diskLevel, pgIdx, std::move(slots->at(added)), writes);
+                addRetainedCopy(*batch[added], coldLevel, pgIdx, std::move(slots->at(added)), writeHandle);
             }
         }
         catch (std::exception const& e)
         {
-            if (slots.has_value())
+            if (coldTier == CacheTier::DISK && diskWrites != nullptr)
             {
-                for (auto& slot : *slots)
+                promoteBackgroundDiskWrites(*diskWrites);
+            }
+            else if (coldTier == CacheTier::REMOTE && remoteWrites != nullptr && mRemoteIoPool != nullptr)
+            {
+                mRemoteIoPool->promote(*remoteWrites);
+            }
+            // Fence every host page that did not receive a RetainedCopy entry — independently of whether its cold slot
+            // was already moved into and released by addRetainedCopy — so later reuse of its host slot waits for the
+            // enqueued copy out of host memory before overwriting it.
+            for (size_t idx = added; idx < batch.size(); ++idx)
+            {
+                CachedCudaEvent const& fenceEvent
+                    = (slots.has_value() && idx < slots->size() && !slots->at(idx).readyEvent.isClosed())
+                    ? slots->at(idx).readyEvent
+                    : writeFinishEvent;
+                if (!fenceEvent.isClosed())
                 {
-                    if (slot.hasValidSlot())
+                    try
                     {
-                        poolGroup(diskLevel, pgIdx).release(std::move(slot));
+                        std::vector<CachedCudaEvent> events{batch[idx]->readyEvent, fenceEvent};
+                        batch[idx]->readyEvent = mergeEvents(events);
                     }
+                    catch (...)
+                    {
+                        static_cast<void>(cuEventSynchronize(fenceEvent.handle()));
+                    }
+                }
+                if (slots.has_value() && idx < slots->size() && slots->at(idx).hasValidSlot())
+                {
+                    poolGroup(coldLevel, pgIdx).release(std::move(slots->at(idx)));
                 }
             }
             mDiskCopyCounters.writeThroughSkipped += take - added;
-            TLLM_LOG_WARNING("[KVCacheManagerV2] Disk write-through of %zu pages skipped: %s", take - added, e.what());
+            TLLM_LOG_WARNING("[KVCacheManagerV2] %s write-through of %zu pages skipped: %s",
+                coldTier == CacheTier::REMOTE ? "Remote" : "Disk", take - added, e.what());
         }
         mDiskCopyCounters.writeThroughPages += added;
     }
@@ -2602,9 +3686,18 @@ void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex,
     std::optional<LocalityDomainId> localityDomainId)
 {
     refreshRetention();
-    dropPagesOfFailedRemoteLevels();
-    for (auto failedBefore = numFailedRemoteClients();; failedBefore = numFailedRemoteClients())
+    size_t retiredFailedClients = 0;
+    for (;;)
     {
+        if (size_t const failedNow = numFailedRemoteClients(); failedNow > retiredFailedClients)
+        {
+            dropPagesOfFailedRemoteLevels();
+            retiredFailedClients = failedNow;
+        }
+        else if (mRemoteIoPool != nullptr || !mUnquiescedRemoteTransfers->empty())
+        {
+            reapQuiescedRemoteTransfers();
+        }
         try
         {
             std::optional<LocalityDomainId> spillDomainId = localityDomainId;
@@ -2640,14 +3733,17 @@ void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex,
         }
         catch (RemoteMemError const&)
         {
-            // An eviction WRITE failed the level before pointing any page at it, and the rollback guards put the
-            // evicted pages back (kept alive through the unwinding by _prepareFreeSlots' keepAlive): retire the level
-            // and evict past it, instead of failing whoever needed the room.
-            if (numFailedRemoteClients() == failedBefore)
+            // An eviction WRITE (or a concurrent background write on a worker thread) failed the level before
+            // pointing any page at it, and the rollback guards put the evicted pages back (kept alive through the
+            // unwinding by _prepareFreeSlots' keepAlive): retire the level and evict past it, instead of failing
+            // whoever needed the room.
+            size_t const failedNow = numFailedRemoteClients();
+            if (failedNow <= retiredFailedClients)
             {
                 throw;
             }
             dropPagesOfFailedRemoteLevels();
+            retiredFailedClients = failedNow;
         }
     }
 }
@@ -2655,7 +3751,8 @@ void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex,
 std::vector<CacheLevel> StorageManager::takeNewlyFailedRemoteLevels()
 {
     std::vector<CacheLevel> levels;
-    if (std::none_of(mRemoteClients.begin(), mRemoteClients.end(), [](auto const& client) { return client->failed(); }))
+    if (std::none_of(
+            mRemoteClients->begin(), mRemoteClients->end(), [](auto const& client) { return client->failed(); }))
     {
         return levels;
     }
@@ -2876,7 +3973,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                 }
             }
         });
-    if (numRetainedCopies(lvlId) > 0)
+    if (!isFailed && numRetainedCopies(lvlId) > 0)
     {
         for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
         {
@@ -3205,9 +4302,9 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             CacheLevel const srcLevel = batchKey.first;
             _batchedMigrate(
                 lvlId, srcLevel, pages, /*updateSrc=*/true, migrationRecorder, /*defrag=*/false, localityDomainId);
-            if (mDiskWriteThrough && srcLevel == kHotLevel)
+            if (mColdWriteThrough && srcLevel == kHotLevel)
             {
-                writeThroughToDisk(lvlId, pages);
+                writeThroughToCold(lvlId, pages);
             }
             for (auto const& page : pages)
             {
@@ -3293,10 +4390,62 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     std::vector<Slot> dstSlots(srcPages.size());
     std::vector<char> reusedCopy(srcPages.size(), 0);
     SlotCount numNewSlots = numSlots;
+    bool const hasHeldPages = updateSrc
+        && std::any_of(
+            srcPages.begin(), srcPages.end(), [](auto const& page) { return page->status() == PageStatus::HELD; });
+    bool const requireRemoteWriteConfirm = hasHeldPages && cacheTier(dstLevel) == CacheTier::REMOTE;
+    CachedCudaEvent copyFinishEvent{CachedCudaEvent::makeNull()};
     try
     {
         if (updateSrc && !defrag && !mRetainedByPage.empty())
         {
+            // HELD pages cannot be dropped: before taking any pending remote write-through copy for a HELD page,
+            // promote and confirm on host that every write leg succeeded so the original local copy is never released
+            // on a failed transfer.
+            std::unordered_set<Page const*> confirmedPendingHeld;
+            if (requireRemoteWriteConfirm && mRemoteIoPool != nullptr)
+            {
+                for (auto const& page : srcPages)
+                {
+                    if (page->status() != PageStatus::HELD)
+                    {
+                        continue;
+                    }
+                    auto it = mRetainedByPage.find(page.get());
+                    if (it == mRetainedByPage.end() || it->second->level != dstLevel)
+                    {
+                        continue;
+                    }
+                    auto& copy = *it->second;
+                    auto const* remoteWritesPtr
+                        = std::get_if<std::shared_ptr<BackgroundRemoteWrites const>>(&copy.write);
+                    if (remoteWritesPtr == nullptr || *remoteWritesPtr == nullptr)
+                    {
+                        continue;
+                    }
+                    bool const wasPending = !(copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete());
+                    auto const remoteWrites = *remoteWritesPtr;
+                    mRemoteIoPool->promote(*remoteWrites);
+                    auto const result = mRemoteIoPool->waitForAll(remoteWrites->tickets);
+                    reapQuiescedRemoteTransfers();
+                    if (!result.succeeded || remoteLevelFailed(dstLevel))
+                    {
+                        eraseRetainedCopy(it->second);
+                        ++mDiskCopyCounters.reclaimed;
+                        cuCheck(result.cudaStatus);
+                        if (auto* const dstRemote = remoteLevel(dstLevel))
+                        {
+                            dstRemote->remoteRange(dstPgIdx, PoolIndex{0}).client().checkUsable();
+                        }
+                        throw RemoteMemError("KVCM2 remote level: promoted background remote write failed");
+                    }
+                    copy.write = std::monostate{};
+                    if (wasPending)
+                    {
+                        confirmedPendingHeld.insert(page.get());
+                    }
+                }
+            }
             // Check for room before taking any copy: a failure after taking them would have to put them back.
             SlotCount numUsable = 0;
             for (auto const& page : srcPages)
@@ -3314,8 +4463,14 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             }
             for (std::size_t i = 0; i < srcPages.size(); ++i)
             {
+                uint64_t const beforeReusedPending = mDiskCopyCounters.reusedPending;
                 if (auto kept = takeRetainedCopy(*srcPages.at(i), dstLevel))
                 {
+                    if (confirmedPendingHeld.count(srcPages.at(i).get()) != 0
+                        && mDiskCopyCounters.reusedPending == beforeReusedPending)
+                    {
+                        ++mDiskCopyCounters.reusedPending;
+                    }
                     dstSlots.at(i) = std::move(*kept);
                     reusedCopy.at(i) = 1;
                     --numNewSlots;
@@ -3337,7 +4492,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 dstSlots.at(i) = std::move(freshSlots.at(nextFresh++));
             }
         }
-        bool const retainSrcCopy = updateSrc && !defrag && dstLevel < srcLevel && cacheTier(srcLevel) == CacheTier::DISK
+        bool const retainSrcCopy = updateSrc && !defrag && dstLevel < srcLevel
+            && (cacheTier(srcLevel) == CacheTier::DISK || cacheTier(srcLevel) == CacheTier::REMOTE)
             && mKeepCopyAfterRestoreAt.at(srcLevel);
         thread_local std::vector<PageIndexPair> pageIndices;
         pageIndices.clear();
@@ -3366,6 +4522,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             [&]()
             {
                 auto const finishEvent = tempStream.takeFinishEvent();
+                copyFinishEvent = finishEvent;
                 for (std::size_t i = 0; i < srcPages.size(); ++i)
                 {
                     dstSlots.at(i).readyEvent = finishEvent;
@@ -3382,8 +4539,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             CUstream const stream = tempStream.get();
             if (!pageIndices.empty())
             {
-                submitMigrationBatch(
-                    dstLevel, srcLevel, batchingLayerGroupId, pageIndices.data(), pageIndices.size(), stream);
+                submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, pageIndices.data(), pageIndices.size(),
+                    stream, requireRemoteWriteConfirm);
             }
         }
         updateReadyEvents.run();
@@ -3409,9 +4566,9 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 // for it too. Merge before exchangeSlot, so nothing that can throw runs between the exchange and the
                 // level update. The pages of a batch share one finish event, so this merges once per pending write.
                 std::optional<CachedCudaEvent> srcSlotReady;
-                if (mDiskWriteThrough && cacheTier(srcLevel) == CacheTier::HOST_MEM)
+                if (mColdWriteThrough && cacheTier(srcLevel) == CacheTier::HOST_MEM)
                 {
-                    if (auto pending = pendingDiskWrite(*srcPages.at(i)); !pending.isClosed())
+                    if (auto pending = pendingColdWrite(*srcPages.at(i)); !pending.isClosed())
                     {
                         auto const key = std::make_pair(srcPages.at(i)->readyEvent.handle(), pending.handle());
                         auto merged = std::find_if(mergedPendingWrites.begin(), mergedPendingWrites.end(),
@@ -3467,6 +4624,32 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     }
     catch (...)
     {
+        // When an in-place copy (write-through, updateSrc=false) fails after enqueuing reads of source host pages on
+        // tempStream, no RetainedCopy entry will be created to carry pendingColdWrite; fence every source page so
+        // later reuse of its slot waits for the already-enqueued stream copy to finish.
+        if (!updateSrc && !copyFinishEvent.isClosed())
+        {
+            std::vector<std::pair<CUevent, CachedCudaEvent>> mergedBySrcEvent;
+            for (auto const& page : srcPages)
+            {
+                try
+                {
+                    CUevent const srcEv = page->readyEvent.handle();
+                    auto it = std::find_if(mergedBySrcEvent.begin(), mergedBySrcEvent.end(),
+                        [srcEv](auto const& entry) { return entry.first == srcEv; });
+                    if (it == mergedBySrcEvent.end())
+                    {
+                        std::vector<CachedCudaEvent> events{page->readyEvent, copyFinishEvent};
+                        it = mergedBySrcEvent.emplace(mergedBySrcEvent.end(), srcEv, mergeEvents(events));
+                    }
+                    page->readyEvent = it->second;
+                }
+                catch (...)
+                {
+                    static_cast<void>(cuEventSynchronize(copyFinishEvent.handle()));
+                }
+            }
+        }
         for (auto& s : dstSlots)
         {
             // exchangeSlot transfers successful destinations into pages. An
@@ -3983,6 +5166,12 @@ void StorageManager::releaseMemory(bool discard)
     }
     // Complete codec copies before any source buffer is unmapped.
     cuCheck(cuCtxSynchronize());
+    if (mRemoteIoPool != nullptr)
+    {
+        mRemoteIoPool->promoteAllBackground();
+        mRemoteIoPool->waitIdle();
+        reapQuiescedRemoteTransfers();
+    }
     mSleepingPoolSlots = slotCounts;
     for (CacheLevel level{0}; level < slotCounts.size(); ++level)
     {

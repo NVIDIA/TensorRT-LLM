@@ -351,6 +351,48 @@ def test_the_multimodal_token_count_must_match_the_placeholder_indices():
         _forward(_model(), _params(8, 9), indices=(1,))
 
 
+def test_composite_forwards_vocab_shard_hooks_and_recurrent_class_flags():
+    hooks = object()
+
+    class _ShardedRecurrentLlm(_TinyLlm):
+        resets_recurrent_state_in_context = True
+        inforward_snapshot_min_main = 1
+        inforward_snapshot_max_tail = 64
+
+        def __init__(self, model_config):
+            super().__init__(model_config)
+            self._sharded = True
+            self.runtime_hooks = hooks
+
+        @property
+        def samples_from_vocab_shards(self) -> bool:
+            return self._sharded
+
+    class _ShardedRecurrentModel(MultimodalModelForCausalLM):
+        llm_class = _ShardedRecurrentLlm
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(_TinyTower, "model.visual.", ("image",))
+        }
+
+    assert _TinyModel.resets_recurrent_state_in_context is False
+    assert _TinyModel.inforward_snapshot_min_main == 0
+    assert _TinyModel.inforward_snapshot_max_tail == 0
+
+    assert _ShardedRecurrentModel.resets_recurrent_state_in_context is True
+    assert _ShardedRecurrentModel.inforward_snapshot_min_main == 1
+    assert _ShardedRecurrentModel.inforward_snapshot_max_tail == 64
+
+    default_model = _model()
+    assert default_model.samples_from_vocab_shards is False
+    assert default_model.runtime_hooks is None
+
+    model = _model(_ShardedRecurrentModel)
+    assert model.samples_from_vocab_shards is True
+    assert model.runtime_hooks is hooks
+    model.llm._sharded = False
+    assert model.samples_from_vocab_shards is False
+
+
 def test_multimodal_forwards_model_declaration_hooks_to_llm_class() -> None:
     from tensorrt_llm._torch.models.modeling_utils import (
         resolve_language_model_config,

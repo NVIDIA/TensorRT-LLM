@@ -72,6 +72,7 @@ REASONING_PARSER = "mistral_large_4"
 
 # Count launched ranks when each tray only sees its four local GPUs.
 _EIGHT_RANKS = pytest.mark.skip_less_mpi_world_size(8)
+_SIXTEEN_RANKS = pytest.mark.skip_less_mpi_world_size(16)
 
 # The engine bounds every target serves (per rank under attention DP): 16 sequences, unchunked
 # steps of up to 32768 tokens (a whole 32K prompt in one step), CUDA graphs padded over batches
@@ -105,18 +106,21 @@ PROFILES_WITHOUT_DSPARK = ["full"]
 def pytest_generate_tests(metafunc):
     """Run each gate test at every deployment its target serves.
 
-    A deployment is the target's layout on four ranks of one node or on eight over two nodes of
-    four, at the 32K recipe or at the 1M envelope: ``tep4``, ``tep8``, ``tep4_1m``, ``tep8_1m``.
+    A deployment is the target's layout on four, eight or sixteen ranks, at the 32K recipe or
+    at the 1M envelope: e.g. ``tp4``, ``tp8``, ``tp16``, ``tp4_1m``, ``tp8_1m``, ``tp16_1m``.
     """
     if "deployment" not in metafunc.fixturenames:
         return
-    metafunc.parametrize(
-        "deployment",
-        [
-            pytest.param(name, marks=_EIGHT_RANKS) if name.split("_")[0].endswith("8") else name
-            for name in metafunc.cls.deployments()
-        ],
-    )
+    params = []
+    for name in metafunc.cls.deployments():
+        base = name.split("_")[0]
+        if base.endswith("16"):
+            params.append(pytest.param(name, marks=_SIXTEEN_RANKS))
+        elif base.endswith("8"):
+            params.append(pytest.param(name, marks=_EIGHT_RANKS))
+        else:
+            params.append(name)
+    metafunc.parametrize("deployment", params)
 
 
 @contextlib.contextmanager
@@ -124,7 +128,7 @@ def _iteration_coverage(llm: LLM, path: Path, coverage: dict):
     """One stats consumer for raw evidence, rank coverage and this workload's AL."""
     stop = threading.Event()
     errors, spec_stats = [], []
-    llm.get_stats(timeout=0.1)
+    llm.get_stats(timeout=5.0)
 
     def drain(stream):
         for item in llm.get_stats(timeout=0.1):

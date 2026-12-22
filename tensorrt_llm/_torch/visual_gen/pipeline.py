@@ -47,11 +47,13 @@ from tensorrt_llm.visual_gen.params import MediaRole, declared_type_mismatch, is
 
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
 from .checkpoints import WeightLoader
+from .config import clear_attention_metadata_state
 from .cuda_graph_runner import (
     BlockCUDAGraphRunner,
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
     SharedGraphPool,
+    cuda_graph_warmup_scope,
     wrap_blocks_with_cuda_graphs,
 )
 from .mapping import _VisualGenAutotuneDist
@@ -1840,9 +1842,10 @@ class BasePipeline(nn.Module):
             key for schedule in schedules.values() for key in schedule.warmup_keys
         }
         try:
-            for key in sorted(keys):
-                self._forced_quant_ignore_key = key
-                self._run_fixed_warmup_pass(shapes, steps)
+            with cuda_graph_warmup_scope():
+                for key in sorted(keys):
+                    self._forced_quant_ignore_key = key
+                    self._run_fixed_warmup_pass(shapes, steps)
         finally:
             self._forced_quant_ignore_key = None
             self._publish_denoise_step(None)
@@ -2424,6 +2427,31 @@ class BasePipeline(nn.Module):
 
         return (latents, extra_stream_latents) if has_extra_streams else latents
 
+    def _iter_attention_metadata_states(self) -> Iterator[Dict[str, Any]]:
+        """Yield distinct component attention_metadata_state dicts owned by this pipeline."""
+        seen: Set[int] = set()
+        candidates: List[Any] = []
+        pipeline_config = getattr(self, "pipeline_config", None)
+        model_configs = getattr(pipeline_config, "model_configs", None)
+        if isinstance(model_configs, dict):
+            for cfg in model_configs.values():
+                candidates.append(getattr(cfg, "attention_metadata_state", None))
+        if hasattr(self, "transformer") or getattr(self, "_transformer_quant_dispatchers", None):
+            for _, model in self.transformer_quant_models():
+                candidates.append(
+                    getattr(getattr(model, "model_config", None), "attention_metadata_state", None)
+                )
+        for state in candidates:
+            if not isinstance(state, dict) or id(state) in seen:
+                continue
+            seen.add(id(state))
+            yield state
+
+    def _clear_attention_metadata_caches(self) -> None:
+        """Clear TRTLLM and FlashInfer plan/metadata caches after graph teardown."""
+        for state in self._iter_attention_metadata_states():
+            clear_attention_metadata_state(state)
+
     def cleanup(self):
         """Call before dist.destroy_process_group()."""
         self._profiler.close_window()
@@ -2440,6 +2468,7 @@ class BasePipeline(nn.Module):
             runner.clear()
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
+        self._clear_attention_metadata_caches()
         # Captured graphs hold addresses inside the CE pool until their runners clear.
         context = getattr(self, "_ulysses_ce_context", None)
         if context is not None:

@@ -295,8 +295,7 @@ def snapshot_gdn_mtp_replay_work_items(
 class ReplaySlotIndices:
     """A static device buffer of the batch's replay slots.
 
-    A cache manager whose replay buffers have slots of their own
-    (``replay_layer_group_id``) hands them out through
+    A cache manager with separate replay slots hands them out through
     ``get_replay_state_indices``; they are copied into one buffer, so CUDA
     graphs keep reading the same address. Otherwise the replay buffers share
     the recurrent-state slots.
@@ -313,7 +312,11 @@ class ReplaySlotIndices:
         self, kv_cache_manager, batch_request_ids, state_indices: torch.Tensor
     ) -> torch.Tensor:
         """The batch's replay slots: the static buffer, filled, or ``state_indices``."""
-        if getattr(kv_cache_manager, "replay_layer_group_id", None) is None:
+        # Live 2FP4 histories have independent rows without a V2 layer group.
+        uses_replay_slots = getattr(kv_cache_manager, "uses_replay_slots", None)
+        if uses_replay_slots is None:
+            uses_replay_slots = getattr(kv_cache_manager, "replay_layer_group_id", None) is not None
+        if not uses_replay_slots:
             return state_indices
         batch_size = len(batch_request_ids)
         indices = kv_cache_manager.get_replay_state_indices(batch_request_ids)
