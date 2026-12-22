@@ -1047,9 +1047,8 @@ def generate_visual_gen_schema() -> dict:
             },
             "else": {
                 "properties": {
-                    "gather_mode": {"const": "nccl"},
-                    "reduce_scatter_mode": {"const": "nccl"},
-                    "row_align": {"const": 1},
+                    "tp_gather_mode": {"const": "nccl"},
+                    "tp_reduce_scatter_mode": {"const": "nccl"},
                 },
             },
         }

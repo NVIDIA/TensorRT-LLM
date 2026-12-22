@@ -833,35 +833,24 @@ class ParallelConfig(StrictBaseModel):
         ),
     )
 
-    gather_mode: Literal["nccl", "copy_engine"] = Field(
+    tp_gather_mode: Literal["nccl", "auto", "copy_engine"] = Field(
         "nccl",
         status="prototype",
         description=(
-            "Token-sharded TP input gather backend: 'nccl' or 'copy_engine'. "
-            "The copy-engine path overlaps FP8 block-scale projection GEMMs with gathers "
-            "and falls back to NCCL when unavailable. Non-default values require "
-            "tp_layout='token_sharded'."
+            "Token-sharded TP input gather backend for eligible FP8 block-scale projections. "
+            "'nccl' uses NCCL, 'auto' tries copy engines with NCCL fallback, "
+            "and 'copy_engine' raises if the copy-engine backend is unavailable. "
+            "Non-default values require tp_layout='token_sharded'."
         ),
     )
-    reduce_scatter_mode: Literal["nccl", "copy_engine"] = Field(
+    tp_reduce_scatter_mode: Literal["nccl", "auto", "copy_engine"] = Field(
         "nccl",
         status="prototype",
         description=(
-            "Token-sharded TP output reduction backend: 'nccl' or 'copy_engine', "
-            "independent of gather_mode. The copy-engine path overlaps eligible FP8 "
-            "row GEMMs with transfers and falls back to NCCL when unavailable or below "
-            "its crossover threshold. Non-default values require tp_layout='token_sharded'."
-        ),
-    )
-    row_align: int = Field(
-        1,
-        ge=1,
-        strict=True,
-        status="prototype",
-        description=(
-            "Token-sharded TP row alignment: pad each sample so every rank's row count "
-            "is a multiple of this positive integer. Larger values can increase padding and "
-            "workspace use. Values other than 1 require tp_layout='token_sharded'."
+            "Token-sharded TP output reduction backend for eligible FP8 block-scale projections. "
+            "'nccl' uses NCCL, 'auto' tries copy engines with NCCL fallback, and 'copy_engine' "
+            "raises if the backend is unavailable or the shard is below the row threshold. "
+            "Non-default values require tp_layout='token_sharded'."
         ),
     )
 
@@ -952,11 +941,11 @@ class ParallelConfig(StrictBaseModel):
     def _validate_tp_layout(self) -> "ParallelConfig":
         # async_ulysses is excluded transitively (it requires ulysses_size > 1).
         if not self.token_sharded_tp and (
-            self.gather_mode != "nccl" or self.reduce_scatter_mode != "nccl" or self.row_align != 1
+            self.tp_gather_mode != "nccl" or self.tp_reduce_scatter_mode != "nccl"
         ):
             raise ValueError(
-                "parallel_config.gather_mode/reduce_scatter_mode='copy_engine' and "
-                "row_align != 1 require tp_layout='token_sharded'."
+                "parallel_config.tp_gather_mode and tp_reduce_scatter_mode require "
+                "tp_layout='token_sharded' for values other than 'nccl'."
             )
         if self.token_sharded_tp:
             if self.tp_size == 1:

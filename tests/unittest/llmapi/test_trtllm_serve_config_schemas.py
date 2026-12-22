@@ -1191,45 +1191,38 @@ def test_cold_page_format_rules_match_runtime(config: dict, valid: bool) -> None
     ("parallel_config", "valid"),
     [
         ({}, True),
-        ({"gather_mode": "nccl", "reduce_scatter_mode": "nccl", "row_align": 1}, True),
-        ({"tp_layout": "replicated", "row_align": 1}, True),
+        ({"tp_gather_mode": "nccl", "tp_reduce_scatter_mode": "nccl"}, True),
+        ({"tp_layout": "replicated", "tp_gather_mode": "nccl"}, True),
         ({"tp_layout": "token_sharded", "tp_size": 2}, True),
         *[
             (
                 {
                     "tp_layout": "token_sharded",
                     "tp_size": 4,
-                    "gather_mode": gather,
-                    "reduce_scatter_mode": reduce_scatter,
-                    "row_align": 64,
+                    "tp_gather_mode": gather,
+                    "tp_reduce_scatter_mode": reduce_scatter,
                 },
                 True,
             )
-            for gather in ("nccl", "copy_engine")
-            for reduce_scatter in ("nccl", "copy_engine")
+            for gather in ("nccl", "auto", "copy_engine")
+            for reduce_scatter in ("nccl", "auto", "copy_engine")
         ],
         *[
             ({**layout, field: value}, False)
             for layout in ({}, {"tp_layout": None}, {"tp_layout": "replicated"})
-            for field, value in (
-                ("gather_mode", "copy_engine"),
-                ("reduce_scatter_mode", "copy_engine"),
-                ("row_align", 64),
-            )
+            for field in ("tp_gather_mode", "tp_reduce_scatter_mode")
+            for value in ("auto", "copy_engine")
         ],
         *[
             ({"tp_layout": "token_sharded", "tp_size": 4, field: value}, False)
             for field, value in (
-                ("gather_mode", "invalid"),
-                ("gather_mode", None),
-                ("reduce_scatter_mode", "invalid"),
-                ("reduce_scatter_mode", None),
-                ("row_align", 0),
-                ("row_align", -1),
-                ("row_align", True),
-                ("row_align", "64"),
-                ("row_align", 1.5),
-                ("row_align", None),
+                ("tp_gather_mode", "invalid"),
+                ("tp_gather_mode", None),
+                ("tp_reduce_scatter_mode", "invalid"),
+                ("tp_reduce_scatter_mode", None),
+                ("gather_mode", "nccl"),
+                ("reduce_scatter_mode", "nccl"),
+                ("row_align", 1),
                 ("tp_size", 1),
                 ("ulysses_size", 2),
                 ("ring_size", 2),

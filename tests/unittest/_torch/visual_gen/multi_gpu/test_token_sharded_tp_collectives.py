@@ -2019,7 +2019,8 @@ def _logic_adapters_ce_reduce_scatter(rank, world_size, device):
             f"(NCCL MLP compiled vs eager: {drift_ref:.3e})",
             device,
         )
-    # Exercise production dispatch for the real-time shape and a larger bias-free projection.
+    # Exercise automatic fallback for the real-time shape and a larger bias-free projection.
+    tp_ce.reduce_scatter_mode = "auto"
     with patch(
         "tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp.MIN_CE_REDUCE_SCATTER_ROWS", 8192
     ):
@@ -2726,17 +2727,18 @@ def _logic_parallel_config_gather(rank, world_size, device):
             path.write_text(
                 "model: /tmp/token-sharded-synthetic\nparallel_config:\n"
                 f"  tp_size: {world_size}\n  tp_layout: token_sharded\n"
-                f"  gather_mode: {gather_mode}\n  row_align: 64\n"
+                f"  tp_gather_mode: {gather_mode}\n"
             )
             args = VisualGenArgs.from_yaml(path)
         vgm = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
         config = DiffusionModelConfig(parallel=args.parallel_config, visual_gen_mapping=vgm)
         tp = TokenShardedTP.from_model_config(config)
         _, consumers, _ = _shared_input_parts(rank, world_size, device, gather_mode, tp=tp)
+        expected_align = 64 if gather_mode == "copy_engine" else 1
         for rows in (64, 192):
             plan = tp.begin(1, rows * world_size - 1)
             _check(
-                plan.local_rows == rows and plan.is_padded and tp.row_align == 64,
+                plan.local_rows == rows and plan.is_padded and tp.row_align == expected_align,
                 "YAML row alignment did not reach the token plan",
                 device,
             )
@@ -2775,31 +2777,32 @@ def _logic_parallel_config_collectives(rank, world_size, device):
 
     rs = _rs_module()
     for gather_mode in ("nccl", "copy_engine"):
-        for reduce_mode in ("nccl", "copy_engine"):
+        for reduce_mode in ("nccl", "auto"):
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "serving.yaml"
                 path.write_text(
                     "model: /tmp/token-sharded-synthetic\nparallel_config:\n"
                     f"  tp_size: {world_size}\n  tp_layout: token_sharded\n"
-                    f"  gather_mode: {gather_mode}\n  reduce_scatter_mode: {reduce_mode}\n"
-                    "  row_align: 64\n"
+                    f"  tp_gather_mode: {gather_mode}\n  tp_reduce_scatter_mode: {reduce_mode}\n"
                 )
                 args = VisualGenArgs.from_yaml(path)
             vgm = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
             config = DiffusionModelConfig(parallel=args.parallel_config, visual_gen_mapping=vgm)
             tp = TokenShardedTP.from_model_config(config)
             col, mlp = _shared_biased_mlp_parts(rank, world_size, device, tp)
+            expected_align = 1 if gather_mode == reduce_mode == "nccl" else 64
+            expected_reduce = "copy_engine" if reduce_mode == "auto" else "nccl"
             for rows in (64, rs.CHUNK_ROWS + 64):
-                # Both shapes pad, remain 64-row aligned, and straddle production dispatch.
+                # Both shapes pad and straddle the copy-engine crossover.
                 plan = tp.begin(1, rows * world_size - 1)
                 _check(
-                    plan.local_rows == rows and plan.is_padded and tp.row_align == 64,
+                    plan.local_rows == rows and plan.is_padded and tp.row_align == expected_align,
                     "YAML row alignment did not reach the token plan",
                     device,
                 )
                 _check(
                     tp.effective_gather_mode == gather_mode
-                    and tp.effective_reduce_scatter_mode == reduce_mode,
+                    and tp.effective_reduce_scatter_mode == expected_reduce,
                     "YAML modes did not reach real transports",
                     device,
                 )
@@ -2816,7 +2819,7 @@ def _logic_parallel_config_collectives(rank, world_size, device):
                     _check(issued.call_count == 1, "YAML CE gather was not shared", device)
                 else:
                     shared = tp.share_input(loc, (col, mlp))
-                if reduce_mode == "copy_engine":
+                if reduce_mode == "auto":
                     transport = tp._rs_state.transport
                     with patch.object(transport, "begin", wraps=transport.begin) as rounds:
                         actual = col(shared), mlp(shared)

@@ -22,6 +22,7 @@ from typing import NamedTuple, NoReturn, TypeVar, cast
 import torch
 import torch.distributed as dist
 
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
 from .ce_transport import CeTransport
@@ -481,24 +482,34 @@ class CeState:
                 "capture; run an eager warm-up call first."
             )
         self.ce = CeTransport.create(self.group, self._device, min_channels)
-        ok = self.ce is not None
-        reason = "" if ok else "CE transport unavailable"
-        if self.ce is not None:
-            self.pool = self.ce.pool
-            self.pool.timeout_ms = self.timeout_ms
+        self.reason = ""
+        if self.ce is None:
+            self.reason = "CE transport unavailable"
+            self._warned = True  # The shared factory already logged its detailed verdict.
+        else:
             try:
-                self._make_transport()
+                major, minor = torch.cuda.get_device_capability(self._device)
+                supported = [False] * self.world_size
+                dist.all_gather_object(supported, is_sm_100f(major * 10 + minor), group=self.group)
+                if all(supported):
+                    self.pool = self.ce.pool
+                    self.pool.timeout_ms = self.timeout_ms
+                    self._make_transport()
+                else:
+                    self.reason = "FP8 block-scale copy engines require SM100-family GPUs"
+                    self.ce.close()
+                    self.ce = None
+                    self._warn(f"{what} unavailable for group {self.group_name!r}: {self.reason}.")
             except Exception as exc:
                 self._probed = True
                 self.reason = f"{what} setup failed: {type(exc).__name__}: {exc}"
-                self.ce.close()
-                self.ce = None
+                if self.ce is not None:
+                    self.ce.close()
+                    self.ce = None
                 self.pool = None
                 raise
-        else:
-            self._warned = True  # The shared factory already logged its detailed verdict.
+        ok = self.ce is not None
         self._available = self.effective = ok
-        self.reason = reason
         self._probed = True
         return ok
 

@@ -815,8 +815,8 @@ def test_workspace_growth_discards_views():
     assert new is not old
 
 
-@pytest.mark.parametrize("interruption", [None, "eager", "capture"])
-def test_state_uses_collective_transport_factory(monkeypatch, interruption):
+@pytest.mark.parametrize("case", ["normal", "eager", "capture", "unsupported_peer"])
+def test_state_uses_collective_transport_factory(monkeypatch, case):
     ce = _Transport()
     calls = []
 
@@ -832,28 +832,41 @@ def test_state_uses_collective_transport_factory(monkeypatch, interruption):
     monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(ws.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(ws.CeTransport, "create", create)
+    monkeypatch.setattr(ws.torch.cuda, "get_device_capability", lambda device: (10, 0))
+
+    def agree_capability(results, local_supported, *, group):
+        assert local_supported
+        results[:] = [local_supported, case != "unsupported_peer"]
+
     group = SimpleNamespace(group_name="test")
     state = State(group, "test")
-    assert state.probe_once(min_channels=3, what="gather")
-    assert state.probe_once(min_channels=3, what="gather")
+    supported = case != "unsupported_peer"
+    with monkeypatch.context() as probe:
+        probe.setattr(ws.dist, "all_gather_object", agree_capability)
+        assert state.probe_once(min_channels=3, what="gather") is supported
+        assert state.probe_once(min_channels=3, what="gather") is supported
     assert calls == [(group, torch.device("cpu"), 3)]
+    if not supported:
+        assert "SM100-family GPUs" in state.reason
+        assert ce.pool.released and state.transport is state.ce is state.pool is None
+        return
     assert state.transport.ce is ce and state.pool is ce.pool
     State.register(state)
     workspace = state.transport
     workspace._reserve(512, 2, 3)
     workspace.view((0, "payload"), lambda: torch.ones(8))
-    if interruption is not None:
-        monkeypatch.setattr(ws, "_is_capturing", lambda: interruption == "capture")
+    if case != "normal":
+        monkeypatch.setattr(ws, "_is_capturing", lambda: case == "capture")
         workspace.open(0, [(1, 0)])
         workspace.reset()
         monkeypatch.setattr(ws, "_is_capturing", lambda: False)
-        ce.recoverable = interruption == "eager"
+        ce.recoverable = case == "eager"
     State.release("test")
     assert ce.pool.released and not workspace._views
     assert state._closed and state.transport is state.ce is state.pool is None
     with pytest.raises(KeyError):
         State.get("test")
-    assert ("recover" in ce.events) == (interruption == "eager")
+    assert ("recover" in ce.events) == (case == "eager")
     state.close()
     State.release("test")
 

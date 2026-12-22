@@ -536,7 +536,7 @@ class CeGatherState(CeState):
             return
         if self.transport._captured and self.pool is not None and self.pool.reserved:
             self.effective = False
-            self.reason = "shape exceeds captured CE gather capacity; using NCCL for this shape"
+            self.reason = "shape exceeds captured CE gather capacity"
             return
         if _is_capturing():
             raise RuntimeError(

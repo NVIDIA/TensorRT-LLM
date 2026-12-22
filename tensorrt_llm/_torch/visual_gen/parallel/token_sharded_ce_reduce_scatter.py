@@ -670,9 +670,7 @@ class CeReduceScatterState(CeState):
             return
         if self.transport._captured and self.pool is not None and self.pool.reserved:
             self.effective = False
-            self.reason = (
-                "shape exceeds captured CE reduce-scatter capacity; using NCCL for this shape"
-            )
+            self.reason = "shape exceeds captured CE reduce-scatter capacity"
             return
         if _is_capturing():
             raise RuntimeError(
