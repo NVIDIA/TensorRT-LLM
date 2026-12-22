@@ -4,6 +4,7 @@
 
 from contextlib import nullcontext
 from copy import copy
+from functools import partial
 from itertools import accumulate
 from types import SimpleNamespace
 
@@ -1169,7 +1170,7 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     manager_requests: tuple[CSA2CacheManager, list[LlmRequest]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import indexer as dsa_indexer
+    from tensorrt_llm._torch.attention.backends.sparse.params import csa2_indexer_logits_budget
     from tensorrt_llm._torch.metadata import KVCacheParams
 
     if torch.cuda.get_device_capability()[0] != 10:
@@ -1214,13 +1215,14 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     assert not get_attention_workspace_is_chunked_prefill_bounded(model_config)
     # At this power-of-two geometry, eager and graph arenas have equal size.
     # Compare the estimator declaration against real retained GPU storage, plus
-    # one prefill indexer group's FP32 logits (8 rows x 512 columns, or the
-    # element budget) and block maxima. Per attended token, the ratio-1 owner's
+    # one prefill group's FP32 logits (padded to 16 rows x 512 columns even
+    # under a sub-tile budget) and block maxima. Per attended token, the ratio-1 owner's
     # shared bank stages a BF16 row and a selection word, and one indexer group
     # gathers a 69-byte key; neither depends on the logits budget.
     rate = 512 * 2 + 4 + 69
-    for budget, logits in ((1 << 31, 8 * 512), (1024, 1024)):
-        monkeypatch.setattr(dsa_indexer, "_INDEXER_MQA_LOGITS_ELEM_BUDGET", budget)
+    logits = 16 * 512
+    for budget in (1 << 31, 1024):
+        monkeypatch.setenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", str(budget))
         assert get_attention_workspace_fixed_bytes(
             model_config,
             Mapping(),
@@ -1228,8 +1230,38 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
             max_num_tokens=8,
             max_seq_len=512,
             enable_cuda_graph=True,
-        ) == 2 * expected + 4 * (logits + logits // 8)
+        ) == 2 * expected + 4 * (logits + logits // 8) + 4 * (2 * 512 + 2 * 512 // 8)
         assert get_attention_workspace_bytes_per_token(model_config, Mapping()) == rate
+
+    monkeypatch.setattr(CSA2TrtllmMetadata, "workspace_reservation_bytes", lambda *a, **kw: 0)
+    model_config.extra_attrs = {}
+    monkeypatch.setenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", str(1 << 28))
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    wide = partial(
+        get_attention_workspace_fixed_bytes,
+        model_config,
+        Mapping(),
+        max_batch_size=512,
+        max_num_tokens=512,
+        max_seq_len=1 << 20,
+        enable_cuda_graph=False,
+    )
+    prefill, decode = 1 << 30, 2 << 30
+    assert wide() == (prefill + decode) * 9 // 8
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert wide() == prefill * 9 // 8
+    assert wide(enable_cuda_graph=True) == (prefill + decode) * 9 // 8
+    metadata.csa2_request_query_ranges = [(0, 8192)]
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_start_positions = [253952]
+    metadata.csa2_global_max_positions = {1: 131072, 3: 262144}
+    manager.indexer_logits_budget = csa2_indexer_logits_budget(model_config)
+    metadata._prepare_indexer_plans(lambda _, rows: rows)
+    assert [group.hi - group.lo for group in metadata.csa2_indexer_groups[3]] == [1024] * 8
+    model_config.modeling_v2_target = object()
+    assert wide() == (prefill + decode) * 9 // 8
+    model_config.extra_attrs["csa2_context_swa_layer_limit"] = 1
+    assert wide() == prefill * 9 // 8
 
 
 @pytest.mark.cpu_only
@@ -1272,11 +1304,16 @@ def test_selection_forward_key_names_one_forward(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.parametrize("swa_only", [False, True])
 @pytest.mark.parametrize("attention_dp", [False, True])
 @pytest.mark.parametrize("enable_cuda_graph", [False, True])
+@pytest.mark.parametrize("batch,draft_width,tokens,expected", [(2, 1, 8, 2), (8, 6, 32, 32)])
 def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     monkeypatch: pytest.MonkeyPatch,
     swa_only: bool,
     attention_dp: bool,
     enable_cuda_graph: bool,
+    batch: int,
+    draft_width: int,
+    tokens: int,
+    expected: int,
 ) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend, prims_ts
     from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_bank import (
@@ -1284,7 +1321,9 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
         main_record_owners_reserved_rows,
         main_records_rows_limit,
     )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import decode_capacity
 
+    assert decode_capacity(batch, draft_width, tokens) == expected
     monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "auto")
     monkeypatch.setattr(backend, "is_sm_100f", lambda: True)
     monkeypatch.setattr(backend, "get_sm_version", lambda: 100)
@@ -1340,13 +1379,16 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     config = SimpleNamespace(
         pretrained_config=SimpleNamespace(**config_layout, num_attention_heads=128),
         sparse_attention_config=SimpleNamespace(use_fp8_staging=None),
-        spec_config=None,
+        spec_config=SimpleNamespace(tokens_per_gen_step=draft_width) if draft_width > 1 else None,
         # PrimTS is the default only on the fp8 KV cache, which the model loader records here.
         extra_attrs={"kv_cache_dtype": "fp8"},
     )
     mapping = SimpleNamespace(enable_attention_dp=attention_dp, tp_size=2)
     kwargs = dict(
-        max_batch_size=2, max_num_tokens=8, max_seq_len=512, enable_cuda_graph=enable_cuda_graph
+        max_batch_size=batch,
+        max_num_tokens=tokens,
+        max_seq_len=512,
+        enable_cuda_graph=enable_cuda_graph,
     )
     automatic = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
     widths = {128} if swa_only else {128, 640}
@@ -1355,11 +1397,10 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     for device, heads, _, queries, generation_queries, main_pool_rows in calls:
         assert device == torch.device("cuda", 0)
         assert heads == (128 if attention_dp else 64)
-        assert queries == 8
-        # One generation step of max_batch_size requests, one token each without drafts.
-        assert generation_queries == 2
+        assert queries == tokens
+        assert generation_queries == expected
         # max_batch_size requests of max_seq_len rows at the KV source's ratio of 1.
-        assert main_pool_rows == (0 if swa_only else 2 * 512)
+        assert main_pool_rows == (0 if swa_only else batch * 512)
     config.sparse_attention_config.use_fp8_staging = True
     native = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
     assert automatic == native + 101 * len(widths)
@@ -3958,3 +3999,60 @@ def test_shared_stage_reuse_parity_failure_and_workspace_rate(
     )
     assert md2._csa2_shared_format == "fallback"
     assert launch_tags == ["shared_decode"]
+
+
+@pytest.mark.cpu_only
+def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-SM103 capability and missing native op symbol fail closed in gen_fmha Python helpers."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    gen_fmha.gen_fmha_device_supported.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
+        assert not gen_fmha.gen_fmha_device_supported(0)
+        assert not gen_fmha._gen_fmha_sm103_op_supported(0)
+
+        # Missing native probe symbol on an SM103-capable device must return False without entering CUDA context.
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 3))
+        monkeypatch.setattr(torch.ops, "trtllm", SimpleNamespace())
+
+        def _forbid_cuda_device(_idx: int):
+            raise AssertionError("should not enter CUDA device context when op symbol is missing")
+
+        monkeypatch.setattr(torch.cuda, "device", _forbid_cuda_device)
+        assert gen_fmha.gen_fmha_device_supported(0)
+        assert not gen_fmha._gen_fmha_sm103_op_supported(0)
+    finally:
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On non-SM103 CUDA GPUs, csa2_sparse_gen_fmha fails closed without module-level fused-decode skip."""
+    import tensorrt_llm  # noqa: F401
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    dev = torch.cuda.current_device()
+    if torch.cuda.get_device_capability(dev) != (10, 3):
+        assert not torch.ops.trtllm.csa2_sparse_gen_fmha_supported()
+        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+        with pytest.raises(RuntimeError, match="SM103"):
+            torch.ops.trtllm.csa2_sparse_gen_fmha(
+                torch.zeros((128, 512), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, 64, 512), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, 128), device="cuda", dtype=torch.int32),
+                torch.ones((4,), device="cuda", dtype=torch.int32),
+                torch.ones((2,), device="cuda", dtype=torch.float32),
+                torch.ones((1,), device="cuda", dtype=torch.float32),
+                None,
+                torch.empty((4, 64, 512), device="cuda", dtype=torch.bfloat16),
+            )
+    gen_fmha.gen_fmha_device_supported.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
+        assert not gen_fmha.gen_fmha_device_supported(dev)
+        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+    finally:
+        gen_fmha.gen_fmha_device_supported.cache_clear()

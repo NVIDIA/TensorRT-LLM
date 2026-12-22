@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import json
+from collections.abc import Sequence
+from typing import cast
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -13,15 +16,19 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs
+from tensorrt_llm.executor.zmq_wire.control_stats import kv_event_to_native
 
 __all__ = [
     "ControlClient",
+    "DisaggLoadSnapshot",
     "HEALTH_SERVICE_DEFAULT",
     "HEALTH_SERVICE_INFERENCE_ALIAS",
     "HEALTH_SERVICE_LIVENESS",
     "HEALTH_SERVICE_READINESS",
     "iteration_stats_proto_to_native",
+    "kv_event_proto_to_native",
     "load_info_proto_to_iteration_stat",
+    "parse_disagg_load_info",
 ]
 
 HEALTH_SERVICE_DEFAULT = ""
@@ -252,6 +259,115 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
     return out
 
 
+_MAX_UINT32 = (1 << 32) - 1
+_MAX_UINT64 = (1 << 64) - 1
+_BYTES_LIKE_TYPES = (str, bytes, bytearray, memoryview)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class DisaggLoadSnapshot:
+    """Typed snapshot of ``control_pb2.DisaggLoadInfo`` counters."""
+
+    accepted_aggregated: int = 0
+    accepted_context_only: int = 0
+    accepted_generation_only: int = 0
+    context_done_emitted: int = 0
+    active_handoffs: int = 0
+    expired_handoffs: int = 0
+    released_handoffs: int = 0
+    released_undelivered_handoffs: int = 0
+    pending_cancelled_handoffs: int = 0
+    consumed_handoffs: int = 0
+    failed_handoffs: int = 0
+    gen_watchdog_fired: int = 0
+
+
+_DISAGG_LOAD_FIELDS: tuple[str, ...] = tuple(f.name for f in dataclasses.fields(DisaggLoadSnapshot))
+
+
+def parse_disagg_load_info(load: ProtoMessage | None) -> DisaggLoadSnapshot | None:
+    """Parse ``DisaggLoadInfo`` from a ``LoadInfo`` or ``DisaggLoadInfo`` proto, null-safely."""
+    if load is None:
+        return None
+    full_name = load.DESCRIPTOR.full_name
+    if full_name == pb.control_pb2.LoadInfo.DESCRIPTOR.full_name:
+        if not load.HasField("disagg"):
+            return None
+        disagg: pb.control_pb2.DisaggLoadInfo = cast("pb.control_pb2.LoadInfo", load).disagg
+    elif full_name == pb.control_pb2.DisaggLoadInfo.DESCRIPTOR.full_name:
+        disagg = cast("pb.control_pb2.DisaggLoadInfo", load)
+    else:
+        raise TypeError(f"Expected LoadInfo or DisaggLoadInfo proto, got {full_name}")
+    return DisaggLoadSnapshot(**{name: int(getattr(disagg, name)) for name in _DISAGG_LOAD_FIELDS})
+
+
+def _coerce_handoff_key(item: ProtoMessage | tuple[str, int]) -> pb.disagg_pb2.HandoffKey:
+    if isinstance(item, ProtoMessage):
+        expected = pb.disagg_pb2.HandoffKey.DESCRIPTOR.full_name
+        if item.DESCRIPTOR.full_name != expected:
+            raise TypeError(f"Expected {expected}, got {item.DESCRIPTOR.full_name}")
+        key_msg = cast("pb.disagg_pb2.HandoffKey", item)
+        ctx_id, req_id = key_msg.ctx_instance_id, int(key_msg.disagg_request_id)
+    elif isinstance(item, tuple):
+        if len(item) != 2:
+            raise ValueError(f"Handoff key tuple must have length 2, got {len(item)}")
+        ctx_id, req_id = item
+    else:
+        raise TypeError(f"Expected HandoffKey or (ctx_id, req_id), got {type(item).__name__}")
+    if not isinstance(ctx_id, str) or not ctx_id.strip():
+        raise ValueError("ctx_instance_id must be a non-empty string")
+    if isinstance(req_id, bool) or not isinstance(req_id, int) or not (0 <= req_id <= _MAX_UINT64):
+        raise ValueError(f"disagg_request_id must be uint64, got {req_id!r}")
+    return pb.disagg_pb2.HandoffKey(ctx_instance_id=ctx_id, disagg_request_id=req_id)
+
+
+def _disagg_load_snapshot_to_camel_dict(disagg: DisaggLoadSnapshot) -> dict[str, int]:
+    return {
+        "acceptedAggregated": disagg.accepted_aggregated,
+        "acceptedContextOnly": disagg.accepted_context_only,
+        "acceptedGenerationOnly": disagg.accepted_generation_only,
+        "contextDoneEmitted": disagg.context_done_emitted,
+        "activeHandoffs": disagg.active_handoffs,
+        "expiredHandoffs": disagg.expired_handoffs,
+        "releasedHandoffs": disagg.released_handoffs,
+        "releasedUndeliveredHandoffs": disagg.released_undelivered_handoffs,
+        "pendingCancelledHandoffs": disagg.pending_cancelled_handoffs,
+        "consumedHandoffs": disagg.consumed_handoffs,
+        "failedHandoffs": disagg.failed_handoffs,
+        "genWatchdogFired": disagg.gen_watchdog_fired,
+    }
+
+
+def kv_event_proto_to_native(
+    event: ProtoMessage,
+    *,
+    default_hash_algo: str | None = None,
+) -> dict[str, object] | None:
+    """Convert ``stats_pb2.KvEvent`` to the native dict consumed by ``KvCacheAwareRouter``."""
+    ev = cast("pb.stats_pb2.KvEvent", event)
+    if ev.WhichOneof("data") is None:
+        if int(ev.kind) == int(pb.stats_pb2.KV_EVENT_KIND_ALL_CLEARED):
+            row: dict[str, object] = {
+                "event_id": int(ev.event_id),
+                "window_size": int(ev.window_size),
+                "data": {"type": "all_cleared"},
+            }
+            if ev.HasField("layer_group"):
+                row["layer_group_id"] = int(ev.layer_group)
+            if ev.HasField("dp_rank"):
+                row["attention_dp_rank"] = int(ev.dp_rank)
+            if ev.HasField("hash_algo"):
+                row["hash_algo"] = str(ev.hash_algo)
+            elif default_hash_algo:
+                row["hash_algo"] = default_hash_algo
+            return row
+        return None
+    converted = cast("dict[str, object]", kv_event_to_native(ev))
+    if default_hash_algo and not converted.get("hash_algo"):
+        converted["hash_algo"] = default_hash_algo
+    return converted
+
+
 def load_info_proto_to_iteration_stat(load: ProtoMessage) -> dict[str, object]:
     """Fallback /metrics entry derived from LoadInfo when iteration_stats are unavailable."""
     if load.HasField("sampled_at_unix_nanos") and load.sampled_at_unix_nanos:
@@ -270,6 +386,9 @@ def load_info_proto_to_iteration_stat(load: ProtoMessage) -> dict[str, object]:
             "maxNumBlocks": int(load.kv_blocks_total),
             "freeNumBlocks": max(int(load.kv_blocks_total) - int(load.kv_blocks_used), 0),
         }
+    disagg = parse_disagg_load_info(load)
+    if disagg is not None:
+        out["disaggLoadStats"] = _disagg_load_snapshot_to_camel_dict(disagg)
     return out
 
 
@@ -325,6 +444,82 @@ class ControlClient:
         return await self._stub.GetLoad(
             pb.control_pb2.GetLoadRequest(), timeout=self._eff_timeout(timeout)
         )
+
+    async def get_disagg_load(self, *, timeout: float | None = None) -> DisaggLoadSnapshot | None:
+        """Call ``GetLoad`` and return parsed ``DisaggLoadSnapshot`` or ``None`` if absent."""
+        load = await self.get_load(timeout=timeout)
+        return parse_disagg_load_info(load)
+
+    async def release_handoffs(
+        self,
+        items: Sequence[ProtoMessage | tuple[str, int]] | None = None,
+        *,
+        ctx_instance_id: str | None = None,
+        disagg_request_ids: Sequence[int] | None = None,
+        timeout: float | None = None,
+    ) -> pb.control_pb2.ReleaseHandoffsResponse:
+        """Call ``ControlService.ReleaseHandoffs`` with validated ``HandoffKey`` items."""
+        using_kw = ctx_instance_id is not None or disagg_request_ids is not None
+        if (items is not None) == using_kw:
+            raise ValueError("Pass either items or (ctx_instance_id, disagg_request_ids)")
+        if items is not None:
+            if isinstance(items, _BYTES_LIKE_TYPES):
+                raise TypeError("items must be a sequence of HandoffKey or (ctx_id, req_id)")
+            keys = [_coerce_handoff_key(item) for item in items]
+        else:
+            if ctx_instance_id is None or disagg_request_ids is None:
+                raise ValueError("Both ctx_instance_id and disagg_request_ids are required")
+            if isinstance(disagg_request_ids, _BYTES_LIKE_TYPES):
+                raise TypeError("disagg_request_ids must be a sequence of uint64 integers")
+            keys = [_coerce_handoff_key((ctx_instance_id, rid)) for rid in disagg_request_ids]
+        if not keys:
+            raise ValueError("release_handoffs requires at least one HandoffKey item")
+        req = pb.control_pb2.ReleaseHandoffsRequest(items=keys)
+        return await self._stub.ReleaseHandoffs(req, timeout=self._eff_timeout(timeout))
+
+    async def get_transceiver_state(self, *, timeout: float | None = None) -> bytes:
+        """Call ``ControlService.GetTransceiverState`` and return raw opaque state bytes."""
+        resp = cast(
+            "pb.control_pb2.GetTransceiverStateResponse",
+            await self._stub.GetTransceiverState(
+                pb.control_pb2.GetTransceiverStateRequest(),
+                timeout=self._eff_timeout(timeout),
+            ),
+        )
+        return bytes(resp.state)
+
+    async def get_kv_events(
+        self, *, max_count: int = 0, timeout: float | None = None
+    ) -> pb.stats_pb2.KvEventBatch:
+        """Pull available KV cache events via ``ControlService.GetKvEvents``."""
+        if (
+            isinstance(max_count, bool)
+            or not isinstance(max_count, int)
+            or not (0 <= max_count <= _MAX_UINT32)
+        ):
+            raise ValueError(f"max_count must be uint32, got {max_count!r}")
+        req = pb.control_pb2.GetKvEventsRequest(max_count=max_count)
+        return cast(
+            "pb.stats_pb2.KvEventBatch",
+            await self._stub.GetKvEvents(req, timeout=self._eff_timeout(timeout)),
+        )
+
+    def subscribe_kv_events(
+        self, *, from_event_id: int | None = None, timeout: float | None = None
+    ) -> grpc.aio.UnaryStreamCall[
+        pb.control_pb2.SubscribeKvEventsRequest, pb.stats_pb2.KvEventBatch
+    ]:
+        """Open a server-streaming ``ControlService.SubscribeKvEvents`` subscription."""
+        req = pb.control_pb2.SubscribeKvEventsRequest()
+        if from_event_id is not None:
+            if (
+                isinstance(from_event_id, bool)
+                or not isinstance(from_event_id, int)
+                or not (0 <= from_event_id <= _MAX_UINT64)
+            ):
+                raise ValueError(f"from_event_id must be uint64, got {from_event_id!r}")
+            req.from_event_id = from_event_id
+        return self._stub.SubscribeKvEvents(req, timeout=timeout)
 
     async def get_kv_capacity(self, *, timeout: float | None = None) -> ProtoMessage:
         return await self._stub.GetKvCapacity(

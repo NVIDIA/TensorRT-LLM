@@ -250,6 +250,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      enable_tokenization_cache_split_encode:
+        annotation: bool
+        default: False
+        status: prototype
       prompt_token_cache_config:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.PromptTokenCacheConfig]
         default: null
@@ -530,7 +534,7 @@ methods:
   preprocess:
     parameters:
       inputs:
-        annotation: Union[str, List[int], tensorrt_llm.inputs.data.TextPrompt, tensorrt_llm.inputs.data.TokensPrompt]
+        annotation: Union[str, List[int], tensorrt_llm.inputs.data.TextPrompt, tensorrt_llm.inputs.data.TokensPrompt, tensorrt_llm.inputs.data.EmbedsPrompt]
         default: inspect._empty
       sampling_params:
         annotation: Optional[tensorrt_llm.sampling_params.SamplingParams]
@@ -572,6 +576,10 @@ methods:
         default: 2
     return_annotation: tensorrt_llm.llmapi.engine_client.result.IterationResult
     status: beta
+  check_health:
+    parameters: {}
+    return_annotation: bool
+    status: prototype
   get_data_transceiver_state:
     parameters: {}
     return_annotation: bytes
@@ -644,3 +652,15 @@ properties:
   startup_metrics:
     annotation: dict
     default: None
+  fatal_error:
+    annotation: Optional[BaseException]
+    default: inspect._empty
+  shutdown_started:
+    annotation: bool
+    default: inspect._empty
+  engine_dead:
+    annotation: bool
+    default: inspect._empty
+  executor_available:
+    annotation: bool
+    default: inspect._empty

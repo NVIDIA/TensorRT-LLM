@@ -15,7 +15,7 @@
 """DeCo-Attention on the tcgen05 targets (B200 sm_100a, GB300 sm_103a, Rubin sm_107a).
 
     workspace_size(b, s, sk, h, device, pv, rank, bases, qk, qk_smoothing)  # bytes of the workspace of a call
-    prepare(q, k, v, workspace, pv, valid_seq_lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
+    prepare(q, k, v, workspace, pv, lens, comp, qk)  # q [B, SQ, H, 128], k, v [B, SK, Hkv, 128] -> buffers
     attention(buffers, o, sk, pv, rank, ...)              # the buffers -> BF16 o [B, SQ, H, 128]
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
@@ -40,7 +40,7 @@ Calls:
 
 import torch
 
-from ..constants import COMP_CHANNELS, DEFAULT_QK, MXFP8_COMP_CHANNELS, QK_FORMATS
+from ..constants import COMP_CHANNELS, DEFAULT_QK, MXFP8_COMP_CHANNELS, QK_FORMATS, Lens
 from ..inputs import Compensation
 from ..runtime import Basis, carve, check_caller_basis, num_sms, workspace_bytes
 from . import fp8pv
@@ -113,7 +113,7 @@ def prepare(
     v: torch.Tensor,
     workspace: torch.Tensor,
     pv: str,
-    valid_seq_lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
@@ -126,7 +126,7 @@ def prepare(
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, valid_seq_lens, comp, qk)
+    kernel.prepare(q, k, v, buffers, lens, comp, qk)
     return buffers
 
 
@@ -136,13 +136,13 @@ def attention(
     sk: int,
     pv: str,
     rank: tuple[int, int],
-    valid_seq_lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
 ) -> None:
     """Run the attention on the buffers of prepare into BF16 o [B, SQ, H, 128], on the current stream. sk: the sequence
     length of k and v."""
-    _KERNELS[pv].attention(buffers, o, sk, rank, valid_seq_lens, rescale_threshold, qk)
+    _KERNELS[pv].attention(buffers, o, sk, rank, lens, rescale_threshold, qk)
 
 
 def basis(buffers: dict[str, torch.Tensor], pv: str, bases: str) -> Basis:

@@ -170,6 +170,10 @@ class DisaggSpec:
         """``(nodes, layout)`` of the stated deployment (:func:`plan_layout`)."""
         return plan_layout(self.servers(), self.node_gpus)
 
+    def wall_time(self) -> int:
+        """The deployment's timeout plus teardown of each server and the proxy."""
+        return self.timeout + disagg_driver.STOP_GRACE_S * (len(self.servers()) + 1)
+
     def job_nodes(self) -> int:
         """The nodes the gate's job holds: the deployment's."""
         return self.placement()[0]
@@ -293,7 +297,7 @@ def run_served_gate(
     launch = env.step if nodes > 1 else env.world
     script = steps.servers_script(launch, worlds, directory=directory, nodes=nodes, client=client)
     command = f"bash {shlex.quote(str(script))}"
-    timeout = spec.timeout + disagg_driver.STOP_GRACE_S * (len(worlds) + 1)
+    timeout = spec.wall_time()
     started = time.monotonic()
     result = runner(command, None, timeout)
     combined = result.stdout + result.stderr

@@ -321,7 +321,7 @@ def test_a_prompt_with_an_image_uses_native_ids_only_when_processor_opts_in(
 
 def test_a_forced_tool_call_reaches_the_engine_as_text(tmp_path, test_vlm_placeholders):
     # The forced call's begin prefix is appended to the rendered text.
-    from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
+    from tensorrt_llm.serve.parsers.tool.tool_parser_factory import ToolParserFactory
 
     tokenizer = _RecordingTokenizer()
 
@@ -380,6 +380,8 @@ def test_the_engine_tokenizes_the_text_unless_the_native_renderers_ids_are_the_p
     ("modality", "option", "value"),
     [
         ("audio", "device", "cpu"),
+        ("video", "select_video_frames", None),
+        ("video", "decoded_memory_reserver", None),
         # Only the server can enable a seek, since a crafted file makes it slow.
         ("video", "enable_fast_seek", True),
         ("video", "enable_fast_seek", False),
