@@ -1970,13 +1970,19 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
         # (after the prefill scorer hook below: under MSA_LAZY_PROXY_PLAN that read builds the step's proxy plan).
         step_block_table = None
         kv_indices = None
-        # DECODE_NVFP4_READER: a pure-decode step has no context rows to gather; the Q8KV4 decode reader scores its
-        # generation rows straight from the NVFP4 pages below, under CUDA graph capture too.
-        decode_reader = configured_for_nvfp4 and span is not None and span.row_first == 0
         if configured_for_nvfp4:
             from .kernels import nvfp4_index_k
 
             nvfp4_pages = idx_k_cache
+        # The Q8KV4 decode reader scores only the index head counts the package serves (reader_takes_heads); a layer
+        # with another count (TP4 / TP8: one index head per rank) scores its generation rows on the gathered E4M3
+        # copy below, with the context rows.
+        reader = configured_for_nvfp4 and nvfp4_index_k.reader_takes_heads(
+            int(config.num_index_heads)
+        )
+        # DECODE_NVFP4_READER: a pure-decode step has no context rows to gather; the Q8KV4 decode reader scores its
+        # generation rows straight from the NVFP4 pages below, under CUDA graph capture too.
+        decode_reader = reader and span is not None and span.row_first == 0
         if configured_for_nvfp4 and not decode_reader:
             # NVFP4 index-K: gather the step's NVFP4 pages into contiguous E4M3 pages (the keys vLLM's NVFP4
             # prefill indexer scores) and point both page tables at that copy; the scorers below run unchanged.
@@ -1989,7 +1995,7 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
             rows = int(metadata.num_seqs)
             # MIX_NVFP4_READER: a mixed step gathers only its context rows' pages (they are the prefix of the
             # flattened page order the proxy plan addresses); the generation rows read the NVFP4 pages below.
-            mix_reader = _MIX_NVFP4_READER and span is not None and span.row_first > 0
+            mix_reader = reader and _MIX_NVFP4_READER and span is not None and span.row_first > 0
             if mix_reader:
                 rows = int(span.row_first)
             # NVFP4_STEP_CACHE: the compact page list, its tables and the gather buffer depend on the step only
