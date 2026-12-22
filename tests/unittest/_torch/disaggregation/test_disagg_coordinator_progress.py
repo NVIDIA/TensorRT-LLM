@@ -61,12 +61,16 @@ def test_timeout_drain_exchanges_a_flag_and_each_rank_fails_its_own_requests() -
     req = TransferRequest(1, is_context_only_request=False)
     ranks[0].coordinator.fail_timed_out([req])
 
-    group.run(lambda rank: ranks[rank].coordinator.handle_timeouts_synced())
+    assert group.run(lambda rank: ranks[rank].coordinator.handle_timeouts_synced()) == [True, True]
 
     assert ranks[0].dist.calls == [("tp_allgather_int64", [True])]
     assert ranks[1].dist.calls == [("tp_allgather_int64", [False])]
     assert ranks[0].effects.failed == [("Request timed out (KV transfer)", [req], False)]
     assert ranks[1].effects.failed == [("Request timed out (KV transfer)", [], False)]
+    assert group.run(lambda rank: ranks[rank].coordinator.handle_timeouts_synced()) == [
+        False,
+        False,
+    ]
 
 
 def test_peer_timeout_is_mirrored_through_the_tp_wide_id_union(inflight_cancel, clock) -> None:

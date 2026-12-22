@@ -464,7 +464,7 @@ def _configure_adp_loop_stub(
     loop_kind: str,
     response_scope: str,
 ) -> None:
-    """Wire an idle multi-rank ADP executor whose fetch stops at the queue boundary."""
+    """Wire an idle multi-rank ADP executor whose fetch delegates to a caller-supplied queue callback."""
     executor.enable_attention_dp = True
     executor.dist.tp_size = 2
     executor.dist.pp_size = 2 if loop_kind == "pp" else 1
@@ -844,7 +844,9 @@ def test_synced_timeout_from_handle_responses_is_flushed_before_idle_fetch(
         executor.disagg.pace_idle = Mock()
         pass_num = {"n": 0}
 
-        def prepare_and_schedule(defer_gen_receives: bool = False):
+        def prepare_and_schedule(
+            defer_gen_receives: bool = False,
+        ) -> tuple[ScheduledRequests | None, None]:
             pass_num["n"] += 1
             if pass_num["n"] == 1:
                 return empty_batch, None

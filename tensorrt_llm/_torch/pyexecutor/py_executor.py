@@ -8851,7 +8851,8 @@ class PyExecutor:
         today's routing inputs. Otherwise the states are stashed for it. On a
         timeout vote the coordinator fails this rank's drained buffer (an
         empty list on ranks without a timeout, like handle_timeouts_synced).
-        Returns the coordinator's flush-before-idle-fetch flag.
+        Returns True when either an error vote or a packed timeout vote
+        requires flushing buffered transfer responses before an idle fetch.
         """
         flush_transfer_errors = False
         if result.any_error:
@@ -11367,15 +11368,19 @@ class PyExecutor:
                 self._pending_rank_observations.update(changed)
 
     def _idle_kv_transfer_poll_timeout(self) -> Optional[datetime.timedelta]:
-        """Idle request-queue wait bound while context KV transfers are tracked.
+        """Initial idle request-queue wait bound while disagg work needs polling.
 
-        Returns the KV-transfer poll interval to use as the idle wait when
-        any rank of this engine still tracks a context-only request in the
-        AsyncTransferManager, else None. Under attention DP the ranks own
-        different requests, so the per-rank flags are combined with a TP-wide
-        max; every rank calls this on the (rank-consistent) idle path, so the
-        collective is symmetric. Without attention DP all TP ranks track the
-        same requests and the local flag is authoritative.
+        Returns the KV-transfer poll interval to bound the initial empty-queue
+        read when any rank in this TP group still tracks a context-only request
+        in the AsyncTransferManager, has pending agent recovery, or has pending
+        PP-ring terminations in DisaggPPTerminationHandler, else None. A
+        configured batch_wait_timeout_ms batch-fill wait can add a further
+        delay before the next iteration. Under attention DP the ranks own
+        different requests, so per-rank flags are combined within each TP group
+        via a TP-wide max; every rank in the TP group enters the collective in
+        lockstep and agrees on the decision (rank 0's TP group owns the queue
+        read). Without attention DP all TP ranks track the same requests and
+        the local flag is authoritative.
         """
         transceiver = getattr(self, "kv_cache_transceiver", None)
         transfer_manager = getattr(self, "async_transfer_manager", None)
@@ -11525,9 +11530,12 @@ class PyExecutor:
             # (its KV blocks and recurrent-state snapshot stay pinned) and
             # kv_transfer_timeout_ms then measures idle time instead of
             # transfer time, firing a spurious timeout on the next wake-up.
-            # Keep iterating at the transfer poll interval until the
-            # transfer set is empty. The decision is identical on every
-            # rank (see _idle_kv_transfer_poll_timeout).
+            # The same bounded poll also keeps the idle loop advancing while
+            # agent recovery or PP-ring terminations are pending. Bound the
+            # initial queue read by the transfer poll interval until all three
+            # clear (a configured batch_wait_timeout_ms batch-fill wait can add
+            # a further delay before the next iteration). Ranks within each TP
+            # group agree on the decision (see _idle_kv_transfer_poll_timeout).
             poll_timeout = self._idle_kv_transfer_poll_timeout()
             if poll_timeout is not None:
                 timeout = (poll_timeout if timeout is None else min(
