@@ -285,6 +285,86 @@ def _make_nano_processor(*, sound_config, **overrides):
     return proc
 
 
+def test_nemotron_media_tokenization_cache(monkeypatch) -> None:
+    from collections import UserString
+
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+
+    from tensorrt_llm.inputs.tokenization import MediaTokenizer
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    config = _make_processor().config
+
+    def make(tokenizer: object, enabled: bool = True) -> NemotronHMultimodalInputProcessor:
+        with mock.patch.object(transformers.AutoImageProcessor, "from_pretrained"):
+            return NemotronHMultimodalInputProcessor(
+                "/fake", config, tokenizer, enable_tokenization_cache=enabled
+            )
+
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), pre_tokenizers.ByteLevel(add_prefix_space=False)]
+    )
+    backend.post_processor = processors.TemplateProcessing(
+        single="<s> $A", special_tokens=[("<s>", len(alphabet))]
+    )
+    image = "<img><image></img>"
+    markers = ["<img>", "</img>", "<SPECIAL_11>"]
+    raw = PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="<s>", additional_special_tokens=markers + ["<image>"]
+    )
+    original = TransformersTokenizer(raw)
+    assert NemotronHMultimodalInputProcessor.supports_tokenization_cache
+    assert make(original, False).tokenizer is original
+    local = make(original).tokenizer
+    assert type(local) is TransformersTokenizer and original.tokenizer is raw
+    cached = local.tokenizer
+    options = dict(add_special_tokens=False, return_tensors="pt")
+    prompt = f"history<SPECIAL_11>{image}"
+    for text in (prompt, f"history<SPECIAL_11>edit{image}"):
+        torch.testing.assert_close(local.encode(text, **options), raw.encode(text, **options))
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    assert set(cached._markers) == set(markers)
+    with mock.patch.object(cached, "_tokenizer") as fallback:
+        assert cached([prompt], **options) is fallback.return_value
+        for args in [("<img>",), ("plain text " * 2,), (UserString(prompt),), (prompt, "pair")]:
+            assert cached.encode(*args, **options) is fallback.encode.return_value
+            fallback.encode.assert_called_with(*args, **options)
+        for override in (
+            {"add_special_tokens": True},
+            {"return_tensors": UserString("pt")},
+            {"return_tensors": "np"},
+            {"max_length": 4},
+        ):
+            kwargs = {**options, **override}
+            assert cached.encode(prompt, **kwargs) is fallback.encode.return_value
+            fallback.encode.assert_called_with(prompt, **kwargs)
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    custom = CustomTokenizer(tokenizer_object=raw.backend_tokenizer)
+    assert make(custom).tokenizer is custom
+    for post in (
+        processors.TemplateProcessing(single="$A $A"),
+        processors.BertProcessing(("x", 1), ("y", 2)),
+    ):
+        raw.backend_tokenizer.post_processor = post
+        assert make(raw).tokenizer is raw
+    raw.backend_tokenizer.post_processor = processors.ByteLevel()
+    audio = ["<|im_start|>", "<so_start>", "<so_end>"]
+    raw.add_special_tokens({"additional_special_tokens": audio})
+    omni = make(raw).tokenizer
+    assert isinstance(omni, MediaTokenizer)
+    prompt = "<|im_start|>user<so_start>sound<so_end>"
+    torch.testing.assert_close(omni.encode(prompt, **options), raw.encode(prompt, **options))
+    assert omni._cache.requests == 1
+    assert set(omni._markers) == set(markers + audio)
+
+
 class TestNemotronHMultimodalInputProcessor:
     """Verify token counts produced by NemotronHMultimodalInputProcessor methods."""
 
