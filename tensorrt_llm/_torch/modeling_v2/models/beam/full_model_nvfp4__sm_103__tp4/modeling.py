@@ -327,6 +327,11 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
                 f"the Beam NVFP4 target composes a DFlash drafter only, got "
                 f"{type(spec_config).__name__}"
             )
+        check_drafter_config(
+            read_config(spec_config.speculative_model),
+            checkpoint_config,
+            spec_config.target_layer_ids,
+        )
         self._verify = VerifyTarget(self.model)
         self.draft_config = ModelConfig.from_pretrained(
             spec_config.speculative_model,
@@ -335,11 +340,6 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
         # DFlash stores KV in the drafter activation dtype, independently of target FP8.
         self.draft_config.quant_config.kv_cache_quant_algo = None
         self.draft_config.extra_attrs = model_config.extra_attrs
-        check_drafter_config(
-            read_config(spec_config.speculative_model),
-            checkpoint_config,
-            spec_config.target_layer_ids,
-        )
         # The external drafter has its own config. Size RoPE before its layers are built.
         draft = self.draft_config.pretrained_config
         draft.max_position_embeddings = _draft_position_capacity(

@@ -135,12 +135,7 @@ def checkpoint_refusal(pretrained_config: Any, spec_config: Optional[Any]) -> Op
         config = layout.check_checkpoint(layout.checkpoint_dir_of(pretrained_config))
         if spec_config is not None:
             drafter = layout.read_config(spec_config.speculative_model)
-            # Unset capture layers resolve from the drafter checkpoint, as the runtime
-            # resolves them (DFlashDecodingConfig.resolve_from_checkpoint).
-            layers = spec_config.target_layer_ids
-            if layers is None:
-                layers = (drafter.get("dflash_config") or {}).get("target_layer_ids")
-            layout.check_drafter_config(drafter, config, layers)
+            layout.check_drafter_config(drafter, config, spec_config.target_layer_ids)
     except (ValueError, NotImplementedError) as exc:
         return str(exc)
     return None
