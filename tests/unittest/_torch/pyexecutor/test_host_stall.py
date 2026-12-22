@@ -320,6 +320,100 @@ def test_a_models_own_pin_before_the_loop_keeps_its_result_waits_spinning(
     assert host_completion.host_completion_blocking("result") is left
 
 
+class _LoopEntered(Exception):
+    """Stops the overlap loop at its first iteration, once its entry has run."""
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+def test_a_pin_made_in_before_overlap_loop_is_recorded_at_loop_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The overlap loop calls the model's before_overlap_loop() and only then enters its profiler,
+    whose entry (arm_executor_thread) checks whether the executor thread runs on cores of its own.
+    So a pin made in the hook, as Kimi K3 ULL's step shell makes one (ExecutorThreadPin), is seen
+    and recorded, and the result waits spin. Fail-before: a loop that enters its profiler before it
+    calls the hook checks the thread still unpinned, and its result waits sleep."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock, Mock
+
+    from tensorrt_llm._torch import host_completion
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common import k3_ull_runtime
+    from tensorrt_llm._torch.pyexecutor import profiling, py_executor
+    from tensorrt_llm._torch.pyexecutor.profiling import ProfileController, PyExecutorProfileManager
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+    from tensorrt_llm.metrics.perf import PerfMetricsCollector
+
+    monkeypatch.delenv(host_stall.PIN_CORES_ENV, raising=False)
+    masks = _threads(monkeypatch, {_EXEC_TID: set(_ALL), 101: set(_ALL), 102: set(_ALL)})
+    monkeypatch.setattr(k3_ull_runtime, "smt_siblings", lambda cpu: set(_PAIRS[cpu]))
+    monkeypatch.setattr(k3_ull_runtime, "physical_gpu_index", lambda: 0)
+    order, pins = [], []
+    arm = profiling.arm_executor_thread
+
+    def loop_entry(executor) -> None:
+        order.append("loop entry")
+        arm(executor)
+
+    def before_overlap_loop() -> None:
+        order.append("before_overlap_loop")
+        pins.append(k3_ull_runtime.ExecutorThreadPin.create())
+
+    monkeypatch.setattr(profiling, "arm_executor_thread", loop_entry)
+    # The profiler's entry, as the profile endpoint tests run it, without a GPU.
+    monkeypatch.setenv(profiling.PROFILE_LOG_RANKS_ENV_VAR_NAME, "0")
+    monkeypatch.delenv(profiling.PROFILE_START_STOP_ENV_VAR_NAME, raising=False)
+    monkeypatch.setattr(profiling.torch.cuda, "Event", Mock())
+    monkeypatch.setattr(profiling, "current_cuda_stream", Mock(return_value=None))
+    monkeypatch.setattr(profiling, "get_calibrator", Mock(return_value=Mock()))
+    monkeypatch.setattr(
+        profiling,
+        "runtime_hooks_of",
+        Mock(return_value=SimpleNamespace(iteration_timing_one_event=False)),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(py_executor, "CUASSERT", Mock())
+    monkeypatch.setattr(py_executor.cudart, "cudaSetDevice", Mock())
+
+    executor = PyExecutor.__new__(PyExecutor)
+    executor.device_id = 0
+    executor.iter_counter = 0
+    executor.iter_perf_stats_interval = 1
+    executor.global_rank = 0
+    executor.is_warmup = False
+    executor.print_log = False
+    executor.enable_iter_perf_stats = False
+    executor._is_kv_manager_v2 = False
+    executor.is_benchmark_disagg = False
+    executor.dist = SimpleNamespace(rank=0, pp_size=1)
+    executor.model_engine = SimpleNamespace(
+        model=SimpleNamespace(runtime_hooks=RuntimeHooks()), iter_states="decode"
+    )
+    executor._executor_events = SimpleNamespace(before_overlap_loop=before_overlap_loop)
+    executor._defer_generation_only_release = False
+    executor._overlap_loop_stream_scope = nullcontext
+    executor._postlaunch_admission_scope = nullcontext
+    executor.hang_detector = MagicMock()
+    executor.hang_detector.checkpoint.side_effect = _LoopEntered
+    executor._profile_controller = ProfileController(
+        rank=0,
+        current_iteration=lambda: executor.iter_counter,
+        is_warmup=lambda: False,
+        broadcast_start=lambda config: None,
+        broadcast_stop=lambda: None,
+    )
+    executor._perf_metrics = PerfMetricsCollector()
+    executor.perf_manager = SimpleNamespace(take_encoder_gpu_times_ms=lambda: [])
+    executor._profile_manager = PyExecutorProfileManager(executor)
+
+    with pytest.raises(_LoopEntered):
+        PyExecutor._executor_loop_overlap(executor)
+
+    assert order == ["before_overlap_loop", "loop entry"]
+    assert pins[0] is not None and masks[_EXEC_TID] == {2}
+    assert not host_completion.host_completion_blocking("result")
+
+
 @pytest.mark.usefixtures("host_completion_mode")
 def test_with_0_the_loop_entry_reads_no_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     """With TLLM_HOST_COMPLETION_EVENTS=0 the result waits spin anyway, so the loop entry reads no
