@@ -132,7 +132,7 @@ class DecodeTarget(PagedTarget):
             raise RuntimeError("Could not prepare TEP8 replica routing on all ranks")
         self._balance_plan = plans
 
-    def _expert_join_sms(self, rows: int, captured: bool) -> int:
+    def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
         # Above the 64-row tile, pass the normalized MXFP8 rows directly to the experts.
         if (
             captured

@@ -816,7 +816,7 @@ class LayerTarget:
         ]
         self._next_norm = [L.norm1 for L in layers[1:]] + [w["final_norm"]]
 
-    def _expert_join_sms(self, rows: int, captured: bool) -> int:
+    def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
         if self._quantized_join_min_rows is not None and rows >= self._quantized_join_min_rows:
             return self._prefill_sms
         return 0
@@ -1007,7 +1007,7 @@ class LayerTarget:
         )
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
-        expert_join_sms = self._expert_join_sms(num_tokens, captured)
+        expert_join_sms = self._expert_join_sms(num_tokens, captured, dp_sizes)
         pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
         join_options = {"enable_pdl": True} if self._tp16_prefill and pdl else {}
         # The collective and MXFP8 joins have their own dependency modes.
