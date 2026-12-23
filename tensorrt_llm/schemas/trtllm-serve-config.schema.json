@@ -3994,6 +3994,45 @@
         {
           "if": {
             "properties": {
+              "disk_write_behind_mib": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "disk_write_behind_mib"
+            ]
+          },
+          "then": {
+            "properties": {
+              "disk_cache_size": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "disk_io_threads": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "host_cache_size": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            },
+            "required": [
+              "disk_cache_size",
+              "disk_io_threads",
+              "host_cache_size"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "remote_cache_config": {
                 "properties": {
                   "level": {
@@ -4192,6 +4231,15 @@
           "status": "prototype",
           "title": "Disk Protected Copy Fraction",
           "type": "number"
+        },
+        "disk_write_behind_mib": {
+          "default": 0,
+          "description": "Process-wide host memory budget, in MiB, for asynchronous disk write-behind staging (0 disables it; maximum 1048576 MiB). Evictions from host memory to disk copy pages into staged host buffers so host slots can be reused without waiting for disk writes to finish. The first positive value sets the process cap; later positive instances share it up to min(declared, cap), while instances with 0 bypass write-behind. Requires `use_kv_cache_manager_v2`, `disk_cache_size` > 0, `disk_io_threads` > 0, and an explicit non-negative `host_cache_size`. Only used by KV cache manager v2 with a disk cache.",
+          "maximum": 1048576,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Disk Write Behind Mib",
+          "type": "integer"
         },
         "disk_write_through": {
           "default": false,
