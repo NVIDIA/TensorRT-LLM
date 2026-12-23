@@ -28,6 +28,7 @@ from tensorrt_llm._utils import (
     get_sm_version,
     is_blackwell_datacenter,
     maybe_pin_memory,
+    mpi_disabled,
     normalize_disagg_role,
 )
 from tensorrt_llm.logger import logger
@@ -95,6 +96,7 @@ from .quantization import (
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.mapping import DeviceMeshTopology
 
     from .cache_manager import CSA2CacheManager
 
@@ -700,6 +702,7 @@ class CSA2Indexer(Indexer):
         row_starts: torch.Tensor,
         row_ends: torch.Tensor,
         heads: int,
+        tile_start: int,
     ) -> Optional[torch.Tensor]:
         """DeepGEMM's per-SM split of a multi-request packed group's key ranges.
 
@@ -723,7 +726,7 @@ class CSA2Indexer(Indexer):
         cached = metadata.__dict__.get("_csa2_packed_group_schedules")
         if cached is None or cached[0] is not groups:
             cached = metadata._csa2_packed_group_schedules = (groups, {})
-        key = (kv_source, group.lo, group.hi, visible.data_ptr(), visible.shape[0])
+        key = (kv_source, group.lo, group.hi, tile_start, visible.data_ptr(), visible.shape[0])
         schedule = cached[1].get(key)
         if schedule is None:
             schedule = cached[1][key] = get_mqa_logits_metadata(
@@ -760,6 +763,16 @@ class CSA2Indexer(Indexer):
         if group.width <= 0 and group.sizes is None:
             output[first:last].fill_(-1)
             return
+        # Equal eager shards can receive the IDs directly in the final output.
+        direct = (
+            group.sizes is not None
+            and group.fallback_rows is not None
+            and publish is None
+            and not sharded
+            and last > first
+            and min(group.sizes) == max(group.sizes)
+        )
+        local_ids = output.new_empty((hi - lo, output.shape[1])) if direct else output[lo:hi]
         fused = (
             group.keys > 0
             and group.throwaway_prefix_len is not None
@@ -772,17 +785,18 @@ class CSA2Indexer(Indexer):
                 weights[lo:hi],
                 q_scale[lo:hi],
                 visible,
-                output[lo:hi],
+                local_ids,
             )
         )
         if group.keys > 0 and not fused:
-            # A declined whole request needs fresh storage and the original logits budget.
+            # Stage the prefix once for all scoring tiles on this rank.
             keys, scales, valid, bounds = self._gather_prefix(
                 metadata, kv_source, group.descriptors, group.keys, hi - lo, visible
             )
             step = group.fallback_rows or hi - lo
             for start in range(lo, hi, step):
                 stop = min(start + step, hi)
+                tile_ids = local_ids[start - lo : stop - lo]
                 row_starts, row_ends, row_lengths, row_widths, zeros = bounds[
                     :, start - lo : stop - lo
                 ].unbind(0)
@@ -797,14 +811,21 @@ class CSA2Indexer(Indexer):
                     clean_logits=False,
                     max_seqlen_k=-(-group.width // 8) * 8,
                     schedule_meta=self._packed_group_schedule(
-                        metadata, kv_source, group, visible, row_starts, row_ends, q_data.shape[1]
+                        metadata,
+                        kv_source,
+                        group,
+                        visible,
+                        row_starts,
+                        row_ends,
+                        q_data.shape[1],
+                        start,
                     ),
                 )
                 mask_packed_logits_(logits, valid, row_starts, row_lengths)
                 if publish is not None:
                     publish(logits, valid, 0, start, row_starts, row_ends, row_widths)
                 if group.is_prefill:
-                    self.select_prepared_scores(logits, output[start:stop], zeros, row_lengths)
+                    self.select_prepared_scores(logits, tile_ids, zeros, row_lengths)
                 else:
                     local_prior = (
                         prior[start - prior_start : stop - prior_start]
@@ -818,7 +839,7 @@ class CSA2Indexer(Indexer):
                         local_prior = torch.where(backed, local_prior, -1)
                     self.select_prepared_scores(
                         logits,
-                        output[start:stop],
+                        tile_ids,
                         None,
                         row_lengths,
                         is_prefill=False,
@@ -827,13 +848,23 @@ class CSA2Indexer(Indexer):
                         gvr_prior_indices=local_prior,
                     )
                 finalize_selection_(
-                    output[start:stop],
+                    tile_ids,
                     logits.shape[1],
                     valid=valid,
                     row_starts=row_starts,
                     row_lengths=row_lengths,
                 )
                 del logits
+        if direct:
+            mapping = metadata.mapping
+            assert mapping is not None
+            group_name = (
+                cast("DeviceMeshTopology", mapping).tp_group_name if mpi_disabled() else None
+            )
+            torch.ops.trtllm.allgather_into_tensor(
+                local_ids, output[first:last], mapping.tp_group, group_name
+            )
+            return
         if group.sizes is not None:
             tensors = (output, *sharded)
             gathered = allgather(

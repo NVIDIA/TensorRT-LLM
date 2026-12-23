@@ -23,7 +23,10 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import (
     exit_decoder_replay,
     plan_decoder_replay,
 )
-from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+    CSA2IndexerGroup,
+    CSA2TrtllmMetadata,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     INDEX_PAGE_ROWS,
@@ -37,6 +40,7 @@ from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.math_utils import ceil_div, pad_up
 
 from ._utils import _FakeMetadata, _page_metadata
 
@@ -1265,61 +1269,140 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
 
 
 @pytest.fixture
-def compressed_prefill_metadata(monkeypatch):
+def compressed_prefill_metadata(monkeypatch: pytest.MonkeyPatch) -> CSA2TrtllmMetadata:
     monkeypatch.setattr(CSA2TrtllmMetadata, "indexer_sm", 100)
     metadata = object.__new__(CSA2TrtllmMetadata)
     metadata.is_cuda_graph = False
-    metadata.kv_cache_manager = SimpleNamespace(
-        layout=CSA2Layout((2,), (0,), (0,)), indexer_logits_budget=1 << 29
-    )
     metadata.csa2_num_context_requests = 1
-    metadata.csa2_request_start_positions = [1_032_192]
+    metadata.csa2_request_start_positions = (1_032_192,)
     metadata.csa2_global_max_positions = {0: 524_288}
     return metadata
 
 
+def _compressed_prefill_groups(
+    metadata: CSA2TrtllmMetadata, rank: int, budget: int, *, attention_dp: bool = False
+) -> list[CSA2IndexerGroup]:
+    # Simulate each rank without an MPI process group or a CUDA device mesh.
+    metadata.mapping = SimpleNamespace(
+        tp_size=8, tp_rank=rank, cp_size=1, enable_attention_dp=attention_dp
+    )
+    metadata.kv_cache_manager = SimpleNamespace(
+        layout=CSA2Layout((2,), (0,), (0,)), indexer_logits_budget=budget
+    )
+    metadata._prepare_indexer_plans(lambda _, rows: rows)
+    return metadata.csa2_indexer_groups[0]
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "budget,count,groups",
+    "budget,count,tiles",
     [
-        (1 << 31, 16_304, 1),
         (1 << 29, 8_225, 2),  # Only the last rank needs a second tile.
-        (1 << 23, 16_257, 128),  # A fixed stride of 128 leaves one row in the last tile.
+        (1 << 23, 16_257, 128),  # Keep the one-row remainder sharded.
+        (1_028 * 520_193, 8_194, 2),  # Both row and column padding affect the tile limit.
         (1 << 29, 8192, 1),
-        (1 << 28, 8192, 2),
     ],
 )
-def test_compressed_prefill_tiles_fit_each_tp_rank(
-    compressed_prefill_metadata, budget, count, groups
-):
+def test_compressed_prefill_tiles_fit_last_rank(
+    compressed_prefill_metadata: CSA2TrtllmMetadata, budget: int, count: int, tiles: int
+) -> None:
     metadata = compressed_prefill_metadata
-    metadata.kv_cache_manager.indexer_logits_budget = budget
-    metadata.csa2_request_query_ranges = [(0, count)]
-    plans = []
-    for rank in range(8):
-        metadata.mapping = Mapping(world_size=8, tp_size=8, rank=rank)
-        metadata._prepare_indexer_plans(lambda _, rows: rows)
-        plans.append(metadata.csa2_indexer_groups[0])
-        assert len(plans[-1]) == groups
+    metadata.csa2_request_query_ranges = ((0, count),)
+    (group,) = _compressed_prefill_groups(metadata, 7, budget)
+    assert group.sizes is not None
+    assert (group.lo, group.hi) == (7 * count // 8, count)
+    width = (metadata.csa2_request_start_positions[0] + count) // 2
+    assert group.width == group.keys == width
+    assert group.descriptors is not None
+    assert group.descriptors.tolist() == [[0, width, 0, group.lo, 0]]
+    rows = group.hi - group.lo
+    step = min(rows, group.fallback_rows or rows)
+    assert ceil_div(rows, step) == tiles
+    assert pad_up(step, 4) * pad_up(width, 256) <= budget
 
-    group_rows = [group.last - group.first for group in plans[0]]
-    assert max(group_rows) - min(group_rows) <= 1
+
+@pytest.mark.cpu_only
+def test_compressed_prefill_preserves_sharded_peak(
+    compressed_prefill_metadata: CSA2TrtllmMetadata,
+) -> None:
+    metadata = compressed_prefill_metadata
+    metadata.csa2_request_start_positions = (491_520,)
+    metadata.csa2_request_query_ranges = ((0, 32_768),)
+    (group,) = _compressed_prefill_groups(metadata, 7, 1 << 31)
+    # Four groups of 8,192 queries already split into 1,024 rows per rank.
+    assert group.sizes == [4096] * 8
+    assert group.width == 262_144
+    assert group.fallback_rows == 1024
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("with_decode", [False, True])
+def test_compressed_prefill_has_one_gather_with_different_rank_budgets(
+    compressed_prefill_metadata: CSA2TrtllmMetadata, with_decode: bool
+) -> None:
+    metadata = compressed_prefill_metadata
+    metadata.csa2_request_query_ranges = ((0, 16_304),)
+    if with_decode:
+        # The native decode path owns the last row.
+        metadata.csa2_request_start_positions += (32_768,)
+        metadata.csa2_request_query_ranges += ((16_304, 16_305),)
+    for rank in (0, 7):
+        budget = 1 << 31 if rank == 0 else 1 << 29
+        (group,) = _compressed_prefill_groups(metadata, rank, budget)
+        assert group.is_prefill
+        assert (group.first, group.last, group.sizes) == (0, 16_304, [2038] * 8)
+        assert (group.lo, group.hi) == (rank * 2038, (rank + 1) * 2038)
+        assert ceil_div(2038, group.fallback_rows or 2038) == (1 if rank == 0 else 2)
+
+
+@pytest.mark.cpu_only
+def test_compressed_prefill_assigns_equal_requests_to_separate_ranks(
+    compressed_prefill_metadata: CSA2TrtllmMetadata,
+) -> None:
+    metadata = compressed_prefill_metadata
+    metadata.csa2_num_context_requests = 8
+    metadata.csa2_request_start_positions = (1_047_552,) * 8
+    metadata.csa2_request_query_ranges = tuple((i * 1024, (i + 1) * 1024) for i in range(8))
+    (group,) = _compressed_prefill_groups(metadata, 3, 1 << 29)
+    assert group.sizes == [1024] * 8
+    assert (group.lo, group.hi) == (3072, 4096)
+    assert group.descriptors is not None
+    assert group.descriptors.tolist() == [[3, 524_288, 0, 3072, 0]]
+
+
+@pytest.mark.cpu_only
+def test_compressed_prefill_balances_packed_prefixes(
+    compressed_prefill_metadata: CSA2TrtllmMetadata,
+) -> None:
+    metadata = compressed_prefill_metadata
+    metadata.csa2_num_context_requests = 2
+    metadata.csa2_request_start_positions = (1_044_480, 126_976)
+    metadata.csa2_request_query_ranges = ((0, 4096), (4096, 8192))
+    groups = []
+    for rank in range(8):
+        (group,) = _compressed_prefill_groups(metadata, rank, 1 << 29)
+        groups.append(group)
+    sizes = [group.hi - group.lo for group in groups]
     cursor = 0
-    for shards in zip(*plans):
-        first, last = shards[0].first, shards[0].last
-        assert first == cursor
-        sizes = [group.hi - group.lo for group in shards]
-        for group in shards:
-            assert (group.first, group.last, group.sizes) == (first, last, sizes)
-            assert group.lo == cursor < group.hi
-            cursor = group.hi
-            width = (metadata.csa2_request_start_positions[0] + last) // 2
-            assert group.width == group.keys == width
-            assert group.descriptors.tolist() == [[0, width, 0, group.lo, 0]]
-            padded_rows = (group.hi - group.lo + 3) // 4 * 4
-            assert padded_rows * ((width + 255) // 256 * 256) <= budget
-        assert cursor == last
-    assert cursor == count
+    for group in groups:
+        assert (group.first, group.last, group.sizes) == (0, 8192, sizes)
+        assert group.lo == cursor < group.hi
+        cursor = group.hi
+        descriptors = []
+        keys = work = 0
+        for request, width in enumerate((524_288, 65_536)):
+            start = max(group.lo, request * 4096)
+            stop = min(group.hi, (request + 1) * 4096)
+            if start < stop:
+                descriptors.append([request, width, keys, start, start - group.lo])
+                keys += width
+                work += (stop - start) * width
+        assert group.descriptors is not None
+        assert group.descriptors.tolist() == descriptors
+        assert group.keys == keys
+        # Equal row counts would put 1,024 queries of the longest prefix on one rank.
+        assert work < 1024 * 524_288
+    assert cursor == 8192
 
 
 @pytest.mark.cpu_only
@@ -1333,18 +1416,24 @@ def test_compressed_prefill_tiles_fit_each_tp_rank(
     ],
 )
 def test_compressed_prefill_keeps_local_tiles(
-    compressed_prefill_metadata, count, threshold, attention_dp, graph
-):
+    compressed_prefill_metadata: CSA2TrtllmMetadata,
+    count: int,
+    threshold: int,
+    attention_dp: bool,
+    graph: bool,
+) -> None:
     metadata = compressed_prefill_metadata
-    metadata.mapping = Mapping(world_size=8, tp_size=8, rank=3, enable_attention_dp=attention_dp)
     metadata.is_cuda_graph = graph
     metadata.indexer_q_split_threshold = threshold
-    metadata.csa2_request_query_ranges = [(0, count)]
-    metadata._prepare_indexer_plans(lambda _, rows: rows)
-    groups = metadata.csa2_indexer_groups[0]
+    metadata.csa2_request_query_ranges = ((0, count),)
+    groups = _compressed_prefill_groups(metadata, 3, 1 << 29, attention_dp=attention_dp)
     assert len(groups) == 8
     assert all(group.sizes is None for group in groups)
     assert sum(group.hi - group.lo for group in groups) == count
+    if graph:
+        for group in groups:
+            assert group.descriptors is not None
+            assert group.width == group.descriptors[0, 1] == 524_288
 
 
 @pytest.mark.cpu_only

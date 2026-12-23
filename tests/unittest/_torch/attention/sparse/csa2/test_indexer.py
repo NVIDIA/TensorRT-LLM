@@ -1543,6 +1543,19 @@ def test_packed_prefill_logits_schedule_matches_grid_stride(monkeypatch):
             expected = run()
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+    # Each local scoring tile needs its own row bounds. Reuse both schedules across layers.
+    group = metadata.csa2_indexer_groups[0][0]
+    group.fallback_rows = 320
+    metadata._csa2_packed_group_schedules = None
+    built.clear()
+    with monkeypatch.context() as context:
+        context.setattr(csa2_indexer, "get_mqa_logits_metadata", counted)
+        tiled = run()
+        again = run()
+    assert built == [(group.keys, 32)] * 2
+    torch.testing.assert_close(tiled, grid_stride, atol=0, rtol=0)
+    torch.testing.assert_close(again, grid_stride, atol=0, rtol=0)
+
 
 def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
     layout = (
