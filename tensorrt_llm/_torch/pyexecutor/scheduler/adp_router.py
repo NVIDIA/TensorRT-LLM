@@ -1902,12 +1902,16 @@ class ConversationAwareADPRouter(ADPRouter):
                 # conversation_id -> spread under the soft cap using the
                 # configured count- or token-based placement strategy.
                 counts = all_ranks_num_active_requests
+                soft_cap = expected_num_active_requests
                 if avoid:
                     counts = [
                         max(n, max_num_active_requests) if r in avoid else n
                         for r, n in enumerate(counts)
                     ]
-                rank = self._pick_rank(counts, token_load, expected_num_active_requests)
+                    # Try ranks with free slots before token placement falls back to all ranks.
+                    if by_tokens and min(counts) >= soft_cap:
+                        soft_cap = max_num_active_requests
+                rank = self._pick_rank(counts, token_load, soft_cap)
                 if conv_id is not None and conv_id not in self._conv_to_rank:
                     # Bind this new conversation to its first-turn rank.
                     self._record_target_rank(conv_id, rank)

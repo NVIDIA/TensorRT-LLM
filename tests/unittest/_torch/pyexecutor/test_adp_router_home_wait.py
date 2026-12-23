@@ -300,6 +300,20 @@ def test_continuous_priorities_do_not_block_other_ranks():
     assert [x.id for x in queue] == [4]
 
 
+@pytest.mark.parametrize("placement", ["least_tokens", "least_prefill"])
+def test_token_placement_skips_a_held_home_at_the_soft_cap(placement):
+    router = ConversationAwareADPRouter(
+        dist=_dist(2), new_conv_placement=placement, home_wait_rounds=4, fair_share_multiplier=1.0
+    )
+    _bind(router, {"A": 0}, tp_size=2, cap=4)
+    queue = PriorityWaitingQueue()
+    queue.add_request(_item(1, "A", priority=0.9, children=2))
+    queue.add_request(_item(2, "B", priority=0.5))
+
+    # Rank 1 has reached the soft cap of three but still has one free slot.
+    assert _round(router, queue, [2, 3], 4) == {2: 1}
+
+
 def test_unbound_requests_share_only_the_capacity_outside_a_held_home():
     router = _router(tp_size=2)
     _bind(router, {"A": 0}, tp_size=2, cap=4)
