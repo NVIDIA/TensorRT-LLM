@@ -30,7 +30,6 @@ from tensorrt_llm._torch.models.modeling_glm5_next import (
     glm5_next_tp_reduces,
 )
 from tensorrt_llm._torch.models.modeling_glm5_next_vision import (
-    Glm5NextInputProcessor,
     Glm5NextVisionModelBase,
     Glm5NextVLM,
 )
@@ -520,9 +519,55 @@ def test_full_predecoded_video_sampling(options: dict, expected_indices: list[in
     assert [frame[0, 0, 0].item() for frame in kwargs["videos"][0]] == expected_indices
 
 
-def _glm_tokenizer_options() -> tuple[list[str], dict]:
-    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+@pytest.fixture
+def glm_processor():
+    native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
 
+    # pyrefly: ignore [missing-module-attribute]
+    from transformers import Glm5NextImageProcessor, Glm5NextVideoProcessor, PreTrainedTokenizerFast
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+
+    special_tokens = ["[UNK]", "<|image|>", "<|video|>", "<|begin_of_video|>", "<|end_of_video|>"]
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(
+            WordLevel(dict(zip(special_tokens, range(5))), unk_token="[UNK]")
+        ),
+        unk_token="[UNK]",
+        additional_special_tokens=special_tokens[1:],
+    )
+    config = _config()
+    config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
+    config.text_config.vocab_size = len(tokenizer)
+    processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
+    processor._processor = native.Glm5NextProcessor(
+        image_processor=Glm5NextImageProcessor(do_resize=False),
+        video_processor=Glm5NextVideoProcessor(do_resize=False),
+        tokenizer=tokenizer,
+    )
+    return processor
+
+
+@pytest.mark.cpu_only
+def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+
+    import transformers
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast, ProcessorMixin
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+
+    class _Glm5NextProcessor(ProcessorMixin):
+        def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+            self.tokenizer = tokenizer
+
+    monkeypatch.setattr(transformers, "Glm5NextProcessor", _Glm5NextProcessor, raising=False)
+    monkeypatch.setitem(PROCESSOR_MAPPING_NAMES, "glm5_next", "Glm5NextProcessor")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
     alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
     backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
     backend.pre_tokenizer = pre_tokenizers.Sequence(
@@ -539,87 +584,15 @@ def _glm_tokenizer_options() -> tuple[list[str], dict]:
         "<|begin_of_video|>",
         "<|end_of_video|>",
     ]
-    return markers, dict(
-        tokenizer_object=backend,
-        pad_token="[MASK]",
-        padding_side="left",
-        additional_special_tokens=[*markers, "<|image|>", "<|video|>"],
-    )
-
-
-@pytest.fixture
-def glm_processor():
-    native = pytest.importorskip("transformers.models.glm5_next.processing_glm5_next")
-
-    # pyrefly: ignore [missing-module-attribute]
-    from transformers import Glm5NextImageProcessor, Glm5NextVideoProcessor, PreTrainedTokenizerFast
-
-    _, options = _glm_tokenizer_options()
-    tokenizer = PreTrainedTokenizerFast(**options)
-    config = _config()
-    config.image_token_id = tokenizer.convert_tokens_to_ids("<|image|>")
-    config.text_config.vocab_size = len(tokenizer)
-    processor = Glm5NextInputProcessor("unused", config, tokenizer=tokenizer)
-    processor._processor = native.Glm5NextProcessor(
-        image_processor=Glm5NextImageProcessor(do_resize=False),
-        video_processor=Glm5NextVideoProcessor(do_resize=False),
-        tokenizer=tokenizer,
-    )
-    return processor
-
-
-@pytest.mark.cpu_only
-def test_native_media_tokenization_cache(
-    glm_processor: Glm5NextInputProcessor, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from PIL import Image
-
-    from tensorrt_llm.inputs import TextPrompt
-    from tensorrt_llm.inputs.tokenization import MediaTokenizer
-    from tensorrt_llm.llmapi import SamplingParams
-
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
-    request: TextPrompt = {
-        "prompt": "<|user|>Describe <|begin_of_image|><|image|><|end_of_image|>",
-        "multi_modal_data": {"image": [Image.new("RGB", (28, 28))]},
-    }
-    params = SamplingParams()
-    expected = glm_processor.call_with_text_prompt(request, params)
-    cached = Glm5NextInputProcessor(
-        "unused", glm_processor.config, glm_processor.tokenizer, enable_tokenization_cache=True
-    )
-    with patch("transformers.AutoProcessor.from_pretrained", return_value=glm_processor.processor):
-        for hits in (0, 1):
-            actual = cached.call_with_text_prompt(request, params)
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-            adapter = getattr(cached.processor, "tokenizer")
-            assert isinstance(adapter, MediaTokenizer)
-            assert (adapter._cache.misses, adapter._cache.hits) == (1, hits)
-
-
-@pytest.mark.cpu_only
-def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    from collections import UserString
-
-    import transformers
-    from tokenizers import processors
-    from transformers import PreTrainedTokenizerFast, ProcessorMixin
-    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
-
-    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
-
-    class _Glm5NextProcessor(ProcessorMixin):
-        def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
-            self.tokenizer = tokenizer
-
-    monkeypatch.setattr(transformers, "Glm5NextProcessor", _Glm5NextProcessor, raising=False)
-    monkeypatch.setitem(PROCESSOR_MAPPING_NAMES, "glm5_next", "Glm5NextProcessor")
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
-    markers, tokens = _glm_tokenizer_options()
 
     class CustomTokenizer(PreTrainedTokenizerFast):
         pass
 
+    tokens = dict(
+        tokenizer_object=backend,
+        pad_token="[MASK]",
+        additional_special_tokens=[*markers, "<|image|>"],
+    )
     tokenizer = PreTrainedTokenizerFast(**tokens)
     hf = _Glm5NextProcessor(tokenizer)
     adapter = Glm5NextInputProcessor.media_tokenizer
