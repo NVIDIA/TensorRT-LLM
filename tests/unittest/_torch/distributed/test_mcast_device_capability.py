@@ -1058,30 +1058,22 @@ def test_sibling_kimi_helix16_mnnvl_serves_gates_multicast(monkeypatch):
                 dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: True
             )
             helix8_ws_allocs.clear()
+            votes_before = parent_ex.allreduce_calls
             assert _run_on(parent_ex, tp_maps, get_backend) == ["mnnvl"] * tp
             if tp == 8:
                 assert len(helix8_ws_allocs) == 8
-                # Second-vote probe error inside real TpAllReduce(AUTO) selects "op" and must
-                # keep _PairExchange on "nccl" (with _mnnvl=None and 0 MNNVL workspace allocs).
-                helix8_ws_allocs.clear()
-                r0_probes = 0
-
-                def _fail_second_r0(device_idx, use_fabric_handle=False, p=parent_ex):
-                    nonlocal r0_probes
-                    if p.Get_rank() == 0:
-                        r0_probes += 1
-                        if r0_probes == 2:
-                            raise RuntimeError("rank 0 second CUDA query error")
-                    return True
-
-                mp_pair.setattr(dist_ops, "mcast_device_supported", _fail_second_r0)
-                assert _run_on(parent_ex, tp_maps, get_backend) == ["nccl"] * tp
-                assert helix8_ws_allocs == []
-                mp_pair.setattr(
-                    dist_ops,
-                    "mcast_device_supported",
-                    lambda device_idx, use_fabric_handle=False: True,
-                )
+                # Helix8 _PairExchange runs exactly one eligibility vote (not two), and a
+                # constructor workspace-allocation error still falls back cleanly to NCCL.
+                assert parent_ex.allreduce_calls == votes_before + tp
+                with monkeypatch.context() as mp_alloc_fail:
+                    mp_alloc_fail.setattr(
+                        kimi_sm107_ar,
+                        "get_or_scale_allreduce_mnnvl_workspace",
+                        lambda m, dtype: (_ for _ in ()).throw(
+                            RuntimeError("simulated MNNVL workspace alloc failure")
+                        ),
+                    )
+                    assert _run_on(parent_ex, tp_maps, get_backend) == ["nccl"] * tp
 
             orig_allreduce = parent_ex.allreduce
 

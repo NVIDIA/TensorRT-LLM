@@ -246,7 +246,9 @@ class _PairExchange:
         self._mnnvl = None
         if self.tp_size > 1 and mnnvl_serves(mapping, torch.float32, AllReduceStrategy.AUTO):
             try:
-                self._mnnvl = TpAllReduce(mapping, torch.float32).mnnvl_allreduce
+                self._mnnvl = TpAllReduce(
+                    mapping, torch.float32, _mnnvl_eligible=True
+                ).mnnvl_allreduce
             except (RuntimeError, ValueError) as e:
                 logger.info(f"Vocab-parallel pair exchange: MNNVL unavailable ({e}); using NCCL.")
         self.backend = "mnnvl" if self._mnnvl is not None else "nccl"

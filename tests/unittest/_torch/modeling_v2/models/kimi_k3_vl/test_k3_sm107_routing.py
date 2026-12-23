@@ -86,6 +86,23 @@ def _rubin_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(routing, "_rubin_helpers_available", lambda: True)
 
 
+@pytest.fixture(autouse=True)
+def _assume_ull_mnnvl_supported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default CPU routing tests to MNNVL multicast-capable Rubin hosts unless overridden."""
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.ops.platform.machine",
+        lambda: "aarch64",
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.mnnvl_memory.MnnvlMemory.supports_mnnvl",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.ops.mcast_device_supported",
+        lambda *a, **k: True,
+    )
+
+
 def _text_config():
     return SimpleNamespace(
         model_type="kimi_k3",
@@ -948,3 +965,356 @@ def test_route_returns_the_ull_target(monkeypatch):
     assert cls.__name__ == _TARGET_CLASSES["kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"]
     assert cls.__module__ == f"{_FAMILY}.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1.modeling"
     assert model_config.extra_attrs["kimi_k3_ull_pin_executor"] is False
+
+
+def test_ull_declines_without_multicast_capability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Helix16 ULL gates on rank-local MNNVL eligibility only on opt-in and reconciles across ranks."""
+    import builtins
+    import sys
+    import threading
+
+    import pynvml
+    import torch
+    from test_common.rank_barrier import BoundedGroupComm, FullWorldMpiParent, run_ranks
+
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve_on_all_ranks
+    from tensorrt_llm.llmapi.llm_args import (
+        CacheTransceiverConfig,
+        CudaGraphConfig,
+        DSparkDecodingConfig,
+        KvCacheConfig,
+        MoeConfig,
+        TorchLlmArgs,
+    )
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: _SM107)
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+
+    recipe_gen = _worker(_ULL_RECIPE, "gen")
+    recipe_env = {**_recipe_env(_ULL_RECIPE), "TRTLLM_DISAGG_ROLE": "generation"}
+    ull_mod_name = f"{_FAMILY}.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1.modeling"
+    ull_cls_name = _TARGET_CLASSES["kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"]
+    orig_import = builtins.__import__
+    _OMIT = object()
+
+    def _build_ull_args(
+        *,
+        modeling_v2: str | None = "auto",
+        allreduce_strategy: object = _OMIT,
+        draft_moe_tactic: str | None = None,
+    ) -> TorchLlmArgs:
+        spec_kwargs: dict[str, object] = {
+            "max_draft_len": recipe_gen["speculative_config"]["max_draft_len"],
+            "block_size": recipe_gen["speculative_config"]["block_size"],
+            "attention_backend": recipe_gen["speculative_config"]["attention_backend"],
+            "speculative_model": recipe_gen["speculative_config"]["speculative_model"],
+        }
+        if draft_moe_tactic is not None:
+            spec_kwargs["moe_tactic"] = draft_moe_tactic
+        args_kwargs: dict[str, object] = {
+            "model": "Kimi-K3-NVFP4",
+            "moe_config": MoeConfig(backend=recipe_gen["moe_config"]["backend"]),
+            "kv_cache_config": KvCacheConfig(
+                dtype=recipe_gen["kv_cache_config"]["dtype"],
+                enable_kv_pool_rebalance=False,
+            ),
+            "speculative_config": DSparkDecodingConfig(**spec_kwargs),
+            "max_batch_size": recipe_gen["max_batch_size"],
+            "cache_transceiver_config": CacheTransceiverConfig(
+                backend=recipe_gen["cache_transceiver_config"]["backend"],
+            ),
+            "cuda_graph_config": CudaGraphConfig(
+                batch_sizes=recipe_gen["cuda_graph_config"]["batch_sizes"],
+                enable_padding=True,
+            ),
+            "env_overrides": recipe_env,
+        }
+        if allreduce_strategy is not _OMIT:
+            args_kwargs["allreduce_strategy"] = allreduce_strategy
+        if modeling_v2 is not None:
+            args_kwargs["modeling_v2"] = modeling_v2
+        return TorchLlmArgs(**args_kwargs)
+
+    def _build_ull_model_config(
+        rank: int, *, gpus_per_node: int, llm_args: TorchLlmArgs
+    ) -> ModelConfig:
+        mapping = Mapping(
+            world_size=16,
+            rank=rank,
+            gpus_per_node=gpus_per_node,
+            tp_size=1,
+            cp_size=16,
+            cp_config=dict(recipe_gen["cp_config"]),
+            moe_tp_size=recipe_gen["moe_tensor_parallel_size"],
+            moe_ep_size=recipe_gen["moe_expert_parallel_size"],
+        )
+        return ModelConfig(
+            pretrained_config=_model_config(mapping).pretrained_config,
+            mapping=mapping,
+            spec_config=llm_args.speculative_config,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+            allreduce_strategy=llm_args.allreduce_strategy,
+        )
+
+    def _forbid_ull_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1" in name:
+            raise AssertionError(f"declined Helix16 ULL route imported target: {name}")
+        return orig_import(name, globals, locals, fromlist, level)
+
+    world = BoundedGroupComm(16)
+    parent = FullWorldMpiParent(16)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: parent)
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        classmethod(
+            lambda cls, m: SimpleNamespace(
+                allgather=lambda obj: world.allgather_ordered(parent.Get_rank(), obj)
+            )
+        ),
+    )
+
+    def _resolve_16(
+        *,
+        modeling_v2: str | None = "auto",
+        gpus_per_node: int = 4,
+        allreduce_strategy: object = _OMIT,
+        draft_moe_tactic: str | None = None,
+        allow_errors: bool = False,
+    ):
+        llm_args = _build_ull_args(
+            modeling_v2=modeling_v2,
+            allreduce_strategy=allreduce_strategy,
+            draft_moe_tactic=draft_moe_tactic,
+        )
+
+        def _rank(r: int):
+            parent.set_rank(r)
+            mc = _build_ull_model_config(r, gpus_per_node=gpus_per_node, llm_args=llm_args)
+            with _router_index.without_feature_checks():
+                return modeling_v2_resolve_on_all_ranks(mc, llm_args)
+
+        return run_ranks(
+            [lambda r=r: _rank(r) for r in range(16)],
+            on_error=lambda: (world.abort(), parent.abort()),
+            allow_errors=allow_errors,
+        )
+
+    nvml_calls: list[int] = []
+    probes: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        MnnvlMemory,
+        "supports_mnnvl",
+        staticmethod(lambda: (nvml_calls.append(parent.Get_rank()), True)[1]),
+    )
+    monkeypatch.setattr(
+        dist_ops,
+        "mcast_device_supported",
+        lambda dev, use_fabric_handle=False: (probes.append((dev, use_fabric_handle)), True)[1],
+    )
+
+    # 1. Omitted modeling_v2 (@disable_v2_by_default): no Helix16 MNNVL eligibility probes,
+    # falls back to built-in even if rank 0's CUDA attribute probe would raise.
+    with monkeypatch.context() as mp_default:
+        mp_default.setattr(
+            dist_ops,
+            "mcast_device_supported",
+            lambda dev, use_fabric_handle=False: (
+                probes.append((dev, use_fabric_handle)),
+                (_ for _ in ()).throw(RuntimeError("CUDA driver probe failed")),
+            )[1],
+        )
+        assert _resolve_16(modeling_v2=None) == [None] * 16
+        assert nvml_calls == []
+        assert probes == []
+        assert parent.allreduce_calls == 0
+
+    # 2. Healthy 4-node AUTO deployment selects ULL across all 16 ranks with zero TP votes.
+    res = _resolve_16(modeling_v2="auto", gpus_per_node=4)
+    assert all(cls is not None and cls.__name__ == ull_cls_name for cls in res)
+    assert len(nvml_calls) == 16
+    assert len(probes) == 16 and all(fabric is True for _, fabric in probes)
+    assert parent.allreduce_calls == 0
+
+    # 2b. Explicitly null allreduce_strategy declines before probing or importing the target.
+    with monkeypatch.context() as mp_null_ar:
+        nvml_calls.clear()
+        probes.clear()
+        mp_null_ar.delitem(sys.modules, ull_mod_name, raising=False)
+        mp_null_ar.setattr(builtins, "__import__", _forbid_ull_import)
+        assert (
+            _resolve_16(modeling_v2="auto", gpus_per_node=4, allreduce_strategy=None) == [None] * 16
+        )
+        _, null_req_errs = _resolve_16(
+            modeling_v2="require",
+            gpus_per_node=4,
+            allreduce_strategy=None,
+            allow_errors=True,
+        )
+        assert all(
+            isinstance(e, ValueError) and "allreduce_strategy AUTO or MNNVL" in str(e)
+            for e in null_req_errs
+        ), null_req_errs
+        assert nvml_calls == []
+        assert probes == []
+        assert parent.allreduce_calls == 0
+
+    # 3. Missing CUDA multicast on 4-node layout declines before importing the target.
+    with monkeypatch.context() as mp_no_mcast:
+        probes.clear()
+        mp_no_mcast.delitem(sys.modules, ull_mod_name, raising=False)
+        mp_no_mcast.setattr(builtins, "__import__", _forbid_ull_import)
+        mp_no_mcast.setattr(
+            dist_ops,
+            "mcast_device_supported",
+            lambda dev, use_fabric_handle=False: (probes.append((dev, use_fabric_handle)), False)[
+                1
+            ],
+        )
+        assert _resolve_16(modeling_v2="auto", gpus_per_node=4) == [None] * 16
+        assert len(probes) == 16 and all(fabric is True for _, fabric in probes)
+        _, req_errs = _resolve_16(modeling_v2="require", gpus_per_node=4, allow_errors=True)
+        assert all(
+            isinstance(e, ValueError)
+            and not isinstance(e, threading.BrokenBarrierError)
+            and "CUDA NVLink multicast" in str(e)
+            for e in req_errs
+        ), req_errs
+        assert parent.allreduce_calls == 0
+
+    # 4. Positive CUDA multicast with unavailable NVLinks declines before importing the target.
+    with monkeypatch.context() as mp_no_nvlink:
+        mp_no_nvlink.delitem(sys.modules, ull_mod_name, raising=False)
+        mp_no_nvlink.setattr(builtins, "__import__", _forbid_ull_import)
+        mp_no_nvlink.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: False))
+        assert _resolve_16(modeling_v2="auto", gpus_per_node=4) == [None] * 16
+        _, req_errs = _resolve_16(modeling_v2="require", gpus_per_node=4, allow_errors=True)
+        assert all(
+            isinstance(e, ValueError) and "CUDA NVLink multicast" in str(e) for e in req_errs
+        ), req_errs
+
+    # 5. Single-node (gpus_per_node=16) preserves AUTO vs explicit MNNVL distinction.
+    with monkeypatch.context() as mp_sn:
+        mp_sn.delitem(sys.modules, ull_mod_name, raising=False)
+        mp_sn.setattr(builtins, "__import__", _forbid_ull_import)
+        # Healthy links + positive CUDA attributes still decline under single-node AUTO.
+        assert (
+            _resolve_16(modeling_v2="auto", gpus_per_node=16, allreduce_strategy="AUTO")
+            == [None] * 16
+        )
+        # Explicit MNNVL declines without multicast and uses POSIX FD (fabric=False) unless forced.
+        for force_env, expected_fabric in ((None, False), ("1", True)):
+            probes.clear()
+            if force_env is None:
+                mp_sn.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+            else:
+                mp_sn.setenv("TRTLLM_FORCE_MNNVL_AR", force_env)
+            mp_sn.setattr(
+                dist_ops,
+                "mcast_device_supported",
+                lambda dev, use_fabric_handle=False: (
+                    probes.append((dev, use_fabric_handle)),
+                    False,
+                )[1],
+            )
+            assert (
+                _resolve_16(modeling_v2="auto", gpus_per_node=16, allreduce_strategy="MNNVL")
+                == [None] * 16
+            )
+            assert len(probes) == 16 and all(fabric is expected_fabric for _, fabric in probes)
+    # Capable single-node explicit MNNVL routes to ULL.
+    res_sn = _resolve_16(modeling_v2="auto", gpus_per_node=16, allreduce_strategy="MNNVL")
+    assert all(cls is not None and cls.__name__ == ull_cls_name for cls in res_sn)
+
+    # 6. Rank-0 CUDA or NVML probe error under explicit opt-in: a legal pinned DSpark draft
+    # tactic lets the resolver refuse before probing, while an eligible deployment propagates it.
+    with monkeypatch.context() as mp_err:
+        nvml_calls.clear()
+        probes.clear()
+        mp_err.setattr(
+            dist_ops,
+            "mcast_device_supported",
+            lambda dev, use_fabric_handle=False: (
+                probes.append((dev, use_fabric_handle)),
+                (_ for _ in ()).throw(RuntimeError("CUDA driver probe failed"))
+                if parent.Get_rank() == 0
+                else True,
+            )[1],
+        )
+        assert (
+            _resolve_16(modeling_v2="auto", gpus_per_node=4, draft_moe_tactic="cutlass")
+            == [None] * 16
+        )
+        _, draft_req_errs = _resolve_16(
+            modeling_v2="require",
+            gpus_per_node=4,
+            draft_moe_tactic="cutlass",
+            allow_errors=True,
+        )
+        assert all(isinstance(e, ValueError) and "cutlass" in str(e) for e in draft_req_errs), (
+            draft_req_errs
+        )
+        assert nvml_calls == []
+        assert probes == []
+        _, eligible_errs = _resolve_16(modeling_v2="auto", gpus_per_node=4, allow_errors=True)
+        assert isinstance(eligible_errs[0], RuntimeError) and "CUDA driver probe failed" in str(
+            eligible_errs[0]
+        )
+        assert all(
+            isinstance(e, RuntimeError)
+            and not isinstance(e, threading.BrokenBarrierError)
+            and "other ranks failed to resolve" in str(e)
+            for e in eligible_errs[1:]
+        ), eligible_errs
+        assert len(nvml_calls) == 16
+        assert len(probes) == 16
+        assert parent.allreduce_calls == 0
+
+    with monkeypatch.context() as mp_nvml_err:
+        nvml_calls.clear()
+        probes.clear()
+        nvml_err = pynvml.NVMLError(pynvml.NVML_ERROR_UNKNOWN)
+        mp_nvml_err.setattr(
+            MnnvlMemory,
+            "supports_mnnvl",
+            staticmethod(
+                lambda: (
+                    nvml_calls.append(parent.Get_rank()),
+                    (_ for _ in ()).throw(nvml_err) if parent.Get_rank() == 0 else True,
+                )[1]
+            ),
+        )
+        assert (
+            _resolve_16(modeling_v2="auto", gpus_per_node=4, draft_moe_tactic="cutlass")
+            == [None] * 16
+        )
+        _, nvml_draft_req_errs = _resolve_16(
+            modeling_v2="require",
+            gpus_per_node=4,
+            draft_moe_tactic="cutlass",
+            allow_errors=True,
+        )
+        assert all(
+            isinstance(e, ValueError) and "cutlass" in str(e) for e in nvml_draft_req_errs
+        ), nvml_draft_req_errs
+        assert nvml_calls == []
+        assert probes == []
+        _, nvml_eligible_errs = _resolve_16(modeling_v2="auto", gpus_per_node=4, allow_errors=True)
+        assert isinstance(nvml_eligible_errs[0], pynvml.NVMLError)
+        assert all(
+            isinstance(e, RuntimeError)
+            and not isinstance(e, threading.BrokenBarrierError)
+            and "other ranks failed to resolve" in str(e)
+            for e in nvml_eligible_errs[1:]
+        ), nvml_eligible_errs
+        assert len(nvml_calls) == 16
+        assert parent.allreduce_calls == 0

@@ -124,6 +124,8 @@ class TpAllReduce:
         mapping: Mapping,
         dtype: torch.dtype,
         strategy: AllReduceStrategy = AllReduceStrategy.AUTO,
+        *,
+        _mnnvl_eligible: Optional[bool] = None,
     ) -> None:
         self.mapping = mapping
         self.dtype = dtype
@@ -133,7 +135,12 @@ class TpAllReduce:
         self.workspace = None
         if mapping.tp_size <= 1 or mapping.enable_attention_dp:
             return
-        if mnnvl_serves(mapping, dtype, strategy):
+        use_mnnvl = (
+            mnnvl_serves(mapping, dtype, strategy)
+            if _mnnvl_eligible is None
+            else bool(_mnnvl_eligible)
+        )
+        if use_mnnvl:
             self.transport = "mnnvl"
             get_or_scale_allreduce_mnnvl_workspace(mapping, dtype)
             return
