@@ -756,6 +756,15 @@ reaches private members directly, by design, and takes no locks. It is
 test/white-box only and is **not thread-safe**. Do not call it concurrently with
 anything, and do not treat it as part of the contract above.
 
+### Background remote prefetch
+
+A host-concluded remote read reserves staging and retains the source pages under
+the API lock, then waits for the transfer without that lock. A demand restore
+can displace its source slots. On re-entry, publish only if the source, cache
+generation and memory backing are still valid. An unquiesced transfer keeps its
+staging lease in quarantine. If poison skips normal completion, teardown must
+take that quarantine before releasing the read or any of its backing storage.
+
 ### Using KVCM2 from more than one thread
 
 The supported pattern is to build a cache on a helper thread and hand it to the

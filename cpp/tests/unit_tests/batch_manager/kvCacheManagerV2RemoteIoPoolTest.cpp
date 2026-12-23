@@ -2818,9 +2818,11 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, SyncRunRemoteTransferQuarantinesStagingOn
         WaitBehavior waitBehavior;
         bool throwOnQuiesced;
         char const* label;
+        bool background = false;
     };
 
     Case const cases[] = {
+        {WaitBehavior::kPoisonAndThrow, false, "poison_during_background_read", true},
         {WaitBehavior::kThrow, false, "wait_throws_while_unquiesced"},
         {WaitBehavior::kPoisonAndThrow, false, "wait_poisons_and_throws_while_unquiesced"},
         {WaitBehavior::kTimeoutUnderOom, false, "wait_timeout_unquiesced_under_oom"},
@@ -2902,6 +2904,24 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, SyncRunRemoteTransferQuarantinesStagingOn
             gpuGoals[pg] = storage.getStatistics(kHotLevel, pg).total;
         }
         storage.prepareFreeSlots(kHotLevel, gpuGoals);
+
+        if (tc.background)
+        {
+            {
+                BackgroundPrefetch progress;
+                EXPECT_THROW(
+                    manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &progress), RemoteMemError);
+                EXPECT_TRUE(progress.read);
+            }
+            // The read still owns the unquiesced transfer until poisoned teardown.
+            EXPECT_TRUE(Poison::poisoned());
+            EXPECT_EQ(storage.reapQuiescedRemoteTransfers(), 0U);
+            manager.reset();
+            EXPECT_EQ(PoisonHold::count(), 0U);
+            EXPECT_FALSE(readAttemptDestroyed->load(std::memory_order_acquire));
+            EXPECT_TRUE(takePoison().has_value());
+            continue;
+        }
 
         // Restore REMOTE -> GPU synchronously: runRemoteTransfer() MUST throw RemoteMemError (or std::bad_alloc under
         // persistent OOM, never returning normally with a moved-from staging unique_ptr), mark the remote level failed

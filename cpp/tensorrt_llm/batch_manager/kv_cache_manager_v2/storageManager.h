@@ -768,6 +768,7 @@ private:
         std::optional<LocalityDomainId> domain);
     static void readRemotePrefetch(BackgroundPrefetch& progress);
     void finishRemotePrefetch(BackgroundPrefetch& progress, bool publish);
+    void retireRemotePrefetch() noexcept;
     std::shared_ptr<RemotePrefetchRead> mRemotePrefetch;
     //! Reaps completed async remote staging leases and transfers timed-out unquiesced entries to
     //! mUnquiescedRemoteTransfers. Must be called on the serialized StorageManager thread.

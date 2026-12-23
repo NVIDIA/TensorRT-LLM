@@ -873,9 +873,9 @@ def test_validate_and_release_memory_drain_deferred_closes_and_prefetches() -> N
         assert seen == [(0, {}, 1, 0)], method
 
 
-def test_drain_host_helper_work_waits_for_running_prefetch_without_release_thread() -> None:
-    """When context_prefetch_blocks > 0 without deferred_release_thread, drain_host_helper_work
-    still waits for an in-flight prefetch item to finish before returning."""
+@pytest.mark.parametrize("hot_reload", [False, True])
+def test_drain_waits_for_running_prefetch_without_release_thread(hot_reload: bool) -> None:
+    """No prefetch may race graph capture or a bulk cache transition."""
     import threading
 
     manager, helper = _prefetch_manager(limit=8)
@@ -905,7 +905,12 @@ def test_drain_host_helper_work_waits_for_running_prefetch_without_release_threa
 
         def run_drain() -> None:
             try:
-                manager.drain_host_helper_work()
+                if hot_reload:
+                    manager.forward_hot_reload_keep_cache_support = lambda: None
+                    manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
+                    manager.begin_forward_hot_reload_keep_cache()
+                else:
+                    manager.drain_host_helper_work()
             except BaseException as err:  # noqa: BLE001
                 drain_error.append(err)
             finally:

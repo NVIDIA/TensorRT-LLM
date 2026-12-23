@@ -16190,8 +16190,9 @@ class KVCacheManagerV2(BaseResourceManager):
         reason = self.forward_hot_reload_keep_cache_support()
         if reason is not None:
             raise RuntimeError(f"Cannot keep the prefix cache across hot reload: {reason}")
-        # Same as reset_reuse_state's first step: no close stays pending across the reload.
-        self.flush_deferred_closes()
+        # Warmup recaptures CUDA graphs outside the normal forward windows.
+        # No background copy or deferred close may overlap that capture.
+        self.drain_host_helper_work()
         scope = _ForwardHotReloadKeepCacheScope(self)
         self._fhr_keep_cache_scope = scope
         return scope

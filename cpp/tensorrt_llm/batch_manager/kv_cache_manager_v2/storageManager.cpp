@@ -930,6 +930,13 @@ StorageManager::~StorageManager()
     KVCM2_POISON_ON_EXCEPT([this]() { destroy(); });
     if (Poison::poisoned())
     {
+        // A poisoned API guard skips normal completion. Retire the read while
+        // the staging allocator and source levels are still alive, and include
+        // any outstanding RDMA in the teardown checks below.
+        if (mRemotePrefetch)
+        {
+            retireRemotePrefetch();
+        }
         bool unsafeToFreeRemote = mLeakPageStaging;
         if (mRemoteIoPool != nullptr)
         {
@@ -989,6 +996,7 @@ StorageManager::~StorageManager()
 
 void StorageManager::destroy()
 {
+    TLLM_CHECK(!mRemotePrefetch);
     if (mRemoteIoPool != nullptr)
     {
         mRemoteIoPool->drainAndStop();
@@ -4444,12 +4452,17 @@ void StorageManager::readRemotePrefetch(BackgroundPrefetch& progress)
         *read.client, false, read.ios, read.pageBytes, progress.completion->handle(), read.staging, read.quarantine);
 }
 
+void StorageManager::retireRemotePrefetch() noexcept
+{
+    mUnquiescedRemoteTransfers->splice(mUnquiescedRemoteTransfers->end(), mRemotePrefetch->quarantine);
+    mRemotePrefetch.reset();
+}
+
 void StorageManager::finishRemotePrefetch(BackgroundPrefetch& progress, bool publish)
 {
     auto read = std::move(progress.read);
-    TLLM_CHECK(read == mRemotePrefetch);
-    mRemotePrefetch.reset();
-    mUnquiescedRemoteTransfers->splice(mUnquiescedRemoteTransfers->end(), read->quarantine);
+    TLLM_CHECK(read && read == mRemotePrefetch);
+    retireRemotePrefetch();
     if (read->displaced)
     {
         for (auto& entry : read->sources)
