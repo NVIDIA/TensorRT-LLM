@@ -11,14 +11,16 @@ from tensorrt_llm import mapping as mapping_lib
 from tensorrt_llm._torch import metadata as metadata_lib
 from tensorrt_llm._torch import model_config as model_config_lib
 from tensorrt_llm._torch.attention.backends import utils as attention_utils
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.models import modeling_phi3
-from tensorrt_llm._torch.pyexecutor import resource_manager
-from tensorrt_llm.bindings import executor as executor_lib
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 
+# 96 values per attention head, as in Phi-3-mini (3072 hidden / 32 heads).
 PHI3_TINY_CONFIG = {
     "architectures": ["Phi3ForCausalLM"],
-    "hidden_size": 256,
-    "intermediate_size": 512,
+    "hidden_size": 384,
+    "intermediate_size": 768,
     "num_hidden_layers": 2,
     "num_attention_heads": 4,
     "num_key_value_heads": 4,
@@ -35,105 +37,148 @@ PHI3_TINY_CONFIG = {
     # Wider than the 0.02 default so positional effects show up in the logits.
     "initializer_range": 0.1,
 }
+PROMPT = [100, 200, 300, 100, 200, 100, 400, 500]
+DECODE_TOKEN = 600
+TOKENS_PER_BLOCK = 32
+REQUEST_ID = 0
 
 
-@contextlib.contextmanager
-def kv_cache_manager_context(kv_cache_manager):
-    try:
-        yield
-    finally:
-        kv_cache_manager.shutdown()
-
-
-@pytest.mark.parametrize("backend", ["VANILLA", "TRTLLM"])
-@torch.no_grad()
-def test_phi3_allclose_to_hf(backend):
-    """Unfused RoPE (VANILLA) needs the decoder to forward position_ids to attention."""
-    metadata_cls = attention_utils.get_attention_backend(backend).Metadata
-
+@pytest.fixture(scope="module")
+def hf_phi3() -> transformers.Phi3ForCausalLM:
+    """Seeded Transformers reference shared by both backend cases."""
     torch.random.manual_seed(0)
     config = transformers.Phi3Config.from_dict(PHI3_TINY_CONFIG)
-    dtype = config.torch_dtype
-    device = torch.device("cuda")
+    # Create the parameters in BF16 rather than casting the model afterwards,
+    # which would also round the reference's FP32 rotary inverse frequencies.
+    default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        model = transformers.Phi3ForCausalLM(config).eval()
+    finally:
+        torch.set_default_dtype(default_dtype)
+    model.to(device="cuda")
+    model.init_weights()
+    assert model.model.rotary_emb.inv_freq.dtype == torch.float32
+    return model
 
-    hf_phi3 = transformers.Phi3ForCausalLM(config).eval().to(device)
-    hf_phi3.init_weights()
-    hf_phi3 = hf_phi3.to(dtype)
 
-    model_config = model_config_lib.ModelConfig(pretrained_config=config, attn_backend=backend)
-    phi3 = modeling_phi3.Phi3ForCausalLM(model_config).to(dtype).to(device)
+def _build_phi3(
+    hf_phi3: transformers.Phi3ForCausalLM, backend: str
+) -> modeling_phi3.Phi3ForCausalLM:
+    model_config = model_config_lib.ModelConfig(
+        pretrained_config=hf_phi3.config, attn_backend=backend
+    )
+    phi3 = modeling_phi3.Phi3ForCausalLM(model_config).to("cuda")
     phi3.load_weights(hf_phi3.state_dict())
+    return phi3
 
-    num_blocks = 1
-    tokens_per_block = 128
-    head_dim = config.hidden_size // config.num_attention_heads
-    max_seq_len = num_blocks * tokens_per_block
-    mapping = mapping_lib.Mapping(world_size=1, tp_size=1, rank=0)
-    kv_cache_manager = resource_manager.KVCacheManager(
-        executor_lib.KvCacheConfig(max_tokens=num_blocks * tokens_per_block),
+
+def _create_kv_cache_manager(
+    exit_stack: contextlib.ExitStack, config: transformers.Phi3Config
+) -> KVCacheManagerV2:
+    kv_cache_manager = KVCacheManagerV2(
+        KvCacheConfig(enable_block_reuse=False, max_tokens=TOKENS_PER_BLOCK),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
         num_layers=config.num_hidden_layers,
         num_kv_heads=config.num_key_value_heads,
-        head_dim=head_dim,
-        tokens_per_block=tokens_per_block,
-        max_seq_len=max_seq_len,
+        head_dim=config.hidden_size // config.num_attention_heads,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        max_seq_len=TOKENS_PER_BLOCK,
         max_batch_size=1,
-        mapping=mapping,
+        mapping=mapping_lib.Mapping(world_size=1, tp_size=1, rank=0),
         dtype=tensorrt_llm.bindings.DataType.BF16,
     )
+    exit_stack.callback(kv_cache_manager.shutdown)
+    # Room for the prompt and one decoded token. Callbacks run in reverse, so
+    # the dummy request is released before the pool shuts down.
+    for request in kv_cache_manager.add_dummy_requests([REQUEST_ID], [len(PROMPT) + 1]):
+        exit_stack.callback(kv_cache_manager.free_resources, request)
+    return kv_cache_manager
 
-    with kv_cache_manager_context(kv_cache_manager):
-        input_ids = torch.tensor(
-            [100, 200, 300, 100, 200, 100, 400, 500], dtype=torch.int, device=device
-        )
-        request_ids = [1]
-        prompt_lens = [input_ids.size(-1)]
-        kv_cache_manager.add_dummy_requests(request_ids, prompt_lens)
 
-        attn_metadata = metadata_cls(
-            seq_lens=torch.tensor([input_ids.size(-1)], dtype=torch.int),
-            num_contexts=1,
-            kv_cache_params=metadata_lib.KVCacheParams(
-                use_cache=True, num_cached_tokens_per_seq=[0]
-            ),
-            max_num_requests=1,
-            max_num_tokens=8192,
-            kv_cache_manager=kv_cache_manager,
-            request_ids=request_ids,
-            prompt_lens=prompt_lens,
+def _attn_metadata(
+    backend: str,
+    kv_cache_manager: KVCacheManagerV2,
+    num_new_tokens: int,
+    num_cached_tokens: int,
+) -> AttentionMetadata:
+    attn_metadata = attention_utils.get_attention_backend(backend).Metadata(
+        seq_lens=torch.tensor([num_new_tokens], dtype=torch.int),
+        num_contexts=int(num_cached_tokens == 0),
+        kv_cache_params=metadata_lib.KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[num_cached_tokens]
+        ),
+        max_num_requests=1,
+        # The prompt is the largest batch either step runs.
+        max_num_tokens=len(PROMPT),
+        kv_cache_manager=kv_cache_manager,
+        request_ids=[REQUEST_ID],
+        prompt_lens=[len(PROMPT)],
+    )
+    attn_metadata.prepare()
+    return attn_metadata
+
+
+def _forward(
+    phi3: modeling_phi3.Phi3ForCausalLM,
+    attn_metadata: AttentionMetadata,
+    input_ids: list[int],
+    first_position: int,
+) -> torch.Tensor:
+    # Serving passes int32 positions.
+    position_ids = torch.arange(
+        first_position, first_position + len(input_ids), dtype=torch.int32, device="cuda"
+    ).unsqueeze(0)
+    return phi3.forward(
+        input_ids=torch.tensor(input_ids, dtype=torch.int, device="cuda"),
+        position_ids=position_ids,
+        attn_metadata=attn_metadata,
+    )
+
+
+@torch.no_grad()
+def test_phi3_vanilla_allclose_to_hf(hf_phi3: transformers.Phi3ForCausalLM) -> None:
+    """Unfused RoPE (VANILLA) needs the decoder to forward position_ids to attention."""
+    backend = "VANILLA"
+    phi3 = _build_phi3(hf_phi3, backend)
+    prompt_ids = torch.tensor([PROMPT], device="cuda")
+
+    with contextlib.ExitStack() as exit_stack:
+        kv_cache_manager = _create_kv_cache_manager(exit_stack, hf_phi3.config)
+
+        logits = _forward(
+            phi3, _attn_metadata(backend, kv_cache_manager, len(PROMPT), 0), PROMPT, 0
         )
-        position_ids = torch.arange(input_ids.size(-1), device=device).unsqueeze(0)
-        attn_metadata.prepare()
-        logits = phi3.forward(
-            input_ids=input_ids, position_ids=position_ids, attn_metadata=attn_metadata
-        )
-        ref = hf_phi3.forward(
-            input_ids=input_ids.unsqueeze(0), position_ids=position_ids, use_cache=True
-        )
+        ref = hf_phi3.forward(input_ids=prompt_ids, use_cache=True)
         torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.1, rtol=0.1)
 
-        gen_input_ids = torch.tensor([600], dtype=torch.int, device=device)
-        attn_metadata = metadata_cls(
-            seq_lens=torch.tensor([1], dtype=torch.int),
-            num_contexts=0,
-            kv_cache_params=metadata_lib.KVCacheParams(
-                use_cache=True, num_cached_tokens_per_seq=[input_ids.size(-1)]
-            ),
-            max_num_requests=1,
-            max_num_tokens=8192,
-            kv_cache_manager=kv_cache_manager,
-            request_ids=request_ids,
-            prompt_lens=prompt_lens,
-        )
-        gen_position_ids = torch.tensor([[input_ids.size(-1)]], device=device)
-        attn_metadata.prepare()
-        logits = phi3.forward(
-            input_ids=gen_input_ids, position_ids=gen_position_ids, attn_metadata=attn_metadata
+        logits = _forward(
+            phi3,
+            _attn_metadata(backend, kv_cache_manager, 1, len(PROMPT)),
+            [DECODE_TOKEN],
+            len(PROMPT),
         )
         ref = hf_phi3.forward(
-            input_ids=gen_input_ids.unsqueeze(0),
-            position_ids=gen_position_ids,
+            input_ids=torch.tensor([[DECODE_TOKEN]], device="cuda"),
             past_key_values=ref.past_key_values,
             use_cache=True,
         )
         torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.1, rtol=0.1)
+
+
+@torch.no_grad()
+def test_phi3_trtllm_fused_rope_unaffected(hf_phi3: transformers.Phi3ForCausalLM) -> None:
+    """The fused backend takes positions from metadata and must not also rotate in Python."""
+    backend = "TRTLLM"
+    phi3 = _build_phi3(hf_phi3, backend)
+    for layer in phi3.model.layers:
+        assert layer.self_attn.rope_fusion
+        assert layer.self_attn.rotary_emb is None
+
+    with contextlib.ExitStack() as exit_stack:
+        kv_cache_manager = _create_kv_cache_manager(exit_stack, hf_phi3.config)
+        logits = _forward(
+            phi3, _attn_metadata(backend, kv_cache_manager, len(PROMPT), 0), PROMPT, 0
+        )
+    ref = hf_phi3.forward(input_ids=torch.tensor([PROMPT], device="cuda"))
+    torch.testing.assert_close(logits, ref.logits[:, -1].float(), atol=0.1, rtol=0.1)
