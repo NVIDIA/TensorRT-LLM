@@ -343,6 +343,34 @@ class CSA2IndexerGroup:
     throwaway_prefix_len: int | None = None
     # Local scoring limit for a whole prefix or a TP shard. It never sets gather boundaries.
     fallback_rows: int | None = None
+    # Only mixed prefixes that need several local MQA calls use explicit tile bounds.
+    score_tiles: list[tuple[int, int, int]] | None = None
+
+
+def _prefill_score_tiles(
+    rows: list[tuple[int, int, int, int, int]],
+    hi: int,
+    budget: int,
+    alignment: int,
+) -> list[tuple[int, int, int]]:
+    """Extend each local scoring tile while its widest prefix still fits."""
+    tiles = []
+    first, width = rows[0][3], 0
+    for i, (_, columns, _, start, _) in enumerate(rows):
+        end = rows[i + 1][3] if i + 1 < len(rows) else hi
+        while start < end:
+            merged = max(width, columns)
+            limit = first + mqa_logits_tile_rows(pad_up(merged, 256), budget, alignment)
+            if limit <= start:
+                tiles.append((first, start, width))
+                first, width = start, 0
+                continue
+            start = min(end, limit)
+            width = merged
+            if start < end or start == hi:
+                tiles.append((first, start, width))
+                first, width = start, 0
+    return tiles
 
 
 class _CoalescedUploads:
@@ -1047,6 +1075,14 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     group.fallback_rows = mqa_logits_tile_rows(
                         pad_up(width, 256), local_budget, alignment
                     )
+                    if (
+                        hi - lo > group.fallback_rows
+                        and len(rows) - offset > 1
+                        and any(row[1] != width for row in rows[offset:])
+                    ):
+                        group.score_tiles = _prefill_score_tiles(
+                            rows[offset:], hi, local_budget, alignment
+                        )
                 # Only a single request can own the runner's K storage.
                 if whole is not None and len(pieces) == 1:
                     prefix, step = whole

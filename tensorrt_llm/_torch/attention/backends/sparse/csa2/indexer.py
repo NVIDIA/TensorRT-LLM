@@ -794,8 +794,10 @@ class CSA2Indexer(Indexer):
                 metadata, kv_source, group.descriptors, group.keys, hi - lo, visible
             )
             step = group.fallback_rows or hi - lo
-            for start in range(lo, hi, step):
-                stop = min(start + step, hi)
+            tiles = group.score_tiles or (
+                (start, min(start + step, hi), group.width) for start in range(lo, hi, step)
+            )
+            for start, stop, tile_width in tiles:
                 tile_ids = local_ids[start - lo : stop - lo]
                 row_starts, row_ends, row_lengths, row_widths, zeros = bounds[
                     :, start - lo : stop - lo
@@ -809,7 +811,7 @@ class CSA2Indexer(Indexer):
                     row_ends,
                     q_scale[start:stop],
                     clean_logits=False,
-                    max_seqlen_k=-(-group.width // 8) * 8,
+                    max_seqlen_k=-(-tile_width // 8) * 8,
                     schedule_meta=self._packed_group_schedule(
                         metadata,
                         kv_source,

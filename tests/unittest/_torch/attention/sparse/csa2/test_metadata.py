@@ -1400,9 +1400,36 @@ def test_compressed_prefill_balances_packed_prefixes(
         assert group.descriptors is not None
         assert group.descriptors.tolist() == descriptors
         assert group.keys == keys
-        # Equal row counts would put 1,024 queries of the longest prefix on one rank.
-        assert work < 1024 * 524_288
+        ideal = 4096 * (524_288 + 65_536) // 8
+        assert abs(work - ideal) <= 524_288
     assert cursor == 8192
+
+
+@pytest.mark.cpu_only
+def test_compressed_prefill_local_tiles_follow_prefix_width(
+    compressed_prefill_metadata: CSA2TrtllmMetadata,
+) -> None:
+    metadata = compressed_prefill_metadata
+    metadata.csa2_num_context_requests = 2
+    metadata.csa2_request_start_positions = (1_048_572, 0)
+    metadata.csa2_request_query_ranges = ((0, 4), (4, 8196))
+    (group,) = _compressed_prefill_groups(metadata, 0, 1 << 29)
+    assert (group.lo, group.hi, group.fallback_rows) == (0, 580, 8)
+    # Only the first tile touches the wide prefix. Its last four rows belong to request 1.
+    assert group.score_tiles == [(0, 8, 524_288), (8, 580, 4096)]
+
+
+@pytest.mark.cpu_only
+def test_compressed_prefill_preserves_over_chunk_groups(
+    compressed_prefill_metadata: CSA2TrtllmMetadata,
+) -> None:
+    metadata = compressed_prefill_metadata
+    metadata.csa2_request_start_positions = (1_015_806,)
+    metadata.csa2_request_query_ranges = ((0, 32_769),)
+    groups = _compressed_prefill_groups(metadata, 3, 1 << 29)
+    assert len(groups) > 1
+    assert all(group.sizes is None for group in groups)
+    assert sum(group.hi - group.lo for group in groups) == 32_769
 
 
 @pytest.mark.cpu_only
