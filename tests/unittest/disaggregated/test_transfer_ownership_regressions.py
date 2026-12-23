@@ -1730,7 +1730,7 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         dst=SimpleNamespace(memory=SimpleNamespace(ptrs=np.array([0x3000, 0x4000]))),
     )
     sender._registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(instance_name="ctx", instance_rank=0, cp_size=1),
+        self_rank_info=SimpleNamespace(instance_name="ctx", instance_rank=0, cp_size=1, dkv_size=1),
         get_peer_rank_info=Mock(return_value=peer_info),
         get_peer_overlap=Mock(return_value=SimpleNamespace(ranks=[peer_rank])),
         self_extractor=extractor,
@@ -5544,8 +5544,6 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
     monkeypatch.setattr(transfer_mod, "receive_ready_replies", receive_replies)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
-    monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
-    monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
 
     if recovery_at in ("poll", "cancel", "idle"):

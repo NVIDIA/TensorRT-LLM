@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple, cast
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -523,8 +523,9 @@ class _TriAttentionScoreKernel:
             utils.TensorMapUpdateMode.GMEM,
             128,
         )
+        descriptor_base = cast(cute.Pointer, raw_tma_descriptors.iterator)
         raw_tma_descriptor_ptr = raw_tensormap_manager.get_tensormap_ptr(
-            (raw_tma_descriptors.iterator + layer_id * TMA_DESCRIPTOR_QWORDS).align(128),
+            (descriptor_base + layer_id * TMA_DESCRIPTOR_QWORDS).align(128),
             cute.AddressSpace.generic,
         )
         # Trace-time invariants of every raw-band stage copy; bound once, unpacked in the helper.

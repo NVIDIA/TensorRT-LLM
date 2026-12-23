@@ -349,7 +349,12 @@ class BaseResourceManager(ABC):
         pass
 
     def shutdown(self):
-        pass
+        """Release per-phase state while keeping cross-phase managers reusable.
+
+        Called both after KV-cache estimation (``release_resources()``) and on
+        terminal executor close; cross-phase managers such as speculative
+        resource managers are reused across phases and must stay usable.
+        """
 
 
 def get_pp_layers(
@@ -502,6 +507,9 @@ def scan_kv_buffer_for_invalid_values(buffer: torch.Tensor,
 
 
 class KVCacheManager(BaseResourceManager):
+    # The creator sets this limit after it estimates the cache capacity.
+    fp8_ctx_mla_kv_len_cap: Optional[int]
+
     # Declared on the class so it is present even when an instance is built
     # without running __init__ (which overwrites it from the spec config);
     # prepare_resources reads it on such test-built instances. Zero disables
@@ -710,8 +718,9 @@ class KVCacheManager(BaseResourceManager):
         self._kv_reserve_draft_tokens = self.max_total_draft_tokens
         if (self.is_draft and spec_config is not None
                 and getattr(spec_config, 'use_dynamic_tree', False)
-                and getattr(spec_config, 'dynamic_tree_max_topK', 0) > 0):
-            draft_loop_tokens = spec_config.dynamic_tree_max_topK * spec_config.max_draft_len
+                and (draft_top_k := getattr(spec_config,
+                                            'dynamic_tree_max_topK', 0)) > 0):
+            draft_loop_tokens = draft_top_k * spec_config.max_draft_len
             self._kv_reserve_draft_tokens = max(self.max_total_draft_tokens,
                                                 draft_loop_tokens)
 
@@ -3088,6 +3097,9 @@ class KVCacheCompressionManager(BaseResourceManager):
     on_context_chunk_end: Optional[Callable[[List["LlmRequest"]], None]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
+    #: Model codecs that need metadata from local writes can opt out of pages
+    #: received by a disaggregated generation worker.
+    cold_page_codec_supports_disagg_generation = True
     #: Version of the page format this method's cold-page codec writes. A
     #: method that provides a codec sets it, and raises it whenever the same
     #: settings start producing different bytes, so a store shared across
@@ -3617,7 +3629,11 @@ class PeftCacheManager(BaseResourceManager):
         self.impl.mark_request_done(request)
 
     def shutdown(self):
-        pass
+        self._batch_peft_table = None
+        if self._lora_manager is not None:
+            self._lora_manager._cpp_peft_cache_manager = None
+            self._lora_manager = None
+        self.impl = None
 
     def get_and_reset_batch_peft_table(
             self) -> Dict[int, list[TaskLayerModuleConfig]]:

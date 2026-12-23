@@ -93,11 +93,7 @@ from tensorrt_llm._torch.disaggregation.native.messenger import (
     decode_message,
     receive_ready_replies,
 )
-from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
-    AttentionPolicy,
-    RingMapper,
-)
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import RingMapper
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
 )
@@ -118,6 +114,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
     get_unique_pool_memory_descs,
+    is_standalone_draft_group,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -129,7 +126,10 @@ from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
-    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
+    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import (
+        BindingsNixlTransferAgent,
+        BindingsNixlTransferStatus,
+    )
 
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
 LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
@@ -200,7 +200,7 @@ class OlderReleaseRequestError(ValueError):
 class _DestinationDrainUnproven(RuntimeError):
     """A failed bounce write may still have a remote scatter."""
 
-    def __init__(self, detail: Optional[str], status: TransferStatus) -> None:
+    def __init__(self, detail: Optional[str], status: BindingsNixlTransferStatus) -> None:
         super().__init__(detail)
         self.status = status
 
@@ -396,7 +396,7 @@ class _TransferGroupStatus:
 
 @dataclass
 class WriteMeta:
-    task: Union[SendTaskBase, "KVRecvTask"]
+    task: KVSendTask | AuxSendTask
     expected_transfers: int
     peer_name: str
     peer_rank: int
@@ -789,7 +789,7 @@ def _withdraw_kv_write_locked(session: Optional["TxSession"], task: "SendTaskBas
 
 
 def _retire_unreleased_statuses(
-    statuses: list[tuple[TransferStatus, "SendTaskBase", threading.Event]],
+    statuses: list[tuple[BindingsNixlTransferStatus, "SendTaskBase", threading.Event]],
 ) -> None:
     """Return the in-flight reservations of handles whose agent was shut down."""
     for _status, task, retired in statuses:
@@ -805,7 +805,7 @@ class _PendingSettlement:
     initial_report: Optional[list[bytes]]
     backend_done: bool = False
     report_error_logged: bool = False
-    bounce_status: Optional[TransferStatus] = None
+    bounce_status: Optional[BindingsNixlTransferStatus] = None
     session: Optional["TxSession"] = None
 
 
@@ -949,6 +949,8 @@ _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 
 
 class Sender(SenderBase):
+    _fence_unless_receiving: Callable[[Callable[[], None]], bool]
+
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
     # RecvReqInfo that never gets consumed.  Entries older than this
@@ -1041,7 +1043,9 @@ class Sender(SenderBase):
             and not context_first_ownership
             and getattr(agent, "supports_handle_retirement", False) is True
         )
-        self._unreleased_statuses: list[tuple[TransferStatus, SendTaskBase, threading.Event]] = []
+        self._unreleased_statuses: list[
+            tuple[BindingsNixlTransferStatus, SendTaskBase, threading.Event]
+        ] = []
         self._ownership_poisoned: Optional[Exception] = None
         self._ownership_poison_lock = (
             threading.Lock() if retirement_watchdog is None else retirement_watchdog.lock
@@ -1943,11 +1947,12 @@ class Sender(SenderBase):
         """Retain native roots and report fatal expiry through the captured executor handler."""
         callback = self._recovery_fatal_callback
         assert callback is not None
+        agent = cast("BindingsNixlTransferAgent", self._agent)
         callback(
             QuiescenceFatalEvent(
                 request_id=request_id,
                 direction="send",
-                reason=f"NIXL agent {self._agent.name}, generation={generation}: recovery timed out",
+                reason=f"NIXL agent {agent.name}, generation={generation}: recovery timed out",
                 started_at=started_at,
                 deadline=started_at + self._retirement_timeout_s,
                 expired_at=time.monotonic(),
@@ -2050,9 +2055,10 @@ class Sender(SenderBase):
                         if (
                             member.op == TransferOp.WRITE
                             and getattr(self._agent, "bounce_enabled", False) is True
-                            and not status.wait_for_bounce_scatter_drain(0)
                         ):
-                            raise _DestinationDrainUnproven(detail, status)
+                            bounce_status = cast("BindingsNixlTransferStatus", status)
+                            if not bounce_status.wait_for_bounce_scatter_drain(0):
+                                raise _DestinationDrainUnproven(detail, bounce_status)
                         return False, detail
                 return True, None
             finally:
@@ -2066,7 +2072,7 @@ class Sender(SenderBase):
         def submit() -> TransferStatus | _TransferGroupStatus:
             if group_status is None:
                 return self._agent.submit_transfer_requests(request)
-            for member in request.requests:
+            for member in requests:
                 group_status.statuses.append(self._agent.submit_transfer_requests(member))
             group_status.submission_complete = True
             return group_status
@@ -2271,7 +2277,7 @@ class Sender(SenderBase):
         write_meta: WriteMeta,
         initial_report: Optional[list[bytes]],
         *,
-        bounce_status: Optional[TransferStatus] = None,
+        bounce_status: Optional[BindingsNixlTransferStatus] = None,
         session: Optional["TxSession"] = None,
     ) -> None:
         thread_idx = hash((write_meta.unique_rid, write_meta.peer_rank)) % self._num_threads
@@ -2341,9 +2347,9 @@ class Sender(SenderBase):
                 continue
             with meta.task.lock:
                 if meta.meta_type == WriteMetaType.AUX:
-                    meta.task._transfer_count += 1
+                    cast(AuxSendTask, meta.task)._transfer_count += 1
                 else:
-                    meta.task.transferred_count += 1
+                    cast(KVSendTask, meta.task).transferred_count += 1
             del pending_transfers[key]
 
     @staticmethod
@@ -2951,7 +2957,7 @@ class Sender(SenderBase):
         dst_frag_parts: dict[tuple[str, str], list[np.ndarray]] = defaultdict(list)
         # Instead of calling np.full() per region pair to build a size array and
         # then np.concatenate() all of them, we record (count, bytes_per_region)
-        # tuples and construct the final sizes array with a single np.repeat().
+        # tuples and expand them once per memory-type pair.
         # For 48k+ items this avoids many small allocations in the hot loop.
         size_specs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
         dst_device_id = peer_ri.device_id
@@ -2981,14 +2987,17 @@ class Sender(SenderBase):
             if lg_info.kind == CacheKind.STATE:
                 if src_block_ids.size == 0 or dst_block_ids.size == 0:
                     continue
-                if not MambaPolicy.is_paired(self._registrar.self_rank_info, peer_ri):
-                    continue
                 src_region = extractor.extract_slot(int(src_block_ids[0]), self_lg, self_pi)
                 dst_region = peer_extractor.extract_slot(int(dst_block_ids[0]), peer_lg, peer_pi)
             else:
                 src_block_ids = np.asarray(src_block_ids, dtype=np.int64)
                 dst_block_ids = np.asarray(dst_block_ids, dtype=np.int64)
-                helix_stride = peer_ri.cp_size > 1 and self_ri.cp_size == 1
+                # Head-sharded drafts keep every retained position of their local heads.
+                helix_stride = (
+                    peer_ri.cp_size > 1
+                    and self_ri.cp_size == 1
+                    and not is_standalone_draft_group(lg_info)
+                )
                 if helix_stride:
                     # Helix: the receiver owns global blocks [cp_rank::cp_size]
                     # (same protocol as partition_context_for_helix), so its
@@ -3959,6 +3968,8 @@ class Sender(SenderBase):
 class TxSession(TxSessionBase):
     cancelled_by_peer: bool = False
     """Only meaningful once the session is CANCELLED."""
+
+    _failure_cancel_notified: bool
 
     _routed_cancelled: bool = False
 
@@ -5050,7 +5061,7 @@ class Receiver(ReceiverBase):
         if getattr(self, "_ownership_poisoned", None) is None:
             self._ownership_poisoned = error
 
-    def setup_session(self, rx_session: RxSessionBase):
+    def setup_session(self, rx_session: RxSession):
         release_admission = None
         if getattr(rx_session, "_enforce_physical_ownership", False):
             release_admission = self._acquire_ownership_admission()
@@ -5486,22 +5497,10 @@ class Receiver(ReceiverBase):
             # from_bytes rejects a peer on another protocol version.
             sender_info = RankInfo.from_bytes(message[0])
             validate_protocol_version(sender_info)
+            self._registrar.validate_dkv_topology(sender_info)
             self._registrar.validate_bounded_replay_compatible(sender_info)
             self._registrar.validate_swa_scale_compatible(sender_info)
-            MambaPolicy.validate_peer_compatible(
-                self._registrar.self_rank_info,
-                sender_info,
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            AttentionPolicy.validate_peer_compatible(
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            self._registrar.validate_draft_layers_compatible(sender_info)
-            self._registrar.validate_view_head_geometry(sender_info)
-            # Replicated views, such as CSA2's SWA rows, which the head geometry check skips.
-            self._registrar.validate_replicated_region_sizes(sender_info)
+            self._registrar.validate_cache_layout(sender_info)
         except ValueError as e:
             raise _record_incompatible(e) from e
 
@@ -5853,6 +5852,8 @@ class Receiver(ReceiverBase):
 class RxSession(RxSessionBase):
     cancelled_by_peer: bool = False
     """Only meaningful once the session is CANCELLED."""
+
+    _failure_cancel_notified: bool
 
     def __init__(
         self,

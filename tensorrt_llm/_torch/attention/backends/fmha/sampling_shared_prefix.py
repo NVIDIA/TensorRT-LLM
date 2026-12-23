@@ -102,6 +102,7 @@ if TYPE_CHECKING:
         TrtllmAttention,
         TrtllmAttentionMetadata,
     )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 LIB_NAME = "sampling_shared_prefix"
 """Registry name."""
@@ -143,7 +144,7 @@ def _table_rows(metadata: "TrtllmAttentionMetadata", num_rows: int) -> torch.Ten
 
     The V2 manager keeps the table indexed by the request's slot in its index mapper.
     """
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     request_ids = metadata.request_ids
     if request_ids is None or len(request_ids) < num_rows:
         raise RuntimeError(f"{LIB_NAME}: the batch's request ids are required with KV manager V2.")

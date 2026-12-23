@@ -340,6 +340,11 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
     ``get_sparse_arena_buffers``, whose rows are sparse cache arena cells.
     """
 
+    if TYPE_CHECKING:
+        sparse_layer_ids: list[int]
+
+        def is_nvfp4_layer(self, layer_idx: int) -> bool: ...
+
     _m3_offloaded_layer_ids: frozenset[int] = frozenset()
     # A head-major page holds one chunk per KV head, so the fetch moves only the heads that read a unit.
     _sparse_offload_unit_masks: bool = True

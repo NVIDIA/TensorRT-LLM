@@ -29,7 +29,7 @@ class FlashinferFusedAddRmsnorm(OpWrapper):
     form, no quantization.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     # A prefill shape here; the shipped targets' decode shapes at their hidden
     # sizes are in this entry's test. Both targets call this op only on the

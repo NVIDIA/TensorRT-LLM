@@ -32,7 +32,6 @@ class RoleGroup(enum.Enum):
     MM_ENCODER = "mm_encoder"
     EMBEDDING = "embedding"
     RERANK = "rerank"
-    VISUAL_GEN = "visual_gen"
 
 
 ALL_ROLE_GROUPS: frozenset[RoleGroup] = frozenset(RoleGroup)
@@ -47,7 +46,7 @@ def role_group_of(role: Optional[ServerRole]) -> RoleGroup:
     if role is ServerRole.RERANK:
         return RoleGroup.RERANK
     if role is ServerRole.VISUAL_GEN:
-        return RoleGroup.VISUAL_GEN
+        raise ValueError("ServerRole.VISUAL_GEN is served by VisualGenServer, not OpenAIServer.")
     return RoleGroup.LLM
 
 
@@ -80,9 +79,6 @@ class RouterSpec:
 # order: a router that registers GET /metrics must come before the Prometheus mount.
 ROUTERS: tuple[RouterSpec, ...] = (
     RouterSpec("tensorrt_llm.serve.api.ops.system.api_router", roles=ALL_ROLE_GROUPS),
-    RouterSpec(
-        "tensorrt_llm.serve.api.visual_gen.api_router", roles=frozenset({RoleGroup.VISUAL_GEN})
-    ),
 )
 
 
