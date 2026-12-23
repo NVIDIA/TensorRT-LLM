@@ -697,7 +697,6 @@ class LayerTarget:
     _use_prefill_experts = False
     _use_row_join = False
     _pdl_join_rows = range(0)
-    _paired_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
 
@@ -1310,7 +1309,8 @@ class LayerTarget:
                     sizes,
                     group,
                     core.rank - group[0],
-                    defer_sum=side is not None and num_tokens in self._paired_join_rows,
+                    # Uniform G2 steps consume both BF16 contributions in the residual join.
+                    defer_sum=side is not None and sizes is None and len(group) == 2,
                 )
                 del partial
             else:

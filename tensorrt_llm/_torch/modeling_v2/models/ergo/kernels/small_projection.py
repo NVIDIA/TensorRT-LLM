@@ -127,7 +127,7 @@ class SharedProjectionPlan:
 
     def __init__(self, device: torch.device) -> None:
         self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in self.rows}
-        self._down = {n: _compile(n, SHARED, True) for n in self.rows if n <= 8 * ROWS}
+        self._down = {n: _compile(n, SHARED, True) for n in self.rows}
         self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
         self._workspace = torch.empty(
             (JOINT_TILES * SPLITS, self.rows[-1], TILE_M), device=device, dtype=torch.float32
@@ -184,7 +184,7 @@ class SharedProjectionPlan:
         return up, logits
 
     def down(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
-        """Use one CTA per 128 output channels for up to eight verification blocks."""
+        """Use one CTA per 128 output channels for up to ten verification blocks."""
         launch = self._down.get(x.shape[0])
         if (
             launch is None

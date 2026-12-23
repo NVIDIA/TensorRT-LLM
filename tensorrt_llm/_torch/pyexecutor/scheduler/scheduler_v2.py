@@ -281,6 +281,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lockstep_remote_managers: tuple = ()
     _schedule_generation_prefix: Callable | None = None
 
+    _block_aligned_context_chunks = False
     _ctx_decoder_held = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
@@ -334,6 +335,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demotion_probe: bool = False,
         native_generation_admission: bool = False,
         connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
+        block_aligned_context_chunks: bool = False,
     ) -> None:
         """Build the scheduler.
 
@@ -409,6 +411,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 offer needs. Its `max_uncharged_parks` sets how many parking
                 first chunks per pass the scheduler admits with a 0-token
                 charge. Needs context chunking.
+            block_aligned_context_chunks: Allow a partial chunk to end on a KV block
+                boundary while keeping the minimum scheduling budget of one chunk unit.
         """
         self.remote_tail_phase: RemoteTailPhase | None = None
         self._remote_tail_context_ids: frozenset[int] = frozenset()
@@ -600,6 +604,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_enabled = True
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
+            self._block_aligned_context_chunks = (
+                block_aligned_context_chunks
+                and self.chunking_policy != ContextChunkingPolicy.FORCE_CHUNK
+                and 0 < self.tokens_per_block < self.chunk_unit_size
+            )
 
         self._ctx_req_chunk_cap = (
             context_chunk_cap.max_tokens_per_request
@@ -3188,12 +3197,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = min(chunk_size, sizing_budget)
         oop_gate_budget_chunk = chunk_size
 
-        # Round down to chunk_unit_size boundary only when not hitting the end
-        # or a checkpoint.
+        # Preserve prompt ends and checkpoint boundaries. Models that support finer
+        # splits still need a full chunk unit of budget to start a nonterminal chunk.
         if chunk_size < budget_context_remaining and not (
             force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
         ):
-            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
+            unit = self.chunk_unit_size
+            if self._block_aligned_context_chunks and chunk_size >= unit:
+                unit = self.tokens_per_block
+            chunk_size = (chunk_size // unit) * unit
 
         if pregrown > 0:
             if chunk_size < pregrown:

@@ -168,8 +168,17 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
 
     step_targets = (PrefillTarget, DecodeTarget)
     runtime_hooks = replace(
-        PagedModel.runtime_hooks, prefer_cached_prefix=True, retain_prefix_windows=True
+        PagedModel.runtime_hooks,
+        prefer_cached_prefix=True,
+        retain_prefix_windows=True,
+        kv_fabric_write=True,
     )
+
+    def __init__(self, model_config: ModelConfig) -> None:
+        super().__init__(model_config)
+        # The SM103 paged attention path accepts 32-token pages with a 512-token window.
+        if self.model.window == 512:
+            self.runtime_hooks = replace(self.runtime_hooks, block_aligned_context_chunks=True)
 
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:

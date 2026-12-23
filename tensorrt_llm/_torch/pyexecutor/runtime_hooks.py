@@ -466,6 +466,9 @@ class RuntimeHooks:
     prefer_cached_prefix: bool = field(default=False, kw_only=True)
     # Release stale sliding windows when later prefills extend the same prefix.
     retain_prefix_windows: bool = field(default=False, kw_only=True)
+    # The prefill kernels accept KV-block boundaries within a scheduler chunk unit.
+    # MV2-EXCEPTION(modelcore): the V2 scheduler assigns the chunk before the model sees its rows.
+    block_aligned_context_chunks: bool = field(default=False, kw_only=True)
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
