@@ -6971,17 +6971,18 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
 
     stage("[${toStageName(values[0], key)}] Run LLMAPI Test") {
         if (slurmPlatform) {
+            def stageName = toStageName(values[0], key)
             def isDlfwImage = (values[3] == DLFW_IMAGE)
-            def gpuCountMatch = (values[0] =~ /(\d+)_GPUs/)
-            def slurmGpuCount = gpuCountMatch ? gpuCountMatch[0][1].toInteger() : 1
+            def taskConfig = parseTaskConfigFromStageName(stageName)
+            def slurmGpuCount = taskConfig ? taskConfig.system_gpu_count.toInteger() : 1
             runSanityTestOnSlurm(pipeline, [
-                stageName: toStageName(values[0], key),
+                stageName: stageName,
                 slurmPlatform: slurmPlatform,
                 slurmGpuCount: slurmGpuCount,
                 config: config,
                 k8sArch: k8s_arch,
                 containerImage: values[3],
-                makoGpu: values[0].tokenize('-')[0],
+                makoGpu: taskConfig ? taskConfig.gpu : values[0].tokenize('-')[0],
                 postTag: "-SubJob-RunTest",
                 sanityMode: "package",
                 // Bare Ubuntu needs tzdata to replace /etc/localtime; DLFW already has Python.
