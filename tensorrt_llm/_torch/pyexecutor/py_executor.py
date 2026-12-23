@@ -12078,7 +12078,7 @@ class PyExecutor:
                                                     self.dist,
                                                     self._is_kv_manager_v2)):
             self.disagg_gen_prefetch_requests = overlap_prefetch_slots(
-                self.max_num_active_requests, self.enable_attention_dp)
+                self.max_num_active_requests, self.model_engine.mapping)
             if self.disagg_gen_prefetch_requests:
                 self.scheduler.set_prefetch_batch_size(
                     self.max_num_active_requests)
