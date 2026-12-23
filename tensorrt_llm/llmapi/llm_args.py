@@ -3298,6 +3298,7 @@ class _ParallelConfig(StrictBaseModel):
     moe_cluster_size: int = -1
     moe_tp_size: int = -1
     moe_ep_size: int = -1
+    moe_replica_size: Literal[1, 3] = 1
     cp_config: Optional[CpConfig] = Field(default=None)
     pp_partition: Optional[List[int]] = Field(default=None)
     enable_attention_dp: bool = False
@@ -3321,7 +3322,7 @@ class _ParallelConfig(StrictBaseModel):
 
     @property
     def world_size(self) -> int:
-        return self.tp_size * self.pp_size * self.cp_size
+        return self.tp_size * self.pp_size * self.cp_size * self.moe_replica_size
 
     @property
     def world_size_per_node(self) -> int:
@@ -3331,7 +3332,11 @@ class _ParallelConfig(StrictBaseModel):
 
     @world_size.setter
     def world_size(self, world_size: int):
-        if world_size != self.tp_size * self.pp_size * self.cp_size:
+        if self.moe_replica_size > 1 and world_size != self.world_size:
+            raise ValueError(
+                f"world_size {world_size} must match the replicated layout ({self.world_size} ranks)"
+            )
+        if world_size != self.world_size:
             raise ValueError(
                 f"world_size {world_size} should be equal to tp_size * pp_size * cp_size {self.tp_size * self.pp_size * self.cp_size} "
             )
@@ -3359,7 +3364,8 @@ class _ParallelConfig(StrictBaseModel):
             enable_lm_head_tp_in_adp=self.enable_lm_head_tp_in_adp,
             moe_cluster_size=self.moe_cluster_size,
             moe_tp_size=self.moe_tp_size,
-            moe_ep_size=self.moe_ep_size)
+            moe_ep_size=self.moe_ep_size,
+            moe_replica_size=self.moe_replica_size)
 
 
 class CalibConfig(StrictBaseModel):
@@ -9469,7 +9475,20 @@ class BaseLlmArgs(StrictBaseModel):
         if self.moe_expert_parallel_size is None:
             self.moe_expert_parallel_size = -1
 
+        replicas = getattr(self, "moe_replica_size", 1)
+        if replicas > 1 and (self.tensor_parallel_size != 8
+                             or self.pipeline_parallel_size != 1
+                             or self.context_parallel_size != 1
+                             or self.enable_attention_dp
+                             or self.orchestrator_type is not None
+                             or self.moe_expert_parallel_size != 1
+                             or self.moe_tensor_parallel_size not in (-1, 8) or
+                             getattr(self, "modeling_v2", None) != "require"):
+            raise ValueError(
+                "moe_replica_size=3 requires MPI, modeling_v2='require', TP8, MoE EP1, PP1, CP1 and attention TP"
+            )
         self._parallel_config = _ParallelConfig(
+            moe_replica_size=replicas,
             tp_size=self.tensor_parallel_size,
             pp_size=self.pipeline_parallel_size,
             cp_size=self.context_parallel_size,
@@ -10702,6 +10721,12 @@ class TorchLlmArgs(BaseLlmArgs):
     @quant_config.setter
     def quant_config(self, value: QuantConfig):
         self._quant_config = value
+
+    moe_replica_size: Literal[1, 3] = Field(
+        default=1,
+        status="prototype",
+        description="Number of MoE replicas for DeepSeek-V4.1 Flash on SM103. "
+        "Three replicas share one request across three MPI TP8 groups.")
 
     modeling_v2: Literal["off", "auto", "require"] = Field(
         default="auto",

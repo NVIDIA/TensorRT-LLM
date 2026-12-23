@@ -54,6 +54,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+    csa2_o_a_latent,
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
 )
@@ -741,9 +742,11 @@ class _Attention(nn.Module):
         ctx.topk = idx
 
     # ---- forward -----------------------------------------------------------------
-    def forward(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, *, defer_ob=False
+    ) -> torch.Tensor:
         """`x_mxfp8`: `x` already quantized by its producer (the mHC boundary), for the quantized q_a | kv GEMM."""
-        return self._forward_fused(x, ctx, x_mxfp8)
+        return self._forward_fused(x, ctx, x_mxfp8, defer_ob=defer_ob)
 
     def _compress(self, ctx, x, pos):
         """Owner layers: this step's pooled latent rows (normalised, not rotated), their index-key projection, the flat
@@ -808,7 +811,9 @@ class _Attention(nn.Module):
         )
         csa2_store_rows(None, main, index, None)
 
-    def _forward_fused(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+    def _forward_fused(
+        self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, *, defer_ob=False
+    ) -> torch.Tensor:
         """Same math as `_forward_torch`; cache rows are quantized and published by one fused launch, ropes run in
         place, attention and the indexer use the engine's kernels, o_a is one grouped bmm."""
         L, pos, n, dev = self.layer, ctx.pos, x.shape[0], x.device
@@ -1089,6 +1094,8 @@ class _Attention(nn.Module):
                 slots_out=slots_out,
                 main_slots=main_slots,
             )
+        if defer_ob:
+            return csa2_o_a_latent(att.view(n, -1), pos, rope_q, self.o_a_w, self.o_a_sf)
         # inverse RoPE + grouped o_a + o_b: the low-M pair over a bf16 latent at decode sizes, else over an MXFP8 latent
         out = (
             csa2_o_projection(

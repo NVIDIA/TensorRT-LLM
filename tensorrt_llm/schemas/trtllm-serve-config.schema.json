@@ -11506,6 +11506,17 @@
       "description": "The expert parallel size for MoE model's expert weights.",
       "title": "Moe Expert Parallel Size"
     },
+    "moe_replica_size": {
+      "default": 1,
+      "description": "Number of MoE replicas for DeepSeek-V4.1 Flash on SM103. Three replicas share one request across three MPI TP8 groups.",
+      "enum": [
+        1,
+        3
+      ],
+      "status": "prototype",
+      "title": "Moe Replica Size",
+      "type": "integer"
+    },
     "moe_tensor_parallel_size": {
       "anyOf": [
         {

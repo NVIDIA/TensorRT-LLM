@@ -4427,6 +4427,86 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         assert not module._tc_counters.any()
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
+@pytest.mark.parametrize("rows", [2, 6])
+def test_sm103_low_m_dense_exact(rows):
+    from tensorrt_llm._torch.modules.low_m_gemm import (
+        bf16_lowm_linear,
+        fp8_grouped_lowm,
+        mxfp8_lowm_linear,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(704 + rows)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", generator=gen)
+
+    x = rand(rows, 5120).bfloat16()
+    router = rand(384, 5120).bfloat16()
+    w13 = rand(768, 5120).to(torch.float8_e4m3fn)
+    scales = torch.randint(120, 128, (768, 160), device="cuda", generator=gen, dtype=torch.uint8)
+    att = rand(rows, 4096).bfloat16()
+    wo_a = rand(1024, 4096).to(torch.float8_e4m3fn)
+    blocks = torch.exp2(torch.randint(-6, 1, (8, 32), device="cuda", generator=gen).float())
+    rope = (torch.arange(rows, dtype=torch.int32, device="cuda"), rand(rows, 2, 32), 512)
+
+    def run(native):
+        if native:
+            logits = torch.ops.trtllm.low_m_router_sm103(x, router)
+            hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, w13, scales, 7.0)
+        else:
+            logits = bf16_lowm_linear(x, router)
+            hidden = mxfp8_lowm_linear(
+                x, w13, scales, swiglu_out_limit=7.0, release_after_wait=True
+            )
+        latent = fp8_grouped_lowm(
+            att, wo_a, blocks, 1024, inverse_rope=rope, n_tiles=2 if native else 1
+        )
+        return logits, hidden, latent
+
+    for a, b in zip(run(True), run(False)):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = run(True)
+    for _ in range(3):
+        x.normal_(generator=gen)
+        att.normal_(generator=gen)
+        graph.replay()
+        for a, b in zip(output, run(False)):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires SM103",
+)
+def test_sm103_dkg_obar_rejects_invalid_workspace():
+    """Reject an invalid pointer table before a multicast store can be issued."""
+
+    def tensor(*shape, dtype=torch.bfloat16):
+        return torch.empty(shape, dtype=dtype, device="cuda")
+
+    with pytest.raises(RuntimeError, match="mhc_dkg_obar_sm103 expected"):
+        torch.ops.trtllm.mhc_dkg_obar_sm103(
+            tensor(6, 1024),
+            tensor(5120, 1024, dtype=torch.float8_e4m3fn),
+            tensor(5120, 32, dtype=torch.uint8),
+            tensor(6, 4, 5120),
+            tensor(6, 4, dtype=torch.float32),
+            tensor(6, 4, 4, dtype=torch.float32),
+            tensor(6, 4, dtype=torch.float32),
+            tensor(5120),
+            tensor(1, dtype=torch.float32),
+            tensor(2, dtype=torch.int64),
+            1e-6,
+            0,
+        )
+
+
 @requires_cuda
 @pytest.mark.parametrize("num_tokens", [6, 12, 24, 48, 96, 128])
 def test_sm103_mhc_coef_exact_and_cuda_graph(num_tokens: int):

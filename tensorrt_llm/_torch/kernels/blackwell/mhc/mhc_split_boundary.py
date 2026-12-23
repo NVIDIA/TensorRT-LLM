@@ -456,6 +456,27 @@ def _atom_release_add_if_u32(addr: Int64, value: Int32, pred: Int32, *, loc=None
 
 
 @dsl_user_op
+def _check_deadline(deadline: Int64, *, loc=None, ip=None) -> None:
+    """Fail the CUDA stream if a peer stops publishing. Never consume a partial reduction."""
+    _asm(
+        None,
+        [deadline.ir_value(loc=loc, ip=ip)],
+        "{ .reg .u64 now; .reg .pred late; mov.u64 now, %globaltimer; "
+        "setp.ge.u64 late, now, $0; @late trap; }",
+        "l,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _deadline(*, loc=None, ip=None) -> Int64:
+    return Int64(_asm(T.i64(), [], "mov.u64 $0, %globaltimer;", "=l", loc=loc, ip=ip)) + Int64(
+        5_000_000_000
+    )
+
+
+@dsl_user_op
 def _fence_acq_rel_gpu(*, loc=None, ip=None) -> None:
     _asm(None, [], "fence.acq_rel.gpu;", "~{memory}", loc=loc, ip=ip)
 
@@ -1502,7 +1523,9 @@ class MhcPostCollapseNormKernel:
                     for p in cutlass.range_constexpr(ctas):
                         _st_async_dsmem_f32(slot_addr, mbar_addr, Int32(p), sum_sq)
                 done = _mbar_try_wait(mbar_addr, Int32(0))
+                deadline = _deadline()
                 while done == 0:
+                    _check_deadline(deadline)
                     done = _mbar_try_wait(mbar_addr, Int32(0))
             else:
                 # One cluster barrier publishes the partials.
@@ -1650,11 +1673,26 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         handover_warp: bool = False,
         l2_prefetch: bool = False,
         store_residual: bool = True,
+        replica: int | None = None,
     ):
         super().__init__(
             hidden=hidden, norm_eps=norm_eps, use_pdl=use_pdl, post_update=True, quant=quant
         )
         self.mnnvl = mnnvl
+        self.replica = replica
+        if replica is not None and not (
+            0 <= replica < 3
+            and mnnvl
+            and nranks == 8
+            and moe_topk
+            and hidden == 5120
+            and ctas_per_token == 4
+            and mbar_exchange
+            and handover_warp
+        ):
+            raise ValueError(
+                "Row-split mHC requires three MNNVL TP8 groups and four CTAs per token"
+            )
         if nranks not in (2, 4, 8):
             raise ValueError(f"unsupported all-reduce group size {nranks}")
         if ctas_per_token not in (1, 2, 4) or self.threads % (32 * ctas_per_token):
@@ -2069,7 +2107,16 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         idx = Int64(tok) * Int64(vecs) + Int64(vi)
         perm = cute.make_rmem_tensor(cute.make_layout((max(self.moe_topk, 1),)), Int32)
         weight = cute.make_rmem_tensor(cute.make_layout((max(self.moe_topk, 1),)), Float32)
-        routing_early: cutlass.Constexpr = self.early_clear and gScale.element_type == BFloat16
+        # A six-row verification step assigns two complete rows to each replica.
+        # The other CTAs only receive the rank-ordered multicast.
+        local_tok = tok
+        owner = Int32(1)
+        if const_expr(self.replica is not None):
+            local_tok = tok % 2
+            owner = Int32(tok // 2 == self.replica)
+        routing_early: cutlass.Constexpr = (
+            self.replica is None and self.early_clear and gScale.element_type == BFloat16
+        )
         if const_expr(routing_early):
             self._load_routing(tok, gPerm, gScale, perm, weight, before_wait=True)
         if const_expr(self.early_clear):
@@ -2092,10 +2139,13 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
                 cute.make_layout((self.moe_topk, VEC), stride=(VEC, 1)), BFloat16
             )
             shared = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
-            if const_expr(not routing_early):
-                self._load_routing(tok, gPerm, gScale, perm, weight, before_wait=False)
-            if const_expr(self.early_moe_rows):
-                self._load_moe_rows(tok, vi, perm, gFc2_v, gShared_v, rows, shared, copy_bf16)
+            if owner != 0:
+                if const_expr(not routing_early):
+                    self._load_routing(local_tok, gPerm, gScale, perm, weight, before_wait=False)
+                if const_expr(self.early_moe_rows):
+                    self._load_moe_rows(
+                        local_tok, vi, perm, gFc2_v, gShared_v, rows, shared, copy_bf16
+                    )
         else:
             cute.copy(copy_bf16, gX_v[tok, (None, vi)], x_in)
 
@@ -2136,18 +2186,23 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
 
         # ---- push this rank's slice of the token to every rank ----
         if const_expr(self.moe_topk > 0):
-            # MoE finalize: FP32 sum of the routed expert rows and the shared-expert output.
-            if const_expr(not self.early_moe_rows):
-                self._load_moe_rows(tok, vi, perm, gFc2_v, gShared_v, rows, shared, copy_bf16)
-            acc = cute.make_rmem_tensor(cute.make_layout((VEC,)), Float32)
-            for v in cutlass.range_constexpr(VEC):
-                acc[v] = Float32(0.0)
-            for k in cutlass.range_constexpr(self.moe_topk):
-                if perm[k] >= 0:
-                    for v in cutlass.range_constexpr(VEC):
-                        acc[v] = _fma(rows[k, v].to(Float32), weight[k], acc[v])
-            for v in cutlass.range_constexpr(VEC):
-                x_in[v] = (acc[v] + shared[v].to(Float32)).to(BFloat16)
+            if owner != 0:
+                # MoE finalize: FP32 sum of the routed expert rows and the shared-expert output.
+                if const_expr(not self.early_moe_rows):
+                    self._load_moe_rows(
+                        local_tok, vi, perm, gFc2_v, gShared_v, rows, shared, copy_bf16
+                    )
+                acc = cute.make_rmem_tensor(cute.make_layout((VEC,)), Float32)
+                for v in cutlass.range_constexpr(VEC):
+                    acc[v] = Float32(0.0)
+                for k in cutlass.range_constexpr(self.moe_topk):
+                    if perm[k] >= 0:
+                        for v in cutlass.range_constexpr(VEC):
+                            acc[v] = _fma(rows[k, v].to(Float32), weight[k], acc[v])
+                for v in cutlass.range_constexpr(VEC):
+                    x_in[v] = (acc[v] + shared[v].to(Float32)).to(BFloat16)
+            else:
+                x_in.fill(BFloat16(0.0))
         x_words = cute.recast_tensor(x_in, Int32)
         w0 = x_words[0]
         w1 = x_words[1]
@@ -2161,7 +2216,8 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
             w2 = _bf16x2_neg_zero_to_zero(w2)
             w3 = _bf16x2_neg_zero_to_zero(w3)
             slot = (Int64(rank) * tot + idx) * Int64(16)
-            _st_v4(mcast + data_off + slot, w0, w1, w2, w3)
+            if owner != 0:
+                _st_v4(mcast + data_off + slot, w0, w1, w2, w3)
         else:
             if w0 == neg0:
                 w0 = Int32(0)
@@ -2190,13 +2246,14 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         # ---- wait for the token's slice of every rank ----
         got = cute.make_rmem_tensor(cute.make_layout((nranks, 4), stride=(4, 1)), Int32)
         pending = Int32(1)
+        deadline = _deadline()
         while pending != 0:
             pending = Int32(0)
             for r in cutlass.range_constexpr(nranks):
                 at = own + data_off + (Int64(r) * tot + idx) * Int64(16)
                 if const_expr(self.own_slot):
                     # This rank's slot holds the words just pushed: no wait for their copy.
-                    a, b, cc, d = _ld_volatile_v4_or(at, Int32(rank == r), w0, w1, w2, w3)
+                    a, b, cc, d = _ld_volatile_v4_or(at, owner & Int32(rank == r), w0, w1, w2, w3)
                 else:
                     a, b, cc, d = _ld_volatile_v4(at)
                 got[r, 0] = a
@@ -2211,6 +2268,8 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
                     pending = Int32(1)
                 if d == neg0:
                     pending = Int32(1)
+            if pending != 0:
+                _check_deadline(deadline)
 
         # ---- x = BF16(FP32 sum in rank order), as the library kernel's FP32 accumulation ----
         x_bf = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
@@ -2254,14 +2313,17 @@ class MhcAllReduceBoundaryKernel(MhcPostCollapseNormKernel):
         if const_expr(not self.handover_warp):
             if bid == 0:
                 if tidx == 0:
+                    deadline = _deadline()
                     if const_expr(self.mnnvl):
                         arrived = _ld_acquire_s32(flags + Int64(32))
                         while arrived != grid:
+                            _check_deadline(deadline)
                             arrived = _ld_acquire_s32(flags + Int64(32))
                         self._advance_state(cur, m, flags, flags)
                     else:
                         arrived = _ld_volatile_s32(flag_addr)
                         while arrived != grid:
+                            _check_deadline(deadline)
                             arrived = _ld_volatile_s32(flag_addr)
                         self._advance_state(flag, m, flag_addr, layout_addr)
 

@@ -2683,7 +2683,9 @@ def small_m_applies_on_tuning_group(
 
 
 def router_gemm_autotuned(input: torch.Tensor,
-                          weight: torch.Tensor) -> torch.Tensor:
+                          weight: torch.Tensor,
+                          *,
+                          use_sm103_low_m: bool = False) -> torch.Tensor:
     """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
     if is_torch_compiling():
         return torch.ops.trtllm.dsv3_router_gemm_op(input,
@@ -2703,6 +2705,8 @@ def router_gemm_autotuned(input: torch.Tensor,
         return runner(inputs)
     _, tactic = tuner.choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
                                  runner.tuning_config, inputs)
+    if use_sm103_low_m and tactic == 0:
+        return torch.ops.trtllm.low_m_router_sm103(input, weight)
     return runner(inputs, tactic=tactic if tactic in (-1, 0) else -1)
 
 

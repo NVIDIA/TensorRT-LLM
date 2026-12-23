@@ -629,7 +629,8 @@ def create_lm_head_tp_mapping(mapping: Mapping, token_count: int) -> Mapping:
     lm_head_pp_size = mapping.pp_size * mapping.tp_size // lm_head_tp_size
 
     return Mapping(
-        world_size=lm_head_tp_size * lm_head_pp_size,
+        world_size=lm_head_tp_size * lm_head_pp_size * mapping.moe_replica_size,
+        moe_replica_size=mapping.moe_replica_size,
         rank=mapping.rank,
         gpus_per_node=mapping.gpus_per_node,
         tp_size=lm_head_tp_size,

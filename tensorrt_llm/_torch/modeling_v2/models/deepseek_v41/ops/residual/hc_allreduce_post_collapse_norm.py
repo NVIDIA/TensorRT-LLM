@@ -118,6 +118,15 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         nvfp4_scale: Optional[torch.Tensor] = None,
     ) -> None:
         part = x_partial.shared if hasattr(x_partial, "finalize") else x_partial
+        workspace = getattr(x_partial, "replica_workspace", None)
+        if workspace is not None:
+            assert residual.shape == (6, 4, 5120) and part.shape == (2, 5120)
+            assert nvfp4_scale is None and allreduce.nranks == 8
+            assert x_partial.perm.shape[0] == 2
+            rows = workspace.rows
+            residual, post_prev, comb_prev, pre_mix = (
+                t[rows] for t in (residual, post_prev, comb_prev, pre_mix)
+            )
         hc_post_collapse_norm.is_valid(
             part, residual, post_prev, comb_prev, pre_mix, norm_weight, norm_eps
         )

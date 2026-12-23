@@ -141,9 +141,9 @@ def test_ep_mnnvl_memory_groups_ranks_by_ep_rank_with_its_own_state():
     assert issubclass(EpMnnvlMemory, MnnvlMemory)
     assert EpMnnvlMemory.allocated_map is not MnnvlMemory.allocated_map
     pg = object()
-    fixed = dict(cp_rank=0, cp_size=1, moe_tp_size=2, moe_cluster_size=1, moe_cluster_rank=0)
+    fixed = dict(moe_tp_size=2, moe_cluster_size=1, moe_cluster_rank=0)
     mapping = lambda pp, tp, ep: SimpleNamespace(  # noqa: E731
-        **fixed, pp_rank=pp, moe_tp_rank=tp, moe_ep_rank=ep, moe_ep_group_pg=pg
+        **fixed, tp_group_index=pp, moe_tp_rank=tp, moe_ep_rank=ep, moe_ep_group_pg=pg
     )
     assert EpMnnvlMemory.comm_process_group(mapping(0, 0, 0)) is pg
     ranks = [(0, 0, 0), (0, 0, 3), (0, 1, 3), (1, 0, 3)]

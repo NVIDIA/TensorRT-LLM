@@ -595,6 +595,11 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     if not getattr(pretrained_config, "architectures", None):
         return None
     arch = pretrained_config.architectures[0]
+    if getattr(llm_args, "moe_replica_size", 1) == 3 and arch not in (
+        "DeepseekV41ForCausalLM",
+        "DeepseekV41ForConditionalGeneration",
+    ):
+        raise ValueError(f"MoE replicas require DeepSeek-V4.1 Flash, got {arch}")
     check_features = _CHECK_FEATURES.get()
     warnings: List[str] = []
 

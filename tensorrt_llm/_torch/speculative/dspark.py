@@ -2058,6 +2058,18 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             main_x=draft_model.project_captured_rows(captured, rows.unsqueeze(1)),
         )
 
+    def _replica_decisions(self, *values: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Use the first replica's integer decisions before advancing any local window.
+
+        Corresponding TP ranks gather in replica order. Reuse the engine's NCCL
+        group for both eager warmup and graph replay. A different draft or
+        acceptance length would make the next RSAR mix unrelated token rows.
+        """
+        gathered = torch.ops.trtllm.allgather_list(
+            [value.contiguous() for value in values], None, self.mapping.moe_replica_group
+        )
+        return tuple(result[: value.shape[0]] for result, value in zip(gathered, values))
+
     def _forward_without_drafting(
         self,
         input_ids,
@@ -2089,6 +2101,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             spec_metadata,
             draft_model,
         )
+        if getattr(self.mapping, "moe_replica_size", 1) == 3:
+            # No drafts: every request commits exactly one sampled token.
+            (tokens,) = self._replica_decisions(outputs["new_tokens"])
+            outputs["new_tokens"] = outputs["next_new_tokens"] = tokens
         batch_size = attn_metadata.num_seqs
         num_contexts = attn_metadata.num_contexts
         num_gens = batch_size - num_contexts
@@ -2237,6 +2253,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             if spec_metadata.runtime_draft_len != K or captured is None
             else (position_ids, captured.shape[0])
         )
+        replicas = getattr(self.mapping, "moe_replica_size", 1) == 3
+        if replicas:
+            # Advance the rolling windows only after the replicas agree.
+            prepare = None
         accepted = self._fused_accept(
             logits,
             attn_metadata,
@@ -2254,6 +2274,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
             accepted = self.sample_and_accept_draft_tokens(logits, attn_metadata, spec_metadata)
         accepted_tokens, num_accepted_tokens = accepted[:2]
         prepared = accepted[2:] or None
+        if replicas:
+            accepted_tokens, num_accepted_tokens = self._replica_decisions(
+                accepted_tokens, num_accepted_tokens
+            )
 
         # Assign / reset window slots for context (prefill) requests and seed each
         # request's rolling KV window from its prompt's captured context, so the
@@ -2286,7 +2310,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
         # Gen-only batches (arange batch indices) take [bonus, drafts] from the fused Markov chain.
         markov_next = (
-            num_contexts == 0
+            not replicas
+            and num_contexts == 0
             and num_gens > 0
             and is_blackwell_datacenter()
             and hasattr(draft_model, "take_next_new_tokens")
@@ -2349,6 +2374,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
         self._rollback_guided_decoder_after_verify(num_accepted_tokens)
 
+        if replicas and num_gens:
+            (next_draft_tokens,) = self._replica_decisions(next_draft_tokens)
         next_new_tokens = draft_model.take_next_new_tokens() if markov_next else None
         if next_new_tokens is None or next_new_tokens.shape != (
             batch_size,

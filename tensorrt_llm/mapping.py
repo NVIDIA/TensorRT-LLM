@@ -63,7 +63,14 @@ class MappingBase:
             dwdp_size=0,
             dwdp_rank=0,
             helix_repurposed_cp_size=1,
-            helix_adp_local_tp: bool = False):
+            helix_adp_local_tp: bool = False,
+            moe_replica_size: int = 1):
+        if moe_replica_size < 1:
+            raise ValueError("moe_replica_size must be positive")
+        if moe_replica_size > 1 and (enable_attention_dp or dwdp_size > 1):
+            raise ValueError(
+                "MoE replication requires attention TP without DWDP")
+        self.moe_replica_size = moe_replica_size
         # Validate and store DWDP configuration
         if dwdp_size < 0 or dwdp_size == 1:
             raise ValueError(
@@ -161,7 +168,12 @@ class MappingBase:
                 f"attn_cp_size must be 1 for now for ulysses, but got {attn_tp_size}, {attn_cp_size}."
             )
 
-        if tp_size * pp_size * cp_size != world_size:
+        if tp_size * pp_size * cp_size * moe_replica_size != world_size:
+            if moe_replica_size > 1:
+                raise ValueError(
+                    f"world_size must equal tp_size * pp_size * cp_size * moe_replica_size, "
+                    f"got {world_size} != {tp_size} * {pp_size} * {cp_size} * {moe_replica_size}"
+                )
             raise ValueError(
                 "world_size must equal to tp_size * pp_size * cp_size, "
                 f"but got {world_size} != {tp_size} * {pp_size} * {cp_size}.")
@@ -240,7 +252,8 @@ class MappingBase:
                 and self.attn_cp_size == other.attn_cp_size
                 and self.cp_config == other.cp_config
                 and self._dwdp_size == other._dwdp_size
-                and self._dwdp_rank == other._dwdp_rank)
+                and self._dwdp_rank == other._dwdp_rank
+                and self.moe_replica_size == other.moe_replica_size)
 
     def __hash__(self):
         return hash((
@@ -261,6 +274,7 @@ class MappingBase:
             tuple(self.pp_partition) if self.pp_partition is not None else (),
             self._dwdp_size,
             self._dwdp_rank,
+            self.moe_replica_size,
         ))
 
     @property
@@ -330,6 +344,32 @@ class MappingBase:
         return self.rank % self.gpus_per_node
 
     @property
+    def _logical_rank(self) -> int:
+        return self.rank - self._mpi_rank_offset
+
+    @property
+    def replica_world_size(self) -> int:
+        return self.tp_size * self.pp_size * self.cp_size
+
+    @property
+    def moe_replica_rank(self) -> int:
+        return self._logical_rank // self.replica_world_size if self.moe_replica_size > 1 else 0
+
+    @property
+    def moe_replica_group(self) -> list[int]:
+        """World ranks holding the same partition in the other MoE replicas."""
+        local_rank = self._logical_rank % self.replica_world_size
+        return [
+            self._mpi_rank_offset + local_rank + i * self.replica_world_size
+            for i in range(self.moe_replica_size)
+        ]
+
+    @property
+    def tp_group_index(self) -> int:
+        return ((self.moe_replica_rank * self.pp_size + self.pp_rank) *
+                self.cp_size + self.cp_rank)
+
+    @property
     def dp_size(self):
         return self.tp_size if self.enable_attention_dp else 1
 
@@ -393,16 +433,17 @@ class MappingBase:
         return self.pp_size > 1
 
     def prev_pp_rank(self):
-        p = self.rank - self.tp_size * self.cp_size
-        if p < self._mpi_rank_offset:
-            p = p + self.world_size
-        return p
+        return self._pp_neighbor(-1)
 
     def next_pp_rank(self):
-        p = self.rank + self.tp_size * self.cp_size
-        if p >= self._mpi_rank_offset + self.world_size:
-            p = p - self.world_size
-        return p
+        return self._pp_neighbor(1)
+
+    def _pp_neighbor(self, direction: int) -> int:
+        stride = self.tp_size * self.cp_size
+        replica_base = (self._mpi_rank_offset +
+                        self.moe_replica_rank * self.replica_world_size)
+        return replica_base + (self.rank - replica_base +
+                               direction * stride) % self.replica_world_size
 
     def is_last_cp_rank(self):
         return self.cp_rank == self.cp_size - 1
@@ -502,6 +543,8 @@ class MappingBase:
         }
         if self._mpi_rank_offset:
             args['mpi_rank_offset'] = self._mpi_rank_offset
+        if self.moe_replica_size != 1:
+            args['moe_replica_size'] = self.moe_replica_size
         return args
 
     def to_dict(self):
@@ -658,7 +701,8 @@ class Mapping(MappingBase):
             dwdp_size=0,
             dwdp_rank=0,
             helix_repurposed_cp_size=1,
-            helix_adp_local_tp: bool = False):
+            helix_adp_local_tp: bool = False,
+            moe_replica_size: int = 1):
         super().__init__(world_size=world_size,
                          rank=rank,
                          gpus_per_node=gpus_per_node,
@@ -677,7 +721,8 @@ class Mapping(MappingBase):
                          dwdp_size=dwdp_size,
                          dwdp_rank=dwdp_rank,
                          helix_repurposed_cp_size=helix_repurposed_cp_size,
-                         helix_adp_local_tp=helix_adp_local_tp)
+                         helix_adp_local_tp=helix_adp_local_tp,
+                         moe_replica_size=moe_replica_size)
 
     def repurpose_helix_cp_to_tp(self):
         # In helix parallelism, CP is relevant only for the attention layer. These ranks are repurposed to TP
@@ -725,7 +770,7 @@ class Mapping(MappingBase):
                 "requires one rank per group.")
         return Mapping(**self._world_args(),
                        tp_size=tp_size,
-                       pp_size=self.world_size // tp_size,
+                       pp_size=self.replica_world_size // tp_size,
                        enable_attention_dp=enable_attention_dp)
 
     if TYPE_CHECKING:
@@ -793,16 +838,13 @@ class MpiTopology(Mapping):
         self._init_parallel_groups()
 
     @property
-    def _logical_rank(self) -> int:
-        return self.rank - self._mpi_rank_offset
-
-    @property
     def tp_rank(self) -> int:
         return self._logical_rank // self.cp_size % self.tp_size
 
     @property
     def pp_rank(self) -> int:
-        return self._logical_rank // (self.tp_size * self.cp_size)
+        rank = self._logical_rank % self.replica_world_size
+        return rank // (self.tp_size * self.cp_size)
 
     @property
     def cp_rank(self) -> int:
@@ -810,39 +852,47 @@ class MpiTopology(Mapping):
 
     @property
     def tp_group(self) -> List[int]:
-        return self.tp_groups[self.pp_rank * self.cp_size + self.cp_rank]
+        return self.tp_groups[self.tp_group_index]
 
     @property
     def pp_group(self) -> List[int]:
-        return self.pp_groups[self.tp_rank * self.cp_size + self.cp_rank]
+        return self._replica_group(self.pp_groups,
+                                   self.tp_rank * self.cp_size + self.cp_rank)
 
     @property
     def cp_group(self) -> List[int]:
-        return self.cp_groups[self.pp_rank * self.tp_size + self.tp_rank]
+        return self._replica_group(self.cp_groups,
+                                   self.pp_rank * self.tp_size + self.tp_rank)
 
     @property
     def moe_tp_group(self) -> List[int]:
-        return self.moe_tp_groups[self.pp_rank * self.moe_cluster_size *
-                                  self.moe_ep_size +
-                                  self.moe_cluster_rank * self.moe_ep_size +
-                                  self.moe_ep_rank]
+        return self._replica_group(
+            self.moe_tp_groups,
+            self.pp_rank * self.moe_cluster_size * self.moe_ep_size +
+            self.moe_cluster_rank * self.moe_ep_size + self.moe_ep_rank)
 
     @property
     def moe_ep_group(self) -> List[int]:
-        return self.moe_ep_groups[self.pp_rank * self.moe_tp_size *
-                                  self.moe_cluster_size +
-                                  self.moe_tp_rank * self.moe_cluster_size +
-                                  self.moe_cluster_rank]
+        return self._replica_group(
+            self.moe_ep_groups,
+            self.pp_rank * self.moe_tp_size * self.moe_cluster_size +
+            self.moe_tp_rank * self.moe_cluster_size + self.moe_cluster_rank)
 
     @property
     def moe_cluster_group(self) -> List[int]:
-        return self.moe_cluster_groups[self.pp_rank * self.moe_tp_size +
-                                       self.moe_tp_rank]
+        return self._replica_group(
+            self.moe_cluster_groups,
+            self.pp_rank * self.moe_tp_size + self.moe_tp_rank)
+
+    def _replica_group(self, groups: list[list[int]], index: int) -> list[int]:
+        per_replica = len(groups) // self.moe_replica_size
+        return groups[self.moe_replica_rank * per_replica + index]
 
     def _init_parallel_groups(self):
         # init pp group
         for i in range(self.tp_size * self.cp_size):
-            ranks = range(i, self.world_size, self.tp_size * self.cp_size)
+            ranks = range(i, self.replica_world_size,
+                          self.tp_size * self.cp_size)
             self.pp_groups.append(list(ranks))
 
         # init cp group (consecutive ranks within each tp slice).
@@ -891,18 +941,24 @@ class MpiTopology(Mapping):
                         (k + 1) * self.moe_ep_size)
                     self.moe_ep_groups.append(list(ranks))
 
-        if self._mpi_rank_offset:
+        if self._mpi_rank_offset or self.moe_replica_size > 1:
             for groups in (self.pp_groups, self.cp_groups, self.tp_groups,
                            self.moe_tp_groups, self.moe_cluster_groups,
                            self.moe_ep_groups):
-                for i, group in enumerate(groups):
-                    groups[i] = [self._mpi_rank_offset + rank for rank in group]
+                first_replica = tuple(groups)
+                groups.clear()
+                for replica in range(self.moe_replica_size):
+                    offset = self._mpi_rank_offset + replica * self.replica_world_size
+                    groups.extend([[rank + offset for rank in group]
+                                   for group in first_replica])
 
 
 class DeviceMeshTopology(DeviceMeshTopologyImpl, Mapping):
     """PyTorch DeviceMesh-based mapping implementation"""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, moe_replica_size: int = 1, **kwargs):
+        if moe_replica_size != 1:
+            raise ValueError("MoE replication currently requires MPI")
         assert mpi_disabled(
         ), "DeviceMeshTopology is only available in Ray orchestrator mode."
 

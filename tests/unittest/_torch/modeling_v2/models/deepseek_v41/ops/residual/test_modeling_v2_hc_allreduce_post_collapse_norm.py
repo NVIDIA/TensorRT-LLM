@@ -171,3 +171,92 @@ def test_certified_cells(mpi_pool_executor, cell):
     results = mpi_pool_executor.map(_rank_body, *zip(*[(world, s["n"], s["moe"])] * world))
     for r in results:
         assert r is True
+
+
+@pytest.mark.skipif(
+    MPI.COMM_WORLD.size != 24, reason="requires three TP8 groups on one NVLink domain"
+)
+def test_replica_boundary_graph():
+    """Run under 24 MPI ranks. Compare all 39 inter-layer launches with the full-row TP8 kernel."""
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
+        MnnvlLamportAllReduce,
+        ReplicaLamportWorkspace,
+    )
+
+    world = MPI.COMM_WORLD
+    mapping = Mapping(
+        world_size=24, tp_size=8, rank=world.rank, gpus_per_node=4, moe_replica_size=3
+    )
+    torch.cuda.set_device(mapping.local_rank)
+    regular = MnnvlLamportAllReduce(mapping)
+    replica = ReplicaLamportWorkspace(mapping)
+    rows = replica.rows
+    full, res, post, comb, pre, norm, eps = _operands(6, 47, mapping.tp_rank, True)
+    args = (res, post, comb, pre, norm, eps)
+    shard = MoeUnfinalized(full.shared[rows], full.fc2, full.scales[rows], full.perm[rows], replica)
+    op = hc_allreduce_post_collapse_norm
+    op.is_valid(shard, *args, regular)
+    expected = op(full, *args, regular)
+    actual = op(shard, *args, regular)
+    for x, y in zip(actual, expected):
+        assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [op(shard, *args, regular) for _ in range(39)]
+    for step in range(4):
+        # Keep the captured views alive and change the payload on each replay.
+        new, *_ = _operands(6, 51 + step, mapping.tp_rank, True)
+        full.fc2.copy_(new.fc2)
+        full.shared.copy_(new.shared)
+        expected = op(full, *args, regular)
+        graph.replay()
+        for actual in outputs:
+            for x, y in zip(actual, expected):
+                assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    MPI.COMM_WORLD.size != 8, reason="requires two GB300 trays in one NVLink domain"
+)
+def test_dkg_obar_interleaved():
+    """Alternate DKG and the split TP8 boundary on the same MNNVL workspace, including replay."""
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+        hc_dkg_obar,
+    )
+    from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MnnvlLamportAllReduce
+
+    rank = MPI.COMM_WORLD.rank
+    mapping = Mapping(world_size=8, tp_size=8, rank=rank, gpus_per_node=4)
+    torch.cuda.set_device(mapping.local_rank)
+    workspace = MnnvlLamportAllReduce(mapping)
+    _, res, post, comb, pre, norm, eps = _operands(6, 11, rank, False)
+    gen = torch.Generator(device="cuda").manual_seed(191 + rank)
+    latent = torch.randn(6, 1024, generator=gen, device="cuda").bfloat16()
+    weight = torch.randn(D, 1024, generator=gen, device="cuda").to(torch.float8_e4m3fn)
+    scales = torch.randint(121, 127, (D, 32), generator=gen, device="cuda", dtype=torch.uint8)
+    global_scale = torch.tensor([256.0], device="cuda")
+
+    def run():
+        partial = mxfp8_lowm_linear(latent, weight, scales)
+        reference = hc_allreduce_post_collapse_norm(
+            partial, res, post, comb, pre, norm, eps, workspace, nvfp4_scale=global_scale
+        )
+        actual = hc_dkg_obar(
+            latent, weight, scales, res, post, comb, pre, norm, eps, global_scale, workspace
+        )
+        return reference, actual
+
+    def check(reference, actual):
+        for x, y in zip((*reference[:2], *reference[2]), (*actual[:2], *actual[2])):
+            assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+    check(*run())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = run()
+    for _ in range(5):
+        latent.normal_(generator=gen)
+        graph.replay()
+        check(*outputs)

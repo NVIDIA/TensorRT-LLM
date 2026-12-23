@@ -66,6 +66,87 @@ def test_mpi_rank_offset_survives_derived_mappings() -> None:
     assert helix.repurpose_helix_cp_to_tp().tp_group == [4, 5, 6, 7]
 
 
+def test_tp8_moe_replica_rank_groups():
+    """Keep TP and expert collectives in their replica and expose homologous world ranks."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import (EpMnnvlMemory,
+                                                              MnnvlMemory,
+                                                              TpMnnvlMemory)
+
+    layouts = set()
+    for rank in range(24):
+        replica, local = divmod(rank, 8)
+        base = replica * 8
+        mapping = Mapping(world_size=24,
+                          rank=rank,
+                          gpus_per_node=4,
+                          tp_size=8,
+                          moe_tp_size=4,
+                          moe_ep_size=2,
+                          moe_replica_size=3)
+        assert mapping.moe_replica_rank == replica
+        assert mapping.tp_rank == local
+        assert mapping.tp_group == list(range(base, base + 8))
+        assert mapping.pp_group == mapping.cp_group == [rank]
+        assert mapping.moe_replica_group == [local, local + 8, local + 16]
+        assert mapping.moe_tp_group == list(range(base + local % 2, base + 8,
+                                                  2))
+        ep_start = rank - local % 2
+        assert mapping.moe_ep_group == [ep_start, ep_start + 1]
+        assert EpMnnvlMemory.comm_split_color_key(mapping) == divmod(rank, 2)
+        assert TpMnnvlMemory.comm_split_color_key(mapping) == (replica, local)
+        assert MnnvlMemory.comm_split_color_key(mapping) == (replica * 4 +
+                                                             local // 2, local)
+        rebuilt = Mapping.from_dict(mapping.to_dict())
+        assert rebuilt == mapping and hash(rebuilt) == hash(mapping)
+        assert rebuilt.tp_group == mapping.tp_group
+        layouts.add(MnnvlMemory.comm_layout_signature(mapping))
+    assert len(layouts) == 1
+
+
+def test_moe_replica_mapping_with_mpi_rank_offset():
+    mapping = MpiTopology(world_size=24,
+                          rank=26,
+                          mpi_rank_offset=5,
+                          tp_size=4,
+                          pp_size=2,
+                          moe_replica_size=3)
+    assert (mapping.moe_replica_rank, mapping.pp_rank,
+            mapping.tp_rank) == (2, 1, 1)
+    assert mapping.moe_replica_group == [10, 18, 26]
+    assert mapping.tp_group == mapping.moe_tp_group == [25, 26, 27, 28]
+    assert mapping.pp_group == [22, 26]
+    assert mapping.prev_pp_rank() == mapping.next_pp_rank() == 22
+    assert Mapping.from_dict(mapping.to_dict()) == mapping
+    split = mapping.split_tp(2)
+    assert split.tp_group == [25, 26]
+    assert split.moe_replica_group == mapping.moe_replica_group
+
+
+def test_moe_replica_pipeline_neighbors_stay_local():
+    mapping = Mapping(world_size=8,
+                      rank=4,
+                      tp_size=2,
+                      pp_size=2,
+                      moe_replica_size=2)
+    assert mapping.pp_group == [4, 6]
+    assert mapping.prev_pp_rank() == mapping.next_pp_rank() == 6
+    mapping.rank = 6
+    assert mapping.prev_pp_rank() == mapping.next_pp_rank() == 4
+
+
+def test_moe_replica_unsupported_layouts_fail_early():
+    with pytest.raises(ValueError, match="world_size must equal"):
+        Mapping(world_size=8, tp_size=8, moe_replica_size=3)
+    with pytest.raises(ValueError, match="requires attention TP"):
+        Mapping(world_size=24,
+                tp_size=8,
+                moe_replica_size=3,
+                enable_attention_dp=True)
+    with patch("tensorrt_llm.mapping.mpi_disabled", return_value=True):
+        with pytest.raises(ValueError, match="requires MPI"):
+            Mapping(world_size=24, tp_size=8, moe_replica_size=3)
+
+
 def test_helix_workspace_reused_across_attention_dp_modes() -> None:
     from tensorrt_llm._torch.distributed.ops import HelixAllToAllNative
 

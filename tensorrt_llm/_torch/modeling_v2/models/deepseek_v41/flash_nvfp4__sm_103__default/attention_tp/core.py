@@ -90,6 +90,10 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+    can_fuse_o_b,
+    hc_dkg_obar,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
     csa2_rope_table,
 )
@@ -152,6 +156,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_lowm im
     hc_split_enabled,
     moe_unfinalized,
     moe_unfinalized_finalize,
+    replica_lamport_workspace,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
     hc_mega_boundary,
@@ -1001,6 +1006,7 @@ class _Layer(nn.Module):
         engram: "_EngramStep",
         spec_metadata=None,
         capture_rows=None,
+        replica_workspace=None,
     ) -> _HcState:
         """`st` -> the state after this layer (deferred when the next boundary can take the FFN's post update).
         `capture_rows`: in the decoder half of a bounded replay, the step rows the state's rows are (the draft's
@@ -1041,6 +1047,7 @@ class _Layer(nn.Module):
                     attn_metadata.all_rank_num_tokens,
                 )
         a_event = None
+        h_mx = None
         if split:
             partial = deferred and st.allreduce is not None
             x_prev = (
@@ -1081,10 +1088,20 @@ class _Layer(nn.Module):
                 spec_metadata.maybe_capture_hidden_states(
                     self.layer_idx, residual.flatten(1), **rows
                 )
-        x_attn = self.attn(h, ctx, None if split else h_mx)  # this rank's partial sum
+        defer_ob = (
+            self.mapping.moe_replica_size == 3
+            and split
+            and self.moe.boundary_quantizes(h.shape[0])
+            and can_fuse_o_b(lamport, h.shape[0], self.attn.o_a_w, self.attn.wo_b)
+        )
+        if defer_ob:
+            x_attn = self.attn(h, ctx, defer_ob=True)
+        else:
+            x_attn = self.attn(h, ctx, h_mx)  # this rank's partial sum
         if capture_done is not None:
             torch.cuda.current_stream().wait_event(capture_done)
         f_event = None
+        xq = None
         if split:
             torch.cuda.current_stream().wait_event(a_event)
             if lamport is None:
@@ -1095,10 +1112,25 @@ class _Layer(nn.Module):
                 if lamport is not None and self.moe.boundary_quantizes(residual.shape[0])
                 else None
             )
-            residual, h, *xq = self._split_boundary(
-                "ffn", x_attn, lamport is not None, residual, a_post, a_comb, a_pre, scale
-            )
-            xq = xq[0] if xq else None
+            if defer_ob:
+                residual, h, xq = hc_dkg_obar(
+                    x_attn,
+                    self.attn.wo_b,
+                    self.attn.wo_b_s,
+                    residual,
+                    a_post,
+                    a_comb,
+                    a_pre,
+                    self.ffn_norm,
+                    self.norm_eps,
+                    scale,
+                    lamport,
+                )
+            else:
+                residual, h, *xq = self._split_boundary(
+                    "ffn", x_attn, lamport is not None, residual, a_post, a_comb, a_pre, scale
+                )
+                xq = xq[0] if xq else None
             f_pre, f_post, f_comb, f_event = self._coefficients("ffn", residual)
         else:
             x_attn = self._reduce(x_attn)
@@ -1110,7 +1142,15 @@ class _Layer(nn.Module):
                 "ffn", x_attn, residual, a_post, a_comb, a_pre
             )
         unfinalized = lamport is not None
-        x = self._ffn(h, attn_metadata.all_rank_num_tokens, unfinalized, xq if split else None)
+        if unfinalized and replica_workspace is not None:
+            rows = replica_workspace.rows
+            if xq is not None:
+                data, scales = xq
+                xq = data[rows], scales.view(6, -1)[rows].reshape(-1)
+            x = self._ffn(h[rows], attn_metadata.all_rank_num_tokens, True, xq)
+            x.replica_workspace = replica_workspace
+        else:
+            x = self._ffn(h, attn_metadata.all_rank_num_tokens, unfinalized, xq)
         # Leave the partial sum and the post update to the next boundary (or the stream close).
         return _HcState(
             residual, f_pre, f_post, f_comb, x,
@@ -1250,6 +1290,7 @@ class ModelingV2Core(DecoderModel):
                 f"{'missing' if self.ll_gather is None else 'set up'}; the split boundaries and the Engram gathers run "
                 "on IPC or MNNVL peer memory)"
             )
+        self.replica_workspace = replica_lamport_workspace(self.mapping)
         for layer in self.layers:
             layer.post_load(lamport)
             if layer.engram is not None:
@@ -1584,6 +1625,13 @@ class ModelingV2Core(DecoderModel):
         st = _HcState(x, pre_mix)
         rows = None  # the step rows the decoder half runs, when the replay compacts them
         saved_counts = attn_metadata.all_rank_num_tokens
+        # Only the inter-layer boundaries consume sharded rows. The final stream close and
+        # decoder replay can materialize the full TP partial outside a split boundary.
+        replica_workspace = self.replica_workspace
+        if replica_workspace is not None and (
+            plan is not None or n != 6 or attn_metadata.num_contexts != 0 or step.nreq != 1
+        ):
+            replica_workspace = None
         try:
             for i, layer in enumerate(self.layers):
                 if plan is not None and i == self.decoder_replay_split:
@@ -1595,7 +1643,12 @@ class ModelingV2Core(DecoderModel):
                         break
                 for project in projections.get(i, ()):
                     project()
-                st = layer(st, ctx, attn_metadata, engram, spec_metadata, rows)
+                if replica_workspace is not None and i + 1 < len(self.layers):
+                    st = layer(
+                        st, ctx, attn_metadata, engram, spec_metadata, rows, replica_workspace
+                    )
+                else:
+                    st = layer(st, ctx, attn_metadata, engram, spec_metadata, rows)
             else:
                 out = self._close(st)
         finally:
