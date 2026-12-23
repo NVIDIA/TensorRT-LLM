@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import queue
 import threading
 import weakref
 from types import SimpleNamespace
@@ -1942,3 +1943,794 @@ def test_sleep_refuses_exported_kv_fabric(worker, monkeypatch):
     tw.prepare_sleep()
     assert worker._receiver._fabric_export_done is True
     assert sender._sleep_fenced is True
+
+
+class _DrainQueue(queue.Queue[object]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.items: list[object] = []
+
+    def put(self, item: object, block: bool = True, timeout: float | None = None) -> None:
+        self.items.append(item)
+        if isinstance(item, threading.Event):
+            item.set()
+        super().put(item, block=block, timeout=timeout)
+
+
+def _make_recv_req_info(
+    rid: int,
+    token: bytes,
+    *,
+    aux_slot: int | None = None,
+    slice_id: int = 0,
+    context_first: bool = False,
+    wants_no_submission_result: bool = False,
+    instance_rank: int = 0,
+) -> transfer.RecvReqInfo:
+    import numpy as np
+
+    return transfer.RecvReqInfo(
+        sender_req_id=rid,
+        instance_name="gen",
+        instance_rank=instance_rank,
+        block_ids_per_layer_groups=[np.array([0], dtype=np.int64)],
+        unique_rid=rid,
+        aux_slot=aux_slot,
+        slice_id=slice_id,
+        context_first=context_first,
+        wants_no_submission_result=wants_no_submission_result,
+        kv_result_report_token=token,
+    )
+
+
+def _make_sleep_worker(
+    *,
+    dp_size: int,
+    peer_requests: dict[int, dict[int, transfer.RecvReqInfo]],
+    retired_rids: dict[int, float] | None = None,
+    instance_rank: int = 0,
+    per_rank_endpoint: bool = False,
+) -> tuple[transfer.TransferWorker, transfer.Sender, _DrainQueue]:
+    task_queue = _DrainQueue()
+    sender = object.__new__(transfer.Sender)
+    sender.__dict__.update(
+        _loaded_remote_agents_lock=threading.Lock(),
+        _sessions_lock=threading.Lock(),
+        _peer_requests_lock=threading.Lock(),
+        _shutdown_requested=False,
+        _agent_failed=False,
+        _ownership_poisoned=None,
+        _enforce_physical_ownership=False,
+        _context_first_ownership=False,
+        _instance_rank=instance_rank,
+        _num_threads=1,
+        _sessions={},
+        _peer_requests={rid: dict(infos) for rid, infos in peer_requests.items()},
+        _peer_requests_timestamps={rid: 0.0 for rid in peer_requests},
+        _pre_cancelled_rids={},
+        _routed_cancels={},
+        _expired_publication_fences={},
+        _expired_bounce_requests={},
+        _pending_session_quiescence={},
+        _retired_rids=dict(retired_rids or {}),
+        _sleep_fenced=False,
+        _send_task_queues=[task_queue],
+        _pending_settlements=[{}],
+        _unreleased_statuses=[],
+        _registrar=SimpleNamespace(
+            self_rank_info=SimpleNamespace(
+                instance_name="ctx", instance_rank=instance_rank, dp_size=dp_size
+            ),
+            get_peer_rank_info=lambda _name, rank: SimpleNamespace(
+                self_endpoint=f"gen-ep-{rank}" if per_rank_endpoint else "gen-ep"
+            ),
+        ),
+    )
+    tw = object.__new__(transfer.TransferWorker)
+    tw.__dict__.update(
+        _sender=sender,
+        _receiver=SimpleNamespace(
+            _sessions_lock=threading.Lock(),
+            _sessions={},
+            _shutdown_requested=False,
+            _ownership_poisoned=None,
+            _sleep_tracker=SleepWriterTracker(),
+            _sender_ep_instance_map={},
+            _fabric_export_lock=threading.Lock(),
+            _registrar=SimpleNamespace(self_rank_info=SimpleNamespace(fabric_export=None)),
+        ),
+        _retirement_watchdog=None,
+        _worker_threads=[],
+    )
+    return tw, sender, task_queue
+
+
+def test_prepare_sleep_single_dp_gen_first_fails_kv_and_aux_unblocks_rx_session() -> None:
+    rid = 701
+    aux_slot = 5
+    token0 = b"0123456789abcdef"
+    token1 = b"fedcba9876543210"
+    info0 = _make_recv_req_info(
+        rid,
+        token0,
+        aux_slot=aux_slot,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=False,
+    )
+    tw0, sender0, queue0 = _make_sleep_worker(
+        dp_size=1, peer_requests={rid: {0: info0}}, instance_rank=0
+    )
+
+    tw0.prepare_sleep()
+
+    assert sender0._sleep_fenced is True
+    assert sender0._peer_requests == {}
+    assert rid in sender0._pre_cancelled_rids
+    assert rid in sender0._routed_cancels
+    expected_rank0_kv = transfer._make_kv_result_msg(
+        0, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token0
+    )
+    expected_rank0_aux = transfer._make_aux_result_msg(
+        0, rid, transfer.AgentResult.FAILED, kv_result_report_token=token0
+    )
+    assert len(queue0.items) == 3
+    first, second, barrier = queue0.items
+    assert first == ("gen-ep", expected_rank0_kv)
+    assert second == ("gen-ep", expected_rank0_aux)
+    assert isinstance(barrier, threading.Event) and barrier.is_set()
+    assert isinstance(first, tuple) and isinstance(second, tuple)
+
+    info1 = _make_recv_req_info(
+        rid,
+        token1,
+        aux_slot=aux_slot,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=False,
+    )
+    _, sender1, _ = _make_sleep_worker(dp_size=1, peer_requests={}, instance_rank=1)
+    sender1._sleep_fenced = True
+    rank1_messages: list[list[bytes]] = []
+    sender1._dealers = {"gen-ep": SimpleNamespace(send=rank1_messages.append)}
+    sender1._respond_with_kv(b"peer", [b"REQUEST_DATA", info1.to_bytes(), token1])
+    assert rank1_messages == [
+        transfer._make_kv_result_msg(
+            1, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token1
+        ),
+        transfer._make_aux_result_msg(
+            1, rid, transfer.AgentResult.FAILED, kv_result_report_token=token1
+        ),
+    ]
+
+    task = transfer.KVRecvTask(
+        unique_rid=rid,
+        chunk=Mock(),
+        slice_id=0,
+        params=transfer.DisaggregatedParams(disagg_request_id=rid),
+        aux_slot=aux_slot,
+    )
+    task._legacy_published = True
+    task.status = transfer.TaskStatus.TRANSFERRING
+    task.expected_transfers = 2
+    task._kv_result_report_tokens = {0: token0, 1: token1}
+    aux_buffer = Mock()
+    receiver = object.__new__(transfer.Receiver)
+    receiver.__dict__.update(
+        _sessions_lock=threading.Lock(),
+        _sessions={},
+        _shutdown=True,
+        _sleep_tracker=None,
+        _registrar=SimpleNamespace(
+            self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
+        ),
+    )
+    rx = object.__new__(transfer.RxSession)
+    rx.__dict__.update(
+        lock=threading.Lock(),
+        request_id=rid,
+        _base_args=SimpleNamespace(params=transfer.DisaggregatedParams(disagg_request_id=rid)),
+        _enforce_physical_ownership=False,
+        _uses_legacy_bounce=False,
+        _kv_tasks=[task],
+        _terminal_status=None,
+        _exception=None,
+        _closed=False,
+        _need_aux=True,
+        _aux_buffer=aux_buffer,
+        aux_slot=aux_slot,
+        _aux_count=0,
+        _aux_expected_writers=2,
+        _aux_writer_reports=set(),
+        _aux_status=transfer.TaskStatus.INIT,
+        _aux_physical_owner=None,
+        _first_gen_log_probs=None,
+        _aux_slot_quarantined=False,
+        _timeout_s=None,
+        _writer_wait_start=None,
+        _writer_wait_expired=False,
+        _cancel_notification_started=False,
+        _legacy_quiesced_writers=set(),
+        kv_cache_size_bytes=0,
+        _receiver=receiver,
+        _sender_endpoints={"ctx0", "ctx1"},
+        _cancelled_sender_endpoints=set(),
+        _sleep_sender_info=None,
+        _retirement=None,
+        _logical_outcomes=transfer._LogicalOutcomes(),
+    )
+    receiver._sessions[rid] = weakref.ref(rx)
+    task.bind_logical_outcomes(rx._logical_outcomes)
+
+    # Post-fence refusal from rank 1 alone leaves the 2-writer receive waiting on rank 0.
+    receiver._process_kv_agent_result(b"ctx1", rank1_messages[0])
+    receiver._process_aux_agent_result(b"ctx1", rank1_messages[1])
+    assert rx.status == transfer.SessionStatus.ERROR
+    assert rx.failed_receive_awaits_writers() is True
+    assert rx.close() is False
+    aux_buffer.free_slot.assert_not_called()
+
+    # Delivering rank 0's prepare_sleep() KV + AUX failures unblocks close and frees aux_slot.
+    receiver._process_kv_agent_result(b"ctx0", first[1])
+    receiver._process_aux_agent_result(b"ctx0", second[1])
+    assert rx.failed_receive_awaits_writers() is False
+    assert rx.close() is True
+    assert rx._aux_slot_quarantined is False
+    assert rx.aux_slot is None
+    aux_buffer.free_slot.assert_called_once_with(aux_slot)
+
+
+@pytest.mark.parametrize(
+    (
+        "dp_size",
+        "context_first",
+        "wants_no_submission",
+        "aux_slot",
+        "slice_id",
+        "expected_status",
+        "expected_terminal",
+    ),
+    [
+        pytest.param(
+            1,
+            False,
+            True,
+            3,
+            0,
+            transfer.AgentResult.NOT_SUBMITTED,
+            True,
+            id="single_dp_gen_first_bounce",
+        ),
+        pytest.param(2, False, False, 3, 0, None, False, id="adp_gen_first_non_bounce_silent"),
+        pytest.param(
+            2,
+            False,
+            True,
+            3,
+            0,
+            transfer.AgentResult.NOT_SUBMITTED,
+            False,
+            id="adp_gen_first_bounce",
+        ),
+        pytest.param(
+            1,
+            True,
+            False,
+            3,
+            0,
+            transfer.AgentResult.FAILED,
+            True,
+            id="single_dp_ctx_first_no_aux",
+        ),
+        pytest.param(
+            2, True, False, 3, 0, transfer.AgentResult.FAILED, True, id="adp_ctx_first_no_aux"
+        ),
+        pytest.param(
+            2,
+            True,
+            True,
+            3,
+            0,
+            transfer.AgentResult.NOT_SUBMITTED,
+            True,
+            id="adp_ctx_first_bounce",
+        ),
+        pytest.param(
+            1,
+            False,
+            False,
+            3,
+            1,
+            transfer.AgentResult.FAILED,
+            True,
+            id="single_dp_gen_first_non_zero_slice_no_aux",
+        ),
+        pytest.param(
+            1,
+            False,
+            False,
+            None,
+            0,
+            transfer.AgentResult.FAILED,
+            True,
+            id="single_dp_gen_first_no_aux_slot",
+        ),
+    ],
+)
+def test_prepare_sleep_unclaimed_peer_publication_notifications(
+    dp_size: int,
+    context_first: bool,
+    wants_no_submission: bool,
+    aux_slot: int | None,
+    slice_id: int,
+    expected_status: transfer.AgentResult | None,
+    expected_terminal: bool,
+) -> None:
+    rid = 702
+    token = b"abcdef0123456789"
+    info = _make_recv_req_info(
+        rid,
+        token,
+        aux_slot=aux_slot,
+        slice_id=slice_id,
+        context_first=context_first,
+        wants_no_submission_result=wants_no_submission,
+    )
+    tw, sender, task_queue = _make_sleep_worker(dp_size=dp_size, peer_requests={rid: {0: info}})
+
+    tw.prepare_sleep()
+
+    assert sender._sleep_fenced is True
+    assert sender._peer_requests == {}
+    assert rid in sender._pre_cancelled_rids
+    assert rid in sender._routed_cancels
+    assert rid in sender._expired_publication_fences
+    if expected_status is None:
+        assert len(task_queue.items) == 1
+        assert isinstance(task_queue.items[0], threading.Event) and task_queue.items[0].is_set()
+    else:
+        expected_msg = transfer._make_kv_result_msg(
+            0, rid, slice_id, expected_terminal, expected_status, kv_result_report_token=token
+        )
+        assert len(task_queue.items) == 2
+        assert task_queue.items[0] == ("gen-ep", expected_msg)
+        assert isinstance(task_queue.items[1], threading.Event) and task_queue.items[1].is_set()
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["while_sleeping", "after_rollback"])
+def test_prepare_sleep_multi_rank_gen_first_post_fence_fails_kv_and_aux(rollback: bool) -> None:
+    rid = 703
+    aux_slot = 6
+    token_r0_c0 = b"1000000000000000"
+    token_r1_c0 = b"2000000000000000"
+    token_r1_c1 = b"3000000000000000"
+    info_gen0 = _make_recv_req_info(
+        rid,
+        token_r0_c0,
+        aux_slot=aux_slot,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=False,
+        instance_rank=0,
+    )
+    tw0, sender0, queue0 = _make_sleep_worker(
+        dp_size=1,
+        peer_requests={rid: {0: info_gen0}},
+        instance_rank=0,
+        per_rank_endpoint=True,
+    )
+
+    tw0.prepare_sleep()
+
+    assert sender0._sleep_fenced is True
+    assert rid in sender0._expired_publication_fences
+    assert rid in sender0._routed_cancels
+    assert rid in sender0._pre_cancelled_rids
+    assert len(queue0.items) == 3
+    assert queue0.items[0] == (
+        "gen-ep-0",
+        transfer._make_kv_result_msg(
+            0, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token_r0_c0
+        ),
+    )
+    assert queue0.items[1] == (
+        "gen-ep-0",
+        transfer._make_aux_result_msg(
+            0, rid, transfer.AgentResult.FAILED, kv_result_report_token=token_r0_c0
+        ),
+    )
+    assert isinstance(queue0.items[2], threading.Event) and queue0.items[2].is_set()
+    queue0.items.clear()
+
+    if rollback:
+        tw0.resume_transfers()
+        assert sender0._sleep_fenced is False
+
+    info_gen1_c0 = _make_recv_req_info(
+        rid,
+        token_r1_c0,
+        aux_slot=aux_slot,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=False,
+        instance_rank=1,
+    )
+    ctx0_messages: list[list[bytes]] = []
+    sender0._dealers = {"gen-ep-1": SimpleNamespace(send=ctx0_messages.append)}
+    sender0._respond_with_kv(b"peer", [b"REQUEST_DATA", info_gen1_c0.to_bytes(), token_r1_c0])
+
+    assert queue0.items == []
+    assert sender0._pending_session_quiescence == {}
+    assert sender0._peer_requests == {}
+    assert ctx0_messages == [
+        transfer._make_kv_result_msg(
+            0, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token_r1_c0
+        ),
+        transfer._make_aux_result_msg(
+            0, rid, transfer.AgentResult.FAILED, kv_result_report_token=token_r1_c0
+        ),
+    ]
+
+    info_gen1_c1 = _make_recv_req_info(
+        rid,
+        token_r1_c1,
+        aux_slot=aux_slot,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=False,
+        instance_rank=1,
+    )
+    _, sender1, queue1 = _make_sleep_worker(dp_size=1, peer_requests={}, instance_rank=1)
+    sender1._sleep_fenced = True
+    ctx1_messages: list[list[bytes]] = []
+    sender1._dealers = {"gen-ep": SimpleNamespace(send=ctx1_messages.append)}
+    sender1._respond_with_kv(b"peer", [b"REQUEST_DATA", info_gen1_c1.to_bytes(), token_r1_c1])
+    assert queue1.items == []
+    assert ctx1_messages == [
+        transfer._make_kv_result_msg(
+            1, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token_r1_c1
+        ),
+        transfer._make_aux_result_msg(
+            1, rid, transfer.AgentResult.FAILED, kv_result_report_token=token_r1_c1
+        ),
+    ]
+
+    task = transfer.KVRecvTask(
+        unique_rid=rid,
+        chunk=Mock(),
+        slice_id=0,
+        params=transfer.DisaggregatedParams(disagg_request_id=rid),
+        aux_slot=aux_slot,
+    )
+    task._legacy_published = True
+    task.status = transfer.TaskStatus.TRANSFERRING
+    task.expected_transfers = 2
+    task._kv_result_report_tokens = {0: token_r1_c0, 1: token_r1_c1}
+    aux_buffer = Mock()
+    receiver = object.__new__(transfer.Receiver)
+    receiver.__dict__.update(
+        _sessions_lock=threading.Lock(),
+        _sessions={},
+        _shutdown=True,
+        _sleep_tracker=None,
+        _registrar=SimpleNamespace(
+            self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=1)
+        ),
+    )
+    rx = object.__new__(transfer.RxSession)
+    rx.__dict__.update(
+        lock=threading.Lock(),
+        request_id=rid,
+        _base_args=SimpleNamespace(params=transfer.DisaggregatedParams(disagg_request_id=rid)),
+        _enforce_physical_ownership=False,
+        _uses_legacy_bounce=False,
+        _kv_tasks=[task],
+        _terminal_status=None,
+        _exception=None,
+        _closed=False,
+        _need_aux=True,
+        _aux_buffer=aux_buffer,
+        aux_slot=aux_slot,
+        _aux_count=0,
+        _aux_expected_writers=2,
+        _aux_writer_reports=set(),
+        _aux_status=transfer.TaskStatus.INIT,
+        _aux_physical_owner=None,
+        _first_gen_log_probs=None,
+        _aux_slot_quarantined=False,
+        _timeout_s=None,
+        _writer_wait_start=None,
+        _writer_wait_expired=False,
+        _cancel_notification_started=False,
+        _legacy_quiesced_writers=set(),
+        kv_cache_size_bytes=0,
+        _receiver=receiver,
+        _sender_endpoints={"ctx0", "ctx1"},
+        _cancelled_sender_endpoints=set(),
+        _sleep_sender_info=None,
+        _retirement=None,
+        _logical_outcomes=transfer._LogicalOutcomes(),
+    )
+    receiver._sessions[rid] = weakref.ref(rx)
+    task.bind_logical_outcomes(rx._logical_outcomes)
+
+    receiver._process_kv_agent_result(b"ctx1", ctx1_messages[0])
+    receiver._process_aux_agent_result(b"ctx1", ctx1_messages[1])
+    assert rx.status == transfer.SessionStatus.ERROR
+    assert rx.failed_receive_awaits_writers() is True
+    assert rx.close() is False
+    aux_buffer.free_slot.assert_not_called()
+
+    receiver._process_kv_agent_result(b"ctx0", ctx0_messages[0])
+    receiver._process_aux_agent_result(b"ctx0", ctx0_messages[1])
+    assert rx.failed_receive_awaits_writers() is False
+    assert rx.close() is True
+    assert rx._aux_slot_quarantined is False
+    assert rx.aux_slot is None
+    aux_buffer.free_slot.assert_called_once_with(aux_slot)
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["while_sleeping", "after_rollback"])
+def test_prepare_sleep_multi_rank_ctx_first_post_fence_fails_kv_only(rollback: bool) -> None:
+    rid = 704
+    token0 = b"4000000000000000"
+    token1 = b"5000000000000000"
+    info0 = _make_recv_req_info(
+        rid,
+        token0,
+        aux_slot=3,
+        slice_id=0,
+        context_first=True,
+        wants_no_submission_result=False,
+        instance_rank=0,
+    )
+    tw0, sender0, queue0 = _make_sleep_worker(
+        dp_size=1, peer_requests={rid: {0: info0}}, instance_rank=0, per_rank_endpoint=True
+    )
+
+    tw0.prepare_sleep()
+    assert rid in sender0._expired_publication_fences
+    queue0.items.clear()
+    if rollback:
+        tw0.resume_transfers()
+
+    info1 = _make_recv_req_info(
+        rid,
+        token1,
+        aux_slot=3,
+        slice_id=0,
+        context_first=True,
+        wants_no_submission_result=False,
+        instance_rank=1,
+    )
+    ctx0_messages: list[list[bytes]] = []
+    sender0._dealers = {"gen-ep-1": SimpleNamespace(send=ctx0_messages.append)}
+    sender0._respond_with_kv(b"peer", [b"REQUEST_DATA", info1.to_bytes(), token1])
+
+    assert ctx0_messages == [
+        transfer._make_kv_result_msg(
+            0, rid, 0, True, transfer.AgentResult.FAILED, kv_result_report_token=token1
+        )
+    ]
+    assert queue0.items == []
+    assert sender0._pending_session_quiescence == {}
+    assert sender0._peer_requests == {}
+
+
+@pytest.mark.parametrize(
+    ("wants_no_submission", "rank_state", "expected_terminal"),
+    [
+        pytest.param(False, "unselected", None, id="non_bounce_silent"),
+        pytest.param(True, "unselected", False, id="bounce_unselected_non_terminal"),
+        pytest.param(True, "live_session", True, id="bounce_live_session_terminal"),
+        pytest.param(True, "retired_rid", True, id="bounce_retired_rid_terminal"),
+        pytest.param(
+            True, "retry_of_live_session", True, id="bounce_retry_of_live_session_terminal"
+        ),
+    ],
+)
+def test_prepare_sleep_adp_gen_first_post_rollback_multi_rank(
+    wants_no_submission: bool,
+    rank_state: str,
+    expected_terminal: bool | None,
+) -> None:
+    rid = 705
+    sender_req_id = 704 if rank_state == "retry_of_live_session" else rid
+    token0 = b"6000000000000000"
+    token1 = b"7000000000000000"
+    info0 = _make_recv_req_info(
+        rid,
+        token0,
+        aux_slot=4,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=wants_no_submission,
+        instance_rank=0,
+    )
+    tw, sender, task_queue = _make_sleep_worker(
+        dp_size=2, peer_requests={rid: {0: info0}}, instance_rank=0, per_rank_endpoint=True
+    )
+
+    tw.prepare_sleep()
+    assert rid in sender._expired_publication_fences
+    task_queue.items.clear()
+    tw.resume_transfers()
+    assert sender._sleep_fenced is False
+
+    if rank_state == "live_session":
+        sender._sessions[rid] = object()
+    elif rank_state == "retired_rid":
+        sender._retired_rids[rid] = 1.0
+    elif rank_state == "retry_of_live_session":
+        sender._sessions[sender_req_id] = object()
+
+    info1 = _make_recv_req_info(
+        rid,
+        token1,
+        aux_slot=4,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=wants_no_submission,
+        instance_rank=1,
+    )
+    info1.sender_req_id = sender_req_id
+    dealer_messages: list[list[bytes]] = []
+    sender._dealers = {"gen-ep-1": SimpleNamespace(send=dealer_messages.append)}
+    sender._respond_with_kv(b"peer", [b"REQUEST_DATA", info1.to_bytes(), token1])
+
+    assert sender._peer_requests == {}
+    assert sender._pending_session_quiescence == {}
+    assert dealer_messages == []
+    if wants_no_submission:
+        assert expected_terminal is not None
+        expected_msg = transfer._make_kv_result_msg(
+            0,
+            rid,
+            0,
+            expected_terminal,
+            transfer.AgentResult.NOT_SUBMITTED,
+            kv_result_report_token=token1,
+        )
+        assert task_queue.items == [("gen-ep-1", expected_msg)]
+    else:
+        assert task_queue.items == []
+
+
+@pytest.mark.parametrize("rollback", [False, True], ids=["while_sleeping", "after_rollback"])
+def test_prepare_sleep_explicit_routed_cancel_restores_session_quiesced(rollback: bool) -> None:
+    rid = 706
+    token0 = b"8000000000000000"
+    token1 = b"9000000000000000"
+    info0 = _make_recv_req_info(
+        rid,
+        token0,
+        aux_slot=2,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=False,
+        instance_rank=0,
+    )
+    tw, sender, task_queue = _make_sleep_worker(
+        dp_size=1, peer_requests={rid: {0: info0}}, instance_rank=0, per_rank_endpoint=True
+    )
+
+    tw.prepare_sleep()
+    assert rid in sender._expired_publication_fences
+    task_queue.items.clear()
+    if rollback:
+        tw.resume_transfers()
+
+    sender._handle_cancel_session(
+        [transfer.MessageType.CANCEL_SESSION, str(rid).encode("ascii"), b"gen", b"1"]
+    )
+    assert rid not in sender._expired_publication_fences
+    assert rid in sender._routed_cancels
+    assert rid in sender._pre_cancelled_rids
+    assert task_queue.items == [transfer._SessionQuiescence(rid, 1, "gen-ep-1")]
+    marker = task_queue.items.pop()
+    assert isinstance(marker, transfer._SessionQuiescence)
+    thread_dealer = Mock()
+    sender._get_or_connect_thread_dealer = Mock(return_value=thread_dealer)
+    assert sender._send_session_quiesced(marker) is True
+    thread_dealer.send.assert_called_once_with(
+        [transfer.MessageType.SESSION_QUIESCED, b"0", str(rid).encode("ascii")]
+    )
+    assert sender._pending_session_quiescence == {}
+
+    info1 = _make_recv_req_info(
+        rid,
+        token1,
+        aux_slot=2,
+        slice_id=0,
+        context_first=False,
+        wants_no_submission_result=False,
+        instance_rank=1,
+    )
+    dealer_messages: list[list[bytes]] = []
+    sender._dealers = {"gen-ep-1": SimpleNamespace(send=dealer_messages.append)}
+    sender._respond_with_kv(b"peer", [b"REQUEST_DATA", info1.to_bytes(), token1])
+
+    assert dealer_messages == []
+    assert sender._peer_requests == {}
+    assert task_queue.items == [transfer._SessionQuiescence(rid, 1, "gen-ep-1")]
+    assert (rid, 1) in sender._pending_session_quiescence
+
+
+def test_clear_session_atomic_retirement_and_prepare_sleep_skips_retired_rids() -> None:
+    info_live = _make_recv_req_info(801, b"1111111111111111", aux_slot=2, instance_rank=3)
+    info_unclaimed = _make_recv_req_info(802, b"2222222222222222", aux_slot=4, instance_rank=0)
+    _, sender, _ = _make_sleep_worker(
+        dp_size=1, peer_requests={801: {3: info_live}, 802: {0: info_unclaimed}}
+    )
+    sender._sessions[801] = object()
+    snapshots: list[tuple[bool, bool, bool, bool]] = []
+
+    class _LockExitProbe:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def __enter__(self) -> None:
+            self._lock.acquire()
+
+        def __exit__(self, *_exc: object) -> None:
+            try:
+                snapshots.append(
+                    (
+                        801 in sender._sessions,
+                        801 in sender._retired_rids,
+                        801 in sender._peer_requests,
+                        801 in sender._peer_requests_timestamps,
+                    )
+                )
+            finally:
+                self._lock.release()
+
+    sender.__dict__["_sessions_lock"] = _LockExitProbe()
+    remove_req_info = Mock(wraps=sender._remove_req_info)
+    sender._remove_req_info = remove_req_info
+
+    sender.clear_session(801)
+
+    assert snapshots == [(False, True, False, False)]
+    remove_req_info.assert_not_called()
+    assert sender._has_peer_publication_locked(801, 3) is True
+    assert sender._has_peer_publication_locked(801, 0) is False
+
+    sender.clear_session(802)
+
+    remove_req_info.assert_called_once_with(802)
+    assert 802 not in sender._retired_rids
+    assert 802 not in sender._peer_requests
+    assert 802 not in sender._peer_requests_timestamps
+
+    retired_non_bounce = _make_recv_req_info(
+        803,
+        b"3333333333333333",
+        aux_slot=1,
+        context_first=False,
+        wants_no_submission_result=False,
+    )
+    retired_bounce = _make_recv_req_info(
+        804,
+        b"4444444444444444",
+        aux_slot=2,
+        context_first=True,
+        wants_no_submission_result=True,
+    )
+    tw, sender_sleep, task_queue = _make_sleep_worker(
+        dp_size=1,
+        peer_requests={803: {0: retired_non_bounce}, 804: {0: retired_bounce}},
+        retired_rids={803: 1.0, 804: 1.0},
+    )
+
+    tw.prepare_sleep()
+
+    assert sender_sleep._sleep_fenced is True
+    assert sender_sleep._peer_requests == {}
+    assert sender_sleep._peer_requests_timestamps == {}
+    assert sender_sleep._pre_cancelled_rids == {}
+    assert sender_sleep._routed_cancels == {}
+    assert sender_sleep._expired_publication_fences == {}
+    assert sender_sleep._expired_bounce_requests == {}
+    assert len(task_queue.items) == 1
+    assert isinstance(task_queue.items[0], threading.Event) and task_queue.items[0].is_set()

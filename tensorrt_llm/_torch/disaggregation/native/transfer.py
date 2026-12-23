@@ -1129,6 +1129,11 @@ class Sender(SenderBase):
             getattr(self, "_context_first_ownership", False) and context_first
         )
 
+    @staticmethod
+    def _is_single_dp_group(sender) -> bool:
+        rank_info = getattr(getattr(sender, "_registrar", None), "self_rank_info", None)
+        return rank_info is not None and getattr(rank_info, "dp_size", None) == 1
+
     def _owns_task(self, task: SendTaskBase) -> bool:
         """Read the immutable session selection, including standalone task callers.
 
@@ -3754,18 +3759,28 @@ class Sender(SenderBase):
         with self._sessions_lock:
             session = self._get_session(info.unique_rid)
             pre_cancelled = info.unique_rid in self._pre_cancelled_rids
+            expired_publication = info.unique_rid in getattr(
+                self, "_expired_publication_fences", ()
+            )
+            owned = self.ownership_enabled(info.context_first)
             fenced = pre_cancelled and (
-                self.ownership_enabled(info.context_first)
-                or info.unique_rid in getattr(self, "_routed_cancels", ())
+                owned
+                or (
+                    info.unique_rid in getattr(self, "_routed_cancels", ())
+                    and (not expired_publication or info.wants_no_submission_result)
+                )
             )
             rejected_publication = False
             if fenced and info.wants_no_submission_result:
                 rejected_publication = not self._has_peer_publication_locked(
                     info.unique_rid, info.instance_rank
                 )
+            sleep_fenced = self._sleep_fenced
             refused = False
             retired = False
-            if session is None and not fenced:
+            retry_of_live_session = False
+            silent_expired = False
+            if (session is None and not fenced) or (rejected_publication and expired_publication):
                 # A retried generation request carries a fresh unique_rid, so the
                 # context-side id names the retired session as well.
                 retired = (
@@ -3779,8 +3794,18 @@ class Sender(SenderBase):
                     info.sender_req_id != info.unique_rid
                     and self._get_session(info.sender_req_id) is not None
                 )
-                refused = retired or retry_of_live_session or pre_cancelled or self._sleep_fenced
-                if self._sleep_fenced and info.wants_no_submission_result:
+            if session is None and not fenced:
+                refused = retired or retry_of_live_session or pre_cancelled or sleep_fenced
+                if (
+                    expired_publication
+                    and not sleep_fenced
+                    and not retired
+                    and not retry_of_live_session
+                    and not info.context_first
+                    and not Sender._is_single_dp_group(self)
+                ):
+                    silent_expired = True
+                if sleep_fenced and info.wants_no_submission_result:
                     rejected_publication = True
                 if not refused:
                     self._save_peer_req_info(info)
@@ -3805,19 +3830,30 @@ class Sender(SenderBase):
             if rejected_publication:
                 # This receiver publication never entered the dispatch table.
                 # Echo its token so it cannot settle any earlier publication.
-                self._send_no_submission(info)
+                terminal_no_sub = (
+                    not expired_publication
+                    or sleep_fenced
+                    or info.context_first
+                    or Sender._is_single_dp_group(self)
+                    or session is not None
+                    or retired
+                    or retry_of_live_session
+                )
+                self._send_no_submission(info, terminal=terminal_no_sub)
                 return
             self._queue_session_quiescence(info.unique_rid, info.instance_name, info.instance_rank)
             return
         if session is None:
-            if refused:
+            if refused and not silent_expired:
                 # Nothing will ever be sent for this request; say so instead of leaving
                 # the peer's receive (and its KV pages) waiting forever. Typically the
                 # context side timed out waiting for it while the peer's request sat in
                 # its generation queue, or it is a retry of a request still in flight.
                 reason = (
                     "is fenced for sleep"
-                    if self._sleep_fenced
+                    if sleep_fenced
+                    else "has an expired publication fence"
+                    if expired_publication
                     else "was cancelled"
                     if pre_cancelled
                     else ("already retired" if retired else "serves an earlier attempt")
@@ -3829,7 +3865,10 @@ class Sender(SenderBase):
                     f"rank={info.instance_rank}"
                 )
                 self._send_failed_result_to_receiver(
-                    info, include_aux=info.aux_slot is not None and info.slice_id == 0
+                    info,
+                    include_aux=(
+                        not info.context_first and info.aux_slot is not None and info.slice_id == 0
+                    ),
                 )
             return
         with session.lock:
@@ -4049,7 +4088,8 @@ class Sender(SenderBase):
                 self._retired_rids.pop(unique_rid, None)
                 retired_at = time.monotonic()
                 with self._peer_requests_lock:
-                    ranks = self._peer_requests.get(unique_rid)
+                    ranks = self._peer_requests.pop(unique_rid, None)
+                    self._peer_requests_timestamps.pop(unique_rid, None)
                     if not ranks:
                         retired = retired_at
                     elif max(ranks) - min(ranks) < 64:
@@ -4058,6 +4098,7 @@ class Sender(SenderBase):
                     else:
                         retired = (retired_at, frozenset(ranks))
                 self._retired_rids[unique_rid] = retired
+                return
         self._remove_req_info(unique_rid)
 
     def _has_peer_publication_locked(self, unique_rid: int, rank: int) -> bool:
@@ -7717,16 +7758,31 @@ class TransferWorker:
                 for rid in tuple(sender._peer_requests):
                     req_info_map = sender._peer_requests.pop(rid)
                     sender._peer_requests_timestamps.pop(rid, None)
-                    for info in req_info_map.values():
-                        if rid not in sender._retired_rids:
+                    if rid not in sender._retired_rids:
+                        for info in req_info_map.values():
                             sender._fence_unused_publication_locked(rid, info, now)
-                        retired_unused_infos.append(info)
+                            retired_unused_infos.append(info)
         try:
+            single_dp_group = Sender._is_single_dp_group(sender)
             for info in retired_unused_infos:
+                terminal_unclaimed = info.context_first or single_dp_group
                 if getattr(info, "wants_no_submission_result", False):
-                    sender._send_no_submission(info, terminal=info.context_first)
-                elif info.context_first:
-                    sender._fail_orphaned_receiver(info)
+                    sender._send_no_submission(info, terminal=terminal_unclaimed)
+                elif terminal_unclaimed:
+                    logger.warning(
+                        f"prepare_sleep: failing unclaimed KV transfer request "
+                        f"rid={info.unique_rid} from receiver {info.instance_name} "
+                        f"rank {info.instance_rank} before sleep"
+                    )
+                    sender._send_failed_result_to_receiver(
+                        info,
+                        include_aux=(
+                            not info.context_first
+                            and info.aux_slot is not None
+                            and info.slice_id == 0
+                        ),
+                        defer_to_worker=True,
+                    )
             # Legacy sessions can leave a descriptor on a sender FIFO after the
             # executor retires the request. Every earlier submission must finish.
             barriers = []
