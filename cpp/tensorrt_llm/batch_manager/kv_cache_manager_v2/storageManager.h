@@ -764,6 +764,13 @@ private:
 
     //! Withhold slots still used as RDMA sources from intermediate-tier eviction planning.
     void excludePrefetchSources(CacheLevel level, std::vector<SharedPtr<Page>>& excluded);
+
+    //! Leave the other staging slices available for demand restores.
+    [[nodiscard]] size_t remotePrefetchPageLimit(size_t pageBytes) const noexcept
+    {
+        return pageStagingBytes() / kPageStagingDepth / pageBytes;
+    }
+
     //! Reserve staging and retain the source pages under the API lock.
     void stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level, std::vector<SharedPtr<Page>> const& pages,
         std::optional<LocalityDomainId> domain);

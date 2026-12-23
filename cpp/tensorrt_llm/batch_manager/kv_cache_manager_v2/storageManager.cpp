@@ -4457,7 +4457,7 @@ void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLeve
     TLLM_CHECK(read->client != nullptr);
     read->client->checkUsable();
     size_t const bytes = slotSize(level, read->group).at(PoolIndex{0});
-    size_t const limit = mPageStagingManager->totalSize() / kPageStagingDepth / bytes;
+    size_t const limit = remotePrefetchPageLimit(bytes);
     if (!limit)
     {
         return;
@@ -4933,6 +4933,8 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
     TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
     std::optional<LocalityDomainId> dstLocalityDomainId, BackgroundPrefetch* background)
 {
+    auto const needsHostStaging = [this](CacheLevel level)
+    { return cacheTier(level) == CacheTier::REMOTE && !remoteLevel(level)->client().streamOrdered(); };
     TypedVec<PoolGroupIndex, SlotCount> numSlotsToMigrate(numPoolGroups(dstLevel), 0);
     if (background)
     {
@@ -4945,14 +4947,26 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
             for (CacheLevel src = dstLevel + 1; src < numCacheLevels(); ++src)
             {
                 auto const& batch = pages.at(lc).at(src);
-                auto const count = slotCountValueFromSize(batch.size());
+                if (batch.empty())
+                {
+                    continue;
+                }
+                // A host-side remote prefetch reads at most one staging slice.
+                size_t pagesToMove = batch.size();
+                if (needsHostStaging(src))
+                {
+                    auto const srcGroup = getPoolGroupIndex(src, lc);
+                    size_t const bytes = slotSize(src, srcGroup).at(PoolIndex{0});
+                    pagesToMove = std::min(pagesToMove, remotePrefetchPageLimit(bytes));
+                }
+                SlotCount const count = slotCountValueFromSize(pagesToMove);
                 if (count > storage.numFreeSlots(pg, domain) - numSlotsToMigrate.at(pg))
                 {
                     return 0;
                 }
                 // A restore may have to wait for the source write. Never do
                 // that on behalf of a speculative read under the API lock.
-                if (!batch.empty() && cacheTier(src) == CacheTier::DISK
+                if (cacheTier(src) == CacheTier::DISK
                     && std::any_of(
                         batch.begin(), batch.end(), [](auto const& page) { return !page->readyEvent.queryComplete(); }))
                 {
@@ -5026,7 +5040,7 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
     for (auto& [migrationPath, migrationPages] : migrationGroups)
     {
         CacheLevel const srcLevel = migrationPath.first;
-        if (background && cacheTier(srcLevel) == CacheTier::REMOTE && !remoteLevel(srcLevel)->client().streamOrdered())
+        if (background && needsHostStaging(srcLevel))
         {
             stageRemotePrefetch(*background, srcLevel, migrationPages, dstLocalityDomainId);
             continue;
