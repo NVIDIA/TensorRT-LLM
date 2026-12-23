@@ -68,6 +68,27 @@ def test_safety_identifier_leaves_other_fields_unchanged():
     )
 
 
+def test_safety_identifier_is_omitted_from_repr():
+    """A log line that prints the request does not show the identifier."""
+    req = _request(safety_identifier="user-7f3a9c")
+    for representation in (str(req), repr(req)):
+        assert "safety_identifier" not in representation
+        assert "user-7f3a9c" not in representation
+
+
+def test_safety_identifier_is_not_forwarded_to_workers():
+    """Older disaggregated workers reject a request field they do not know."""
+    import msgspec
+
+    from tensorrt_llm.serve.openai_client import _encode_request_body
+
+    plain = _request(user="legacy-user")
+    tagged = _request(user="legacy-user", safety_identifier="user-7f3a9c")
+    forwarded = msgspec.msgpack.decode(_encode_request_body(tagged))
+    assert forwarded == msgspec.msgpack.decode(_encode_request_body(plain))
+    assert forwarded["user"] == "legacy-user"
+
+
 def test_unknown_fields_remain_rejected():
     with pytest.raises(ValidationError):
         _request(safety_identifiers="typo")

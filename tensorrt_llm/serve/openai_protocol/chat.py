@@ -269,8 +269,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
     parallel_tool_calls: Optional[bool] = None
     user: Optional[str] = None
     # Standard OpenAI field, accepted for compatibility and otherwise ignored:
-    # the server does not use end-user identifiers for abuse detection.
-    safety_identifier: Optional[str] = None
+    # the server does not use end-user identifiers for abuse detection. Kept
+    # out of logged requests, and out of the request body for older workers.
+    safety_identifier: Optional[str] = Field(default=None,
+                                             exclude=True,
+                                             repr=False)
     reasoning_effort: Optional[ReasoningEffort | Literal[
         "minimal", "low", "medium", "high", "xhigh", "max", "none"]] = Field(
             default=ReasoningEffort.LOW,
