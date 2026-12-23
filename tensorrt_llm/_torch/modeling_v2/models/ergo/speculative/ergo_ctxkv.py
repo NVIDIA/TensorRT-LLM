@@ -279,16 +279,22 @@ def decode_table(
     )
     from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
 
+    batch = lengths.numel()
+    if batch == 1 and query.shape == (8, 4, 128):
+        heads = 1
+    elif 1 <= batch <= 12 and query.shape == (8 * batch, 64, 128):
+        heads = 8
+    else:
+        return table
     if (
         ops.batch_decode_with_kv_cache is not trtllm_gen_batch_decode_with_kv_cache
-        or query.shape != (8, 4, 128)
         or query.dtype != torch.bfloat16
         or not isinstance(pools, (list, tuple))
         or len(pools) != 5
         or table.ndim != 2
-        or table.shape[0] != 1
+        or table.shape[0] != batch
         or not table.shape[1]
-        or lengths.shape != (1,)
+        or lengths.shape != (batch,)
         or any(
             t.device != query.device or t.dtype != torch.int32 or not t.is_contiguous()
             for t in (table, lengths)
@@ -298,7 +304,7 @@ def decode_table(
     # Pool views may have different page counts and base pointers. The subpage strides must match.
     layout = None
     for pool in pools:
-        if pool.shape[1:] != (2, 1, 32, 128) or not pool.is_contiguous():
+        if pool.shape[1:] != (2, heads, 32, 128) or not pool.is_contiguous():
             return table
         try:
             current = _gqa_pool_layout(query, pool)[1:]

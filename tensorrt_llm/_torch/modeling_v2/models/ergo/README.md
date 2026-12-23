@@ -251,6 +251,8 @@ verification. Batch sizes count requests per rank after graph padding.
   Local routing can change the order of nearly tied experts.
   Other batches use the gathered path. The residual kernel can prepare the
   MXFP8 inputs from seven requests, or six with paired shared experts.
+  At 5–9 requests, the residual join can sum the two shared expert
+  contributions in FP32 before rounding and normalizing the shared output.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 5–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
@@ -278,12 +280,17 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
 * On mixed-KV TP8 and DP16 generation workers, set `advanced_sampling_mode: full`
   and `enable_penalty: true` under `speculative_config` for batched verification.
   The verifier can read proposal slots directly for up to 12 requests per rank.
+  During logit editing, a low-temperature request can compute its row maximum
+  from the edited tiles. The worker subtracts only finite maxima.
   In full sampling mode, TP8 can batch Markov draws for up to 10 requests
   and DP16 for up to 12 requests per rank. TP8 also splits the input
   projection of the drafter and can fuse its reductions with normalization.
 * DP16 can shard projections for uniform captured batches with direct
   expert exchange. It splits the draft MLP within each tray for 1–10
-  requests per rank.
+  requests per rank. For 2–10 requests, one batched matrix multiplication
+  computes both gate and up projections from the existing weight views.
+  The five draft layers can share one expanded page table per step when
+  their block layouts match.
   With penalties enabled and `acceptance_rate_window_size` unset or zero,
   the target and drafter can also split the vocabulary projection.
   Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.

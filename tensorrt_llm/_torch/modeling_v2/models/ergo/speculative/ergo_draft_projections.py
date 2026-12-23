@@ -235,14 +235,21 @@ def prepare_draft_mlp(
         # Each request stays with its owner. The rank-local weight slices are views,
         # so eager execution can still use the full projections.
         inputs = allgather(x, None, group)
-        gate, up = mlp.gate_up_proj.weight.view(2, 4, 4096, _HIDDEN)[:, part]
+        pair = mlp.gate_up_proj.weight.view(2, 4, 4096, _HIDDEN)[:, part]
+        if x.shape[0] == _BLOCK:
+            # Preserve the single-request GEMM's rounding on the smaller row count.
+            gate, up = F.linear(inputs, pair[0]), F.linear(inputs, pair[1])
+        else:
+            # Broadcast the same input matrix to both projections without packing the weights.
+            gate, up = torch.bmm(inputs.expand(2, -1, -1), pair.transpose(1, 2)).unbind(0)
         mid = swiglu_2in(
-            F.linear(inputs, gate),
-            F.linear(inputs, up),
+            gate,
+            up,
             swiglu_limit=mlp.swiglu_limit,
             swiglu_alpha=mlp.swiglu_alpha,
             swiglu_beta=mlp.swiglu_beta,
         )
+        del inputs, gate, up
         down = mlp.down_proj.weight[:, part * 4096 : (part + 1) * 4096]
         partial = F.linear(mid, down)
         return ergo_reduce_scatter(partial, None, group, part)

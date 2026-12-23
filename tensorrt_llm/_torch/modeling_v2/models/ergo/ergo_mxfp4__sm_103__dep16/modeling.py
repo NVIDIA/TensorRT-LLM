@@ -213,9 +213,11 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
             return
         assert self.spec_worker is not None and self.draft_model is not None
         if self.model.comm is not None:
+            from ..speculative.ergo_ctxkv import decode_table
             from ..speculative.ergo_draft_projections import prepare_draft_mlp
             from ..speculative.ll_logits_ag import bind_dep16_logits
 
+            self.draft_model._dflash_decode_table = decode_table
             self.spec_worker.block_mlp = prepare_draft_mlp(self.draft_model, mapping)
             bind_dep16_logits(self)
         if all(eligible for _, eligible in votes):
