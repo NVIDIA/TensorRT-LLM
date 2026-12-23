@@ -38,6 +38,7 @@ from ...models.modeling_utils import QuantConfig
 from ..model_config import ModelConfig, MoESelection
 from ..modules.linear import Linear
 from ..modules.rms_norm import RMSNorm
+from ..moe.fused_moe.mega_moe.mega_moe_deepgemm import MegaMoEDeepGemm
 from ..moe.fused_moe.trtllm_gen.trtllm_w4a8_mxfp4_mxfp8 import TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl
 from ..utils import AuxStreamType
 from .modeling_deepseekv41 import (
@@ -300,6 +301,8 @@ def _enable_dspark_draft_moe(experts: nn.Module) -> None:
         backend.unfinalized_output_opt_in = True
         backend.sm103_draft_moe = True
         backend.cute_fc2_rows = _MOE_CUTE_FC2_ROWS
+    elif isinstance(backend, MegaMoEDeepGemm) and backend.ep_size == 8:
+        backend.enable_gb300_dispatch_by_default()
 
 
 class DSv41DSparkBlock(DSv4DSparkBlock, DeepseekV41DecoderLayer):

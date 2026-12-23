@@ -4490,7 +4490,23 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     assert resolve(opted_in._dg) is None
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
-    opted_in._dispatch_options = resolve(opted_in._dg)
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import _enable_dspark_draft_moe
+
+    monkeypatch.delenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA B300")
+    _enable_dspark_draft_moe(opted_in)
+    assert opted_in._dispatch_options is None
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA GB300")
+    assert resolve(opted_in._dg) is None
+    opted_in.ep_size = 4
+    _enable_dspark_draft_moe(opted_in)
+    assert opted_in._dispatch_options is None
+    opted_in.ep_size = 8
+    monkeypatch.setenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT", "0")
+    _enable_dspark_draft_moe(opted_in)
+    assert opted_in._dispatch_options is None
+    monkeypatch.delenv("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
+    _enable_dspark_draft_moe(SimpleNamespace(backend=opted_in))
     opted_in._prime_kernels()
     opted_in._dg.fp8_fp4_mega_moe.assert_called_once()
     assert opted_in._dg.fp8_fp4_mega_moe.call_args.kwargs["dispatch_options"] == (True, True)
