@@ -327,6 +327,8 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_fused_softmax_topp.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/m3ll/prob1
   - unittest/_torch/modeling_v2/models/minimax_m3/msa
+  # MiniMax-M3.1 verify-logits multicast gather: the SM-count agreement across ranks.
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/comm/test_m31_allgather_cast_sm_agreement.py
   # MiniMax-M3 Rubin target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_drafter_fullctx_cells.py
   # MiniMax-M3 target unit tests.

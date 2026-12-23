@@ -485,8 +485,9 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         cols = int(getattr(lm_head, "out_features", 0))
         sms = torch.cuda.get_device_properties(lm_head.weight.device).multi_processor_count
         k1 = int(self.max_draft_len) + 1
-        # The grid is a function of the rows and the SM count: requiring every SM up to the workspace's MAX_GRID makes
-        # it a function of the rows alone, the same on every rank.
+        # Every rank must pick the same grid, and the grid depends on the SM count capped at the workspace's MAX_GRID.
+        # Every rank asks here, before any rank can decline.
+        same_sms = _allgather_cast.sm_count_agreed(mapping, sms)
         eligible = not (
             k1 > A1_MAX_ROWS
             or getattr(lm_head, "tp_mode", None) != TensorParallelMode.COLUMN
@@ -496,7 +497,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             or lm_head.weight.dtype != torch.bfloat16
             or cols <= 0
             or cols % 8 != 0
-            or sms < _allgather_cast.MAX_GRID
+            or not same_sms
         )
         if not self._all_ranks(eligible):
             return None
