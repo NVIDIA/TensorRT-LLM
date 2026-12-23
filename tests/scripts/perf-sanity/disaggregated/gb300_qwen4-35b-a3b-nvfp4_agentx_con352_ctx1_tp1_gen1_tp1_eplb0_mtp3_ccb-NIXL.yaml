@@ -39,7 +39,6 @@ benchmark:
   use_nv_sa_benchmark: false
   benchmark_client: agentx
   multi_round: 1
-  benchmark_ratio: 0.8
   streaming: true
   concurrency_list: '352'
   # Envelope metadata only; AgentX replays actual turn lengths from the corpus.
@@ -58,7 +57,7 @@ environment:
   build_wheel: false
   work_dir: <full_path_to_work_dir>
   client_env_var: AGENTX_MAX_CTX=262144 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=10 AGENTX_TIMEOUT_GRACE=3600 AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
-  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 UCX_TLS=cuda_copy,cuda_ipc,tcp,sm,self TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.32
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.32
   gen_worker_env_var: TLLM_GEN_ADMISSION_TTFT_PERCENTILE=90
   server_env_var: TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_DISAGG_SERVER_DISABLE_GC=1
 profiling:
