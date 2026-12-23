@@ -107,9 +107,11 @@ input rows. The shared expert and the four-way draft MLP send BF16 partial resul
 to the request owner, which sums them in FP32 before rounding to BF16.
 The same weights serve graph replay, eager execution and mixed batches. Other layouts
 retain a full shared expert on each attention-DP rank. Routed experts normally gather
-tokens across ranks, compute local contributions and return their sums with reduce-scatter.
-MPI workers exchange BF16 rows and sum them locally in FP32. Workers using a c10d process
-group widen the input to FP32 before the collective.
+tokens across ranks and compute local contributions. Aggregate DEP4, DEP8 and DEP16
+return the sums with the catalog BF16 reduce-scatter. For mixed-KV DEP8 context and
+DEP16 generation workers, the gathered path sums in FP32 before rounding to BF16.
+MPI workers exchange BF16 rows with the request owners, who sum them locally.
+Workers using a c10d process group widen the input to FP32 before reduce-scatter.
 
 * Routed experts use MXFP8 activations and squared ReLU. Each expert normalizes its
   output before the weighted sum over routes. Gathered batches run in chunks of
@@ -402,8 +404,9 @@ verification batches of five to ten requests use 16-row tiles. For these
 batches, the router moves experts only if it decreases the maximum tile count.
 Each rank uses the same route counts to choose between the owner and its
 neighbor's copy. Other steps, including prefill, use the original owners.
-On the 152-SM, eight-rank MPI layout, each verification row
-can use one thread block to combine the projection sum with its residual update.
+The TP8 generation worker requests whole-row joins only when its eight ranks
+form the full MPI session. On 152-SM GPUs with PDL and CUDA graphs enabled,
+each verification row can use one block for the projection sum and residual update.
 This reserves about 11.6 MiB per rank for the two exchange buffers.
 
 With `FORCE_DETERMINISTIC=1`, repeat the same batch for
