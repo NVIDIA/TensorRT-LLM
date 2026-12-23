@@ -79,12 +79,13 @@ class BaseQuantAttentionConfig(StrictBaseModel):
     """
 
     algorithm: str
-    qk_dtype: Literal["bf16", "int8", "fp8", "mxfp8", "nvfp4"] = Field(
+    qk_dtype: Literal["bf16", "int8", "fp6", "fp8", "mxfp8", "nvfp4"] = Field(
         "bf16",
         status="prototype",
         description=(
             "Q/K quantization format. bf16 leaves Q/K unquantized; int8 and fp8 use 8-bit "
-            "integer and floating-point element formats; mxfp8 and nvfp4 are block-scaled formats."
+            "integer and floating-point element formats; fp6 is the 6-bit floating-point element "
+            "format; mxfp8 and nvfp4 are block-scaled formats."
         ),
     )
     v_dtype: Literal["fp8", "mxfp8", "nvfp4"] = Field(
@@ -402,6 +403,36 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         return self
 
 
+class PlpQuantAttentionConfig(BaseQuantAttentionConfig):
+    """PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).
+
+    Full attention on Q, K and V quantized inside the call, on one kernel per Q/K format.
+    nvfp4 stores every Q and K row as two NVFP4 blocks, the second correcting the rounding error
+    of the first, and computes the scores in one product of twice the width. fp6 stores rotated
+    Q and K as E2M3 and fp8 as E4M3. V is fp8. A call with an attention mask or a key padding
+    mask and a layer of another head dimension run unquantized.
+    """
+
+    algorithm: Literal["plp_attention"] = Field(
+        "plp_attention",
+        status="prototype",
+        description="Quantized attention algorithm discriminator.",
+    )
+    qk_dtype: Literal["nvfp4", "fp6", "fp8"] = Field(
+        status="prototype",
+        description=(
+            "Q/K quantization format, which names the kernel; required. nvfp4 is a block-scaled "
+            "format; fp6 is the 6-bit floating-point element format E2M3; fp8 is the 8-bit "
+            "floating-point element format E4M3."
+        ),
+    )
+    v_dtype: Literal["fp8"] = Field(
+        "fp8",
+        status="prototype",
+        description="V quantization format. fp8 is the 8-bit floating-point element format.",
+    )
+
+
 def _quant_attention_tag(value: Any) -> Optional[str]:
     """Return the tag of the quantized attention config that a value selects.
 
@@ -426,14 +457,15 @@ _QuantAttentionConfigUnion = Annotated[
         Annotated[SageQuantAttentionConfig, Tag("sage_attention")],
         Annotated[VCQuantAttentionConfig, Tag("vc_attention")],
         Annotated[DeCoQuantAttentionConfig, Tag("deco_attention")],
+        Annotated[PlpQuantAttentionConfig, Tag("plp_attention")],
     ],
     Discriminator(
         _quant_attention_tag,
         custom_error_type="quant_attention_algorithm",
         custom_error_message=(
             "Unknown quant_attention_config algorithm. Expected 'default', 'sage_attention', "
-            "'vc_attention' or 'deco_attention'; omit it for a recipe given by its dtypes and V "
-            "scale granularity."
+            "'vc_attention', 'deco_attention' or 'plp_attention'; omit it for a recipe given by "
+            "its dtypes and V scale granularity."
         ),
     ),
 ]
@@ -560,6 +592,15 @@ class AttentionConfig(StrictBaseModel):
             if self.backend != "CUTEDSL":
                 raise ValueError(
                     "DeCo-Attention (algorithm='deco_attention') is a CUTEDSL backend option, "
+                    f"got backend='{self.backend}'."
+                )
+            return self
+        # PlpQuantAttentionConfig names its Q/K format; the backend checks the layer and its
+        # calls against the kernels.
+        if isinstance(q_config, PlpQuantAttentionConfig):
+            if self.backend != "CUTEDSL":
+                raise ValueError(
+                    "PLP attention (algorithm='plp_attention') is a CUTEDSL backend option, "
                     f"got backend='{self.backend}'."
                 )
             return self
@@ -695,12 +736,14 @@ class AttentionConfig(StrictBaseModel):
         # so accepting a recipe there would silently ignore user configuration.
         # SkipSoftmax is part of the dense path itself and can compose.
         # VC-Attention is a dense recipe of the PrimTS kernels and is not
-        # composed with any sparse algorithm. DeCo-Attention has its own dense
-        # kernels, which take no sparse configuration either.
+        # composed with any sparse algorithm. DeCo-Attention and PLP attention
+        # have their own dense kernels, which take no sparse configuration either.
         if isinstance(self.quant_attention_config, VCQuantAttentionConfig):
             raise ValueError("VC-Attention does not compose with sparse_attention_config.")
         if isinstance(self.quant_attention_config, DeCoQuantAttentionConfig):
             raise ValueError("DeCo-Attention does not compose with sparse_attention_config.")
+        if isinstance(self.quant_attention_config, PlpQuantAttentionConfig):
+            raise ValueError("PLP attention does not compose with sparse_attention_config.")
         if self.backend == "TRTLLM":
             return self
         algorithm = self.sparse_attention_config.algorithm
@@ -1523,6 +1566,7 @@ __all__ = [
     "SageQuantAttentionConfig",
     "VCQuantAttentionConfig",
     "DeCoQuantAttentionConfig",
+    "PlpQuantAttentionConfig",
     "SparseAttentionConfig",
     "SkipSoftmaxAttentionConfig",
     "SolAttentionConfig",

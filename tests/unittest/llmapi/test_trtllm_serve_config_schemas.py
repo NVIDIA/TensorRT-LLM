@@ -596,6 +596,43 @@ _COLD_PAGE_FORMAT_CASES = [
             generator.VISUAL_GEN_SCHEMA,
             {
                 "attention_config": {
+                    "backend": "CUTEDSL",
+                    "quant_attention_config": {
+                        "algorithm": "plp_attention",
+                        "qk_dtype": "nvfp4",
+                        "ignore": ["*.self_attn"],
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "plp_attention", "qk_dtype": "fp8"}
+                }
+            },
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"algorithm": "plp_attention"}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "plp_attention", "qk_dtype": "bf16"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
                     "backend": "TRTLLM",
                     "quant_attention_config": {
                         "algorithm": "vc_attention",
@@ -1004,6 +1041,42 @@ def test_visual_gen_deco_schema_matches_runtime(
     config = {"attention_config": attention_config}
     yaml_file = tmp_path / "config.yml"
     yaml_file.write_text(yaml_text or yaml.safe_dump(config))
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
+    if valid:
+        assert VisualGenArgs.from_yaml(yaml_file) == VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValidationError):
+            VisualGenArgs.from_yaml(yaml_file)
+        with pytest.raises(ValidationError):
+            VisualGenArgs.model_validate(config)
+
+
+@pytest.mark.parametrize(
+    ("fields", "valid"),
+    [
+        ({"qk_dtype": "nvfp4"}, True),
+        ({"qk_dtype": "fp8", "v_dtype": "fp8", "ignore": ["*.self_attn"]}, True),
+        ({}, False),
+        ({"qk_dtype": None}, False),
+        ({"qk_dtype": "mxfp8"}, False),
+        ({"qk_dtype": "fp8", "v_dtype": "nvfp4"}, False),
+        ({"qk_dtype": "fp8", "long": True}, False),
+        ({"qk_dtype": "nvfp4", "q_channels": 32}, False),
+    ],
+)
+def test_visual_gen_plp_schema_matches_runtime(
+    schemas: dict[str, dict], fields: dict, valid: bool, tmp_path: Path
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    quant_attention_config = {"algorithm": "plp_attention", **fields}
+    config = {
+        "attention_config": {"backend": "CUTEDSL", "quant_attention_config": quant_attention_config}
+    }
+    yaml_file = tmp_path / "config.yml"
+    yaml_file.write_text(yaml.safe_dump(config))
     assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
     if valid:
         assert VisualGenArgs.from_yaml(yaml_file) == VisualGenArgs.model_validate(config)

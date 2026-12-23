@@ -23,7 +23,9 @@ import pytest
 import torch
 from utils.llm_data import get_checkpoint
 
+from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.modules.linear import Linear
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import PlpAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import fill_pretrained_config
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
@@ -31,7 +33,12 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Qwen3VLTextRotaryEmbedding,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineComponent, PipelineLoader
-from tensorrt_llm.visual_gen.args import TorchCompileConfig, VisualGenArgs
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    PlpQuantAttentionConfig,
+    TorchCompileConfig,
+    VisualGenArgs,
+)
 
 pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
 
@@ -82,11 +89,13 @@ def _require_checkpoint() -> str:
     return checkpoint_dir
 
 
-def _load_model_config(checkpoint_dir: str) -> DiffusionModelConfig:
-    """Build DiffusionModelConfig from ``checkpoint_dir/transformer/config.json``."""
+def _load_model_config(checkpoint_dir: str, **visual_gen_args) -> DiffusionModelConfig:
+    """Build DiffusionModelConfig from ``checkpoint_dir/transformer/config.json``;
+    ``visual_gen_args`` are further fields of ``VisualGenArgs``."""
     args = VisualGenArgs(
         model=checkpoint_dir,
         torch_compile_config=TorchCompileConfig(enable=False),
+        **visual_gen_args,
     )
     return DiffusionPipelineConfig.from_pretrained(checkpoint_dir, args=args).primary_model_config
 
@@ -758,6 +767,76 @@ class TestCosmos3TransformerCheckpoint:
             del pipeline
             gc.collect()
             torch.cuda.empty_cache()
+
+
+@pytest.mark.integration
+class TestCosmos3PlpAttention:
+    """PLP attention reaches Cosmos3 through ``attention_config`` alone: the generation tower
+    runs on its kernels, and the causal attention of the understanding tower, which they do
+    not take, on the dense CUTEDSL kernels."""
+
+    @pytest.fixture(autouse=True)
+    def _require_plp_kernels(self):
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA not available")
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            pytest.skip("The PLP attention kernels require an SM100 or SM103 GPU.")
+
+    @pytest.mark.high_cuda_memory
+    @pytest.mark.parametrize("qk_dtype", ["nvfp4", "fp6", "fp8"])
+    def test_generation_attention_runs_on_plp(self, qk_dtype, monkeypatch):
+        recipe = PlpQuantAttentionConfig(qk_dtype=qk_dtype)
+        model_config = _load_model_config(
+            _require_checkpoint(),
+            attention_config=AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe),
+        )
+        cfg = model_config.pretrained_config
+        model = _build_random_weight_model(model_config)
+        assert all(type(layer.cross_attention.attn) is PlpAttention for layer in model.gen_layers)
+        text_layers = [layer.self_attn.attn for layer in model.language_model.layers]
+        assert all(type(attn) is PlpAttention for attn in text_layers)
+        # The causal calls of the understanding tower, recorded on the dense CUTEDSL backend.
+        delegated = []
+        for attn in text_layers:
+            dense_forward = attn._dense.forward
+
+            def recording_dense(q, k, v, _forward=dense_forward, **kwargs):
+                delegated.append(kwargs["attention_mask"])
+                return _forward(q, k, v, **kwargs)
+
+            monkeypatch.setattr(attn._dense, "forward", recording_dense)
+
+        # The kernel launches of the generation attention, recorded with their Q and K shapes.
+        launched = []
+        for layer in model.gen_layers:
+            attn = layer.cross_attention.attn
+            assert attn.qk_dtype == qk_dtype
+
+            def recording(q, k, v, out, _attend=attn._attend):
+                launched.append((tuple(q.shape), tuple(k.shape)))
+                return _attend(q, k, v, out)
+
+            monkeypatch.setattr(attn, "_attend", recording)
+        hs, ts, text_ids, text_mask, video_shape = _cosmos3_inputs(
+            DEVICE, channels=cfg.latent_channel
+        )
+        with torch.inference_mode():
+            out = model(
+                hidden_states=hs,
+                timestep=ts / _NUM_TRAIN_TIMESTEPS,
+                raw_timestep=ts,
+                text_ids=text_ids,
+                text_mask=text_mask,
+                video_shape=video_shape,
+            )
+        _assert_finite_output(out.video, hs.shape)
+        # One call per generation layer: the generated tokens attend the text and themselves.
+        assert len(launched) == len(model.gen_layers)
+        assert delegated == [PredefinedAttentionMask.CAUSAL] * len(text_layers)
+        assert len(set(launched)) == 1
+        (batch, queries, heads, head_dim), (_, keys, _, _) = launched[0]
+        assert (batch, heads, head_dim) == (1, cfg.num_attention_heads, cfg.head_dim)
+        assert keys > queries
 
 
 # --- CPU-only coverage: checkpoint config schema compatibility ---

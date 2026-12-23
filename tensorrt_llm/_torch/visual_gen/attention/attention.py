@@ -30,7 +30,7 @@ from ..modules.rms_norm import RMSNormTPAware
 from .backends.dense_fp8 import LOG2E, dense_fp8_serves
 from .backends.interface import AttentionBackend, AttentionTensorLayout
 from .backends.parallel import wrap_parallel_attention
-from .backends.utils import create_attention, is_quant_excluded
+from .backends.utils import create_attention, get_quant_algorithm, is_quant_excluded
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.args import AttentionConfig
@@ -213,6 +213,10 @@ class Attention(nn.Module):
         self._quantization_excluded = recipe is not None and is_quant_excluded(
             recipe, self.module_name
         )
+        if get_quant_algorithm(recipe) == "plp_attention" and not self._quantization_excluded:
+            self._check_plp_layer(
+                sequence_parallel=enable_sequence_parallel and ulysses_size * cp_size > 1
+            )
         self.eps = eps
 
         self.q_dim = self.num_attention_heads * self.head_dim
@@ -379,6 +383,16 @@ class Attention(nn.Module):
         self._fp8_qk_mul = math.sqrt(LOG2E / math.sqrt(self.head_dim))
         # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
         self._fp8_output = False
+
+    def _check_plp_layer(self, *, sequence_parallel: bool) -> None:
+        """Raise for a layer PLP attention does not serve: one whose sequence is sharded
+        across ranks."""
+        if sequence_parallel:
+            layer = self.module_name or f"layer {self.layer_idx}"
+            raise ValueError(
+                "PLP attention (algorithm='plp_attention') attends a whole sequence on one "
+                f"rank; {layer} is sharded by sequence parallelism (Ulysses, Attention2D or Ring)."
+            )
 
     def _create_attention_backends(
         self,
