@@ -181,7 +181,7 @@ def _cleanup_leftover_tagged_processes(run_tag: str | None) -> None:
             time.sleep(0.01)
 
 
-def _kill_process_tree(proc: subprocess.Popen[str], run_tag: str | None = None) -> None:
+def _kill_process_tree(proc: subprocess.Popen[bytes], run_tag: str | None = None) -> None:
     """Request stack dumps via SIGTERM, then SIGKILL the process group and descendants."""
     children = []
     try:

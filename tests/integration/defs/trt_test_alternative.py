@@ -550,18 +550,19 @@ def check_output(*popenargs, timeout=None, start_new_session=True, **kwargs):
                                     grace_period=0.5)
             raise RuntimeError("Process is terminating after timeout.")
         try:
-            stdout, stderr = process.communicate(None, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            cleanup_process_tree(process, start_new_session)
-            raise _timeout_with_output(process, exc) from None
-        except:
-            cleanup_process_tree(process, start_new_session)
-            raise
+            try:
+                stdout, stderr = process.communicate(None, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                cleanup_process_tree(process, start_new_session)
+                raise _timeout_with_output(process, exc) from None
+            except:
+                cleanup_process_tree(process, start_new_session)
+                raise
+            retcode = process.poll()
+            if start_new_session:
+                cleanup_process_tree(process, True, True)
         finally:
             _unregister_active_process(process)
-        retcode = process.poll()
-        if start_new_session:
-            cleanup_process_tree(process, True, True)
         if retcode:
             raise CalledProcessErrorWithOutput(retcode,
                                                process.args,

@@ -206,10 +206,10 @@ def _kv_replica(tp):
                 err = (out.float() - ref.float()).abs().amax(dim=-1)
                 scale = ref.float().abs().amax(dim=-1).clamp_min(1e-3)
                 checks.require((err / scale).amax().item() < 0.08, (name, lens, q_len, enable_pdl))
-    checks.require({"lane", "wide", "two"} <= plans, plans)
     torch.cuda.synchronize()
     MPI.COMM_WORLD.barrier()
     ex.close()
+    checks.require({"lane", "wide", "two"} <= plans, plans)
     checks.raise_if_failed()
 
 

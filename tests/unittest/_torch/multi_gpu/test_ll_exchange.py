@@ -326,13 +326,13 @@ def _fast_gumbel_sample(tp):
                 torch.equal(tokens.view(groups, -1)[-1], greedy.view(groups, -1)[-1]),
                 ("fast_gumbel_greedy", step),
             )
+    torch.cuda.synchronize()
+    MPI.COMM_WORLD.barrier()
+    ex.close()
     for group in range(groups - 1):
         probs = torch.softmax(dists[group].float() / group_temps[group], dim=-1)
         stat, crit = chi_square(counts[group].cpu(), probs.cpu())
         checks.require(stat < crit, (float(group_temps[group]), stat, crit))
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.barrier()
-    ex.close()
     checks.raise_if_failed()
 
 
@@ -481,12 +481,12 @@ def _sample_accept(tp):
                 check(ref, got, 0, ("split", split))
     finally:
         ll_exchange._fast_gumbel_split = real_split
-    checks.require(
-        triton_num_compiled(fused_accept._sample_accept_kernel) == compiled, "triton_num_compiled"
-    )
     torch.cuda.synchronize()
     MPI.COMM_WORLD.barrier()
     ex.close()
+    checks.require(
+        triton_num_compiled(fused_accept._sample_accept_kernel) == compiled, "triton_num_compiled"
+    )
     checks.raise_if_failed()
 
 

@@ -25,15 +25,17 @@ import json
 import os
 import platform
 import signal
+import subprocess
 import sys
 import threading
 import time
 import traceback
+import weakref
 import xml.etree.ElementTree as ET
 from argparse import Namespace
 from contextlib import nullcontext
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional, TextIO
+from typing import TYPE_CHECKING, BinaryIO, Optional, TextIO
 
 import pytest
 from pytest import Item
@@ -55,6 +57,246 @@ _TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
 _TIMEOUT_EVIDENCE_PLUGIN_NAME = "trtllm_pytest_timeout_evidence"
 _GIL_WATCHDOG_MAX_GRACE_S = 5.0
 _TIMEOUT_CLEANUP_WATCHDOG_S = 15.0
+
+_WATCHDOG_CHILD_SCRIPT = (
+    "import os, select, signal, sys, time\n"
+    "ppid = int(sys.argv[1])\n"
+    "sig = int(sys.argv[2])\n"
+    "deadline = None\n"
+    "buf = b''\n"
+    "while True:\n"
+    "    if os.getppid() != ppid:\n"
+    "        break\n"
+    "    wait_s = 1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic()))\n"
+    "    r, _, _ = select.select([0], [], [], wait_s)\n"
+    "    if r:\n"
+    "        data = os.read(0, 4096)\n"
+    "        if not data:\n"
+    "            break\n"
+    "        buf += data\n"
+    "        while b'\\n' in buf:\n"
+    "            line, buf = buf.split(b'\\n', 1)\n"
+    "            parts = line.split()\n"
+    "            if not parts:\n"
+    "                continue\n"
+    "            if parts[0] == b'A' and len(parts) == 2:\n"
+    "                deadline = time.monotonic() + float(parts[1])\n"
+    "            elif parts[0] == b'C':\n"
+    "                deadline = None\n"
+    "    elif deadline is not None and time.monotonic() >= deadline:\n"
+    "        if os.getppid() != ppid:\n"
+    "            break\n"
+    "        try:\n"
+    "            os.kill(ppid, sig)\n"
+    "        except OSError:\n"
+    "            break\n"
+    "        end = time.monotonic() + 1.0\n"
+    "        while time.monotonic() < end:\n"
+    "            if os.getppid() != ppid:\n"
+    "                break\n"
+    "            time.sleep(0.02)\n"
+    "        else:\n"
+    "            if os.getppid() == ppid:\n"
+    "                try:\n"
+    "                    os.kill(ppid, signal.SIGKILL)\n"
+    "                except OSError:\n"
+    "                    pass\n"
+    "        break\n")
+
+
+def _shutdown_watchdog_proc(proc_ref: list[Optional[subprocess.Popen]]) -> None:
+    proc = proc_ref[0]
+    proc_ref[0] = None
+    if proc is None:
+        return
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    except OSError:
+        pass
+
+
+class _ProcessWatchdog:
+    """Fatal GIL-independent watchdog isolated from faulthandler's global timer."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc_ref: list[Optional[subprocess.Popen]] = [None]
+        self._mode: Optional[str] = None
+        self._sig_registered = False
+        self._fallback_target: object = 2
+        self._finalizer = weakref.finalize(self, _shutdown_watchdog_proc,
+                                           self._proc_ref)
+        _ACTIVE_WATCHDOGS.add(self)
+
+    def _reset_after_fork(self) -> None:
+        proc = self._proc_ref[0]
+        self._proc_ref[0] = None
+        self._mode = None
+        self._sig_registered = False
+        self._lock = threading.Lock()
+        if proc is not None and proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def _ensure_process_locked(self) -> Optional[subprocess.Popen]:
+        proc = self._proc_ref[0]
+        if proc is not None and proc.poll() is None and proc.stdin is not None:
+            return proc
+        if proc is not None:
+            _shutdown_watchdog_proc(self._proc_ref)
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    _WATCHDOG_CHILD_SCRIPT,
+                    str(os.getpid()),
+                    str(int(signal.SIGUSR2)),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                close_fds=True,
+            )
+        except OSError:
+            return None
+        self._proc_ref[0] = proc
+        return proc
+
+    def _write_command_locked(self, command: bytes) -> bool:
+        proc = self._ensure_process_locked()
+        if proc is None or proc.stdin is None:
+            return False
+        try:
+            os.write(proc.stdin.fileno(), command)
+            return True
+        except (OSError, ValueError):
+            _shutdown_watchdog_proc(self._proc_ref)
+            return False
+
+    def _unregister_signal(self) -> None:
+        if not self._sig_registered:
+            return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            faulthandler.unregister(signal.SIGUSR2)
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            pass
+        self._sig_registered = False
+
+    def _arm_faulthandler_fallback_locked(self, delay: float,
+                                          dump_target: object) -> bool:
+        try:
+            faulthandler.dump_traceback_later(
+                delay,
+                repeat=False,
+                file=dump_target,
+                exit=True,
+            )
+            self._mode = "faulthandler"
+            return True
+        except (OSError, OverflowError, RuntimeError, ValueError):
+            return False
+
+    def arm(self, delay: float, dump_target: object) -> bool:
+        if delay <= 0:
+            return False
+        with self._lock:
+            self._fallback_target = dump_target
+            if (hasattr(signal, "SIGUSR2")
+                    and threading.current_thread() is threading.main_thread()):
+                can_register = (self._sig_registered or signal.getsignal(
+                    signal.SIGUSR2) == signal.SIG_DFL)
+                if can_register:
+                    try:
+                        faulthandler.register(signal.SIGUSR2,
+                                              file=dump_target,
+                                              all_threads=True,
+                                              chain=True)
+                        self._sig_registered = True
+                    except (OSError, RuntimeError, ValueError):
+                        can_register = False
+                if can_register and self._write_command_locked(
+                        f"A {delay:.6f}\n".encode("ascii")):
+                    self._mode = "process"
+                    return True
+                self._unregister_signal()
+            return self._arm_faulthandler_fallback_locked(delay, dump_target)
+
+    def extend(self, delay: float) -> bool:
+        if delay <= 0:
+            return False
+        with self._lock:
+            if self._mode == "process":
+                if self._write_command_locked(
+                        f"A {delay:.6f}\n".encode("ascii")):
+                    return True
+                self._mode = None
+            return self._arm_faulthandler_fallback_locked(
+                delay, self._fallback_target)
+
+    def cancel(self) -> None:
+        with self._lock:
+            mode = self._mode
+            if mode == "process":
+                proc = self._proc_ref[0]
+                if (proc is not None and proc.poll() is None
+                        and proc.stdin is not None):
+                    try:
+                        os.write(proc.stdin.fileno(), b"C\n")
+                    except (OSError, ValueError):
+                        _shutdown_watchdog_proc(self._proc_ref)
+                self._mode = None
+            elif mode == "faulthandler":
+                self._mode = None
+                try:
+                    faulthandler.cancel_dump_traceback_later()
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            self._unregister_signal()
+
+    def close(self) -> None:
+        with self._lock:
+            mode = self._mode
+            self._mode = None
+            if mode == "faulthandler":
+                try:
+                    faulthandler.cancel_dump_traceback_later()
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            self._unregister_signal()
+            _shutdown_watchdog_proc(self._proc_ref)
+
+
+_ACTIVE_WATCHDOGS: "weakref.WeakSet[_ProcessWatchdog]" = weakref.WeakSet()
+
+
+def _reset_watchdogs_after_fork() -> None:
+    for watchdog in list(_ACTIVE_WATCHDOGS):
+        watchdog._reset_after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_watchdogs_after_fork)
 
 
 def _gil_watchdog_grace(timeout: float) -> float:
@@ -158,6 +400,37 @@ class _PytestTimeoutEvidencePlugin:
         self._attempts = {}
         self._worker_hang_file: Optional[TextIO] = None
         self._worker_hang_signals: list[int] = []
+        self._fallback_stderr_file: Optional[BinaryIO] = None
+        self._c_watchdog = _ProcessWatchdog()
+
+    def _ensure_fallback_stderr_file(self, config) -> Optional[BinaryIO]:
+        """Duplicate the uncaptured stderr descriptor for native watchdog dumps."""
+        if (self._fallback_stderr_file is not None
+                and not self._fallback_stderr_file.closed):
+            return self._fallback_stderr_file
+        capman = config.pluginmanager.getplugin("capturemanager")
+        capture_disabled = (capman.global_and_fixture_disabled()
+                            if capman else nullcontext())
+        try:
+            with capture_disabled:
+                source_fd = None
+                for stream in (sys.__stderr__, sys.stderr):
+                    if _stream_has_fileno(stream):
+                        source_fd = stream.fileno()
+                        break
+                if source_fd is None:
+                    source_fd = 2
+                dup_fd = os.dup(source_fd)
+                try:
+                    self._fallback_stderr_file = os.fdopen(dup_fd,
+                                                           "wb",
+                                                           buffering=0)
+                except OSError:
+                    os.close(dup_fd)
+                    raise
+        except (OSError, TypeError, ValueError):
+            self._fallback_stderr_file = None
+        return self._fallback_stderr_file
 
     def _ensure_worker_hang_file(self, config) -> Optional[TextIO]:
         if self._worker_hang_file is not None and not self._worker_hang_file.closed:
@@ -192,6 +465,9 @@ class _PytestTimeoutEvidencePlugin:
         worker_file = self._ensure_worker_hang_file(config)
         if _stream_has_fileno(worker_file):
             return worker_file
+        fallback_stderr = self._ensure_fallback_stderr_file(config)
+        if _stream_has_fileno(fallback_stderr):
+            return fallback_stderr
         for stream in (sys.__stderr__, sys.stderr):
             if _stream_has_fileno(stream):
                 return stream
@@ -201,6 +477,7 @@ class _PytestTimeoutEvidencePlugin:
         self._ensure_worker_hang_file(config)
 
     def pytest_unconfigure(self, config) -> None:
+        self._c_watchdog.close()
         for signum in self._worker_hang_signals:
             try:
                 faulthandler.unregister(signum)
@@ -213,6 +490,12 @@ class _PytestTimeoutEvidencePlugin:
             except OSError:
                 pass
             self._worker_hang_file = None
+        if self._fallback_stderr_file is not None:
+            try:
+                self._fallback_stderr_file.close()
+            except OSError:
+                pass
+            self._fallback_stderr_file = None
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item: "Item") -> None:
@@ -270,33 +553,16 @@ class _PytestTimeoutEvidencePlugin:
             c_watchdog_armed = False
             expiring = threading.Event()
 
-            def arm_c_watchdog(delay: float) -> bool:
-                if delay <= 0:
-                    return False
-                try:
-                    faulthandler.dump_traceback_later(
-                        delay,
-                        repeat=False,
-                        file=dump_target,
-                        exit=True,
-                    )
-                    return True
-                except (OSError, OverflowError, RuntimeError, ValueError):
-                    return False
-
             def expire():
                 if timeout_is_suppressed():
                     if c_watchdog_armed:
-                        try:
-                            faulthandler.cancel_dump_traceback_later()
-                        except (OSError, RuntimeError, ValueError):
-                            pass
+                        self._c_watchdog.cancel()
                     return
                 expiring.set()
                 if c_watchdog_armed:
-                    # The timer thread holds the GIL, so extend the C watchdog
-                    # while bounded subprocess cleanup completes.
-                    arm_c_watchdog(_TIMEOUT_CLEANUP_WATCHDOG_S)
+                    # The timer thread holds the GIL, so extend the native
+                    # watchdog while bounded subprocess cleanup completes.
+                    self._c_watchdog.extend(_TIMEOUT_CLEANUP_WATCHDOG_S)
                 _emit_timeout_event(_TIMEOUT_EVIDENCE_MARKER, item,
                                     self._attempts.get(item.nodeid, 1),
                                     settings.timeout)
@@ -310,16 +576,15 @@ class _PytestTimeoutEvidencePlugin:
                 timer.cancel()
                 timer.join()
                 if c_watchdog_armed and not expiring.is_set():
-                    try:
-                        faulthandler.cancel_dump_traceback_later()
-                    except (OSError, RuntimeError, ValueError):
-                        pass
+                    self._c_watchdog.cancel()
 
             item.cancel_timeout = cancel
             if (settings.timeout and settings.timeout > 0
                     and not timeout_is_suppressed()):
-                c_watchdog_armed = arm_c_watchdog(
-                    settings.timeout + _gil_watchdog_grace(settings.timeout))
+                c_watchdog_armed = self._c_watchdog.arm(
+                    settings.timeout + _gil_watchdog_grace(settings.timeout),
+                    dump_target,
+                )
             timer.start()
         return True
 

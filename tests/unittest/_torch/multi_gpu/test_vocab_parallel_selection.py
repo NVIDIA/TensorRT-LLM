@@ -602,6 +602,9 @@ def _worker_temperature_check(rank, tp, mnnvl):
             counts[group] += torch.bincount(
                 temperature_out.view(groups, -1)[group].long(), minlength=vocab
             )
+    torch.cuda.synchronize()
+    MPI.COMM_WORLD.barrier()
+    key_exchange.close()
     checks.require(
         torch.equal(temperature_out[~sampled_rows], greedy_tokens[~sampled_rows]),
         "replay_greedy_rows",
@@ -611,9 +614,6 @@ def _worker_temperature_check(rank, tp, mnnvl):
         probs = torch.softmax(gathered[row].double() / group_temps[group].double(), dim=-1)
         stat, crit = chi_square(counts[group].cpu(), probs.cpu())
         checks.require(stat < crit, (float(group_temps[group]), stat, crit))
-    torch.cuda.synchronize()
-    MPI.COMM_WORLD.barrier()
-    key_exchange.close()
     checks.raise_if_failed()
 
 
