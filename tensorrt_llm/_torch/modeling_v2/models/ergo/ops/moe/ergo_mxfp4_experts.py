@@ -49,6 +49,9 @@ if TYPE_CHECKING:
 # Warps per program. One program holds one output row of the model's width.
 _COMBINE_WARPS = 16
 
+# Each verification block contributes nine tokens from each of the 16 DP ranks.
+_DEP16_BLOCK_ROWS = 16 * 9
+
 #: FlashInfer's epilogue tile for the trtllm-gen MoE weight layout.
 EPILOGUE_TILE_M = 128
 
@@ -104,6 +107,15 @@ def _prefill_tile(rows: int, top_k: int, num_experts: int) -> int:
     return 128
 
 
+def _dep16_tile(rows: int) -> int:
+    """Select the FlashInfer token tile from the gathered row count."""
+    if rows <= 3 * _DEP16_BLOCK_ROWS:
+        return 32
+    if rows <= 6 * _DEP16_BLOCK_ROWS:
+        return 64
+    return 128
+
+
 def routed_rows(
     x_q: torch.Tensor,
     x_sf: torch.Tensor,
@@ -121,7 +133,7 @@ def routed_rows(
     local_expert_offset: int,
     local_num_experts: int,
     enable_pdl: bool,
-    prefill: bool = False,
+    token_tile: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The MoE kernel without its finalize: `(rows, expanded_to_permuted)`.
 
@@ -132,7 +144,7 @@ def routed_rows(
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
     from flashinfer.tllm_enums import ActivationType, SfLayout
 
-    if prefill and x_q.shape[0] >= 256:
+    if token_tile is not None:
         from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
         from flashinfer.fused_moe.shared.inputs import (
             alloc_trtllm_moe_output,
@@ -143,7 +155,6 @@ def routed_rows(
 
         # The native launch accepts a per-call token tile. Keep its default GEMM configuration.
         tokens, hidden = x_q.shape
-        tile = _prefill_tile(tokens, top_k, num_experts)
         output = alloc_trtllm_moe_output(tokens, hidden, False, x_q.device)
         result = get_trtllm_moe_sm100_module().moe_op.trtllm_fp4_block_scale_moe(
             RoutingInputMode.UnpackedPrecomputed,
@@ -181,7 +192,7 @@ def routed_rows(
             enable_pdl,
             int(ActivationType.Relu2),
             output,
-            [tile, -1],
+            [token_tile, -1],
             True,  # normalize top-k probabilities (unused for precomputed routes)
             None,  # routing replay
             [],
@@ -509,6 +520,7 @@ class ErgoMxfp4Experts(OpWrapper):
         enable_pdl: bool,
         *,
         decode_plan: DecodeExpertPlan | None = None,
+        dep16_verify: bool = False,
         append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         import flashinfer
@@ -531,6 +543,11 @@ class ErgoMxfp4Experts(OpWrapper):
                 local_expert_offset,
             )
         else:
+            token_tile = None
+            if dep16_verify:
+                token_tile = _dep16_tile(num_tokens)
+            elif decode_plan is not None and decode_plan.prefill and num_tokens >= 256:
+                token_tile = _prefill_tile(num_tokens, top_k, num_experts)
             rows, expanded_to_permuted = routed_rows(
                 data,
                 scales,
@@ -547,7 +564,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 local_expert_offset=local_expert_offset,
                 local_num_experts=local_num_experts,
                 enable_pdl=enable_pdl,
-                prefill=decode_plan is not None and decode_plan.prefill,
+                token_tile=token_tile,
             )
         # The shared rows are first read when the combine appends them.
         if append_stream is not None:
@@ -590,6 +607,7 @@ class ErgoMxfp4Experts(OpWrapper):
         enable_pdl: bool,
         *,
         decode_plan: DecodeExpertPlan | None = None,
+        dep16_verify: bool = False,
         append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         """fp32 products of the dequantized weights on the MXFP8-rounded input, rounded to
@@ -647,6 +665,7 @@ class ErgoMxfp4Experts(OpWrapper):
         enable_pdl: bool,
         *,
         decode_plan: DecodeExpertPlan | None = None,
+        dep16_verify: bool = False,
         append_stream: torch.cuda.Stream | None = None,
     ) -> None:
         if isinstance(x, tuple):
@@ -662,6 +681,10 @@ class ErgoMxfp4Experts(OpWrapper):
             assert x.dtype == torch.bfloat16, "unquantized expert input must be bf16"
         assert x.ndim == 2
         tokens, hidden = x.shape
+        if dep16_verify:
+            assert decode_plan is not None and not decode_plan.prefill
+            assert local_num_experts == 16 and num_experts == 256 and append is None
+            assert tokens in range(_DEP16_BLOCK_ROWS, 12 * _DEP16_BLOCK_ROWS + 1, _DEP16_BLOCK_ROWS)
         if append_stream is not None:
             assert append is not None and append.device == append_stream.device == x.device
         if decode_plan is not None:

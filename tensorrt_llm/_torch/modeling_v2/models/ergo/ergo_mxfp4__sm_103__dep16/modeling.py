@@ -4,12 +4,18 @@
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
 from typing import TYPE_CHECKING
+
+import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
 
 from ..core import (
+    ErgoDecoder,
     ErgoModel,
+    LayerWeights,
     PagedModel,
     PlainDecodeTarget,
     PlainPrefillTarget,
@@ -18,9 +24,11 @@ from ..core import (
 )
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
+from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 
 if TYPE_CHECKING:
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
+    from ..paged_attention import PagedGlobalAttention
 
 
 class DecodeTarget(StagedDecodeTarget):
@@ -28,6 +36,33 @@ class DecodeTarget(StagedDecodeTarget):
 
     overlap = True
     _verify_rows = range(QUERY_ROWS, 12 * QUERY_ROWS + 1, QUERY_ROWS)
+
+    def __init__(
+        self,
+        core: ErgoDecoder,
+        layers: list[LayerWeights],
+        tp_sum: Callable,
+        *,
+        pages: PagedGlobalAttention | None = None,
+    ) -> None:
+        super().__init__(core, layers, tp_sum, pages=pages)
+        d = core.dims
+        if (
+            self._shared_stream is not None
+            and self._enable_pdl
+            and core.attention_dp
+            and d.dtype == torch.bfloat16
+            and (d.hidden, d.inter, d.top_k, d.local_experts, d.num_experts)
+            == (8192, 4096, 8, 16, 256)
+        ):
+            from ..kernels.routed_experts import DecodeExpertPlan
+
+            plan = DecodeExpertPlan.build(
+                core.w["final_norm"].device, d.local_experts, enable_pdl=self._enable_pdl
+            )
+            self._dp_verify_experts = functools.partial(
+                ergo_mxfp4_experts, decode_plan=plan, dep16_verify=True
+            )
 
     def _overlap_shared(
         self,
