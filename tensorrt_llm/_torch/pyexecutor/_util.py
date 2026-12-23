@@ -32,9 +32,8 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, normalize_disagg_role,
-                                 prefer_pinned, str_dtype_to_binding,
-                                 torch_dtype_to_str)
+                                 is_sm_100f, prefer_pinned,
+                                 str_dtype_to_binding, torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -93,8 +92,9 @@ from ..speculative.spec_sampler_base import (
     SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
-from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
-                           extract_mamba_kv_cache_params,
+from .config_utils import MambaKVCacheParams, _is_sliding_attention_layer
+from .config_utils import disagg_role as _disagg_role
+from .config_utils import (extract_mamba_kv_cache_params,
                            get_layer_attention_window, is_decode_only,
                            is_kimi_linear, is_mla, resolve_vocab_size,
                            uses_vswa_kv_cache_layout)
@@ -6146,16 +6146,6 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
         "shortfall means one of them was re-derived from max_batch_size.")
 
 
-def _disagg_role(llm_args: Optional[TorchLlmArgs],
-                 *,
-                 default: Optional[str] = "generation") -> Optional[str]:
-    overrides = llm_args.env_overrides if llm_args is not None else None
-    role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
-    if role is None:
-        role = os.environ.get("TRTLLM_DISAGG_ROLE")
-    return normalize_disagg_role(role) or default
-
-
 def create_py_executor_resources(
     *,
     dist,
@@ -6439,7 +6429,7 @@ def create_py_executor_resources(
                         and scheduler_config.gen_handoff_seat)
     if gen_handoff_seat and not (
             isinstance(kv_cache_manager, KVCacheManagerV2) and is_disagg
-            and _disagg_role(llm_args, default=None) == "generation"
+            and config_utils.configured_disagg_role(llm_args) == "generation"
             and not mapping.has_pp() and not mapping.enable_attention_dp):
         logger.warning(
             "scheduler_config.gen_handoff_seat is ignored: it needs a "
@@ -6490,6 +6480,14 @@ def create_py_executor_resources(
         logger.warning(
             "scheduler_config.context_chunk_cap applies only to the KV cache "
             "manager V2 scheduler; it is ignored.")
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
+            and scheduler_config is not None
+            and (scheduler_config.context_demote_uncached_tokens is not None
+                 or scheduler_config.context_demote_max_iters is not None)):
+        logger.warning(
+            "scheduler_config.context_demote_uncached_tokens and "
+            "scheduler_config.context_demote_max_iters require the KV cache manager V2 scheduler."
+        )
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
         draft_kv_cache_manager = resources.get(
@@ -6523,6 +6521,12 @@ def create_py_executor_resources(
             # A disaggregated generation worker must not replay context locally.
             enable_recompute_pause=not is_disagg,
             context_scheduling_policy=context_scheduling_policy,
+            context_demote_uncached_tokens=(
+                scheduler_config.context_demote_uncached_tokens
+                if scheduler_config is not None else None),
+            context_demote_max_iters=(scheduler_config.context_demote_max_iters
+                                      if scheduler_config is not None else
+                                      None),
             context_starvation_iterations=scheduler_config.
             context_starvation_iterations
             if scheduler_config is not None else None,

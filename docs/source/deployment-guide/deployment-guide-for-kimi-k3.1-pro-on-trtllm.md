@@ -381,7 +381,7 @@ Disaggregated serving runs separate context (prefill) and generation (decode) se
   export UCX_CUDA_IPC_ENABLE_MNNVL=y  # KV transfer over NVLink across trays
   export TRTLLM_KV_TRANSFER_NUM_THREADS=8
   # Context servers only:
-  export TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=100  # short cached turns go ahead of long uncached prefills
+  export TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=100  # prioritize short turns before prefill starts when preemption is unavailable
   export TLLM_MULTIMODAL_DISAGGREGATED=1                                             # text-only context server
   # Generation servers only: the DSA indexer's logits workspace, which the KV cache budget reserves.
   export TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912

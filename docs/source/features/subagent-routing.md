@@ -65,21 +65,57 @@ keeps such a turn queued, in arrival order, until its rank has a slot; requests
 behind it are still admitted. `kv_cache_routing_strict_affinity_max_wait_iters`
 bounds that wait in scheduler iterations (0, the default, waits without limit).
 
-With KV cache manager V2 and chunked prefill, the router can also keep long
-uncached prefills from holding the token budget while short turns wait. It
-estimates each turn's uncached prefill: the tokens added since the
-conversation's previous prompt, or the whole prompt for a first turn. The
-environment variable `TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` schedules a request
-estimated above that many tokens after the other context requests of each
-iteration, and `TLLM_V2_CTX_DEMOTE_MAX_ITERS` bounds how many consecutive
-iterations a request is demoted before it keeps its arrival order (0, the
-default, means no limit). This bounds reordering, not admission under KV pressure.
-An older request may still wait for partially computed prompts to finish. While
-it waits for space, younger first chunks in the same locality domain cannot
-keep replacing those prompts. Both settings default to off. On a disaggregated context server
-without attention DP, a request without the router's estimate is measured by the
-scheduler's prefix-reuse probe once while it waits and demoted when more than
-the threshold is uncached. `scheduler_config.context_demote_no_walk: true` skips
+### Weight cached prompt tokens and demote long prefills
+
+The following example enables two independent policies. Both are off by default.
+
+```yaml
+enable_attention_dp: true
+enable_chunked_prefill: true
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+attention_dp_config:
+  kv_cache_routing_conversation_affinity: true
+  kv_cache_routing_new_conv_placement: least_prefill
+  kv_cache_routing_cached_token_weight: 0.01
+  kv_cache_routing_cached_token_threshold: 24576
+scheduler_config:
+  context_demote_uncached_tokens: 24576
+  context_demote_max_iters: 24
+```
+
+**Rank placement.** The generic conversation router can account for cached
+or already processed tokens when choosing a rank with `least_prefill`.
+For each prompt whose **total** length exceeds
+`kv_cache_routing_cached_token_threshold` (default 0), it adds
+`floor(weight * max(0, prompt_length - pending_prefill))` to the pending work.
+For example, 32,768 cached tokens and eight pending tokens count as 335 at
+weight 0.01. The scheduler still sees eight uncached tokens. This does not
+move pinned conversations. The weight ranges from 0 (disabled) to 1.
+Model-specific routers such as Kimi K3.1 ignore these placement settings
+for cached tokens.
+
+**Context order.** With chunked prefill and KV cache manager V2, the
+scheduler demotes requests whose **estimated uncached** tokens exceed
+`context_demote_uncached_tokens`. After `context_demote_max_iters` consecutive
+demotions, the request regains its arrival order. Zero disables demotion for
+the threshold and removes the limit for the iteration count. Omit either
+field or set it to `null` to use the corresponding environment variable,
+`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` or `TLLM_V2_CTX_DEMOTE_MAX_ITERS`.
+Both variables default to zero.
+
+Estimates come from attention DP with conversation affinity or active
+work-aware routing. Disaggregated context workers without attention DP
+can probe the local prefix cache. Aggregated TP-only workers and the default
+and KV-cache-aware ADP routers do not supply these estimates.
+Requests without estimates are not demoted, but can wait behind an earlier
+prefill that has started. Without preemption or a completion reservation,
+started prefills take priority over new ones so they can finish and release
+their cache pages.
+
+### Reuse probes and background prefetch
+
+On disaggregated context workers, `scheduler_config.context_demote_no_walk: true` skips
 that probe for a request whose conversation's earlier prompt, as the scheduler
 recorded it, already proves it short. The scheduler verifies the remaining work
 when it prepares the request. This optimization requires FCFS order, independent

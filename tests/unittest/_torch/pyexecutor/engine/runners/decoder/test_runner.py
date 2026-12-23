@@ -1474,3 +1474,71 @@ def test_full_context_rows_reach_their_own_requests() -> None:
     for requests, expected in (([plain], False), ([plain, guided], True)):
         batch = SimpleNamespace(context_requests=requests, all_requests=lambda r=requests: r)
         assert decoder_runner_module._needs_sampling_row_copy(batch) is expected
+
+
+@pytest.mark.cpu_only
+def test_release_graphs_clears_retired_primts_arenas_after_cuda_sync(monkeypatch) -> None:
+    """DecoderRunner.release_graphs delegates to attn_metadata.release_graph_arenas,
+    and clear_retired_main_arenas synchronizes each retired CUDA device before dropping arenas."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_bank import (
+        _CAPTURED_RECORDS_CACHE_KEY,
+        _RETIRED_RECORDS_CACHE_KEY,
+        clear_retired_main_arenas,
+    )
+
+    events: list[tuple] = []
+    dev0 = torch.device("cuda", 0)
+    arenas: dict = {
+        (_RETIRED_RECORDS_CACHE_KEY, dev0): [torch.empty(1)],
+        (_CAPTURED_RECORDS_CACHE_KEY, dev0): True,
+    }
+
+    def _fake_sync(device=None) -> None:
+        # Arenas must still be present while CUDA sync runs.
+        assert (_RETIRED_RECORDS_CACHE_KEY, dev0) in arenas
+        events.append(("sync", device))
+
+    monkeypatch.setattr(torch.cuda, "synchronize", _fake_sync)
+
+    class _FakeAttnMetadata:
+        def release_graph_arenas(self) -> None:
+            events.append(("release_graph_arenas",))
+            clear_retired_main_arenas(arenas)
+
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
+
+    runner = object.__new__(DecoderRunner)
+    runner._host_uploader = None
+    runner._h2d_cache = None
+    graphs = object.__new__(DecoderCudaGraphs)
+    graphs.cuda_graph_runner = SimpleNamespace(
+        clear=lambda *, release_nccl_window_owners=True: events.append(
+            ("graphs.clear", release_nccl_window_owners)
+        )
+    )
+    graphs.breakable_cuda_graph_runner = None
+    graphs._metadata = SimpleNamespace(attn_metadata=_FakeAttnMetadata())
+    runner._graphs = graphs
+    runner._metadata = graphs._metadata
+
+    runner.release_graphs(release_nccl_window_owners=False)
+
+    assert events == [
+        ("graphs.clear", False),
+        ("release_graph_arenas",),
+        ("sync", dev0),
+    ]
+    assert (_RETIRED_RECORDS_CACHE_KEY, dev0) not in arenas
+    assert arenas[(_CAPTURED_RECORDS_CACHE_KEY, dev0)] is False
+
+    # No-op when nothing was retired: must not synchronize CUDA.
+    events.clear()
+    clear_retired_main_arenas(arenas)
+    assert events == []
+
+    # Single-pass discard path also releases retired arenas after clearing graphs.
+    arenas[(_RETIRED_RECORDS_CACHE_KEY, dev0)] = [torch.empty(1)]
+    arenas[(_CAPTURED_RECORDS_CACHE_KEY, dev0)] = True
+    graphs._release_metadata_graph_arenas()
+    assert events == [("release_graph_arenas",), ("sync", dev0)]
+    assert (_RETIRED_RECORDS_CACHE_KEY, dev0) not in arenas

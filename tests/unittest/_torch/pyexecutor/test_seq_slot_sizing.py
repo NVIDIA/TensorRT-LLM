@@ -1224,9 +1224,10 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
         (False, "context", {"world_size": 2, "cp_size": 2}, False, False),
     ],
 )
+@pytest.mark.parametrize("threshold, limit", [(None, None), (0, 0), (24_576, 24)])
 def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
-    monkeypatch, is_disagg, role, parallelism, expected_probe, expected_no_walk
-):
+    monkeypatch, is_disagg, role, parallelism, expected_probe, expected_no_walk, threshold, limit
+) -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, ContextChunkCapConfig
@@ -1268,7 +1269,11 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
         context_chunk_cap=cap,
         context_demote_no_walk=True,
+        context_demote_uncached_tokens=threshold,
+        context_demote_max_iters=limit,
     )
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "4096")
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "3")
     mapping = Mapping(**parallelism)
     llm_args = SimpleNamespace(
         extra_resource_managers={},
@@ -1289,6 +1294,8 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         cache_transceiver_config=CacheTransceiverConfig(backend="NIXL") if is_disagg else None,
     )
     assert captured["context_chunk_cap"] == cap
+    assert captured["context_demote_uncached_tokens"] == threshold
+    assert captured["context_demote_max_iters"] == limit
     assert captured["context_demotion_probe"] is expected_probe
     assert captured["context_demote_no_walk"] is expected_no_walk
     assert captured["native_generation_admission"] is native_admission

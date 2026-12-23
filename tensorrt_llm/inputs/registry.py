@@ -1520,9 +1520,13 @@ def create_input_processor(
             config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
-                kwargs["vision_gpu_normalize"] = kwargs[
-                    "vision_gpu_normalize"] and getattr(
-                        model_cls, "supports_vision_gpu_normalize", False)
+                supports_gpu_norm = (getattr(
+                    model_cls, "supports_vision_gpu_normalize",
+                    False) if model_cls is not None else getattr(
+                        input_processor_cls, "supports_vision_gpu_normalize",
+                        False))
+                kwargs["vision_gpu_normalize"] = (kwargs["vision_gpu_normalize"]
+                                                  and supports_gpu_norm)
             if getattr(input_processor_cls, "supports_tokenization_cache",
                        False):
                 kwargs["enable_tokenization_cache"] = enable_tokenization_cache

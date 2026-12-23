@@ -62,6 +62,8 @@ from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
 from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
+from .packed_postproc import (PackedPostprocBucket, PackedPostprocDelivery,
+                              StreamingClients, is_wire_id, postproc_lane)
 from .request import GenerationRequest, LoRARequest, PostprocParams
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
@@ -149,6 +151,7 @@ class BaseWorker(GenerationExecutor):
     # with the built engine's verdict (None when it takes them).
     _speculative_prompt_embeds_reason: Optional[
         str] = "the engine is not set up"
+    _streaming_clients: Optional[StreamingClients] = None
 
     class WorkerExit(GeneratorExit):
         pass
@@ -2008,6 +2011,9 @@ class BaseWorker(GenerationExecutor):
         """Retire the result and return it, or None if another path already retired it."""
         lock = getattr(self, "_results_lock", None) or nullcontext()
         with lock:
+            clients = getattr(self, "_streaming_clients", None)
+            if clients is not None and is_wire_id(client_id):
+                clients.discard(client_id)
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
             if origins := getattr(self, "_wire_request_origins", None):
@@ -2068,6 +2074,7 @@ class AwaitResponseHelper:
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
         self.worker = worker
+        self.io_gate: Optional[Callable[[], None]] = None
         self.handler_kind: AwaitResponseHelper.HandlerKind = AwaitResponseHelper.HandlerKind.unknown
         self.enable_postprocprocess_parallel = self.worker.enable_postprocess_parallel
         # The error responses when submit request failed will be put here
@@ -2155,6 +2162,8 @@ class AwaitResponseHelper:
             # _await_any_response) is also a clear signal to broadcast
             # and stop the thread.
             return self._broadcast_event_loop_error(e)
+        if responses and (wait_for_io := self.io_gate) is not None:
+            wait_for_io()
         self.process_and_handle_responses(responses)
 
         # Even when await_responses returned normally (e.g. via
@@ -2300,6 +2309,23 @@ class AwaitResponseHelper:
         if async_queues:
             _SyncQueue.notify_many(event_loop, async_queues)
 
+    def _forward_packed_updates(self, responses: Iterable,
+                                batches: list[list[PostprocWorker.Input
+                                                   | PackedPostprocDelivery]],
+                                clients: StreamingClients) -> Iterable:
+        """Keep fallback records in place relative to each lane's packed updates."""
+        for response in responses:
+            if not isinstance(response, PackedPostprocBucket):
+                yield response
+            elif (not self.worker._has_background_error()
+                  and not self.worker._refused_client_ids
+                  and not getattr(self.worker.postproc_queues[0], "relay", None)
+                  and clients.accepts(response.metadata, response.lane,
+                                      len(batches))):
+                batches[response.lane].append(response.delivery)
+            else:
+                yield from response.delivery.responses()
+
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
         prepared_fallback: list[object] = []
@@ -2338,8 +2364,13 @@ class AwaitResponseHelper:
                           postproc_batches=postproc_batches,
                           rsp_batch=rsp_batch)
         else:
-            for response in responses:
-
+            records = responses
+            if postproc_batches and (clients := getattr(
+                    self.worker, "_streaming_clients", None)) is not None:
+                records = self._forward_packed_updates(responses,
+                                                       postproc_batches,
+                                                       clients)
+            for response in records:
                 if isinstance(response, PackedResponses):
                     packed.append(response)
                     continue
@@ -2578,6 +2609,17 @@ def _send_rsp_to_postproc(
     else:
         sampling_params, postproc_params, disaggregated_params = (
             _get_params_for_first_rsp(worker, response.client_id))
+        # A streaming request can finish in its first response. _get_logprobs
+        # already cleared that result's temporary logprob parameters.
+        if (sampling_params is not None and
+            (clients := getattr(worker, "_streaming_clients", None)) is not None
+                and type(response) is LlmResponse
+                and response.result is not None and not response.result.is_final
+                and response.client_id is not None and result._streaming
+                and result._logprob_params is None
+                and not sampling_params.return_perf_metrics
+                and is_wire_id(response.client_id)):
+            clients.add(response.client_id)
         inp = PostprocWorker.Input(
             response,
             # sampling_params is necessary for creating fake GenerationResult
@@ -2605,11 +2647,11 @@ def _send_rsp_to_postproc(
                 pid = relay.pick_lane(response.client_id)
                 result._postproc_lane = pid
             else:
-                pid = response.client_id % n_workers
+                pid = postproc_lane(response.client_id, n_workers)
         else:
             pid = relay.pick_lane(response.client_id)
     else:
-        pid = response.client_id % n_workers
+        pid = postproc_lane(response.client_id, n_workers)
 
     if postproc_batches is None:
         worker.postproc_queues[pid].put(inp)
