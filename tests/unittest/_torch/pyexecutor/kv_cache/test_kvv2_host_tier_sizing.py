@@ -405,3 +405,93 @@ class TestDiskWriteBehindHostBudget:
                 gpu_quota=2 * GiB,
                 shares_device_memory=True,
             )
+
+    def test_host_budget_snapshot_and_multi_rank_heterogeneous_coordination(self, monkeypatch):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        # Production snapshot API is preferred over testing stats and excludes transient bytes.
+        monkeypatch.setattr(
+            kv2._introspection,
+            "disk_write_behind_host_budget_snapshot",
+            lambda: {
+                "process_capacity_bytes": 4 * GiB,
+                "active_positive_instances": 1,
+                "resident_bytes": 1 * GiB,
+            },
+            raising=False,
+        )
+        assert kv2._disk_write_behind_snapshot() == (4 * GiB, 1, 1 * GiB)
+        assert kv2._uncommitted_disk_write_behind_bytes() == 3 * GiB
+
+        # Multi-rank same-host asymmetric demands + positive/zero heterogeneous write-behind
+        # must all participate symmetrically in the collective and sum exact per-rank demands.
+        tls = threading.local()
+
+        def _run_case(ranks, free_by_host, should_reject, *, donor=0):
+            n = len(ranks)
+            vals = [None] * n
+            barrier = threading.Barrier(n, timeout=2.0)
+
+            def _worker(i):
+                host, host_gib, wb_gib = ranks[i]
+                tls.host = host
+                tls.free = free_by_host[host] * GiB
+                tls.local = sum(1 for r in ranks if r[0] == host)
+                tls.cap = wb_gib * GiB
+
+                def _comm(val):
+                    vals[i] = val
+                    barrier.wait()
+                    snap = list(vals)
+                    barrier.wait()
+                    return snap
+
+                tls.allgather = _comm
+                tls.allreduce = lambda v, op=None: max(_comm(v))
+                try:
+                    kv2._check_disk_write_behind_host_budget(
+                        wb_gib * GiB,
+                        host_gib * GiB,
+                        0,
+                        SimpleNamespace(rank=i, world_size=n),
+                        unstarted_donor_bytes=donor * GiB,
+                    )
+                    return "accepted"
+                except (ValueError, RuntimeError):
+                    return "rejected"
+
+            with ThreadPoolExecutor(max_workers=n) as ex:
+                actual = list(ex.map(_worker, range(n)))
+            assert actual == [("rejected" if should_reject else "accepted")] * n
+
+        monkeypatch.setattr(kv2, "_local_host_identity", lambda: tls.host)
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=tls.local, mem_available=float(tls.free), memlock_limit=float("inf")
+            ),
+        )
+        monkeypatch.setattr(
+            kv2,
+            "_disk_write_behind_snapshot",
+            lambda: (tls.cap, int(tls.cap > 0), 0),
+        )
+        monkeypatch.setattr(kv2, "Distributed", SimpleNamespace(get=lambda _m: tls))
+
+        # Asymmetric co-located ranks: 1+1 + 5+1 = 8 GiB <= 9 GiB accepted (not 2 * 6 = 12 GiB).
+        _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 9}, False)
+        _run_case([("a", 1, 1), ("a", 5, 1)], {"a": 7}, True)
+        # Cross-host rejection propagates to all ranks together.
+        _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 5}, True)
+        _run_case([("a", 1, 1), ("a", 5, 1), ("b", 5, 1)], {"a": 9, "b": 6}, False)
+        # Positive + zero write-behind on same host: symmetric collective, exact 7 GiB sum.
+        _run_case([("a", 1, 1), ("a", 5, 0)], {"a": 7}, False)
+        _run_case([("a", 1, 1), ("a", 5, 0)], {"a": 6}, True)
+        # Unstarted local donor bytes are charged.
+        _run_case([("a", 4, 2)], {"a": 6}, True, donor=1)
+        _run_case([("a", 4, 2)], {"a": 7}, False, donor=1)

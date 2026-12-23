@@ -1988,7 +1988,28 @@ _GIB = 1 << 30
         ),
         ("kv_cache_config", {"disk_write_behind_mib": 0}, True),
         ("kv_cache_config", {"disk_write_behind_mib": -1}, False),
-        ("kv_cache_config", {"disk_write_behind_mib": (1 << 20) + 1}, False),
+        (
+            "kv_cache_config",
+            {
+                "disk_cache_size": 1 << 30,
+                "disk_cache_path": str(_REPO_ROOT),
+                "disk_io_threads": 4,
+                "host_cache_size": 0,
+                "disk_write_behind_mib": 1 << 20,
+            },
+            True,
+        ),
+        (
+            "kv_cache_config",
+            {
+                "disk_cache_size": 1 << 30,
+                "disk_cache_path": str(_REPO_ROOT),
+                "disk_io_threads": 4,
+                "host_cache_size": 0,
+                "disk_write_behind_mib": (1 << 20) + 1,
+            },
+            False,
+        ),
         (
             "kv_cache_config",
             {

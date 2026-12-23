@@ -1359,17 +1359,26 @@ def _has_live_process_host_reservations(*, exclude: Optional["KVCacheManagerV2"]
 
 
 def _disk_write_behind_snapshot() -> tuple[int, int, int]:
-    """Return ``(process_capacity_bytes, active_positive_instances, resident_bytes)``."""
+    """Return ``(process_capacity_bytes, active_positive_instances, resident_bytes)``.
+
+    Only physically allocated staging buffers (``live_allocated_bytes`` and
+    ``free_bytes``) are counted as resident in OS ``mem_available``. Transient
+    ``allocating_bytes`` have not yet been allocated from the OS and
+    ``releasing_bytes`` are actively returning to it.
+    """
+    snapshot_fn = getattr(_introspection, "disk_write_behind_host_budget_snapshot", None)
+    if snapshot_fn is not None:
+        snap = snapshot_fn()
+        return (
+            int(snap.get("process_capacity_bytes", 0)),
+            int(snap.get("active_positive_instances", 0)),
+            int(snap.get("resident_bytes", 0)),
+        )
     stats_fn = getattr(_introspection, "disk_write_behind_stats_for_testing", None)
     if stats_fn is None:
         return (0, 0, 0)
     stats = stats_fn(False)
-    resident = (
-        int(stats.get("live_allocated_bytes", 0))
-        + int(stats.get("allocating_bytes", 0))
-        + int(stats.get("free_bytes", 0))
-        + int(stats.get("releasing_bytes", 0))
-    )
+    resident = int(stats.get("live_allocated_bytes", 0)) + int(stats.get("free_bytes", 0))
     return (
         int(stats.get("process_capacity_bytes", 0)),
         int(stats.get("active_positive_instances", 0)),
@@ -1387,6 +1396,17 @@ def _uncommitted_disk_write_behind_bytes() -> int:
     return max(0, process_cap - resident)
 
 
+def _planned_disk_write_behind_uncommitted_bytes(kv_cache_config: KvCacheConfig) -> int:
+    """Uncommitted write-behind staging bytes needed by this rank for ``kv_cache_config``."""
+    disk_cache_size = kv_cache_config.disk_cache_size
+    write_behind_mib = int(getattr(kv_cache_config, "disk_write_behind_mib", 0) or 0)
+    if disk_cache_size is not None and disk_cache_size > 0 and write_behind_mib > 0:
+        process_cap, _active_positive, resident = _disk_write_behind_snapshot()
+        effective_cap = process_cap if process_cap > 0 else (write_behind_mib << 20)
+        return max(0, effective_cap - resident)
+    return _uncommitted_disk_write_behind_bytes()
+
+
 def _check_disk_write_behind_host_budget(
     requested_write_behind_bytes: int,
     host_quota: int,
@@ -1395,62 +1415,87 @@ def _check_disk_write_behind_host_budget(
     *,
     gpu_quota: int = 0,
     shares_device_memory: bool = False,
+    unstarted_donor_bytes: int = 0,
 ) -> int:
     """Validate and resolve the process write-behind cap against available node host memory.
 
     Accounts for both directions of T9 budget coordination:
-    - Sums each co-located rank's process-wide write-behind cap without double-counting
-      already-resident staging buffers or multiple positive managers in the same process.
+    - Sums each co-located rank's actual uncommitted host demand on the same physical
+      host without double-counting already-resident staging buffers or multiple positive
+      managers in the same process.
     - Also includes uncommitted host tier quotas of already-live managers in the same
-      process (e.g., an earlier auto-host-sizing manager) so launching a positive
-      write-behind manager afterwards cannot oversubscribe host memory.
+      process (e.g., an earlier auto-host-sizing manager) and any unstarted local NIXL
+      donor bytes so launching a positive write-behind manager afterwards cannot
+      oversubscribe host memory.
     Raises ValueError on every rank together when the combined commitment exceeds
     available node memory.
     """
-    if requested_write_behind_bytes <= 0:
+    wb_requested = requested_write_behind_bytes > 0
+    if not wb_requested and mapping.world_size <= 1:
         return 0
 
-    process_cap, _active_positive, resident = _disk_write_behind_snapshot()
-    if process_cap > 0:
-        effective_cap = process_cap
-        if requested_write_behind_bytes != process_cap:
-            logger.warning(
-                "kv_cache_config.disk_write_behind_mib requested "
-                f"{requested_write_behind_bytes / (1 << 20):.0f}MiB, but the process-wide "
-                f"write-behind cap is already locked at {process_cap / (1 << 20):.0f}MiB; "
-                "this manager shares the process cap up to "
-                f"{min(requested_write_behind_bytes, process_cap) / (1 << 20):.0f}MiB."
-            )
+    process_cap, active_positive, resident = _disk_write_behind_snapshot()
+    if wb_requested:
+        if process_cap > 0:
+            effective_cap = process_cap
+            if requested_write_behind_bytes != process_cap:
+                logger.warning(
+                    "kv_cache_config.disk_write_behind_mib requested "
+                    f"{requested_write_behind_bytes / (1 << 20):.0f}MiB, but the process-wide "
+                    f"write-behind cap is already locked at {process_cap / (1 << 20):.0f}MiB; "
+                    "this manager shares the process cap up to "
+                    f"{min(requested_write_behind_bytes, process_cap) / (1 << 20):.0f}MiB."
+                )
+        else:
+            effective_cap = requested_write_behind_bytes
+        uncommitted_wb = max(0, effective_cap - resident)
     else:
-        effective_cap = requested_write_behind_bytes
+        effective_cap = 0
+        uncommitted_wb = max(0, process_cap - resident) if active_positive > 0 else 0
 
     local_ranks, mem_available, _ = get_host_memory_limits(mapping)
-    uncommitted_wb = max(0, effective_cap - resident)
     uncommitted_existing_host = _uncommitted_live_host_tier_bytes()
     device_charge = max(0, gpu_quota) if shares_device_memory else 0
-    required_per_rank = (
+    donor_charge = max(0, unstarted_donor_bytes)
+    required_this_rank = (
         uncommitted_wb
         + uncommitted_existing_host
         + max(0, host_quota)
         + max(0, offload_pinned_bytes)
         + device_charge
+        + donor_charge
     )
-    required_node = local_ranks * required_per_rank
+    if mapping.world_size > 1:
+        host_id = _local_host_identity()
+        entries = Distributed.get(mapping).allgather((host_id, required_this_rank, wb_requested))
+        local_entries = [req for peer_host, req, _ in entries if peer_host == host_id]
+        host_has_wb = any(peer_wb for peer_host, _, peer_wb in entries if peer_host == host_id)
+        reported_local_ranks = len(local_entries) if local_entries else local_ranks
+        required_node = sum(local_entries) if local_entries else local_ranks * required_this_rank
+    else:
+        host_has_wb = wb_requested
+        reported_local_ranks = local_ranks
+        required_node = local_ranks * required_this_rank
     problem: Optional[ValueError] = None
-    if mem_available != float("inf") and required_node > mem_available:
+    if host_has_wb and mem_available != float("inf") and required_node > mem_available:
         problem = ValueError(
             "KV cache disk write-behind exceeds available host memory: "
-            f"{local_ranks} co-located rank(s) require "
+            f"{reported_local_ranks} co-located rank(s) require "
             f"{required_node / (1 << 30):.2f}GiB on this node "
-            f"({uncommitted_wb / (1 << 30):.2f}GiB uncommitted write-behind staging "
+            f"(this rank: {uncommitted_wb / (1 << 30):.2f}GiB uncommitted write-behind staging "
             f"[process cap {effective_cap / (1 << 30):.2f}GiB, resident {resident / (1 << 30):.2f}GiB], "
             f"{uncommitted_existing_host / (1 << 30):.2f}GiB existing uncommitted host cache, "
             f"{host_quota / (1 << 30):.2f}GiB host cache, "
-            f"{offload_pinned_bytes / (1 << 30):.2f}GiB offloaded history per rank), "
+            f"{offload_pinned_bytes / (1 << 30):.2f}GiB offloaded history, "
+            f"{donor_charge / (1 << 30):.2f}GiB unstarted remote donor), "
             f"but only {mem_available / (1 << 30):.2f}GiB is available. "
             "Lower kv_cache_config.disk_write_behind_mib or kv_cache_config.host_cache_size."
         )
-    _raise_on_every_rank(problem, mapping, "KV cache disk write-behind host memory check")
+    if mapping.world_size > 1:
+        if any(peer_wb for _, _, peer_wb in entries):
+            _raise_on_every_rank(problem, mapping, "KV cache disk write-behind host memory check")
+    elif problem is not None:
+        raise problem
     return effective_cap
 
 
@@ -4197,7 +4242,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 connector_pinned_bytes = 0
             pinned_bytes = offload_pinned_bytes + connector_pinned_bytes
             uncommitted_process_bytes = (
-                _uncommitted_disk_write_behind_bytes() + _uncommitted_live_host_tier_bytes()
+                _planned_disk_write_behind_uncommitted_bytes(kv_cache_config)
+                + _uncommitted_live_host_tier_bytes()
             )
             mem_available = max(
                 0.0, mem_available - local_ranks * (pinned_bytes + uncommitted_process_bytes)
@@ -4288,7 +4334,7 @@ class KVCacheManagerV2(BaseResourceManager):
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
             write_behind_bytes = int(kv_cache_config.disk_write_behind_mib) << 20
-            if write_behind_bytes > 0:
+            if write_behind_bytes > 0 or mapping.world_size > 1:
                 wb_connector_pinned = (
                     getattr(kv_connector_manager, "pinned_host_bytes", 0)
                     if kv_connector_manager is not None
@@ -4296,6 +4342,15 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
                 if not isinstance(wb_connector_pinned, int):
                     wb_connector_pinned = 0
+                wb_unstarted_donor_bytes = 0
+                wb_remote_config = kv_cache_config.remote_cache_config
+                if wb_remote_config is not None and wb_remote_config.donor is not None:
+                    if remote_donor is not None:
+                        # Ensure early-started local donations are physically resident in
+                        # mem_available before measuring host headroom (no-op if already waited).
+                        remote_donor.wait_started()
+                    elif not _donor_skipped_for_rank(mapping, wb_remote_config):
+                        wb_unstarted_donor_bytes = int(wb_remote_config.donor.size)
                 _check_disk_write_behind_host_budget(
                     write_behind_bytes,
                     int(host_quota),
@@ -4305,6 +4360,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     mapping,
                     gpu_quota=int(quota),
                     shares_device_memory=is_device_integrated(),
+                    unstarted_donor_bytes=wb_unstarted_donor_bytes,
                 )
             cache_tiers.append(
                 DiskCacheTierConfig(
@@ -7142,9 +7198,19 @@ class KVCacheManagerV2(BaseResourceManager):
             tokens_per_block=config.tokens_per_block,
             max_util_for_resume=config.max_util_for_resume,
         )
-        self._host_pinnable_bytes = (
-            get_host_memory_limits(self.mapping).auto_pinnable_bytes - host_tier_bytes
-        )
+        limits = get_host_memory_limits(self.mapping)
+        uncommitted_wb = _planned_disk_write_behind_uncommitted_bytes(kv_cache_config)
+        uncommitted_live_host = _uncommitted_live_host_tier_bytes()
+        uncommitted_process = uncommitted_wb + uncommitted_live_host
+        if limits.mem_available != float("inf") and uncommitted_process > 0:
+            adjusted_limits = HostMemoryLimits(
+                limits.local_ranks,
+                max(0.0, limits.mem_available - limits.local_ranks * uncommitted_process),
+                limits.memlock_limit,
+            )
+        else:
+            adjusted_limits = limits
+        self._host_pinnable_bytes = max(0.0, adjusted_limits.auto_pinnable_bytes - host_tier_bytes)
         self._host_tier_reserve_bytes = self._get_host_tier_reserve_bytes(kv_cache_config, config)
         self._host_history_budget = plan_host_history_bytes(
             host_history_size=self._sparse_kv_offload.host_history_size,
@@ -7202,7 +7268,23 @@ class KVCacheManagerV2(BaseResourceManager):
         current = int(self.impl.get_quota(CACHE_LEVEL1))
         pinned = self._get_host_backed_pool_bytes()
         room = self._get_host_bytes_beside_history(pinned)
-        target = max(current, int(min(self.impl.get_quota(GPU_LEVEL), room)))
+        uncommitted_other = (
+            _uncommitted_disk_write_behind_bytes() + _uncommitted_live_host_tier_bytes(exclude=self)
+        )
+        if uncommitted_other > 0:
+            limits = get_host_memory_limits(self.mapping)
+            if limits.mem_available != float("inf"):
+                live_mem_available = max(
+                    0.0,
+                    limits.mem_available
+                    + limits.local_ranks * _manager_committed_host_bytes(self)
+                    - limits.local_ranks * uncommitted_other,
+                )
+                live_room = HostMemoryLimits(
+                    limits.local_ranks, live_mem_available, limits.memlock_limit
+                ).auto_pinnable_bytes
+                room = min(room, live_room)
+        target = max(current, int(min(self.impl.get_quota(GPU_LEVEL), max(0.0, room))))
         target = _sync_host_tier_quota(target, self.mapping)
         if target <= current:
             return
@@ -13734,6 +13816,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
             try:
                 impl.shutdown()  # a no-op when it is shut down already
+                _unregister_live_host_tier_quota(self)
             except Exception as shutdown_error:  # noqa: BLE001 - `error` is the one to report
                 logger.warning(
                     f"KV cache manager v2: shutting down after a failed construction failed: {shutdown_error!r}"
@@ -14288,7 +14371,6 @@ class KVCacheManagerV2(BaseResourceManager):
         try:
             self._shutdown_caches()
         finally:
-            _unregister_live_host_tier_quota(self)
             # A construction that shuts down on an error withdraws the donation with that error itself
             # (_abandon_construction), so that its failure marker tells peers to stop waiting.
             if not self._guarding_construction:
@@ -14342,6 +14424,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._waiter_snapshot_points is not None:
             self._waiter_snapshot_points.clear()
         self.impl.shutdown()
+        _unregister_live_host_tier_quota(self)
         if self._sharing is not None:
             # After the runtime's shutdown, which raises while any cache is open, in the map or not;
             # a poisoned runtime returns at once, and a close then does nothing.

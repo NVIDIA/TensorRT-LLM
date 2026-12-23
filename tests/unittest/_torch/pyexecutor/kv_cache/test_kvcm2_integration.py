@@ -532,6 +532,8 @@ def _make_manager_for_cache_tier_test(
         fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
         fake_impl.pool_group_descs = []
         fake_impl.get_layer_group_id.side_effect = lambda _: 0
+        fake_impl.get_quota.return_value = 0
+        fake_impl.committed_bytes.return_value = 0
 
     module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
     with (
@@ -5933,6 +5935,8 @@ def _index_mapper_capacity_for(
     fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
     fake_impl.pool_group_descs = []
     fake_impl.get_layer_group_id.side_effect = lambda _: 0
+    fake_impl.get_quota.return_value = 0
+    fake_impl.committed_bytes.return_value = 0
 
     @mock_target(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_base_config"
@@ -6374,6 +6378,8 @@ def _native_config_with_sparse_arena(
     fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
     fake_impl.pool_group_descs = []
     fake_impl.get_layer_group_id.side_effect = lambda _: 0
+    fake_impl.get_quota.return_value = 0
+    fake_impl.committed_bytes.return_value = 0
 
     @mock_target(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_base_config"
@@ -7763,6 +7769,8 @@ def test_offload_hands_its_host_budget_to_the_manager(monkeypatch) -> None:
     fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
     fake_impl.pool_group_descs = []
     fake_impl.get_layer_group_id.side_effect = lambda _: 0
+    fake_impl.get_quota.return_value = 0
+    fake_impl.committed_bytes.return_value = 0
 
     @mock_target(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_base_config"
