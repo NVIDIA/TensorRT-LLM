@@ -203,7 +203,8 @@ The product of `moe_tensor_parallel_size` and `moe_expert_parallel_size` must eq
 
 The SM103 NVFP4 text target can use three MPI groups of eight GPUs in one NVLink domain.
 All groups process the same requests. Each group stores a full set of expert shards.
-The default `moe_replica_size` is 1. To select three groups, launch 24 ranks with this configuration.
+The default `moe_replica_size` is 1. Use DSpark with five draft tokens for three groups.
+Launch 24 ranks and add these settings to your DSpark configuration.
 
 ```yaml
 modeling_v2: require
@@ -214,7 +215,7 @@ enable_attention_dp: false
 disable_mm_encoder: true
 ```
 
-For the built-in V1 model use `modeling_v2: "off"` with text-only DSpark and five draft tokens.
+For the built-in V1 text model, set `modeling_v2: "off"` instead.
 Select the model explicitly. Automatic fallback is disabled for three replicas.
 
 Use one pipeline stage and one context-parallel rank. In a six-row decode step for a single request,
