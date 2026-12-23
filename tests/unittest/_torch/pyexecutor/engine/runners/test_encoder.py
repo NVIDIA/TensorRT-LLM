@@ -696,6 +696,41 @@ def test_encoder_graph_declines_sparse_inputs_after_validating_all_fields(
         assert prepared.multi_item_graph_key == key
 
 
+@pytest.mark.parametrize("gather_context_logits", [False, True])
+def test_nested_multi_item_inputs_validate_rows_and_remaining_fields_before_eager(
+    gather_context_logits: bool,
+) -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name="bias", shape=("batch_size", 2), dtype="float32"),
+        EncodeExtraInputSpec(name="scale", shape=("batch_size",), dtype="float32"),
+    ]
+    graph.multi_item_graph_metadata = Mock()
+    inputs = {"bias": torch.nested.nested_tensor([torch.ones(2)]), "scale": torch.ones(2)}
+    batch = PackedInputs(
+        [11, 12, 13, 14],
+        [4],
+        [[1, 1]],
+        model_inputs=inputs,
+        gather_context_logits=gather_context_logits,
+    )
+    with pytest.raises(ValueError, match="scale.*length"):
+        runner._prepare_inputs(batch)
+
+    inputs["scale"] = torch.ones(1)
+    with patch.object(runner, "_prepare_encoder_batch") as prepare:
+        runner._prepare_inputs(batch)
+    graph.multi_item_graph_metadata.assert_not_called()
+    prepare.assert_called_once()
+    assert prepare.call_args.kwargs["model_inputs"]["bias"] is inputs["bias"]
+    assert prepare.call_args.kwargs["allow_cuda_graph"] is False
+
+    inputs["bias"] = torch.nested.nested_tensor([torch.ones(3)])
+    with pytest.raises(ValueError, match="bias.*shape mismatch"):
+        runner._prepare_inputs(batch)
+
+
 def test_disabled_multi_item_graph_skips_declared_inputs() -> None:
     runner = _graph_enabled_runner()
     graph = runner._encoder_cuda_graph_runner
