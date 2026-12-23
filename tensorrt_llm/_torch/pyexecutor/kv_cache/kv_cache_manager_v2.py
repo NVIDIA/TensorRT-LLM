@@ -7752,14 +7752,13 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.get_layer_owner(layer_id) is KVCacheLayerOwner.DRAFT
         )
 
-    @cached_property
-    def holds_draft_layers(self) -> bool:
-        """Whether explicit draft layers share this manager's request timeline."""
-        return bool(self._appended_draft_layer_specs) or _has_draft_layers(self.layer_specs)
-
     def get_draft_kv_cache_view(self) -> Optional["KVCacheManagerV2"]:
-        """Cache access for the draft forward, which may be a backend-specific view."""
-        return self if self.holds_draft_layers else None
+        """Return this manager when explicit draft layers share its request timeline."""
+        if self._appended_draft_layer_specs:
+            return self
+        if self.layer_specs is None or not self.draft_layer_ids:
+            return None
+        return self
 
     @property
     def draft_prompt_lookahead(self) -> int:

@@ -1026,42 +1026,34 @@ def test_draft_request_cleanup_and_forward_view(layout):
         DummyRequestFactory,
     )
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType as Kind
-    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase, draft_uses_target_offsets
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
     from tensorrt_llm._torch.speculative.utils import get_draft_kv_for_metadata
 
-    target = SimpleNamespace(
-        free_resources=Mock(),
-        holds_draft_layers=layout in ("shared", "shared_view", "registered_target"),
-    )
+    target = object.__new__(KVCacheManagerV2)
+    target.layer_specs = None
+    target.free_resources = Mock()
+    if layout in ("shared", "shared_view", "registered_target"):
+        target._appended_draft_layer_specs = {0: Mock()}
     private = SimpleNamespace(free_resources=Mock()) if layout == "dedicated" else None
-    # A distinct forward view can delegate cleanup to the target. A second free is observable.
+    # A distinct view needs its own offsets even if it delegates cleanup to the target.
     view = SimpleNamespace(free_resources=target.free_resources)
-    target_view = {
-        "shared": target,
-        "registered_target": target,
-        "shared_view": view,
-        "backend_view": view,
-    }.get(layout)
-    target.get_draft_kv_cache_view = lambda: target_view
+    if layout in ("shared_view", "backend_view"):
+        target.get_draft_kv_cache_view = lambda: view
     managers = {
         Kind.KV_CACHE_MANAGER: target,
         Kind.DRAFT_KV_CACHE_MANAGER: target if layout == "registered_target" else private,
     }
     registry = SimpleNamespace(get_resource_manager=managers.get)
     spec = SimpleNamespace(spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True))
-    worker = SimpleNamespace(use_separate_draft_kv_cache=True)
-    forward = SpecWorkerBase.get_draft_kv_cache_manager(worker, registry)
-    assert forward is (private or target_view)
-    metadata = SimpleNamespace(kv_cache_manager=target, draft_kv_cache_manager=private)
-    if layout == "shared_view":
-        # Forward accessors may return a fresh adapter each time.
-        target.get_draft_kv_cache_view = lambda: SimpleNamespace(
-            free_resources=target.free_resources
-        )
-    assert draft_uses_target_offsets(metadata, forward) is target.holds_draft_layers
-    assert get_draft_kv_for_metadata(spec, registry) is (
-        view if layout == "backend_view" else private
-    )
+    worker = object.__new__(DFlashWorker)
+    worker.use_separate_draft_kv_cache = True
+    forward = worker.get_draft_kv_cache_manager(registry)
+    uses_target = layout in ("shared", "registered_target")
+    expected = view if layout in ("shared_view", "backend_view") else private
+    assert forward is (target if uses_target else expected)
+    assert get_draft_kv_for_metadata(spec, registry) is expected
+    metadata = SimpleNamespace(kv_cache_manager=target, draft_kv_cache_manager=expected)
+    assert worker._reads_shared_manager_offsets(forward, metadata) is uses_target
 
     factory = object.__new__(DummyRequestFactory)
     factory._config = SimpleNamespace(spec_config=spec)
