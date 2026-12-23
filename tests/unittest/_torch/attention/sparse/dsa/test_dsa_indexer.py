@@ -24,6 +24,7 @@ This file tests:
 
 import builtins
 import functools
+import os
 import random
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
@@ -6202,9 +6203,72 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             torch.tensor(scale_rows, dtype=torch.int64, device=device),
         )
 
+    def test_production_draft_host_workspaces_are_pageable(self):
+        """Production create_buffers_for_indexer/create_expanded_buffers allocate the four
+        persistent host_draft_* workspaces as pageable CPU tensors."""
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAMetadataParams
+        from tensorrt_llm._utils import prefer_pinned
+
+        meta = object.__new__(DSAtrtllmAttentionMetadata)
+        meta.sparse_metadata_params = DSAMetadataParams(
+            indexer_max_chunk_size=64,
+            max_sparse_topk=4,
+            index_head_dim=128,
+            enable_indexer_skip=False,
+            enable_heuristic_topk=False,
+            use_cute_dsl_topk=False,
+            use_cute_dsl_paged_mqa_logits=False,
+            q_split_threshold=1,
+        )
+        meta.max_num_sequences = 2
+        meta.max_num_tokens = 8
+        meta.num_sparse_topk = 4
+        meta.max_draft_tokens = 3
+        meta._draft_alloc_cap = 3
+        meta._radix_rows_per_sequence = 1
+        meta.num_sms = 1
+        meta.cuda_graph_buffers = None
+        meta.kv_cache_manager = SimpleNamespace(max_blocks_per_seq=4)
+        draft_mgr = SimpleNamespace(max_blocks_per_seq=4)
+        meta.draft_kv_cache_manager = draft_mgr
+        meta.enable_context_mla_with_cached_kv = False
+        meta.use_fp8_ds_mla = False
+        meta.enable_indexer_skip = False
+        meta.needs_gvr_prior = False
+        meta.enable_ragged_verification = False
+        meta.get_empty = Mock(
+            side_effect=lambda _, shape, **kwargs: torch.empty(tuple(shape), dtype=kwargs["dtype"])
+        )
+
+        with patch(
+            "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.is_dsa_cache_manager",
+            side_effect=lambda mgr: mgr is draft_mgr,
+        ):
+            meta.create_buffers_for_indexer(capture_graph=False)
+
+        draft_host_bufs = (
+            meta.host_draft_indexer_k_cache_block_offsets,
+            meta.host_draft_slot_mapping_fp8,
+            meta.host_draft_slot_mapping_scale,
+            meta.host_draft_block_table_expanded,
+        )
+        for buf in draft_host_bufs:
+            assert not buf.is_pinned()
+
+        if prefer_pinned():
+            # Positive control: when pinning is active, the corresponding target
+            # host buffers are pinned while draft workspaces stay pageable.
+            for buf in (
+                meta.host_indexer_k_cache_block_offsets,
+                meta.host_slot_mapping_fp8,
+                meta.host_slot_mapping_scale,
+                meta.host_block_table_expanded,
+            ):
+                assert buf.is_pinned()
+
     def test_non_capture_draft_replay_uses_device_copy_snapshots(self):
         """Outside capture, draft replay uploads through device_copy.copy(..., snapshot=snapshot_host)
-        using pageable persistent host_draft_* workspaces and passes indexer_params to gather setup."""
+        and passes indexer_params to gather setup."""
         from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import DSACopySite, Indexer
         from tensorrt_llm._torch.pyexecutor import device_copy
 
@@ -6217,9 +6281,6 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         draft_host_expanded = meta.host_draft_block_table_expanded
         draft_host_fp8 = meta.host_draft_slot_mapping_fp8
         draft_host_scale = meta.host_draft_slot_mapping_scale
-
-        for buf in (draft_host_offsets, draft_host_expanded, draft_host_fp8, draft_host_scale):
-            assert not buf.is_pinned()
 
         calls: list[tuple[DSACopySite, object, torch.Tensor, object]] = []
         orig_snapshot = device_copy.snapshot_host
@@ -6385,14 +6446,21 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         assert meta.draft_slot_mapping_fp8[18:20].tolist() == [2000, 2001]
         assert meta.draft_slot_mapping_scale[18:20].tolist() == [200, 201]
 
-    @pytest.mark.parametrize("enable_cached_ctx_mla", [False, True])
-    def test_draft_replay_failure_rolls_back_all_swaps(self, enable_cached_ctx_mla: bool):
+    @pytest.mark.parametrize(
+        ("enable_cached_ctx_mla", "enable_flash_mla"),
+        [(False, False), (True, False), (False, True)],
+    )
+    def test_draft_replay_failure_rolls_back_all_swaps(
+        self, enable_cached_ctx_mla: bool, enable_flash_mla: bool
+    ):
         """A staging failure inside prepare_for_draft_forward must restore the caller's
-        draft-manager swaps and all DSA bindings, and leave the metadata reusable."""
+        draft-manager swaps and all DSA bindings, invalidate FlashMLA metadata when
+        enabled, and leave the metadata reusable."""
         from tensorrt_llm._torch.pyexecutor import device_copy
 
         meta, draft_mgr, blocks_a, blocks_b = self._make_draft_replay_fixture("cpu")
         meta.enable_context_mla_with_cached_kv = enable_cached_ctx_mla
+        meta.enable_flash_mla = enable_flash_mla
         if enable_cached_ctx_mla:
             meta.slot_mapping_fp8_fullkv = torch.zeros((4,), dtype=torch.int64)
             meta.slot_mapping_scale_fullkv = torch.zeros((4,), dtype=torch.int64)
@@ -6400,26 +6468,35 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             meta.slot_mapping_fp8_fullkv = meta.slot_mapping_fp8
             meta.slot_mapping_scale_fullkv = meta.slot_mapping_scale
 
+        ref_names = [
+            "kv_cache_manager",
+            "kv_cache_block_offsets",
+            "host_kv_cache_block_offsets",
+            "host_indexer_k_cache_block_offsets",
+            "indexer_k_cache_block_offsets",
+            "host_slot_mapping_fp8",
+            "slot_mapping_fp8",
+            "host_slot_mapping_scale",
+            "slot_mapping_scale",
+            "block_table",
+            "block_table_expanded",
+            "host_block_table_expanded",
+            "slot_mapping_fp8_fullkv",
+            "slot_mapping_scale_fullkv",
+        ]
+        if enable_flash_mla:
+            meta.block_ids_per_seq = torch.full((4, 8), 11, dtype=torch.int32)
+            meta.kv_block_ids_per_seq = torch.full((4, 8), 12, dtype=torch.int32)
+            meta.draft_block_ids_per_seq = torch.full((4, 8), 21, dtype=torch.int32)
+            meta.draft_kv_block_ids_per_seq = torch.full((4, 8), 22, dtype=torch.int32)
+            meta._flash_mla_metadata_valid = True
+            # Stub prepare_flash_mla so the fixture avoids CUDA copies and enters
+            # prepare_for_draft_forward with _flash_mla_metadata_valid still True.
+            meta.prepare_flash_mla = lambda: None
+            ref_names.extend(("block_ids_per_seq", "kv_block_ids_per_seq"))
+
         target_manager = meta.kv_cache_manager
-        target_refs = {
-            name: getattr(meta, name)
-            for name in (
-                "kv_cache_manager",
-                "kv_cache_block_offsets",
-                "host_kv_cache_block_offsets",
-                "host_indexer_k_cache_block_offsets",
-                "indexer_k_cache_block_offsets",
-                "host_slot_mapping_fp8",
-                "slot_mapping_fp8",
-                "host_slot_mapping_scale",
-                "slot_mapping_scale",
-                "block_table",
-                "block_table_expanded",
-                "host_block_table_expanded",
-                "slot_mapping_fp8_fullkv",
-                "slot_mapping_scale_fullkv",
-            )
-        }
+        target_refs = {name: getattr(meta, name) for name in ref_names}
         meta._pool_cache_valid = True
         orig_snapshot = device_copy.snapshot_host
         call_count = [0]
@@ -6446,6 +6523,8 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
 
         assert meta.draft_replay_swapped_attrs == {}
         assert meta._pool_cache_valid is False
+        if enable_flash_mla:
+            assert meta._flash_mla_metadata_valid is False
         assert getattr(meta, "_snapshot_draft_host_copies", False) is False
         assert meta.kv_cache_manager is target_manager
         for name, expected in target_refs.items():
@@ -6466,6 +6545,10 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(
+    bool(int(os.environ.get("CUDA_LAUNCH_BLOCKING", 0))),
+    reason="CUDA_LAUNCH_BLOCKING=1 serializes Step A and defeats the overlap gate",
+)
 def test_dsa_draft_replay_no_pinned_overwrite_under_overlap_backlog():
     """Regression for #24548: async H2D copies from Step A draft replay must not be
     corrupted when Step B overwrites persistent host_draft_* buffers while Step A is pending."""
