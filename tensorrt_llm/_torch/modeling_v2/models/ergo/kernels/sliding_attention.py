@@ -37,16 +37,27 @@ NEG_INF = float("-inf")
 class ErgoSlidingAttentionKernel:
     """One cluster covers all nine queries sharing a KV head in one request."""
 
-    def __init__(self, enable_pdl: bool, kv_heads: int, splits: int) -> None:
-        if (kv_heads, splits) not in ((1, 7), (8, 6), (8, 5)):
+    def __init__(
+        self, enable_pdl: bool, kv_heads: int, splits: int, heads_per_kv: int | None = None
+    ) -> None:
+        if heads_per_kv is None:
+            heads_per_kv = 4 if kv_heads == 1 else 8
+        if (kv_heads, heads_per_kv, splits) not in (
+            (1, 4, 7),
+            (1, 8, 7),
+            (8, 8, 6),
+            (8, 8, 5),
+            (8, 8, 2),
+        ):
             raise ValueError("Unsupported sliding-window geometry")
         self.pdl = enable_pdl
         self.scale = math.log2(math.e) / math.sqrt(D)
         self.kv_heads = kv_heads
-        self.heads_per_kv = 4 if kv_heads == 1 else 8
+        self.heads_per_kv = heads_per_kv
         self.splits = splits
-        # Each split fits in one softmax pass. Round to the PV MMA's K dimension.
+        # Round each split to the PV MMA's K dimension.
         self.chunk = 16 * math.ceil((WINDOW + QUERY_ROWS - 1) / (16 * splits))
+        self.block_keys = 16 if splits == 2 else self.chunk
         self.rows = self.heads_per_kv * QUERY_ROWS
         self.warps = math.ceil(self.rows / 16)
         self.merge_rows = math.ceil(self.rows / splits)
@@ -55,11 +66,12 @@ class ErgoSlidingAttentionKernel:
         self.o_k = math.ceil(16 * self.warps * RS / 1024) * 1024
         tile_bytes = self.pages * PAGE * 2 * D
         self.o_v = self.o_k + tile_bytes
-        self.o_bar = self.o_v + tile_bytes
+        # The last CTA owns the fewest rows and stages the most peer partials.
+        stage_bytes = (splits - 1) * self.merge_rows * PWB
+        self.o_bar = self.o_v + max(tile_bytes, stage_bytes)
         self.smem = self.o_bar + 16 + 1024
         # The Q and K region holds incoming partials. V only stages rows sent to peers.
         assert splits * self.merge_rows * PWB <= self.o_v
-        assert (splits - 1) * self.merge_rows * PWB <= tile_bytes
 
     @cute.jit
     def __call__(
@@ -119,7 +131,7 @@ class ErgoSlidingAttentionKernel:
         PAGES = self.pages
         TILE_ROWS = PAGE * PAGES
         KV = self.kv_heads
-        if const_expr(KV == 1):
+        if const_expr(HEADS == 4):
             req, kv = Int32(0), Int32(0)
         else:
             _, unit, _ = cute.arch.block_idx()
@@ -285,74 +297,94 @@ class ErgoSlidingAttentionKernel:
         mi = lane // 8
         rk8 = (roff + lane % 8) % 8  # (staged row % 8) of every row this lane addresses in ldmatrix
         accum = [[Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)] for _ in range(D // 8)]
-        score_tiles = CHUNK // 8
-        scores = []
-        for nt in cutlass.range_constexpr(score_tiles):
-            d0, d1, d2, d3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
-            kr = roff + 8 * nt + lane % 8
-            for jp in cutlass.range_constexpr(4):
-                c = 4 * jp + mi  # 8-dim chunk 0..15 (matrix mi of the x4)
-                kad = ks_ + (c // 8) * (TILE_ROWS * 128) + kr * 128 + (((c % 8) ^ rk8) * 16)
-                b00, b01, b10, b11 = P.ldmatrix_x4(kad)
-                q0, q1, q2, q3 = qa[2 * jp]
-                d0, d1, d2, d3 = P.mma_bf16_16816(q0, q1, q2, q3, b00, b01, d0, d1, d2, d3)
-                q0, q1, q2, q3 = qa[2 * jp + 1]
-                d0, d1, d2, d3 = P.mma_bf16_16816(q0, q1, q2, q3, b10, b11, d0, d1, d2, d3)
-            kp0 = a + 8 * nt + 2 * t4
-            m00 = P.window_ok(kp0, p_lo, Int32(WINDOW)) & ok_lo
-            m01 = P.window_ok(kp0 + 1, p_lo, Int32(WINDOW)) & ok_lo
-            m10 = P.window_ok(kp0, p_hi, Int32(WINDOW)) & ok_hi
-            m11 = P.window_ok(kp0 + 1, p_hi, Int32(WINDOW)) & ok_hi
-            scores.append(
-                [
-                    P.sel_f32(m00, d0 * scale, ninf),
-                    P.sel_f32(m01, d1 * scale, ninf),
-                    P.sel_f32(m10, d2 * scale, ninf),
-                    P.sel_f32(m11, d3 * scale, ninf),
-                ]
-            )
-        # No warp in this CTA needs the staged Q and K rows after its final QK.
-        P.cluster_arrive()
-        max_lo = ninf
-        max_hi = ninf
-        for nt in cutlass.range_constexpr(score_tiles):
-            max_lo = P.fmax_f32(max_lo, P.fmax_f32(scores[nt][0], scores[nt][1]))
-            max_hi = P.fmax_f32(max_hi, P.fmax_f32(scores[nt][2], scores[nt][3]))
-        for dd in cutlass.range_constexpr(2):
-            max_lo = P.fmax_f32(max_lo, P.shfl_xor_f32(max_lo, 1 << dd))
-            max_hi = P.fmax_f32(max_hi, P.shfl_xor_f32(max_hi, 1 << dd))
-        b_lo = P.sel_f32(P.is_neg_inf(max_lo), Float32(0.0), max_lo)
-        b_hi = P.sel_f32(P.is_neg_inf(max_hi), Float32(0.0), max_hi)
-        probabilities = []
-        s_lo = Float32(0.0)
-        s_hi = Float32(0.0)
-        for nt in cutlass.range_constexpr(score_tiles):
-            e0 = A.ex2_approx(scores[nt][0] - b_lo)
-            e1 = A.ex2_approx(scores[nt][1] - b_lo)
-            e2 = A.ex2_approx(scores[nt][2] - b_hi)
-            e3 = A.ex2_approx(scores[nt][3] - b_hi)
-            s_lo = s_lo + e0 + e1
-            s_hi = s_hi + e2 + e3
-            probabilities.append([e0, e1, e2, e3])
-        for s2 in cutlass.range_constexpr(CHUNK // 16):
-            x0 = probabilities[2 * s2]
-            x1 = probabilities[2 * s2 + 1]
-            pa0 = A.pack_bf16x2(x0[0], x0[1])
-            pa1 = A.pack_bf16x2(x0[2], x0[3])
-            pa2 = A.pack_bf16x2(x1[0], x1[1])
-            pa3 = A.pack_bf16x2(x1[2], x1[3])
-            # V: matrix mi = (keys 8 (mi % 2) .. +7, dim chunk 2 dp + mi // 2)
-            vr = roff + 16 * s2 + lane % 8 + 8 * (mi % 2)
-            for dp in cutlass.range_constexpr(D // 16):
-                c = 2 * dp + mi // 2
-                vad = vs_ + (c // 8) * (TILE_ROWS * 128) + vr * 128 + (((c % 8) ^ rk8) * 16)
-                b0a, b1a, b0b, b1b = P.ldmatrix_x4_trans(vad)
-                c0, c1, c2, c3 = accum[2 * dp]
-                accum[2 * dp] = list(P.mma_bf16_16816(pa0, pa1, pa2, pa3, b0a, b1a, c0, c1, c2, c3))
-                c0, c1, c2, c3 = accum[2 * dp + 1]
-                accum[2 * dp + 1] = list(
-                    P.mma_bf16_16816(pa0, pa1, pa2, pa3, b0b, b1b, c0, c1, c2, c3)
+        # A two-CTA split spans 272 keys per CTA. Stream it in MMA-sized blocks
+        # to bound the number of live scores. Shorter splits use one softmax pass.
+        block_keys = self.block_keys
+        score_tiles = block_keys // 8
+        max_lo, max_hi = ninf, ninf
+        s_lo, s_hi = Float32(0.0), Float32(0.0)
+        for block in cutlass.range_constexpr(CHUNK // block_keys):
+            offset = block * block_keys
+            scores = []
+            for nt in cutlass.range_constexpr(score_tiles):
+                d0, d1, d2, d3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+                kr = roff + offset + 8 * nt + lane % 8
+                for jp in cutlass.range_constexpr(4):
+                    c = 4 * jp + mi  # 8-dim chunk 0..15 (matrix mi of the x4)
+                    kad = ks_ + (c // 8) * (TILE_ROWS * 128) + kr * 128 + (((c % 8) ^ rk8) * 16)
+                    b00, b01, b10, b11 = P.ldmatrix_x4(kad)
+                    q0, q1, q2, q3 = qa[2 * jp]
+                    d0, d1, d2, d3 = P.mma_bf16_16816(q0, q1, q2, q3, b00, b01, d0, d1, d2, d3)
+                    q0, q1, q2, q3 = qa[2 * jp + 1]
+                    d0, d1, d2, d3 = P.mma_bf16_16816(q0, q1, q2, q3, b10, b11, d0, d1, d2, d3)
+                kp0 = a + offset + 8 * nt + 2 * t4
+                m00 = P.window_ok(kp0, p_lo, Int32(WINDOW)) & ok_lo
+                m01 = P.window_ok(kp0 + 1, p_lo, Int32(WINDOW)) & ok_lo
+                m10 = P.window_ok(kp0, p_hi, Int32(WINDOW)) & ok_hi
+                m11 = P.window_ok(kp0 + 1, p_hi, Int32(WINDOW)) & ok_hi
+                scores.append(
+                    [
+                        P.sel_f32(m00, d0 * scale, ninf),
+                        P.sel_f32(m01, d1 * scale, ninf),
+                        P.sel_f32(m10, d2 * scale, ninf),
+                        P.sel_f32(m11, d3 * scale, ninf),
+                    ]
                 )
+            if const_expr(offset + block_keys == CHUNK):
+                # No warp in this CTA needs the staged Q and K rows after its final QK.
+                P.cluster_arrive()
+            old_lo, old_hi = max_lo, max_hi
+            for nt in cutlass.range_constexpr(score_tiles):
+                max_lo = P.fmax_f32(max_lo, P.fmax_f32(scores[nt][0], scores[nt][1]))
+                max_hi = P.fmax_f32(max_hi, P.fmax_f32(scores[nt][2], scores[nt][3]))
+            for dd in cutlass.range_constexpr(2):
+                max_lo = P.fmax_f32(max_lo, P.shfl_xor_f32(max_lo, 1 << dd))
+                max_hi = P.fmax_f32(max_hi, P.shfl_xor_f32(max_hi, 1 << dd))
+            b_lo = P.sel_f32(P.is_neg_inf(max_lo), Float32(0.0), max_lo)
+            b_hi = P.sel_f32(P.is_neg_inf(max_hi), Float32(0.0), max_hi)
+            probabilities = []
+            sum_lo = Float32(0.0)
+            sum_hi = Float32(0.0)
+            for nt in cutlass.range_constexpr(score_tiles):
+                e0 = A.ex2_approx(scores[nt][0] - b_lo)
+                e1 = A.ex2_approx(scores[nt][1] - b_lo)
+                e2 = A.ex2_approx(scores[nt][2] - b_hi)
+                e3 = A.ex2_approx(scores[nt][3] - b_hi)
+                sum_lo = sum_lo + e0 + e1
+                sum_hi = sum_hi + e2 + e3
+                probabilities.append([e0, e1, e2, e3])
+            if const_expr(offset > 0):
+                # Keep both the running sum and the PV numerator relative to the new row maximum.
+                scale_lo = A.ex2_approx(old_lo - b_lo)
+                scale_hi = A.ex2_approx(old_hi - b_hi)
+                s_lo = s_lo * scale_lo + sum_lo
+                s_hi = s_hi * scale_hi + sum_hi
+                for dn in cutlass.range_constexpr(D // 8):
+                    v0, v1, v2, v3 = accum[dn]
+                    accum[dn] = [v0 * scale_lo, v1 * scale_lo, v2 * scale_hi, v3 * scale_hi]
+            else:
+                s_lo, s_hi = sum_lo, sum_hi
+            for s2 in cutlass.range_constexpr(block_keys // 16):
+                x0 = probabilities[2 * s2]
+                x1 = probabilities[2 * s2 + 1]
+                pa0 = A.pack_bf16x2(x0[0], x0[1])
+                pa1 = A.pack_bf16x2(x0[2], x0[3])
+                pa2 = A.pack_bf16x2(x1[0], x1[1])
+                pa3 = A.pack_bf16x2(x1[2], x1[3])
+                # V: matrix mi = (keys 8 (mi % 2) .. +7, dim chunk 2 dp + mi // 2)
+                vr = roff + offset + 16 * s2 + lane % 8 + 8 * (mi % 2)
+                for dp in cutlass.range_constexpr(D // 16):
+                    c = 2 * dp + mi // 2
+                    vad = vs_ + (c // 8) * (TILE_ROWS * 128) + vr * 128 + (((c % 8) ^ rk8) * 16)
+                    b0a, b1a, b0b, b1b = P.ldmatrix_x4_trans(vad)
+                    c0, c1, c2, c3 = accum[2 * dp]
+                    accum[2 * dp] = list(
+                        P.mma_bf16_16816(pa0, pa1, pa2, pa3, b0a, b1a, c0, c1, c2, c3)
+                    )
+                    c0, c1, c2, c3 = accum[2 * dp + 1]
+                    accum[2 * dp + 1] = list(
+                        P.mma_bf16_16816(pa0, pa1, pa2, pa3, b0b, b1b, c0, c1, c2, c3)
+                    )
         for dd in cutlass.range_constexpr(2):
             s_lo = s_lo + P.shfl_xor_f32(s_lo, 1 << dd)
             s_hi = s_hi + P.shfl_xor_f32(s_hi, 1 << dd)
