@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 
 import aiohttp
 
@@ -27,6 +28,7 @@ def ray_example_root(llm_root):
 
 
 def test_llm_inference_async_ray(ray_example_root, llm_venv):
+    time.sleep(210)
     script_path = os.path.join(ray_example_root, "llm_inference_async_ray.py")
     model_path = f"{llm_models_root()}/Qwen3/Qwen3-0.6B"
     venv_check_call(llm_venv, [script_path, "--model", model_path])

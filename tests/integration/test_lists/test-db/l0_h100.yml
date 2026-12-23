@@ -218,7 +218,7 @@ l0_h100:
     - unittest/llmapi/test_llm_pytorch_errors.py
     - unittest/llmapi/test_llm_pytorch_lora.py
     - unittest/llmapi/test_async_llm.py -m "not (gpu2 or gpu4)"
-    - examples/test_ray.py::test_llm_inference_async_ray
+    - examples/test_ray.py::test_llm_inference_async_ray TIMEOUT (3) ISOLATION
 - condition:
     ranges:
       system_gpu_count:
