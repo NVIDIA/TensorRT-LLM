@@ -107,7 +107,7 @@ l0_gr100:
   # The family MSA attention (msa/): backend, indexer, prefill, prewarm and the NVFP4 index-K reader.
   - unittest/_torch/modeling_v2/models/minimax_m3/msa
   # Exercise Nemotron Shortcut ops and targets (including family-owned NVFP4 QSA) on SM107.
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut -m "not gpu2 and not gpu4" TIMEOUT (30)
   - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_moe_sort.py TIMEOUT (30)
   # qwen4_exp: the family's op tests and both targets' unit tests (comm/ skips on one GPU).
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (60)
