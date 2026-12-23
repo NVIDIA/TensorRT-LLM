@@ -3,14 +3,16 @@
 
 # Qwen4-35B-A3B NVFP4 on GB300, AgentX agentic trace-replay benchmark: the
 # high-throughput end of the Pareto frontier.
-#   - 1P1D: 1 x TP1 ctx + 1 x TP1 gen = 2 serving GPUs (each worker takes one node in
-#     this lane), concurrency 352, max_seq_len 262144, MTP3 with forced acceptance
-#     1.32 (total acceptance length 2.32) on the gen worker only.
+#   - Topology: 1P1D (1 x TP1 ctx + 1 x TP1 gen, 2 serving GPUs; each worker takes one
+#     node in this lane).
+#   - Workload: concurrency 352 over the 256k-capped AgentX corpus (max_seq_len 262144).
+#   - Speculation: both workers enable MTP3 so they build matching draft state; only the
+#     gen worker forces acceptance to 1.32 (total acceptance length 2.32).
 #   - Both workers run the Modeling V2 ModelCore qwen4_35b_a3b_nvfp4__sm_10x__default
 #     (modeling_v2: require), so a server fails instead of falling back when the
-#     ModelCore stops claiming this deployment. The ModelCore writes KV to the gen
-#     pool with batched copy-engine copies (RuntimeHooks.kv_fabric_write), so no
-#     TRTLLM_KV_FABRIC_WRITE variable is set here.
+#     ModelCore stops claiming this deployment. The ModelCore uses batched copy-engine
+#     writes (RuntimeHooks.kv_fabric_write) for eligible fabric peers and falls back to
+#     NIXL otherwise. This recipe leaves TRTLLM_KV_FABRIC_WRITE unset.
 #   - NVFP4 KV cache on both workers. The ctx worker takes 16K-token steps with
 #     per-conversation block reuse and a 720 GiB host tier; the conversation router
 #     sends each turn back to it. The gen worker runs batches up to 160 with CUDA
@@ -54,10 +56,10 @@ environment:
   trtllm_repo: ''
   build_wheel: false
   work_dir: <full_path_to_work_dir>
-  client_env_var: AGENTX_MAX_CTX=262144 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=10 AGENTX_TIMEOUT_GRACE=5400 AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
-  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes UCX_TLS=cuda_copy,cuda_ipc,tcp,sm,self
+  client_env_var: AGENTX_MAX_CTX=262144 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=10 AGENTX_TIMEOUT_GRACE=3600 AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 UCX_TLS=cuda_copy,cuda_ipc,tcp,sm,self
   gen_worker_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.32 TLLM_GEN_ADMISSION_TTFT_PERCENTILE=90
-  server_env_var: TRTLLM_SERVER_DISABLE_GC=1
+  server_env_var: TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_DISAGG_SERVER_DISABLE_GC=1
 profiling:
   nsys_on: false
 ctx_router_config:
@@ -84,7 +86,8 @@ worker_config:
     max_batch_size: 160
     max_num_tokens: 8192
     max_seq_len: 262144
-    print_iter_log: false
+    print_iter_log: true
+    stream_interval: 1
     gen_prompt_tail_tokens: 256
     cuda_graph_config:
       enable_padding: true
@@ -130,6 +133,7 @@ worker_config:
     max_num_tokens: 16384
     max_seq_len: 262144
     print_iter_log: false
+    stream_interval: 1
     cuda_graph_config: null
     prefill_cuda_graph_backend: breakable
     prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
@@ -154,6 +158,7 @@ worker_config:
     cache_transceiver_config:
       backend: NIXL
       transceiver_runtime: PYTHON
+      kv_transfer_timeout_ms: 600000
     speculative_config:
       decoding_type: MTP
       max_draft_len: 3
