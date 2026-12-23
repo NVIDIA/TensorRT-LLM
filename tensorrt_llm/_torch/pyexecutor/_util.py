@@ -6589,10 +6589,8 @@ def create_py_executor_resources(
     if is_disagg:
         # Transfer options the model opts into; both sides must apply them before
         # the transceiver exports its pools and creates its transfer agent.
-        from ..disaggregation.native import fabric_writer
         from ..disaggregation.nixl import bounce_knobs
         transfer_hooks = runtime_hooks_of(model_engine.model)
-        fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
     # Disaggregated serving's KV transfer buffers are allocated in C++ with

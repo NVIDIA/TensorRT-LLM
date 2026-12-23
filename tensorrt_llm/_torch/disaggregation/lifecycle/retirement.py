@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Deadline arbitration that never queries or releases a transfer backend."""
+"""Deadline arbitration that never queries or releases a transfer backend, and the fail-stop."""
 
 from __future__ import annotations
 
@@ -8,9 +8,41 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 from tensorrt_llm import logger
+from tensorrt_llm._torch.pyexecutor import hang_detector
+
+if TYPE_CHECKING:
+    from mpi4py import MPI
+
+# The longest time that a fail-stop waits for its log, so that a blocked log handler cannot delay
+# the kill.
+_FAIL_STOP_LOG_JOIN_TIMEOUT_S = 0.5
+
+
+def fail_stop(
+    log: Callable[..., None], *log_args: object, communicator: MPI.Comm | None = None
+) -> None:
+    """Log, then hard-kill the executor world without the ordinary cleanup.
+
+    A transfer can still access memory that the ordinary cleanup would release. ``log(*log_args)``
+    runs first on a daemon thread. The kill waits for it for at most
+    ``_FAIL_STOP_LOG_JOIN_TIMEOUT_S``.
+
+    Args:
+        log: Writes why the process stops.
+        log_args: The arguments of ``log``.
+        communicator: The executor world to abort, or None for the MPI communicator of this thread.
+    """
+    try:
+        log_thread = threading.Thread(
+            target=log, args=log_args, name="kv-retirement-fatal-log", daemon=True
+        )
+        log_thread.start()
+        log_thread.join(timeout=_FAIL_STOP_LOG_JOIN_TIMEOUT_S)
+    finally:
+        hang_detector.propagate_hard_kill(diagnostics=False, communicator=communicator)
 
 
 @dataclass(frozen=True)

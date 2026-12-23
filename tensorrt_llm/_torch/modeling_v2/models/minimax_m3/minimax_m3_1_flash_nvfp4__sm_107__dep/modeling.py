@@ -192,7 +192,7 @@ def dep_runtime_hooks() -> RuntimeHooks:
         draft_pool_fixes=True,
         draft_kv_reserve_guard=fixes,
         context_onehot_index_fill=True,
-        kv_fabric_write=True,
+        kv_direct_peer_copy=True,
         bounce_scatter_on_order_stream=True,
         # Generation worker: each admitted request's decode headroom reserved (no tier below GPU), and the
         # executor thread on two dedicated cores.

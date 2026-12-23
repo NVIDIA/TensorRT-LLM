@@ -39,7 +39,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MixedMambaHybridCacheManager,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, SchedulerConfig
+from tensorrt_llm.llmapi.llm_args import (
+    CacheTransceiverConfig,
+    DirectPeerCopyConfig,
+    SchedulerConfig,
+)
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -349,3 +353,48 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
     )
     assert bound.arguments["kv_cache_manager"] is manager
     assert bound.arguments["mamba_cache_manager"] is (manager if keeps_recurrent_state else None)
+
+
+@pytest.mark.parametrize(
+    ("direct_peer_copy", "runtime", "model_default", "resolved"),
+    [
+        # An unset enable takes the model default, which copies with the copy engine.
+        (None, "PYTHON", True, {"copy_method": "copy_engine"}),
+        # An explicit copy method stays when the model default turns direct peer copy on.
+        ({"copy_method": "sm_kernel"}, "PYTHON", True, {"copy_method": "sm_kernel"}),
+        ({"copy_method": "auto"}, "PYTHON", True, {"copy_method": "auto"}),
+        # An explicit enable wins over the model default.
+        ({"enable": False}, "PYTHON", True, None),
+        (
+            {"enable": True, "copy_method": "sm_kernel"},
+            "PYTHON",
+            False,
+            {"copy_method": "sm_kernel"},
+        ),
+        # The C++ transceiver has no direct peer copy, so the model default does not turn it on.
+        (None, None, True, None),
+    ],
+)
+def test_direct_peer_copy_is_decided_from_the_config_and_the_model(
+    direct_peer_copy: dict | None, runtime: str | None, model_default: bool, resolved: dict | None
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_direct_peer_copy
+
+    config = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime=runtime, direct_peer_copy=direct_peer_copy
+    )
+    resolve_direct_peer_copy(config, model_default)
+    assert config._resolved_direct_peer_copy == (
+        None if resolved is None else DirectPeerCopyConfig(enable=True, **resolved)
+    )
+
+
+def test_direct_peer_copy_is_decided_again_for_each_executor() -> None:
+    """Executors that share the arguments each decide from the request and their model."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_direct_peer_copy
+
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
+    resolve_direct_peer_copy(config, model_default=True)
+    assert config._resolved_direct_peer_copy is not None
+    resolve_direct_peer_copy(config, model_default=False)
+    assert config._resolved_direct_peer_copy is None

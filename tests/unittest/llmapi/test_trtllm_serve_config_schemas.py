@@ -76,6 +76,25 @@ _COLD_PAGE_FORMAT_CASES = [
 ]
 
 
+# (direct_peer_copy, valid) pairs that DirectPeerCopyConfig accepts or rejects: one case per rule.
+_DIRECT_PEER_COPY_CASES = [
+    (
+        {
+            "enable": True,
+            "copy_engine_min_bytes": 16 * 1024 * 1024,
+            "sm_kernel_max_ctas": 1024,
+            "idle_unmap_timeout_s": 31536000,
+        },
+        True,
+    ),
+    ({"copy_engine_min_bytes": 16 * 1024 * 1024 + 1}, False),
+    ({"copy_engine_min_bytes": "128KiB"}, False),
+    ({"sm_kernel_max_ctas": 0}, False),
+    ({"sm_kernel_max_ctas": 1025}, False),
+    ({"idle_unmap_timeout_s": 31536001}, False),
+]
+
+
 @pytest.mark.parametrize(
     ("filename", "config", "valid"),
     [
@@ -386,6 +405,23 @@ _COLD_PAGE_FORMAT_CASES = [
             (filename, config, valid)
             for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA)
             for config, valid in _COLD_PAGE_FORMAT_CASES
+        ),
+        # DirectPeerCopyConfig rules, in both serving schemas.
+        *(
+            (
+                generator.SERVE_SCHEMA,
+                {"cache_transceiver_config": {"direct_peer_copy": config}},
+                valid,
+            )
+            for config, valid in _DIRECT_PEER_COPY_CASES
+        ),
+        *(
+            (
+                generator.DISAGG_SCHEMA,
+                {"generation_servers": {"cache_transceiver_config": {"direct_peer_copy": config}}},
+                valid,
+            )
+            for config, valid in _DIRECT_PEER_COPY_CASES
         ),
         (generator.DISAGG_SCHEMA, {"backend": "pytorch"}, True),
         (generator.DISAGG_SCHEMA, {"backend": "_autodeploy"}, False),
@@ -1199,6 +1235,20 @@ def test_cold_page_format_rules_match_runtime(config: dict, valid: bool) -> None
 
     try:
         ColdPageQuantizationCompressionConfig(**config["kv_cache_compression_config"])
+    except ValidationError:
+        assert not valid
+    else:
+        assert valid
+
+
+@pytest.mark.parametrize(("config", "valid"), _DIRECT_PEER_COPY_CASES)
+def test_direct_peer_copy_rules_match_runtime(config: dict, valid: bool) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+
+    try:
+        DirectPeerCopyConfig(**config)
     except ValidationError:
         assert not valid
     else:

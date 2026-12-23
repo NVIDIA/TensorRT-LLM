@@ -412,6 +412,43 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
     assert not owner.close()
 
 
+class _FailStop(BaseException):
+    """Raised in place of the fail-stop, which never returns.
+
+    Like the endless wait after the kill, it passes through the handlers of ordinary errors.
+    """
+
+
+def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without physical ownership, a failed result lets both sides release the request's pages.
+
+    A failed direct peer copy without proof that it stopped must not return that result, also
+    when the bounce drain of the destination is unproven.
+    """
+    fail_stop = Mock(side_effect=_FailStop)
+    monkeypatch.setattr(transfer_mod, "_fail_stop", fail_stop)
+    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=12))
+    status = Mock(wait=Mock(return_value=False), is_unquiesced=Mock(return_value=True))
+    status.last_status_str.return_value = "copy fault"
+    status.wait_for_bounce_scatter_drain.return_value = False
+    sender = object.__new__(transfer_mod.Sender)
+    sender.shutdown = Mock()  # No sockets or worker threads were created by this fixture.
+    sender._enforce_physical_ownership = False
+    sender._agent = Mock(
+        bounce_enabled=True,
+        submit_transfer_requests=Mock(return_value=status),
+        check_remote_descs=Mock(return_value=True),
+    )
+    request = Mock(op=transfer_mod.TransferOp.WRITE, remote_name="peer")
+
+    with pytest.raises(_FailStop):
+        sender._submit_transfer(task, 7, request)
+    (reason,) = fail_stop.call_args.args
+    assert "request 12" in reason and "copy fault" in reason
+
+
 @pytest.mark.parametrize("kill_raises", [False, True])
 def test_failed_termination_cannot_reopen_admission_or_retire_roots(
     monkeypatch: pytest.MonkeyPatch, kill_raises: bool

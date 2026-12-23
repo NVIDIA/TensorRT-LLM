@@ -264,11 +264,12 @@ public:
     }
 
     AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions, std::string bounceHandshake = {},
-        std::vector<VramRegionMeta> dramRegions = {})
+        std::vector<VramRegionMeta> dramRegions = {}, std::string directPeerCopyExport = {})
         : mBackendAgentDesc{std::move(backendAgentDesc)}
         , mVramRegions{std::move(vramRegions)}
         , mBounceHandshake{std::move(bounceHandshake)}
         , mDramRegions{std::move(dramRegions)}
+        , mDirectPeerCopyExport{std::move(directPeerCopyExport)}
     {
     }
 
@@ -306,8 +307,18 @@ public:
         return mBounceHandshake;
     }
 
-    /// Serialize the entire AgentDesc (backend blob + VMM regions + bounce handshake + optional DRAM regions)
-    /// into an opaque string.
+    /// Opaque export of this agent's registered VRAM for direct peer copy (shareable handles or the
+    /// means to fetch them, per region, with a registration epoch). Like the NIXL metadata it lets
+    /// its holder write this agent's registered memory. Empty when direct peer copy is off or
+    /// nothing is exportable; an empty export keeps the serialized bytes identical to an agent
+    /// without direct peer copy.
+    [[nodiscard]] std::string const& getDirectPeerCopyExport() const noexcept
+    {
+        return mDirectPeerCopyExport;
+    }
+
+    /// Serialize the entire AgentDesc (backend blob + VMM regions + bounce handshake + optional DRAM regions
+    /// + optional direct peer copy export) into an opaque string.
     [[nodiscard]] std::string serialize() const;
 
     /// Deserialize an opaque string back into an AgentDesc.
@@ -318,6 +329,7 @@ private:
     std::vector<VramRegionMeta> mVramRegions;
     std::string mBounceHandshake;
     std::vector<VramRegionMeta> mDramRegions;
+    std::string mDirectPeerCopyExport;
 };
 
 // `TransferOp` is an enumeration that represents the types of transfer operations.
@@ -406,6 +418,14 @@ public:
         return false;
     }
 
+    /// True when the transfer is in a terminal state but nothing proves that it stopped reading the local source and
+    /// writing the destination. Then the caller must keep both the local source memory and the destination memory: it
+    /// must not reuse or free them. NIXL and bounce statuses always return false.
+    [[nodiscard]] virtual bool isUnquiesced() const
+    {
+        return false;
+    }
+
     /// Human-readable detail for the most recent terminal state (empty when unavailable). Backends
     /// override this so a kFAILURE from wait() can carry its cause to the caller.
     [[nodiscard]] virtual std::string getLastStatusStr() const
@@ -418,6 +438,36 @@ public:
     {
         return true;
     }
+};
+
+/// How direct peer copy moves bytes. kAUTO picks per request by average descriptor size.
+enum class DirectPeerCopyMethod : uint8_t
+{
+    kAUTO,
+    kCOPY_ENGINE,
+    kSM_KERNEL,
+};
+
+/// Direct peer copy: the copying agent maps a peer's exported KV memory (CUDA FABRIC or POSIX
+/// file-descriptor shareable handles) into its own address space and issues the copies itself
+/// (SM kernel or copy engine) instead of one NIXL operation per descriptor. Peers it cannot map
+/// and requests that do not qualify keep the bounce / NIXL paths.
+struct DirectPeerCopyConfig
+{
+    /// Off by default. When true, this agent exports its registered VRAM and maps peers it copies to.
+    bool enable{false};
+    DirectPeerCopyMethod copyMethod{DirectPeerCopyMethod::kAUTO};
+    /// kAUTO only: a request whose average descriptor size after coalescing is at least this many
+    /// bytes uses the copy engine; smaller ones use the SM kernel. The default is the measured
+    /// crossover while the GPU also computes.
+    uint64_t copyEngineMinBytes{128ULL << 10};
+    /// Upper bound on the CTAs that the SM kernel may use. At most two CTAs share an SM. The default
+    /// is the measured choice while the GPU also computes. It bounds the whole agent: every SM kernel
+    /// copy runs on one stream, so their CTAs never add up.
+    uint32_t smKernelMaxCtas{8};
+    /// Unmap a peer's mapping that no copy used for this many seconds (a crashed peer then stops
+    /// holding its memory here); the next copy re-imports it. 0 disables the idle unmap.
+    double idleUnmapTimeoutS{300.0};
 };
 
 struct BaseAgentConfig
@@ -464,6 +514,8 @@ struct BaseAgentConfig
     /// Optional explicit host NUMA node override when enableNumaAffinity is true. When unset, the
     /// agent auto-detects the host NUMA node closest to the active CUDA device.
     std::optional<int> numaNode{std::nullopt};
+    /// Direct peer copy settings (NIXL agent only; other agents ignore them).
+    DirectPeerCopyConfig directPeerCopy{};
 };
 
 class BaseTransferAgent

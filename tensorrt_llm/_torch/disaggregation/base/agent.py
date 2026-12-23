@@ -89,6 +89,14 @@ class TransferStatus(ABC):
     @abstractmethod
     def wait(self, timeout_ms: int | None = None) -> bool: ...
 
+    def is_unquiesced(self) -> bool:
+        """Whether the transfer ended without proof that its copy stopped.
+
+        Such a copy can still write into the destination memory, so no caller may release it.
+        Only a failed direct peer copy can be unquiesced.
+        """
+        return False
+
 
 class BaseTransferAgent(ABC):
     @abstractmethod
@@ -119,6 +127,19 @@ class BaseTransferAgent(ABC):
     def shutdown(self) -> None:
         """Quiesce backend resources; idempotent; drains in-flight ops before returning."""
         ...
+
+    @property
+    def direct_peer_copy_enabled(self) -> bool:
+        """Whether direct peer copy is on. Only the C++ NIXL agent has direct peer copy."""
+        return False
+
+    def stop_direct_peer_copy(self) -> bool:
+        """Stop direct peer copy for the rest of the life of this agent.
+
+        Returns:
+            True when no direct peer copy can still access local or peer memory.
+        """
+        return True
 
 
 def _force_py_nixl_kv_transfer() -> bool:

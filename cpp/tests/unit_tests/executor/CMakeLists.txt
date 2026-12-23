@@ -152,6 +152,9 @@ endif()
 # NIXL_ROOT, so it is safe to descend unconditionally.
 add_subdirectory(bounce)
 
+# Direct peer copy (nixl_utils/direct/): host tests and a GPU test.
+add_subdirectory(directPeerCopy)
+
 # Skip MOONCAKE related tests on Rocky8
 set(IS_ROCKY8 FALSE)
 if(EXISTS "/etc/redhat-release")

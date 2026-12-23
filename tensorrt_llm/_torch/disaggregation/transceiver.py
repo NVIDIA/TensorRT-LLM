@@ -44,6 +44,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     KvCacheTransceiver,
     is_gen_only_no_context_benchmark,
 )
+from tensorrt_llm._torch.disaggregation.lifecycle.retirement import fail_stop
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     supports_context_first_bf16,
 )
@@ -80,7 +81,6 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     is_standalone_draft_group,
 )
 from tensorrt_llm._torch.distributed.communicator import Distributed
-from tensorrt_llm._torch.pyexecutor import hang_detector
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
     KVCacheManagerV2,
@@ -101,7 +101,6 @@ if TYPE_CHECKING:
     from mpi4py import MPI
 
 _FP4_MLA_OWNERSHIP_BRIDGE_ENV = "TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE"
-_FATAL_LOG_JOIN_TIMEOUT_S = 0.5
 
 
 def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
@@ -143,21 +142,9 @@ def _fail_unproven_kv_transfer(
         event: The first deadline or ownership-handoff failure; never release proof.
         communicator: Validated executor world captured before the watchdog starts.
     """
-    try:
-        log_thread = threading.Thread(
-            target=_log_unproven_kv_transfer,
-            args=(event,),
-            name="kv-retirement-fatal-log",
-            daemon=True,
-        )
-        log_thread.start()
-        # Allow a fast diagnostic to finish without waiting indefinitely for
-        # a blocked handler. Admission and unresolved roots remain fenced.
-        log_thread.join(timeout=_FATAL_LOG_JOIN_TIMEOUT_S)
-    finally:
-        # Do not call PyExecutor._handle_errors(), request termination, or
-        # transceiver.shutdown(): their normal cleanup may recycle KV pages.
-        hang_detector.propagate_hard_kill(diagnostics=False, communicator=communicator)
+    # Admission and unresolved roots stay fenced. Do not call PyExecutor._handle_errors(), request
+    # termination, or transceiver.shutdown(): their normal cleanup may recycle KV pages.
+    fail_stop(_log_unproven_kv_transfer, event, communicator=communicator)
 
 
 def _warn_retirement_termination_scope(mapping: Mapping) -> None:
@@ -587,6 +574,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ),
                 agent_num_workers=cache_transceiver_config.nixl_num_workers,
                 agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
+                resolved_direct_peer_copy=cache_transceiver_config._resolved_direct_peer_copy,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None
@@ -2440,8 +2428,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 logger.warning(f"TxSession rid={session.disagg_request_id} failed")
                 failed.append(rid)
 
-        # CANCELLED/ERROR are logical terminal states; a fabric write may still
-        # be reading the request's pages. Include each rank's physical-writer
+        # CANCELLED/ERROR are logical terminal states; a transfer-agent write
+        # can still read the request's pages. Include each rank's physical-writer
         # state in the outcome exchange so retirement also requires consensus.
         locally_quiesced = [
             rid for rid in to_process if not self._send_sessions[rid].has_transferring_tasks()

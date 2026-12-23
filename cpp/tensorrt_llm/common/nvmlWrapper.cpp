@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2025, NVIDIA CORPORATION. All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION. All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,14 +32,9 @@ std::shared_ptr<NVMLWrapper> NVMLWrapper::getInstance()
 {
     static std::mutex mutex;
     static std::weak_ptr<NVMLWrapper> instance;
-    std::shared_ptr<NVMLWrapper> result = instance.lock();
-    if (result)
-    {
-        return result;
-    }
-
+    // Every access to `instance` holds the mutex: another thread can assign it after the last wrapper is released.
     std::lock_guard<std::mutex> const lock(mutex);
-    result = instance.lock();
+    std::shared_ptr<NVMLWrapper> result = instance.lock();
     if (!result)
     {
         result = std::shared_ptr<NVMLWrapper>(new NVMLWrapper());
@@ -83,6 +78,7 @@ NVMLWrapper::NVMLWrapper()
     *reinterpret_cast<void**>(&_nvmlDeviceGetMaxPcieLinkGeneration)
         = loadSym(mHandle, "nvmlDeviceGetMaxPcieLinkGeneration");
     *reinterpret_cast<void**>(&_nvmlDeviceGetMaxPcieLinkWidth) = loadSym(mHandle, "nvmlDeviceGetMaxPcieLinkWidth");
+    *reinterpret_cast<void**>(&_nvmlDeviceGetP2PStatus) = loadSym(mHandle, "nvmlDeviceGetP2PStatus");
 
     if (!_nvmlDeviceGetGpuFabricInfoV)
     {
@@ -198,6 +194,16 @@ nvmlReturn_t NVMLWrapper::nvmlDeviceGetMaxPcieLinkWidth(nvmlDevice_t device, uns
         return NVML_ERROR_FUNCTION_NOT_FOUND;
     }
     return (*_nvmlDeviceGetMaxPcieLinkWidth)(device, maxLinkWidth);
+}
+
+nvmlReturn_t NVMLWrapper::nvmlDeviceGetP2PStatus(
+    nvmlDevice_t device1, nvmlDevice_t device2, nvmlGpuP2PCapsIndex_t p2pIndex, nvmlGpuP2PStatus_t* p2pStatus) const
+{
+    if (_nvmlDeviceGetP2PStatus == nullptr)
+    {
+        return NVML_ERROR_FUNCTION_NOT_FOUND;
+    }
+    return (*_nvmlDeviceGetP2PStatus)(device1, device2, p2pIndex, p2pStatus);
 }
 
 bool NVMLWrapper::hasGpuFabricInfoV() const

@@ -4,7 +4,7 @@
 import os
 from dataclasses import dataclass, field
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 import torch
@@ -343,6 +343,35 @@ class TestBindingsNixlTransferStatusRelease(TestCase):
         unraisable.assert_not_called()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not _HAS_CPP_NIXL_BINDING, reason="nixl C++ transfer-agent binding unavailable")
+def test_direct_peer_copy_config_builds_the_real_binding_config():
+    """The Python settings reach the real nanobind types, keyword by keyword."""
+    from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import _direct_peer_copy_config
+    from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
+    from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
+        BaseAgentConfig,
+        DirectPeerCopyMethod,
+    )
+
+    config = _direct_peer_copy_config(
+        DirectPeerCopyConfig(
+            enable=True,
+            copy_method="sm_kernel",
+            copy_engine_min_bytes=4096,
+            sm_kernel_max_ctas=6,
+            idle_unmap_timeout_s=0,
+        )
+    )
+    agent_config = BaseAgentConfig(name="ctx0", direct_peer_copy=config).direct_peer_copy
+    assert agent_config.enable is True
+    assert agent_config.copy_method == DirectPeerCopyMethod.SM_KERNEL
+    assert agent_config.copy_engine_min_bytes == 4096
+    assert agent_config.sm_kernel_max_ctas == 6
+    assert agent_config.idle_unmap_timeout_s == 0.0
+    assert _direct_peer_copy_config(None).enable is False
+
+
 @pytest.mark.skipif(not _HAS_CPP_NIXL_BINDING, reason="nixl C++ transfer-agent binding unavailable")
 class TestBindingsNixlTransferAgentShutdown(TestCase):
     """Cover BindingsNixlTransferAgent.shutdown() (#14137) idempotency.
@@ -400,6 +429,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             num_workers=0,
             enable_numa_affinity=False,
             numa_node=None,
+            direct_peer_copy=ANY,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
 
@@ -437,6 +467,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             num_workers=3,
             enable_numa_affinity=True,
             numa_node=1,
+            direct_peer_copy=ANY,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
 

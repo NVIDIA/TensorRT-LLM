@@ -778,6 +778,11 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 f"{'is' if len(ignored_nixl_fields) == 1 else 'are'} only supported by "
                 "the Python (v2) transceiver; ignored on the C++ transceiver path"
             )
+        direct_peer_copy = cache_transceiver_config.direct_peer_copy
+        if direct_peer_copy is not None and direct_peer_copy.enable:
+            logger.warning(
+                "direct_peer_copy is only supported by the Python (v2) transceiver; ignored on "
+                "the C++ transceiver path")
 
         self.impl = CacheTransceiverCpp(
             kv_cache_manager.impl, total_num_kv_heads_per_layer, head_dim,

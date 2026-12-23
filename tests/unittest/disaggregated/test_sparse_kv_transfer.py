@@ -27,7 +27,6 @@ from tensorrt_llm._torch.disaggregation.base.agent import MemoryType
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
-from tensorrt_llm._torch.disaggregation.native.fabric_writer import coalesce
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
@@ -365,12 +364,6 @@ def test_transfer_groups_keep_the_same_byte_ranges(offload: bool, dkv: bool) -> 
         sender, meta = _sender_and_meta(
             src, dst, [np.array([0, 1])], [np.array([0, 2, 1, 3])], dkv_size=2
         )
-        if not offload:
-            # Fabric copies also respect the size cap.
-            cap = max(p.slot_bytes for p in src.pool_groups[0].pools)
-            _, _, sizes = coalesce(meta.src_ptrs, meta.dst_ptrs, meta.sizes, cap)
-            assert sizes.max() <= cap
-            assert sizes.sum() == meta.sizes.sum()
     else:
         sender, meta = _sender_and_meta(src, dst)
     assert meta.expected_transfers == 1

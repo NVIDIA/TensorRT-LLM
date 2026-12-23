@@ -14,6 +14,7 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import (
 from tensorrt_llm._utils import normalize_disagg_role, str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+                                          DirectPeerCopyConfig,
                                           SparseAttentionConfig,
                                           is_speculators_dspark_config,
                                           translate_speculators_dspark_config)
@@ -94,6 +95,54 @@ def resolve_cache_transceiver_config(
             "Please use transceiver_runtime='CPP' with "
             "kv_cache_config.use_kv_cache_manager_v2=False for MPI, UCX, "
             "or MOONCAKE backends, with a model that supports V1.")
+
+
+# Prefix of environment variables that have no effect. cache_transceiver_config.direct_peer_copy
+# holds these settings.
+_REMOVED_KV_FABRIC_WRITE_ENV_PREFIX = "TRTLLM_KV_FABRIC_WRITE"
+
+
+def _warn_removed_fabric_write_env() -> None:
+    """Warn once when a ``TRTLLM_KV_FABRIC_WRITE*`` variable is set: it has no effect."""
+    removed_env = sorted(
+        name for name in os.environ
+        if name.startswith(_REMOVED_KV_FABRIC_WRITE_ENV_PREFIX))
+    if removed_env:
+        logger.warning_once(
+            f"The environment variables {', '.join(removed_env)} have no effect. Use "
+            "cache_transceiver_config.direct_peer_copy instead. "
+            "TRTLLM_KV_FABRIC_WRITE=0 does not turn direct peer copy off; set "
+            "direct_peer_copy.enable: false.",
+            key="removed_kv_fabric_write_env")
+
+
+def resolve_direct_peer_copy(cache_transceiver_config: CacheTransceiverConfig,
+                             model_default: bool) -> None:
+    """Store the direct peer copy settings to use in ``_resolved_direct_peer_copy``.
+
+    The settings are None when direct peer copy is off. An unset ``enable``
+    takes ``model_default`` (``RuntimeHooks.kv_direct_peer_copy``) with the
+    Python transceiver, and is off with the C++ transceiver. When the model
+    default turns direct peer copy on, an unset ``copy_method`` is
+    ``copy_engine``, so that the copies use no SMs.
+
+    Args:
+        cache_transceiver_config: The transceiver configuration of a
+            disaggregated executor.
+        model_default: Whether the model turns direct peer copy on by default.
+    """
+    _warn_removed_fabric_write_env()
+    requested = (cache_transceiver_config.direct_peer_copy
+                 or DirectPeerCopyConfig())
+    on_by_model = (requested.enable is None and model_default
+                   and cache_transceiver_config.transceiver_runtime == "PYTHON")
+    resolved = None
+    if requested.enable or on_by_model:
+        update = {"enable": True}
+        if on_by_model and "copy_method" not in requested.model_fields_set:
+            update["copy_method"] = "copy_engine"
+        resolved = requested.model_copy(update=update)
+    cache_transceiver_config._resolved_direct_peer_copy = resolved
 
 
 def uses_vswa_kv_cache_layout(

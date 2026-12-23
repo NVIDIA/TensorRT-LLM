@@ -296,6 +296,76 @@ TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
     expectLenientEmptyDram(laterBadDram.serialize());
 }
 
+TEST(AgentDescTest, DirectPeerCopyExportFollowsTheDramTable)
+{
+    std::string const nixlBlob = "nixl_blob_direct";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{{0x550000000000UL, 1073741824, 0}};
+    std::string const exported("direct\0export", 13);
+
+    for (auto const& dram : {std::vector<VramRegionMeta>{}, dramRegions})
+    {
+        AgentDesc const withExport{nixlBlob, vramRegions, "bounce_hs", dram, exported};
+        auto const decoded = AgentDesc::deserialize(withExport.serialize());
+        EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+        EXPECT_EQ(decoded.getBounceHandshake(), "bounce_hs");
+        EXPECT_EQ(decoded.getDramRegions().size(), dram.size());
+        EXPECT_EQ(decoded.getDirectPeerCopyExport(), exported);
+
+        // The section is appended after everything an older reader parses, so those bytes do not change.
+        AgentDesc const withoutExport{nixlBlob, vramRegions, "bounce_hs", dram};
+        auto const legacy = withoutExport.serialize();
+        auto const extended = withExport.serialize();
+        ASSERT_GT(extended.size(), legacy.size());
+        EXPECT_EQ(extended.substr(0, legacy.size()), legacy);
+        EXPECT_TRUE(AgentDesc::deserialize(legacy).getDirectPeerCopyExport().empty());
+    }
+    // An empty export writes nothing.
+    EXPECT_EQ(
+        (AgentDesc{nixlBlob, vramRegions, "", {}, ""}.serialize()), (AgentDesc{nixlBlob, vramRegions}.serialize()));
+}
+
+TEST(AgentDescTest, OptionalTailParsingStopsAtUnknownOrBrokenSections)
+{
+    std::string const nixlBlob = "nixl_blob_tail";
+    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
+    std::vector<VramRegionMeta> const dramRegions{{0x550000000000UL, 65536, 0}};
+    std::string const exported = "export-bytes";
+    constexpr std::uint64_t kDirectTag = 0x4450434F50593031ULL;
+    auto const appendU64 = [](std::string& wire, std::uint64_t value)
+    { wire.append(reinterpret_cast<char const*>(&value), sizeof(value)); };
+
+    // An unknown tag after the export: the export is kept, the rest is ignored.
+    std::string unknownAfter = AgentDesc{nixlBlob, vramRegions, "", dramRegions, exported}.serialize();
+    appendU64(unknownAfter, 0x4655545552453939ULL);
+    appendU64(unknownAfter, 4);
+    auto decoded = AgentDesc::deserialize(unknownAfter);
+    EXPECT_EQ(decoded.getDirectPeerCopyExport(), exported);
+    EXPECT_EQ(decoded.getDramRegions().size(), 1U);
+
+    // An unknown tag before the export: parsing stops there, as nothing after an unknown tag can be skipped.
+    std::string unknownBefore = AgentDesc{nixlBlob, vramRegions, "", dramRegions}.serialize();
+    appendU64(unknownBefore, 0x4655545552453939ULL);
+    appendU64(unknownBefore, kDirectTag);
+    appendU64(unknownBefore, exported.size());
+    unknownBefore += exported;
+    decoded = AgentDesc::deserialize(unknownBefore);
+    EXPECT_TRUE(decoded.getDirectPeerCopyExport().empty());
+    EXPECT_EQ(decoded.getDramRegions().size(), 1U);
+
+    // A length beyond the record: no export, every other field intact.
+    std::string broken = AgentDesc{nixlBlob, vramRegions, "bounce_hs", dramRegions}.serialize();
+    appendU64(broken, kDirectTag);
+    appendU64(broken, 3);
+    broken += "xy";
+    decoded = AgentDesc::deserialize(broken);
+    EXPECT_TRUE(decoded.getDirectPeerCopyExport().empty());
+    EXPECT_EQ(decoded.getBackendAgentDesc(), nixlBlob);
+    EXPECT_EQ(decoded.getBounceHandshake(), "bounce_hs");
+    EXPECT_EQ(decoded.getVramRegions().size(), 1U);
+    EXPECT_EQ(decoded.getDramRegions().size(), 1U);
+}
+
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──
 
 TEST(VmmDescSplitterTest, LookupChunkInfoHit)
