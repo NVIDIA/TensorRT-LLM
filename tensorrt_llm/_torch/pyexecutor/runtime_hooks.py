@@ -330,6 +330,16 @@ class RuntimeHooks:
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
     )
+    # Off by default. When enabled, pinned host buffers prefer the GPU's NUMA node.
+    # This covers stock copy packs, steady MTP staging and standard V2 KV block tables
+    # for the target and separate draft. Custom packs and cross-attention tables keep
+    # their own allocators. DeepSeek V4, CSA2 and the FP4 MLA layout allocate their
+    # own block tables.
+    # Placement requires managed worker affinity and a compatible launcher memory policy.
+    # Small buffers share up to 32 MiB of retained VMM mappings per device and NUMA node.
+    # Larger buffers and VMM misses use registered host pages. If placement fails,
+    # the executor falls back to the usual PyTorch allocator.
+    numa_local_pinned_buffers: bool = field(default=False, kw_only=True)
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
     # Skip host-to-device metadata copies whose values the destination already holds.
@@ -362,6 +372,9 @@ class RuntimeHooks:
     merge_tuned_tactics_across_ranks: bool = False
     # Stage one-model MTP batches with padding, admissions and same-bucket request changes.
     steady_decode_prepare: bool = False
+    # None skips the multi-step protocol. Participating models report their
+    # local opt-in so TP ranks can agree before graph capture and scheduling.
+    multistep_decode_graph: Optional[bool] = None
     # Streaming: also emit a response on decoding iterations 2..N, so the first
     # counted text reaches the client one step after the first token instead of
     # one stream interval later (a reasoning parser holds a leading reasoning

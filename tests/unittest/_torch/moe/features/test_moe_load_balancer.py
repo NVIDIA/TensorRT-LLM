@@ -394,6 +394,69 @@ class TestMoeLoadBalancer(unittest.TestCase):
             # Clean up
             balancer.shutdown()
 
+    def test_real_hierarchical_statistic_update_2d_rank_sum(self):
+        """Verify moe_hierarchical_statistic_update sums all rank rows and formats shape errors."""
+        torch.cuda.set_device(0)
+
+        ep_rank = 0
+        ep_size = 2
+        expert_count = 4
+        top_k = 2
+        slots_per_rank = 3  # 6 total slots = 4 experts + 2 redundant slots
+
+        balancer = MoeLoadBalancer(ep_rank, ep_size, 1)
+        balancer.set_use_gpu_memcpy(True)
+        layer = balancer.add_layer(expert_count, top_k, slots_per_rank)
+        layer.set_initial_weight_assignments([0, 1, 2, 3, 0, 1])
+        balancer.finalize_model()
+
+        dummy_ids = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+        # Row 0 favors expert 0 (100), row 1 favors expert 3 (300).
+        # Summing both rows gives expert 3 both redundant slots (3 replicas vs 1 for expert 0).
+        gathered_stats = torch.tensor([[100, 0, 0, 0], [0, 0, 0, 300]],
+                                      dtype=torch.int32,
+                                      device="cuda")
+        bad_stats = torch.zeros((ep_size, expert_count + 1),
+                                dtype=torch.int32,
+                                device="cuda")
+
+        try:
+            balancer.set_iter_info(True, True)
+            with MoeLoadBalancerIterContext(balancer):
+                layer.start_wait_gpu_stage()
+                layer.done_wait_gpu_stage()
+                with self.assertRaisesRegex(
+                        RuntimeError,
+                        r"\[4\] or \[num_ranks, 4\], got \[2, 5\]"):
+                    torch.ops.trtllm.moe_hierarchical_statistic_update(
+                        bad_stats, layer.statistic_flag_tensor,
+                        layer.single_layer_load_balancer_ptr)
+                layer.update_local_statistic(dummy_ids, True, True)
+                layer.get_local_statistic_tensor()
+                layer.update_statistic_with_gathered_statistic(gathered_stats)
+                layer.start_set_cpu_stage()
+                layer.done_set_cpu_stage()
+
+            # Next iteration's GPU-stage wait guarantees iter 0's placement update finished.
+            balancer.set_iter_info(True, False)
+            with MoeLoadBalancerIterContext(balancer):
+                layer.start_wait_gpu_stage()
+                layer.done_wait_gpu_stage()
+                layer.start_set_cpu_stage()
+                layer.done_set_cpu_stage()
+            torch.cuda.synchronize()
+
+            assignments = layer.single_layer_load_balancer_impl.get_old_rank_expert_ids(
+            )
+            counts = collections.Counter(expert_id for rank_slots in assignments
+                                         for expert_id in rank_slots)
+            self.assertEqual(counts[3], 3)
+            self.assertEqual(counts[0], 1)
+            self.assertEqual(counts[1], 1)
+            self.assertEqual(counts[2], 1)
+        finally:
+            balancer.shutdown()
+
     def test_real_routing_kernel(self):
         """Test the real routing kernel functionality and verify results."""
 

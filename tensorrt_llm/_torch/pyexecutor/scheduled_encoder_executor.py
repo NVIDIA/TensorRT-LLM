@@ -705,8 +705,13 @@ class ScheduledEncoderExecutor:
         ):
             raise ValueError(_MULTIMODAL_INPUT_ERROR)
         check_prompt_capacity(request.num_input_tokens, min(self.max_seq_len, self.max_num_tokens))
-        if mm_data and any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
-            validate_multimodal_output_lengths(mm_data)
+        if mm_data:
+            if self._completion.accepts_multimodal_inputs:
+                validate_mm = getattr(self._runner, "validate_multimodal_request_data", None)
+                if validate_mm is not None:
+                    validate_mm(mm_data)
+            if any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
+                validate_multimodal_output_lengths(mm_data)
         rows, tokens = prompt_cost(item)
         if rows > self.max_batch_size or tokens > self.max_num_tokens:
             raise ValueError(

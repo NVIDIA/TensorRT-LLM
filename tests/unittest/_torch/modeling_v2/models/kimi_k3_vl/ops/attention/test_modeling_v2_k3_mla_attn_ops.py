@@ -522,8 +522,6 @@ def test_context_and_decode_match_backend(kind, tokens_per_block, gen_case, monk
                     cu_q_seqlens=bufs["cu_q_seqlens"],
                     cu_kv_seqlens=bufs["cu_kv_seqlens"],
                     fmha_scheduler_counter=bufs["fmha_scheduler_counter"],
-                    mla_bmm1_scale=bufs["mla_bmm1_scale"],
-                    mla_bmm2_scale=bufs["mla_bmm2_scale"],
                     quant_q_buffer=bufs["quant_q_buffer"],
                 )
                 if side == 0:
@@ -536,12 +534,22 @@ def test_context_and_decode_match_backend(kind, tokens_per_block, gen_case, monk
                             attention_input_type=AttentionInputType.generation_only,
                             out_scale=None,
                             output=out,
+                            bmm1_scale=bufs["mla_bmm1_scale"],
+                            bmm2_scale=bufs["mla_bmm2_scale"],
                             **decode_args,
                         ),
                     )
                 else:
                     assert ops.attn.cute_dsl_decode_applies(gen, fq, md, out, None) == expect_cute
-                    ops.attn.mla_decode(gen, fq, md, out, **decode_args)
+                    ops.attn.mla_decode(
+                        gen,
+                        fq,
+                        md,
+                        out,
+                        mla_bmm1_scale=bufs["mla_bmm1_scale"],
+                        mla_bmm2_scale=bufs["mla_bmm2_scale"],
+                        **decode_args,
+                    )
                 results.append((bufs, out))
             assert len(decode_calls) == (2 if expect_cute else 0), decode_calls
             (b_bufs, b_out), (f_bufs, f_out) = results

@@ -144,7 +144,6 @@ class H3TrtllmAttentionBase(H3AdapterBase):
         num_heads: int,
         head_dim: int,
         runtime: H3AttentionRuntime | None = None,
-        attention_metadata_state: dict | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
     ) -> None:
@@ -154,8 +153,6 @@ class H3TrtllmAttentionBase(H3AdapterBase):
             num_heads: Local query head count.
             head_dim: Per-head channel width.
             runtime: Shared ``H3AttentionRuntime`` holding workspaces and plan caches.
-            attention_metadata_state: Optional metadata dict stored on ``self.metadata_state``
-                for subclass compatibility (e.g. ``H3PrimsDenseAttention``).
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
         """
@@ -163,4 +160,3 @@ class H3TrtllmAttentionBase(H3AdapterBase):
         self.num_kv_heads = num_kv_heads or num_heads
         self.layer_idx = layer_idx
         self.runtime = runtime if runtime is not None else H3AttentionRuntime()
-        self.metadata_state = attention_metadata_state

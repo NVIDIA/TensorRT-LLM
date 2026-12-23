@@ -208,9 +208,10 @@ def _kernel_for(
     grid: int,
     pdl: int,
     fp32: bool = False,
+    peer_ilp: bool = False,
 ):
     """The compiled launcher of this call's shape (compiled here on first use, outside capture), its tensor
-    arguments and the stream."""
+    arguments and the stream. `peer_ilp`: the kernel's peer_ilp form (see allgather_cast_kernel; same bits)."""
     import cuda.bindings.driver as cuda_driver
     import cutlass.cute as cute
 
@@ -234,7 +235,7 @@ def _kernel_for(
     use_pdl = LAUNCH_PDL if pdl < 0 else bool(pdl)
     stream = cuda_driver.CUstream(torch.cuda.current_stream(shard.device).cuda_stream)
     consts = _consts(rows, cols, world, grid, fp32)
-    key = consts + (use_pdl,)
+    key = consts + (use_pdl,) + ((True,) if peer_ilp else ())
     fn = _compiled.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
@@ -247,7 +248,7 @@ def _kernel_for(
                 fn = _compiled[key] = cute_aot.compile_or_load(
                     f"allgather_cast {key}",
                     lambda: cute.compile(
-                        kern.allgather_cast, *args, int(rank), *consts, use_pdl, stream
+                        kern.allgather_cast, *args, int(rank), *consts, use_pdl, stream, peer_ilp
                     ),
                     sources=cute_aot.py_files(str(Path(__file__).resolve().parent)),
                 )
@@ -264,17 +265,20 @@ def _allgather_cast(
     world: int,
     grid: int,
     pdl: int,
+    peer_ilp: bool = False,
 ) -> torch.Tensor:
     out = torch.empty(
         shard.shape[0], world * shard.shape[1], dtype=torch.float32, device=shard.device
     )
-    fn, args, stream = _kernel_for(shard, out, ws_uc, ws_mc, ws_flags, rank, world, grid, pdl)
+    fn, args, stream = _kernel_for(
+        shard, out, ws_uc, ws_mc, ws_flags, rank, world, grid, pdl, peer_ilp=peer_ilp
+    )
     fn(*args, int(rank), stream)
     return out
 
 
 @_allgather_cast.register_fake
-def _(shard, ws_uc, ws_mc, ws_flags, rank, world, grid, pdl):
+def _(shard, ws_uc, ws_mc, ws_flags, rank, world, grid, pdl, peer_ilp=False):
     return shard.new_empty((shard.shape[0], world * shard.shape[1]), dtype=torch.float32)
 
 
@@ -317,11 +321,19 @@ def gather_last_dim_f32(logits: torch.Tensor, ws_uc, ws_mc, ws_flags, rank, worl
 
 
 def is_compiled(
-    rows: int, cols: int, world: int, grid: int = 0, device=None, fp32: bool = False
+    rows: int,
+    cols: int,
+    world: int,
+    grid: int = 0,
+    device=None,
+    fp32: bool = False,
+    peer_ilp: bool = False,
 ) -> bool:
-    """Whether the (rows, cols, world, grid) shape is compiled (for the caller's capture-time decision)."""
+    """Whether the (rows, cols, world, grid) shape is compiled (for the caller's capture-time decision), in the
+    `peer_ilp` form or not."""
     grid = grid if grid > 0 else _default_grid(rows, device, world, fp32)
-    return _consts(rows, cols, world, grid, fp32) + (LAUNCH_PDL,) in _compiled
+    key = _consts(rows, cols, world, grid, fp32) + (LAUNCH_PDL,) + ((True,) if peer_ilp else ())
+    return key in _compiled
 
 
 def _all_ranks_ok(mapping, cols: int, group, ok: bool) -> bool:
@@ -339,13 +351,15 @@ def precompile(
     device,
     group=None,
     agree: Optional[Callable[[bool], bool]] = None,
+    peer_ilp: bool = False,
 ) -> bool:
     """Compile every row count in ``rows`` outside capture, then run each shape once (collective: every rank).
 
     The compiles launch nothing. ``agree`` (every rank's verdict, e.g. a TP all-reduce of success) is consulted
     between the compiles and the first launch, so a compile that fails on one rank turns the item off on every rank
     instead of leaving its peers polling for flags it never raises; without ``agree`` the workspace's communicator
-    gives that verdict. Returns whether the shapes are ready."""
+    gives that verdict. `peer_ilp`: compile the kernel's peer_ilp form (the calls must pass it too). Returns
+    whether the shapes are ready."""
     ws = workspace_args(mapping, cols, group)
     ok = True
     try:
@@ -353,8 +367,9 @@ def precompile(
             shard = torch.zeros(r, cols, dtype=torch.bfloat16, device=device)
             out = torch.empty(r, ws["world"] * cols, dtype=torch.float32, device=device)
             _kernel_for(
-                shard, out, ws["ws_uc"], ws["ws_mc"], ws["ws_flags"], ws["rank"], ws["world"], 0, -1
-            )
+                shard, out, ws["ws_uc"], ws["ws_mc"], ws["ws_flags"], ws["rank"], ws["world"], 0, -1,
+                peer_ilp=peer_ilp,
+            )  # fmt: skip
     except Exception as exc:  # noqa: BLE001 -- reported to every rank through ``agree``
         from tensorrt_llm.logger import logger
 
@@ -364,7 +379,9 @@ def precompile(
     if not ok:
         return False
     for r in rows:
-        allgather_cast(torch.zeros(r, cols, dtype=torch.bfloat16, device=device), **ws)
+        allgather_cast(
+            torch.zeros(r, cols, dtype=torch.bfloat16, device=device), **ws, peer_ilp=peer_ilp
+        )
     torch.cuda.synchronize()
     return True
 
@@ -408,6 +425,7 @@ class AllgatherCast(OpWrapper):
     ``shard`` bf16 [rows, S] contiguous (rows <= MAX_ROWS, S a multiple of 8): this rank's vocabulary columns.
     ``ws_*``, ``rank``, ``world``: ``workspace_args``'s. ``grid``: CTAs (0 picks).
     ``pdl``: -1 launches as LAUNCH_PDL (off); 0 / 1 force it (measurement only).
+    `peer_ilp`: the kernel's peer_ilp form (see allgather_cast_kernel), the same bits; every rank passes the same.
 
     Every rank returns the same tensor. The call is a collective: every rank of the group calls it with the same
     rows, S and grid, in the same order.
@@ -467,9 +485,18 @@ class AllgatherCast(OpWrapper):
         world: int,
         grid: int = 0,
         pdl: int = -1,
+        peer_ilp: bool = False,
     ) -> torch.Tensor:
         return _allgather_cast(
-            shard, ws_uc, ws_mc, ws_flags, int(rank), int(world), int(grid), int(pdl)
+            shard,
+            ws_uc,
+            ws_mc,
+            ws_flags,
+            int(rank),
+            int(world),
+            int(grid),
+            int(pdl),
+            bool(peer_ilp),
         )
 
     def reference(self, shards_in_rank_order: Sequence[torch.Tensor]) -> torch.Tensor:
@@ -489,6 +516,7 @@ class AllgatherCast(OpWrapper):
         world: int,
         grid: int = 0,
         pdl: int = -1,
+        peer_ilp: bool = False,
     ) -> None:
         assert supports(shard, world), (tuple(shard.shape), shard.dtype, shard.is_contiguous())
         assert 0 <= rank < world, (rank, world)
