@@ -444,7 +444,7 @@ def _selects_model_sweep(session: pytest.Session) -> bool:
     selected = {
         item.callspec.params["name"]
         for item in session.items
-        if getattr(item, "function", None) is test_attention_backend
+        if isinstance(item, pytest.Function) and item.function is test_attention_backend
     }
     return selected >= MODEL_CASES.keys() - _POST_MERGE_CASE_NAMES
 
