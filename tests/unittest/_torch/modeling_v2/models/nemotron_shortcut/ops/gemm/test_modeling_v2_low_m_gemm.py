@@ -250,6 +250,32 @@ def test_fp8_merged_gemm_preq_64_extreme_scales() -> None:
             torch.testing.assert_close(got_part, ref_part, rtol=0, atol=0)
             torch.testing.assert_close(got_part, expected_2p126.expand_as(got_part), rtol=0, atol=0)
 
+    # Case 5: single-step FP64->BF16 rounding boundary (0x3f800001 * 0x7f7f7ffe < 0x7f7f8000).
+    # Double rounding through FP32 overflows to +Inf; kernel and reference must return 0x7f7f.
+    import struct
+
+    s_lo = struct.unpack("<f", struct.pack("<I", 0x3F800001))[0]
+    s_hi = struct.unpack("<f", struct.pack("<I", 0x7F7F7FFE))[0]
+    w_one = torch.zeros((n_tot, k), device="cuda", dtype=torch.bfloat16)
+    w_one[:, 0] = 1.0
+    w_one_fp8 = w_one.to(torch.float8_e4m3fn).contiguous()
+    x_one = torch.zeros((64, k), device="cuda", dtype=torch.bfloat16)
+    x_one[:, 0] = 1.0
+    x_one_fp8 = x_one.to(torch.float8_e4m3fn).contiguous()
+    s_in_edge = torch.tensor([s_lo], device="cuda", dtype=torch.float32)
+    s_w_edge = torch.full((len(seg),), s_hi, device="cuda", dtype=torch.float32)
+    ws0_edge, scol_edge = make_merged_fp8_scales(s_w_edge, seg)
+    res_edge = fp8_merged_gemm(
+        x_one, w_one_fp8, s_w_edge, s_in_edge, ws0_edge, scol_edge, split_out, seg, x_fp8=x_one_fp8
+    )
+    assert res_edge is not None
+    ref_edge = fp8_merged_gemm.reference(
+        x_one, w_one_fp8, s_w_edge, s_in_edge, ws0_edge, scol_edge, split_out, seg, x_fp8=x_one_fp8
+    )
+    for got_part, ref_part in zip(res_edge, ref_edge):
+        assert (got_part.view(torch.int16) == 0x7F7F).all()
+        assert (ref_part.view(torch.int16) == 0x7F7F).all()
+
 
 @pytest.mark.parametrize(
     "cell", nvfp4_low_m_gemm.CELLS, ids=[c.why[:48] for c in nvfp4_low_m_gemm.CELLS]

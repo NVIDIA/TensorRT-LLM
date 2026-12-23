@@ -30,6 +30,39 @@ __all__ = [
 ]
 
 
+def _round_fp64_to_bf16(x: torch.Tensor) -> torch.Tensor:
+    """Round FP64 values directly to BF16 with single-step IEEE-754 RNE rounding."""
+    bits = x.view(torch.int64)
+    sign = (bits >> 48) & 0x8000
+    exp64 = (bits >> 52) & 0x7FF
+    frac64 = bits & ((1 << 52) - 1)
+    bf16_exp = exp64 - 896
+
+    norm_mant = frac64 >> 45
+    norm_rem = frac64 & ((1 << 45) - 1)
+    norm_half = 1 << 44
+    norm_inc = (norm_rem > norm_half) | ((norm_rem == norm_half) & ((norm_mant & 1) == 1))
+    norm_out = sign | (((bf16_exp << 7) | norm_mant) + norm_inc.to(torch.int64))
+
+    sig = (1 << 52) | frac64
+    shift = (942 - exp64).clamp(46, 55)
+    sub_mant = sig >> shift
+    sub_half = torch.ones_like(shift) << (shift - 1)
+    sub_rem = sig & ((sub_half << 1) - 1)
+    sub_inc = (sub_rem > sub_half) | ((sub_rem == sub_half) & ((sub_mant & 1) == 1))
+    sub_out = torch.where(exp64 == 0, sign, sign | (sub_mant + sub_inc.to(torch.int64)))
+
+    is_special = exp64 == 0x7FF
+    nan_out = sign | 0x7FC0 | ((frac64 >> 45) & 0x3F)
+    inf_out = sign | 0x7F80
+    special_out = torch.where(frac64 != 0, nan_out, inf_out)
+
+    out = torch.where(bf16_exp <= 0, sub_out, norm_out)
+    out = torch.where(bf16_exp >= 255, inf_out, out)
+    out = torch.where(is_special, special_out, out)
+    return out.to(torch.int16).view(torch.bfloat16)
+
+
 def _fp8_merged_ref(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -58,7 +91,10 @@ def _fp8_merged_ref(
     with true_fp32_matmul():
         for i, sr in enumerate(segment_rows):
             dot = (x_q_f @ weight[offset : offset + sr].float().t()).double()
-            parts.append(((dot * scale_a64) * ws64[i]).to(x.dtype))
+            scaled = (dot * scale_a64) * ws64[i]
+            parts.append(
+                _round_fp64_to_bf16(scaled) if x.dtype == torch.bfloat16 else scaled.to(x.dtype)
+            )
             offset += sr
     full = torch.cat(parts, dim=-1)
     return full[:, :split_out].contiguous(), full[:, split_out:].contiguous()
@@ -66,6 +102,10 @@ def _fp8_merged_ref(
 
 class Fp8MergedGemm(OpWrapper):
     """Run concatenated FP8 projections with per-segment weight scales and split at ``split_out``.
+
+    The low-M CuTe DSL path (``rows <= MAX_ROWS``) multiplies ``input_scale * weight_scale`` in
+    FP32 and assumes their product stays finite in FP32; the cuBLAS rescale-split path widens the
+    epilogue scaling to FP64 with single-step rounding to BF16.
 
     Returns ``None`` when the caller should fall back to separate projections:
     - ``rows > CUBLAS_RESCALE_MAX_ROWS``

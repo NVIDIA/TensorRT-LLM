@@ -51,7 +51,10 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     RoleLayout,
 )
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
-from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
+from tensorrt_llm._torch.locality_domain_utils import (
+    is_locality_domain_enabled,
+    is_locality_domain_supported,
+)
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
 from tensorrt_llm._torch.utils import helix_local_len, maybe_compile
@@ -1724,10 +1727,37 @@ def _lower_gpu_granularity_boundary(quota: int) -> Optional[int]:
     return lo
 
 
-def _min_native_gpu_bytes(
-    config: KVCacheManagerConfigPy, granularity: int, *, num_locality_domains: int = 1
-) -> int:
-    """Return the rounded native minimum GPU bytes that ``StorageManager`` requires."""
+def _has_effective_swa_scratch(config: KVCacheManagerConfigPy) -> bool:
+    """Return whether ``swa_scratch_reuse`` allocates scratch slots for any layer."""
+    return config.swa_scratch_reuse is not None and any(
+        isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is not None
+        for layer in config.layers
+    )
+
+
+def _initial_locality_domains(enable_locality_domains: bool) -> int:
+    """Return the pre-chunk-check locality domain count matching C++ resolveNumLocalityDomains."""
+    if not enable_locality_domains:
+        return 1
+    mock = os.environ.get("TRT_LLM_MOCK_LOCALIZATION_SUPPORT")
+    if mock == "0":
+        return 1
+    if mock == "1":
+        return 2
+    return 2 if is_locality_domain_supported() else 1
+
+
+def _collect_gpu_pool_groups(
+    config: KVCacheManagerConfigPy,
+) -> tuple[
+    dict[tuple[Any, ...], dict[tuple[int, int, bool], int]],
+    dict[tuple[Any, ...], AttnLifeCycle],
+    dict[
+        tuple[ReusePolicy, tuple[int, ...], tuple[bool, ...], Optional[int]],
+        list[tuple[Any, ...]],
+    ],
+]:
+    """Derive lifecycle and pool-group descriptors matching ``StorageManager``."""
     tokens_per_block = config.tokens_per_block
     lc_groups: dict[tuple[Any, ...], dict[tuple[int, int, bool], int]] = defaultdict(
         lambda: defaultdict(int)
@@ -1797,6 +1827,37 @@ def _min_native_gpu_bytes(
             fixed_region_idx,
         )
         pool_groups[pg_key].append(lc_key)
+
+    return lc_groups, lc_objs, pool_groups
+
+
+def _resolve_effective_locality_domains(
+    config: KVCacheManagerConfigPy, gpu_quota: int, enable_locality_domains: bool
+) -> int:
+    """Return the effective locality domain count matching ``StorageManager``."""
+    domains = _initial_locality_domains(enable_locality_domains)
+    if domains <= 1:
+        return 1
+    gran = _gpu_alloc_granularity(gpu_quota)
+    _, _, pool_groups = _collect_gpu_pool_groups(config)
+    chunk_bytes = 0
+    for pg_key in pool_groups:
+        slot_sizes = pg_key[1]
+        chunk_slots = 1
+        for sz in slot_sizes:
+            if sz > 0:
+                chunk_slots = math.lcm(chunk_slots, gran // math.gcd(gran, sz))
+        chunk_bytes += chunk_slots * sum(slot_sizes)
+    max_chunk_bytes = max(gpu_quota // domains // 16, 64 * gran)
+    return 1 if chunk_bytes > max_chunk_bytes else domains
+
+
+def _min_native_gpu_bytes(
+    config: KVCacheManagerConfigPy, granularity: int, *, num_locality_domains: int = 1
+) -> int:
+    """Return the rounded native minimum GPU bytes that ``StorageManager`` requires."""
+    tokens_per_block = config.tokens_per_block
+    lc_groups, lc_objs, pool_groups = _collect_gpu_pool_groups(config)
 
     swa_floors = []
     lc_floor: dict[tuple[Any, ...], int] = {}
@@ -4424,6 +4485,32 @@ class KVCacheManagerV2(BaseResourceManager):
                                 tokens = int(min(tokens, synced_tokens))
                             required = self._attention_quota_for_tokens(config, tokens)
                             gpu.quota = min(gpu_byte_limit, max(gpu.quota, required))
+                            if (
+                                self._model_reserved_bytes > 0
+                                and gpu_byte_limit < sys.maxsize
+                                and _resolve_effective_locality_domains(
+                                    config, gpu.quota, enable_locality_domains
+                                )
+                                == 1
+                            ):
+                                draft_gran = _gpu_alloc_granularity(gpu.quota)
+                                if pad_up(gpu.quota, draft_gran) > gpu_byte_limit:
+                                    aligned_draft = (gpu_byte_limit // draft_gran) * draft_gran
+                                    if aligned_draft > 0:
+                                        gpu.quota = aligned_draft
+                                if not _has_effective_swa_scratch(config):
+                                    draft_min = _min_native_gpu_bytes(
+                                        config,
+                                        _gpu_alloc_granularity(gpu.quota),
+                                        num_locality_domains=1,
+                                    )
+                                    if draft_min > gpu_byte_limit:
+                                        raise ValueError(
+                                            f"The draft-adjusted GPU cache quota ({gpu_byte_limit} "
+                                            f"bytes after reserving {self._model_reserved_bytes} "
+                                            "bytes beside the pools) is below the native pool "
+                                            f"minimum ({draft_min} bytes)."
+                                        )
                     candidate = self._allocate_cache_pools(
                         config,
                         event_manager=event_sink,
@@ -6429,14 +6516,38 @@ class KVCacheManagerV2(BaseResourceManager):
         if (
             self._model_reserved_bytes > 0
             and gpu_byte_limit < sys.maxsize
-            and not enable_locality_domains
+            and _initial_locality_domains(enable_locality_domains) == 1
         ):
             granularity = _gpu_alloc_granularity(quota)
             if pad_up(quota, granularity) > gpu_byte_limit:
                 aligned_limit = (gpu_byte_limit // granularity) * granularity
-                if aligned_limit > 0:
+                min_live_fn = getattr(self, "_minimum_live_gpu_quota", None)
+                min_live = min_live_fn() if callable(min_live_fn) else 0
+                if aligned_limit > 0 and aligned_limit >= min_live:
                     return aligned_limit
         return quota
+
+    def _find_lower_gpu_granularity_candidate(
+        self,
+        config: KVCacheManagerConfigPy,
+        target_quota: int,
+        gpu_byte_limit: int,
+    ) -> Optional[tuple[int, int]]:
+        """Find the largest lower-grain unrounded quota fitting live and native bounds."""
+        min_live_fn = getattr(self, "_minimum_live_gpu_quota", None)
+        min_live = min_live_fn() if callable(min_live_fn) else 0
+        probe = target_quota
+        while True:
+            candidate = _lower_gpu_granularity_boundary(probe)
+            if candidate is None:
+                return None
+            cand_gran = _gpu_alloc_granularity(candidate)
+            rounded_cand = pad_up(candidate, cand_gran)
+            cand_min_native = _min_native_gpu_bytes(config, cand_gran, num_locality_domains=1)
+            effective_bytes = max(rounded_cand, cand_min_native)
+            if effective_bytes >= min_live and effective_bytes <= gpu_byte_limit:
+                return candidate, cand_gran
+            probe = candidate
 
     def _enforce_model_reserved_gpu_budget(
         self,
@@ -6450,60 +6561,149 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> tuple[KVCacheManagerConfigPy, int]:
         """Validate and sync the GPU pool quota against the model-reserved byte cap."""
         reserved_budget_error: Optional[ValueError] = None
+        offer_candidate: Optional[int] = None
         gpu_tier = config.cache_tiers[0]
         target_quota = gpu_tier.quota
         clamped = False
-        if (
+        has_single_domain_cap = (
             self._model_reserved_bytes > 0
             and gpu_byte_limit < sys.maxsize
-            and not enable_locality_domains
-        ):
+            and _resolve_effective_locality_domains(config, target_quota, enable_locality_domains)
+            == 1
+        )
+        if has_single_domain_cap:
             granularity = _gpu_alloc_granularity(target_quota)
-            if config.swa_scratch_reuse is None:
+            if not _has_effective_swa_scratch(config):
                 min_native_bytes = _min_native_gpu_bytes(
                     config, granularity, num_locality_domains=1
                 )
                 if min_native_bytes > gpu_byte_limit:
-                    stepped_down = False
-                    if mapping.world_size == 1 and not self._independent_draft_layers():
-                        candidate = _lower_gpu_granularity_boundary(target_quota)
-                        if candidate is not None:
-                            cand_gran = _gpu_alloc_granularity(candidate)
-                            rounded_cand = pad_up(candidate, cand_gran)
-                            cand_min_native = _min_native_gpu_bytes(
-                                config, cand_gran, num_locality_domains=1
+                    independent_draft_fn = getattr(self, "_independent_draft_layers", None)
+                    has_independent_draft = (
+                        bool(independent_draft_fn()) if callable(independent_draft_fn) else False
+                    )
+                    lower = (
+                        None
+                        if has_independent_draft
+                        else self._find_lower_gpu_granularity_candidate(
+                            config, target_quota, gpu_byte_limit
+                        )
+                    )
+                    if mapping.world_size == 1:
+                        if lower is not None:
+                            target_quota, granularity = lower
+                            clamped = True
+                        else:
+                            reserved_budget_error = ValueError(
+                                f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
+                                f"{self._model_reserved_bytes} bytes beside the pools) is below "
+                                f"the native pool minimum ({min_native_bytes} bytes)."
                             )
-                            min_live_fn = getattr(self, "_minimum_live_gpu_quota", None)
-                            min_live = min_live_fn() if callable(min_live_fn) else 0
-                            if (
-                                candidate >= min_live
-                                and rounded_cand <= gpu_byte_limit
-                                and cand_min_native <= rounded_cand
-                            ):
-                                target_quota = candidate
-                                granularity = cand_gran
-                                clamped = True
-                                stepped_down = True
-                    if not stepped_down:
+                    elif lower is not None:
+                        offer_candidate = lower[0]
+                    else:
                         reserved_budget_error = ValueError(
                             f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
                             f"{self._model_reserved_bytes} bytes beside the pools) is below the "
                             f"native pool minimum ({min_native_bytes} bytes)."
                         )
-            if reserved_budget_error is None and pad_up(target_quota, granularity) > gpu_byte_limit:
+            if (
+                reserved_budget_error is None
+                and offer_candidate is None
+                and pad_up(target_quota, granularity) > gpu_byte_limit
+            ):
                 aligned_limit = (gpu_byte_limit // granularity) * granularity
                 if aligned_limit > 0:
                     target_quota = aligned_limit
                     clamped = True
-        _raise_on_every_rank(
-            reserved_budget_error,
-            mapping,
-            "Sizing the KV cache pools beside model-reserved device buffers",
-        )
-        if mapping.world_size > 1 and Distributed.get(mapping).allreduce(
-            int(clamped), op=ReduceOp.MAX
-        ):
-            target_quota = self._sync_gpu_quota_across_ranks(target_quota, max_util_for_resume)
+        if mapping.world_size == 1:
+            if reserved_budget_error is not None:
+                raise reserved_budget_error
+        else:
+            dist = Distributed.get(mapping)
+            local_state = (
+                2
+                if reserved_budget_error is not None
+                else (1 if offer_candidate is not None else 0)
+            )
+            group_state = int(dist.allreduce(local_state, op=ReduceOp.MAX))
+            if group_state >= 2:
+                if reserved_budget_error is not None:
+                    raise reserved_budget_error
+                raise RuntimeError(
+                    "Sizing the KV cache pools beside model-reserved device buffers "
+                    "failed on another rank."
+                )
+            if group_state == 1:
+                local_offer_bytes = offer_candidate if offer_candidate is not None else target_quota
+                offer_tokens = self._max_tokens_for_gpu_quota(
+                    local_offer_bytes, max_util_for_resume
+                )
+                if not math.isinf(offer_tokens):
+                    while offer_tokens > 0 and (
+                        self._gpu_quota_for_max_tokens(offer_tokens, max_util_for_resume)
+                        > local_offer_bytes
+                    ):
+                        offer_tokens -= 1
+                agreed_tokens = dist.allreduce(offer_tokens, op=ReduceOp.MIN)
+                verify_error: Optional[ValueError] = None
+                offered_quota = target_quota
+                if math.isinf(agreed_tokens) or agreed_tokens <= 0:
+                    verify_error = ValueError(
+                        f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
+                        f"{self._model_reserved_bytes} bytes beside the pools) cannot agree on "
+                        "a smaller token budget across ranks."
+                    )
+                else:
+                    offered_quota = min(
+                        target_quota,
+                        self._gpu_quota_for_max_tokens(agreed_tokens, max_util_for_resume),
+                    )
+                    if gpu_byte_limit < sys.maxsize:
+                        offered_quota = min(offered_quota, gpu_byte_limit)
+                    min_live_fn = getattr(self, "_minimum_live_gpu_quota", None)
+                    min_live = min_live_fn() if callable(min_live_fn) else 0
+                    if (
+                        self._model_reserved_bytes > 0
+                        and gpu_byte_limit < sys.maxsize
+                        and _resolve_effective_locality_domains(
+                            config, offered_quota, enable_locality_domains
+                        )
+                        == 1
+                    ):
+                        off_gran = _gpu_alloc_granularity(offered_quota)
+                        rounded_off = pad_up(offered_quota, off_gran)
+                        if _has_effective_swa_scratch(config):
+                            if offered_quota < min_live or rounded_off > gpu_byte_limit:
+                                verify_error = ValueError(
+                                    f"The agreed GPU cache quota ({offered_quota} bytes) cannot "
+                                    f"fit live slots and the {gpu_byte_limit}-byte cap."
+                                )
+                        else:
+                            off_min_native = _min_native_gpu_bytes(
+                                config, off_gran, num_locality_domains=1
+                            )
+                            effective_off = max(rounded_off, off_min_native)
+                            if effective_off < min_live or effective_off > gpu_byte_limit:
+                                verify_error = ValueError(
+                                    f"The agreed GPU cache quota ({offered_quota} bytes for "
+                                    f"{int(agreed_tokens)} tokens) requires {effective_off} "
+                                    f"native bytes, outside [{min_live}, {gpu_byte_limit}]."
+                                )
+                    elif offered_quota < min_live:
+                        verify_error = ValueError(
+                            f"The agreed GPU cache quota ({offered_quota} bytes) is below the "
+                            f"live minimum ({min_live} bytes)."
+                        )
+                _raise_on_every_rank(
+                    verify_error,
+                    mapping,
+                    "Sizing the KV cache pools beside model-reserved device buffers",
+                )
+                target_quota = offered_quota
+                clamped = False
+            elif dist.allreduce(int(clamped), op=ReduceOp.MAX):
+                target_quota = self._sync_gpu_quota_across_ranks(target_quota, max_util_for_resume)
         if target_quota < gpu_tier.quota:
             gpu_locality = (
                 isinstance(gpu_tier, GpuCacheTierConfig) and gpu_tier.enable_locality_domains

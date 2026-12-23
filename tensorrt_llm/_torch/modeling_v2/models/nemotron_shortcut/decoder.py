@@ -2644,6 +2644,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             ):
                 self.spec_worker._promotion_stream = torch.cuda.Stream()
                 self.spec_worker._promotion_done = torch.cuda.Event()
+            # Install DepDraftHead only for fused advanced sampling. Non-fused modes keep local
+            # sampling intact and fall back to eager if DP ranks mix greedy and sampled batches.
             spec_adv_mode = getattr(spec, "advanced_sampling_mode", None)
             use_fused_advanced_sampling = spec_adv_mode is None or bool(
                 getattr(spec_adv_mode, "is_fused", False)

@@ -947,30 +947,126 @@ def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.Monkey
     # 1 error check + 1 clamped flag check + 1 post-clamp quota re-sync.
     assert dist_post.calls == 3
 
-    # 3. B-05: SWA scratch reuse still aligns when locality is disabled, while locality enabled
-    #    defers rounding to native sizing.
+    # 3. SWA scratch reuse + locality fallback to 1 domain:
+    #    - When hardware lacks locality support, pre-sync alignment clamps even with locality=True.
+    #    - When locality is mocked ON (2 initial domains), pre-sync defers, and post-layout
+    #      _enforce_model_reserved_gpu_budget detects chunk-size fallback to 1 domain, clamps
+    #      6 GiB - 1 to 6 GiB - 8 MiB, and syncs across ranks while preserving genuine 2-domain
+    #      sizing when chunk bytes stay within budget.
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import SwaScratchReuseConfig
+
     mgr_swa = _make_stub_mgr(0)
     mgr_swa.enable_swa_scratch_reuse = True
     six_gib = 6 << 30
     monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: 8 << 20)
+    monkeypatch.setattr(kv_mod, "is_locality_domain_supported", lambda: False)
+    monkeypatch.delenv("TRT_LLM_MOCK_LOCALIZATION_SUPPORT", raising=False)
     assert mgr_swa._align_reserved_gpu_quota(
         six_gib - 1, six_gib - 1, enable_locality_domains=False
     ) == six_gib - (8 << 20)
     assert mgr_swa._align_reserved_gpu_quota(
         5 << 30, six_gib - 1, enable_locality_domains=False
     ) == (5 << 30)
+    assert mgr_swa._align_reserved_gpu_quota(
+        six_gib - 1, six_gib - 1, enable_locality_domains=True
+    ) == six_gib - (8 << 20)
+
+    monkeypatch.setenv("TRT_LLM_MOCK_LOCALIZATION_SUPPORT", "1")
     assert (
         mgr_swa._align_reserved_gpu_quota(six_gib - 1, six_gib - 1, enable_locality_domains=True)
         == six_gib - 1
     )
+    # Odd slot size forces lcm(8 MiB, slot) chunk > max_chunk_bytes -> falls back to 1 domain.
+    cfg_swa_fallback = KVCacheManagerConfigPy(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=six_gib - 1, enable_locality_domains=True)],
+        layers=[
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=DataRole("key"), size=12288)],
+                sliding_window_size=64,
+                num_sink_tokens=0,
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+            SsmLayerConfig(
+                layer_id=LayerId(1),
+                buffers=[BufferConfig(role=DataRole("ssm_state"), size=12288 * 25)],
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+        ],
+        regions=[],
+        constraints=[],
+        max_util_for_resume=1.0,
+        commit_min_snapshot=True,
+        swa_scratch_reuse=SwaScratchReuseConfig(max_rewind_len=128),
+    )
+    assert kv_mod._resolve_effective_locality_domains(cfg_swa_fallback, six_gib - 1, True) == 1
+    dist_loc = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_loc))
 
-    # 4. B-08: Single-rank 2048 MiB granularity transition (4 MiB -> 2 MiB) steps down to
-    #    2048 MiB - 1 so native pools round to 2048 MiB instead of rejecting a 2052 MiB minimum.
+    def _run_loc_fallback(rank: int) -> tuple[int, int]:
+        mgr = _make_stub_mgr(rank)
+        mgr.enable_swa_scratch_reuse = True
+        limit = (six_gib - 1) if rank == 0 else (six_gib + (16 << 20))
+        cfg_out, q_out = mgr._enforce_model_reserved_gpu_budget(
+            cfg_swa_fallback,
+            six_gib - 1,
+            gpu_byte_limit=limit,
+            max_util_for_resume=1.0,
+            enable_locality_domains=True,
+            mapping=mgr.mapping,
+        )
+        return cfg_out.cache_tiers[0].quota, q_out
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        l0 = pool.submit(_run_loc_fallback, 0)
+        l1 = pool.submit(_run_loc_fallback, 1)
+        assert l0.result() == (six_gib - (8 << 20), six_gib - (8 << 20))
+        assert l1.result() == (six_gib - (8 << 20), six_gib - (8 << 20))
+
+    # Genuine 2-domain layout (power-of-two slot size, small chunks) skips single-domain clamp.
+    cfg_two_dom = replace(
+        base_cfg,
+        cache_tiers=[GpuCacheTierConfig(quota=six_gib - 1, enable_locality_domains=True)],
+    )
+    assert kv_mod._resolve_effective_locality_domains(cfg_two_dom, six_gib - 1, True) == 2
+    dist_2d = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_2d))
+
+    def _run_two_dom(rank: int) -> tuple[int, int]:
+        mgr = _make_stub_mgr(rank)
+        cfg_out, q_out = mgr._enforce_model_reserved_gpu_budget(
+            cfg_two_dom,
+            six_gib - 1,
+            gpu_byte_limit=six_gib - 1,
+            max_util_for_resume=1.0,
+            enable_locality_domains=True,
+            mapping=mgr.mapping,
+        )
+        return cfg_out.cache_tiers[0].quota, q_out
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        t0 = pool.submit(_run_two_dom, 0)
+        t1 = pool.submit(_run_two_dom, 1)
+        assert t0.result() == (six_gib - 1, six_gib - 1)
+        assert t1.result() == (six_gib - 1, six_gib - 1)
+    monkeypatch.delenv("TRT_LLM_MOCK_LOCALIZATION_SUPPORT", raising=False)
+
+    # 4. Single-rank granularity step-down:
+    #    - 2050 MiB cap with native promotion (rounded 2048 MiB -> native minimum 2050 MiB):
+    #      one-token transition fits (passes unrounded 2048 MiB - 1); 2049 MiB cap raises.
+    #    - Layout needing two lower grains (8 MiB -> 4 MiB -> 2 MiB) steps across both grains.
+    #    - Pre-sync alignment preserves the logical request when flooring would drop below min_live.
+    #    - swa_scratch_reuse without any sliding-window layer still uses the lower-grain fallback.
     gib2 = 2048 << 20
+    gib4 = 4096 << 20
     monkeypatch.setattr(
-        kv_mod, "_gpu_alloc_granularity", lambda q: (4 << 20) if q >= gib2 else (2 << 20)
+        kv_mod,
+        "_gpu_alloc_granularity",
+        lambda q: (8 << 20) if q >= gib4 else ((4 << 20) if q >= gib2 else (2 << 20)),
     )
     assert kv_mod._lower_gpu_granularity_boundary(gib2) == gib2 - 1
+    assert kv_mod._lower_gpu_granularity_boundary(gib4) == gib4 - 1
     mgr_1r = object.__new__(KVCacheManagerV2)
     mgr_1r.mapping = Mapping(world_size=1, tp_size=1, rank=0)
     mgr_1r._model_reserved_bytes = 1 << 20
@@ -980,14 +1076,32 @@ def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.Monkey
         kv_mod,
         "_min_native_gpu_bytes",
         lambda _cfg, gran, num_locality_domains=1: (
-            (2052 << 20) if gran >= (4 << 20) else (2042 << 20)
+            (2052 << 20) if gran >= (4 << 20) else (2050 << 20)
         ),
     )
-    cfg_2g = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=gib2)])
+    # One-token transition: 2048 MiB - 4096 fits directly; 2048 MiB + 4096 promotes via 2 MiB grain.
+    cfg_below = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=gib2 - 4096)])
+    cfg_below_out, q_below_out = mgr_1r._enforce_model_reserved_gpu_budget(
+        cfg_below,
+        gib2 - 4096,
+        gpu_byte_limit=2050 << 20,
+        max_util_for_resume=1.0,
+        enable_locality_domains=False,
+        mapping=mgr_1r.mapping,
+    )
+    assert cfg_below_out.cache_tiers[0].quota == gib2 - 4096
+    assert q_below_out == gib2 - 4096
+
+    cfg_above = replace(
+        base_cfg,
+        cache_tiers=[GpuCacheTierConfig(quota=gib2 + 4096)],
+        swa_scratch_reuse=SwaScratchReuseConfig(max_rewind_len=128),
+    )
+    assert not kv_mod._has_effective_swa_scratch(cfg_above)
     cfg_out, q_out = mgr_1r._enforce_model_reserved_gpu_budget(
-        cfg_2g,
-        gib2,
-        gpu_byte_limit=gib2,
+        cfg_above,
+        gib2 + 4096,
+        gpu_byte_limit=2050 << 20,
         max_util_for_resume=1.0,
         enable_locality_domains=False,
         mapping=mgr_1r.mapping,
@@ -995,25 +1109,175 @@ def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.Monkey
     assert cfg_out.cache_tiers[0].quota == gib2 - 1
     assert q_out == gib2 - 1
 
-    # 5. B-06: Rank-local ValueError during config build raises on every rank instead of hanging.
-    dist_err = _BarrierDist(2)
-    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_err))
+    # Reject when native promoted minimum (2050 MiB) exceeds the 2049 MiB cap.
+    with pytest.raises(ValueError, match="below the native pool minimum"):
+        mgr_1r._enforce_model_reserved_gpu_budget(
+            cfg_above,
+            gib2 + 4096,
+            gpu_byte_limit=2049 << 20,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr_1r.mapping,
+        )
 
-    def _run_build_err(rank: int) -> None:
-        err = ValueError("tight rank below live minimum") if rank == 0 else None
-        kv_mod._raise_on_every_rank(
-            err,
-            Mapping(world_size=2, tp_size=2, rank=rank),
-            "Building the KV cache configuration beside model-reserved device buffers",
+    # Pre-sync alignment preserves logical request when aligned_limit < min_live.
+    mgr_1r._minimum_live_gpu_quota = lambda: gib2 + 1024
+    assert (
+        mgr_1r._align_reserved_gpu_quota(gib2 + 4096, 2050 << 20, enable_locality_domains=False)
+        == gib2 + 4096
+    )
+
+    # Two-grain step-down: starts at 8 MiB (4 GiB), rejects 4 MiB, accepts 2 MiB (2 GiB - 1).
+    mgr_1r._minimum_live_gpu_quota = lambda: 2040 << 20
+    monkeypatch.setattr(
+        kv_mod,
+        "_min_native_gpu_bytes",
+        lambda _cfg, gran, num_locality_domains=1: (
+            (4120 << 20)
+            if gran >= (8 << 20)
+            else ((4100 << 20) if gran >= (4 << 20) else (2050 << 20))
+        ),
+    )
+    cfg_4g = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=gib4)])
+    cfg_4g_out, q_4g_out = mgr_1r._enforce_model_reserved_gpu_budget(
+        cfg_4g,
+        gib4,
+        gpu_byte_limit=4098 << 20,
+        max_util_for_resume=1.0,
+        enable_locality_domains=False,
+        mapping=mgr_1r.mapping,
+    )
+    assert cfg_4g_out.cache_tiers[0].quota == gib2 - 1
+    assert q_4g_out == gib2 - 1
+
+    # 5. Multi-rank (TP2) grain-transition token-offer negotiation:
+    #    - Matching ranks hitting 4 MiB floor (2056 MiB > 2052 MiB cap) agree on a smaller token
+    #      offer (26991 tokens) and pass the unrounded < 2048 MiB byte request.
+    #    - Incompatible peer layout rejects on every rank without hanging.
+    monkeypatch.setattr(
+        kv_mod, "_gpu_alloc_granularity", lambda q: (4 << 20) if q >= gib2 else (2 << 20)
+    )
+    monkeypatch.setattr(
+        kv_mod,
+        "_min_native_gpu_bytes",
+        lambda _cfg, gran, num_locality_domains=1: (
+            (2056 << 20) if gran >= (4 << 20) else (2048 << 20)
+        ),
+    )
+    bytes_per_tok = 79561
+    q_26992 = 26992 * bytes_per_tok
+    q_26991 = 26991 * bytes_per_tok
+    assert q_26991 < gib2 <= q_26992
+
+    def _make_tp_grain_mgr(rank: int) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+        mgr._model_reserved_bytes = 22 << 20
+        mgr._independent_draft_layers = lambda: set()
+        mgr._minimum_live_gpu_quota = lambda: 1800 << 20
+        mgr._max_tokens_for_gpu_quota = lambda q, _u: float(q // bytes_per_tok)
+        mgr._gpu_quota_for_max_tokens = lambda t, _u: int(t) * bytes_per_tok
+        return mgr
+
+    dist_tp_ok = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_tp_ok))
+
+    def _run_tp_grain_ok(rank: int) -> tuple[int, int]:
+        mgr = _make_tp_grain_mgr(rank)
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=q_26992)])
+        cfg_o, q_o = mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            q_26992,
+            gpu_byte_limit=2052 << 20,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+        )
+        return cfg_o.cache_tiers[0].quota, q_o
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(_run_tp_grain_ok, 0)
+        f1 = pool.submit(_run_tp_grain_ok, 1)
+        assert f0.result() == (q_26991, q_26991)
+        assert f1.result() == (q_26991, q_26991)
+
+    # Incompatible peer: rank 1 has a higher live minimum than the agreed token offer -> both raise.
+    dist_tp_bad = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_tp_bad))
+
+    def _run_tp_grain_bad(rank: int) -> tuple[int, int]:
+        mgr = _make_tp_grain_mgr(rank)
+        if rank == 1:
+            mgr._minimum_live_gpu_quota = lambda: 2051 << 20
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=q_26992)])
+        cfg_o, q_o = mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            q_26992,
+            gpu_byte_limit=(2060 << 20) if rank == 1 else (2052 << 20),
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+        )
+        return cfg_o.cache_tiers[0].quota, q_o
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        b0 = pool.submit(_run_tp_grain_bad, 0)
+        b1 = pool.submit(_run_tp_grain_bad, 1)
+        with pytest.raises(RuntimeError, match="failed on another rank"):
+            b0.result()
+        with pytest.raises(ValueError, match="requires"):
+            b1.result()
+
+    # 6. Real two-rank KVCacheManagerV2.__init__ rendezvous: when rank 0 raises ValueError inside
+    #    _build_manager_config, zero-reservation rank 1 aborts before _lay_out_regions without hang.
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: 2 << 20)
+    dist_init = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_init))
+    lay_out_calls: list[int] = []
+
+    class _TwoRankReservedMgr(KVCacheManagerV2):
+        def _get_reserved_device_bytes(self) -> int:
+            return (1 << 20) if self.mapping.rank == 0 else 0
+
+        def _build_manager_config(self, *args, **kwargs):
+            if self.mapping.rank == 0:
+                raise ValueError("tight rank below live minimum")
+            return super()._build_manager_config(*args, **kwargs)
+
+        def _lay_out_regions(self, *args, **kwargs):
+            lay_out_calls.append(self.mapping.rank)
+            raise AssertionError("_lay_out_regions must not run after a peer config-build error")
+
+    def _construct_rank(rank: int) -> None:
+        _TwoRankReservedMgr(
+            KvCacheConfig(
+                max_tokens=128,
+                max_gpu_total_bytes=16 << 20,
+                host_cache_size=0,
+                enable_block_reuse=False,
+            ),
+            CacheTypeCpp.SELF,
+            num_layers=1,
+            num_kv_heads=1,
+            head_dim=64,
+            tokens_per_block=32,
+            max_seq_len=64,
+            max_batch_size=2,
+            mapping=Mapping(world_size=2, tp_size=2, rank=rank),
+            execution_stream=object(),
         )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f0 = pool.submit(_run_build_err, 0)
-        f1 = pool.submit(_run_build_err, 1)
+        c0 = pool.submit(_construct_rank, 0)
+        c1 = pool.submit(_construct_rank, 1)
         with pytest.raises(ValueError, match="tight rank below live minimum"):
-            f0.result()
+            c0.result()
         with pytest.raises(RuntimeError, match="failed on another rank"):
-            f1.result()
+            c1.result()
+    assert lay_out_calls == []
 
 
 @pytest.mark.cpu_only

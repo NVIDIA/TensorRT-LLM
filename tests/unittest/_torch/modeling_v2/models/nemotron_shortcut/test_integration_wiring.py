@@ -8,6 +8,7 @@ import contextlib
 import sys
 from functools import partial
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -1555,10 +1556,12 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
     assert draft_head.allowed is False
     assert lm_head_calls == [2, 2]
 
-    # 4. DepDraftHead installs only under fused FULL sampling; non-fused modes keep stock
-    #    target/draft sampling (preserving e.g. positive-temperature draws on tied logits) while
-    #    still requiring ADP capture-key agreement for DepShardedLmHead.
+    # 4. Run the real ShortcutForCausalLM.__init__ for both fused FULL and non-fused
+    #    NO_TOPK_NO_TOPP modes: only FULL installs DepDraftHead / wraps sampling, while both
+    #    require ADP capture-key agreement for DepShardedLmHead.
     from tensorrt_llm._torch.pyexecutor.model_engine import _requires_adp_capture_key_agreement
+    from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+    from tensorrt_llm.mapping import Mapping
 
     assert ShortcutForCausalLM.requires_adp_capture_key_agreement.fget(model) is False
     mm_agree = object.__new__(ShortcutMultimodalModel)
@@ -1570,36 +1573,102 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
     assert mm_agree.requires_adp_capture_key_agreement is True
     assert _requires_adp_capture_key_agreement(mm_agree) is True
 
-    # Stock sample hook preserves sampled token IDs untouched when precomputed tokens are absent.
     tied_logits = torch.tensor([[5.0, 5.0]], dtype=torch.bfloat16)
     drawn = torch.tensor([1], dtype=torch.int32)
-    worker_non_fused = SimpleNamespace(_dep_precomputed_tokens=None)
+    dep_mapping = Mapping(world_size=2, tp_size=2, rank=0, enable_attention_dp=True)
 
-    def _stock_sample(logits, _sm, _nc, _bs):
-        assert logits is tied_logits
-        return drawn
+    class _FakeFp8Linear(torch.nn.Module):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.zeros((32, 32), dtype=torch.float8_e4m3fn), requires_grad=False
+            )
+            self.has_any_quant = True
 
-    worker_non_fused._sample_tokens_for_batch = _stock_sample
-    assert worker_non_fused._sample_tokens_for_batch(tied_logits, spec_md, 0, 1).tolist() == [1]
+    class _FakeDecoder(torch.nn.Module):
+        def __init__(self, _mc: Any) -> None:
+            super().__init__()
+            self.is_last_pp = True
+            self.attn_dp = True
+            self.batch_invariant = False
+            self.dp_size = 2
+            self.tp_size = 2
+            self.tp_group = [0, 1]
+            self.process_group = None
+            self._mapping = dep_mapping
+            self.head_dim = 128
+            self.mtp_enabled = True
 
-    # Non-fused advanced_sampling_mode must not install DepDraftHead or enable sharded greedy.
-    class _FakeDepLmHead(shortcut_decoder.DepShardedLmHead):
-        def __init__(self) -> None:
-            pass
+        def _dep_lamport_row_cap(self, _max_rows: Any) -> int:
+            return 16
+
+    class _TestShortcutInit(ShortcutForCausalLM):
+        decoder_cls = _FakeDecoder
+
+    def _fake_base_init(self, decoder_model, config, hidden_size, vocab_size) -> None:
+        torch.nn.Module.__init__(self)
+        self.model = decoder_model
+        self.model_config = config
+        self.lm_head = _FakeFp8Linear()
+        self.logits_processor = object()
+
+    monkeypatch.setattr(shortcut_decoder.DecoderModelForCausalLM, "__init__", _fake_base_init)
+    monkeypatch.setattr(shortcut_decoder.archs, "is_sm100_or_sm103", lambda *a, **kw: True)
+    monkeypatch.setattr(shortcut_decoder.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(shortcut_decoder, "ShortcutLoraOwner", lambda **_kw: SimpleNamespace())
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import mtp as shortcut_mtp
+
+    monkeypatch.setattr(shortcut_mtp, "DraftModel", lambda *_a, **_kw: SimpleNamespace())
 
     for adv_mode, expect_installed in (
-        (SimpleNamespace(is_fused=True), True),
-        (SimpleNamespace(is_fused=False), False),
+        (AdvancedSamplingMode.FULL, True),
+        (AdvancedSamplingMode.NO_TOPK_NO_TOPP, False),
     ):
-        spec_adv_mode = adv_mode
-        use_fused = spec_adv_mode is None or bool(getattr(spec_adv_mode, "is_fused", False))
-        fake_lm = _FakeDepLmHead()
-        stub = SimpleNamespace(
-            lm_head=fake_lm,
-            _dep_draft_head=object() if use_fused else None,
+        orig_draft_head = object()
+
+        def _stock_sample(logits, _sm, _nc, _bs):
+            assert logits is tied_logits
+            return drawn
+
+        fake_worker = SimpleNamespace(
+            draft_head=orig_draft_head,
+            is_mtp_eagle=False,
+            _sample_tokens_for_batch=_stock_sample,
         )
-        assert ShortcutForCausalLM.samples_greedy_from_vocab_shards.fget(stub) is expect_installed
-        assert ShortcutForCausalLM.requires_adp_capture_key_agreement.fget(stub) is True
+        from tensorrt_llm._torch import speculative as spec_pkg
+
+        monkeypatch.setattr(spec_pkg, "get_spec_worker", lambda *_a, _w=fake_worker, **_kw: _w)
+        monkeypatch.setattr(
+            spec_pkg, "should_use_separate_draft_kv_cache", lambda *_a, **_kw: False
+        )
+
+        tiny_cfg = SimpleNamespace(
+            hidden_size=32,
+            vocab_size=64,
+            torch_dtype=torch.bfloat16,
+        )
+        mc = SimpleNamespace(
+            pretrained_config=tiny_cfg,
+            mapping=dep_mapping,
+            use_cuda_graph=True,
+            lm_head_output_dtype=None,
+            quant_config=None,
+            quant_config_dict=None,
+            spec_config=SimpleNamespace(advanced_sampling_mode=adv_mode),
+        )
+        built = _TestShortcutInit(mc)
+        assert isinstance(built.lm_head, shortcut_decoder.DepShardedLmHead)
+        assert built.requires_adp_capture_key_agreement is True
+        assert built.samples_greedy_from_vocab_shards is expect_installed
+        if expect_installed:
+            assert isinstance(built.spec_worker.draft_head, DepDraftHead)
+            assert built.spec_worker._sample_tokens_for_batch is not _stock_sample
+        else:
+            assert built.spec_worker.draft_head is orig_draft_head
+            assert built.spec_worker._sample_tokens_for_batch is _stock_sample
+            assert built.spec_worker._sample_tokens_for_batch(
+                tied_logits, spec_md, 0, 1
+            ).tolist() == [1]
 
 
 def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> None:
@@ -1615,17 +1684,21 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
     k_b1024 = KeyType(
         batch_size=4, draft_len=2, is_all_greedy_sample=True, ragged_verify_bucket=1024
     )
+    k_fast = KeyType(batch_size=4, draft_len=0, is_all_greedy_sample=True)
     tag_b8 = CUDAGraphRunner._adp_collective_key_tag(k_b8)
     tag_b1024 = CUDAGraphRunner._adp_collective_key_tag(k_b1024)
-    assert tag_b8 != tag_b1024 and tag_b8 >= 0 and tag_b1024 >= 0
+    tag_fast = CUDAGraphRunner._adp_collective_key_tag(k_fast)
+    assert tag_b8 != tag_b1024 and tag_b8 >= 0 and tag_b1024 >= 0 and tag_fast >= 0
 
     def _make_runner(
-        gathered_rows: list[list[int]],
+        peer_row: list[int],
         captured_keys: set[KeyType],
         *,
         agree_keys: bool = False,
         sample_type: SampleType = SampleType.FULL,
-    ) -> CUDAGraphRunner:
+        graph_key: KeyType = k_b8,
+    ) -> tuple[CUDAGraphRunner, list[list[int]]]:
+        sent_payloads: list[list[int]] = []
         runner = CUDAGraphRunner.__new__(CUDAGraphRunner)
         runner.enabled = True
         runner._capture_allowed = False
@@ -1636,24 +1709,28 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         runner.graph_metadata = {
             k: {"attn_metadata": object(), "spec_metadata": object()} for k in captured_keys
         }
+
+        def _tp_allgather(payload: Any) -> np.ndarray:
+            row = [int(v) for v in payload]
+            sent_payloads.append(row)
+            return np.array([row, peer_row], dtype=np.int64)
+
         runner.config = SimpleNamespace(
             enable_attention_dp=True,
             skip_adp_count_gather=False,
             agree_adp_capture_keys=agree_keys,
             sampling_variants=None,
             use_mrope=False,
-            mapping=SimpleNamespace(tp_size=len(gathered_rows)),
-            dist=SimpleNamespace(
-                tp_allgather_int64=lambda payload: np.array(gathered_rows, dtype=np.int64)
-            ),
+            mapping=SimpleNamespace(tp_size=2),
+            dist=SimpleNamespace(tp_allgather_int64=_tp_allgather),
         )
         runner._can_run_cuda_graph_batch = lambda batch: True
         runner._is_mixed_encoder_decoder_batch = lambda batch: False
         runner._resolve_sample_type = lambda batch, promoted: sample_type
         runner._graph_variants_for_batch = lambda *a, **kw: ()
-        runner.get_graph_key = lambda *a, **kw: k_b8
+        runner.get_graph_key = lambda *a, **kw: graph_key
         runner.clear = lambda **kw: None
-        return runner
+        return runner, sent_payloads
 
     batch = SimpleNamespace(
         batch_size=4,
@@ -1662,35 +1739,47 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
     spec_md = SimpleNamespace(samples_greedy_from_vocab_shards=True)
 
     # Disagreement in ragged_verify_bucket across ranks falls back to eager on all ranks.
-    r_mismatch = _make_runner(
-        [[1, 4, SampleType.FULL.value, tag_b8], [1, 4, SampleType.FULL.value, tag_b1024]],
-        {k_b8},
-    )
+    r_mismatch, mismatch_sent = _make_runner([1, 4, SampleType.FULL.value, tag_b1024], {k_b8})
     assert r_mismatch.maybe_get_cuda_graph(batch, True, None, spec_metadata=spec_md) == (
         None,
         None,
         None,
     )
+    assert mismatch_sent == [[1, 4, SampleType.FULL.value, tag_b8]]
 
-    # Missing captured key on one rank sends can_graph=False / tag=-1 so all ranks run eager,
-    # including when agree_adp_capture_keys=True is active without spec_metadata.
-    r_missing = _make_runner(
-        [[0, 4, SampleType.FAST.value, -1], [1, 4, SampleType.FAST.value, tag_b8]],
+    # FAST capture voting with agree_adp_capture_keys=True and spec_metadata=None:
+    # missing local capture sends can_graph=False / tag=-1; present capture sends positive vote.
+    r_missing, missing_sent = _make_runner(
+        [1, 4, SampleType.FAST.value, tag_fast],
         set(),
         agree_keys=True,
         sample_type=SampleType.FAST,
+        graph_key=k_fast,
     )
     assert r_missing.maybe_get_cuda_graph(batch, True, None, spec_metadata=None) == (
         None,
         None,
         None,
     )
+    assert missing_sent == [[0, 4, SampleType.FAST.value, -1]]
+
+    r_fast_ok, fast_sent = _make_runner(
+        [1, 4, SampleType.FAST.value, tag_fast],
+        {k_fast},
+        agree_keys=True,
+        sample_type=SampleType.FAST,
+        graph_key=k_fast,
+    )
+    attn_f, spec_f, key_f = r_fast_ok.maybe_get_cuda_graph(batch, True, None, spec_metadata=None)
+    assert fast_sent == [[1, 4, SampleType.FAST.value, tag_fast]]
+    assert attn_f is r_fast_ok.graph_metadata[k_fast]["attn_metadata"]
+    assert spec_f is r_fast_ok.graph_metadata[k_fast]["spec_metadata"]
+    assert key_f == k_fast
 
     # Empty attention-DP rank skips get_graph_key, sends key_tag=-1, and falls back with its peer
     # even when sampling mode disables samples_greedy_from_vocab_shards.
-    empty_payloads: list[list[int]] = []
-    r_empty = _make_runner(
-        [[0, 0, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
+    r_empty, empty_payloads = _make_runner(
+        [1, 4, SampleType.FULL.value, tag_b8],
         {k_b8},
         agree_keys=True,
     )
@@ -1699,15 +1788,6 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         raise ValueError("get_graph_key must not run on an empty generation batch")
 
     r_empty.get_graph_key = _fail_on_empty_key
-    r_empty.config.dist = SimpleNamespace(
-        tp_allgather_int64=lambda payload: (
-            empty_payloads.append(list(payload)),
-            np.array(
-                [[0, 0, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
-                dtype=np.int64,
-            ),
-        )[1]
-    )
     batch_empty = SimpleNamespace(batch_size=0, generation_requests=[])
     spec_non_fused = SimpleNamespace(samples_greedy_from_vocab_shards=False)
     assert r_empty.maybe_get_cuda_graph(batch_empty, True, None, spec_metadata=spec_non_fused) == (
@@ -1715,14 +1795,11 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         None,
         None,
     )
-    assert empty_payloads == [[False, 0, SampleType.FULL.value, -1]]
+    assert empty_payloads == [[0, 0, SampleType.FULL.value, -1]]
 
     # All ranks agree on captured key -> replay proceeds and reuses local_key without rebuilding.
     key_calls = 0
-    r_ok = _make_runner(
-        [[1, 4, SampleType.FULL.value, tag_b8], [1, 4, SampleType.FULL.value, tag_b8]],
-        {k_b8},
-    )
+    r_ok, ok_sent = _make_runner([1, 4, SampleType.FULL.value, tag_b8], {k_b8})
 
     def _counted_key(*_a, **_kw):
         nonlocal key_calls
@@ -1733,38 +1810,81 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
     attn_out, spec_out, key_out = r_ok.maybe_get_cuda_graph(
         batch, True, None, spec_metadata=spec_md
     )
+    assert ok_sent == [[1, 4, SampleType.FULL.value, tag_b8]]
     assert attn_out is r_ok.graph_metadata[k_b8]["attn_metadata"]
     assert spec_out is r_ok.graph_metadata[k_b8]["spec_metadata"]
     assert key_out == k_b8
     assert key_calls == 1
 
 
-def test_lamport_decode_split_row_map_and_batch_invariant_gdp_step() -> None:
-    """Verify P-08 transpose-based scatter map and P-10 batch_invariant prepare_gdp_step."""
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp as shortcut_gdp
-
-    # P-08: 6 TP2 requests at width 1 map to destinations [0, 2, 4, 1, 3, 5] without _requests.
-    rows = torch.arange(12, dtype=torch.int32)
-    b_total, tp, w = 6, 2, 1
-    b_local = b_total // tp
-    n_rows = b_total * w
-    dst_rows = rows[:n_rows].view(b_local, tp, w).transpose(0, 1).reshape(-1)
-    assert dst_rows.tolist() == [0, 2, 4, 1, 3, 5]
-    assert dst_rows[0 : b_local * w].tolist() == [0, 2, 4]
-    assert dst_rows[b_local * w : 2 * b_local * w].tolist() == [1, 3, 5]
-
-    state = shortcut_indexer.IndexState(
-        topk=8,
-        layers=[0],
-        num_sms=16,
-        index_dim=64,
-        batch_invariant=False,
-        heads_per_kv=16,
-        kv_heads=1,
-        head_dim=128,
-        mapping=None,
+def test_lamport_decode_split_row_map_and_batch_invariant_gdp_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real IndexState.decode_plan 6-request TP2 scatter map and batch_invariant GDP step."""
+    # Exercise real IndexState.decode_plan on 6 width=1 TP2 requests (non-involutive permutation
+    # [0, 2, 4, 1, 3, 5], distinct from its inverse [0, 3, 1, 4, 2, 5]) across both TP ranks.
+    monkeypatch.setattr(shortcut_indexer.archs, "is_sm100_or_sm103", lambda *a, **kw: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host",
+        SimpleNamespace(warmup_prefill=lambda *a, **kw: None),
     )
-    assert not hasattr(state, "_requests")
+    monkeypatch.setattr(shortcut_indexer, "_INDEX_SPLIT_MIN_SEQ", 64)
+    monkeypatch.setattr(
+        shortcut_indexer,
+        "build_selection_lamport",
+        lambda mapping, _n: SimpleNamespace(world=mapping.tp_size, rank=mapping.tp_rank),
+    )
+    monkeypatch.setattr(shortcut_indexer, "selection_lamport_allgather", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_kw: None)
+
+    class _KvMgr(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    kv_mgr = _KvMgr(
+        mixed_precision_max_seq_len=64,
+        nvfp4_index_key=False,
+        tokens_per_block=32,
+        is_mla=False,
+        kv_factor=2,
+        get_buffers=lambda *_a, **_kw: None,
+    )
+    for tp_rank, expected_own in ((0, [0, 2, 4]), (1, [1, 3, 5])):
+        mapping = SimpleNamespace(
+            tp_size=2,
+            tp_rank=tp_rank,
+            tp_group=[0, 1],
+            enable_attention_dp=False,
+        )
+        state = shortcut_indexer.IndexState(
+            topk=8,
+            layers=[0],
+            num_sms=16,
+            index_dim=64,
+            batch_invariant=False,
+            nvfp4_kv=True,
+            heads_per_kv=16,
+            kv_heads=1,
+            head_dim=128,
+            mapping=mapping,
+        )
+        assert not hasattr(state, "_requests")
+        md_tp6 = SimpleNamespace(
+            max_total_draft_tokens=3,
+            max_num_sequences=6,
+            max_seq_len=64,
+            num_seqs=6,
+            kv_lens_cuda_runtime=torch.tensor([40, 44, 48, 52, 56, 60], dtype=torch.int32),
+            kv_cache_block_offsets=torch.zeros((1, 6, 2, 1), dtype=torch.int32),
+            kv_cache_manager=kv_mgr,
+        )
+        state.bind(md_tp6, torch.device("cpu"))
+        assert state._lam is not None
+        state._layouts[kv_mgr] = SimpleNamespace(pool=0)
+        plan_6 = state.decode_plan(md_tp6, n_rows=6)
+        assert plan_6.decode_split is not None
+        assert plan_6.decode_split.dst_rows.tolist() == [0, 2, 4, 1, 3, 5]
+        assert plan_6.decode_split.own_rows.tolist() == expected_own
 
     # P-10: batch_invariant=True skips host ctx_cu_cpu allocation while keeping longest and slots.
     md = SimpleNamespace(
