@@ -2549,6 +2549,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             string(credentialsId: 'github_read_public_only_token', variable: 'GITHUB_CLONE_TOKEN'),
         ]) {
             CloudManager.withSlurmFrontendFailover(pipeline, partition.clusterName, cluster) { remote ->
+            xmlFailure = null
             def tarName = BUILD_CONFIGS[config][TARNAME]
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def resourcePathNode = "/tmp"
@@ -7417,7 +7418,7 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
                     attemptPlacementContext.runnerStarted = true
                     runner("", true, slurmDispatcher ? [dispatcher: dispatcher] : null)
                 })
-                if (testFailure) throw testFailure
+                if (testFailure && !dispatcher?.job?.finished) throw testFailure
                 return
             } catch (Exception e) {
                 failedJob = dispatcher?.job
