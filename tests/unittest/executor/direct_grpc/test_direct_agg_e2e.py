@@ -1438,7 +1438,7 @@ def test_apply_worker_capabilities_aligns_seed_scope_parallel_kv_and_spec_dec(
     assert merged.model.stream_interval == 2
     assert merged.model.bos_token_id == 1
     assert list(merged.model.eos_token_ids) == [2, 3]
-    # Direct path omits synthesized file-only tokenizer fingerprints when worker has no tokenizer.
+    # Direct overlay mode does not auto-populate caps.tokenizer (preserving caller-supplied fingerprints).
     assert not merged.HasField("tokenizer")
     assert merged.parallel.tp == 4
     assert merged.parallel.pp == 2
@@ -1747,7 +1747,7 @@ def test_direct_overlay_skips_qwen_synthesized_fp_and_handles_transformers_token
 
     tok_worker = SimpleNamespace(
         _hf_model_dir=str(tmp_path),
-        tokenizer=real_tok,
+        _tokenizer=real_tok,
         engine=SimpleNamespace(
             model_engine=SimpleNamespace(
                 attn_runtime_features=SimpleNamespace(chunked_prefill=False)
@@ -1756,10 +1756,32 @@ def test_direct_overlay_skips_qwen_synthesized_fp_and_handles_transformers_token
     )
     merged_tok = _apply_worker_capabilities(tok_worker, build_default_capabilities())
     assert merged_tok.model.chunked_prefill is False
-    assert merged_tok.HasField("tokenizer")
-    assert merged_tok.tokenizer.vocab_size == 151936
-    assert list(merged_tok.tokenizer.eos_token_ids) == [151645]
-    assert not merged_tok.tokenizer.HasField("bos_token_id")
+    assert not merged_tok.HasField("tokenizer")
+    assert list(merged_tok.model.eos_token_ids) == [151645]
+
+    caller_with_fp = build_default_capabilities()
+    caller_with_fp.tokenizer.vocab_size = 151936
+    preserved_fp = _apply_worker_capabilities(tok_worker, caller_with_fp)
+    assert preserved_fp.HasField("tokenizer")
+    assert preserved_fp.tokenizer.vocab_size == 151936
+
+
+def test_tokenizer_fingerprint_not_implemented_len_fallback() -> None:
+    """compute_local_tokenizer_fingerprint falls back to vocab_size when __len__ raises NotImplementedError."""
+    from tensorrt_llm.executor.tokenizer_fingerprint import compute_local_tokenizer_fingerprint
+
+    class _NoLenTokenizer:
+        vocab_size = 128
+        eos_token_id = 2
+        bos_token_id = 1
+
+        def __len__(self) -> int:
+            raise NotImplementedError
+
+    fp = compute_local_tokenizer_fingerprint(_NoLenTokenizer())
+    assert fp.vocab_size == 128
+    assert fp.eos_token_ids == (2,)
+    assert fp.bos_token_id == 1
 
 
 def test_check_fatal_error_reads_engine_error_once_per_tick(

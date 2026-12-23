@@ -109,8 +109,9 @@ def populate_worker_model_metadata(
       and ``tokenizer`` are preserved if already set.
     - Worker/engine-reported ``chunked_prefill``, ``is_encoder_decoder``, and ``stream_interval``
       take precedence when present; otherwise caller values are retained.
-    - ``caps.tokenizer`` is populated only when the worker carries a real tokenizer object
-      (avoiding synthesized config-derived fingerprints on direct servers).
+    - ``caps.tokenizer`` is not auto-populated in overlay mode (preserving any
+      caller-supplied fingerprint and avoiding model-directory file-hash
+      mismatches when the worker uses a separate tokenizer directory).
     """
     args = getattr(worker, "llm_args", None)
     model_dir = getattr(worker, "_hf_model_dir", None) or getattr(worker, "hf_model_dir", None)
@@ -170,7 +171,6 @@ def populate_worker_model_metadata(
     tokenizer = getattr(worker, "_tokenizer", None)
     if tokenizer is None:
         tokenizer = getattr(worker, "tokenizer", None)
-    has_real_tokenizer = tokenizer is not None
     if tokenizer is None:
         metadata = _tokenizer_metadata(tok_root)
         tokenizer = SimpleNamespace(
@@ -211,7 +211,7 @@ def populate_worker_model_metadata(
             values = src if isinstance(src, (list, tuple)) else [src]
             eos_ids.extend(value for value in values if type(value) is int)
         caps.model.eos_token_ids.extend(dict.fromkeys(eos_ids))
-    if not caps.HasField("tokenizer") and (has_real_tokenizer or not preserve_existing):
+    if not preserve_existing and not caps.HasField("tokenizer"):
         try:
             fingerprint = compute_local_tokenizer_fingerprint(
                 tokenizer, root, tokenizer_dir=tok_root

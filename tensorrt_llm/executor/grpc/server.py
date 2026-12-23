@@ -413,9 +413,9 @@ class DirectGrpcEngineServer:
         config: Optional ``DirectGrpcServerConfig`` overriding native defaults.
         capabilities: Optional ``trtllm.engine.v1.Capabilities`` snapshot;
             worker model metadata, limits (vocab, seq, batch, beam, max_num_sequences),
-            parallel/KV fields, real-tokenizer fingerprint, and one-model spec-dec
-            restrictions are overlaid onto a copy without mutating the caller's
-            message (preserving caller opt-outs and tighter numeric limits).
+            parallel/KV fields, and one-model spec-dec restrictions are overlaid
+            onto a copy without mutating the caller's message (preserving caller
+            opt-outs, caller-supplied ``caps.tokenizer``, and tighter numeric limits).
         ring_module: Optional preloaded ``_direct_ring`` extension module.
         service_module: Optional preloaded ``_direct_engine_service`` module.
     """
@@ -566,7 +566,7 @@ class DirectGrpcEngineServer:
                 default ``grace_ms=2000``: up to 1000 ms for in-flight requests
                 to finish naturally, followed by ``cancel_all_sessions`` with up
                 to 800 ms waiting for cancelled requests to emit final rows and
-                up to 200 ms remaining for native transport teardown).
+                at least 200 ms reserved for native transport teardown).
             runtime_timeout_s: Maximum seconds to wait for the Python runtime
                 thread to join after stopping the native transport.
         """
