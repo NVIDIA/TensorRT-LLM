@@ -63,7 +63,7 @@ class MediaTokenizer(ABC):
 
     _markers: tuple[str, ...]
     _media_markers: tuple[str, ...] = ()
-    _added_token_pattern = r"<[^<>]+>|[^<>]+"
+    _added_vocab_pattern = r"<[^<>]+>|[^<>]+"
 
     def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
         self._tokenizer = tokenizer
@@ -146,7 +146,7 @@ class MediaTokenizer(ABC):
                 return f"added token {token.content!r} requires normalization"
             if token.single_word or token.lstrip or token.rstrip:
                 return f"added token {token.content!r} depends on adjacent text"
-            if not re.fullmatch(cls._added_token_pattern, token.content):
+            if not re.fullmatch(cls._added_vocab_pattern, token.content):
                 return f"unsupported added token {token.content!r}"
         contents = {token.content for token in added}
         if not cls._markers or not set(cls._markers) <= contents:

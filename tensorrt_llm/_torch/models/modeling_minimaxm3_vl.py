@@ -1750,7 +1750,7 @@ class _MiniMaxMediaTokenizer(MediaTokenizer):
     _media_markers = _markers[1:]
     # Only the message token can consume the first bracket of another marker.
     # Both the tokenizer and the cache match that message token first.
-    _added_token_pattern = r"<[a-z_:|/]+>|\]~b\]|\[e~\[|\][~!a-z]+\[|\]<\][a-z ]+\[>\["
+    _added_vocab_pattern = r"<[a-z_:|/]+>|\]~b\]|\[e~\[|\][~!a-z]+\[|\]<\][a-z ]+\[>\["
 
     @staticmethod
     def _supports(processor: ProcessorMixin) -> bool:
