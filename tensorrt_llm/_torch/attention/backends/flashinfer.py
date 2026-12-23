@@ -991,9 +991,15 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         if (self._xqa_block_index is None
                 or self._xqa_block_index.shape[0] < capacity
                 or self._xqa_block_index.shape[1] != width):
-            self._xqa_block_index = torch.empty((capacity, width),
-                                                dtype=torch.int32,
-                                                device='cuda')
+            # Only prepare() uses the gather scratch. Captured forwards retain
+            # the destination tables, not these indices.
+            self._xqa_block_index = self.get_empty(
+                self.cuda_graph_buffers,
+                (capacity, width),
+                dtype=torch.int32,
+                cache_name="_xqa_block_index",
+                capture_graph=self.is_cuda_graph,
+            )
         if row_block_starts is None or row_block_starts.numel() == 0:
             return
 
@@ -1468,7 +1474,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 layer_buffer = self.kv_cache_manager.get_buffers(layer_idx)
                 if layer_buffer is not None:
                     max_num_blocks = max(max_num_blocks, layer_buffer.shape[0])
-            if self._has_mixed_precision_staging():
+            if self._fp8_k_nvfp4_v_tables is not None:
+                # One index per logical reference, even when many requests
+                # reuse the same physical prefix pages.
+                max_num_blocks = (self.max_num_requests *
+                                  self.kv_cache_manager.max_blocks_per_seq)
+            elif self._has_mixed_precision_staging():
                 # The staging page space spans every sequence slot.
                 max_num_blocks = max(
                     max_num_blocks,

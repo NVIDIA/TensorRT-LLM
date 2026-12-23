@@ -194,6 +194,11 @@ void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages
         "Expected compact mixed KV pages [pages, KV heads, 32, 25 * dim / 16], dim 128 or 256");
     TORCH_CHECK(out.scalar_type() == c10::ScalarType::BFloat16 && out.is_contiguous() && out.numel() == q.numel(),
         "Expected contiguous BF16 output matching Q");
+    // Contiguous views can still start at a non-aligned storage offset.
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0
+            && reinterpret_cast<uintptr_t>(pages.data_ptr()) % 16 == 0
+            && reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0,
+        "Mixed KV TMA requires 16-byte aligned Q, pages and output");
     TORCH_CHECK(table.dim() == 2 && table.scalar_type() == c10::ScalarType::Int && table.is_contiguous()
             && table.size(0) > 0 && table.size(0) <= q.size(0) && table.size(1) <= INT_MAX / 32,
         "Expected a contiguous shared int32 page table [batch, max_pages]");
