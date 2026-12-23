@@ -5,8 +5,6 @@
 from __future__ import annotations
 
 import functools
-import os
-import platform
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -23,73 +21,15 @@ from ..core import (
     PlainPrefillTarget,
     StagedDecoder,
     StagedDecodeTarget,
+    prepare_expert_exchange,
 )
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
-
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
     from ..paged_attention import PagedGlobalAttention
-
-
-def _verify_exchange(
-    core: ErgoDecoder, enabled: bool, max_rows: int, plan_error: Exception | None
-) -> NVLinkOneSided | None:
-    """Select the same transport on each rank before the first capture."""
-    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
-    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import nvlink_domain_error
-    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
-        SYNC_PROTOCOL_ENV,
-        NVLinkOneSided,
-    )
-
-    config = core.model_config
-    mapping = config.mapping
-    comm = MnnvlMemory.get_comm(mapping)
-    supported = (
-        enabled
-        and config.use_cuda_graph
-        and platform.machine().lower() == "aarch64"
-        and comm.Get_size() == mapping.moe_ep_size == 16
-        and comm.Get_rank() == mapping.moe_ep_rank == mapping.tp_rank == mapping.rank
-        and config.moe_tactic is None
-        and not config.use_low_precision_moe_combine
-        and os.environ.get("TLLM_FAULT_TOLERANCE_MODE") != "1"
-        and not any(
-            config.extra_attrs.get(k) is not None
-            for k in ("wide_ep_ft_ep_group_health", "ep_group_health")
-        )
-        and os.environ.get("TRTLLM_FORCE_COMM_METHOD", "NVLINK_ONE_SIDED").upper()
-        == "NVLINK_ONE_SIDED"
-        and os.environ.get(SYNC_PROTOCOL_ENV, "auto").lower() in ("auto", "sentinel")
-        and not os.environ.get("TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB")
-        and torch.ops.trtllm.moe_a2a_sentinel_available()
-    )
-    votes = comm.allgather((plan_error is None, supported))
-    if not all(ok for ok, _ in votes):
-        raise RuntimeError("Could not prepare DEP16 expert plans on all ranks") from plan_error
-    if not all(ready for _, ready in votes):
-        return None
-    reason, _ = nvlink_domain_error(comm)
-    if reason is not None:
-        return None
-    d = core.dims
-    exchange = NVLinkOneSided(
-        mapping,
-        num_slots=d.num_experts,
-        top_k=d.top_k,
-        max_num_tokens_per_rank=max_rows,
-        hidden_size=d.hidden,
-        dtype=d.dtype,
-        sentinel_payload_format="MXFP8",
-    )
-    if not all(comm.allgather(exchange.sentinel_max_tokens >= max_rows)):
-        exchange.destroy()
-        return None
-    return exchange
 
 
 class DecodeTarget(StagedDecodeTarget):
@@ -140,7 +80,9 @@ class DecodeTarget(StagedDecodeTarget):
                     ValueError,
                 ) as exc:
                     error = exc
-        core.comm = _verify_exchange(core, plan is not None, self._verify_rows[-1], error)
+        core.comm = prepare_expert_exchange(
+            core, plan is not None, self._verify_rows[-1], plan_error=error
+        )
         if plan is not None:
             self._dp_verify_experts = functools.partial(
                 ergo_mxfp4_experts, decode_plan=plan, dep16_verify=True, exchange=core.comm

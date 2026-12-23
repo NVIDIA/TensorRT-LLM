@@ -62,7 +62,7 @@ Under attention DP each rank owns its requests, including all their KV heads. Th
 block and the shared expert run on that rank. An eight-rank context worker can distribute
 global attention by KV head when the histories are uneven. The owner collects the heads
 before the output projection. The routed experts use all-gather and reduce-scatter by default.
-On one NVLink fabric, DEP16 can exchange the routed rows of a uniform verification step.
+On one NVLink fabric, DEP16 verification and large DEP8 context batches can send rows directly to expert owners.
 
 Speculative decoding is the engine's standalone DSpark: a drafter checkpoint of its own and
 the engine's worker, which verifies, accepts and drafts after this forward (the shell is a
@@ -78,6 +78,8 @@ The family declares its shared weights in weights.py.
 from __future__ import annotations
 
 import functools
+import os
+import platform
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, NamedTuple
@@ -102,6 +104,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import mnnvl_workspace_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 from tensorrt_llm._torch.models.modeling_speculative import (
     SpecDecOneEngineForCausalLM,
     external_drafter_config_kwargs,
@@ -308,6 +311,65 @@ def _layer_views(
             )
         )
     return layers
+
+
+def prepare_expert_exchange(
+    core: ErgoDecoder, enabled: bool, max_rows: int, *, plan_error: Exception | None = None
+) -> NVLinkOneSided | None:
+    """Select the same transport on each rank before the first capture."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import nvlink_domain_error
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
+        SYNC_PROTOCOL_ENV,
+        NVLinkOneSided,
+    )
+
+    config = core.model_config
+    mapping = config.mapping
+    comm = MnnvlMemory.get_comm(mapping)
+    verify = mapping.moe_ep_size == 16
+    supported = (
+        enabled
+        and config.use_cuda_graph == verify
+        and platform.machine().lower() == "aarch64"
+        and comm.Get_size() == mapping.moe_ep_size in (8, 16)
+        and comm.Get_rank() == mapping.moe_ep_rank == mapping.tp_rank == mapping.rank
+        and config.moe_tactic is None
+        and not config.use_low_precision_moe_combine
+        and os.environ.get("TLLM_FAULT_TOLERANCE_MODE") != "1"
+        and not any(
+            config.extra_attrs.get(k) is not None
+            for k in ("wide_ep_ft_ep_group_health", "ep_group_health")
+        )
+        and os.environ.get("TRTLLM_FORCE_COMM_METHOD", "NVLINK_ONE_SIDED").upper()
+        == "NVLINK_ONE_SIDED"
+        and os.environ.get(SYNC_PROTOCOL_ENV, "auto").lower()
+        in ("auto", "sentinel" if verify else "fence")
+        and not os.environ.get("TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB")
+        and (not verify or torch.ops.trtllm.moe_a2a_sentinel_available())
+    )
+    votes = comm.allgather((plan_error is None, supported))
+    if not all(ok for ok, _ in votes):
+        raise RuntimeError("Could not prepare DEP16 expert plans on all ranks") from plan_error
+    if not all(ready for _, ready in votes):
+        return None
+    reason, _ = nvlink_domain_error(comm)
+    if reason is not None:
+        return None
+    d = core.dims
+    exchange = NVLinkOneSided(
+        mapping,
+        num_slots=d.num_experts,
+        top_k=d.top_k,
+        max_num_tokens_per_rank=max_rows,
+        hidden_size=d.hidden,
+        dtype=d.dtype,
+        sentinel_payload_format="MXFP8" if verify else None,
+    )
+    if verify and not all(comm.allgather(exchange.sentinel_max_tokens >= max_rows)):
+        exchange.destroy()
+        return None
+    return exchange
 
 
 def _tp_sum(core: "ErgoDecoder") -> Callable[[torch.Tensor], torch.Tensor]:
@@ -545,6 +607,12 @@ class ErgoDecoder(DecoderModel):
             return target.prepare(md, spec_metadata)
         return nullcontext()
 
+    def _context_exchange_chunks(
+        self, md: AttentionMetadata, rows: int, sizes: list[int] | None
+    ) -> list[list[int]] | None:
+        """The context worker can select a common exchange schedule across both step targets."""
+        return None
+
     def _dp_sizes(self, md: TrtllmAttentionMetadata, num_tokens: int) -> list[int] | None:
         """Every rank's row count for the MoE round trip under attention DP, or None when the
         ranks hold equal counts and both collectives run in their uniform form. None without
@@ -611,6 +679,7 @@ class LayerTarget:
 
     _decode: bool
     _single_request_prefill = False
+    _bind_context_batch = False
     _use_prefill_experts = False
     _pdl_join_rows = range(0)
 
@@ -798,7 +867,14 @@ class LayerTarget:
             **_CALL_CONSTANTS,
         )
         local_step = None
-        if self._tp16_prefill and md.num_contexts == 1 and attention[1] is thop_attention:
+        if attention[1] is thop_attention and (
+            (self._tp16_prefill and md.num_contexts == 1)
+            or (
+                self._bind_context_batch
+                and 0 < md.num_contexts == md.num_seqs
+                and not md.is_cuda_graph
+            )
+        ):
             local_step = thop_attention.bind_context(attention_window_size=core.window, **fixed)
 
         def attend(qkv: torch.Tensor, out: torch.Tensor, layer: int) -> torch.Tensor:
@@ -914,6 +990,11 @@ class LayerTarget:
         collective = self._collective if 0 < num_tokens <= self._collective_rows else None
         attn_out = torch.empty([num_tokens, d.q_width], dtype=dtype, device=h.device)
         dp_sizes = core._dp_sizes(attn_metadata, num_tokens)
+        context_chunks = (
+            core._context_exchange_chunks(attn_metadata, num_tokens, dp_sizes)
+            if core.comm is not None
+            else None
+        )
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
         expert_join_sms = self._expert_join_sms(num_tokens, captured)
@@ -1045,6 +1126,7 @@ class LayerTarget:
                     expert_input,
                     collective,
                     prefetch,
+                    context_chunks,
                 )
             # The drafter conditions on the residual stream after this layer, before any norm.
             if spec_metadata is not None and spec_metadata.is_layer_capture(i):
@@ -1067,6 +1149,7 @@ class LayerTarget:
         expert_input: tuple[torch.Tensor, torch.Tensor] | None = None,
         collective: CollectiveResidualPlan | None = None,
         prefetch: Callable[[], None] | None = None,
+        context_chunks: list[list[int]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
         the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
@@ -1108,7 +1191,7 @@ class LayerTarget:
             shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
         # The DP exchange routes local rows and sends each row to its expert owners.
         # Other DP steps route the gathered rows on every rank.
-        exchange = (
+        exchange = context_chunks is not None or (
             side is not None and self._dp_verify_experts is not None and core.comm is not None
         )
         if core.attention_dp and not exchange:
@@ -1177,9 +1260,21 @@ class LayerTarget:
             run_experts = self._dp_verify_experts
         elif plan is not None:
             run_experts = functools.partial(run_experts, decode_plan=plan)
+        limit = _MOE_MAX_ROWS
+        if context_chunks is not None:
+            # Every EP rank enters the same number of rounds, including ranks with no rows left.
+            assert core.comm is not None
+            limit = core.comm.max_num_tokens_per_rank
+            route_rows = limit * len(context_chunks)
+            expert_input = mxfp8_quantize(x_route, False)
         parts = []
-        for start in range(0, route_rows, _MOE_MAX_ROWS):
-            stop = min(start + _MOE_MAX_ROWS, route_rows)
+        for start in range(0, route_rows, limit):
+            launch = run_experts
+            if context_chunks is not None:
+                launch = functools.partial(
+                    run_experts, exchange=core.comm, exchange_rows=context_chunks[start // limit]
+                )
+            stop = min(start + limit, route_rows)
             if expert_input is None:
                 chunk = x_route[start:stop]
             else:
@@ -1187,7 +1282,7 @@ class LayerTarget:
                 blocks = d.hidden // 32
                 chunk = (data[start:stop], scales[start * blocks : stop * blocks])
             parts.append(
-                run_experts(
+                launch(
                     chunk,
                     ids[start:stop],
                     weights[start:stop],

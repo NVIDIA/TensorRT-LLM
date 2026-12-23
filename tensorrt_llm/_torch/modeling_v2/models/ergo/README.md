@@ -198,6 +198,14 @@ When the expected compute savings justify the transfer, each rank processes
 one KV head of the selected batches. The owner gathers the results before
 the output projection. Other batches use local attention.
 
+With PDL enabled, a DEP8 context worker on one NVLink fabric can send
+MXFP8 rows directly to the ranks that own the selected experts. It uses
+this path for at least 32,768 rows across ranks when the total is at least
+five times the largest local count. Every rank participates in each round,
+including ranks that have already sent all their rows. Smaller or more
+uneven batches keep the gathered path. The KV cache sizing pass also uses
+the gathered path to account for its larger temporary buffers.
+
 **Generation.** TP8 and DP16 share a transposed attention kernel for
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
 accumulates in FP32. The order of the reductions can affect rounding.

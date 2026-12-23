@@ -118,9 +118,9 @@ class FallbackFmha(NativeFmha):
     ) -> Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]:
         """Bind the host arguments of one packed self-attention step and one window.
 
-        The first layer uses the full attention path. Only a single context phase
-        can share its parameters across layers. Each invocation still calls the
-        native runner, which selects and validates the library for that layer.
+        The first layer uses the full attention path. A context-only batch can
+        share its parameters across layers, even with different request lengths.
+        The native runner still selects and validates the library for each layer.
         """
         params: FmhaParams | None = None
         launch: Callable[..., None] = cls.attention
@@ -490,8 +490,7 @@ class FallbackFmha(NativeFmha):
             thop.run_context(params)
             if (
                 _bind_context is not None
-                and not has_generation
-                and num_contexts == 1
+                and num_contexts == total_seqs
                 and num_ctx_tokens == num_tokens == output.size(0)
                 and not is_cross
                 and not is_mla_enable
