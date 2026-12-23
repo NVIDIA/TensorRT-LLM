@@ -132,7 +132,7 @@ torch's per-group workspace (``get_symm_mem_workspace``, used by
 on its own, with no fence and no size agreement across ranks. ``_torch/distributed/peer_buffers.py``
 maps fixed-size CUDA IPC or MNNVL memory for the tensor-parallel group of a ``Mapping``; it has no
 signal pad. ``cpp/tensorrt_llm/thop/asyncUlyssesOp.cpp`` keeps its own ring of three such blocks
-per group, with a pad barrier, for the life of the process.
+per group, with a pad barrier, until ``ulysses_a2a_async_release`` or process exit.
 """
 
 from collections.abc import Callable
@@ -326,17 +326,24 @@ def _is_registered(group: dist.ProcessGroup) -> bool:
 
 
 def _nccl_backend_reasons(group: dist.ProcessGroup, device: torch.device) -> list[str]:
-    pg_nccl = getattr(dist, "ProcessGroupNCCL", None)
-    if pg_nccl is None:
+    pg_nccl_types = tuple(
+        cls
+        for cls in (
+            getattr(dist, "ProcessGroupNCCL", None),
+            getattr(dist, "ProcessGroupNCCL2", None),
+        )
+        if cls is not None
+    )
+    if not pg_nccl_types:
         return ["this torch build has no NCCL process-group backend"]
     try:
         backend = group._get_backend(device)
     except RuntimeError as e:
         return [f"the group has no backend for {device} ({e})"]
-    if not isinstance(backend, pg_nccl):
+    if not isinstance(backend, pg_nccl_types):
         return [
             f"{type(backend).__name__} serves {device} in the group; the pool supports only a "
-            "ProcessGroupNCCL (a CUDA NCCL group)"
+            "ProcessGroupNCCL or ProcessGroupNCCL2 (a CUDA NCCL group)"
         ]
     return []
 

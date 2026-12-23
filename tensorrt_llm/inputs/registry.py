@@ -364,6 +364,7 @@ class BaseMultimodalInputProcessor(ABC):
                  tokenizer,
                  trust_remote_code: bool = True,
                  vision_gpu_normalize: bool = False,
+                 mm_encoder_only: bool = False,
                  **kwargs) -> None:
         super().__init__(**kwargs)
         self._config = config
@@ -372,6 +373,7 @@ class BaseMultimodalInputProcessor(ABC):
         self._use_fast: bool = kwargs.get('use_fast', True)
         self._trust_remote_code = trust_remote_code
         self._vision_gpu_normalize = vision_gpu_normalize
+        self._mm_encoder_only = mm_encoder_only
         self._multimodal_hashing_supported: Optional[bool] = None
 
     def _init_tokenization_cache(self, enable_tokenization_cache: bool,

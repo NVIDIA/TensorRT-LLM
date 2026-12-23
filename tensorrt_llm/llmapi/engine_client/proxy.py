@@ -1057,6 +1057,23 @@ class GenerationExecutorProxy(GenerationExecutor):
         postproc_worker_config, worker_postproc_config = _serve_engine_postproc_config(
             postproc_worker_config, self._serve_engine_wire_mode)
         _llm_args = worker_kwargs.get("llm_args", None)
+        _env_overrides = getattr(_llm_args, "env_overrides", None)
+        if (os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip()
+                or (isinstance(_env_overrides, dict)
+                    and "TRTLLM_SHM_POSTPROC_RELAY" in _env_overrides)):
+            from ...executor.shm_postproc_relay import (
+                get_shm_postproc_relay_capacity_mb,
+                is_shm_postproc_relay_enabled)
+
+            relay_enabled = is_shm_postproc_relay_enabled(_env_overrides)
+            if relay_enabled:
+                get_shm_postproc_relay_capacity_mb(_env_overrides)
+                if (self._serve_engine_wire_mode != "off"
+                        and postproc_worker_config.enabled):
+                    logger.warning(
+                        "TRTLLM_SHM_POSTPROC_RELAY is inactive when "
+                        "TLLM_ENGINE_PROTO_MODE != 'off' because postprocessing "
+                        "runs on the frontend proxy.")
         prompt_tail = (_llm_args.gen_prompt_tail_tokens if isinstance(
             _llm_args, TorchLlmArgs) else None)
         self._engine_max_seq_len = getattr(_llm_args, "max_seq_len", None)

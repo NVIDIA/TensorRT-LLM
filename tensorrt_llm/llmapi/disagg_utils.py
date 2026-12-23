@@ -672,13 +672,23 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
     return cfgs
 
 
+_BUILTIN_ROUTER_TYPES = frozenset(
+    {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+
+
 def extract_router_config(server_cfg: dict) -> RouterConfig:
 
     args = server_cfg.pop("router", {})
-    # create_router matches the type case-insensitively.
-    router_type = args.pop("type", RouterConfig.type).lower()
+    raw_router_type = args.pop("type", RouterConfig.type)
+    # Match built-in router names case-insensitively (ignoring surrounding whitespace,
+    # matching ``create_router``) while preserving spelling for custom plugin paths
+    # (e.g. ``pkg.mod:MyRouter``).
+    router_type_lower = raw_router_type.strip().lower() if isinstance(
+        raw_router_type, str) else raw_router_type
+    router_type = (router_type_lower if router_type_lower
+                   in _BUILTIN_ROUTER_TYPES else raw_router_type)
 
-    if router_type == "kv_cache_aware":
+    if router_type_lower == "kv_cache_aware":
         # The cache-aware router loads the servers' tokenizer and prompt renderer
         # the way they do: from their model, at its revision, in their checkpoint
         # format.
@@ -692,20 +702,25 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
             if value is not None:
                 args.setdefault(key, value)
 
-    # add fields that are not specific to router
-    extract_keys = [
-        "max_batch_size", "max_num_tokens", "enable_tokenization_cache"
-    ]
-    for key in extract_keys:
-        if key in server_cfg:
-            args[key] = server_cfg[key]
+    if router_type_lower in _BUILTIN_ROUTER_TYPES:
+        # Built-in routers consume server-level batching / tokenization defaults.
+        # ConversationRouter only uses enable_tokenization_cache (batching knobs
+        # are no-ops there). Custom routers receive only explicit router args.
+        extract_keys = (
+            ["enable_tokenization_cache"]
+            if router_type_lower == "conversation" else
+            ["max_batch_size", "max_num_tokens", "enable_tokenization_cache"])
+        for key in extract_keys:
+            if key in server_cfg:
+                args[key] = server_cfg[key]
 
-    # tokens_per_block lives under kv_cache_config; the cache-aware router must
-    # use the same block size as the worker or block hashes never match. Carry
-    # the explicit server value over unless the router block already set it.
-    kv_cache_config = server_cfg.get("kv_cache_config") or {}
-    if "tokens_per_block" not in args and "tokens_per_block" in kv_cache_config:
-        args["tokens_per_block"] = kv_cache_config["tokens_per_block"]
+        # tokens_per_block lives under kv_cache_config; built-in cache-aware /
+        # conversation routers must use the same block size as the worker or
+        # block hashes never match. Carry the explicit server value over unless
+        # the router block already set it.
+        kv_cache_config = server_cfg.get("kv_cache_config") or {}
+        if "tokens_per_block" not in args and "tokens_per_block" in kv_cache_config:
+            args["tokens_per_block"] = kv_cache_config["tokens_per_block"]
 
     return RouterConfig(type=router_type, args=args)
 

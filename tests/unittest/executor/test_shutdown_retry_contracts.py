@@ -4387,10 +4387,14 @@ def test_mark_engine_dead_with_frontend_postproc_pool_does_not_deadlock_with_thi
         "monotonic": __import__("time").monotonic,
         "AsyncQueue": _AsyncQueue,
         "EngineDeadError": _EngineDeadError,
+        "ErrorResponse": _FakeErrorResponse,
         "GenerationResult": _FakeResult,
         "PostprocWorker": SimpleNamespace(Output=object),
         "Response": object,
         "Retire": Any,
+        "_DiscardRecord": lambda client_id, reason: SimpleNamespace(
+            client_id=client_id, reason=reason
+        ),
         "release_undelivered_response": lambda _r: None,
         "logger": SimpleNamespace(debug=lambda *a, **k: None),
     }
@@ -4449,7 +4453,13 @@ def test_mark_engine_dead_with_frontend_postproc_pool_does_not_deadlock_with_thi
             pool._closed = False
             pool._finished = WeakKeyDictionary()
             pool._pending = {}
-            pool._shards = []
+            pool._shards = [
+                SimpleNamespace(
+                    dead=False,
+                    queue=queue.SimpleQueue(),
+                    thread=SimpleNamespace(join=lambda **kw: None, is_alive=lambda: False),
+                )
+            ]
             pool._publishing_terminal = WeakKeyDictionary()
             pool._terminal_delivery_events = WeakKeyDictionary()
         p = proxy_cls.__new__(proxy_cls)
@@ -6605,18 +6615,27 @@ def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_delive
             pass
 
     class _FakeOutput:
-        def __init__(self, *, is_final: bool, should_abort: bool, abort_sent: bool = False) -> None:
+        def __init__(
+            self,
+            *,
+            is_final: bool,
+            should_abort: bool,
+            abort_sent: bool = False,
+            stop_string_matched: bool = False,
+        ) -> None:
             self.res = "done"
             self.metrics = None
             self.is_final = is_final
             self.should_abort = should_abort
             self.abort_sent = abort_sent
+            self.stop_string_matched = stop_string_matched
 
         def _replace(self, **kw: Any) -> "_FakeOutput":
             return _FakeOutput(
                 is_final=kw.get("is_final", self.is_final),
                 should_abort=kw.get("should_abort", self.should_abort),
                 abort_sent=kw.get("abort_sent", self.abort_sent),
+                stop_string_matched=kw.get("stop_string_matched", self.stop_string_matched),
             )
 
     class _FakeResult:

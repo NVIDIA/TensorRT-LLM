@@ -46,6 +46,7 @@ from torch import nn
 from ..._utils import is_sm_100f
 from ...logger import logger
 from ...models.modeling_utils import QuantAlgo
+from ..mmap_utils import release_file_page_cache
 from ..modules import fp8_block_scale_weight_read_linear
 from ..modules.fp8_block_scale_weight_read_linear import Fp8BlockScaleWeightReadLinear
 from ..modules.gated_mlp import GatedMLP
@@ -1226,15 +1227,7 @@ class KimiK3WeightLoaderMixin:
                         split_file_jobs.append((job, files))
 
             def drop_file_pages(file_name: str):
-                path = os.path.join(ckpt_dir, file_name)
-                try:
-                    fd = os.open(path, os.O_RDONLY)
-                    try:
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    pass
+                release_file_page_cache([os.path.join(ckpt_dir, file_name)])
 
             def load_expert_file(file_name: str, jobs: list):
                 if device.type == "cuda":

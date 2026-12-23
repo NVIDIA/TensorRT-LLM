@@ -668,7 +668,7 @@ class SingleLayerMoeLoadBalancer:
         self.func_called_count["update_local_statistic"] += 1
         if self.updates_enabled:
             if self.local_statistic_tensor is None:
-                self.local_statistic_tensor = torch.empty(
+                self.local_statistic_tensor = torch.zeros(
                     (self.expert_count, ),
                     dtype=torch.int32,
                     device=torch.device('cuda'))
@@ -718,11 +718,8 @@ class SingleLayerMoeLoadBalancer:
         self.func_called_count["update_statistic_with_gathered_statistic"] += 1
 
         def _update_statistic():
-            global_statistic_info = torch.sum(gathered_local_statistic_tensor,
-                                              dim=0,
-                                              dtype=torch.int32)
             torch.ops.trtllm.moe_hierarchical_statistic_update(
-                global_statistic_info, self.statistic_flag_tensor,
+                gathered_local_statistic_tensor, self.statistic_flag_tensor,
                 self.single_layer_load_balancer_ptr)
 
         if self.updates_enabled:

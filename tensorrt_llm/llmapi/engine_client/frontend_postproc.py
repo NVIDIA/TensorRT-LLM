@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
 from queue import Empty, SimpleQueue
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from time import monotonic
 from types import MappingProxyType
 from weakref import WeakKeyDictionary
@@ -197,10 +197,11 @@ def _clear_completion_state(state: dict[tuple[int, int], _CompletionState], clie
 
 
 class _DiscardRecord:
-    __slots__ = ("client_id",)
+    __slots__ = ("client_id", "reason")
 
-    def __init__(self, client_id: int) -> None:
+    def __init__(self, client_id: int, reason: str = "rollback") -> None:
         self.client_id = client_id
+        self.reason = reason
 
 
 class _Shard:
@@ -210,6 +211,8 @@ class _Shard:
         index: int,
         process: Callable[["_Shard", Response, GenerationResult], None],
         on_exit: Callable[["_Shard"], None],
+        *,
+        tokenizer: object | None = None,
     ) -> None:
         self.index = index
         self.dead = False
@@ -219,6 +222,7 @@ class _Shard:
             PostprocWorker.default_record_creator,
             config.post_processor_hook,
             allow_logits=True,
+            tokenizer=tokenizer,
         )
         self.queue: SimpleQueue[tuple[Response, GenerationResult] | _DiscardRecord | None] = (
             SimpleQueue()
@@ -235,7 +239,7 @@ class _Shard:
             while (item := self.queue.get()) is not None:
                 if isinstance(item, _DiscardRecord):
                     _clear_completion_state(self.completion_state, item.client_id)
-                    self.processor.end_record(item.client_id, "rollback")
+                    self.processor.end_record(item.client_id, item.reason)
                 else:
                     process(self, *item)
         finally:
@@ -247,7 +251,7 @@ class _Shard:
 class FrontendPostprocPool:
     """Run one FIFO postprocessing lane per client-id shard."""
 
-    def __init__(self, config: PostprocWorkerConfig) -> None:
+    def __init__(self, config: PostprocWorkerConfig, *, tokenizer: object | None = None) -> None:
         self._lock = Lock()
         self._closed = False
         self._finished: WeakKeyDictionary[GenerationResult, str] = WeakKeyDictionary()
@@ -259,7 +263,13 @@ class FrontendPostprocPool:
             WeakKeyDictionary()
         )
         self._shards = [
-            _Shard(config, index, self._process, self._on_shard_exit)
+            _Shard(
+                config,
+                index,
+                self._process,
+                self._on_shard_exit,
+                tokenizer=tokenizer,
+            )
             for index in range(config.num_postprocess_workers)
         ]
         for shard in self._shards:
@@ -271,6 +281,14 @@ class FrontendPostprocPool:
             result.queue.put(output)
         except AsyncQueue.EventLoopShutdownError:
             logger.debug(f"Event loop closed for postprocessed request {result.request_id}")
+
+    @staticmethod
+    def _mark_stop_string_matched(result: GenerationResult) -> None:
+        if result._aborted:
+            return
+        str_stopped = result.__dict__.get("_str_stopped_outputs")
+        if isinstance(str_stopped, dict):
+            str_stopped[0] = True
 
     @staticmethod
     def _abort_result_best_effort(result: GenerationResult) -> None:
@@ -474,19 +492,28 @@ class FrontendPostprocPool:
                 self._publish_terminal(result, shard_error, claimed_retire)
         release_undelivered_response(response)
 
+    def is_shard_thread(self, thread: Thread | None = None) -> bool:
+        """Whether ``thread`` (default: current thread) is one of this pool's shard threads."""
+        target = current_thread() if thread is None else thread
+        return any(shard.thread is target for shard in self._shards)
+
     def fail(
         self,
         result: GenerationResult,
-        error: EngineDeadError,
+        error: EngineDeadError | ErrorResponse,
         retire: Retire,
         *,
         reason: str = "error",
     ) -> None:
         """Deliver a terminal error even when this request's formatter is blocked."""
+        shard = self._shards[result.request_id % len(self._shards)]
         with self._lock:
+            was_pending = result in self._pending
             claimed_retire = self._claim_final_locked(
                 result, retire, reason=reason, pending_output=error
             )
+            if claimed_retire is not None and was_pending and not self._closed and not shard.dead:
+                shard.queue.put(_DiscardRecord(result.request_id, reason))
         if claimed_retire is not None:
             self._publish_terminal(result, error, claimed_retire)
 
@@ -637,6 +664,7 @@ class FrontendPostprocPool:
 
         retire: Retire | None = None
         end_reason = "shutdown"
+        stop_matched = isinstance(output, PostprocWorker.Output) and output.stop_string_matched
         if final:
             with self._lock:
                 retire = self._pending.pop(result, None)
@@ -654,6 +682,8 @@ class FrontendPostprocPool:
             if retire is not None:
                 try:
                     if abort:
+                        if stop_matched:
+                            self._mark_stop_string_matched(result)
                         self._abort_result_best_effort(result)
                     if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                         output = output._replace(abort_sent=True)
@@ -663,6 +693,8 @@ class FrontendPostprocPool:
             with self._lock:
                 pending = result in self._pending
             if abort and pending:
+                if stop_matched:
+                    self._mark_stop_string_matched(result)
                 self._abort_result_best_effort(result)
             if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                 output = output._replace(abort_sent=True)

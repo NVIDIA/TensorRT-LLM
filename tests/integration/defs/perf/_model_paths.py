@@ -117,8 +117,6 @@ MODEL_PATH_DICT = {
     # MiniMax-M3 NVFP4: MXFP8 base layers with NVFP4 routed experts
     # (the MXFP8 checkpoint is registered as "minimax_m3_mxfp8" above).
     "minimax_m3_fp4": "MiniMax-M3-NVFP4",
-    # Kimi K2.5 NVFP4 (~1T MoE multimodal)
-    "kimi_k2.5_fp4": "Kimi-K2.5-NVFP4",
     # Kimi K3 (KDA linear attention + MLA MoE, MXFP4 routed experts)
     "kimi_k3": "Kimi-K3",
     # The same checkpoint under its own key, so that the MXFP4 modeling_v2 perf-sanity
@@ -135,7 +133,6 @@ MODEL_PATH_DICT = {
     # Keys below are sanity-side aliases; some point to the same weights as
     # entries above but are kept under sanity's historical naming.
     "deepseek_v32_fp4": "DeepSeek-V3.2-Exp-FP4-v2",
-    "k25_thinking_fp4": "Kimi-K2.5-NVFP4",
     "super_nvfp4": "NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
     "super_fp8": "NVIDIA-Nemotron-3-Super-120B-A12B-FP8",
     "super_bf16": "NVIDIA-Nemotron-3-Super-120B-A12B-BF16",
