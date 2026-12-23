@@ -3,7 +3,7 @@
   "files": {
     "engine/v1/capabilities.proto": "0219578a96804501f09dbe4dfc7813cbf76e6c24a7f9b49b321407df4b9c0feb",
     "engine/v1/common.proto": "444110173ebaea7dd70f66cb8b8fba8ac085848f78799dfdb6699c535cabdc1d",
-    "engine/v1/control.proto": "ad28d736d28f76d3759933d80c8f95f2e6c4c301b81596d2ae17482bc3e08068",
+    "engine/v1/control.proto": "a9987f84b0ab3cb3c3d7b75fe2b6d88c36ab12b05c53fc655d3259ce0c1b0615",
     "engine/v1/disagg.proto": "c8aee2466a8651cf1b4dd999b0d9d50cb15ab7e46711a47cc4e41f7191e0b8c7",
     "engine/v1/output.proto": "3e20819af604423961e8aeeabbcf0f663c5146d931c56a4666e9c2b3be9d1f35",
     "engine/v1/request.proto": "10629c55a4636f48e2a39c41b3ccf16c052f9e97731a9e7e49c719ecf08abb96",
@@ -17,5 +17,5 @@
   "runtime_floors": {
     "protobuf": "6.33.6"
   },
-  "tree_digest": "sha256-tree-v1:0d9b1a1fd34cb90c2bad8560e5e73c3cc0b91f2a9f19578318e064e7253fd2bb"
+  "tree_digest": "sha256-tree-v1:9ff6c77b9019177b8134311d7a549ff5dcde9ec33da96fe8c6b2b9629733b880"
 }

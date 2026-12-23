@@ -41,6 +41,9 @@ message ServerRuntimeInfo {
   // Engine startup timings (native LLM.startup_metrics, in milliseconds, keys such as
   // "model_load_ms").
   map<string, double> startup_metrics_ms = 5;
+  // Server-side stats consume replay protection window in milliseconds (replay TTL + tombstone
+  // retention, v1.5+). Clients capping consume_deadline_host_clock_ns must not exceed this window.
+  optional uint64 stats_replay_horizon_ms = 6;
 }
 
 // GetInfo response.
@@ -223,9 +226,17 @@ message GetIterationStatsRequest {
   // Consume unread rows as in the native executor statistics API. Otherwise read the history.
   bool consume = 3;
   // Client-generated non-zero idempotency token for consume=true calls (v1.5+). Retrying the
-  // same token after an RPC timeout replays the already-consumed page without popping new rows;
-  // advancing to a new token implicitly acknowledges the previous page.
+  // same token after an RPC timeout replays the already-consumed page without popping new rows
+  // while the entry is cached, or fails with FAILED_PRECONDITION if the entry was evicted under
+  // capacity pressure within the server's tombstone retention horizon (default 5x the 60 s replay
+  // TTL, i.e. 300 s). Advancing to a new token implicitly acknowledges the previous page.
   optional uint64 consume_token = 4;
+  // Optional server-clock deadline in the same monotonic nanosecond domain as
+  // ServerRuntimeInfo.host_clock_ns (v1.5+). When set on a consume=true request, the server
+  // rejects the call with FAILED_PRECONDITION if its current monotonic clock has passed this
+  // deadline before executing, preventing delayed in-flight retries from consuming fresh rows
+  // after a tombstone has expired.
+  optional uint64 consume_deadline_host_clock_ns = 5;
 }
 
 message GetIterationStatsResponse {

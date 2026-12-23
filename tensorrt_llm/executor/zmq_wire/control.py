@@ -521,11 +521,11 @@ class ZmqControlClient:
                 self._timed_out_start_profile_ids.add(call_id)
             raise
 
-    def _release_stats_replay_on_close(self, socket: zmq.Socket) -> None:
+    def _release_stats_replay_on_close(self, socket: zmq.Socket) -> bool:
         self._has_stats_replay = False
         try:
             if not (socket.poll(0, zmq.POLLOUT) & zmq.POLLOUT):
-                return
+                return False
             self._call_id += 1
             call_id = self._call_id
             raw = pack_raw_frame(
@@ -542,7 +542,7 @@ class ZmqControlClient:
                 if remaining <= 0 or not (
                     socket.poll(math.ceil(remaining * 1000), zmq.POLLIN) & zmq.POLLIN
                 ):
-                    return
+                    return False
                 parts = socket.recv_multipart(flags=zmq.DONTWAIT)
                 if len(parts) != 1:
                     continue
@@ -552,9 +552,9 @@ class ZmqControlClient:
                     continue
                 _bump_stat("control_frames_recv")
                 if reply_method == _METHOD_RELEASE_STATS_REPLAY and reply_id == call_id:
-                    return
+                    return True
         except zmq.ZMQError:
-            return
+            return False
 
     def _close_socket(self) -> None:
         if self._socket is not None:
@@ -903,6 +903,12 @@ class ZmqControlServer:
     _MAX_REPLAY_CLIENTS = 32
     _REPLAY_CACHE_TTL_S = 60.0
     _MAX_EXPIRED_TOMBSTONES = 1024
+    # Tombstones for TTL-evicted replay tokens are retained for this multiple of
+    # replay_cache_ttl_s (300 s at default TTL). Retries of an evicted token
+    # within the retention horizon raise RequestError; once past the horizon,
+    # tombstones are purged to restore admission capacity without unbounded growth
+    # and retries after the horizon are no longer rejected.
+    _TOMBSTONE_RETENTION_MULTIPLIER = 5.0
 
     def __init__(
         self,
@@ -912,6 +918,7 @@ class ZmqControlServer:
         *,
         drain_timeout: float = 60.0,
         replay_cache_ttl_s: float = _REPLAY_CACHE_TTL_S,
+        tombstone_retention_s: float | None = None,
     ) -> None:
         self._worker = worker
         self._metadata = None
@@ -962,10 +969,15 @@ class ZmqControlServer:
         self._quarantined_raws: deque[object] = deque(maxlen=max(64, maxlen or 256))
         # Per-client last consumed page replay cache (bounded by 1 page/client, max 32 clients).
         self._replay_cache_ttl_s = replay_cache_ttl_s
+        self._tombstone_retention_s = (
+            replay_cache_ttl_s * self._TOMBSTONE_RETENTION_MULTIPLIER
+            if tombstone_retention_s is None
+            else tombstone_retention_s
+        )
         self._last_consume_by_client: OrderedDict[
             bytes, tuple[int, control_pb2.GetIterationStatsResponse, float]
         ] = OrderedDict()
-        self._expired_consume_tokens: OrderedDict[bytes, int] = OrderedDict()
+        self._expired_consume_tokens: OrderedDict[bytes, tuple[int, float]] = OrderedDict()
         self._ipc_path: Path | None = None
         self._kv_events: deque[tuple[stats_pb2.KvEvent, bool]] = deque()
         self._kv_event_next_id: dict[int | None, int] = {}
@@ -1225,7 +1237,10 @@ class ZmqControlServer:
                 version=common_pb2.ProtocolVersion(major=PROTOCOL_MAJOR, minor=PROTOCOL_MINOR),
                 host_build=__version__,
                 started_at_unix_ms=self._started_at_unix_ms,
-                host_clock_ns=time.monotonic_ns(),
+                host_clock_ns=int(time.monotonic() * 1_000_000_000),
+                stats_replay_horizon_ms=int(
+                    (self._replay_cache_ttl_s + self._tombstone_retention_s) * 1000
+                ),
             ),
         )
 
@@ -1372,6 +1387,13 @@ class ZmqControlServer:
             self._last_consume_by_client.move_to_end(client_id)
 
     def _prune_expired_replays(self, now: float) -> None:
+        retention = self._tombstone_retention_s
+        while self._expired_consume_tokens:
+            oldest_tombstone_id, (_, evicted_at) = next(iter(self._expired_consume_tokens.items()))
+            if now - evicted_at < retention:
+                break
+            self._expired_consume_tokens.pop(oldest_tombstone_id, None)
+
         ttl = self._replay_cache_ttl_s
         while (
             self._last_consume_by_client
@@ -1381,7 +1403,7 @@ class ZmqControlServer:
             if now - cached_at < ttl:
                 break
             self._last_consume_by_client.pop(oldest_id, None)
-            self._expired_consume_tokens[oldest_id] = token
+            self._expired_consume_tokens[oldest_id] = (token, now)
             self._expired_consume_tokens.move_to_end(oldest_id)
 
     def _get_iteration_stats(
@@ -1400,6 +1422,19 @@ class ZmqControlServer:
             else None
         )
         if request.consume:
+            if request.HasField("consume_deadline_host_clock_ns"):
+                now_ns = int(now * 1_000_000_000)
+                if now_ns >= request.consume_deadline_host_clock_ns:
+                    raise RequestError(
+                        "Control stats consume request expired before server execution"
+                    )
+                max_deadline_ns = now_ns + int(
+                    (self._replay_cache_ttl_s + self._tombstone_retention_s) * 1_000_000_000
+                )
+                if request.consume_deadline_host_clock_ns > max_deadline_ns:
+                    raise RequestError(
+                        "Control stats consume deadline exceeds server replay protection window"
+                    )
             # Check active replay hits before any TTL pruning so an idle live client
             # always recovers its cached page when capacity is not exhausted.
             cached = self._last_consume_by_client.get(client_id)
@@ -1408,10 +1443,17 @@ class ZmqControlServer:
                 self._last_consume_by_client.move_to_end(client_id)
                 return cached[1]
             # Fail loudly without popping new rows if this exact token was previously
-            # evicted under TTL capacity pressure. Tombstones are never dropped silently,
-            # so any evicted client retrying its token always receives RequestError.
-            expired_token = self._expired_consume_tokens.get(client_id)
-            if consume_token is not None and expired_token == consume_token:
+            # evicted under TTL capacity pressure and is still inside the tombstone
+            # retention horizon. Retries after the retention horizon are not rejected.
+            expired_entry = self._expired_consume_tokens.get(client_id)
+            if expired_entry is not None and now - expired_entry[1] >= self._tombstone_retention_s:
+                self._expired_consume_tokens.pop(client_id, None)
+                expired_entry = None
+            if (
+                consume_token is not None
+                and expired_entry is not None
+                and expired_entry[0] == consume_token
+            ):
                 raise RequestError(
                     "Control stats replay token expired; previously consumed page is no longer cached"
                 )
@@ -1419,7 +1461,7 @@ class ZmqControlServer:
             # release its acknowledged slot and any stale tombstone immediately.
             if cached is not None:
                 self._last_consume_by_client.pop(client_id, None)
-            if expired_token is not None:
+            if expired_entry is not None:
                 self._expired_consume_tokens.pop(client_id, None)
             if (
                 consume_token is not None

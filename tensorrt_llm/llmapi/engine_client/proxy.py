@@ -522,6 +522,10 @@ class GenerationExecutorProxy(GenerationExecutor):
     _FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 5.0
     _ITERATION_STATS_PAGE_SIZE = 512
     _ITERATION_STATS_RPC_HEADROOM_S = 1.0
+    # Strictly <= the server's minimum replay+tombstone protection window (60 s TTL + 300 s
+    # tombstone retention) so expired retries fail loudly on the client before a server could
+    # ever purge the tombstone and treat the retried token as a fresh consume.
+    _INFLIGHT_STATS_RETRY_HORIZON_S = 300.0
 
     def __init__(
         self,
@@ -789,7 +793,10 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         self._proto_control_client = ZmqControlClient(addr, hmac_key)
         self._control_stats_lock = threading.Lock()
-        self._inflight_stats_page: Optional[tuple[int, int]] = None
+        self._inflight_stats_page: Optional[tuple[int, int, float]] = None
+        self._server_host_clock_offset_ns: Optional[int] = None
+        self._inflight_stats_retry_horizon_s: float = (
+            self._INFLIGHT_STATS_RETRY_HORIZON_S)
         # Without a confirmed handshake, restrict requests to the baseline.
         self.peer_protocol_minor = 1
         try:
@@ -803,7 +810,19 @@ class GenerationExecutorProxy(GenerationExecutor):
             logger.warning(
                 f"Unable to negotiate engine control protocol: {exc}")
             return
+        client_after_ns = int(time.monotonic() * 1_000_000_000)
         assert isinstance(info, control_pb2.GetInfoResponse)
+        if info.server.host_clock_ns:
+            # Conservative lower bound on (server_clock_ns - client_monotonic_ns)
+            # since host_clock_ns was sampled on the server before client_after_ns.
+            self._server_host_clock_offset_ns = (
+                int(info.server.host_clock_ns) - client_after_ns)
+        if (info.server.HasField("stats_replay_horizon_ms")
+                and info.server.stats_replay_horizon_ms > 0):
+            self._inflight_stats_retry_horizon_s = min(
+                self._INFLIGHT_STATS_RETRY_HORIZON_S,
+                info.server.stats_replay_horizon_ms / 1000.0,
+            )
         if info.server.version.major != PROTOCOL_MAJOR:
             self._proto_control_client.close()
             self._proto_control_client = None
@@ -3300,24 +3319,58 @@ class GenerationExecutorProxy(GenerationExecutor):
             if not lock.acquire(timeout=lock_timeout):
                 return []
             try:
+                retry_horizon_s = getattr(self,
+                                          "_inflight_stats_retry_horizon_s",
+                                          self._INFLIGHT_STATS_RETRY_HORIZON_S)
                 inflight = getattr(self, "_inflight_stats_page", None)
-                call_timeout = rpc_deadline - time.monotonic()
-                if call_timeout <= 0.0:
-                    raise TimeoutError(
-                        "Control RPC GET_ITERATION_STATS timed out")
-                if use_pagination:
-                    if inflight is not None:
-                        first_token, first_count = inflight
-                    else:
-                        first_token = secrets.randbits(64) or 1
-                        first_count = page_size
-                    request = control_pb2.GetIterationStatsRequest(
-                        consume=True,
-                        max_count=first_count,
-                        consume_token=first_token)
+                horizon_deadline: Optional[float] = None
+                if use_pagination and inflight is not None:
+                    first_token, first_count, first_created_at = inflight
+                    horizon_deadline = first_created_at + retry_horizon_s
+                    if time.monotonic() >= horizon_deadline:
+                        self._inflight_stats_page = None
+                        raise RequestError(
+                            "Control stats replay retry horizon exceeded; "
+                            "previously consumed page may have been evicted")
                 else:
                     first_token = None
                     first_count = 0
+                    first_created_at = 0.0
+                effective_deadline = rpc_deadline
+                if horizon_deadline is not None:
+                    effective_deadline = min(effective_deadline,
+                                             horizon_deadline)
+                now = time.monotonic()
+                call_timeout = effective_deadline - now
+                if call_timeout <= 0.0:
+                    if horizon_deadline is not None and now >= horizon_deadline:
+                        self._inflight_stats_page = None
+                        raise RequestError(
+                            "Control stats replay retry horizon exceeded; "
+                            "previously consumed page may have been evicted")
+                    raise TimeoutError(
+                        "Control RPC GET_ITERATION_STATS timed out")
+                if use_pagination:
+                    if inflight is None:
+                        first_token = secrets.randbits(64) or 1
+                        first_count = page_size
+                        first_created_at = now
+                    offset_ns = getattr(self, "_server_host_clock_offset_ns",
+                                        None)
+                    request_kwargs: dict[str, object] = {
+                        "consume": True,
+                        "max_count": first_count,
+                        "consume_token": first_token,
+                    }
+                    if offset_ns is not None:
+                        request_kwargs["consume_deadline_host_clock_ns"] = max(
+                            0,
+                            int((first_created_at + retry_horizon_s) *
+                                1_000_000_000) + offset_ns,
+                        )
+                    request = control_pb2.GetIterationStatsRequest(
+                        **request_kwargs)
+                else:
                     request = control_pb2.GetIterationStatsRequest(consume=True)
                 try:
                     response = client.call(ControlMethod.GET_ITERATION_STATS,
@@ -3327,9 +3380,17 @@ class GenerationExecutorProxy(GenerationExecutor):
                     if use_pagination:
                         self._inflight_stats_page = None
                     raise
-                except Exception:
+                except Exception as exc:
                     if use_pagination and first_token is not None:
-                        self._inflight_stats_page = (first_token, first_count)
+                        if (horizon_deadline is not None
+                                and time.monotonic() >= horizon_deadline):
+                            self._inflight_stats_page = None
+                            raise RequestError(
+                                "Control stats replay retry horizon exceeded; "
+                                "previously consumed page may have been evicted"
+                            ) from exc
+                        self._inflight_stats_page = (first_token, first_count,
+                                                     first_created_at)
                     raise
                 if use_pagination:
                     self._inflight_stats_page = None
@@ -3347,19 +3408,34 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 break
                             count = min(page_size, remaining_rows)
                             page_token = secrets.randbits(64) or 1
+                            page_created_at = time.monotonic()
+                            offset_ns = getattr(self,
+                                                "_server_host_clock_offset_ns",
+                                                None)
+                            page_kwargs: dict[str, object] = {
+                                "consume": True,
+                                "max_count": count,
+                                "consume_token": page_token,
+                            }
+                            if offset_ns is not None:
+                                page_kwargs[
+                                    "consume_deadline_host_clock_ns"] = max(
+                                        0,
+                                        int((page_created_at + retry_horizon_s)
+                                            * 1_000_000_000) + offset_ns,
+                                    )
                             try:
                                 page = client.call(
                                     ControlMethod.GET_ITERATION_STATS,
                                     control_pb2.GetIterationStatsRequest(
-                                        consume=True,
-                                        max_count=count,
-                                        consume_token=page_token),
+                                        **page_kwargs),
                                     timeout=page_timeout)
                             except Exception:
                                 # Deliver already-received pages immediately and keep only the
                                 # failed page's token so the next poll replays it without
                                 # buffering unbounded rows on the proxy.
-                                self._inflight_stats_page = (page_token, count)
+                                self._inflight_stats_page = (page_token, count,
+                                                             page_created_at)
                                 return rows
                             assert isinstance(
                                 page, control_pb2.GetIterationStatsResponse)

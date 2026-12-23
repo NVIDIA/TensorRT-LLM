@@ -3854,6 +3854,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
             control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=101),
             timeout=1.0,
         )
+        assert isinstance(r_live_p1, control_pb2.GetIterationStatsResponse)
         assert [s.iter for s in r_live_p1.stats] == [0, 1]
         # Live client's page 2 times out after the server pops [2, 3] into its replay cache.
         with pytest.raises(TimeoutError):
@@ -3876,6 +3877,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
                     ),
                     timeout=1.0,
                 )
+                assert isinstance(r_short, control_pb2.GetIterationStatsResponse)
                 assert len(r_short.stats) == 1
             finally:
                 short_client.close()
@@ -3891,6 +3893,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
             control_pb2.GetIterationStatsRequest(consume=True, max_count=2, consume_token=102),
             timeout=1.0,
         )
+        assert isinstance(replayed_live, control_pb2.GetIterationStatsResponse)
         assert [s.iter for s in replayed_live.stats] == [2, 3]
     finally:
         dep_release.set()
@@ -3973,57 +3976,98 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
         )
         assert [s.iter for s in next_fresh.stats] == [34]
 
-        # Tombstone capacity regression: tombstones are strictly bounded and NEVER silently dropped.
-        # Once _MAX_EXPIRED_TOMBSTONES is reached, pruning stops (fail-closed) rather than dropping
-        # tombstones and risking silent data loss on a later retry from any client.
+        # Tombstone retention-horizon regression: use small caps and a short TTL with a
+        # patched monotonic clock. Tombstones remain strictly bounded and reject retries
+        # throughout the retention horizon; once the oldest tombstones cross the horizon,
+        # they are purged so new identities are admitted without permanently wedging the
+        # cache, while newer tombstones inside the horizon still raise RequestError.
         overflow_worker = _Worker()
-        overflow_worker.llm_args.iter_stats_max_iterations = 1200
-        overflow_worker.stats = [{"iter": i} for i in range(1100)]
+        overflow_worker.llm_args.iter_stats_max_iterations = 100
+        overflow_worker.stats = [{"iter": i} for i in range(40)]
         overflow_server = ZmqControlServer(
-            overflow_worker, get_unique_ipc_addr(), key, replay_cache_ttl_s=30.0
+            overflow_worker,
+            get_unique_ipc_addr(),
+            key,
+            replay_cache_ttl_s=10.0,
+            tombstone_retention_s=30.0,
         )
+        mp.setattr(overflow_server, "_MAX_REPLAY_CLIENTS", 2)
+        mp.setattr(overflow_server, "_MAX_EXPIRED_TOMBSTONES", 4)
         ttl_clock[0] = 2000.0
-        max_tombstones = overflow_server._MAX_EXPIRED_TOMBSTONES
-        max_active = overflow_server._MAX_REPLAY_CLIENTS
+        # t=2000: fill active slots (overflow-0, overflow-1).
         r_first = overflow_server._get_iteration_stats(
             control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
             client_id=b"overflow-0",
         )
         assert [s.iter for s in r_first.stats] == [0]
-        for idx in range(1, max_tombstones + max_active):
-            if idx % max_active == 0:
-                ttl_clock[0] += 35.0
-            overflow_server._get_iteration_stats(
-                control_pb2.GetIterationStatsRequest(
-                    consume=True, max_count=1, consume_token=idx + 1
-                ),
-                client_id=f"overflow-{idx}".encode(),
-            )
-        assert len(overflow_server._expired_consume_tokens) == max_tombstones
+        overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=2),
+            client_id=b"overflow-1",
+        )
+        # t=2015: evict overflow-0, overflow-1 into tombstones (evicted_at=2015).
+        ttl_clock[0] = 2015.0
+        overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=3),
+            client_id=b"overflow-2",
+        )
+        overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=4),
+            client_id=b"overflow-3",
+        )
+        # t=2030: evict overflow-2, overflow-3 into tombstones (evicted_at=2030), hitting cap=4.
+        ttl_clock[0] = 2030.0
+        overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=5),
+            client_id=b"overflow-4",
+        )
+        overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=6),
+            client_id=b"overflow-5",
+        )
+        assert len(overflow_server._expired_consume_tokens) == 4
         assert b"overflow-0" in overflow_server._expired_consume_tokens
-        # Further unclosed crashed clients fail closed instead of dropping tombstones.
-        ttl_clock[0] += 35.0
+        # t=2041: active entries are past TTL (11s >= 10s), but all 4 tombstones are still
+        # within the 30s retention horizon (oldest age 26s < 30s) -> fail closed without
+        # dropping any in-horizon tombstone.
+        ttl_clock[0] = 2041.0
         with pytest.raises(RuntimeError, match="replay cache full"):
             overflow_server._get_iteration_stats(
-                control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=9999),
-                client_id=b"overflow-extra",
+                control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=99),
+                client_id=b"overflow-burst",
             )
-        # Earliest evicted client retrying its exact token STILL raises RequestError without
-        # popping row [max_tombstones + max_active]!
         with pytest.raises(RequestError, match="replay token expired"):
             overflow_server._get_iteration_stats(
                 control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
                 client_id=b"overflow-0",
             )
-        # Next unread row was NOT silently consumed by either the full-cache failure or the retry.
-        r_untokenized = overflow_server._get_iteration_stats(
-            control_pb2.GetIterationStatsRequest(consume=True, max_count=1),
-            client_id=b"untokenized-reader",
+        # t=2046: oldest tombstones (evicted_at=2015, age 31s >= 30s) cross the retention
+        # horizon and are purged; expired active entries are evicted and a new identity is
+        # admitted without consuming skipped rows.
+        ttl_clock[0] = 2046.0
+        admitted = overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=100),
+            client_id=b"overflow-admitted",
         )
-        assert [s.iter for s in r_untokenized.stats] == [max_tombstones + max_active]
+        assert [s.iter for s in admitted.stats] == [6]
+        assert len(overflow_server._expired_consume_tokens) == 4
+        assert b"overflow-0" not in overflow_server._expired_consume_tokens
+        # Expired token still inside the retention horizon (overflow-2, evicted_at=2030, age 16s)
+        # STILL raises RequestError without consuming row [7].
+        with pytest.raises(RequestError, match="replay token expired"):
+            overflow_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=3),
+                client_id=b"overflow-2",
+            )
+        # Retries after the horizon (overflow-0) are no longer rejected and read row [7].
+        post_horizon = overflow_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
+            client_id=b"overflow-0",
+        )
+        assert [s.iter for s in post_horizon.stats] == [7]
 
     # Backward compatibility: client close() against an older server that replies
-    # ERROR_CODE_UNSUPPORTED with matching method & call_id exits immediately without raising.
+    # ERROR_CODE_UNSUPPORTED with matching method & call_id accepts the reply and
+    # completes without entering the reply-timeout path or raising.
     old_worker = _Worker()
     old_worker.llm_args.iter_stats_max_iterations = 100
     old_worker.stats = [{"iter": 1}]
@@ -4031,6 +4075,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
     old_server = ZmqControlServer(old_worker, old_addr, key)
     orig_reply = old_server._reply
     legacy_unsupported_methods: list[int] = []
+    unsupported_reply_sent = threading.Event()
 
     def _legacy_reply(
         method: int, call_id: int, payload: bytes, *, client_id: bytes = b""
@@ -4042,6 +4087,7 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
                 f"Unknown ControlService method {method}",
                 field="control",
             )
+            unsupported_reply_sent.set()
             return control_module.pack_raw_frame(
                 control_module.ChannelTag.CONTROL_MESSAGE,
                 method,
@@ -4053,25 +4099,270 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
     old_server._reply = _legacy_reply  # type: ignore[method-assign]
     old_server.start()
     legacy_client = ZmqControlClient(old_addr, key, timeout=1.0)
+    orig_release = legacy_client._release_stats_replay_on_close
+    release_accepted: list[bool] = []
+    release_completed = threading.Event()
+
+    def _observe_release(socket: zmq.Socket) -> bool:
+        accepted = orig_release(socket)
+        release_accepted.append(accepted)
+        release_completed.set()
+        return accepted
+
+    legacy_client._release_stats_replay_on_close = _observe_release  # type: ignore[method-assign]
     try:
         r_old = legacy_client.call(
             ControlMethod.GET_ITERATION_STATS,
             control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=1),
             timeout=1.0,
         )
+        assert isinstance(r_old, control_pb2.GetIterationStatsResponse)
         assert [s.iter for s in r_old.stats] == [1]
     finally:
-        close_t0 = time.monotonic()
-        legacy_client.close()
-        close_elapsed = time.monotonic() - close_t0
+        close_err: list[BaseException] = []
+
+        def _close_legacy() -> None:
+            try:
+                legacy_client.close()
+            except BaseException as exc:
+                close_err.append(exc)
+
+        closer = threading.Thread(target=_close_legacy, daemon=True)
+        closer.start()
+        closer.join(timeout=5.0)
         old_server.close()
+    assert not closer.is_alive(), "legacy_client.close() did not finish within protective timeout"
+    assert not close_err
+    assert unsupported_reply_sent.wait(timeout=5.0)
+    assert release_completed.wait(timeout=5.0)
     assert control_module._METHOD_RELEASE_STATS_REPLAY in legacy_unsupported_methods
-    assert close_elapsed < 0.2, (
-        f"Expected immediate close on matching ERROR_CODE_UNSUPPORTED reply, took {close_elapsed:.3f}s"
-    )
+    assert release_accepted == [True]
+
+    import tensorrt_llm.llmapi.engine_client.proxy as proxy_module
+
+    # Client-side retry horizon + server-side consume_deadline_host_clock_ns enforcement:
+    # proxy stamps every tokenized consume request with a server-clock deadline anchored to the
+    # initial attempt, clamps retry RPC timeouts to the remaining horizon budget, clears inflight
+    # state with RequestError when the horizon expires, and the server rejects any delayed
+    # in-flight retry arriving past consume_deadline_host_clock_ns without popping fresh rows
+    # (even if the tombstone has already expired).
+    horizon_tokens: list[int] = []
+    horizon_timeouts: list[float] = []
+    horizon_deadlines: list[int] = []
+    horizon_clock = [500.0]
+
+    class _HorizonStubClient:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def call(
+            self,
+            method: ControlMethod,
+            req_msg: control_pb2.GetIterationStatsRequest,
+            timeout: float = 1.0,
+        ) -> control_pb2.GetIterationStatsResponse:
+            self._calls += 1
+            horizon_tokens.append(int(req_msg.consume_token))
+            horizon_timeouts.append(timeout)
+            horizon_deadlines.append(int(req_msg.consume_deadline_host_clock_ns))
+            if self._calls <= 2:
+                raise TimeoutError("transient control timeout")
+            if self._calls == 3:
+                # Simulate queuing past the clamped horizon deadline before send.
+                horizon_clock[0] = 530.5
+                raise TimeoutError("queued past horizon deadline")
+            return control_pb2.GetIterationStatsResponse(
+                stats=[stats_pb2.IterationStats(iter=99)],
+                remaining_count=0,
+            )
+
+        def close(self) -> None:
+            pass
+
+    proxy_horizon = _proxy("strict", key)
+    proxy_horizon.peer_protocol_minor = 5
+    proxy_horizon._INFLIGHT_STATS_RETRY_HORIZON_S = 30.0
+    proxy_horizon._server_host_clock_offset_ns = 100_000_000_000  # server = client + 100s
+    proxy_horizon._proto_control_client = _HorizonStubClient()
+    with monkeypatch.context() as mp:
+        mp.setattr(proxy_module.time, "monotonic", lambda: horizon_clock[0])
+        with pytest.raises(TimeoutError):
+            proxy_horizon.get_stats(timeout=0.05)
+        # Inside horizon (age 10s < 30s): retries the exact same consume_token and server deadline.
+        horizon_clock[0] = 510.0
+        with pytest.raises(TimeoutError):
+            proxy_horizon.get_stats(timeout=0.05)
+        assert len(horizon_tokens) == 2 and horizon_tokens[0] == horizon_tokens[1]
+        assert horizon_deadlines[0] == 630_000_000_000
+        assert horizon_deadlines[1] == horizon_deadlines[0]
+        # Near horizon edge (age 29s, 1s left) with a large caller timeout (90s):
+        # retry RPC timeout MUST be clamped to remaining horizon (1.0s), NOT 91.0s;
+        # when queuing crosses the horizon deadline, proxy clears inflight state and
+        # raises RequestError.
+        horizon_clock[0] = 529.0
+        with pytest.raises(RequestError, match="retry horizon exceeded"):
+            proxy_horizon.get_stats(timeout=90.0)
+        assert len(horizon_tokens) == 3 and horizon_tokens[2] == horizon_tokens[0]
+        assert horizon_timeouts[2] == pytest.approx(1.0)
+        assert horizon_deadlines[2] == horizon_deadlines[0]
+        assert proxy_horizon._inflight_stats_page is None
+        # Also verify direct pre-call rejection when age >= horizon before calling client.call.
+        proxy_horizon._inflight_stats_page = (horizon_tokens[0], 512, 500.0)
+        horizon_clock[0] = 530.0
+        with pytest.raises(RequestError, match="retry horizon exceeded"):
+            proxy_horizon.get_stats(timeout=0.05)
+        assert len(horizon_tokens) == 3
+        # Subsequent poll starts cleanly with a brand-new token and fresh server deadline.
+        recovered_rows = proxy_horizon.get_stats(timeout=0.05)
+        assert [r["iter"] for r in recovered_rows] == [99]
+        assert len(horizon_tokens) == 4 and horizon_tokens[3] != horizon_tokens[0]
+        assert horizon_deadlines[3] == 660_000_000_000
+
+    # Server-side queueing delay past tombstone expiry: even if a retry frame was sent at t=299s
+    # and the server only executes it at t=361s (after the tombstone expired at t=360s),
+    # consume_deadline_host_clock_ns rejects it with RequestError without consuming fresh rows.
+    delayed_clock = [1000.0]
+    with monkeypatch.context() as mp:
+        mp.setattr(control_module.time, "monotonic", lambda: delayed_clock[0])
+        delayed_worker = _Worker()
+        delayed_worker.llm_args.iter_stats_max_iterations = 200
+        delayed_worker.stats = [{"iter": i} for i in range(60)]
+        delayed_server = ZmqControlServer(
+            delayed_worker, get_unique_ipc_addr(), key, replay_cache_ttl_s=60.0
+        )
+        server_info = delayed_server._get_info()
+        assert server_info.server.host_clock_ns == 1_000_000_000_000
+        delayed_deadline_ns = server_info.server.host_clock_ns + 300_000_000_000
+        # t=1000s: client A consumes iter 0, reply lost.
+        init_resp = delayed_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(
+                consume=True,
+                max_count=1,
+                consume_token=777,
+                consume_deadline_host_clock_ns=delayed_deadline_ns,
+            ),
+            client_id=b"delayed-client-a",
+        )
+        assert [s.iter for s in init_resp.stats] == [0]
+        # Fill remaining 31 replay slots at t=1050s, then evict client A at t=1060s.
+        delayed_clock[0] = 1050.0
+        for idx in range(delayed_server._MAX_REPLAY_CLIENTS - 1):
+            delayed_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(
+                    consume=True, max_count=1, consume_token=idx + 1
+                ),
+                client_id=f"filler-{idx}".encode(),
+            )
+        delayed_clock[0] = 1060.0
+        delayed_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=999),
+            client_id=b"evictor-c",
+        )
+        # Advance to t=1361s (past tombstone expiry at t=1060+300=1360s): the delayed in-flight
+        # retry sent at t=1299s carries consume_deadline_host_clock_ns=1300s and MUST be
+        # rejected by the server without popping fresh rows.
+        delayed_clock[0] = 1361.0
+        with pytest.raises(RequestError, match="expired before server execution"):
+            delayed_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(
+                    consume=True,
+                    max_count=1,
+                    consume_token=777,
+                    consume_deadline_host_clock_ns=delayed_deadline_ns,
+                ),
+                client_id=b"delayed-client-a",
+            )
+        # Verify the next unread row (iter=33) was NOT consumed by the rejected delayed retry.
+        fresh_resp = delayed_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=888),
+            client_id=b"delayed-client-a",
+        )
+        assert [s.iter for s in fresh_resp.stats] == [33]
+
+    # Short server protection windows + exact equality boundary:
+    # 1. Server advertises stats_replay_horizon_ms via GET_INFO; proxy caps its retry horizon.
+    # 2. Server rejects requests whose deadline exceeds its protection window, and rejects at
+    #    the exact boundary now == deadline (consistent with tombstone expiry >= retention).
+    short_clock = [1000.0]
+    with monkeypatch.context() as mp:
+        mp.setattr(control_module.time, "monotonic", lambda: short_clock[0])
+        short_worker = _Worker()
+        short_worker.llm_args.iter_stats_max_iterations = 200
+        short_worker.stats = [{"iter": i} for i in range(60)]
+        short_addr = get_unique_ipc_addr()
+        short_server = ZmqControlServer(
+            short_worker,
+            short_addr,
+            key,
+            replay_cache_ttl_s=10.0,
+            tombstone_retention_s=30.0,
+        )
+        short_info = short_server._get_info()
+        assert short_info.server.stats_replay_horizon_ms == 40_000
+        # Over-long deadline (1300s on a 40s window) is rejected before consuming anything.
+        with pytest.raises(RequestError, match="exceeds server replay protection window"):
+            short_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(
+                    consume=True,
+                    max_count=1,
+                    consume_token=1,
+                    consume_deadline_host_clock_ns=1_300_000_000_000,
+                ),
+                client_id=b"short-client",
+            )
+        # Valid 40s deadline: accepted at t=1000s, evicted at t=1010s, rejected at exact
+        # boundary t=1040s (now == deadline AND tombstone expiry) without consuming fresh rows.
+        short_deadline_ns = 1_040_000_000_000
+        s0 = short_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(
+                consume=True,
+                max_count=1,
+                consume_token=101,
+                consume_deadline_host_clock_ns=short_deadline_ns,
+            ),
+            client_id=b"short-a",
+        )
+        assert [s.iter for s in s0.stats] == [0]
+        short_clock[0] = 1005.0
+        for idx in range(short_server._MAX_REPLAY_CLIENTS - 1):
+            short_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(
+                    consume=True, max_count=1, consume_token=idx + 1
+                ),
+                client_id=f"sf-{idx}".encode(),
+            )
+        short_clock[0] = 1010.0
+        short_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=999),
+            client_id=b"short-evictor",
+        )
+        short_clock[0] = 1040.0
+        with pytest.raises(RequestError, match="expired before server execution"):
+            short_server._get_iteration_stats(
+                control_pb2.GetIterationStatsRequest(
+                    consume=True,
+                    max_count=1,
+                    consume_token=101,
+                    consume_deadline_host_clock_ns=short_deadline_ns,
+                ),
+                client_id=b"short-a",
+            )
+        s_next = short_server._get_iteration_stats(
+            control_pb2.GetIterationStatsRequest(consume=True, max_count=1, consume_token=202),
+            client_id=b"short-a",
+        )
+        assert [s.iter for s in s_next.stats] == [33]
+        # Verify live proxy _connect_control() adopts stats_replay_horizon_ms == 40.0s.
+        short_server.start()
+        short_proxy = _proxy("strict", key)
+        try:
+            short_proxy._connect_control(short_addr, key)
+            assert short_proxy._inflight_stats_retry_horizon_s == pytest.approx(40.0)
+        finally:
+            short_proxy.shutdown()
+            short_server.close()
 
     # (d) Multi-page RPCs with FULL pages share ONE shrinking rpc_deadline and stop when budget ends.
-    import tensorrt_llm.llmapi.engine_client.proxy as proxy_module
 
     page_timeouts: list[float] = []
     virtual_now = [100.0]
