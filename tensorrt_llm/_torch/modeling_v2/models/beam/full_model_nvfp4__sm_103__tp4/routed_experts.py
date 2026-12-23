@@ -6,8 +6,7 @@ The expert provider of the full model's sparse layers (``component.moe``). For t
 input ``h`` ``[T, 5120]`` bf16 and the router's ``ids`` ``[T, 8]`` int64 and ``weights``
 ``[T, 8]`` fp32, with the layer's operands (``ExpertOperands``)::
 
-    rows     = h with each token repeated once per route        [8T, 5120] bf16, row 8t + j = h[t]
-    fc1, sf1 = fp4_quantize(rows, g_fc1)                        the layer's one FC1 input scale
+    fc1, sf1 = FP4 inputs with one row per route, using the same FC1 input scale for all experts
     y        = fused_moe(fc1, ids as [8T, 1] int32, unit weights)                [8T, 5120] bf16
                per route: gate = bf16(alpha * fc1 @ W_gate), up = bf16(alpha * fc1 @ W_up),
                act = bf16(silu(gate.float()) * up.float()), quantized with the layer's one FC2
@@ -58,8 +57,9 @@ USE_FUSED_FINALIZE = True
 CONTRACT = {
     "provider": "torch.ops.trtllm.fused_moe (CUTLASS NVFP4 grouped GEMM), one top-1 row per "
     "(token, route) with weight 1.0, swizzled FC1 input scales, tp_size=1 on the rank's slices",
-    "activation_quantizer": "torch.ops.trtllm.fp4_quantize(rows, g_fc1, sf_vec_size=16, "
-    "sf_use_ue8m0=False, is_sf_swizzled_layout=True)",
+    "activation_quantizer": "torch.ops.trtllm.fp4_quantize with one scale per 16 elements. "
+    "Repeat small inputs before quantization. Otherwise repeat codes and linear scales, then "
+    "swizzle scales with torch.ops.trtllm.block_scale_interleave.",
     "activation": "Swiglu: bf16(silu(gate.float()) * up.float())",
     "fc1": "[up; gate] codes and 128x4-swizzled block scales of one fused bank, alpha = "
     "input_scale * weight_scale_2 (equal for gate and up)",
@@ -125,6 +125,31 @@ def ordered_combine(
     return (acc * routed_scaling_factor).to(torch.bfloat16)
 
 
+# Preserve the BF16 rounding of each product when Inductor fuses the ordered FP32 additions.
+_compiled_ordered_combine = torch.compile(
+    ordered_combine, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True}
+)
+
+
+def _quantize_routes(h: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare one packed FC1 row per route with 128x4-swizzled block scales."""
+    tokens = h.shape[0]
+    if tokens < 128:
+        # For small batches the direct swizzled quantizer saves two kernel launches.
+        rows = h.repeat_interleave(EXPERTS_PER_TOKEN, dim=0)
+        return fp4_quantize(rows, scale, GROUP, False, True)
+
+    # Every route of a token has the same codes and scales. Repeat rows before swizzling
+    # because a swizzled tile spans multiple tokens.
+    codes, scales = fp4_quantize(h.contiguous(), scale, GROUP, False, False)
+    scales = scales.view(torch.uint8).view(tokens, HIDDEN_SIZE // GROUP)
+    fc1 = codes.repeat_interleave(EXPERTS_PER_TOKEN, dim=0)
+    fc1_sf = torch.ops.trtllm.block_scale_interleave(
+        scales.repeat_interleave(EXPERTS_PER_TOKEN, dim=0)
+    )
+    return fc1, fc1_sf.flatten()
+
+
 class BeamNvfp4RoutedExperts(OpWrapper):
     """Grouped NVFP4 expert projections and Beam's ordered TP partial on one rank."""
 
@@ -162,14 +187,7 @@ class BeamNvfp4RoutedExperts(OpWrapper):
         """
         tokens = h.shape[0]
         num_rows = tokens * EXPERTS_PER_TOKEN
-        # One token's expansion reshapes to a stride-0 view; the quantizer needs dense rows.
-        rows = (
-            h.unsqueeze(1)
-            .expand(tokens, EXPERTS_PER_TOKEN, HIDDEN_SIZE)
-            .reshape(num_rows, HIDDEN_SIZE)
-            .contiguous()
-        )
-        fc1, fc1_sf = fp4_quantize(rows, operands.fc1_input_scale_inv, GROUP, False, True)
+        fc1, fc1_sf = _quantize_routes(h, operands.fc1_input_scale_inv)
         route_ids = ids.reshape(num_rows, 1).to(torch.int32)
         unit_weights = torch.ones(num_rows, 1, dtype=torch.float32, device=h.device)
         routes = torch.empty(num_rows, HIDDEN_SIZE, dtype=torch.bfloat16, device=h.device)
@@ -195,8 +213,9 @@ class BeamNvfp4RoutedExperts(OpWrapper):
             unpadded_hidden_size=HIDDEN_SIZE,
             out_tensor=routes,
         )
+        del fc1, fc1_sf, route_ids, unit_weights
         routes = routes.view(tokens, EXPERTS_PER_TOKEN, HIDDEN_SIZE)
-        return ordered_combine(routes, ids, weights)
+        return _compiled_ordered_combine(routes, ids, weights)
 
     def is_valid(
         self,

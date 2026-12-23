@@ -431,13 +431,13 @@ def _reference(layer, h, ids, weights):
 def _record_routes(h, ids, weights, operands, *, tune_max_rows, record):
     from unittest.mock import patch
 
-    combine = routed_experts.ordered_combine
+    combine = routed_experts._compiled_ordered_combine
 
     def observe(routes, ids, weights):
         record["routes"] = routes
         return combine(routes, ids, weights)
 
-    with patch.object(routed_experts, "ordered_combine", observe):
+    with patch.object(routed_experts, "_compiled_ordered_combine", observe):
         return routed_experts.nvfp4_routed_experts(
             h, ids, weights, operands, tune_max_rows=tune_max_rows
         )
@@ -477,6 +477,8 @@ def test_invalid_expert_selection_is_rejected(bad_id):
 def test_batched_routes_equal_each_token_alone_and_combine_exactly(generated_layer, cell):
     tokens = cell.spec["tokens"]
     h, ids, weights = _case(**cell.spec, seed=cell.seed_base())
+    # A slice with row padding must give the same result as dense single-token inputs.
+    h = torch.nn.functional.pad(h, (0, 16))[:, :HIDDEN]
     record = {}
     local = _record_routes(
         h, ids, weights, generated_layer.operands, tune_max_rows=8 * 1024, record=record
@@ -579,8 +581,17 @@ def test_padding_and_slot_order_leave_real_rows_unchanged(generated_layer):
 
 
 @needs_sm103
-def test_provider_reads_nothing_back_captures_and_replays_current_inputs(generated_layer):
-    tokens = 32
+def test_compiled_combine_preserves_rounding_and_order():
+    ids, weights = _routing(17, 256, 7)
+    routes = _cancelling_routes(17, HIDDEN, 7)
+    expected = routed_experts.ordered_combine(routes, ids, weights)
+    actual = routed_experts._compiled_ordered_combine(routes.cuda(), ids.cuda(), weights.cuda())
+    assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))
+
+
+@needs_sm103
+@pytest.mark.parametrize("tokens", [32, 129])
+def test_provider_reads_nothing_back_captures_and_replays_current_inputs(generated_layer, tokens):
     h, ids, weights = _case(tokens, "random", seed=5)
     static = {"h": h.clone(), "ids": ids.clone(), "w": weights.clone()}
     out = torch.empty(tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")
