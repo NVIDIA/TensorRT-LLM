@@ -1254,12 +1254,12 @@ def test_receiver_registration_timeout_is_retryable(
     local_ri, sender_ri = [
         make_rankinfo(
             instance_name=name,
-            tp_size=1,
+            tp_size=tp_size,
             tokens_per_block=2,
             dims_per_head=2,
             page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
         )
-        for name in ("receiver", "sender")
+        for name, tp_size in (("receiver", 1), ("sender", 2))
     ]
     sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
     registrar = _make_peer_registrar(local_ri)
@@ -1317,13 +1317,13 @@ def test_receiver_prefers_incompatible_reply_over_retryable_error(
     local_ri, sender_ri = [
         make_rankinfo(
             instance_name=name,
-            tp_size=1,
+            tp_size=tp_size,
             kv_heads_per_rank=2,
             tokens_per_block=2,
             dims_per_head=2,
             page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
         )
-        for name in ("receiver", "sender")
+        for name, tp_size in (("receiver", 1), ("sender", 2))
     ]
     sender_ri.sender_endpoints = ["tcp://sender-0", "tcp://sender-1"]
     receiver, messengers, messenger_factory = _make_receiver_for_view_validation(
@@ -1645,9 +1645,71 @@ def test_peer_registrar_unregister():
         page_table=make_page_table(),
     )
     reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    assert reg._overlap_cache
     reg.unregister(peer_ri.instance_name, peer_ri.instance_rank)
+    assert not reg._overlap_cache
     with pytest.raises(KeyError):
         reg.get_peer_rank_info("peer", 1)
+
+
+def _registered_peer_pair(reg) -> tuple:
+    """Two valid RankInfos for peer "peer" rank 1: an original and a replacement."""
+    return (
+        make_rankinfo(
+            instance_name="peer",
+            instance_rank=1,
+            layer_num_per_pp=[2],
+            page_table=make_page_table(),
+        ),
+        make_rankinfo(
+            instance_name="peer",
+            instance_rank=1,
+            layer_num_per_pp=[2],
+            page_table=make_page_table(),
+        ),
+    )
+
+
+def test_reregister_survives_concurrent_kv_map_cache_insert() -> None:
+    """A kv_map entry whose comparison mutates the cache cannot crash re-registration."""
+    reg = _make_peer_registrar(make_rankinfo(instance_name="local"))
+    original, replacement = _registered_peer_pair(reg)
+    reg.register("peer", 1, original)
+
+    class ConcurrentInsert(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            if str.__eq__(self, other):
+                reg._kv_map_cache[("other", 0)] = object()
+            return str.__eq__(self, other)
+
+    stale_key = (ConcurrentInsert("peer1"), 0)
+    reg._kv_map_cache[stale_key] = object()
+
+    reg.register("peer", 1, replacement)
+
+    assert reg.get_peer_rank_info("peer", 1) is replacement
+    assert stale_key not in reg._kv_map_cache
+
+
+def test_reregister_never_unpublishes_peer_while_dropping_derived() -> None:
+    """Derived-cache eviction sees the replacement, never a missing peer."""
+    reg = _make_peer_registrar(make_rankinfo(instance_name="local"))
+    original, replacement = _registered_peer_pair(reg)
+    reg.register("peer", 1, original)
+    seen = []
+
+    class GuardedAuxCache(dict):
+        def pop(self, key, default=None):
+            seen.append(reg.get_peer_rank_info("peer", 1))
+            return super().pop(key, default)
+
+    reg._aux_transfer_layout_cache = GuardedAuxCache()
+
+    reg.register("peer", 1, replacement)
+
+    assert seen == [replacement]
 
 
 def test_peer_registrar_caches_and_invalidates_aux_transfer_layout():
