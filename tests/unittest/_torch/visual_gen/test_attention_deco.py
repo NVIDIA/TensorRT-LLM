@@ -1917,14 +1917,18 @@ def test_deco_prefix_mask_attends_the_prefix(
     assert not torch.equal(out[0, :500], expected[0, :500])
 
     attn_smooth = _backend(num_heads, DeCoQuantAttentionConfig(v_dtype=v_dtype, qk_smoothing=True))
-    prefix_smooth = attn_smooth.forward(q, k, v, key_padding_mask=prefix_mask)[:, :num_tokens]
+    prefix_smooth = attn_smooth.forward(
+        q, k, v, key_padding_mask=prefix_mask, token_tags=Modality.VISUAL
+    )[:, :num_tokens]
     for padding in (0.0, 1e30, float("nan")):
         for tensor in (q, k, v):
             tensor[:, num_tokens:] = padding
         out = attn.forward(q, k, v, key_padding_mask=prefix_mask, token_tags=Modality.VISUAL)
         assert torch.equal(out[:, :num_tokens], prefix)
         assert not out[:, num_tokens:].any()
-        out_smooth = attn_smooth.forward(q, k, v, key_padding_mask=prefix_mask)
+        out_smooth = attn_smooth.forward(
+            q, k, v, key_padding_mask=prefix_mask, token_tags=Modality.VISUAL
+        )
         assert torch.equal(out_smooth[:, :num_tokens], prefix_smooth)
         assert not out_smooth[:, num_tokens:].any()
 
