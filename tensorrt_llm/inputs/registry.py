@@ -1794,6 +1794,9 @@ def _media_kind(
         item: object, float_kind: Optional[str],
         byte_kind: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     """Note whether `item` holds float values or bytes."""
+    if isinstance(item, (torch.Tensor, np.ndarray)) and item.ndim == 0:
+        # A scalar, such as the rate in a (frames, fps) video pair, is not media.
+        return float_kind, byte_kind
     if isinstance(item, Image.Image):
         byte_kind = "PIL image"
     elif isinstance(item, torch.Tensor):
