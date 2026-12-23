@@ -163,7 +163,13 @@ class PeerTransport(enum.Enum):
 class PeerBuffers:
     """``nbytes`` per rank, zero-filled on every rank before :meth:`create` returns on any rank.
 
-    The ranks agree on setup failures: then :meth:`create` returns None on every rank.
+    All ranks agree on ordinary ``Exception`` setup failures and return ``None`` together.
+    Non-``Exception`` interrupts (``KeyboardInterrupt``, ``SystemExit``) skip subsequent setup,
+    rollback, and phase-2 release collectives, quarantine exported buffers locally, and re-raise
+    immediately; peers wait in their collective until group teardown. Two sites still vote on
+    captured interrupts before re-raising: ``allocation_scope.__enter__`` in
+    ``py_executor_creator._init_peer_offload_session()`` and local channel drains feeding
+    :meth:`close_many_two_phase`.
     """
 
     def __init__(
@@ -199,11 +205,12 @@ class PeerBuffers:
         cls, mapping: Mapping, nbytes: int, transport: Optional[PeerTransport] = None
     ) -> Optional["PeerBuffers"]:
         """The buffers of ``mapping``'s TP group, or None where the group has no peer transport or
-        their setup failed on any rank.
+        their setup failed with an ``Exception`` on any rank.
 
         Collective over the TP group: every rank calls it at the same point. ``transport``
         overrides the group's own (IPC within a node, MNNVL across nodes).
-        An exception during automatic probing raises on every rank.
+        An ``Exception`` during automatic probing raises on every rank; non-``Exception``
+        interrupts skip remaining votes and re-raise locally.
         """
         if transport is None:
             from .communicator import Distributed
@@ -269,6 +276,13 @@ class PeerBuffers:
                         logger.warning(f"IPC peer buffers cleanup cudaFree failed: {err}")
                 except Exception as free_err:
                     logger.warning(f"IPC peer buffers cleanup cudaFree raised: {free_err}")
+        except BaseException:
+            if raw_ptr != 0 and not adopted:
+                try:
+                    cudart.cudaFree(raw_ptr)
+                except Exception:
+                    pass
+            raise
         # A rank whose allocation failed sends None in place of its handle: then no rank opens any.
         try:
             handles = tp_allgather_host(dist, handle)
@@ -291,6 +305,9 @@ class PeerBuffers:
         except Exception as e:
             logger.warning(f"IPC peer buffers failed: {e}")
             ok = False
+        except BaseException:
+            cls._quarantine_ipc_memory(ipc, nbytes=nbytes)
+            raise
         # Opening a peer handle can fail on one rank only: every rank falls back together.
         try:
             all_ok = all(tp_allgather_host(dist, ok))
@@ -299,20 +316,24 @@ class PeerBuffers:
             raise
         if not all_ok:
             close_ok = True
-            for r, ptr in enumerate(ipc.peer_ptrs):
-                if r != mapping.tp_rank and ptr != 0:
-                    try:
-                        err = cudart.cudaIpcCloseMemHandle(ptr)[0]
-                    except Exception as close_err:
-                        logger.warning(
-                            f"IPC peer buffers rollback close(rank={r}) raised: {close_err}"
-                        )
-                        close_ok = False
-                        continue
-                    if err == cudart.cudaError_t.cudaSuccess:
-                        ipc.peer_ptrs[r] = 0
-                    else:
-                        close_ok = False
+            try:
+                for r, ptr in enumerate(ipc.peer_ptrs):
+                    if r != mapping.tp_rank and ptr != 0:
+                        try:
+                            err = cudart.cudaIpcCloseMemHandle(ptr)[0]
+                        except Exception as close_err:
+                            logger.warning(
+                                f"IPC peer buffers rollback close(rank={r}) raised: {close_err}"
+                            )
+                            close_ok = False
+                            continue
+                        if err == cudart.cudaError_t.cudaSuccess:
+                            ipc.peer_ptrs[r] = 0
+                        else:
+                            close_ok = False
+            except BaseException:
+                cls._quarantine_ipc_memory(ipc, nbytes=nbytes)
+                raise
             try:
                 all_closed = all(tp_allgather_host(dist, close_ok))
             except BaseException:
@@ -332,6 +353,9 @@ class PeerBuffers:
                     logger.warning(f"IPC peer buffers rollback cudaFree raised: {free_err}")
                     cls._quarantine_ipc_memory(ipc, nbytes=nbytes)
                     free_ok = False
+                except BaseException:
+                    cls._quarantine_ipc_memory(ipc, nbytes=nbytes)
+                    raise
                 else:
                     if err != cudart.cudaError_t.cudaSuccess:
                         cls._quarantine_ipc_memory(ipc, nbytes=nbytes)
@@ -391,6 +415,10 @@ class PeerBuffers:
             raise
         except Exception as e:
             logger.warning(f"MNNVL peer buffers failed: {e}")
+        except BaseException:
+            if mem is not None:
+                cls._quarantine_mnnvl_memory(mem, nbytes=nbytes)
+            raise
         # Synchronize before voting or rolling back so mem.close() (cuMemUnmap) never races an
         # in-flight zero_() kernel, and vote via allgather so a single-rank sync failure never
         # strands peers in a trailing barrier.
@@ -567,7 +595,7 @@ class PeerBuffers:
         free_errors: list[str] = []
         retained_count = 0
         retained_bytes = 0
-        for bufs, ka in ipc_bufs:
+        for idx, (bufs, ka) in enumerate(ipc_bufs):
             bufs._keepalive = None
             local_ptr = ka.peer_ptrs[rank]
             if local_ptr != 0:
@@ -579,6 +607,13 @@ class PeerBuffers:
                     retained_bytes += int(getattr(bufs, "nbytes", 0))
                     free_errors.append(f"cudaFree(rank={rank}) raised: {free_exc}")
                     continue
+                except BaseException:
+                    cls._quarantine_ipc_memory(ka, nbytes=int(getattr(bufs, "nbytes", 0)))
+                    cls._log_retained_owners(retained_count, retained_bytes)
+                    remaining_bufs = [b for b, _ in ipc_bufs[idx + 1 :]] + mnnvl_bufs
+                    if remaining_bufs:
+                        cls.quarantine_many(remaining_bufs)
+                    raise
                 if err != cudart.cudaError_t.cudaSuccess:
                     cls._quarantine_ipc_memory(ka)
                     retained_count += 1
@@ -590,7 +625,7 @@ class PeerBuffers:
             ka.open_ipc = False
             with IpcMemory._live_lock:
                 IpcMemory._live.pop(id(ka), None)
-        for bufs in mnnvl_bufs:
+        for idx, bufs in enumerate(mnnvl_bufs):
             ka = getattr(bufs, "_keepalive", None)
             if ka is None:
                 continue
@@ -600,7 +635,7 @@ class PeerBuffers:
                     close_fn()
                 elif hasattr(ka, "ptr") and hasattr(type(ka), "close_mnnvl_memory"):
                     type(ka).close_mnnvl_memory(ka.ptr)
-            except BaseException as err:
+            except Exception as err:
                 quarantine = getattr(ka, "quarantine", None)
                 if callable(quarantine):
                     quarantine()
@@ -609,6 +644,10 @@ class PeerBuffers:
                 retained_bytes += int(getattr(bufs, "nbytes", 0))
                 free_errors.append(f"MNNVL close(rank={rank}) failed: {err}")
                 continue
+            except BaseException:
+                cls._log_retained_owners(retained_count, retained_bytes)
+                cls.quarantine_many(mnnvl_bufs[idx:])
+                raise
             bufs._keepalive = None
         cls._log_retained_owners(retained_count, retained_bytes)
         all_freed = all(tp_allgather_host(dist, not free_errors))

@@ -143,6 +143,15 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             self._rpc_shutdown_converged = False
             self._rpc_shutdown_ready = False
 
+            if getattr(self, "engine", None) is not None:
+                for client_id in list(getattr(self, "_results", ())):
+                    try:
+                        self.abort_request(client_id)
+                    except Exception as error:  # best effort: never skip the cleanup below
+                        logger_debug(
+                            f"[worker] abort of client {client_id} before shutdown failed: {error}",
+                            color="yellow")
+
             local_error = None
             try:
                 super().shutdown()

@@ -411,7 +411,7 @@ def test_checkpoint_restore_real_handle_exchange_timeout_fails_closed(memory, mo
         obj.checkpoint_restore(_FakeComm())
 
     assert isinstance(exc_info.value, TimeoutError)
-    assert isinstance(exc_info.value, mnnvl.MnnvlCollectiveError)
+    assert not isinstance(exc_info.value, RuntimeError)
     assert "mapping readiness" not in seen_ops
     assert record.state is mnnvl._MnnvlAllocationState.BROKEN
 

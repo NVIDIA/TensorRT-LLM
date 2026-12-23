@@ -886,6 +886,170 @@ def test_mpi_sessions_reject_submit_after_release_exit_joins():
         remote_client.submit_sync(lambda: None)
     assert remote_send_called == [False]
 
+    # Sibling MpiCommSession sharing a dispatcher: while session B is blocked inside pool.submit()
+    # holding dispatcher.lock, session A calling release_exit_joins() must not deadlock and must
+    # cause session B's submit() finally block to deregister late-created pool & rank-0 threads.
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    import tensorrt_llm.executor.mpi_session as mpi_session_mod
+
+    fake_reg: dict[object, int] = {}
+    pool_submit_entered = threading.Event()
+    release_pool_submit = threading.Event()
+    rank0_started = threading.Event()
+    rank0_release = threading.Event()
+    fake_pool_thread = object()
+
+    class _LazyPool:
+        def __init__(self):
+            self._pool = None
+
+        def submit(self, fn, *args, **kwargs):
+            pool_submit_entered.set()
+            assert release_pool_submit.wait(5)
+            self._pool = SimpleNamespace(thread=fake_pool_thread)
+            fake_reg[fake_pool_thread] = 1
+            fut: Future = Future()
+            fut.set_result(None)
+            return fut
+
+        def shutdown(self, wait: bool = True) -> None:
+            pass
+
+    orig_dereg = mpi_session_mod._abandon_mpi_thread
+    orig_run = mpi_session_mod._run_on_each_rank
+    tpe = ThreadPoolExecutor(max_workers=1)
+    shared_disp2 = SimpleNamespace(lock=threading.Lock(), executor=tpe, abandoned=False)
+    lazy_pool = _LazyPool()
+
+    def _mk_comm_session():
+        s = MpiCommSession.__new__(MpiCommSession)
+        s.n_workers = 2
+        s.owns_mpi_pool = False
+        s._shutting_down = False
+        s._abandoned = False
+        s._rank0_futures = set()
+        s._rank0_dispatcher = shared_disp2
+        s.mpi_pool = lazy_pool
+        return s
+
+    sess_a = _mk_comm_session()
+    sess_b = _mk_comm_session()
+
+    def _blocking_rank0():
+        rank0_started.set()
+        rank0_release.wait(5)
+
+    submit_done = threading.Event()
+    submit_err: list[BaseException] = []
+
+    def _run_b_submit():
+        try:
+            sess_b.submit(_blocking_rank0)
+        except BaseException as exc:
+            submit_err.append(exc)
+        finally:
+            submit_done.set()
+
+    t_sub = threading.Thread(target=_run_b_submit, daemon=True)
+    try:
+        mpi_session_mod._abandon_mpi_thread = lambda th: fake_reg.pop(th, None)
+        mpi_session_mod._run_on_each_rank = lambda task, args, kwargs: task(*args, **kwargs)
+        t_sub.start()
+        assert pool_submit_entered.wait(3)
+        sess_a.release_exit_joins()
+        assert shared_disp2.abandoned is True
+        release_pool_submit.set()
+        assert submit_done.wait(3)
+        assert not submit_err
+        assert rank0_started.wait(3)
+        cft = sys.modules.get("concurrent.futures.thread")
+        threads_queues = getattr(cft, "_threads_queues", {})
+        for th in list(tpe._threads):
+            assert th not in threads_queues
+        assert fake_pool_thread not in fake_reg
+    finally:
+        release_pool_submit.set()
+        rank0_release.set()
+        t_sub.join(timeout=3)
+        mpi_session_mod._abandon_mpi_thread = orig_dereg
+        mpi_session_mod._run_on_each_rank = orig_run
+        tpe.shutdown(wait=True)
+
+    # shutdown() abandoned branch must also mark dispatcher.abandoned = True even if
+    # release_exit_joins() raced before observing _rank0_dispatcher / _shutdown_dispatcher.
+    disp_race = SimpleNamespace(
+        lock=threading.Lock(),
+        executor=SimpleNamespace(shutdown=lambda wait=False: None),
+        abandoned=False,
+    )
+    sess_race = MpiCommSession.__new__(MpiCommSession)
+    sess_race.n_workers = 2
+    sess_race.owns_mpi_pool = False
+    sess_race._shutting_down = False
+    sess_race._abandoned = True
+    sess_race._rank0_futures = set()
+    sess_race._rank0_dispatcher = disp_race
+    sess_race.mpi_pool = SimpleNamespace(shutdown=lambda wait=False: None)
+    sess_race.shutdown(wait=False)
+    assert disp_race.abandoned is True
+
+
+def test_rpc_proxy_threading_atexit_skips_forked_children(monkeypatch):
+    import multiprocessing
+    import os
+
+    atexits: list[Any] = []
+    monkeypatch.setattr(threading, "_threading_atexits", atexits)
+
+    ns: dict[str, Any] = {"os": os, "threading": threading}
+    exit_fn = _extract_function(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
+        "_shutdown_rpc_proxy_at_exit",
+        ns,
+    )
+    proxy_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
+        "GenerationExecutorRpcProxy",
+        {"_setup_mainloop_with_tasks"},
+        {
+            "os": os,
+            "threading": threading,
+            "_shutdown_rpc_proxy_at_exit": exit_fn,
+        },
+    )
+
+    unblock_parent = threading.Event()
+    parent_shutdown_pids: list[int] = []
+    proxy = proxy_cls.__new__(proxy_cls)
+    proxy._fetch_responses_loop_async = lambda: None
+    proxy.setup_mainloop = lambda *, tasks, thread_name: None
+
+    def _blocking_shutdown():
+        # Blocks forever in any child that ignores owner_pid; parent unblocks before direct check.
+        unblock_parent.wait()
+        parent_shutdown_pids.append(os.getpid())
+
+    proxy.shutdown = _blocking_shutdown
+    proxy._setup_mainloop_with_tasks()
+    assert len(atexits) == 1
+
+    ctx = multiprocessing.get_context("fork")
+    proc = ctx.Process(target=lambda: None)
+    proc.start()
+    try:
+        proc.join(timeout=10)
+        assert not proc.is_alive(), "forked child hung in inherited RPC proxy threading exit hook"
+        assert proc.exitcode == 0
+    finally:
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=2)
+
+    unblock_parent.set()
+    atexits[0]()
+    assert parent_shutdown_pids == [os.getpid()]
+
 
 def test_rpc_server_notifies_worker_after_failed_setup_engine_response():
     # Real RPCServer._process_requests must invoke _on_rpc_response_sent AFTER _send_response
@@ -1430,6 +1594,42 @@ def test_rpc_shutdown_waits_for_in_flight_attempt_and_skips_ready_retry():
     # Repeat shutdown() after _rpc_shutdown_ready is True must not broadcast _RPC_SHUTDOWN_RETRY.
     worker.shutdown()
     assert comm.broadcasts == []
+
+
+def test_rpc_worker_collective_shutdown_aborts_pending_requests_before_base_shutdown():
+    events: list[object] = []
+    comm = _Comm([[None, None]])
+    worker = _rpc_worker(comm)
+    worker.engine = object()
+    worker._results = {101: object(), 102: object(), 103: object()}
+
+    def _abort_request(client_id):
+        events.append(("abort", client_id))
+        if client_id == 102:
+            raise RuntimeError("transient cancel failure")
+
+    worker.abort_request = _abort_request
+
+    orig_base_shutdown = _BaseWorker.shutdown
+
+    def _recording_base_shutdown(self):
+        events.append("base_shutdown")
+        orig_base_shutdown(self)
+
+    worker.base_outcomes = [None]
+    _BaseWorker.shutdown = _recording_base_shutdown
+    try:
+        worker.shutdown()
+    finally:
+        _BaseWorker.shutdown = orig_base_shutdown
+
+    assert events == [
+        ("abort", 101),
+        ("abort", 102),
+        ("abort", 103),
+        "base_shutdown",
+    ]
+    assert worker._rpc_shutdown_ready is True
 
 
 def test_rpc_proxy_timeout_keeps_shutdown_gate_closed():

@@ -1318,6 +1318,12 @@ class MpiCommSession(MpiSession):
     def release_exit_joins(self):
         with self._get_abort_lock():
             self._abandoned = True
+        dispatcher = (getattr(self, '_rank0_dispatcher', None)
+                      or getattr(self, '_shutdown_dispatcher', None))
+        if dispatcher is not None:
+            # Do not acquire dispatcher.lock here because submit() holds it
+            # across blocking pool.submit() calls.
+            dispatcher.abandoned = True
         self._notify_abandoned()
         pool = self.mpi_pool or getattr(self, '_shutdown_pool', None)
         if pool is not None:
@@ -1326,15 +1332,9 @@ class MpiCommSession(MpiSession):
         if saved_thread is not None:
             _abandon_mpi_thread(saved_thread)
         owns_pool = getattr(self, 'owns_mpi_pool', False)
-        dispatcher = (getattr(self, '_rank0_dispatcher', None)
-                      or getattr(self, '_shutdown_dispatcher', None))
-        if dispatcher is not None:
-            # Do not acquire dispatcher.lock here because submit() holds it
-            # across blocking pool.submit() calls.
-            dispatcher.abandoned = True
-            if owns_pool or self._has_pending_rank0_futures():
-                _abandon_thread_pool_threads(
-                    getattr(dispatcher, 'executor', None))
+        if dispatcher is not None and (owns_pool
+                                       or self._has_pending_rank0_futures()):
+            _abandon_thread_pool_threads(getattr(dispatcher, 'executor', None))
         done = getattr(self, '_shutdown_done', None)
         if done is not None:
             done.set()
@@ -1360,19 +1360,21 @@ class MpiCommSession(MpiSession):
                     with dispatcher.lock:
                         self._shutting_down = True
                         pool = self.mpi_pool
+                        self._shutdown_pool = pool
+                        self._shutdown_dispatcher = dispatcher
                         self.mpi_pool = None
                         self._rank0_dispatcher = None
                         rank0_futures = list(self._rank0_futures)
                 else:
                     self._shutting_down = True
                     pool = self.mpi_pool
+                    self._shutdown_pool = pool
+                    self._shutdown_dispatcher = None
                     self.mpi_pool = None
-                self._shutdown_pool = pool
                 pool_thread = getattr(getattr(pool, '_pool', None), 'thread',
                                       None)
                 if pool_thread is not None:
                     self._shutdown_pool_thread = pool_thread
-                self._shutdown_dispatcher = dispatcher
                 self._shutdown_rank0_futures = rank0_futures
                 is_owner = True
                 if abandoned:
@@ -1383,10 +1385,12 @@ class MpiCommSession(MpiSession):
                     if pool is not None:
                         _abandon_mpi_pool_threads(pool)
                         _abandon_mpi_thread(pool_thread)
-                    if dispatcher is not None and (owns_pool or any(
-                            not f.done() for f in rank0_futures)):
-                        _abandon_thread_pool_threads(
-                            getattr(dispatcher, 'executor', None))
+                    if dispatcher is not None:
+                        dispatcher.abandoned = True
+                        if owns_pool or any(not f.done()
+                                            for f in rank0_futures):
+                            _abandon_thread_pool_threads(
+                                getattr(dispatcher, 'executor', None))
                 is_wait_owner = bool(wait) and not abandoned
                 if is_wait_owner:
                     self._shutdown_wait_claimed = True
@@ -1403,10 +1407,12 @@ class MpiCommSession(MpiSession):
                         _abandon_mpi_pool_threads(pool)
                         _abandon_mpi_thread(
                             getattr(self, '_shutdown_pool_thread', None))
-                    if dispatcher is not None and (owns_pool or any(
-                            not f.done() for f in rank0_futures)):
-                        _abandon_thread_pool_threads(
-                            getattr(dispatcher, 'executor', None))
+                    if dispatcher is not None:
+                        dispatcher.abandoned = True
+                        if owns_pool or any(not f.done()
+                                            for f in rank0_futures):
+                            _abandon_thread_pool_threads(
+                                getattr(dispatcher, 'executor', None))
                 # Only shutdown the mpi_pool if this instance created it
                 # For shared global mpi_pool, we don't shut it down
                 if pool is not None and self.owns_mpi_pool:

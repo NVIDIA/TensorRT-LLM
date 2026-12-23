@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
 import threading
 from typing import List, Optional, Union
 
@@ -30,6 +31,16 @@ from ..utils import logger_debug, print_colored
 from .executor import GenerationExecutor
 from .result import IterationResult
 from .rpc_proxy_mixin import RpcExecutorMixin
+
+
+def _shutdown_rpc_proxy_at_exit(
+    proxy: "GenerationExecutorRpcProxy",
+    owner_pid: int,
+) -> None:
+    # Fork-started children inherit threading exit hooks.
+    if os.getpid() != owner_pid:
+        return
+    proxy.shutdown()
 
 
 class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
@@ -121,7 +132,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         self.setup_mainloop(tasks=tasks, thread_name="rpc_proxy_main_loop")
         try:
             threading._register_atexit(  # type: ignore[attr-defined]
-                self.shutdown)
+                _shutdown_rpc_proxy_at_exit, self, os.getpid())
         except AttributeError:
             pass
 

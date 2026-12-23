@@ -45,17 +45,25 @@ if TYPE_CHECKING:
 
 
 class MnnvlCollectiveError(RuntimeError):
-    """Raised when an MNNVL host collective fails or times out."""
+    """Raised when an MNNVL host collective fails with a non-timeout error."""
 
 
-class MnnvlCollectiveTimeoutError(MnnvlCollectiveError, TimeoutError):
-    """Raised when a bounded MNNVL host collective times out."""
+class MnnvlCollectiveTimeoutError(TimeoutError):
+    """Raised when a bounded MNNVL host collective times out on this rank.
+
+    Deliberately outside RuntimeError: only this rank observed the timeout, so
+    fallbacks that catch RuntimeError must let it propagate.
+    """
 
 
-def _wrap_collective_error(operation: str, error: Exception) -> MnnvlCollectiveError:
-    if isinstance(error, MnnvlCollectiveError):
+def _wrap_collective_error(
+    operation: str, error: Exception
+) -> MnnvlCollectiveError | MnnvlCollectiveTimeoutError:
+    if isinstance(error, (MnnvlCollectiveError, MnnvlCollectiveTimeoutError)):
         return error
-    cls = MnnvlCollectiveTimeoutError if isinstance(error, TimeoutError) else MnnvlCollectiveError
+    cls: type[MnnvlCollectiveError | MnnvlCollectiveTimeoutError] = (
+        MnnvlCollectiveTimeoutError if isinstance(error, TimeoutError) else MnnvlCollectiveError
+    )
     return cls(f"MNNVL {operation} collective failed: {error}")
 
 

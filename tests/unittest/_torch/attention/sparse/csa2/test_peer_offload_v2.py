@@ -1953,29 +1953,39 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
     prev_dev_id = mnnvl_mod.MnnvlMemory.dev_id
     try:
         mnnvl_mod.MnnvlMemory.dev_id = 0
-        with (
-            mock.patch.object(mnnvl_mod.MnnvlMemory, "initialize", return_value=None),
-            mock.patch.object(
-                mnnvl_mod.cuda,
-                "cuCtxGetDevice",
-                return_value=(mnnvl_mod.cuda.CUresult.CUDA_SUCCESS, 0),
-            ),
-            mock.patch.object(
-                mnnvl_mod,
-                "_checkpoint_allgather",
-                side_effect=RuntimeError("checkpoint timeout"),
-            ),
-            mock.patch.object(mnnvl_mod.cuda, "CUdeviceptr", side_effect=lambda x: x),
-            mock.patch.object(
-                mnnvl_mod.cuda, "cuMemAddressFree", side_effect=RuntimeError("free failed")
-            ),
+        for checkpoint_exc, expected_exc, expect_runtime_error in (
+            (RuntimeError("checkpoint failed"), mnnvl_mod.MnnvlCollectiveError, True),
+            (TimeoutError("checkpoint timeout"), mnnvl_mod.MnnvlCollectiveTimeoutError, False),
         ):
-            with pytest.raises(mnnvl_mod.MnnvlCollectiveError, match="checkpoint timeout"):
-                _ReserveRollbackMnnvl.open_mnnvl_memory(m_mnnvl, 4096)
-        assert _ReserveRollbackMnnvl.current_start_address == 0x1000
-        assert _ReserveRollbackMnnvl.current_rank_stride == 0x200
-        assert _ReserveRollbackMnnvl.current_mem_offset == 0x40
-        assert len(mnnvl_mod._RETAINED_FAILED_ADDRESS_RESERVATIONS) == prev_addr_ret + 1
+            _ReserveRollbackMnnvl.current_start_address = 0x1000
+            _ReserveRollbackMnnvl.current_rank_stride = 0x200
+            _ReserveRollbackMnnvl.current_mem_offset = 0x40
+            _ReserveRollbackMnnvl.current_address_comm_size = 2
+            ret_before = len(mnnvl_mod._RETAINED_FAILED_ADDRESS_RESERVATIONS)
+            with (
+                mock.patch.object(mnnvl_mod.MnnvlMemory, "initialize", return_value=None),
+                mock.patch.object(
+                    mnnvl_mod.cuda,
+                    "cuCtxGetDevice",
+                    return_value=(mnnvl_mod.cuda.CUresult.CUDA_SUCCESS, 0),
+                ),
+                mock.patch.object(
+                    mnnvl_mod,
+                    "_checkpoint_allgather",
+                    side_effect=checkpoint_exc,
+                ),
+                mock.patch.object(mnnvl_mod.cuda, "CUdeviceptr", side_effect=lambda x: x),
+                mock.patch.object(
+                    mnnvl_mod.cuda, "cuMemAddressFree", side_effect=RuntimeError("free failed")
+                ),
+            ):
+                with pytest.raises(expected_exc, match=str(checkpoint_exc)) as reserve_exc:
+                    _ReserveRollbackMnnvl.open_mnnvl_memory(m_mnnvl, 4096)
+            assert isinstance(reserve_exc.value, RuntimeError) is expect_runtime_error
+            assert _ReserveRollbackMnnvl.current_start_address == 0x1000
+            assert _ReserveRollbackMnnvl.current_rank_stride == 0x200
+            assert _ReserveRollbackMnnvl.current_mem_offset == 0x40
+            assert len(mnnvl_mod._RETAINED_FAILED_ADDRESS_RESERVATIONS) == ret_before + 1
     finally:
         mnnvl_mod.MnnvlMemory.dev_id = prev_dev_id
         del mnnvl_mod._RETAINED_FAILED_ADDRESS_RESERVATIONS[prev_addr_ret:]
@@ -1996,10 +2006,46 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
         with pytest.raises(mnnvl_mod.MnnvlCollectiveError, match="collective lost"):
             PeerBuffers._create_mnnvl(m_ok, 4096)
 
+    # ll_exchange._PeerBuffers.create() catches RuntimeError as an all-rank allocation fallback,
+    # so MnnvlCollectiveTimeoutError (a single-rank timeout) MUST stay outside RuntimeError and
+    # propagate as TimeoutError without entering comm.allgather().
+    import tensorrt_llm._utils as trtllm_utils_mod
+    from tensorrt_llm._torch.distributed import ll_exchange as ll_exchange_mod
+
+    class _FailTimeoutMnnvl:
+        @classmethod
+        def get_comm(cls, _m):
+            return SimpleNamespace(
+                allgather=lambda _v: (_ for _ in ()).throw(
+                    AssertionError("ll_exchange must not call allgather after timeout")
+                )
+            )
+
+        def __init__(self, _m, _n):
+            raise mnnvl_mod.MnnvlCollectiveTimeoutError("MNNVL handle export timed out")
+
+    m_multi_node = SimpleNamespace(
+        rank=0,
+        tp_size=2,
+        tp_rank=0,
+        gpus_per_node=1,
+        enable_attention_dp=True,
+        is_multi_node=lambda: True,
+    )
+    with (
+        mock.patch.object(trtllm_utils_mod, "mpi_disabled", return_value=False),
+        mock.patch.object(mnnvl_mod.MnnvlMemory, "supports_mnnvl", return_value=True),
+        mock.patch.object(mnnvl_mod, "TpMnnvlMemory", _FailTimeoutMnnvl),
+    ):
+        with pytest.raises(TimeoutError, match="handle export timed out") as ll_exc:
+            ll_exchange_mod._PeerBuffers.create(m_multi_node, 4096)
+        assert not isinstance(ll_exc.value, RuntimeError)
+
     # Raw TimeoutError from _checkpoint_allgather at BOTH handle-exchange checkpoints inside
     # _create_and_map_handles ("handle export" and "POSIX file descriptor import readiness")
-    # must surface as MnnvlCollectiveError (preserving TimeoutError as __cause__) so
-    # PeerBuffers._create_mnnvl never re-enters unbounded comm.allgather() against a dead peer.
+    # must surface as MnnvlCollectiveTimeoutError (a TimeoutError outside RuntimeError,
+    # preserving TimeoutError as __cause__) so PeerBuffers._create_mnnvl and ll_exchange
+    # fail closed without entering unbounded comm.allgather() against a dead peer.
     for fail_op in ("handle export", "POSIX file descriptor import readiness"):
         create_mnnvl_ag_calls: list[object] = []
         in_open = [False]
@@ -2106,11 +2152,172 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
                 ) as exc_info:
                     PeerBuffers._create_mnnvl(m_mnnvl, 4096)
                 assert isinstance(exc_info.value, TimeoutError)
-                assert isinstance(exc_info.value, mnnvl_mod.MnnvlCollectiveError)
+                assert not isinstance(exc_info.value, RuntimeError)
                 assert isinstance(exc_info.value.__cause__, TimeoutError)
                 assert create_mnnvl_ag_calls == []
         finally:
             mnnvl_mod.MnnvlMemory.dev_id = prev_dev_id2
+
+    # 19b) Non-Exception interrupts (KeyboardInterrupt) skip remaining setup/rollback/phase-2
+    #      collectives, quarantine exported buffers locally, and re-raise KeyboardInterrupt
+    #      without converting it to RuntimeError.
+    import tensorrt_llm._ipc_utils as ipc_mod
+    from tensorrt_llm._torch.distributed import communicator as dist_mod
+
+    ret_before_ki = len(pb_mod._RETAINED_OWNERS)
+    try:
+        # (a) PeerBuffers._create_ipc(): KeyboardInterrupt during cudaIpcOpenMemHandle after
+        #     handles were shared must quarantine ipc and skip the open-status vote.
+        ki_ipc_votes: list[object] = []
+
+        def _fake_ki_ipc_ag(_dist, val):
+            ki_ipc_votes.append(val)
+            if len(ki_ipc_votes) == 1:
+                return [val, b"\x02" * 64]
+            raise AssertionError("open-status vote must not run after KeyboardInterrupt")
+
+        fake_cudart_ki = SimpleNamespace(
+            cudaError_t=SimpleNamespace(cudaSuccess=0),
+            cudaIpcMemLazyEnablePeerAccess=1,
+            cudaGetDevice=lambda: (0, 0),
+            cudaMalloc=lambda _sz: (0, 0xA000),
+            cudaMemset=lambda *_a: (0,),
+            cudaIpcGetMemHandle=lambda _p: (0, b"\x01" * 64),
+            cudaIpcOpenMemHandle=lambda *_a: (_ for _ in ()).throw(KeyboardInterrupt("open ki")),
+            cudaFree=lambda _p: (0,),
+        )
+        with (
+            mock.patch.object(dist_mod.Distributed, "get", return_value=SimpleNamespace()),
+            mock.patch.object(pb_mod, "tp_allgather_host", side_effect=_fake_ki_ipc_ag),
+            mock.patch.object(ipc_mod, "cudart", fake_cudart_ki),
+            mock.patch.object(ipc_mod, "_ipc_mem_handle_to_bytes", lambda h: h),
+            mock.patch.object(ipc_mod, "_ipc_mem_handle_from_bytes", lambda h: h),
+            mock.patch.object(ipc_mod, "_raise_if_error", lambda _e: None),
+        ):
+            with pytest.raises(KeyboardInterrupt, match="open ki"):
+                PeerBuffers._create_ipc(m_ok, 4096)
+        assert len(ki_ipc_votes) == 1
+        assert len(pb_mod._RETAINED_OWNERS) == ret_before_ki + 1
+
+        # (b) PeerBuffers._create_mnnvl(): KeyboardInterrupt during .zero_() after TpMnnvlMemory
+        #     allocation must quarantine mem and skip comm.allgather().
+        mnnvl_ki_quarantined: list[bool] = []
+
+        class _KiMnnvl:
+            @classmethod
+            def get_comm(cls, _m):
+                return SimpleNamespace(
+                    allgather=lambda _v: (_ for _ in ()).throw(
+                        AssertionError("comm.allgather must not run after KeyboardInterrupt")
+                    )
+                )
+
+            def __init__(self, _m, _n):
+                self.ptr = 0xB000
+                self.rank_stride = 4096
+
+            def as_torch_strided_tensor(self, _dtype):
+                return [
+                    SimpleNamespace(
+                        zero_=lambda: (_ for _ in ()).throw(KeyboardInterrupt("zero ki"))
+                    )
+                ]
+
+            def quarantine(self):
+                mnnvl_ki_quarantined.append(True)
+
+        with mock.patch.object(mnnvl_mod, "TpMnnvlMemory", _KiMnnvl):
+            with pytest.raises(KeyboardInterrupt, match="zero ki"):
+                PeerBuffers._create_mnnvl(m_ok, 4096)
+        assert mnnvl_ki_quarantined == [True]
+        assert len(pb_mod._RETAINED_OWNERS) == ret_before_ki + 2
+
+        # (c) PeerOffloadV2Session.create_collective(): KeyboardInterrupt during CuTe DSL JIT
+        #     must quarantine both pay_bufs and res_bufs and skip the JIT vote.
+        ki_jit_votes: list[object] = []
+        fake_pay_pb = PeerBuffers(0x1000, [0x1000, 0x2000], 4096, PeerTransport.MNNVL, object())
+        fake_res_pb = PeerBuffers(0x3000, [0x3000, 0x4000], 4096, PeerTransport.MNNVL, object())
+        created_pbs = [fake_pay_pb, fake_res_pb]
+
+        def _fake_ki_sess_ag(_dist, val):
+            ki_jit_votes.append(val)
+            if len(ki_jit_votes) == 1:
+                return [val, val]
+            raise AssertionError("JIT vote must not run after KeyboardInterrupt")
+
+        with (
+            mock.patch.object(dist_mod.Distributed, "get", return_value=SimpleNamespace()),
+            mock.patch.object(po_mod, "tp_allgather_host", side_effect=_fake_ki_sess_ag),
+            mock.patch.object(po_mod, "_resolve_cuda_device", return_value=torch.device("cpu")),
+            mock.patch.object(po_mod, "_device_sm", return_value=100),
+            mock.patch.object(po_mod, "prefer_pinned", return_value=False),
+            mock.patch.object(torch.cuda, "Event", return_value=object()),
+            mock.patch.object(po_mod, "peer_offload_v2_scenario_eligible", return_value=True),
+            mock.patch.object(po_mod, "_device_num_sms", return_value=148),
+            mock.patch.object(po_mod, "_probe_local_transport", return_value="mnnvl"),
+            mock.patch.object(
+                po_mod,
+                "_alloc_pinned_mapped",
+                side_effect=[(torch.zeros(1, dtype=torch.int32), 0x111)] * 2,
+            ),
+            mock.patch.object(
+                PeerBuffers, "create", side_effect=lambda *_a, **_k: created_pbs.pop(0)
+            ),
+            mock.patch.object(
+                PeerOffloadV2Channel,
+                "_kernels",
+                side_effect=KeyboardInterrupt("jit ki"),
+            ),
+        ):
+            with pytest.raises(KeyboardInterrupt, match="jit ki"):
+                PeerOffloadV2Session.create_collective(
+                    m_ok,
+                    sparse_attention_config=SimpleNamespace(algorithm="csa2"),
+                    max_num_tokens=4096,
+                    layout=_fake_layout(has_ratio2_full=True),
+                    device=torch.device("cpu"),
+                )
+        assert len(ki_jit_votes) == 1
+        assert fake_pay_pb in pb_mod._RETAINED_OWNERS[ret_before_ki:]
+        assert fake_res_pb in pb_mod._RETAINED_OWNERS[ret_before_ki:]
+
+        # (d) PeerBuffers.close_many_two_phase(): KeyboardInterrupt during MNNVL release must
+        #     quarantine remaining MNNVL buffers and re-raise KeyboardInterrupt (not RuntimeError).
+        ki_close_votes: list[object] = []
+        q_flags: list[str] = []
+
+        def _fake_ki_close_ag(_dist, val):
+            ki_close_votes.append(val)
+            if len(ki_close_votes) == 1:
+                return [True, True]
+            raise AssertionError("all_freed vote must not run after KeyboardInterrupt")
+
+        ka1 = SimpleNamespace(
+            close=lambda: (_ for _ in ()).throw(KeyboardInterrupt("mnnvl close ki")),
+            quarantine=lambda: q_flags.append("ka1"),
+        )
+        ka2 = SimpleNamespace(
+            close=lambda: (_ for _ in ()).throw(AssertionError("ka2 close must not run")),
+            quarantine=lambda: q_flags.append("ka2"),
+        )
+        mb1 = PeerBuffers(0x5000, [0x5000, 0x6000], 4096, PeerTransport.MNNVL, ka1)
+        mb2 = PeerBuffers(0x7000, [0x7000, 0x8000], 4096, PeerTransport.MNNVL, ka2)
+        with (
+            mock.patch.object(dist_mod.Distributed, "get", return_value=SimpleNamespace()),
+            mock.patch.object(pb_mod, "tp_allgather_host", side_effect=_fake_ki_close_ag),
+        ):
+            with pytest.raises(KeyboardInterrupt, match="mnnvl close ki"):
+                PeerBuffers.close_many_two_phase([mb1, mb2], m_ok, collective_safe=True)
+        assert len(ki_close_votes) == 1
+        assert q_flags == ["ka1", "ka2"]
+        assert mb1 in pb_mod._RETAINED_OWNERS[ret_before_ki:]
+        assert mb2 in pb_mod._RETAINED_OWNERS[ret_before_ki:]
+    finally:
+        for retained in pb_mod._RETAINED_OWNERS[ret_before_ki:]:
+            if isinstance(retained, ipc_mod.IpcMemory):
+                with ipc_mod.IpcMemory._live_lock:
+                    ipc_mod.IpcMemory._live.pop(id(retained), None)
+        del pb_mod._RETAINED_OWNERS[ret_before_ki:]
 
     # 20) Startup preflight & sizing hooks (B4) + SM110/generation-role gate (m1) + alignment (m4):
     cfg_ctx = SimpleNamespace(algorithm="csa2", get_kv_cache_offload_config=lambda: None)
