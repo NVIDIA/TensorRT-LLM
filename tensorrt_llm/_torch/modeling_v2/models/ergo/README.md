@@ -100,9 +100,13 @@ The engine sets the warmup state automatically. In standalone tests, call
 Call `set_moe_comm_warmup(False)` before graph capture and timed execution.
 
 Under attention TP the dense block and the shared expert are split over the TP group along
-their intermediate dimension and every rank holds every token. Under attention DP each rank
-holds the full dense block and shared expert. Routed experts normally gather tokens across
-ranks, compute local contributions and return their sums with reduce-scatter.
+their intermediate dimension and every rank holds every token. Attention DP keeps the
+dense block on each rank. On DEP16 generation workers with CUDA graphs and NVLink,
+adjacent ranks can split the shared expert's intermediate channels. Each pair gathers its
+input rows and reduces its partial results in FP32 before returning each rank's rows.
+The same weights serve graph replay, eager execution and mixed batches. Other layouts
+retain a full shared expert on each attention-DP rank. Routed experts normally gather
+tokens across ranks, compute local contributions and return their sums with reduce-scatter.
 
 * Routed experts use MXFP8 activations and squared ReLU. Each expert normalizes its
   output before the weighted sum over routes. Gathered batches run in chunks of

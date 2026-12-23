@@ -18,10 +18,10 @@ declared at this rank's share. Every share is computed once, in `dims`, from the
   Each window includes the up and down projections, their scales and the expert output norm scales.
   Each expert runs on one rank because its output needs normalization before the route sum.
 
-* **The shared expert and the leading dense feed-forward** are split over the attention TP
-  group along their intermediate dimension: a rank holds a contiguous `1 / attn_tp` of the
-  intermediate units, the matching rows of the up projection and input columns of the down
-  projection. The ranks' outputs are partial sums.
+* **Shared and dense projections** partition intermediate channels. The up projection
+  takes a rank's output rows and the down projection takes the corresponding input columns.
+  Attention TP uses the same rank layout for both. DEP16 generation may partition the shared
+  expert over a pair of ranks while retaining the full dense layer on each rank.
 
 * Everything else is replicated: the fp32 embedding, every norm and residual scale and the
   router. lm_head is the shell's, vocab-parallel under TP; `load` slices it to whatever the
@@ -134,7 +134,12 @@ def _dense_down_cols(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
 
 def _shared_up_rows(t: torch.Tensor, core: ErgoDecoder) -> torch.Tensor:
     """`shared_up_proj` `[H, shared_inter]` (in, out) -> this rank's units, `[shared_local, H]`."""
-    return t[:, _share(core.dims, core.dims.shared_local)].t().contiguous()
+    return t[:, _shared_slice(core.dims)].t().contiguous()
+
+
+def _shared_slice(d: SimpleNamespace) -> slice:
+    start = d.shared_rank * d.shared_local
+    return slice(start, start + d.shared_local)
 
 
 def _share(d: SimpleNamespace, width: int) -> slice:
@@ -285,7 +290,7 @@ class ErgoMxfp4Weights:
             lambda d: (d.hidden, d.shared_local),
             "{p}.feed_forward.shared_down_proj",
             layers=MOE_LAYERS,
-            window=lambda d: _share(d, d.shared_local),
+            window=_shared_slice,
             transform=_transpose,
         ),
         W(
@@ -297,11 +302,11 @@ class ErgoMxfp4Weights:
         ),
     )
 
-    def dims(self, core: ErgoDecoder) -> SimpleNamespace:
+    def dims(self, core: ErgoDecoder, shared_group: list[int] | None = None) -> SimpleNamespace:
         """Every per-rank width, from the config and the engine's Mapping."""
         cfg = cast("ErgoConfig", core.model_config.pretrained_config)
         m = core.model_config.mapping
-        # Under attention DP a rank holds every head and whole projections.
+        # Under attention DP a rank holds all attention heads.
         attention_dp = bool(m.enable_attention_dp)
         attn_tp = 1 if attention_dp else m.tp_size
         assert cfg.num_attention_heads % attn_tp == 0, (
@@ -317,9 +322,10 @@ class ErgoMxfp4Weights:
         assert cfg.num_experts % m.moe_ep_size == 0, (
             f"num_experts {cfg.num_experts} does not split over MoE EP {m.moe_ep_size}"
         )
-        assert cfg.shared_intermediate_size % attn_tp == 0, (
+        shared_tp = len(shared_group) if shared_group else attn_tp
+        assert cfg.shared_intermediate_size % shared_tp == 0, (
             f"shared_intermediate_size {cfg.shared_intermediate_size} does not split over "
-            f"attention TP {attn_tp}"
+            f"{shared_tp} shared expert ranks"
         )
         assert cfg.first_dense_intermediate_size % attn_tp == 0, (
             f"first_dense_intermediate_size {cfg.first_dense_intermediate_size} does not split "
@@ -356,7 +362,8 @@ class ErgoMxfp4Weights:
             else None,
             expert_offset=m.moe_ep_rank * local_experts,
             inter=cfg.moe_intermediate_size,
-            shared_local=cfg.shared_intermediate_size // attn_tp,
+            shared_local=cfg.shared_intermediate_size // shared_tp,
+            shared_rank=shared_group.index(m.rank) if shared_group else tp_rank,
             dense_local=cfg.first_dense_intermediate_size // attn_tp,
             vocab=cfg.vocab_size,
             dtype=core.model_config.torch_dtype,
