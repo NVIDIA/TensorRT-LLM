@@ -383,10 +383,6 @@ class KVCacheV2Scheduler(RequestScheduler):
     # scheduler_config.context_prefetch_hold / context_demote_no_walk (see __init__).
     _prefetch_hold = False
     _ctx_prompt_records: Optional[ConversationPromptRecords] = None
-    # With the prefetch hold: the waiting first context chunks the last pass expects the next one
-    # to admit, for the host helper's GPU-tier prefetch (PyExecutor._context_prefetch_candidates).
-    # None: the executor offers waiting first chunks in arrival order.
-    context_prefetch_candidates: Optional[RequestList] = None
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -1432,6 +1428,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             disagg_candidates,
             has_chunking,
             kv_blocked_ids,
+            prefetch_candidates,
         ) = self._schedule_loop(
             active_requests,
             inflight_request_ids,
@@ -1483,6 +1480,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             recompute_paused_requests=recompute_paused,
             failed_requests=self._failed_requests,
             kv_blocked_ids=kv_blocked_ids,
+            context_prefetch_candidates=prefetch_candidates,
             fitting_disagg_gen_init_requests=disagg_candidates,
             num_fitting_requests=(len(scheduled_encoder) + len(scheduled_ctx) + len(scheduled_gen)),
         )
@@ -2372,8 +2370,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 pending_multistep_request_id=pending_multistep_request_id,
             )
 
+        prefetch_candidates = None
         if self._prefetch_hold:
-            self._pick_prefetch_candidates(
+            prefetch_candidates = self._pick_prefetch_candidates(
                 pending_ctx, starved_ctx, scheduled_ctx, demoted_ids, prefix_waits
             )
         if self._ctx_demote_uncached_tokens:
@@ -2432,6 +2431,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             disagg_candidates,
             has_chunking,
             frozenset(blocked),
+            prefetch_candidates,
         )
 
     def _record_decode_attempt(
@@ -2769,9 +2769,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled_ctx: RequestList,
         demoted_ids: set[int],
         prefix_waits: dict,
-    ) -> None:
-        """Leave in `context_prefetch_candidates` the waiting first chunks the next pass is
-        expected to admit, within the helper's remaining prefetch block room.
+    ) -> RequestList | None:
+        """Return the waiting first chunks the next pass is expected to admit,
+        within the helper's remaining prefetch block room.
 
         The next pass walks the same order with a fresh token budget. Requests that have
         started (or start in this pass) and are not demoted take their remainder first; a
@@ -2782,8 +2782,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         token budget but no new block room."""
         manager = self.kv_cache_manager
         if not manager.context_prefetch_block_limit:
-            self.context_prefetch_candidates = None
-            return
+            return None
         counters = self._prefetch_hold_counters
         room = manager.context_prefetch_block_room()
         picked: RequestList = []
@@ -2851,7 +2850,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 "KVCacheV2Scheduler: context prefetch candidates "
                 + " ".join(f"{name}={value}" for name, value in sorted(counters.items()))
             )
-        self.context_prefetch_candidates = picked
+        return picked
 
     # ---- Demotion probe from conversation records (scheduler_config.context_demote_no_walk) ----
 

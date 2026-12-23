@@ -8825,10 +8825,11 @@ class TestContextPrefetchHold:
     )
     def test_disabled_hold_preserves_admission_order(self, options):
         sched, _ = self._make(**options)
-        assert not sched._prefetch_hold and sched.context_prefetch_candidates is None
+        assert not sched._prefetch_hold
         long_req, new = self._req(0, 10_000), self._req(1, 200)
         sched.schedule_request([long_req], set())
         out = sched.schedule_request([long_req, new], set())
+        assert out.context_prefetch_candidates is None
         expected = [0] if "context_demote_uncached_tokens" in options else [1, 0]
         assert ids(out.context_requests) == expected
 
@@ -8839,7 +8840,7 @@ class TestContextPrefetchHold:
         # request that the next pass is expected to admit.
         out = sched.schedule_request([long_req, first, waiting], set())
         assert ids(out.context_requests) == [1]
-        assert ids(sched.context_prefetch_candidates) == [2]
+        assert ids(out.context_prefetch_candidates) == [2]
         assert sched._prefetch_hold_counters["passes"] == 1
         assert sched._prefetch_hold_counters["picked"] == 1
 
@@ -8904,7 +8905,7 @@ class TestContextPrefetchHold:
         older, newer = self._req(2, 200), self._req(3, 200)
         out = sched.schedule_request([long_req, running, older, newer], set())
         assert ids(out.context_requests) == [1]
-        assert ids(sched.context_prefetch_candidates) == [2]
+        assert ids(out.context_prefetch_candidates) == [2]
         assert sched._prefetch_hold_counters["over_block_budget"] == 1
 
     def test_no_candidates_without_room(self):
@@ -8912,7 +8913,7 @@ class TestContextPrefetchHold:
         long_req, running, waiting = self._req(0, 10_000), self._req(1, 1024), self._req(2, 200)
         out = sched.schedule_request([long_req, running, waiting], set())
         assert ids(out.context_requests) == [1]
-        assert sched.context_prefetch_candidates == []
+        assert out.context_prefetch_candidates == []
         assert sched._prefetch_hold_counters["no_room"] == 1
 
     def test_candidates_are_what_the_next_pass_admits(self):
@@ -8926,17 +8927,17 @@ class TestContextPrefetchHold:
         already.py_uncached_prefill_tokens = 300
         b.py_uncached_prefill_tokens = 600
         c.py_uncached_prefill_tokens = 600
-        sched._pick_prefetch_candidates(
+        picked = sched._pick_prefetch_candidates(
             [long_req, a, already, waiter, b, c], [], [], {0}, {3: None}
         )
-        assert ids(sched.context_prefetch_candidates) == [1]
-        sched._pick_prefetch_candidates([long_req, a, already, b, c], [], [], {0}, {})
-        assert ids(sched.context_prefetch_candidates) == [1, 4]
+        assert ids(picked) == [1]
+        picked = sched._pick_prefetch_candidates([long_req, a, already, b, c], [], [], {0}, {})
+        assert ids(picked) == [1, 4]
         # A started request ahead takes its remainder first.
         started = self._req(6, 900)
         started.is_first_context_chunk = False
-        sched._pick_prefetch_candidates([started, a, b], [], [], set(), {})
-        assert ids(sched.context_prefetch_candidates) == [1]
+        picked = sched._pick_prefetch_candidates([started, a, b], [], [], set(), {})
+        assert ids(picked) == [1]
 
     def test_picker_respects_token_seat_and_prefix_constraints(self):
         sched, _ = self._make()
@@ -8944,17 +8945,17 @@ class TestContextPrefetchHold:
         for enabled, estimate in ((True, None), (False, 64)):
             sched.enable_prefix_aware_scheduling = enabled
             first.py_uncached_prefill_tokens = estimate
-            sched._pick_prefetch_candidates([first, other], [], [], set(), {})
-            assert ids(sched.context_prefetch_candidates) == [0]
+            picked = sched._pick_prefetch_candidates([first, other], [], [], set(), {})
+            assert ids(picked) == [0]
 
         sched.enable_prefix_aware_scheduling = True
         owner = self._req(0, 128)
-        sched._pick_prefetch_candidates([owner, waiter, other], [], [], set(), {1: 0})
-        assert sched.context_prefetch_candidates == []
+        picked = sched._pick_prefetch_candidates([owner, waiter, other], [], [], set(), {1: 0})
+        assert picked == []
         sched.max_num_requests = 1
         owner.is_first_context_chunk = False
-        sched._pick_prefetch_candidates([owner, other], [], [], set(), {})
-        assert sched.context_prefetch_candidates == []
+        picked = sched._pick_prefetch_candidates([owner, other], [], [], set(), {})
+        assert picked == []
 
     def test_picker_logs_counters_periodically(self, monkeypatch):
         from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2 as mod
@@ -8977,7 +8978,7 @@ class TestContextPrefetchHold:
         sched.schedule_request([long_req], set())
         out = sched.schedule_request([long_req, new], set())
         assert ids(out.context_requests) == [1, 0]
-        assert sched.context_prefetch_candidates is None
+        assert out.context_prefetch_candidates is None
 
 
 class TestDemoteNoWalk:

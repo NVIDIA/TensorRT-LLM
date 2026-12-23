@@ -57,14 +57,17 @@ def _executor(active_requests=()):
     ex._kv_host_helper = Mock()
     ex.kv_cache_manager = Mock()
     ex.active_requests = list(active_requests)
-    ex.scheduler = SimpleNamespace(context_prefetch_candidates=None)
     ex._is_warmup = False
     ex._forward_step_impl = Mock(return_value={"logits": None})
     return ex
 
 
-def _batch(context=(), generation=()):
-    return SimpleNamespace(context_requests=list(context), generation_requests=list(generation))
+def _batch(context=(), generation=(), candidates=None):
+    return SimpleNamespace(
+        context_requests=list(context),
+        generation_requests=list(generation),
+        context_prefetch_candidates=candidates,
+    )
 
 
 def test_a_context_only_forward_opens_the_window_and_prefetches_ahead() -> None:
@@ -89,12 +92,14 @@ def test_the_scheduler_s_picks_replace_the_arrival_order() -> None:
     scheduled, held, older, started = _request(1), _request(2), _request(3), _request(4)
     started.is_first_context_chunk = False
     ex = _executor([scheduled, older, held, started])
-    ex.scheduler.context_prefetch_candidates = [held, scheduled, started]
-
-    ex._forward_step(_batch(context=[scheduled]))
+    batch = _batch(context=[scheduled], candidates=[held, scheduled, started])
+    ex._forward_step(batch)
 
     (candidates,), _ = ex.kv_cache_manager.offer_context_prefetch.call_args
     assert [req.py_request_id for req in candidates] == [2]
+    ex._forward_step(_batch(context=[scheduled], candidates=[]))
+    (candidates,), _ = ex.kv_cache_manager.offer_context_prefetch.call_args
+    assert list(candidates) == []
 
 
 @pytest.mark.parametrize("reason", ["generation", "warmup", "torch_compile"])

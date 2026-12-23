@@ -98,6 +98,7 @@ class SchedulerOutput(
             "recompute_paused_requests",
             "failed_requests",
             "kv_blocked_ids",
+            "context_prefetch_candidates",
         ],
     )
 ):
@@ -108,6 +109,8 @@ class SchedulerOutput(
     V1 schedulers can keep constructing the original six-field output.
     ``failed_requests`` carries V2 admission failures for executor cleanup.
     ``kv_blocked_ids`` identifies decodes blocked on KV allocation in this pass only.
+    ``context_prefetch_candidates`` is the waiting list selected by this pass.
+    None uses arrival order, an empty list explicitly selects no requests.
     """
 
     __slots__ = ()
@@ -124,6 +127,7 @@ class SchedulerOutput(
         recompute_paused_requests: RequestList | None = None,
         failed_requests: RequestList | None = None,
         kv_blocked_ids: frozenset[int] = frozenset(),
+        context_prefetch_candidates: RequestList | None = None,
     ):
         return super(SchedulerOutput, cls).__new__(
             cls,
@@ -137,6 +141,7 @@ class SchedulerOutput(
             [] if recompute_paused_requests is None else recompute_paused_requests,
             [] if failed_requests is None else failed_requests,
             kv_blocked_ids,
+            context_prefetch_candidates,
         )
 
 
@@ -289,6 +294,8 @@ class ScheduledRequests:
     """Maps a request id to the prompt-ordered indices of its multimodal items
     selected for encoder execution this iteration (only items whose encoder
     outputs are still missing). ``None`` when no items were scheduled."""
+    context_prefetch_candidates: RequestList | None = None
+    """Local prefetch hints for the upcoming forward. Never sent to other ranks."""
     paused_in_place_ids: frozenset[int]
     """Resident generation requests absent from this batch due to a policy
     pause, forced displacement, or KV pressure. Keep their drafter state."""
@@ -900,10 +907,6 @@ class MultimodalScheduler(RequestScheduler):
 
     def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
         self.scheduler.set_adp_prefill_cap(max_tokens)
-
-    @property
-    def context_prefetch_candidates(self) -> Optional[RequestList]:
-        return getattr(self.scheduler, "context_prefetch_candidates", None)
 
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(

@@ -13694,6 +13694,8 @@ class PyExecutor:
         scheduled_requests.scheduled_mm_encoder_items = (
             scheduler_output.scheduled_mm_encoder_items)
         scheduled_requests.recompute_paused_requests = scheduler_output.recompute_paused_requests
+        scheduled_requests.context_prefetch_candidates = (
+            scheduler_output.context_prefetch_candidates)
         # A previously blocked decode can miss a later batch before KV is
         # even checked (e.g. the only forward seat was taken). Keep its
         # draft state without turning that absence into another KV stall.
@@ -15324,8 +15326,8 @@ class PyExecutor:
             for req in scheduled_requests.context_requests
         }
         context_init = LlmRequestState.CONTEXT_INIT
-        picked = getattr(self.scheduler, "context_prefetch_candidates", None)
-        requests = picked if isinstance(picked, list) else self.active_requests
+        picked = scheduled_requests.context_prefetch_candidates
+        requests = self.active_requests if picked is None else picked
         for req in requests:
             if (req.state == context_init and req.is_first_context_chunk
                     and not req.is_dummy_request
