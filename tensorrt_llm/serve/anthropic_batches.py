@@ -483,6 +483,13 @@ class AnthropicBatchStore:
         self._recount(record, remaining_as_processing=False)
         record.batch.processing_status = "ended"
         record.batch.ended_at = _rfc3339(_now())
+        # Relative rather than absolute: the server does not reliably know the
+        # scheme/host a client reached it by, and a wrong absolute URL is worse
+        # than a relative one the client can resolve itself.
+        record.batch.results_url = f"/v1/messages/batches/{record.batch.id}/results"
+        logger.info(
+            f"Anthropic batch {record.batch.id} ended: {record.batch.request_counts.model_dump()}"
+        )
 
     def _recount(self, record: _BatchRecord, remaining_as_processing: bool = True) -> None:
         """Recompute request_counts from the results recorded so far.
@@ -506,13 +513,6 @@ class AnthropicBatchStore:
         if remaining_as_processing:
             counts.processing = len(record.items) - len(record.results)
         record.batch.request_counts = counts
-        # Relative rather than absolute: the server does not reliably know the
-        # scheme/host a client reached it by, and a wrong absolute URL is worse
-        # than a relative one the client can resolve itself.
-        record.batch.results_url = f"/v1/messages/batches/{record.batch.id}/results"
-        logger.info(
-            f"Anthropic batch {record.batch.id} ended: {record.batch.request_counts.model_dump()}"
-        )
 
 
 def results_to_jsonl(objs: List[Dict[str, Any]]) -> str:
