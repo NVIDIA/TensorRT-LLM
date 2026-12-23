@@ -764,6 +764,7 @@ can displace its source slots. On re-entry, publish only if the source, cache
 generation and memory backing are still valid. An unquiesced transfer keeps its
 staging lease in quarantine. If poison skips normal completion, teardown must
 take that quarantine before releasing the read or any of its backing storage.
+The caller's progress handle must not retain pages or staging past teardown.
 
 ### Using KVCM2 from more than one thread
 

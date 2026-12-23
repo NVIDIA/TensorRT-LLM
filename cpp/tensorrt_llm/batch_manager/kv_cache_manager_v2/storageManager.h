@@ -59,7 +59,9 @@ struct BackgroundPrefetch
 {
     std::optional<CachedCudaStream> completion;
     size_t submittedPages = 0;
-    std::shared_ptr<RemotePrefetchRead> read;
+    // A caller can retain progress past poisoned manager teardown. Only
+    // storage owns the staging lease and page references between operations.
+    std::weak_ptr<RemotePrefetchRead> read;
     std::function<bool()> cancelled;
 };
 

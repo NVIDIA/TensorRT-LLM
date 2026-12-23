@@ -4441,15 +4441,16 @@ void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLeve
 
 void StorageManager::readRemotePrefetch(BackgroundPrefetch& progress)
 {
-    auto& read = *progress.read;
+    auto const read = progress.read.lock();
+    TLLM_CHECK(read);
     // The manager and its transient cache stay open. No page or allocator
     // state is accessed between the preparation and publication locks.
     // Finish the stream waits and detach the staging lease. A timed-out
     // transfer can stay quarantined longer than the helper owns this stream.
-    read.staging->setStream(std::nullopt);
-    read.client->prepareHelperThread(common::Logger::captureCurrentThreadConfig());
-    runRemoteTransfer(
-        *read.client, false, read.ios, read.pageBytes, progress.completion->handle(), read.staging, read.quarantine);
+    read->staging->setStream(std::nullopt);
+    read->client->prepareHelperThread(common::Logger::captureCurrentThreadConfig());
+    runRemoteTransfer(*read->client, false, read->ios, read->pageBytes, progress.completion->handle(), read->staging,
+        read->quarantine);
 }
 
 void StorageManager::retireRemotePrefetch() noexcept
@@ -4460,8 +4461,9 @@ void StorageManager::retireRemotePrefetch() noexcept
 
 void StorageManager::finishRemotePrefetch(BackgroundPrefetch& progress, bool publish)
 {
-    auto read = std::move(progress.read);
+    auto read = progress.read.lock();
     TLLM_CHECK(read && read == mRemotePrefetch);
+    progress.read.reset();
     retireRemotePrefetch();
     if (read->displaced)
     {

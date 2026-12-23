@@ -1020,7 +1020,7 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
     auto close = FuncGuard(
         [&]()
         {
-            if (background && background->read)
+            if (background && !background->read.expired())
             {
                 auto const apiLock = lockExclusive();
                 mStorage->finishRemotePrefetch(*background, false);
@@ -1045,7 +1045,7 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
         cache = std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
             std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
         success = cache->prefetch(target, background);
-        if (!background || !background->read)
+        if (!background || background->read.expired())
         {
             close.run();
             return success;

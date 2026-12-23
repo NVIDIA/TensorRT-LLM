@@ -2907,16 +2907,14 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, SyncRunRemoteTransferQuarantinesStagingOn
 
         if (tc.background)
         {
-            {
-                BackgroundPrefetch progress;
-                EXPECT_THROW(
-                    manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &progress), RemoteMemError);
-                EXPECT_TRUE(progress.read);
-            }
-            // The read still owns the unquiesced transfer until poisoned teardown.
+            BackgroundPrefetch progress;
+            EXPECT_THROW(manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &progress), RemoteMemError);
+            EXPECT_FALSE(progress.read.expired());
+            // Progress can outlive the allocator but must not retain its pages or staging lease.
             EXPECT_TRUE(Poison::poisoned());
             EXPECT_EQ(storage.reapQuiescedRemoteTransfers(), 0U);
             manager.reset();
+            EXPECT_TRUE(progress.read.expired());
             EXPECT_EQ(PoisonHold::count(), 0U);
             EXPECT_FALSE(readAttemptDestroyed->load(std::memory_order_acquire));
             EXPECT_TRUE(takePoison().has_value());
