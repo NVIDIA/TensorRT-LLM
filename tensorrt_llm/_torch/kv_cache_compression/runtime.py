@@ -81,8 +81,7 @@ def bind_compression_manager(
                     )
                 if role != "generation" and spec.requires_recompute:
                     # Limit every stage, even those without a local subscription.
-                    windows = manager.query_windows
-                    if local and (windows is None or not windows.layers.issuperset(local)):
+                    if local and manager.query_windows is None:
                         raise ValueError("Cannot recompute a query window without a local source")
                     target.kv_compression_recompute_tail = spec.recompute_tail
             failed = False

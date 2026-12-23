@@ -1,13 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read materialized decoder queries after normalization and any positional encoding.
-
-A model can implement `compression_query_sources(layers, fields)`. It returns a
-QuerySource for each local (layer, field) pair that its targets can supply.
-Each target publishes the native rows it computed. The model owns their layout.
-For ordinary Q, a layer can declare `compression_query_source()` or use a native adapter.
-"""
+"""Discover local, materialized Q without importing Modeling V2 targets."""
 
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -72,60 +66,49 @@ def resolve_query_sources(
 
     sources = {}
     for index, modules in candidates.items():
-        # A producer may wrap native attention or own a plain Python prefill target.
-        owners = [
-            declare
-            for m in modules
-            if (declare := getattr(m, "compression_query_source", None)) is not None
-        ]
+        # A declared owner takes precedence even if it declines capture.
+        owners = [m for m in modules if callable(getattr(m, "compression_query_source", None))]
         if owners:
-            if len(owners) == 1 and (source := owners[0]()) is not None:
+            if len(owners) == 1 and (source := owners[0].compression_query_source()) is not None:
                 sources[index, "q"] = source
             continue
-        matches = [source for m in modules if (source := _native_source(m)) is not None]
+        matches = [src for m in modules if (src := _native_source(m)) is not None]
         if len(matches) == 1:
             sources[index, "q"] = matches[0]
     return sources
 
 
-def _observe(owner, name: str, select: Callable, *, before: bool = False) -> _Subscribe | None:
-    """Observe an existing method without replacing an instance override."""
-    original = getattr(owner, name, None)
-    if not callable(original) or name in vars(owner):
+def _attach(stack, record, owner, name, select, before):
+    original = getattr(owner, name)
+
+    @wraps(original)
+    def observed(*args, **kwargs):
+        result = None if before else original(*args, **kwargs)
+        record(select(result, *args, **kwargs))
+        return original(*args, **kwargs) if before else result
+
+    def restore():
+        if vars(owner).get(name) is observed:
+            delattr(owner, name)
+
+    setattr(owner, name, observed)
+    stack.callback(restore)
+
+
+def _source(geometry, *, before=(), after=(), phases=QueryPhase.CONTEXT, alternate_dtype=None):
+    """Each path names an existing method and a selector for its input or output."""
+    paths = [
+        (owner, name, select, pre)
+        for methods, pre in ((before, True), (after, False))
+        for owner, name, select in methods
+        if callable(getattr(owner, name, None)) and name not in vars(owner)
+    ]
+    if not paths:
         return None
 
-    def subscribe(stack: ExitStack, record: _RecordQuery) -> None:
-        @wraps(original)
-        def observed(*args, **kwargs):
-            result = None if before else original(*args, **kwargs)
-            query = select(result, *args, **kwargs)
-            record(query)
-            return original(*args, **kwargs) if before else result
-
-        def restore():
-            if vars(owner).get(name) is observed:
-                delattr(owner, name)
-
-        setattr(owner, name, observed)
-        stack.callback(restore)
-
-    return subscribe
-
-
-def _from_methods(
-    geometry,
-    *methods: _Subscribe | None,
-    alternate_dtype: torch.dtype | None = None,
-    phases: QueryPhase = QueryPhase.CONTEXT,
-) -> QuerySource | None:
-    """Reserve a window only if at least one prefill path exposes a query."""
-    available = [method for method in methods if method is not None]
-    if not available:
-        return None
-
-    def subscribe(stack: ExitStack, record: _RecordQuery) -> None:
-        for attach in available:
-            attach(stack, record)
+    def subscribe(stack, record):
+        for path in paths:
+            _attach(stack, record, *path)
 
     return QuerySource(geometry, subscribe, alternate_dtype, phases)
 
@@ -180,23 +163,19 @@ def _mla_source(layer, geometry) -> QuerySource | None:
         if external or q_rope_applied:
             return q
 
-    absorption = _observe(layer, "forward_absorption_context", context, before=True)
+    before = [(layer, "forward_absorption_context", context)]
     if external:
-        return _from_methods(
-            geometry, absorption, _observe(layer, "forward_context", context, before=True)
-        )
+        return _source(geometry, before=[*before, (layer, "forward_context", context)])
 
-    # Dense cached prefill applies RoPE in place during the context append.
     def appended(_, q, *args, **kwargs):
-        return q
+        return q  # The cached prefill append applied RoPE in place.
 
     mha = getattr(layer, "mha", None)
-    return _from_methods(
-        geometry,
-        absorption,
-        _observe(mha, "mla_rope_append_paged_kv_assign_q", appended),
-        _observe(mha, "append_fp4_mla_context_cache", appended),
-    )
+    after = [
+        (mha, name, appended)
+        for name in ("mla_rope_append_paged_kv_assign_q", "append_fp4_mla_context_cache")
+    ]
+    return _source(geometry, before=before, after=after)
 
 
 def _native_source(layer) -> QuerySource | None:
@@ -212,43 +191,43 @@ def _native_source(layer) -> QuerySource | None:
         ):
             return None
         geometry = (layer.num_heads, layer.head_dim, layer.qkv_proj.dtype)
-        return _from_methods(
-            geometry, _observe(layer, "preprocess_qkv", _preprocessed_query), phases=QueryPhase.BOTH
+        return _source(
+            geometry, after=[(layer, "preprocess_qkv", _preprocessed_query)], phases=QueryPhase.BOTH
         )
 
     if hasattr(layer, "_shared_context") and hasattr(layer, "hl") and hasattr(layer, "hd"):
         # CSA2 shared-context targets expose local Q before staging, including unit-scale E4M3.
         geometry = (layer.hl, layer.hd, torch.bfloat16)
-        return _from_methods(
+        return _source(
             geometry,
-            _observe(layer, "_shared_context", _shared_context_query, before=True),
+            before=[(layer, "_shared_context", _shared_context_query)],
             alternate_dtype=torch.float8_e4m3fn,
         )
     if not hasattr(layer, "qk_head_dim"):
         return None
     if getattr(layer, "qk_rope_head_dim", None) == 0 and hasattr(layer, "_select_and_attend_paged"):
         geometry = (layer.num_heads, layer.qk_head_dim, layer.q_b_proj.dtype)
-        return _from_methods(
-            geometry, _observe(layer, "_select_and_attend_paged", _paged_context_query, before=True)
-        )
+        return _source(geometry, before=[(layer, "_select_and_attend_paged", _paged_context_query)])
 
     if not hasattr(layer, "num_heads_tp") or not hasattr(layer, "dtype"):
         return None
     geometry = (layer.num_heads_tp, layer.qk_head_dim, layer.dtype)
     if hasattr(layer, "_rope_query") and hasattr(layer, "_project_prefill_query_and_swa"):
-        return _from_methods(
+        return _source(
             geometry,
-            _observe(layer, "_rope_query", _first_output),
-            _observe(layer, "_project_prefill_query_and_swa", _projected_query),
+            after=[
+                (layer, "_rope_query", _first_output),
+                (layer, "_project_prefill_query_and_swa", _projected_query),
+            ],
             alternate_dtype=torch.float8_e4m3fn,
         )
     if type(layer).__name__ == "K3MLAAttention" and hasattr(layer, "_project_q_by_phase"):
-        return _from_methods(geometry, _observe(layer, "_project_q_by_phase", _first_output))
+        return _source(geometry, after=[(layer, "_project_q_by_phase", _first_output)])
     if hasattr(layer, "_quant_scale_qkv") and hasattr(layer, "_attn_forward_gen"):
         query = partial(_deepseek_v4_query, layer)
-        return _from_methods(
+        return _source(
             geometry,
-            _observe(layer, "_attn_forward_gen", query, before=True),
+            before=[(layer, "_attn_forward_gen", query)],
             alternate_dtype=torch.float8_e4m3fn,
         )
     if hasattr(layer, "forward_absorption_context"):

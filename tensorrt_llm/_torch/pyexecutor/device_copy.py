@@ -1028,48 +1028,91 @@ def row_copier(
     dst: torch.Tensor,
     src: torch.Tensor,
     stream: torch.cuda.Stream,
+    batch: list[int] | None = None,
 ) -> Callable[[int, int, int], bool] | None:
     """Validate a row layout once for all eager D2D transfers in this batch.
 
     Copy matching rows or the leading columns of a pitched matrix.
     The returned function accepts the source row, destination row and row count.
+    Keep both allocations alive and unchanged while using it.
     """
-    if src.device != dst.device or src.dtype != dst.dtype or src.ndim < 2:
-        return None
     width = math.prod(dst.shape[1:])
-    if src.stride(0) < width or src.stride(-1) != 1:
-        return None
-    if src.ndim == 2 and src.shape[1] < width:
-        return None
-    if src.ndim > 2 and (src.shape[1:] != dst.shape[1:] or src.stride()[1:] != dst.stride()[1:]):
-        return None
+    # Confirmed rows move between disjoint regions of the same contiguous allocation.
+    if src is not dst:
+        if src.device != dst.device or src.dtype != dst.dtype or src.ndim < 2:
+            return None
+        if src.stride(0) < width or src.stride(-1) != 1:
+            return None
+        if src.ndim == 2:
+            if src.size(1) < width:
+                return None
+        elif src.shape[1:] != dst.shape[1:] or src.stride()[1:] != dst.stride()[1:]:
+            return None
     if site.direction != Direction.D2D or not dst.is_cuda or dst.device != stream.device:
         raise ValueError(f"Invalid device copy at {site.key}")
     if not dst.is_contiguous():
         raise ValueError(f"Noncontiguous destination at {site.key}")
     if (copier := current()) is not None:
         copier._land_staged()
-    width *= dst.element_size()
-    pitch = src.stride(0) * src.element_size()
+    pitch, width = src.stride(0) * src.element_size(), width * dst.element_size()
+    src_ptr, dst_ptr = src.data_ptr(), dst.data_ptr()
+    src_rows, dst_rows = src.size(0), dst.size(0)
     direction = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
     handle = stream.cuda_stream
 
     def copy(src_start: int, dst_start: int, count: int) -> bool:
-        if src_start + count > len(src):
+        if src_start + count > src_rows:
             return False
-        if min(src_start, dst_start, count) < 0 or dst_start + count > len(dst):
+        if src_start < 0 or dst_start < 0 or count < 0 or dst_start + count > dst_rows:
             raise ValueError(f"Invalid row range at {site.key}")
-        out = dst.data_ptr() + dst_start * width
-        start = src.data_ptr() + src_start * pitch
-        if pitch == width or count == 1:
-            CUASSERT(cudart.cudaMemcpyAsync(out, start, count * width, direction, handle))
-        else:
+        out = dst_ptr + dst_start * width
+        start = src_ptr + src_start * pitch
+        if pitch != width and count > 1:
             CUASSERT(
                 cudart.cudaMemcpy2DAsync(out, width, start, pitch, width, count, direction, handle)
             )
+        elif batch is None:
+            CUASSERT(cudart.cudaMemcpyAsync(out, start, count * width, direction, handle))
+        else:
+            batch.extend((out, start, count * width))
         return True
 
     return copy
+
+
+# Below the crossover the descriptor upload and kernel launch cost more than direct copies.
+_DIRECT_ROW_COPIES = 8
+
+
+def warmup_row_copies(capacity: int) -> None:
+    """Compile the same device-source scatter at bind time, outside the first serving step."""
+    if capacity > _DIRECT_ROW_COPIES:
+        _parallel_scatter_kernel.warmup(
+            None, torch.int64, 0, DEVICE_SRC=True, BLOCK=2048, num_warps=4, grid=(1,)
+        )
+
+
+@contextlib.contextmanager
+def row_copies(site, dst, src, stream, spans):
+    """Issue a batch of disjoint transfers and finish enqueueing before the caller records its event."""
+    if dst is None:
+        yield None
+    elif spans <= _DIRECT_ROW_COPIES or stream is None:
+        yield row_copier(site, dst, src, stream)
+    else:
+        descriptors = [0, 0]  # Same two-word header as _Pack, no host payload.
+        yield row_copier(site, dst, src, stream, descriptors)
+        count = (len(descriptors) - 2) // 3
+        if count:
+            descriptors[1] = count
+            stage = upload(
+                CopySite.KVCC_QUERY_ROWS, descriptors, dtype=torch.int64, device=dst.device
+            )
+            if (copier := current()) is not None:
+                copier._land_staged()
+            _parallel_scatter_kernel[(count,)](
+                None, stage, 0, DEVICE_SRC=True, BLOCK=2048, num_warps=4
+            )
 
 
 def snapshot_host(src: torch.Tensor) -> torch.Tensor:
