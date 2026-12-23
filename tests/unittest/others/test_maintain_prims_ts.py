@@ -172,6 +172,17 @@ class World(m.GitHub):
             "/pull/123", "/pull/4829"
         )
 
+    def add_closed_release_pr(self, number: int) -> None:
+        """Model a closed, unmerged release PR that shares the promotion branch."""
+        self.prs[number] = {
+            "number": number,
+            "node_id": f"PR_{number}",
+            "head": copy.deepcopy(self.prs[99]["head"]),
+            "base": {"ref": f"release/{number}"},
+            "state": "closed",
+            "merged_at": None,
+        }
+
     def writes_since(self, index: int = 0) -> list[tuple[str, str, dict | None]]:
         return [
             (method, endpoint, payload)
@@ -392,13 +403,16 @@ class World(m.GitHub):
                     *copy.deepcopy(list(self.prs.values())),
                 ]
             filters = dict(parse_qsl(route.split("?", 1)[1]))
-            return [
+            matches = [
                 copy.deepcopy(pr)
                 for pr in self.prs.values()
                 if pr["head"]["label"] == filters["head"]
                 and ("base" not in filters or filters["base"] == pr["base"]["ref"])
                 and filters.get("state", "open") in ("all", pr["state"])
             ]
+            size = int(filters.get("per_page", "30"))
+            start = (int(filters.get("page", "1")) - 1) * size
+            return matches[start : start + size]
         if route.startswith("pulls/") and "/files?" in route:
             return [{"filename": self.lock}]
         if route == "pulls" and method == "POST":
@@ -1424,7 +1438,9 @@ def review_curl(world: World, monkeypatch: pytest.MonkeyPatch) -> Mock:
 
     def dispatch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
         if command[0] == "curl":
-            return curl(command, **kwargs)
+            env = kwargs.pop("env", None)
+            filtered = isinstance(env, dict) and "INFERENCE_API_KEY" not in env
+            return curl(command, review_key_filtered=filtered, **kwargs)
         return run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", dispatch)
@@ -1445,6 +1461,8 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
     _write(world.source, "later.txt", "upstream advances after promotion\n")
     world.upstream = _commit(world.source, "new upstream tip")
     world.source_body = "<!-- vendor-promotion:start --> invalid edited metadata"
+    if completed:
+        world.add_closed_release_pr(98)
     world.calls.clear()
     with contextlib.closing(b.Store(":memory:")) as store:
         b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
@@ -1452,9 +1470,12 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
             assert store.get("complete:17")
     resumed = m._make_plan(args, world)
     m._publish(args, world, resumed)
-    review_curl.assert_not_called()
+    assert review_curl.call_count == 0
     assert resumed.record == original_record
-    assert len(world.prs) == len(world.comments) == 1
+    if completed:
+        assert not world.writes_since()
+    assert len(world.prs) == (2 if completed else 1)
+    assert len(world.comments) == 1
     assert not world.source_comments
     assert not any(route.startswith(f"repos/{_UPSTREAM}/pulls/") for _, route, _ in world.calls)
 
@@ -1471,14 +1492,14 @@ def test_bot_promotes_merged_upstream_pin_without_metadata(
     review_curl.side_effect = timeout_before_ci
     with contextlib.closing(b.Store(":memory:")) as store:
         b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
-    review_curl.assert_called_once()
+    assert review_curl.call_count == 1
     request = review_curl.call_args
     command = request.args[0]
     assert command[-1] == "https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/api/review"
     assert json.loads(command[command.index("--data") + 1]) == {"prs": [99]}
     assert "Content-Type: application/json" in command and "@-" in command
     assert "test-key" not in " ".join(command)
-    assert "INFERENCE_API_KEY" not in request.kwargs["env"]
+    assert request.kwargs["review_key_filtered"]
     assert request.kwargs["input"] == "Authorization: Bearer test-key\n"
     assert request.kwargs["timeout"] == 10
     assert "PR #99: review request failed (TimeoutExpired)" in caplog.text
@@ -1786,7 +1807,8 @@ def test_cli_invalid_flags(flags: list[str], message: str, capfd: pytest.Capture
 
 def test_command_preserves_identity_and_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
-    assert "INFERENCE_API_KEY" not in m.vendor._git_environment(isolated=False)
+    key_filtered = "INFERENCE_API_KEY" not in m.vendor._git_environment(isolated=False)
+    assert key_filtered
     monkeypatch.setenv("GH_CONFIG_DIR", "/tmp/test-gh-config")
     monkeypatch.setenv("GIT_AUTHOR_NAME", "Real Maintainer")
     monkeypatch.setenv("GIT_DIR", "/unrelated/git")
@@ -1796,12 +1818,12 @@ def test_command_preserves_identity_and_config(monkeypatch: pytest.MonkeyPatch) 
         env = kwargs["env"]
         assert env["GH_CONFIG_DIR"] == "/tmp/test-gh-config"
         assert env["GIT_AUTHOR_NAME"] == "Real Maintainer"
-        assert "INFERENCE_API_KEY" not in env
+        filtered = {"INFERENCE_API_KEY", "GIT_DIR", "GIT_LITERAL_PATHSPECS"}.isdisjoint(env)
+        assert filtered
         if command[0] == "git":
             assert env["GIT_LFS_SKIP_SMUDGE"] == "1"
-        assert "GIT_DIR" not in env
-        assert "GIT_LITERAL_PATHSPECS" not in env
-        assert "shell" not in kwargs
+        shell_passed = "shell" in kwargs
+        assert not shell_passed
         return subprocess.CompletedProcess(command, 0, "ok\n", "")
 
     monkeypatch.setattr(m.subprocess, "run", run)
@@ -2071,6 +2093,13 @@ def test_completed_promotion_ignores_later_live_state(
     world.calls.clear()
     world.git_calls.clear()
     args.source_repo = world.root / "missing-source"
+    # An active match on the next page must prevent automatic selection.
+    for number in range(100, 200):
+        world.add_closed_release_pr(number)
+    world.prs[199]["state"] = "open"
+    with pytest.raises(ValueError, match="Ambiguous"):
+        m._make_plan(args, world)
+    world.prs[199]["state"] = "closed"
     resumed = m._make_plan(args, world)
     assert resumed.completed_pr["merge_commit_sha"] == merged
     assert resumed.record == plan.record
@@ -2471,6 +2500,7 @@ def test_retargeted_followup_stops_recovery_without_creating_another_pr(world: W
     m._publish(args, world, plan, on_created=created)
     live = world.prs[99]
     live["base"]["ref"] = "release/other"
+    live["head"]["sha"] = "b" * 40
     checkpoint = len(world.calls)
     with pytest.raises(ValueError, match="base changed"):
         m._recover_plan(world.args(), world, plan)
@@ -2480,6 +2510,30 @@ def test_retargeted_followup_stops_recovery_without_creating_another_pr(world: W
     assert live["auto_merge"] is None
     assert not any(route.endswith("/pulls") for _, route, _ in world.writes_since(checkpoint))
     created.assert_called_once_with(99)
+
+
+def test_unverified_off_base_pr_is_not_disarmed(world: World) -> None:
+    args = world.args(publish=True, auto_merge=True)
+    plan = m._make_plan(args, world)
+    world.fail_create = True
+    with pytest.raises(RuntimeError, match="creation failure"):
+        m._publish(args, world, plan)
+    world.fail_create = False
+    world.api(
+        f"repos/{_CONSUMER}/pulls",
+        method="POST",
+        payload={
+            "head": f"maintainer:{plan.branch}",
+            "head_repo": "TensorRT-LLM",
+            "base": "release/other",
+            "body": "Independent release PR",
+        },
+    )
+    world.in_queue = True
+    checkpoint = len(world.calls)
+    with pytest.raises(ValueError, match=r"#99.*in merge queue"):
+        m._recover_plan(args, world, m._plan_identity(args, world))
+    assert world.in_queue and not world.writes_since(checkpoint)
 
 
 @pytest.mark.parametrize("tamper", ["identity", "diff", "dco", "canonical", "closed", "fork"])
@@ -2542,4 +2596,4 @@ def test_bot_cold_recovery_dry_run_and_superseded_history(world: World, review_c
     assert all(method == "GET" for method, _, _ in world.calls)
     assert not world.git_calls
     assert world.prs[99]["auto_merge"] is None
-    review_curl.assert_not_called()
+    assert review_curl.call_count == 0

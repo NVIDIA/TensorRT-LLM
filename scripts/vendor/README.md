@@ -273,12 +273,16 @@ The bot requests a squash merge when publishing. On a base branch with a
 squash merge queue, it enqueues the reviewed head if eligible or enables
 auto-merge while checks and owner reviews are pending. GitHub chooses the
 queued squash message. The follow-up head retains the signed-off provenance.
-When a publishing retry rejects an open follow-up, or the head or queue policy
-changes during admission, the bot checks both queue membership and pending
-auto-merge. It cancels the active request and reads the state again to catch a
-request entering the queue. If GitHub cannot confirm cancellation after bounded
-attempts, the error identifies the follow-up for operator inspection. Dry runs
-report verification failures without changing either state.
+The publisher cancels a pending merge only if it previously verified that PR's
+identity and signed promotion commit on the planned base in this session.
+It can then cancel a rejected promotion even if its head or base changes.
+It checks both queue membership and pending auto-merge, including a request
+that enters the queue during cancellation. Dry runs never cancel requests.
+
+The fork and branch alone do not authorize cancellation. After a restart,
+the publisher cannot assume that an off-base PR was a verified promotion.
+It stops and reports the PR number and merge state, or says the state is unknown.
+Inspect the PR and cancel the pending merge manually if necessary.
 
 **Unattended publishing without a merge queue:** Require server-side rules that
 let the publishing identity merge only into the planned destination branch.
@@ -497,9 +501,12 @@ even if SQLite is missing. It preserves those artifacts and refuses unrelated
 files and symlinks. A new empty workdir also works; existing registered Git
 worktrees are validated and reused, or recreated when their directories are gone.
 
-Recovery searches all PR states and target branches for the deterministic
-promotion head. It verifies the exact publishing fork and branch. If someone
-retargets the PR, recovery stops instead of creating a second PR.
+Recovery checks all pages of PRs for the promotion head across all states and
+target branches. It verifies the exact publishing fork and branch. If someone
+retargets the PR, recovery stops instead of creating a second PR. Multiple
+matches require operator inspection, with one read-only exception: exactly one PR
+merged into the planned base, and all others closed unmerged against other bases.
+Recovery rechecks the selected PR and verifies its landed commit before reporting completion.
 Recovery checks the promotion PR and its signed-off commit
 before parsing the source PR description or consulting upstream PR heads. It
 verifies the operation identity, lock-only diff, and provenance, then resumes

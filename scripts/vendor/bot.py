@@ -25,11 +25,13 @@ from pathlib import Path
 if __package__:
     from . import manage, metadata, promote
     from .diagnostics import Diagnostic, field
+    from .promote import _pages
 else:
     import manage
     import metadata
     import promote
     from diagnostics import Diagnostic, field
+    from promote import _pages
 
 _LOG = logging.getLogger("vendor-bot")
 _STATE_FILE = "state.sqlite"
@@ -214,19 +216,6 @@ class Progress:
         finally:
             finished.set()
             thread.join()
-
-
-def _pages(gh: promote.GitHub, endpoint: str) -> Iterator[dict]:
-    separator = "&" if "?" in endpoint else "?"
-    page = 1
-    while True:
-        values = gh.api(f"{endpoint}{separator}per_page=100&page={page}")
-        if not isinstance(values, list):
-            raise ValueError(f"Expected a list from {endpoint}.")
-        yield from values
-        if len(values) < 100:
-            return
-        page += 1
 
 
 class Monitor:

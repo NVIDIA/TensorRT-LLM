@@ -2645,7 +2645,7 @@ def test_agent_review_requires_trtllm_and_a_key(
         monitor.gh.consumer_repo = "NVIDIA/TensorRT-LLM"
         monkeypatch.delenv("INFERENCE_API_KEY")
         monitor._request_agent_review(8)
-        run.assert_not_called()
+        assert run.call_count == 0
 
 
 @pytest.mark.parametrize("status", ["202", "503"])
@@ -2661,7 +2661,7 @@ def test_agent_review_logs_only_safe_status(
     with patch.object(b.subprocess, "run") as run:
         run.return_value = subprocess.CompletedProcess(["curl"], 0, status, "private-review-token")
         monitor._request_agent_review(8)
-        run.assert_called_once()
+        assert run.call_count == 1
     if status == "202":
         assert "PR #8: requested agent review" in caplog.text
     else:
@@ -2746,7 +2746,8 @@ def test_workdir_locks_and_refuses_unrelated_data(
     monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
     with patch.object(b.subprocess, "run", wraps=subprocess.run) as run:
         b._initialize_workdir(workdir)
-        assert "INFERENCE_API_KEY" not in run.call_args.kwargs["env"]
+        key_filtered = "INFERENCE_API_KEY" not in run.call_args.kwargs["env"]
+        assert key_filtered
     with b._locked(workdir):
         assert b._running(workdir)
         with pytest.raises(ValueError, match="already owns"):
