@@ -23,6 +23,10 @@ Two questions decide what happens to a per-step copy, and two different owners a
 * **Whether the copy is needed at all** is decided by the buffer owner, because it depends on the values and on who
   else writes the buffer. The owner passes `unchanged=True` when the destination already holds the values, or keeps a
   `device_copy.DeviceCopyBuffer` with the copy's site as its record of what the buffer holds.
+  For an H2D site, `update()` uploads changed values eagerly unless the active plan merges the site.
+  During CUDA graph capture, `update()` always issues the copy and clears the record because the copy runs on
+  every replay. Owners that issue their own copies use `site=None` and track them with `matches()`, `record()`
+  and `invalidate()`.
 
 `TLLM_DEVICE_COPY_CHECK=1` verifies at runtime what a plan and its owners assert:
 * that nothing writes a merged destination before its flush;
@@ -49,20 +53,19 @@ The unit tests run with this check on (`tests/unittest/conftest.py`).
 The copy plan replaces an older mechanism:
 * the step-input pack, `pyexecutor/step_inputs.py`;
 * the skip cache, `pyexecutor/h2d_cache.py`;
-* `tensorrt_llm/_device_copy.DeviceCopyBuffer`;
 * the `RuntimeHooks` switches that turn them on.
 
 Both mechanisms are supported while models move over:
 
-* A model that declares no copy plan has no copier, and its copies run exactly as before. A shared call site that has
-  a `CopySite` takes its original path whenever no copier is active (`device_copy.current()` is None).
+* A model that declares no copy plan has no copier (`device_copy.current()` is `None`). It can still use
+  `DeviceCopyBuffer` to skip unchanged uploads. Existing step-input pack sites keep their `RuntimeHooks` behavior.
 * A model that declares a plan has a copier. The shared sites route through it, and the step-input pack stays off.
 * A model uses one mechanism for all of its step's copies, never both.
 
 The rules while both exist:
 
 * New per-step copies in runtime code go through `device_copy` with a named site.
-* Do not add new users of `step_inputs`, `h2d_cache`, `tensorrt_llm/_device_copy` or the `RuntimeHooks` step-input
+* Do not add new users of `step_inputs`, `h2d_cache` or the `RuntimeHooks` step-input
   pack switches. Existing users keep working until their model moves to a copy plan.
 * When a shared call site gains a `CopySite`, keep its original path for engines without a copier, so that models
   without a plan see no behavior or performance change.
