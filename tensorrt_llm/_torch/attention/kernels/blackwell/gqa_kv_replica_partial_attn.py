@@ -1054,12 +1054,14 @@ class GqaKvReplicaPartialAttnKernel:
         p_full,
         empty_v,
         p_empty,
-        o_done,
         j_loc=None,
     ):
-        """O += P(tile j) . V(tile j) (two d halves); releases the V stage and the P buffer, signals o_done. Returns
-        mma_pv: its ACCUMULATE field is updated here, and the caller must rebind it. j counts the CTA's tiles (ring
-        and barrier phases); j_loc (kernel_two) is the tile's index in its request: O restarts at j_loc 0."""
+        """Accumulate P times V for tile j into both halves of O. Release the V stage and P buffer.
+
+        Return mma_pv so the caller can rebind its updated ACCUMULATE field.
+        The CTA tile index j selects the ring slots and barrier phases.
+        In kernel_two, j_loc starts at zero for each request to reset O.
+        """
         S: cutlass.Constexpr = KV_STAGES
         sj = j % S
         pb = j % 2
@@ -1079,7 +1081,6 @@ class GqaKvReplicaPartialAttnKernel:
         with cute.arch.elect_one():
             tcgen05.commit(empty_v + sj)
             tcgen05.commit(p_empty + pb)
-            tcgen05.commit(o_done)
         return mma_pv
 
     @cute.jit
@@ -1114,7 +1115,7 @@ class GqaKvReplicaPartialAttnKernel:
         and the S registers are free for 64-column TMEM round trips), before P(i) is released to GEMM2(i).
         i_loc (kernel_two): the tile's index in its request (O holds nothing of the request before i_loc 1).
         s_taddr (softmax_v2): this warp's TMEM address of S buffer 0 (lane base in bits 16+)."""
-        s_full, s_empty, p_full, p_empty, o_done = bars_sm
+        s_full, s_empty, p_full, p_empty = bars_sm
         il = i if i_loc is None else i_loc
         sb = i % 2
         V2: cutlass.Constexpr = self.softmax_v2 and not apply_mask
@@ -1227,8 +1228,9 @@ class GqaKvReplicaPartialAttnKernel:
             )
         if resc != 0:
             if il > 0:
-                # O holds GEMM2 of tiles < i once GEMM2(i - 1) completed; GEMM2(i) waits for P(i) (released below).
-                cute.arch.mbarrier_wait(o_done, (i - 1) & 1)
+                # The previous P slot becomes free when its MMA finishes updating O.
+                prev = i - 1
+                cute.arch.mbarrier_wait(p_empty + (prev % 2), (prev // 2) & 1)
                 for h in cutlass.range_constexpr(2):
                     accO = tOtO[(None, None), 0, h]
                     for c in cutlass.range_constexpr(2):
@@ -1943,7 +1945,7 @@ class GqaKvReplicaPartialAttnKernel:
         sV = smem.allocate_tensor(FP8, sV_l.outer, 1024, sV_l.inner)
         sQ = smem.allocate_tensor(FP8, sQ_l.outer, 1024, sQ_l.inner)
         sP = smem.allocate_tensor(FP8, sP_l.outer, 1024, sP_l.inner)
-        bars = smem.allocate_array(Int64, 4 * S + 12)
+        bars = smem.allocate_array(Int64, 4 * S + 11)
         full_k = bars
         empty_k = bars + S
         full_v = bars + 2 * S
@@ -1953,9 +1955,8 @@ class GqaKvReplicaPartialAttnKernel:
         s_empty = bars + 4 * S + 3  # [2]
         p_full = bars + 4 * S + 5  # [2]
         p_empty = bars + 4 * S + 7  # [2]
-        o_done = bars + 4 * S + 9
-        o_full = bars + 4 * S + 10
-        comb_bar = bars + 4 * S + 11
+        o_full = bars + 4 * S + 9
+        comb_bar = bars + 4 * S + 10
         tmem_holder = smem.allocate_array(Int32, 4)
         sTab = smem.allocate_tensor(Int32, cute.make_layout((2, TAB_MAX), stride=(TAB_MAX, 1)), 16)
         sTarget = smem.allocate_tensor(Int64, cute.make_layout((2,)), 16)
@@ -1989,7 +1990,6 @@ class GqaKvReplicaPartialAttnKernel:
                 cute.arch.mbarrier_init(s_empty + i, 32 * AW)
                 cute.arch.mbarrier_init(p_full + i, 32 * AW)
                 cute.arch.mbarrier_init(p_empty + i, 1)
-            cute.arch.mbarrier_init(o_done, 1)
             cute.arch.mbarrier_init(o_full, 1)
             cute.arch.mbarrier_init(comb_bar, 1)
         cute.arch.mbarrier_init_fence()
@@ -2134,7 +2134,6 @@ class GqaKvReplicaPartialAttnKernel:
                         p_full,
                         empty_v,
                         p_empty,
-                        o_done,
                     )
             with cute.arch.elect_one():
                 tcgen05.commit(o_full)
@@ -2180,7 +2179,7 @@ class GqaKvReplicaPartialAttnKernel:
                 lim = prefix + cutlass.min(
                     st // GH, QL - 1
                 )  # last visible key position of this row
-                bars_sm = (s_full, s_empty, p_full, p_empty, o_done)
+                bars_sm = (s_full, s_empty, p_full, p_empty)
                 for i in cutlass.range(n_t):
                     # tile k = owned pages 2k (global pg_a) and 2k + 1 (pg_b, or a duplicate of pg_a past the end)
                     oa = 2 * (k_lo + i)
@@ -2444,7 +2443,7 @@ class GqaKvReplicaPartialAttnKernel:
         sV = smem.allocate_tensor(FP8, sV_l.outer, 1024, sV_l.inner)
         sQ = smem.allocate_tensor(FP8, sQ_l.outer, 1024, sQ_l.inner)
         sP = smem.allocate_tensor(FP8, sP_l.outer, 1024, sP_l.inner)
-        bars = smem.allocate_array(Int64, 4 * S + 14)
+        bars = smem.allocate_array(Int64, 4 * S + 13)
         full_k = bars
         empty_k = bars + S
         full_v = bars + 2 * S
@@ -2454,12 +2453,11 @@ class GqaKvReplicaPartialAttnKernel:
         s_empty = bars + 4 * S + 3  # [2]
         p_full = bars + 4 * S + 5  # [2]
         p_empty = bars + 4 * S + 7  # [2]
-        o_done = bars + 4 * S + 9
-        o_full = bars + 4 * S + 10
-        comb_bar = bars + 4 * S + 11
-        q_empty = bars + 4 * S + 12  # slot 0's GEMM1s done: q of slot 1 may overwrite sQ
+        o_full = bars + 4 * S + 9
+        comb_bar = bars + 4 * S + 10
+        q_empty = bars + 4 * S + 11  # slot 0's GEMM1s done: q of slot 1 may overwrite sQ
         o_empty = (
-            bars + 4 * S + 13
+            bars + 4 * S + 12
         )  # slot 0's O read by the softmax rows: slot 1's first GEMM2 may overwrite it
         tmem_holder = smem.allocate_array(Int32, 4)
         sTab = smem.allocate_tensor(Int32, cute.make_layout((2, TAB_MAX), stride=(TAB_MAX, 1)), 16)
@@ -2489,7 +2487,6 @@ class GqaKvReplicaPartialAttnKernel:
                 cute.arch.mbarrier_init(s_empty + i, 32 * AW)
                 cute.arch.mbarrier_init(p_full + i, 32 * AW)
                 cute.arch.mbarrier_init(p_empty + i, 1)
-            cute.arch.mbarrier_init(o_done, 1)
             cute.arch.mbarrier_init(o_full, 1)
             cute.arch.mbarrier_init(comb_bar, 1)
             cute.arch.mbarrier_init(q_empty, 1)
@@ -2676,7 +2673,6 @@ class GqaKvReplicaPartialAttnKernel:
                                 p_full,
                                 empty_v,
                                 p_empty,
-                                o_done,
                                 j_loc=i - 1,
                             )
                     with cute.arch.elect_one():
@@ -2717,7 +2713,7 @@ class GqaKvReplicaPartialAttnKernel:
                     # this warp's TMEM address of S buffer 0: allocated base + lane base (32 lanes per warp)
                     s_taddr = _ld_shared_u32(tmem_holder.toint()) + sw * (32 << 16)
                 stt = cute.make_rmem_tensor((2,), Float32)
-                bars_sm = (s_full, s_empty, p_full, p_empty, o_done)
+                bars_sm = (s_full, s_empty, p_full, p_empty)
                 for k in cutlass.range_constexpr(2):
                     nt = (nt0, nt1)[k]
                     klo = (klo0, klo1)[k]

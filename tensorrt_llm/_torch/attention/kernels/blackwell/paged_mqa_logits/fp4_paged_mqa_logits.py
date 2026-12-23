@@ -63,8 +63,10 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 from tensorrt_llm._torch.kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -2281,7 +2283,7 @@ class FP4MQALogitsKernel:
 
         # Only math and the two UMMA warps retrieve the TMEM allocation.
         tmem_alloc_num_threads = self.num_math_threads + 64
-        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=tmem_alloc_num_threads)
+        tmem_alloc_barrier = SubsetNamedBarrier(barrier_id=1, num_threads=tmem_alloc_num_threads)
         # SFB (Q SF) cross-warp TMEM-write visibility:
         # umma_warp_0 owns the SMEM transpose + s2t copy of SF Q into TMEM SFB
         # on every q_idx transition; umma_warp_1's MMA reads the same SFB TMEM
@@ -2291,13 +2293,11 @@ class FP4MQALogitsKernel:
         # batch — the source of B>1 numerical mismatches at large ctx + next_n.
         # 64 threads = 32 (umma_warp_0) + 32 (umma_warp_1). DeepGEMM avoids this
         # entirely by issuing both groups' UMMAs from a single UMMA warp.
-        sfb_sync_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=64)
+        sfb_sync_barrier = SubsetNamedBarrier(barrier_id=2, num_threads=64)
         # All math warps rendezvous on this barrier before math
         # warp 0 deallocates TMEM, so no math warp can still have a tcgen05.ld
         # in flight on the freed columns.
-        tmem_dealloc_barrier = pipeline.NamedBarrier(
-            barrier_id=3, num_threads=self.num_math_threads
-        )
+        tmem_dealloc_barrier = SubsetNamedBarrier(barrier_id=3, num_threads=self.num_math_threads)
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -2759,7 +2759,7 @@ class FP4MQALogitsKernel:
             has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
             # TMEM: wait for math warp 0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -2837,10 +2837,8 @@ class FP4MQALogitsKernel:
                         )
                         tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                         cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make SFB TMEM write visible to umma_warp_1 before its
-                        # MMA reads the same SFB region. fence orders the async
-                        # s2t; barrier crosses the warp boundary.
-                        cute.arch.fence_view_async_tmem_store()
+                        # Order the scale copy before the partner warp reads its TMEM columns.
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         sfb_sync_barrier.arrive_and_wait()
 
                     # Process KV block for group 0 (kv_idx + 0)
@@ -2959,7 +2957,7 @@ class FP4MQALogitsKernel:
             has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
             # TMEM: wait for umma_warp_0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -3011,6 +3009,7 @@ class FP4MQALogitsKernel:
                         # with warp 0 so its SFB write is visible before our
                         # MMA reads it.
                         sfb_sync_barrier.arrive_and_wait()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA
@@ -3115,7 +3114,7 @@ class FP4MQALogitsKernel:
 
             # TMEM: math warp 0 is the allocator; all math warps wait + retrieve
             tmem.allocate(num_tmem_alloc_cols_total)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)

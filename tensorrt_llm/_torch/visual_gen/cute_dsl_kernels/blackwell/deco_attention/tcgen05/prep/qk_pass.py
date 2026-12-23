@@ -603,6 +603,13 @@ def _load_warp(st, ut_addrs, scales):
         kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
     if cutlass.const_expr(st.lens is not None or st.k_lens is not None):
         _zero_scales(st, scales)
+    if cutlass.const_expr(st.urows > 0):
+        # Drain the last MMA release of each basis stage that this CTA used.
+        for lag in cutlass.range_constexpr(st.u_stages):
+            if ucount >= lag:
+                last = ucount - lag
+                slot = _u_stage(last, st.u_stages)
+                mbar_wait_bounded(st.bars + 8 * (B_UEMPTY + slot), _u_rounds(last, st.u_stages) & 1)
 
 
 @cute.jit

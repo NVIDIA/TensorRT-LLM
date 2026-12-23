@@ -53,6 +53,8 @@ from cutlass.cute.typing import Float32, Int8, Int32, Int64
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 from . import k3_context_fmha_helpers as fmha_utils
 
 
@@ -187,7 +189,7 @@ class RubinFusedMultiHeadAttentionForward:
                 self.empty_warp_id,
             )
         )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp
             * sum(
@@ -199,25 +201,25 @@ class RubinFusedMultiHeadAttentionForward:
                 )
             ),
         )
-        self.sequence_s0_s1_barrier = pipeline.NamedBarrier(
+        self.sequence_s0_s1_barrier = SubsetNamedBarrier(
             barrier_id=3,
             num_threads=self.threads_per_warp
             * len((*self.softmax0_warp_ids, *self.softmax1_warp_ids)),
         )
-        self.sequence_s1_s0_barrier = pipeline.NamedBarrier(
+        self.sequence_s1_s0_barrier = SubsetNamedBarrier(
             barrier_id=4,
             num_threads=self.threads_per_warp
             * len((*self.softmax0_warp_ids, *self.softmax1_warp_ids)),
         )
-        self.s0_warpgroup_barrier = pipeline.NamedBarrier(
+        self.s0_warpgroup_barrier = SubsetNamedBarrier(
             barrier_id=5,
             num_threads=self.threads_per_warp * len(self.softmax0_warp_ids),
         )
-        self.s1_warpgroup_barrier = pipeline.NamedBarrier(
+        self.s1_warpgroup_barrier = SubsetNamedBarrier(
             barrier_id=6,
             num_threads=self.threads_per_warp * len(self.softmax1_warp_ids),
         )
-        self.tmem_dealloc_barrier = pipeline.NamedBarrier(
+        self.tmem_dealloc_barrier = SubsetNamedBarrier(
             barrier_id=7,
             num_threads=self.threads_per_warp * len(self.correction_warp_ids),
         )
@@ -1445,7 +1447,7 @@ class RubinFusedMultiHeadAttentionForward:
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
                 self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
@@ -1709,7 +1711,7 @@ class RubinFusedMultiHeadAttentionForward:
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx < self.softmax1_warp_ids[0]:
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
                 self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
@@ -1734,7 +1736,7 @@ class RubinFusedMultiHeadAttentionForward:
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx < self.correction_warp_ids[0] and warp_idx >= self.softmax1_warp_ids[0]:
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
                 self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
@@ -1760,7 +1762,7 @@ class RubinFusedMultiHeadAttentionForward:
         if warp_idx >= self.correction_warp_ids[0] and warp_idx < self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_correction)
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
                 self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr

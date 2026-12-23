@@ -57,6 +57,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 NUM_THREADS = 512
 TILE_K = 128
@@ -1220,7 +1221,7 @@ def kda_decode_mtp_v2_kernel(
             tcgen05.commit(mbar1)
     else:
         # sKbT complete before the B2 tiles read it
-        cute.arch.barrier(barrier_id=5, number_of_threads=NUM_THREADS - 32)
+        prims.barrier_cta_sync(5, thread_count=NUM_THREADS - 32)
     # ---- GEMM2 accumulator seed (overlaps the GEMM1/GEMM3 execution)
     # D4 (output-combination) columns start from zero: GEMM2 half 0 accumulates into [D4 | dS]
     st16 = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x16), cutlass.Float32)
@@ -1558,25 +1559,25 @@ def kda_decode_mtp_v2_kernel(
     # last TMEM reads of the kernel: warps 1..15 signal barrier 8, warp 0 frees TMEM below
     tcgen05_fence_before_thread_sync()
     if warp_idx > 0:
-        cute.arch.barrier_arrive(barrier_id=8, number_of_threads=NUM_THREADS)
+        cute.arch.barrier_arrive(barrier_id=8, number_of_threads=NUM_THREADS, aligned=False)
     cute.arch.fence_view_async_shared()
     st_tid0 = (V // 2) * vh
     if cutlass.const_expr(SPLIT_V == 1) or ((warp_idx % 4) // 2 == vh):
         if wg < 2:
-            cute.arch.barrier(barrier_id=6, number_of_threads=256 // SPLIT_V)
+            prims.barrier_cta_sync(6, thread_count=256 // SPLIT_V)
             if tidx == st_tid0:
                 for s in cutlass.range_constexpr(NUM_SLABS // 2):
                     cute.copy(tma_atom_t, tS_list[s], tG_list[s])
                 cute.arch.cp_async_bulk_commit_group()
         else:
-            cute.arch.barrier(barrier_id=7, number_of_threads=256 // SPLIT_V)
+            prims.barrier_cta_sync(7, thread_count=256 // SPLIT_V)
             if tidx == 256 + st_tid0:
                 for s in cutlass.range_constexpr(NUM_SLABS // 2, NUM_SLABS):
                     cute.copy(tma_atom_t, tS_list[s], tG_list[s])
                 cute.arch.cp_async_bulk_commit_group()
     if warp_idx == 0:
         # all TMEM reads are done (barrier 8): free the columns while the store drains
-        cute.arch.barrier(barrier_id=8, number_of_threads=NUM_THREADS)
+        prims.barrier_cta_sync(8, thread_count=NUM_THREADS)
         tcgen05_fence_after_thread_sync()
         cute.arch.relinquish_tmem_alloc_permit()
         cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)

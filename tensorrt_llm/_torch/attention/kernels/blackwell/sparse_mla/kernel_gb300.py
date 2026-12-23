@@ -38,6 +38,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import OperandMajorMode
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from .kernel import (
     _asm,
@@ -1278,7 +1279,7 @@ class SparseMlaAttentionGB300(_SparseMlaCommon):
                             )
                     tmem_wait_st()
                     tcgen05_before_thread_sync()
-                    cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                    prims.barrier_cta_sync(CO_BAR, thread_count=128)
                     if tid == 0:
                         cute.arch.mbarrier_arrive(bars + O_READY)
                 # The factor slot has been read.
@@ -1297,7 +1298,7 @@ class SparseMlaAttentionGB300(_SparseMlaCommon):
                     cs_t[eb * 64 + tid] = ld_global_f32(
                         rtab_ptr.toint() + (Int64(pos) * 64 + tid) * 4
                     )
-            cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+            prims.barrier_cta_sync(CO_BAR, thread_count=128)
             # This thread's head pairs 8 k + 2 (lane % 4), +1 of every column group k.
             inv2 = [
                 ld_shared_v2_f32x2(inv_base + (eb * HEADS + 8 * k + 2 * (lane % 4)) * 4)
@@ -1323,12 +1324,12 @@ class SparseMlaAttentionGB300(_SparseMlaCommon):
                     # The stores issued from the staging buffer for the previous block have read it.
                     if is_issuer:
                         cute.arch.cp_async_bulk_wait_group(0, read=True)
-                    cute.arch.barrier(barrier_id=bar_id, number_of_threads=bar_n)
+                    prims.barrier_cta_sync(bar_id, thread_count=bar_n)
                 else:
                     if it > 0:
                         if is_issuer:
                             cute.arch.cp_async_bulk_wait_group(0, read=True)
-                        cute.arch.barrier(barrier_id=bar_id, number_of_threads=bar_n)
+                        prims.barrier_cta_sync(bar_id, thread_count=bar_n)
                 box = o_base + bx * (OBUF_BYTES // 2)
                 for u in cutlass.range_constexpr(2):
                     for kp in cutlass.range_constexpr(4):
@@ -1340,7 +1341,7 @@ class SparseMlaAttentionGB300(_SparseMlaCommon):
                         stmatrix_x4_trans(o_base + st_off[4 * u + kp], w[0], w[1], w[2], w[3])
                 if cutlass.const_expr(not rope):
                     cute.arch.fence_view_async_shared()
-                cute.arch.barrier(barrier_id=bar_id, number_of_threads=bar_n)
+                prims.barrier_cta_sync(bar_id, thread_count=bar_n)
                 if cutlass.const_expr(not rope):
                     if is_issuer:
                         tma_store_tile(o_atom, box, c * 128 + bx * 64, t * HEADS)
@@ -1348,7 +1349,7 @@ class SparseMlaAttentionGB300(_SparseMlaCommon):
                 if cutlass.const_expr(rope):
                     self.rope_mxfp8_block(o_base, ecs, eb, fsc_ptr, scale_m, t, c, tid)
                     cute.arch.fence_view_async_shared()
-                    cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                    prims.barrier_cta_sync(CO_BAR, thread_count=128)
                     if tid == 0:
                         tma_store_tile3(f8_atom, o_base, c * 128, t * 8, 0)
                         cute.arch.cp_async_bulk_commit_group()
@@ -2432,7 +2433,7 @@ class SparseMlaGlobalSM103(_SparseMlaCommon):
                             )
                     tmem_wait_st()
                     tcgen05_before_thread_sync()
-                    cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                    prims.barrier_cta_sync(CO_BAR, thread_count=128)
                     if tid == 0:
                         cute.arch.mbarrier_arrive(bars + self.B_O_READY)
                 self.warp_arrive(bars + self.B_STATS_EMPTY + fs)
@@ -2442,7 +2443,7 @@ class SparseMlaGlobalSM103(_SparseMlaCommon):
         self.wait(bars + self.B_EPI_FULL + eb, (it // 2) & 1)
         if tid < HEADS:
             inv_t[eb * HEADS + tid] = self._normalize(es, eb, tid, sinks, vscale)
-        cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+        prims.barrier_cta_sync(CO_BAR, thread_count=128)
         inv2 = [
             ld_shared_v2_f32x2(inv_base + (eb * HEADS + 8 * k + 2 * (lane % 4)) * 4)
             for k in range(8)
@@ -2473,10 +2474,10 @@ class SparseMlaGlobalSM103(_SparseMlaCommon):
                         rtab_ptr.toint() + (Int64(pos) * 64 + tid) * 4
                     )
             if cutlass.const_expr(c > 0):
-                cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                prims.barrier_cta_sync(CO_BAR, thread_count=128)
             else:
                 if it > 0:
-                    cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+                    prims.barrier_cta_sync(CO_BAR, thread_count=128)
             for m in cutlass.range_constexpr(8):
                 stmatrix_x4_trans(
                     o_base + st_off[m],
@@ -2485,7 +2486,7 @@ class SparseMlaGlobalSM103(_SparseMlaCommon):
                     w_all[4 * m + 2],
                     w_all[4 * m + 3],
                 )
-            cute.arch.barrier(barrier_id=CO_BAR, number_of_threads=128)
+            prims.barrier_cta_sync(CO_BAR, thread_count=128)
             self._rope_mxfp8_direct(o_base, ecs, eb, f8_ptr, fsc_ptr, scale_m, tokens, t, c, tid)
         return nr, nf
 

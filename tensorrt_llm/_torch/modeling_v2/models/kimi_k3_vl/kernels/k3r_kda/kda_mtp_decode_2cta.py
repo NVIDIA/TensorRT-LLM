@@ -61,6 +61,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from .kda_mtp_decode_v2 import (
     NUM_THREADS,
@@ -806,7 +807,7 @@ def kda_decode_mtp_2cta_kernel(
     # reserve all 16 named barriers, which leaves room for one CTA per SM on SM107
     for jj in cutlass.range_constexpr(4):
         if wg == jj:
-            cute.arch.barrier(barrier_id=BAR_WG0 + jj, number_of_threads=128)
+            prims.barrier_cta_sync(BAR_WG0 + jj, thread_count=128)
     tcgen05_fence_after_thread_sync()
     for t in cutlass.range(T_PAD, unroll_full=True):
         if quarter == t % 4:
@@ -1180,22 +1181,24 @@ def kda_decode_mtp_2cta_kernel(
                             sBoxf[off_b + i] = r8[4 * h + i]
     tcgen05_fence_before_thread_sync()
     if warp_idx > 0:
-        cute.arch.barrier_arrive(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
+        cute.arch.barrier_arrive(
+            barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS, aligned=False
+        )
     cute.arch.fence_view_async_shared()
     if wg < 2:
-        cute.arch.barrier(barrier_id=BAR_STORE_LO, number_of_threads=256)
+        prims.barrier_cta_sync(BAR_STORE_LO, thread_count=256)
         if tidx == 0:
             for sl in cutlass.range_constexpr(NUM_SLABS // 2):
                 cute.copy(tma_atom_t, tS_list[sl], tG_list[sl])
             cute.arch.cp_async_bulk_commit_group()
     else:
-        cute.arch.barrier(barrier_id=BAR_STORE_HI, number_of_threads=256)
+        prims.barrier_cta_sync(BAR_STORE_HI, thread_count=256)
         if tidx == 256:
             for sl in cutlass.range_constexpr(NUM_SLABS // 2, NUM_SLABS):
                 cute.copy(tma_atom_t, tS_list[sl], tG_list[sl])
             cute.arch.cp_async_bulk_commit_group()
     if warp_idx == 0:
-        cute.arch.barrier(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
+        prims.barrier_cta_sync(BAR_TMEM_FREE, thread_count=NUM_THREADS)
         tcgen05_fence_after_thread_sync()
         cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
     # ---- gated RMSNorm epilogue (v2) with kda_decode_mtp_kernel's QUANTIZE_OUTPUT epilogue:

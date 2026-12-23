@@ -20,6 +20,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 from .softmax import (
     _load_m64_n128_score as _load_pair_score,
     _online_update_one_half as _online_update_pair,
@@ -450,19 +452,19 @@ def _sol_attn_sm100_bf16_kernel(
     )
 
     tmem_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=THREADS)
-    score_loaded_barrier = pipeline.NamedBarrier(
+    score_loaded_barrier = SubsetNamedBarrier(
         barrier_id=2, num_threads=4 * 32
     )
-    final_stats_ready_barrier = pipeline.NamedBarrier(
+    final_stats_ready_barrier = SubsetNamedBarrier(
         barrier_id=3, num_threads=4 * 32
     )
-    pack_score_loaded_barrier = pipeline.NamedBarrier(
+    pack_score_loaded_barrier = SubsetNamedBarrier(
         barrier_id=4, num_threads=4 * 32
     )
-    route_packet_ready_barrier = pipeline.NamedBarrier(
+    route_packet_ready_barrier = SubsetNamedBarrier(
         barrier_id=5, num_threads=5 * 32
     )
-    exact_pair_p_ready_barrier = pipeline.NamedBarrier(
+    exact_pair_p_ready_barrier = SubsetNamedBarrier(
         barrier_id=6, num_threads=5 * 32
     )
     tmem = utils.TmemAllocator(
@@ -1447,6 +1449,11 @@ def _sol_attn_sm100_bf16_kernel(
     if warp_idx == Int32(0):
         q_pipe.consumer_release(q_consumer)
         q_consumer.advance()
+    if warp_idx == Int32(5):
+        # Wait for the last asynchronous MMA releases before the CTA exits.
+        q_pipe.sync_object_empty.wait(q_producer.index, q_producer.phase)
+        pack_k_pipe.producer_tail(pack_k_producer)
+        pack_v_pipe.producer_tail(pack_v_producer)
 
     if is_owner:
         lane = owner_tidx % Int32(32)

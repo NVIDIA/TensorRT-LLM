@@ -36,6 +36,7 @@ from typing import NamedTuple
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int16, Int32, Int64, Uint16, Uint32
+from cutlass.experimental import primitives as prims
 from cutlass.utils import SmemAllocator
 
 from ...common.dsl import MMALayout, ldmatrix, nanosleep
@@ -1442,7 +1443,7 @@ def next_tile(word, ctr, tid_h, half):
             sptr(Uint32, word),
             cute.arch.atomic_add(gptr(Uint32, ctr), Uint32(1), sem="relaxed", scope="gpu"),
         )
-    cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
+    prims.barrier_cta_sync(1 + half, thread_count=256)
     return Int32(cute.arch.load(sptr(Uint32, word), Uint32))
 
 
@@ -1657,7 +1658,7 @@ def vpass_tiles(vr, done_p, ntiles, tid, sb, lens_p, encode):
         if tile_live(tl, SK, H, T, lens_p):
             stage_rows(vr, vin, tid_h, tl, lens_p)
     cute.arch.cp_async_commit_group()
-    cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
+    prims.barrier_cta_sync(1 + half, thread_count=256)
     nix = next_tile(word, ctr, tid_h, half)
     while tix < ntiles:
         tile = ntiles - 1 - tix
@@ -1667,7 +1668,7 @@ def vpass_tiles(vr, done_p, ntiles, tid, sb, lens_p, encode):
         nk = valid_len(lens_p, bh // H, SK)
         cnt = key_count(k0, nk)
         cute.arch.cp_async_wait_group(0)
-        cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
+        prims.barrier_cta_sync(1 + half, thread_count=256)
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         wv = cute.make_rmem_tensor((32,), Uint32)
         sv = cute.make_rmem_tensor((4,), Float32)
@@ -1688,7 +1689,7 @@ def vpass_tiles(vr, done_p, ntiles, tid, sb, lens_p, encode):
                     sums[2 * e + 1] = sums[2 * e + 1] + bf16_f32(w[e], 1)
             for e in cutlass.range_constexpr(4):
                 sv[e] = sums[e]
-        cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
+        prims.barrier_cta_sync(1 + half, thread_count=256)
         if nix < ntiles:
             tl = ntiles - 1 - nix
             if tile_live(tl, SK, H, T, lens_p):

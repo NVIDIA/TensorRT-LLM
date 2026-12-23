@@ -55,6 +55,7 @@ from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 try:
     from cutlass.utils import SmemAllocator
@@ -973,7 +974,7 @@ class GqaSplitKvDecodeAttnKernel:
             else:
                 p = Int64(_ld_global_s32(pos_ptr.toint() + idx * 4))
             sPos[st // QL, st % QL] = p
-        cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+        prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
         NE: cutlass.Constexpr = (QL * 64 + 127) // 128
         for e in cutlass.range_constexpr(NE):
             idx = st + 128 * e
@@ -990,7 +991,7 @@ class GqaSplitKvDecodeAttnKernel:
                             sp = p
                     v = _ld_global_f32(cs_ptr.toint() + (sp * 64 + c) * 4)
                     sCS[t, c] = _selp_f32(valid, v, Float32(float("nan")))
-        cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+        prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
 
     @cute.jit
     def _fold_row_fp8(
@@ -1281,11 +1282,11 @@ class GqaSplitKvDecodeAttnKernel:
         p_full,
         empty_v,
         p_empty,
-        o_done,
     ):
-        """O^T += V^T(tile j) . P^T(tile j); releases the V stage and the P buffer, signals o_done. Returns mma_pv:
-        its ACCUMULATE field is updated here, and the caller must rebind it so that the DSL carries the new value out of
-        the enclosing dynamic regions."""
+        """Accumulate tile j of V^T P^T into O^T. Release the V stage and P buffer.
+
+        Return mma_pv so the caller can carry its updated ACCUMULATE field across dynamic regions.
+        """
         S: cutlass.Constexpr = self.stages
         sj = j % S
         pb = j % 2
@@ -1304,7 +1305,6 @@ class GqaSplitKvDecodeAttnKernel:
         with cute.arch.elect_one():
             tcgen05.commit(empty_v + sj)
             tcgen05.commit(p_empty + pb)
-            tcgen05.commit(o_done)
         return mma_pv
 
     @cute.jit
@@ -1341,7 +1341,7 @@ class GqaSplitKvDecodeAttnKernel:
         NQ: cutlass.Constexpr = self.nq
         QL: cutlass.Constexpr = self.q_len
         G: cutlass.Constexpr = self.group
-        s_full, s_empty, p_full, p_empty, o_done = bars_sm
+        s_full, s_empty, p_full, p_empty = bars_sm
         p_slot = st // PAGE
         p_off = st % PAGE
         sb = i % 2
@@ -1376,7 +1376,7 @@ class GqaSplitKvDecodeAttnKernel:
                 mx = cute.arch.warp_redux_sync(x[k], kind="fmax")
                 if lane == k:
                     sRed[sw, k] = mx
-            cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             for k in cutlass.range_constexpr(NQ):
                 mt = cute.arch.fmax(
                     cute.arch.fmax(sRed[0, k], sRed[1, k]), cute.arch.fmax(sRed[2, k], sRed[3, k])
@@ -1392,8 +1392,9 @@ class GqaSplitKvDecodeAttnKernel:
                 l_acc[k] = l_acc[k] * a
                 m_ref[k] = mn
             if i > 0:
-                # O holds GEMM2 of tiles < i once GEMM2(i - 1) completed; GEMM2(i) waits for P(i).
-                cute.arch.mbarrier_wait(o_done, (i - 1) & 1)
+                # The previous P slot becomes free when its MMA finishes updating O.
+                prev = i - 1
+                cute.arch.mbarrier_wait(p_empty + (prev % 2), (prev // 2) & 1)
                 for dm in cutlass.range_constexpr(2):
                     o_reg = cute.make_rmem_tensor_like(tSc, Float32)
                     cute.copy(t2r_o, thr_o.partition_S(tOtO[(None, None), dm, 0]), o_reg)
@@ -1527,11 +1528,11 @@ class GqaSplitKvDecodeAttnKernel:
         col = (row % G) * HEAD_DIM + ov % HEAD_DIM
 
         smem = SmemAllocator()
-        bars = smem.allocate_array(Int64, 4 * S + 14)
+        bars = smem.allocate_array(Int64, 4 * S + 13)
         kv_app = (
-            bars + 4 * S + 12
+            bars + 4 * S + 11
         )  # fold: the new tokens' K / V of this CTA's tiles are in the cache (64 arrivals)
-        cs_ready = bars + 4 * S + 13  # fold: sPos / sCS written by the softmax warps (128 arrivals)
+        cs_ready = bars + 4 * S + 12  # fold: sPos / sCS written by the softmax warps (128 arrivals)
         full_k = bars
         empty_k = bars + S
         full_v = bars + 2 * S
@@ -1541,9 +1542,8 @@ class GqaSplitKvDecodeAttnKernel:
         s_empty = bars + 4 * S + 3  # [2]
         p_full = bars + 4 * S + 5  # [2]
         p_empty = bars + 4 * S + 7  # [2]
-        o_done = bars + 4 * S + 9
-        o_full = bars + 4 * S + 10
-        comb_bar = bars + 4 * S + 11
+        o_full = bars + 4 * S + 9
+        comb_bar = bars + 4 * S + 10
         tmem_holder = smem.allocate_array(Int32, 4)
         sTab = smem.allocate_tensor(Int32, cute.make_layout((2, TAB_MAX), stride=(TAB_MAX, 1)), 16)
         sRed = smem.allocate_tensor(
@@ -1592,7 +1592,6 @@ class GqaSplitKvDecodeAttnKernel:
                 cute.arch.mbarrier_init(s_empty + i, 128)
                 cute.arch.mbarrier_init(p_full + i, 128)
                 cute.arch.mbarrier_init(p_empty + i, 1)
-            cute.arch.mbarrier_init(o_done, 1)
             cute.arch.mbarrier_init(o_full, 1)
             cute.arch.mbarrier_init(comb_bar, 1)
         cute.arch.mbarrier_init_fence()
@@ -1681,7 +1680,7 @@ class GqaSplitKvDecodeAttnKernel:
                         tcgen05.commit(empty_k + s)
                 if i >= 1:
                     mma_pv = self._gemm2(
-                        i - 1, mma_pv, tOtO, tCrV, tCrP, full_v, p_full, empty_v, p_empty, o_done
+                        i - 1, mma_pv, tOtO, tCrV, tCrP, full_v, p_full, empty_v, p_empty
                     )
             with cute.arch.elect_one():
                 tcgen05.commit(o_full)
@@ -1748,7 +1747,7 @@ class GqaSplitKvDecodeAttnKernel:
                 m_ref[k] = -Float32.inf
                 l_acc[k] = Float32(0.0)
             sP_base = sP.iterator.toint()
-            bars_sm = (s_full, s_empty, p_full, p_empty, o_done)
+            bars_sm = (s_full, s_empty, p_full, p_empty)
             n_t = k_hi - k_lo
             for i in cutlass.range(n_t):
                 self._softmax_tile(
@@ -1794,9 +1793,11 @@ class GqaSplitKvDecodeAttnKernel:
                         keep = hi_v if upper else lo_v
                         l_acc[k] = keep + cute.arch.shuffle_sync_bfly(send, offset=off)
                     cnt_live = half
+            # The last tile has no next max reduction to protect its peer reads.
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             if lane < NQ:
                 sRed[sw, lane] = l_acc[0]
-            cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             # Partial -> workspace: O^T (thread st owns d = st and 128 + st), then (m, l) per row
             o0 = cute.make_rmem_tensor_like(tSc, Float32)
             o1 = cute.make_rmem_tensor_like(tSc, Float32)
@@ -1814,7 +1815,7 @@ class GqaSplitKvDecodeAttnKernel:
             for k in cutlass.range_constexpr(R):
                 _st_shared_f32(stage_o + (k * HEAD_DIM + st) * 4, o0[k])
                 _st_shared_f32(stage_o + (k * HEAD_DIM + 128 + st) * 4, o1[k])
-            cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             for it in cutlass.range_constexpr((R * 64 + 127) // 128):
                 idx = (
                     st + it * 128
