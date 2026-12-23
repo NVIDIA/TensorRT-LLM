@@ -187,12 +187,17 @@ def run_attention(
         # the kernels write log2 units in [B, SQ, H] order
         lse = lse.transpose(1, 2) * math.log(2.0)
         if operands.k_mean is not None:
-            # the scores of the centered K lack q k_mean^T / sqrt(D); a row without keys keeps -inf, also with
-            # a NaN in its padded Q
-            shift = torch.einsum("bshd,bhd->bhs", q.float(), operands.k_mean) / math.sqrt(
-                q.shape[3]
-            )
-            lse = torch.where(lse == -math.inf, lse, lse + shift)
+            # The scores of the centered K lack q k_mean^T / sqrt(D). Split k_mean / sqrt(D) into
+            # BF16 hi/lo parts and accumulate in FP32 via bmm to avoid an FP32 copy of Q.
+            scaled = operands.k_mean / math.sqrt(q.shape[3])
+            hi = scaled.bfloat16()
+            lo = (scaled - hi.float()).bfloat16()
+            k_pair = torch.stack((hi, lo), dim=-1)
+            empty = lse == -math.inf
+            for b in range(q.shape[0]):
+                shift = torch.bmm(q[b].transpose(0, 1), k_pair[b], out_dtype=torch.float32)
+                lse[b].add_(shift.sum(dim=-1))
+            lse.masked_fill_(empty, -math.inf)
         return out, lse
 
 
