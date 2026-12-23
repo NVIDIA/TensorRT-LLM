@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
+    from .kv_cache.kv_cache_manager_v2 import ConnectorAdmissionOffer
 
 
 @dataclass(slots=True)
@@ -416,6 +417,20 @@ class PyResult:
         self._additional_generation_output_lengths: dict[str, int] | None = None
         self._encoder_output: Optional[torch.Tensor] = None
         self.diff = PyResult.Diff()
+
+    def can_pack_stream_update(self) -> bool:
+        """Keep tensors, exported handles and log probabilities on the normal delivery path."""
+        return (self._streaming and self._context_logits is None
+                and self._generation_logits is None and self._log_probs is None
+                and self._first_gen_log_probs is None
+                and self.context_prompt_logprob_rows is None
+                and self.context_prompt_last_logprobs is None
+                and self._mm_embeddings is None
+                and self._mrope_position_ids is None
+                and self._mrope_position_deltas is None
+                and self._additional_context_outputs is None
+                and self._additional_generation_outputs is None
+                and self._encoder_output is None)
 
     def snapshot(self, *, beam_width: int) -> "PyResult":
         """Freeze output containers while sharing append-only tensor storage.
@@ -882,6 +897,9 @@ def release_undelivered_response(response: Any) -> None:
 
     Handles both native responses and responses decoded from the ZMQ wire.
     """
+    has_error = getattr(response, "has_error", None)
+    if callable(has_error) and has_error():
+        return
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)
@@ -1290,6 +1308,13 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Survives allocation resets so a failed external read cannot keep
         # restarting the request while the store still advertises its keys.
         self.py_connector_load_failed: bool = False
+
+        # The connector's answer for this allocation when the scheduler asked
+        # at admission (kv_connector_config.admission_query), so
+        # prepare_resources uses it instead of asking again. Cleared when read
+        # and when the allocation is released.
+        self.py_connector_admission_offer: Optional[
+            "ConnectorAdmissionOffer"] = None
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained

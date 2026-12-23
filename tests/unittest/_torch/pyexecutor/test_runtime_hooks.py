@@ -788,25 +788,17 @@ def test_executor_loop_cleanup_calls_at_shutdown_after_a_completed_loop(complete
     assert events.calls == (["at_shutdown"] if completed else [])
 
 
-@pytest.mark.parametrize("events", ["none", "without", "with"])
-def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
-    monkeypatch: pytest.MonkeyPatch, events: str
-) -> None:
+def _overlap_executor(monkeypatch, log, declared, policy):
     from tensorrt_llm._torch.pyexecutor import py_executor
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
-    log = []
-    callbacks = types.SimpleNamespace(
-        before_overlap_loop=lambda: log.append("before_overlap_loop"),
-        on_iteration=lambda iteration: log.append(f"on_iteration {iteration}"),
-    )
-    declared = {"none": None, "without": _Events(), "with": callbacks}[events]
 
     monkeypatch.setattr(torch.cuda, "set_device", Mock())
     monkeypatch.setattr(py_executor, "CUASSERT", Mock())
     monkeypatch.setattr(py_executor.cudart, "cudaSetDevice", Mock())
     executor = Mock(
         spec=PyExecutor,
+        _multistep=policy,
+        dist=Mock(),
         device_id=0,
         iter_counter=7,
         is_benchmark_disagg=False,
@@ -832,13 +824,88 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
     executor.disagg.handle_errors_synced.return_value = False
     executor._check_benchmark_disagg_gate.return_value = (True, False)
     executor._can_queue.return_value = (False, False)
-    batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[])
+    batch = types.SimpleNamespace(paused_requests=[], encoder_requests=[], context_requests=[])
+    if policy is not None:
+        executor.dist.tp_allgather_int64.side_effect = lambda row, **_: torch.tensor([row])
 
     def schedule(**_: object) -> tuple[types.SimpleNamespace, None]:
         log.append(f"schedule {executor.iter_counter}")
         return batch, None
 
     executor._prepare_and_schedule_batch.side_effect = schedule
+    return executor
+
+
+def test_overlap_commits_each_group_sample_and_forwards_the_last_device_state(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    request = Mock(py_batch_idx=0)
+    samples = [
+        Mock(
+            requests=[request],
+            runtime_draft_len=5,
+            nonfinite_requests=[],
+            host=Mock(new_tokens_lens=[1]),
+            device=object(),
+        )
+        for _ in range(8)
+    ]
+    policy = Mock(spec=MultistepDecode)
+    policy.admit.side_effect = [(True, 42), (True, 0)]
+    launch = Mock(return_value=samples[1:])
+    monkeypatch.setattr(MultistepDecode, "launch", launch)
+    executor = _overlap_executor(monkeypatch, [], None, policy)
+    batch = Mock(
+        paused_requests=[], encoder_requests=[], context_requests=[], generation_requests=[request]
+    )
+    executor._prepare_and_schedule_batch.side_effect = None
+    executor._prepare_and_schedule_batch.return_value = (batch, None)
+    executor._can_queue.return_value = (True, True)
+    executor._kv_connector_start_batch.return_value = (True, True)
+    executor._step_scope.return_value = contextlib.nullcontext()
+    executor._sample_async.side_effect = [samples[0], Mock()]
+    executor._commit_overlap_samples = types.MethodType(
+        PyExecutor._commit_overlap_samples, executor
+    )
+    executor.perf_manager = Mock(enabled=False)
+    executor.perf_manager.create_timing_events.return_value = (None, None, None)
+    executor.perf_manager.record_perf_events.side_effect = lambda *_: contextlib.nullcontext()
+    executor._intake_window = Mock()
+    executor.kv_cache_transceiver = executor.guided_decoder = executor.speculation_gate = None
+    executor.sampler = Mock()
+    executor.kv_cache_manager = Mock()
+    executor.resource_manager = Mock()
+    executor.is_shutdown = False
+
+    with pytest.raises(StopIteration):
+        PyExecutor._executor_loop_overlap(executor)
+
+    launch.assert_called_once()
+    assert executor._forward_step.call_args.args[1] is samples[-1].device
+    assert [call.args[0] for call in executor._update_requests.call_args_list] == samples
+
+
+@pytest.mark.parametrize("events", ["none", "without", "with", "multistep"])
+def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
+    monkeypatch: pytest.MonkeyPatch, events: str
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    log = []
+    callbacks = types.SimpleNamespace(
+        before_overlap_loop=lambda: log.append("before_overlap_loop"),
+        on_iteration=lambda iteration: log.append(f"on_iteration {iteration}"),
+    )
+    declared = {"none": None, "without": _Events(), "with": callbacks, "multistep": None}[events]
+    policy = None
+    if events == "multistep":
+        from tensorrt_llm._torch.pyexecutor.multistep_decode import MultistepDecode
+
+        policy = MultistepDecode()
+        policy.retry_pending = True
+
+    executor = _overlap_executor(monkeypatch, log, declared, policy)
     with pytest.raises(StopIteration):
         PyExecutor._executor_loop_overlap(executor)
 
@@ -850,6 +917,9 @@ def test_the_overlap_loop_calls_the_events_optional_per_iteration_call(
         expected.append(f"schedule {iteration}")
     assert log == expected
     assert executor.iter_counter == 9
+    if policy is not None:
+        assert executor.dist.tp_allgather_int64.call_count == 2
+        assert policy.retry_pending
 
 
 # -- a model's own step-input pack --------------------------------------------------------------
@@ -1147,9 +1217,10 @@ def test_releasing_the_graphs_calls_the_release_hook_after_clearing_them():
         breakable_cuda_graph_runner=types.SimpleNamespace(
             clear=lambda **kwargs: events.append("prefill")
         ),
+        _release_metadata_graph_arenas=lambda: events.append("arenas"),
     )
     DecoderCudaGraphs.release(graphs)
-    assert events == ["decode", "prefill", ("hook", model)]
+    assert events == ["decode", "prefill", ("hook", model), "arenas"]
 
 
 @pytest.mark.parametrize(

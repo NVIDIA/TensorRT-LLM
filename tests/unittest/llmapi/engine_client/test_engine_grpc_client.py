@@ -265,11 +265,23 @@ def test_package_lazy_exports_and_error_mappings() -> None:
     assert client_err.http_status == HTTPStatus.BAD_REQUEST
     assert client_err.category == PublicErrorCategory.CLIENT_FAULT
     assert client_err.field == "sampling.temperature"
+    assert client_err.accepted is True
     assert client_err.engine_message == error_code_to_public_message(
         pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     )
     assert "127.0.0.1" not in str(client_err)
     assert "/run/private/engine.sock" not in str(client_err)
+
+    unaccepted_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+            message="prompt too long",
+        ),
+        target="127.0.0.1:9999",
+        accepted=False,
+    )
+    assert unaccepted_err.accepted is False
+    assert unaccepted_err.code == int(pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG)
 
     internal_err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
@@ -1966,16 +1978,25 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert captured_proxy_kwargs["verify_tokenizer_files"] is False
     assert captured_proxy_kwargs["want_iteration_stats"] is False
 
-    # enable_iter_perf_stats on the LLM args opens the session with iteration stats.
-    captured_proxy_kwargs.clear()
-    GenerationExecutor.create(
-        hf_model_dir=tmp_path,
-        model_world_size=8,
-        tokenizer=None,
-        llm_args=SimpleNamespace(tokenizer=None, enable_iter_perf_stats=True),
-        tokenizer_dir=tok_dir,
-    )
-    assert captured_proxy_kwargs["want_iteration_stats"] is True
+    # enable_iter_perf_stats on the LLM args opens the session with iteration stats,
+    # and TRTLLM_DISAGG_ROLE uses normalize_disagg_role (ctx0/gen0/coordinator).
+    for raw_env_role, expected_role in (
+        ("ctx0", "context"),
+        ("gen0", "generation"),
+        ("coordinator", None),
+    ):
+        captured_proxy_kwargs.clear()
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_env_role)
+        GenerationExecutor.create(
+            hf_model_dir=tmp_path,
+            model_world_size=8,
+            tokenizer=None,
+            llm_args=SimpleNamespace(tokenizer=None, enable_iter_perf_stats=True),
+            tokenizer_dir=tok_dir,
+        )
+        assert captured_proxy_kwargs["want_iteration_stats"] is True
+        assert captured_proxy_kwargs["server_role"] == expected_role
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
 
     # A malformed endpoint fails before any tokenizer download is attempted.
     download.assert_called_once()
@@ -2969,6 +2990,49 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     with pytest.raises(RequestError, match="Failed to decode engine response"):
         res_sink.result(timeout=5.0)
 
+    # Phased sink error releases accepted context handoff and preserves phase-aware RetryScope.
+    sink_released: list[tuple[str, int]] = []
+    proxy_sink_ctx = _make_stub_proxy(endpoint="127.0.0.1:50051")
+    proxy_sink_ctx._on_release_handoff = lambda inst, rid: sink_released.append((inst, rid))
+    res_sink_ctx = _register(proxy_sink_ctx, 2, 22)
+
+    async def _run_phased_sink_error() -> None:
+        ch = grpc.aio.insecure_channel("127.0.0.1:50051")
+        try:
+            sc = SessionClient(
+                ch,
+                frame_sink=lambda _f, _r: (_ for _ in ()).throw(RuntimeError("ctx sink boom")),
+                on_sink_error=proxy_sink_ctx._on_session_sink_error,
+            )
+            stream = RequestStream(sc, 22, pb.common_pb2.PHASE_CONTEXT_ONLY)
+            stream.sent = True
+            stream.accepted = True
+            proxy_sink_ctx._handoff_tracker().register(
+                2, pb.common_pb2.PHASE_CONTEXT_ONLY, ("ctx-sink", 9902), can_release_gen_key=False
+            )
+            proxy_sink_ctx._handoff_tracker().attach_stream(2, stream)
+            sc._inflight[22] = stream
+            sc._invoke_frame_sink(
+                1,
+                [
+                    wire_codec.FrameRow(
+                        handle=22,
+                        seq=0,
+                        tokens=[],
+                        finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_REQUEST_DONE,
+                    )
+                ],
+            )
+        finally:
+            await ch.close()
+
+    asyncio.run(_run_phased_sink_error())
+    assert sink_released == [("ctx-sink", 9902)]
+    with pytest.raises(EngineRequestError) as exc_sink_ctx:
+        res_sink_ctx.result(timeout=5.0)
+    assert exc_sink_ctx.value.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+
     # Generation guard blocks stale cancel / abort from pre-reconnect session handle.
     reconnected = _make_stub_proxy(endpoint="127.0.0.1:50051")
     cancelled: list[tuple[int, int]] = []
@@ -3262,6 +3326,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert "10.23.45.67" not in str(str_exc.value)
 
     from tensorrt_llm.executor.utils import ErrorResponse as _ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse
     from tensorrt_llm.llmapi.engine_client._error_policy import (
         PUBLIC_DECODE_ERROR_MESSAGE as _PUB_DECODE,
     )
@@ -3277,6 +3342,39 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert isinstance(typed_dec[0], _ErrorResponse)
     assert isinstance(typed_dec[0].error_msg, EngineRequestError)
     assert typed_dec[0].error_msg.engine_message == _PUB_DECODE
+    assert typed_dec[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_NONE
+
+    typed_dec_ctx = proxy_str._typed_row_errors(
+        [_ErrorResponse(13, "Failed to decode response payload", 13)],
+        [],
+        decode_error_client_ids={13},
+        client_phases={13: int(pb.common_pb2.PHASE_CONTEXT_ONLY)},
+    )
+    assert isinstance(typed_dec_ctx[0], _ErrorResponse)
+    assert isinstance(typed_dec_ctx[0].error_msg, EngineRequestError)
+    assert typed_dec_ctx[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+
+    typed_gen_row = proxy_str._typed_row_errors(
+        [_ErrorResponse(14, "kv transfer failed", 14)],
+        [
+            ZmqStepResponse(
+                client_id=14,
+                request_id=14,
+                result=None,
+                error_msg="kv transfer failed",
+                error_info={
+                    "code": int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED),
+                    "retry_scope": int(pb.common_pb2.RETRY_SCOPE_NONE),
+                    "message": "kv transfer failed",
+                },
+                frame_seq=1,
+            )
+        ],
+        client_phases={14: int(pb.common_pb2.PHASE_GENERATION_ONLY)},
+    )
+    assert isinstance(typed_gen_row[0], _ErrorResponse)
+    assert isinstance(typed_gen_row[0].error_msg, EngineRequestError)
+    assert typed_gen_row[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
 
     typed_untyped = proxy_str._typed_row_errors(
         [_ErrorResponse(12, "leak 10.23.45.67:50051", 12)],
@@ -3446,10 +3544,12 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
         pending.result(timeout=0)
 
 
-@pytest.mark.parametrize("held_lock", ["none", "results", "queue"])
+@pytest.mark.parametrize("held_lock", ["none", "results", "queue", "pool"])
 def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     """Shutdown sweeps inline when locks are free and defers when either lock is held."""
+    from tensorrt_llm.executor import PostprocWorkerConfig
     from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
 
     writers: list[threading.Thread] = []
 
@@ -3459,13 +3559,25 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
             super().put(item, block, timeout)
 
     proxy = _make_stub_proxy()
+    pool: FrontendPostprocPool | None = None
+    if held_lock == "pool":
+        pool = FrontendPostprocPool(
+            PostprocWorkerConfig(num_postprocess_workers=1),
+            tokenizer=None,
+        )
+        proxy._frontend_postproc_pool = pool
+        proxy._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 0.05
     pending = _register(proxy, 1, 101)
     queue = _RecordingQueue()
     pending.queue = queue
     lock = (
         None
         if held_lock == "none"
-        else (proxy._results_lock if held_lock == "results" else queue.mutex)
+        else (
+            proxy._results_lock
+            if held_lock == "results"
+            else (pool._lock if held_lock == "pool" and pool is not None else queue.mutex)
+        )
     )
 
     def _shutdown_maybe_holding_lock() -> None:
@@ -3479,10 +3591,14 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     caller.start()
     caller.join(timeout=2.0)
     assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
+    if pool is not None:
+        for shard in pool._shards:
+            shard.thread.join(timeout=2.0)
+            assert not shard.thread.is_alive()
     with pytest.raises(EngineDeadError):
         pending.result(timeout=2.0)
     (sweeper,) = writers
-    if lock is None:
+    if held_lock == "none":
         assert sweeper is caller
     else:
         sweeper.join(timeout=2.0)
@@ -3491,38 +3607,117 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     assert not proxy._results
 
 
-def test_grpc_proxy_shutdown_can_retry_after_thread_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A refused sweep must not turn a later shutdown into a no-op."""
-    from tensorrt_llm.executor.utils import EngineDeadError
+def test_grpc_proxy_shutdown_from_postproc_formatter_shard_thread() -> None:
+    """Calling proxy.shutdown() from inside a formatter must not deadlock or join current thread."""
+    from tensorrt_llm.bindings import executor as tllm
+    from tensorrt_llm.executor import GenerationRequest, PostprocWorkerConfig
+    from tensorrt_llm.executor.postproc_worker import PostprocArgs, PostprocParams
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse, ZmqStepResult
+    from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
+    from tensorrt_llm.sampling_params import SamplingParams
 
     proxy = _make_stub_proxy()
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1),
+        tokenizer=None,
+    )
+    proxy._frontend_postproc_pool = pool
+    proxy._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 0.2
+    shutdown_done = threading.Event()
+    shutdown_errors: list[BaseException] = []
+
+    def _formatter(record: object, _args: object) -> str:
+        del record, _args
+        try:
+            proxy.shutdown()
+        except BaseException as exc:  # noqa: BLE001
+            shutdown_errors.append(exc)
+        finally:
+            shutdown_done.set()
+        return "ok"
+
+    req = GenerationRequest(
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=2),
+        postproc_params=PostprocParams(
+            post_processor=_formatter,
+            postproc_args=PostprocArgs(),
+        ),
+    )
+    result = _register(proxy, 1, 101, req)
+    step = ZmqStepResult(
+        is_final=True,
+        is_request_done=True,
+        output_token_ids=[[2]],
+        finish_reasons=[tllm.FinishReason.END_ID],
+    )
+    pool.submit(
+        ZmqStepResponse(client_id=1, request_id=1, result=step),
+        result,
+        proxy._retire_postprocessed_result,
+    )
+    assert shutdown_done.wait(timeout=2.0), "shutdown() hung inside postproc shard thread"
+    assert not shutdown_errors
+    pool._shards[0].thread.join(timeout=2.0)
+    assert not pool._shards[0].thread.is_alive()
+    assert not proxy._results
+
+
+@pytest.mark.parametrize("fail_target", ["sweep", "pool"])
+def test_grpc_proxy_shutdown_can_retry_after_thread_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_target: str,
+) -> None:
+    """A refused sweep or pool close must not turn a later shutdown into a no-op."""
+    from tensorrt_llm.executor import PostprocWorkerConfig
+    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
+
+    proxy = _make_stub_proxy()
+    pool: FrontendPostprocPool | None = None
+    if fail_target == "pool":
+        pool = FrontendPostprocPool(
+            PostprocWorkerConfig(num_postprocess_workers=1),
+            tokenizer=None,
+        )
+        proxy._frontend_postproc_pool = pool
     pending = _register(proxy, 1, 101)
     real_start = threading.Thread.start
     errors: list[BaseException] = []
+    rejected_name = (
+        "grpc_proxy_postproc_shutdown" if fail_target == "pool" else "grpc_proxy_shutdown_sweep"
+    )
 
     def _reject_start(thread: threading.Thread) -> None:
-        if thread.name == "grpc_proxy_shutdown_sweep":
+        if thread.name == rejected_name:
             raise RuntimeError("cannot create thread")
         real_start(thread)
 
-    def _shutdown_holding_lock() -> None:
-        with proxy._results_lock:
-            try:
+    def _shutdown_maybe_holding_lock() -> None:
+        try:
+            if fail_target == "sweep":
+                with proxy._results_lock:
+                    proxy.shutdown()
+            else:
                 proxy.shutdown()
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
 
     with monkeypatch.context() as patch:
         patch.setattr(threading.Thread, "start", _reject_start)
-        caller = threading.Thread(target=_shutdown_holding_lock, daemon=True)
+        caller = threading.Thread(target=_shutdown_maybe_holding_lock, daemon=True)
         caller.start()
         caller.join(timeout=2.0)
     assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
     assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
     assert "cannot create thread" in str(errors[0])
+    if pool is not None:
+        assert proxy._frontend_postproc_pool is pool
+        assert proxy._results  # sweep did not run before pool retry
     proxy.shutdown()
+    if pool is not None:
+        pool._shards[0].thread.join(timeout=2.0)
+        assert not pool._shards[0].thread.is_alive()
     with pytest.raises(EngineDeadError):
         pending.result(timeout=0)
     assert not proxy._results

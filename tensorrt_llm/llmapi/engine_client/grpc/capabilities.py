@@ -5,19 +5,20 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import json
 import logging
 import math
 import os
-from collections.abc import Mapping, Sized
-from pathlib import Path
 from typing import Literal, NoReturn, cast
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.executor.zmq_wire.tokenizer_fingerprint import (
+    FINGERPRINT_FILES,
+    LocalTokenizerFingerprint,
+    compute_local_tokenizer_fingerprint,
+)
 
 from .errors import (
     EngineRequestError,
@@ -37,67 +38,13 @@ __all__ = [
     "compute_local_tokenizer_fingerprint",
     "describe_param_domain",
     "param_domain_accepts",
+    "validate_disagg_integrity",
     "validate_pd_peer_pair",
     "validate_reconnect_compatibility",
     "validate_server_role",
 ]
 
 logger = logging.getLogger(__name__)
-
-# Standard tokenizer files included in CAP-02 TokenizerFingerprint.
-FINGERPRINT_FILES: tuple[str, ...] = (
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "chat_template.jinja",
-    "chat_template.json",
-)
-
-
-def _token_ids(value: object) -> list[int]:
-    values = value if isinstance(value, (list, tuple)) else [value]
-    return [int(v) for v in values if isinstance(v, int) and not isinstance(v, bool)]
-
-
-def _file_sha256_hex(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _canonical_files_sha256(file_hashes: Mapping[str, str]) -> bytes:
-    """Canonical 32-byte SHA-256 over sorted (filename, sha256_hex) pairs."""
-    if not file_hashes:
-        return b""
-    h = hashlib.sha256()
-    for name in sorted(file_hashes):
-        h.update(name.encode("utf-8"))
-        h.update(b"\x00")
-        h.update(file_hashes[name].encode("ascii"))
-        h.update(b"\n")
-    return h.digest()
-
-
-@dataclasses.dataclass(frozen=True)
-class LocalTokenizerFingerprint:
-    """Local tokenizer fingerprint matching CAP-02 TokenizerFingerprint."""
-
-    vocab_size: int
-    eos_token_ids: tuple[int, ...]
-    bos_token_id: int | None
-    files_sha256: bytes
-    file_hashes: tuple[tuple[str, str], ...] = ()
-
-    def to_proto(self) -> ProtoMessage:
-        msg = pb.capabilities_pb2.TokenizerFingerprint(
-            vocab_size=self.vocab_size,
-            eos_token_ids=list(self.eos_token_ids),
-            files_sha256=self.files_sha256,
-        )
-        if self.bos_token_id is not None:
-            msg.bos_token_id = self.bos_token_id
-        return msg
 
 
 @dataclasses.dataclass(frozen=True)
@@ -108,66 +55,6 @@ class FingerprintMismatch:
 
     def __str__(self) -> str:
         return f"{self.item}: serve={self.local!r} engine={self.engine!r}"
-
-
-def compute_local_tokenizer_fingerprint(
-    tokenizer: object,
-    model_dir: str | os.PathLike[str] | None = None,
-    *,
-    tokenizer_dir: str | os.PathLike[str] | None = None,
-    generation_eos_token_ids: tuple[int, ...] = (),
-) -> LocalTokenizerFingerprint:
-    """Compute canonical CAP-02 tokenizer fingerprint from tokenizer, tokenizer_dir, and model_dir."""
-    hf_tokenizer = getattr(tokenizer, "tokenizer", None)
-    if hf_tokenizer is None:
-        hf_tokenizer = tokenizer
-    if isinstance(hf_tokenizer, Sized):
-        vocab_size = len(hf_tokenizer)
-    else:
-        vocab_size = getattr(hf_tokenizer, "vocab_size", None)
-        if vocab_size is None:
-            get_vocab = getattr(hf_tokenizer, "get_vocab", None)
-            vocab_size = (
-                len(get_vocab()) if callable(get_vocab) else getattr(hf_tokenizer, "n_vocab", 0)
-            )
-    eos_ids = set(_token_ids(getattr(hf_tokenizer, "eos_token_id", None)))
-    files: dict[str, str] = {}
-    tok_root = (
-        Path(tokenizer_dir)
-        if tokenizer_dir is not None
-        else (Path(model_dir) if model_dir is not None else None)
-    )
-    mdl_root = Path(model_dir) if model_dir is not None else tok_root
-    gen_cfg: Path | None = None
-    if tok_root is not None:
-        candidate = tok_root / "generation_config.json"
-        if candidate.is_file():
-            gen_cfg = candidate
-    if gen_cfg is None and mdl_root is not None and mdl_root != tok_root:
-        candidate = mdl_root / "generation_config.json"
-        if candidate.is_file():
-            gen_cfg = candidate
-    if gen_cfg is not None:
-        cfg = json.loads(gen_cfg.read_text(encoding="utf-8"))
-        if isinstance(cfg, dict):
-            eos_ids.update(_token_ids(cfg.get("eos_token_id")))
-    elif generation_eos_token_ids:
-        # The frontend may already have loaded the generation config before connecting.
-        eos_ids.update(_token_ids(generation_eos_token_ids))
-    if tok_root is not None:
-        for name in FINGERPRINT_FILES:
-            path = tok_root / name
-            if path.is_file():
-                files[name] = _file_sha256_hex(path)
-    bos_raw = getattr(hf_tokenizer, "bos_token_id", None)
-    bos = int(bos_raw) if isinstance(bos_raw, int) and not isinstance(bos_raw, bool) else None
-    return LocalTokenizerFingerprint(
-        vocab_size=int(vocab_size),
-        eos_token_ids=tuple(sorted(eos_ids)),
-        bos_token_id=bos,
-        files_sha256=_canonical_files_sha256(files),
-        file_hashes=tuple(sorted(files.items())),
-    )
 
 
 def compare_tokenizer_fingerprint(
@@ -472,6 +359,12 @@ class CapabilityCache:
         return bool(self._caps.sched.queue_age)
 
     @property
+    def supports_subagent_affinity(self) -> bool:
+        """Whether the scheduler accepts subagent affinity hints on the wire."""
+        caps = self._caps
+        return bool(caps.HasField("sched") and caps.sched.subagent_affinity)
+
+    @property
     def disagg(self) -> pb.capabilities_pb2.DisaggCapabilities:
         return self._caps.disagg
 
@@ -508,6 +401,49 @@ class CapabilityCache:
     @property
     def supports_disagg_queue_age(self) -> bool:
         return bool(self._caps.disagg.queue_age)
+
+    @property
+    def disagg_kv_transfer_timeout_ms(self) -> int | None:
+        """Return ``disagg.kv_transfer_timeout_ms`` (0 when proto3 unset) or ``None`` if non-disagg."""
+        if not self.supports_disagg:
+            return None
+        return int(self._caps.disagg.kv_transfer_timeout_ms)
+
+    def supports_disagg_request_type(self, request_type: str) -> bool:
+        """Return whether this engine supports a disaggregated ``request_type``."""
+        if request_type == "context_and_generation":
+            if not self.disagg_phases:
+                return True
+            return int(pb.common_pb2.PHASE_AGGREGATED) in self.disagg_phases
+        if not self.supports_disagg:
+            return False
+        if request_type == "context_only":
+            return int(pb.common_pb2.PHASE_CONTEXT_ONLY) in self.disagg_phases
+        if request_type == "generation_only":
+            return int(pb.common_pb2.PHASE_GENERATION_ONLY) in self.disagg_phases
+        return False
+
+    @property
+    def disagg_rendezvous_tickets(self) -> tuple[pb.disagg_pb2.RendezvousTicket, ...]:
+        if not self._caps.HasField("disagg"):
+            return ()
+        return tuple(self._caps.disagg.rendezvous)
+
+    @property
+    def kv_events_mode(self) -> int:
+        if not self._caps.HasField("kv") or not self._caps.kv.HasField("events"):
+            return int(pb.capabilities_pb2.KV_EVENTS_MODE_NONE)
+        return int(self._caps.kv.events.mode)
+
+    @property
+    def kv_events_buffer_max(self) -> int:
+        if not self._caps.HasField("kv") or not self._caps.kv.HasField("events"):
+            return 0
+        return int(self._caps.kv.events.buffer_max)
+
+    @property
+    def supports_kv_events(self) -> bool:
+        return self.kv_events_mode != int(pb.capabilities_pb2.KV_EVENTS_MODE_NONE)
 
     @property
     def guided_modes(self) -> frozenset[str]:
@@ -628,6 +564,8 @@ class CapabilityCache:
         Raises:
             EngineValidationError: Subclass of both ``EngineRequestError`` (``RequestError``)
                 and ``ValueError``, mapped to HTTP 400 across OpenAIServer and Dynamo.
+            EngineRequestError: Raised with ``ERROR_CODE_DISAGG_UNAVAILABLE`` (HTTP 503) when a
+                phased request targets an engine whose advertised ``transfer_backend`` is empty.
         """
         caps = self._caps
 
@@ -890,7 +828,11 @@ class CapabilityCache:
             _fail_validation("disagg.handoff", f"handoff > max_handoff_bytes={max_hb}", err_da)
         # Verify the outer SignedHandoff envelope against the explicit request style BEFORE
         # parsing untrusted handoff_bytes; omitted style is never treated as GENERATION_FIRST.
-        self._validate_handoff_envelope(handoff, style)
+        self._validate_mac_and_key_id(
+            handoff.mac,
+            handoff.key_id,
+            require_unsigned=(style == c.SCHEDULE_STYLE_GENERATION_FIRST),
+        )
         kv = pb.disagg_pb2.KvHandoff()
         try:
             kv.ParseFromString(handoff.handoff_bytes)
@@ -902,6 +844,7 @@ class CapabilityCache:
             _fail_validation(
                 "disagg.request_id",
                 "generation request_id must match handoff.disagg_request_id",
+                c.ERROR_CODE_HANDOFF_INVALID,
             )
         kv_style = int(kv.schedule_style)
         expected_style = (
@@ -935,16 +878,49 @@ class CapabilityCache:
                     "generation-first handoff contains non-subset fields",
                     c.ERROR_CODE_HANDOFF_INVALID,
                 )
-            self._validate_mac_and_key_id(kv.rendezvous_ticket.mac, kv.rendezvous_ticket.key_id)
+            ticket = kv.rendezvous_ticket
+            if not ticket.ctx_instance_id.strip() or kv.ctx_instance_id != ticket.ctx_instance_id:
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first ctx_instance_id conflicts with rendezvous_ticket",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            if (
+                not ticket.transfer_backend.strip()
+                or kv.transfer_backend != ticket.transfer_backend
+                or ticket.transfer_backend != self.disagg_transfer_backend
+            ):
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first transfer_backend conflicts with rendezvous_ticket or engine",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            if not ticket.endpoint.strip() or kv.ctx_endpoint != ticket.endpoint:
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first ctx_endpoint conflicts with rendezvous_ticket",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            if kv.HasField("ctx_dp_rank") != ticket.HasField("attention_dp_rank") or (
+                kv.HasField("ctx_dp_rank") and int(kv.ctx_dp_rank) != int(ticket.attention_dp_rank)
+            ):
+                _fail_validation(
+                    "disagg.handoff",
+                    "generation-first ctx_dp_rank conflicts with rendezvous_ticket",
+                    c.ERROR_CODE_HANDOFF_INVALID,
+                )
+            self._validate_mac_and_key_id(ticket.mac, ticket.key_id)
         return req_phase, kv_style
 
-    def _validate_mac_and_key_id(self, mac: bytes, key_id: str) -> None:
+    def _validate_mac_and_key_id(
+        self, mac: bytes, key_id: str, *, require_unsigned: bool = False
+    ) -> None:
         c, cap_pb = pb.common_pb2, pb.capabilities_pb2
         err_ho = c.ERROR_CODE_HANDOFF_INVALID
         scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
         if scheme not in _VALID_INTEGRITY_SCHEMES:
             _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
-        if scheme == cap_pb.INTEGRITY_SCHEME_NONE:
+        if require_unsigned or scheme == cap_pb.INTEGRITY_SCHEME_NONE:
             if mac or key_id:
                 _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
             return
@@ -954,18 +930,6 @@ class CapabilityCache:
             valid_keys = {str(k) for k in raw_keys if str(k).strip()}
             if key_id not in valid_keys:
                 _fail_validation("disagg.handoff", "handoff key_id is not accepted", err_ho)
-
-    def _validate_handoff_envelope(self, handoff: pb.disagg_pb2.SignedHandoff, style: int) -> None:
-        c = pb.common_pb2
-        err_ho = c.ERROR_CODE_HANDOFF_INVALID
-        scheme = int(self._caps.disagg.integrity.scheme) if self._caps.HasField("disagg") else 0
-        if scheme not in _VALID_INTEGRITY_SCHEMES:
-            _fail_validation("disagg.handoff", "unsupported handoff integrity scheme", err_ho)
-        if style == c.SCHEDULE_STYLE_GENERATION_FIRST:
-            if handoff.mac or handoff.key_id:
-                _fail_validation("disagg.handoff", "handoff mac and key_id must be empty", err_ho)
-            return
-        self._validate_mac_and_key_id(handoff.mac, handoff.key_id)
 
     def _validate_sampling(
         self, req: ProtoMessage, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
@@ -1250,6 +1214,18 @@ class CapabilityCache:
                     code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                     field="sched.subagent_affinity_id",
                 )
+            if req_phase != pb.common_pb2.PHASE_AGGREGATED:
+                if not sched.subagent_affinity_id.strip():
+                    _fail_validation(
+                        "sched.subagent_affinity_id",
+                        "sched.subagent_affinity_id must be non-empty",
+                    )
+                if not (sched.HasField("conversation_id") and sched.conversation_id.strip()):
+                    _fail_validation(
+                        "sched.conversation_id",
+                        "sched.subagent_affinity_id requires non-empty sched.conversation_id "
+                        "in disaggregated mode",
+                    )
         if sched.HasField("conversation_id"):
             if sc is None or not sc.conversation_id:
                 raise EngineValidationError(
@@ -1363,7 +1339,7 @@ def _check_shared_caps(
     b: pb.capabilities_pb2.Capabilities,
     *,
     strict_files_sha256: bool,
-    key_mode: Literal["signing", "overlap", "preserve_all"],
+    key_mode: Literal["signing", "overlap"],
     require_kv_layout: bool = False,
     check_digest_overlap: bool = True,
 ) -> list[str]:
@@ -1409,8 +1385,6 @@ def _check_shared_caps(
     elif a_sch == pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256 and not (a_int_err or b_int_err):
         if key_mode == "signing":
             keys_ok = ak[0] in bk
-        elif key_mode == "preserve_all":
-            keys_ok = set(ak) <= set(bk)
         else:
             keys_ok = bool(set(ak) & set(bk))
         if not keys_ok:
@@ -1449,14 +1423,19 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
     req_phase = _ROLE_TO_REQUIRED_PHASE.get(role_key)
     if req_phase is None:
         _fail_validation(None, f"Unsupported expected_role {expected_role!r}")
-    phases, tb, _, _, d = _disagg_view(_unwrap_caps(caps))
+    phases, tb, styles, _, d = _disagg_view(_unwrap_caps(caps))
     err: list[str] = []
     if req_phase not in phases:
         err.append(f"phases {sorted(phases)} mismatch role={role_key!r}")
-    if req_phase != pb.common_pb2.PHASE_AGGREGATED and not tb:
-        err.append(f"role={role_key!r} requires non-empty transfer_backend")
-    if req_phase != pb.common_pb2.PHASE_AGGREGATED and not (d and d.kv_layout.layout_fingerprint):
-        err.append(f"role={role_key!r} requires non-empty kv_layout.layout_fingerprint")
+    if req_phase != pb.common_pb2.PHASE_AGGREGATED:
+        if not tb:
+            err.append(f"role={role_key!r} requires non-empty transfer_backend")
+        if not (d and d.instance_id.strip()):
+            err.append(f"role={role_key!r} requires non-empty disagg.instance_id")
+        if not styles:
+            err.append(f"role={role_key!r} requires non-empty disagg.schedule_styles")
+        if not (d and d.kv_layout.layout_fingerprint):
+            err.append(f"role={role_key!r} requires non-empty kv_layout.layout_fingerprint")
     if req_phase == pb.common_pb2.PHASE_CONTEXT_ONLY and not (d and d.ctx_forces_single_token):
         err.append("role='context' requires ctx_forces_single_token=true")
     if (int_err := _parse_integrity(d)[2]) is not None:
@@ -1465,6 +1444,18 @@ def validate_server_role(caps: CapabilityCache | ProtoMessage, expected_role: st
         err.append(dig_err)
     if err:
         _fail_peer_startup(f"Server role mismatch (role={role_key!r})", err)
+
+
+def validate_disagg_integrity(caps: CapabilityCache | ProtoMessage) -> None:
+    """Raise ``EngineStartupError(fatal=True)`` on invalid disagg integrity or digest metadata."""
+    _, _, _, _, d = _disagg_view(_unwrap_caps(caps))
+    err: list[str] = []
+    if (int_err := _parse_integrity(d)[2]) is not None:
+        err.append(int_err)
+    if (dig_err := _parse_digest_versions(d)[1]) is not None:
+        err.append(dig_err)
+    if err:
+        _fail_peer_startup("Invalid disaggregated capabilities", err)
 
 
 def validate_reconnect_compatibility(
@@ -1479,15 +1470,25 @@ def validate_reconnect_compatibility(
         validate_server_role(new, expected_role)
     p_ph, p_tb, p_st, p_max, p_d = _disagg_view(prev)
     n_ph, n_tb, n_st, n_max, n_d = _disagg_view(new)
+    prev_supports_disagg = bool(p_tb and (p_ph & _DISAGG_PHASES))
+    new_supports_disagg = bool(n_tb and (n_ph & _DISAGG_PHASES))
+    if expected_role is None and not prev_supports_disagg:
+        agg_err: list[str] = []
+        if pb.common_pb2.PHASE_AGGREGATED not in n_ph:
+            agg_err.append("PHASE_AGGREGATED lost on reconnect")
+        if not bool(p_d and p_d.benchmark_gen_only) and bool(n_d and n_d.benchmark_gen_only):
+            agg_err.append("disagg.benchmark_gen_only enabled on reconnect")
+        if agg_err:
+            _fail_peer_startup("Incompatible capabilities after reconnect", agg_err)
+        if new_supports_disagg:
+            validate_disagg_integrity(new)
+        return
     is_phased = bool((p_ph | n_ph) - {pb.common_pb2.PHASE_AGGREGATED})
-    key_mode: Literal["overlap", "preserve_all"] = (
-        "preserve_all" if pb.common_pb2.PHASE_GENERATION_ONLY in p_ph else "overlap"
-    )
     err = _check_shared_caps(
         prev,
         new,
         strict_files_sha256=True,
-        key_mode=key_mode,
+        key_mode="overlap",
         require_kv_layout=is_phased,
     )
     if p_ph != n_ph:

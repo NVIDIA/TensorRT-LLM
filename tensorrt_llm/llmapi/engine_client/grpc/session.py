@@ -150,6 +150,8 @@ class SessionState:
     version_minor: int
     limits: ProtoMessage
     host_clock_ns: int
+    handshake_send_ns: int = 0
+    handshake_recv_ns: int = 0
     draining: bool = False
     engine_dead: bool = False
     closed: bool = False
@@ -172,7 +174,9 @@ class RequestStream:
         self._max_queued_rows = max(1, int(max_queued_rows))
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
         self._accepted_future: asyncio.Future[None] | None = None
+        self.sent = False
         self.accepted = False
+        self.rejection_code: int | None = None
         self.done = False
         self._exhausted = False
         self.cancelled_by_client = False
@@ -212,6 +216,7 @@ class RequestStream:
         if self.done:
             return
         self.done = True
+        self.rejection_code = int(exc.code)
         self._terminal_error = exc
         if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
@@ -512,10 +517,14 @@ class SessionClient:
             )
         )
         handshake_ok = False
+        handshake_send_ns = 0
+        handshake_recv_ns = 0
         try:
             try:
+                handshake_send_ns = time.monotonic_ns()
                 await asyncio.wait_for(call.write(open_msg), timeout=timeout)
                 first = await asyncio.wait_for(call.read(), timeout=timeout)
+                handshake_recv_ns = time.monotonic_ns()
             except asyncio.TimeoutError as exc:
                 logger.warning(
                     "SessionOpen handshake timed out after %.1fs for %s",
@@ -564,6 +573,8 @@ class SessionClient:
                 version_minor=int(acc.version.minor),
                 limits=acc.limits,
                 host_clock_ns=int(acc.host_clock_ns),
+                handshake_send_ns=handshake_send_ns,
+                handshake_recv_ns=handshake_recv_ns,
             )
             self._connected = True
             self._writer_task = asyncio.create_task(
@@ -1159,6 +1170,9 @@ class SessionClient:
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
+                    for batch_handle in batch_handles:
+                        if (batch_stream := self._inflight.get(batch_handle)) is not None:
+                            batch_stream.sent = True
                     self._pending_batches.append((batch_seq, batch_handles))
                     await self._call.write(final_msg)
                     wrote_any = True

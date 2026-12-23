@@ -112,7 +112,6 @@ def _validate_disagg_inflight_cancel_config(
 
 
 def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
-
     return WorldConfig(tensor_parallelism=mapping.tp_size,
                        pipeline_parallelism=mapping.pp_size,
                        context_parallelism=mapping.cp_size,
@@ -123,14 +122,14 @@ def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
 
 
 def validate_transfer_mapping(mapping: Mapping) -> None:
-    """Check the cache layout before either transceiver registers its pools.
+    """Check the cache layout before the C++ transceiver registers its pools.
 
     Args:
         mapping: Parallel layout of the local cache.
     """
     if mapping.cp_size == 1:
         return
-    # Both runtimes distribute blocks across CP ranks. Ulysses splits heads.
+    # The C++ transceiver interprets CP ranks as Helix page owners. Ulysses splits heads.
     if not mapping.has_cp_helix():
         raise ValueError(
             f"Unsupported context parallelism for KV transfer "
@@ -260,7 +259,6 @@ def create_kv_cache_transceiver(
                                     cache_transceiver_config)
 
     # Explicit legacy runtime: transceiver_runtime is None or "CPP".
-    validate_transfer_mapping(mapping)
     return BindKvCacheTransceiver(mapping, dist, kv_cache_manager,
                                   attention_type, cache_transceiver_config,
                                   mamba_cache_manager)
@@ -505,6 +503,10 @@ class KvCacheTransceiver(ABC):
         """Return True when no receive-side transfer remains in flight."""
         raise NotImplementedError
 
+    def has_pending_gen_receives(self) -> bool:
+        """Check for local generation work without running a collective."""
+        return not self.check_gen_transfer_complete()
+
     @abstractmethod
     def cancel_request(self, req: LlmRequest) -> bool:
         """Best-effort cancellation of ``req``'s in-flight transfers.
@@ -700,6 +702,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
             key="deprecated_cpp_cache_transceiver")
         _validate_disagg_inflight_cancel_config(cache_transceiver_config)
+        validate_transfer_mapping(mapping)
         world_config = mapping_to_world_config(mapping)
         # Filter out mamba/recurrent state layers (kv_heads == 0) so that
         # CacheState::ModelConfig::mNbKvHeadsPerLayer only contains attention

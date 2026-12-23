@@ -28,6 +28,8 @@ from tensorrt_llm._torch.disaggregation.native.rank_info import (
     NATIVE_TRANSFER_PROTOCOL_VERSION,
     RankInfo,
 )
+from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -322,6 +324,33 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
     ) == (expected, info.draft_kv_dtype, reshards)
 
 
+def test_ulysses_dkv_rank_matches_flattened_transfer_rank(monkeypatch) -> None:
+    monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
+    manager = SimpleNamespace(
+        mapping=Mapping(
+            world_size=4, rank=2, tp_size=2, cp_size=2, cp_config={"cp_type": CpType.ULYSSES}
+        ),
+        num_kv_heads_per_layer=[1],
+        pp_layers=[0],
+        tokens_per_block=64,
+        head_dim=128,
+        dtype=bindings.DataType.HALF,
+        kv_factor=1,
+        dkv=SimpleNamespace(size=np.int64(4), rank=2, tokens_per_block=64, life_cycles=(0,)),
+    )
+    info = RankInfo.from_bytes(RankInfo.from_kv_cache_manager("ctx", manager, 0).to_bytes())
+    assert (info.tp_size, info.tp_rank, info.cp_size, info.cp_rank, info.dkv_size) == (
+        4,
+        2,
+        1,
+        0,
+        4,
+    )
+    manager.dkv.rank = 1
+    with pytest.raises(ValueError, match="must match the transfer group"):
+        RankInfo.from_kv_cache_manager("ctx", manager, 0)
+
+
 def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
     ri = RankInfo(
         instance_name="gen_0",
@@ -342,11 +371,14 @@ def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
 
 
 def _mamba_rank_info(tp_size=1, tp_rank=0, cp_size=1, cp_rank=0, attention_dp=None):
-    # MambaPolicy reads tp_size / tp_rank / cp_size / cp_rank /
-    # attention.enable_attention_dp.
     attention = None if attention_dp is None else SimpleNamespace(enable_attention_dp=attention_dp)
     return SimpleNamespace(
-        tp_size=tp_size, tp_rank=tp_rank, cp_size=cp_size, cp_rank=cp_rank, attention=attention
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        attention=attention,
+        helix_adp_local_tp=False,
     )
 
 
@@ -364,8 +396,6 @@ class TestMambaHelixCP:
         # Helix + attention DP (K3 helix_a2a): the CP group shares every
         # request, so the state stays head-sharded across it; must match the
         # executor's pool sizing in config_utils.mamba_effective_tp_size.
-        from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
-
         ri = _mamba_rank_info(cp_size=16, cp_rank=5, attention_dp=True)
         assert MambaPolicy._mamba_tp(ri) == (16, 5)
         mapping = SimpleNamespace(
@@ -377,6 +407,45 @@ class TestMambaHelixCP:
             1,
             0,
         )
+
+    @pytest.mark.parametrize(
+        ("local_tp", "senders"),
+        [(False, [0, 1, 2, 3]), (True, [2])],
+    )
+    def test_mixed_helix_advertises_draft_and_recurrent_shards(
+        self, monkeypatch, local_tp, senders
+    ):
+        monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
+        mapping = Mapping(
+            world_size=8,
+            rank=6,
+            tp_size=2,
+            cp_size=4,
+            cp_config={"cp_type": CpType.HELIX},
+            enable_attention_dp=True,
+            helix_adp_local_tp=local_tp,
+        )
+        manager = SimpleNamespace(
+            mapping=mapping,
+            num_kv_heads_per_layer=[1],
+            pp_layers=[0],
+            tokens_per_block=32,
+            head_dim=128,
+            dtype=bindings.DataType.HALF,
+            kv_factor=1,
+        )
+        manager.get_disagg_head_tp = lambda: [4, 2]
+        data = RankInfo.from_kv_cache_manager("gen", manager, device_id=0).to_bytes()
+        payload = msgpack.unpackb(data, strict_map_key=False)
+        assert "dkv_size" not in payload
+        assert ("helix_adp_local_tp" in payload) is local_tp
+        peer = RankInfo.from_bytes(data)
+        assert peer.head_tp == (4, 2)
+        assert [
+            rank
+            for rank in range(4)
+            if MambaPolicy.is_paired(_mamba_rank_info(tp_size=4, tp_rank=rank), peer)
+        ] == senders
 
     def test_equal_width_pairs_only_matching_rank(self):
         # Regression lock for the fan-in collapse: with equal shard widths the

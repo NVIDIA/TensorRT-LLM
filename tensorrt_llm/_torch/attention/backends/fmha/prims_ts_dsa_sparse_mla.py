@@ -428,6 +428,16 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
         shared = metadata.fmha_plan_caches.setdefault(self.WORKSPACE_CACHE_KEY, {})
         workspace = shared.get("buffer")
         if workspace is None or workspace.numel() < required_bytes:
+            # Drop uncaptured cached plans before replacing the shared workspace
+            # so older profiles do not pin stale workspace allocations; CUDA graph
+            # metadata keeps its plans because captured graphs hold addresses in them.
+            if not getattr(metadata, "is_cuda_graph", False):
+                from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+                with release_guard():
+                    cache.clear()
+                    shared.pop("buffer", None)
+                    del workspace
             workspace = torch.empty((required_bytes,), device=device, dtype=torch.uint8)
             shared["buffer"] = workspace
         wrapper = mla_decode.BatchSparseMLADecodePagedTSWrapper(workspace_buffer=workspace)
@@ -473,7 +483,13 @@ class PrimsTSDsaSparseMlaFmha(Fmha):
                 device, heads, plan_kwargs, candidates, local_ranks=local_ranks
             )
             prims_ts_precompile.precompile_payloads(payloads, local_ranks=local_ranks)
-            for rows in variants:
+            # Plan the largest workspace first so the shared workspace allocates once.
+            ordered_variants = sorted(
+                variants,
+                key=lambda rows: _workspace_size(device, rows, heads, **plan_kwargs),
+                reverse=True,
+            )
+            for rows in ordered_variants:
                 self._get_plan(metadata=metadata, device=device, rows=rows, topk=topk)
         except (DSLBaseError, OSError, RuntimeError, ValueError) as error:
             if prims_ts_precompile.strict():

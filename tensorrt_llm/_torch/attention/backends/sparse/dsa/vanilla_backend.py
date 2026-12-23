@@ -34,7 +34,6 @@ Shapes and coordinates use this notation throughout:
 
 import math
 import os
-from dataclasses import replace
 from typing import Optional
 
 import torch
@@ -2228,11 +2227,8 @@ class DSAVanillaAttention(VanillaAttention):
         )
 
         local_topk, sparse_attn_indices = self._predict_topk(q, k, metadata, forward_args)
-        forward_args.sparse_runtime_params = replace(
-            forward_args.sparse_runtime_params,
-            sparse_attn_indices=sparse_attn_indices,
-            sparse_attn_offsets=None,
-        )
+        forward_args.sparse_runtime_params.sparse_attn_indices = sparse_attn_indices
+        forward_args.sparse_runtime_params.sparse_attn_offsets = None
         return self._forward_sparse(
             q,
             metadata,

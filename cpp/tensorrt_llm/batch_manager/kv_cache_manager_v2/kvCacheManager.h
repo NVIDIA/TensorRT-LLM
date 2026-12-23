@@ -377,7 +377,48 @@ public:
 
     // ---- Resize -----------------------------------------------------------
 
-    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false);
+    //! Resize \p level toward \p quota bytes.
+    //!
+    //! When \p bestEfforts is false, every living KvCache must be SUSPENDED because shrinking may
+    //! defragment and relocate pages. The requested \p quota is quantized to the level's
+    //! allocation granularity (rounded up for a single locality domain, or divided across domains
+    //! and rounded down per domain), so a successful call may apply a quota that differs from the
+    //! exact byte count requested; call getQuota(level) for the applied quota.
+    //!
+    //! When \p bestEfforts is true, ACTIVE KvCaches are allowed: no HELD or LOCKED page is ever
+    //! relocated. The requested \p quota is quantized downward to the level's allocation
+    //! granularity (per domain when localized); rounding down keeps the target at or below the
+    //! request and gives repeated unaligned calls the same target, but does not make the shrink
+    //! reach that target or make a repeat a no-op. Per locality domain, each call splits that
+    //! domain's equal share of the request by the domain's current pool-group ratio, with floors
+    //! (min-slot constraints and any optional hot-level \p minBatchConstraints) taken off the top.
+    //! Shrinking reclaims only tail free slots and DROPPABLE pages above the highest immovable
+    //! slot, discarding those tail DROPPABLE pages by slot position regardless of retention
+    //! priority, without offloading them to colder tiers, and erasing any retained disk copies for
+    //! destroyed pages. A group that cannot shrink to its share (a HELD or LOCKED tail slot, a
+    //! live host registration, or a committed chain that spans another level, pool group, or
+    //! locality domain or has descendants below the cut) keeps the excess for that call, and no
+    //! other group or domain takes it over; a repeated call re-splits by the new ratio and cuts
+    //! again (the other groups down to their floors, and the held group once it is free). Host-
+    //! backed pools shrink only at existing CUDA registration chunk boundaries.
+    //!
+    //! Expanding grows tail backing without relocating pages, stepping down on allocation failure
+    //! and zeroing newly exposed GPU slots before publishing them. A partial restore scales saved
+    //! pre-shrink targets proportionally to the requested budget, falling back to pool-group order
+    //! if an allocation failure stops the restore or a group stayed above its share due to a pinned
+    //! tail.
+    //!
+    //! \p minBatchConstraints applies only when \p bestEfforts is true on the GPU (hot) level; it
+    //! computes a per-pool-group slot floor identically to KVCacheManagerConfig::constraints (scaled
+    //! by 1 / maxUtilForResume) before splitting the shrink budget across pool groups.
+    //!
+    //! Do not invoke live shrink while pool memory is exported or registered for external transfers
+    //! (unmapping tail chunks invalidates registered addresses). Because tail reclamation depends on
+    //! rank-local slot layout, lockstep TP ranks must reconcile results externally. Returns true if
+    //! the level reached \p quota or made progress toward it (inspect getQuota(level) for the
+    //! resulting quota).
+    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false,
+        std::vector<BatchDesc> const& minBatchConstraints = {});
     size_t getQuota(CacheLevel level) const;
 
     // ---- Statistics -------------------------------------------------------

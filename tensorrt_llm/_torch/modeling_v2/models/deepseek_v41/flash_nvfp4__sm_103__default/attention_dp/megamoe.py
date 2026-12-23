@@ -39,6 +39,7 @@ from torch import nn
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.limits import megamoe_combine_format
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_megamoe_nvfp4 import (  # noqa: E501
     cute_dsl_megamoe_nvfp4,
 )
@@ -73,9 +74,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_workspa
 from tensorrt_llm.logger import logger
 
 BACKEND = "MEGAMOE_CUTEDSL"
-_COMBINE_FORMAT = (
-    "bf16"  # the kernel's combine wire format: the production one (the engine's default)
-)
 _SF_VEC = 16  # NVFP4 activation scale group
 _SM_VERSION = 103
 
@@ -142,9 +140,12 @@ def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
             "this target implements "
             f"the static placement and the warmup placement (warmup_placement), not the online balancer"
         )
-    combine = _COMBINE_FORMAT
+    combine = megamoe_combine_format(model_config, cfg)
     hidden, inter = cfg.hidden_size, cfg.moe_intermediate_size
     fused = bool(getattr(model_config, "megamoe_fuse_shared_expert", False))
+    if fused and combine != "bf16":
+        logger.warning("MegaMoE shared expert fusion requires BF16 combine. Running it separately.")
+        fused = False
     if fused:
         # The stock backend's own conditions (`fused_shared_expert_count`) plus what the packing needs; a shared
         # expert that cannot be fused is refused (routing declines it first, `limits._megamoe_refused`), not run apart.
