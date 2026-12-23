@@ -1793,10 +1793,49 @@ def test_deco_standalone_sample_rows_cpu(monkeypatch: pytest.MonkeyPatch) -> Non
         assert rows.device.type == "cpu" and rows.dtype == torch.int32
         assert torch.equal(rows, torch.zeros(shape, dtype=torch.int32))
 
+    # Validate kernel_tags resolutions and rejects on CPU without CUDA kernels.
+    cpu = torch.device("cpu")
+    tags4 = modality_tags((Modality.TEXT, 1), (Modality.VISUAL, 3), device=cpu)
+    tags6 = modality_tags((Modality.TEXT, 2), (Modality.VISUAL, 4), device=cpu)
+    assert kernel_tags(Modality.VISUAL, None, 4, 4, cpu, cross_attention=False) == (None, None)
+    assert kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 6, cpu, cross_attention=False) == (
+        None,
+        None,
+    )
+    assert kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 4, cpu, cross_attention=True) == (
+        None,
+        None,
+    )
+    # Equal-length non-cross-attention with scalar kv_token_tags preserves key-only masking.
+    q_t, kv_t = kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 4, cpu, cross_attention=False)
+    assert q_t is not None and kv_t is not None and q_t.shape == kv_t.shape == (4,)
+    assert kernel_tags(tags4, None, 4, 4, cpu, cross_attention=False) == (tags4, None)
+    q_t, kv_t = kernel_tags(Modality.VISUAL, tags6, 4, 6, cpu, cross_attention=True)
+    assert q_t is not None and q_t.tolist() == [0, 0, 0, 0] and kv_t is tags6
+    for args, cross, match in (
+        ((None, None, 4, 4), False, "requires token_tags"),
+        ((Modality.VISUAL, None, 4, 4), True, "requires kv_token_tags"),
+        ((Modality.NONE, None, 4, 4), False, "cannot be Modality.NONE"),
+        ((Modality.VISUAL, Modality.NONE, 4, 4), True, "cannot be Modality.NONE"),
+        ((tags4, None, 4, 6), False, "different lengths need kv_token_tags"),
+        ((tags4, None, 5, 5), False, "token_tags must hold 5 tags"),
+        ((Modality.VISUAL, tags6, 4, 5), True, "kv_token_tags must hold 5 tags"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            kernel_tags(*args, cpu, cross_attention=cross)
+    for bad_count in (-1, True, 1.5, "4"):
+        with pytest.raises(ValueError, match="nonnegative integer row count"):
+            modality_tags((Modality.VISUAL, bad_count), device=cpu)  # type: ignore[arg-type]
+
 
 def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
     """Standalone callers pass their own draw of rows to the preparation."""
     device = require_deco_kernels()
+    for index in range(torch.cuda.device_count()):
+        with torch.cuda.device(index):
+            cached = modality_tags((Modality.VISUAL, 5), device="cuda")
+        assert cached.device == torch.device("cuda", index)
+        assert cached is modality_tags((Modality.VISUAL, 5), device=cached.device)
     batch_size, seq_len, num_heads = 1, 4096, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
     num_rows = deco_attention.sample_count(seq_len)
@@ -3268,53 +3307,3 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
             <= 2
         )
         torch.testing.assert_close(c_act[b_i], c_exp, rtol=2e-4, atol=2e-4)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_modality_tags_cache_per_gpu() -> None:
-    for index in range(torch.cuda.device_count()):
-        with torch.cuda.device(index):
-            tags = modality_tags((Modality.VISUAL, 5), device="cuda")
-        assert tags.device == torch.device("cuda", index)
-        assert tags is modality_tags((Modality.VISUAL, 5), device=tags.device)
-
-
-@pytest.mark.cpu_only
-def test_kernel_tags_and_modality_tags_validation() -> None:
-    cpu = torch.device("cpu")
-    tags4 = modality_tags((Modality.TEXT, 1), (Modality.VISUAL, 3), device=cpu)
-    tags6 = modality_tags((Modality.TEXT, 2), (Modality.VISUAL, 4), device=cpu)
-
-    # Valid resolutions.
-    assert kernel_tags(Modality.VISUAL, None, 4, 4, cpu, cross_attention=False) == (None, None)
-    assert kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 6, cpu, cross_attention=False) == (
-        None,
-        None,
-    )
-    assert kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 4, cpu, cross_attention=True) == (
-        None,
-        None,
-    )
-    # Equal-length non-cross-attention with scalar kv_token_tags preserves key-only masking.
-    q_t, kv_t = kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 4, cpu, cross_attention=False)
-    assert q_t is not None and kv_t is not None and q_t.shape == kv_t.shape == (4,)
-    assert kernel_tags(tags4, None, 4, 4, cpu, cross_attention=False) == (tags4, None)
-    q_t, kv_t = kernel_tags(Modality.VISUAL, tags6, 4, 6, cpu, cross_attention=True)
-    assert q_t is not None and q_t.tolist() == [0, 0, 0, 0] and kv_t is tags6
-
-    # Reject invalid tags and run counts.
-    for args, cross, match in (
-        ((None, None, 4, 4), False, "requires token_tags"),
-        ((Modality.VISUAL, None, 4, 4), True, "requires kv_token_tags"),
-        ((Modality.NONE, None, 4, 4), False, "cannot be Modality.NONE"),
-        ((Modality.VISUAL, Modality.NONE, 4, 4), True, "cannot be Modality.NONE"),
-        ((tags4, None, 4, 6), False, "different lengths need kv_token_tags"),
-        ((tags4, None, 5, 5), False, "token_tags must hold 5 tags"),
-        ((Modality.VISUAL, tags6, 4, 5), True, "kv_token_tags must hold 5 tags"),
-    ):
-        with pytest.raises(ValueError, match=match):
-            kernel_tags(*args, cpu, cross_attention=cross)
-
-    for bad_count in (-1, True, 1.5, "4"):
-        with pytest.raises(ValueError, match="nonnegative integer row count"):
-            modality_tags((Modality.VISUAL, bad_count), device=cpu)  # type: ignore[arg-type]
