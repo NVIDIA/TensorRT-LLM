@@ -169,6 +169,7 @@ from .ugpu_weights import (
 
 if TYPE_CHECKING:
     from ....custom_ops.router_logit_partials import RouterLogitPartials
+    from ..per_layer_dynamic_eplb.layer import PerLayerDynamicMoeLayerLoadBalancer
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route, dsv4_route_nvfp4_quant
@@ -922,7 +923,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         layer_load_balancer = self.layer_load_balancer
         if layer_load_balancer is None or not layer_load_balancer.produces_replica_plan:
             return resident_experts
-        return resident_experts + int(layer_load_balancer.helper_slots_per_rank)
+        planner: "PerLayerDynamicMoeLayerLoadBalancer" = layer_load_balancer
+        return resident_experts + int(planner.helper_slots_per_rank)
 
     # ------------------------------------------------------------------
     # Backend facts the per-layer dynamic EPLB layer handle reads
@@ -1152,9 +1154,22 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             return False
         return not self._use_in_kernel_fc2_reduce(launch_max_T)
 
+    def supports_engram_fp4_fold(self, num_tokens: int) -> bool:
+        """Accept only an existing packed combine buffer with scores applied at FC1."""
+        return (
+            self.combine_format == "16e2m1xbf16"
+            and get_sm_version() == 103
+            and self.apply_topk_in_fc1
+            and self.hidden_size == 5120
+            and self._shared_expert is None
+            and 0 < num_tokens <= self.max_num_tokens
+            and not torch.compiler.is_compiling()
+            and not AutoTuner.get().is_tuning_mode
+        )
+
     @contextmanager
     def defer_bf16_topk_reduce(self) -> Iterator[List[Any]]:
-        """Scope one single-chunk BF16 MegaMoE forward to skip standalone top-k reduce and return
+        """Scope one single-chunk BF16 or packed E2M1 MegaMoE forward to skip standalone top-k reduce and return
         the borrowed :class:`MegaMoEUnreducedBF16` view in the yielded one-element list."""
         slot: List[Any] = [None]
         prev = self._pending_unreduced_slot
@@ -2887,9 +2902,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         elif replica_plan is not None and launch_max_T == self._parent_graph_bucket:
             # Eager requests in the graph's launch bucket share its symmetric
             # barrier. Keep the same kernel and local phase counter.
-            generation_tensor = self.layer_load_balancer.reuse_graph_generation(
-                replica_plan.ready_generation
-            )
+            planner: "PerLayerDynamicMoeLayerLoadBalancer" = self.layer_load_balancer
+            generation_tensor = planner.reuse_graph_generation(replica_plan.ready_generation)
 
         # Hand the symmetric profiling scratch (or a deferred factory) to the
         # op for tuning-mode profiling launches; cleared in the ``finally`` so
@@ -3012,7 +3026,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             and not live_rows.in_part_of_the_forward()
             and not torch.compiler.is_compiling()
             and num_tokens > 0
-            and self.combine_format == "bf16"
+            and (
+                self.combine_format == "bf16"
+                or (top_k == 6 and self.supports_engram_fp4_fold(num_tokens))
+            )
             and not in_kernel_fc2_reduce
         )
         # An adaptive balancer's routes staged as expert ids: the router of this launch maps and counts them.

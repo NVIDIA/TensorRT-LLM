@@ -12,7 +12,7 @@ from torch import Tensor
 import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention, repeat_kv
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -78,7 +78,7 @@ class RocketTrtllmAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
-        metadata: TrtllmAttentionMetadata,
+        metadata: RocketTrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
@@ -244,7 +244,7 @@ class RocketTrtllmAttention(TrtllmAttention):
         self,
         q: torch.Tensor,
         k: Optional[torch.Tensor],
-        metadata: TrtllmAttentionMetadata,
+        metadata: RocketTrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
     ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         if metadata.num_generations == 0:

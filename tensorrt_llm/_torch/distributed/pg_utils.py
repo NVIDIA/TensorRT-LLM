@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import warnings
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -199,5 +211,9 @@ def split(color: int, key: int,
 
     # Create subgroup under the provided pg; ranks are global ranks
     sub_pg = new_process_group(ranks=ranks, use_local_synchronization=True)
+    if isinstance(sub_pg, int):
+        raise RuntimeError(
+            f"Rank {current_rank} could not join the subgroup for color {color}"
+        )
     # Return TorchScript boxed ProcessGroup so C++ can unwrap it
-    return cast(dist.ProcessGroup, sub_pg).boxed()
+    return sub_pg.boxed()

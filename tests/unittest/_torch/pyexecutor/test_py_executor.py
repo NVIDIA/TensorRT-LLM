@@ -1738,6 +1738,68 @@ def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
     executor._error_budget.consume.assert_not_called()
 
 
+@pytest.mark.parametrize("failed_step", [0, 4, 7])
+def test_multistep_nonfinite_logits_fail_before_response(failed_step):
+    from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateSpec, SpecSampler
+
+    request = _sequence(4)
+    request.is_dummy = False
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor, responses = _nonfinite_logits_executor([request])
+    executor.sampler = Mock()
+    executor._accumulate_spec_dec_stats = Mock()
+    executor.kv_cache_manager = Mock()
+    first = SampleStateSpec(
+        requests=[request],
+        device=Mock(),
+        host=Mock(new_tokens_lens=[1], nonfinite_request_flags=torch.tensor([failed_step == 0])),
+        runtime_draft_len=5,
+    )
+    # Each packed follow-up ends with the flag from that verify step.
+    rows = torch.zeros((7, 13), dtype=torch.int32)
+    rows[:, 6] = 1
+    if failed_step:
+        rows[failed_step - 1, -1] = 1
+    executor.sampler.spec_step_fold = None
+    executor.sampler._store_copies_done = None
+    executor.sampler.fail_nonfinite_logits = True
+    executor.sampler._copy_to_host.side_effect = torch.clone
+    states = [
+        first,
+        *SpecSampler.multistep_samples(
+            executor.sampler, first, rows, {"new_tokens_lens": torch.tensor([1])}, torch.tensor([8])
+        ),
+    ]
+
+    def record_flags(state, resource_manager):
+        SpecSampler._record_nonfinite_requests(executor.sampler, state)
+
+    executor.sampler.update_requests.side_effect = record_flags
+    batch = Mock(multistep_prefix=states[:-1], sample_state=states[-1])
+    executor.previous_batch = batch
+    executor.model_engine = Mock()
+    executor.enable_iter_perf_stats = False
+    executor.enable_early_first_token_response = False
+    executor._take_capturable_guided_failures = Mock(return_value=None)
+    batch.scheduled_requests.all_requests.return_value = [request]
+
+    def build_responses(**kwargs):
+        assert request not in executor.active_requests
+        return []
+
+    executor._handle_responses = Mock(side_effect=build_responses)
+    executor._commit_overlap_samples(batch)
+    executor._process_previous_batch()
+    executor._handle_responses.assert_called_once()
+
+    assert [(rid, response.error_msg) for rid, response in responses] == [
+        (4, NONFINITE_LOGITS_ERROR)
+    ]
+    assert executor.active_requests == []
+    executor._terminate_request.assert_called_once_with(request)
+    executor._error_budget.consume.assert_not_called()
+
+
 def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
     parent, other = _sequence(0), _sequence(2)
     child = _sequence(1, parent_request_id=0)
@@ -7800,6 +7862,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     gpu_forward_events_from_perf_pool=False,
                     guided_batch_id=None,
                     guided_failures=None,
+                    multistep_prefix=(),
                     microbatch_id=-1,
                     relay_error=None,
                     guided_decoder_failures=[],
@@ -8063,7 +8126,8 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
+@pytest.mark.parametrize("stage", [False, True])
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.bindings import executor as native
 
@@ -8085,6 +8149,8 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     request.add_new_tokens([4])
     request.py_decoding_iter = 1
     executor.active_requests = [request]
+    executor._stage_responses_enabled = stage
+    executor._start_response_staging_iteration()
     batch = types.SimpleNamespace(all_requests=lambda: [request])
 
     executor._emit_first_token_responses(batch)
@@ -8098,6 +8164,9 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._emit_first_token_responses(batch)
     assert len(executor._response_channel.responses[42]) == 1
     executor._handle_responses(emit_first_iter=False)
+    if stage:
+        assert len(executor._response_channel.responses[42]) == 1
+        executor._flush_staged_responses()
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._response_channel.responses[42][-1].result.is_final
     executor._terminate_request.assert_called_once_with(request)

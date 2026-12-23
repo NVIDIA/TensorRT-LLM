@@ -10,7 +10,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
@@ -837,7 +837,7 @@ class KDAReplayState:
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> KDAReplayLayerCache:
+    ) -> KDAReplayLayerCache | KDAMtpReplayLayerCache | Kda2Fp4LayerCache:
         return KDAReplayLayerCache(
             conv=conv,
             temporal=temporal,
@@ -1427,7 +1427,7 @@ class Kda2Fp4LayerCache(MambaLayerCache):
     history: ReplayHistory | None = field(default=None, metadata={"slot_shared": True})
 
     @property
-    def kda_verify_mode(self) -> KDAVerifyMode:
+    def kda_verify_mode(self) -> Literal[KDAVerifyMode.REPLAY_2FP4]:
         return KDAVerifyMode.REPLAY_2FP4
 
 
@@ -1744,7 +1744,7 @@ class KDA2Fp4ReplayState(KDAReplayState):
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> MambaLayerCache:
+    ) -> Kda2Fp4LayerCache:
         return Kda2Fp4LayerCache(
             conv=conv,
             temporal=temporal,
@@ -2097,6 +2097,9 @@ def _insert_draft_pool_ratio(
     return ratio
 
 
+KDAVerificationLayerCache = KDAIntermediateLayerCache | KDAReplayLayerCache | KDAMtpReplayLayerCache
+
+
 if TYPE_CHECKING:
     _KDAReplayHostBase = MambaHybridCacheManagerV2
 else:
@@ -2177,9 +2180,12 @@ class KDAReplayHost(_KDAReplayHostBase):
             return KDAVerifyMode.INTERMEDIATE
         return replay.verify_mode
 
-    def mamba_layer_cache(self, layer_idx: int) -> MambaLayerCache:
-        if self._speculative_state is not None and (self._kda_2fp4 or self.spec_config is not None):
-            return self._speculative_state.make_layer_cache(
+    def mamba_layer_cache(
+        self, layer_idx: int
+    ) -> _PlainKDALayerCache | KDAVerificationLayerCache | Kda2Fp4LayerCache:
+        state: KDAIntermediateState | KDAReplayState | None = self._speculative_state
+        if state is not None and (self._kda_2fp4 or self.spec_config is not None):
+            return state.make_layer_cache(
                 self.mamba_layer_offsets[layer_idx],
                 self.get_conv_states(layer_idx),
                 self.get_ssm_states(layer_idx),
@@ -3113,6 +3119,7 @@ __all__ = [
     "KDAReplayHost",
     "KDAReplayLayerCache",
     "KDAReplayState",
+    "KDAVerificationLayerCache",
     "KDAVerifyMode",
     "KimiK3HybridCacheManager",
     "allocate_kda_replay_fields",

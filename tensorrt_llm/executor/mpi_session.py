@@ -1055,8 +1055,11 @@ class MpiPoolSession(MpiSession):
         mpi4py leaves the futures pending forever in that case.
         """
         pool = self.mpi_pool
+        if pool is None:
+            return None
         thread = getattr(getattr(pool, '_pool', None), 'thread', None)
-        if thread is None or thread.is_alive() or pool._shutdown:
+        if thread is None or thread.is_alive() or getattr(
+                pool, '_shutdown', False):
             return None
         return RuntimeError(
             "MPI pool manager thread died (worker spawn failed?)")

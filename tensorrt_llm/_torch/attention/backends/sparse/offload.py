@@ -49,8 +49,13 @@ from .offload_kernels import select_sparse_history_units
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor import llm_request
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        KVCacheManagerV2 as _OffloadBase,
+    )
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig
+else:
+    _OffloadBase = object
 
 # Attention metadata holding a SparseOffloadState: the eager one, and the CUDA
 # graph metadata, which share theirs through the graph buffer pool.
@@ -343,7 +348,7 @@ class _SparseBatchMember:
     blocks: int
 
 
-class SparseOffloadCacheMixin:
+class SparseOffloadCacheMixin(_OffloadBase):
     """KV cache manager side of sparse KV cache offload, model-agnostic.
 
     Mix in before ``KVCacheManagerV2``. Call ``_init_sparse_offload`` before the
