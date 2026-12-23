@@ -4940,8 +4940,9 @@ class TestGenHandoffSeat:
         assert ids(out.generation_requests) == [0] and not out.kv_blocked_ids
         assert sched._stalled_schedules == 0
 
+    @pytest.mark.parametrize("tiered", [False, True])
     @pytest.mark.parametrize("fits, pending_init", [(True, False), (True, True), (False, False)])
-    def test_retry_paused_holder_before_failing_blocked_decode(self, fits, pending_init):
+    def test_retry_paused_holder_before_failing_blocked_decode(self, fits, pending_init, tiered):
         from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
             GenPreemption,
             GenPreemptionConfig,
@@ -4955,9 +4956,12 @@ class TestGenHandoffSeat:
             req.prompt_len = 10
             req.get_num_tokens.return_value = 20
         mgr = make_kv_cache_manager(
-            has_cache_tier_below_gpu=False,
+            can_evict=tiered,
+            has_cache_tier_below_gpu=tiered,
             try_allocate_generation_fn=lambda req: fits and req is requests[1],
         )
+        for req in requests:
+            mgr.kv_cache_map[req.py_request_id].is_active = True
         sched = make_scheduler(
             mgr, max_batch_size=2, gen_handoff_seat=True, enable_recompute_pause=False
         )
@@ -4977,7 +4981,9 @@ class TestGenHandoffSeat:
         assert policy.step(requests, 0.01, 2, count, None) == count - 1
         sched.set_gen_paused_ids(policy.paused_ids)
         out = sched.schedule_request(requests, set())
-        assert not out.failed_requests and out.kv_blocked_ids == {0}
+        assert not out.failed_requests
+        assert out.kv_blocked_ids == (set() if tiered else {0})
+        assert sched.retry_paused_decode
         mgr.prepare_disagg_gen_init.assert_not_called()
 
         assert (

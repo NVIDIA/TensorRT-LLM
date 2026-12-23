@@ -2389,9 +2389,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._handoff_last_attempt[key] = self._sched_iter
 
         if self._gen_preemption_enabled:
-            # The paused holder may fit its current page even when every
-            # unpaused decode needs a new one. Allow one empty pass to retry.
-            retry = bool(blocked and self._gen_paused_ids and not made_progress)
+            # With a lower tier a failed handoff decode can suspend itself
+            # and stop the pass without entering the GPU-only blocked set.
+            # A paused holder may still fit its current page.
+            retry = bool(
+                self._gen_paused_ids
+                and not made_progress
+                and (blocked or (self._gen_handoff_seat and stalled_gen is not None))
+            )
             first_attempt |= retry and not self.retry_paused_decode
             self.retry_paused_decode = retry
 
