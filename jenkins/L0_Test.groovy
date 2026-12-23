@@ -627,7 +627,8 @@ def collectSlurmTimeoutEvidence(def pipeline, Map remote, String remoteLogPath, 
 // A successful SLURM verdict stands only on the results its final copy brought back: a
 // results.xml left by a progress snapshot may be partial. Empty CBTS shards emit
 // results-cbts-empty.xml instead of results.xml.
-def requireFinalSlurmResults(String stageName, String finalXmlMarker) {
+def requireFinalSlurmResults(String stageName, String finalXmlMarker, Throwable xmlFailure = null) {
+    if (xmlFailure) throw xmlFailure
     boolean copied = slurmRecovery.dispatcherStep {
         if (!fileExists(finalXmlMarker)) return false
         return (fileExists("${stageName}/results.xml") && readFile("${stageName}/results.xml").trim()) ||
@@ -888,9 +889,7 @@ def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
         slurmRecovery.dispatcherStep {
             pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
         }
-        LocalTimeout.convert("upload the SLURM workspace files") {
-            dispatcherSsh(pipeline, remote, scripts.unpack, "${stageDir}.tar", numRetries: 3)
-        }
+        dispatcherSsh(pipeline, remote, scripts.unpack, "${stageDir}.tar", numRetries: 3)
     } finally {
         pipeline.sh(label: "Remove staged files", script: "rm -rf '${stageDir}' '${stageDir}.tar'")
     }
@@ -1026,12 +1025,49 @@ def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
     }
 }
 
-def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID, String knownId=null){
+def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID, String knownId=null, Long submittedAt=null) {
     CloudManager.withSlurmFrontendFailover(pipeline, clusterName, cluster) { remote ->
         def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
         def s3SpoolRoot = "/home/svc_tensorrt/bloom/scripts/.s3-spool-${jobUID}"
 
         Utils.exec(pipeline, script: "echo \"=== [Clean Up Slurm Resource] START: \$(date '+%Y-%m-%d %H:%M:%S') jobUID=${jobUID} ===\"")
+
+        // A fat sqsh builder that this stage submitted must not start after the stage ends: it
+        // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
+        // so its Command identifies it. A running builder is left to finish, since other stages
+        // may be waiting for it. With --ctld the controller applies --state=PENDING when it handles
+        // the request, so it skips a builder that has started since squeue listed it.
+        def cancelQueuedFatBuilder = """\
+            for id in \$(squeue -h -u "\$(id -un)" -t PENDING -o '%i %j' 2>/dev/null | awk '\$2 ~ /^fat_build_/ {print \$1}'); do
+                command=\$(scontrol show job "\$id" 2>/dev/null | grep -oP '(?<=Command=)\\S+' || true)
+                if [ "\$command" = '${jobWorkspace}/${jobUID}-fat_build_sbatch.sh' ]; then
+                    echo "Cancelling fat sqsh builder \$id of ${jobUID} unless it has started"
+                    scancel --ctld --state=PENDING "\$id" || true
+                fi
+            done
+        """.stripIndent()
+        Utils.exec(
+            pipeline,
+            script: Utils.sshUserCmd(remote, "\"echo ${cancelQueuedFatBuilder.bytes.encodeBase64().toString()} | base64 -d | bash\""),
+            returnStatus: true,
+            numRetries: 3,
+        )
+
+        def removeCredentials = "rm -rf '${jobWorkspace}/s3_secret_key' '${jobWorkspace}/enroot-config' " +
+            "'${jobWorkspace}/mx-enroot-config' '${jobWorkspace}/${jobUID}-slurm_launch.sh' " +
+            "'${jobWorkspace}/artifactory-netrc' '${jobWorkspace}/fat-artifactory-netrc'"
+        if (submittedAt && !knownId) {
+            try {
+                knownId = recoverSlurmJobId(pipeline, remote, [jobUID: jobUID, submittedAt: submittedAt], true)
+            } catch (InterruptedException e) {
+                throw e
+            } catch (Exception e) {
+                // Keep the claim and receipts for the next sweep.
+                preservePrimaryFailure(e) { dispatcherSsh(pipeline, remote, removeCredentials) }
+                throw e
+            }
+        }
+
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job completion; sleep 30")
 
         def slurmJobID = knownId ?: LocalTimeout.convert("read the SLURM job id") { Utils.exec(
@@ -1062,27 +1098,6 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job termination; sleep 30")
         emitSlurmJobMeta(pipeline, remote, slurmJobID)
 
-        // A fat sqsh builder that this stage submitted must not start after the stage ends: it
-        // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
-        // so its Command identifies it. A running builder is left to finish, since other stages
-        // may be waiting for it. With --ctld the controller applies --state=PENDING when it handles
-        // the request, so it skips a builder that has started since squeue listed it.
-        def cancelQueuedFatBuilder = """\
-            for id in \$(squeue -h -u "\$(id -un)" -t PENDING -o '%i %j' 2>/dev/null | awk '\$2 ~ /^fat_build_/ {print \$1}'); do
-                command=\$(scontrol show job "\$id" 2>/dev/null | grep -oP '(?<=Command=)\\S+' || true)
-                if [ "\$command" = '${jobWorkspace}/${jobUID}-fat_build_sbatch.sh' ]; then
-                    echo "Cancelling fat sqsh builder \$id of ${jobUID} unless it has started"
-                    scancel --ctld --state=PENDING "\$id" || true
-                fi
-            done
-        """.stripIndent()
-        Utils.exec(
-            pipeline,
-            script: Utils.sshUserCmd(remote, "\"echo ${cancelQueuedFatBuilder.bytes.encodeBase64().toString()} | base64 -d | bash\""),
-            returnStatus: true,
-            numRetries: 3,
-        )
-
         def cleanupCommands = [
             // .sqsh is shared across jobs (named by image digest), so age-prune
             // instead of deleting per job; reused images keep a refreshed mtime.
@@ -1098,7 +1113,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             // in sync. Drop the S3 spool and anything holding credentials right away: the launch
             // script embeds HF/GitHub tokens and OpenSearch credentials, and the
             // netrc files hold the Artifactory credentials.
-            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc",
+            "${removeCredentials} '${s3SpoolRoot}'",
         ].join(" ; ")
         LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
             pipeline,
@@ -1275,12 +1290,7 @@ def reconcileSlurmResource(pipeline, def entry, def podSpecOverride = null) {
         def stageName = entry.id.toString().replaceFirst(/\/slurm\/[^\/]+$/, "")
         launchKubernetesStagePod(pipeline, podSpec, containerName, stageName, [reportFailure: false], {
             if (entry.usedSbatch) {
-                if (entry.submittedAt && !entry.slurmJobId) {
-                    CloudManager.withSlurmFrontendFailover(pipeline, entry.clusterName, cluster) { remote ->
-                        entry.slurmJobId = recoverSlurmJobId(pipeline, remote, entry, true)
-                    }
-                }
-                cleanUpSlurmResources(pipeline, cluster, entry.clusterName, entry.jobUID, entry.slurmJobId)
+                cleanUpSlurmResources(pipeline, cluster, entry.clusterName, entry.jobUID, entry.slurmJobId, entry.submittedAt)
             } else {
                 cleanUpNodeResources(pipeline, cluster, entry.clusterName, entry.nodeName, entry.slurmJobId)
             }
@@ -1372,9 +1382,7 @@ String recoverSlurmJobId(pipeline, remote, Map job, boolean cleanup = false) {
     return slurmRecovery.recoverId(job, cleanup) { cmd ->
         // A tcsh login shell cannot parse a quoted multiline command.
         def lookup = "set -o pipefail; echo ${cmd.bytes.encodeBase64().toString()} | base64 -d | bash"
-        LocalTimeout.convert("read the SLURM job id") {
-            dispatcherSsh(pipeline, remote, lookup, returnStdout: true, retryOnFail: false)
-        }
+        dispatcherSsh(pipeline, remote, lookup, returnStdout: true, retryOnFail: false)
     }
 }
 
@@ -1394,7 +1402,11 @@ def dispatcherClient(Map options = [:], pipeline, String command) {
         sed 's/^/[DISPATCHER] /' '${errors}' >&2
         exit \$rc
     """
-    return slurmRecovery.dispatcherStep({ Utils.exec(options + [script: script], pipeline) }) { failure ->
+    def run = { Utils.exec(options + [script: script], pipeline) }
+    return slurmRecovery.dispatcherStep({
+        if (options.timeout == false) return run()
+        LocalTimeout.convert("run the SLURM SSH or SCP command", run)
+    }) { failure ->
         String diagnostic = pipeline.fileExists(errors) ? pipeline.readFile(errors).trim() : ''
         if (!diagnostic && CloudManager.isSlurmSshExit255Failure(failure)) {
             throw slurmRecovery.dispatcherFailure('SSH connection lost without a diagnostic', failure)
@@ -2514,6 +2526,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
     def caughtStageError = null
     Throwable primaryError = null
+    TrtllmCiException xmlFailure = null
     // Rendered test list, kept only when the job runs it unsplit: the TOT waive
     // refresh needs it to prove that every test ran.
     String unsplitTestListLocal = null
@@ -3422,7 +3435,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/*results*.xml", "${stageName}/")
                 // Written only when the final copy of the result XMLs succeeds.
                 def finalXmlMarker = "${stageName}/.final-xml-copied"
-                def hasRemoteXml = Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("test -s '${remoteWorkspaceTrk}/results.xml'"))
+                def hasRemoteXml = Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(
+                    "test -s '${remoteWorkspaceTrk}/results.xml' || test -s '${remoteWorkspaceTrk}/results-cbts-empty.xml'"))
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
@@ -3451,7 +3465,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         "SNAPSHOT_REQUIRES=${WORKSPACE}/${stageName}/results.xml",
                         "FINAL_REQUIRES=${WORKSPACE}/${stageName}/results.xml",
                     ]) {
-                        slurmRecovery.track(job, trackErrors, collectTimeoutResults) {
+                        xmlFailure = slurmRecovery.track(job, trackErrors, collectTimeoutResults) {
                             sh(returnStatus: true, script: """#!/bin/bash
                             set +e
                             rm -f "\$PROGRESS_DONE_FILE" "\$PROGRESS_STOP_FILE" "\$PROGRESS_STOP_FILE.busy"
@@ -3540,13 +3554,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             # Give the final snapshot this job's timeout markers.
                             [ -f "\$TIMEOUT_EVIDENCE_FILE" ] && ${timeoutLogCmd} >> "\$TIMEOUT_EVIDENCE_FILE"
                             if [ "\$rc" -eq 0 ] && [ ! -e '${finalXmlMarker}' ]; then
-                                # A healthy remote XML must never cost another GPU execution.
-                                if [ "\$xml_rc" -eq 255 ]; then
-                                    rc=255
-                                else
+                                # Defer the transfer failure until Jenkins reads the job verdict.
+                                rc=44
+                                echo "SCP exit code \$xml_rc" >>'${trackErrors}'
+                                if [ "\$xml_rc" -ne 255 ]; then
                                     ${hasRemoteXml} 2>>'${trackErrors}'
-                                    # Only exit 1 confirms the remote file is missing.
-                                    [ "\$?" -eq 1 ] || rc=1
+                                    # Only exit 1 confirms that both remote files are missing.
+                                    [ "\$?" -eq 1 ] && rc=0
                                 fi
                             fi
                             # A signal stands in for a done file that cannot be created. A watcher
@@ -3576,7 +3590,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // ... and re-confirm success, so a transient read blip on a job
                     // that actually passed doesn't fail the stage.
                     if (jobState == null && slurmState == "COMPLETED") {
-                        requireFinalSlurmResults(stageName, finalXmlMarker)
+                        requireFinalSlurmResults(stageName, finalXmlMarker, xmlFailure)
                         echo "[INFRA-RETRY] ${stageName}: verdict unreadable but sacct reports COMPLETED for ${slurmJobId}; treating as success."
                         return
                     }
@@ -3619,7 +3633,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // single-task/no-perf-failure evidence from slurm_run.sh.
                     // Direct pytest jobs use the unsplit rendered list.
                     def testFailureExits = useRunTests ? ["1", "4"] : ["1"]
-                    if (slurmState == "FAILED" && jobExit in testFailureExits && !infraDryRun && unsplitTestListLocal) {
+                    if (!xmlFailure && slurmState == "FAILED" && jobExit in testFailureExits && !infraDryRun && unsplitTestListLocal) {
                         def eligiblePath = "${WORKSPACE}/${stageName}/tot_waive_eligible.txt"
                         int copied = Utils.exec(pipeline,
                             script: scpFromRemoteCmd(remote, "${jobWorkspace}/tot_waive_eligible.txt", eligiblePath),
@@ -3650,7 +3664,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "[INFRA-RETRY] ${stageName}: SLURM job ${slurmJobId} state=${slurmState ?: 'unknown'}, exit=${jobExit ?: 'unknown'}."
                     throw classified
                 }
-                requireFinalSlurmResults(stageName, finalXmlMarker)
+                requireFinalSlurmResults(stageName, finalXmlMarker, xmlFailure)
                 echo "Finished test stage execution."
             }
             }  // end CloudManager.withSlurmFrontendFailover
@@ -3666,6 +3680,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
         preservePrimaryFailure(primaryError) {
         boolean suppressTestReporting = false
         slurmRecovery.finishSbatch(job, primaryError, { CloudManager.isNodeOnline(env.NODE_NAME) }, {
+            // The test verdict stays primary if the replacement cannot recover the XML.
+            if (xmlFailure && primaryError instanceof UserFailure) throw xmlFailure
             captureSlurmJobNodeList(pipeline, cluster, partition.clusterName, job.slurmJobId, placementContext, stageName, jobWorkspace)
             // Suppress this attempt's junit when a retry is still planned (a retryable
             // infra failure with budget), so a retried-and-passed stage doesn't leave
@@ -4421,10 +4437,8 @@ def rememberAvoidedSlurmNodeLists(Map avoidedNodeListsByCluster, String clusterN
 def readSlurmWorkspaceFile(def pipeline, Map remote, String path, String stageName, int numRetries=1)
 {
     try {
-        def value = LocalTimeout.convert("read a SLURM workspace file") {
-            dispatcherSsh(pipeline, remote, "cat ${path} 2>/dev/null || true",
-                returnStdout: true, numRetries: numRetries)
-        }.trim()
+        def value = dispatcherSsh(pipeline, remote, "cat ${path} 2>/dev/null || true",
+            returnStdout: true, numRetries: numRetries).trim()
         return value.readLines().collect { it.trim() }.find { it } ?: ""
     } catch (InterruptedException e) {
         throw e
