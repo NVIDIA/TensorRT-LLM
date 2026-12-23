@@ -17,23 +17,26 @@
 # https://github.com/vllm-project/vllm/blob/4db5176d9758b720b05460c50ace3c01026eb158/vllm/entrypoints/openai/protocol.py
 """Request and response models of the VisualGen endpoints.
 
-Image generation, image edit and video. ``tensorrt_llm.serve.openai_protocol``
-re-exports them lazily under their old names.
+This module defines HTTP and session messages. ``tensorrt_llm.serve.openai_protocol``
+re-exports the HTTP models lazily under their old names.
 """
 
 import time
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import UploadFile
-from pydantic import (AliasChoices, Field, StrictInt, field_validator,
-                      model_validator)
+from pydantic import (AliasChoices, BaseModel, ConfigDict, Field, StrictInt,
+                      field_validator, model_validator)
 
 from tensorrt_llm.media.encoding import X264Preset
-from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
 from tensorrt_llm.visual_gen.params import MediaRole
 
 
-class ImageGenerationRequest(OpenAIBaseModel):
+class _VisualGenBaseModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class ImageGenerationRequest(_VisualGenBaseModel):
     """OpenAI-compatible image generation request.
 
     Universal per-request fields map 1:1 to :class:`VisualGenParams`.
@@ -111,18 +114,62 @@ class ImageGenerationRequest(OpenAIBaseModel):
         return self
 
 
-class ImageEditRequest(OpenAIBaseModel):
+class MediaReferenceItem(_VisualGenBaseModel):
+    """One media reference (image / video / audio) for conditioning (mirrors ``MediaRef``).
+
+    ``format`` declares how to read ``content``; it is required, so no wire form
+    is ever guessed. The request field it sits in (``image_reference`` /
+    ``video_reference`` / ``audio_reference``) fixes the modality. ``role`` is
+    required only when it is ambiguous — a model with more than one required role
+    for that modality; a single role, or a single required role (e.g. i2v
+    first_frame), is inferred.
+    """
+
+    content: str = Field(
+        description="The reference payload, in the form declared by ``format``."
+    )
+    format: Literal["path", "url", "base64"] = Field(description=(
+        "Wire form of ``content``: ``path`` (a server-side file under "
+        "``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``; a ``file://`` URI is also "
+        "accepted), ``url`` (``http(s)``, accepted on video routes and fetched "
+        "through the SSRF-guarded loader), or ``base64`` (a ``data:`` URI is "
+        "also accepted). Per-file and per-request byte limits depend on the "
+        "route. Raw bytes reach the server as a multipart upload, which carries "
+        "no ``format`` of its own. Distinct from the top-level ``format``, "
+        "which selects the *output* encoding."))
+    role: Optional[MediaRole] = Field(
+        default=None,
+        description="Which conditioning slot this reference fills. Required only "
+        "when the target model accepts this modality in more than one slot; omit "
+        "it when the model leaves no ambiguity.",
+    )
+
+
+class ImageEditRequest(_VisualGenBaseModel):
     """OpenAI-compatible image editing request.
 
-    The server accepts the OpenAI multipart shape and a JSON/base64
-    shape for tests and non-SDK clients. Model-specific knobs travel
-    through ``extra_params`` and are validated by the loaded visual
-    generation pipeline.
+    The server accepts OpenAI multipart form data and JSON bodies with
+    ``image`` or ``image_reference``. Model-specific knobs travel through
+    ``extra_params`` and are validated by the loaded visual generation
+    pipeline.
     """
 
     prompt: str
-    image: Union[str, UploadFile, List[Union[str, UploadFile]]] = Field(
-        description="Input image or images to edit.")
+    image: Optional[Union[str, UploadFile, List[Union[
+        str, UploadFile]]]] = Field(
+            default=None,
+            description=(
+                "Input image or images to edit, as base64 strings or uploaded "
+                "files. Mutually exclusive with ``image_reference``."))
+    image_reference: Optional[Union[
+        MediaReferenceItem, List[MediaReferenceItem]]] = Field(
+            default=None,
+            description=(
+                "Input image or images to edit, as ``{content, format, role}`` "
+                "objects where ``format`` is ``path`` or ``base64`` (``url`` "
+                "is rejected with HTTP 400). Mutually exclusive with "
+                "``image``. PNG or JPEG only; at most 16 images, 50 MiB per "
+                "image, and 256 MiB total."))
     mask: Optional[Union[str, UploadFile]] = Field(
         default=None,
         description=
@@ -166,9 +213,20 @@ class ImageEditRequest(OpenAIBaseModel):
     user: Optional[str] = None
 
     @model_validator(mode="after")
-    def _check_paired_dimensions(self):
+    def _check_input_images(self):
+        if (self.image is None) == (self.image_reference is None):
+            raise ValueError(
+                "send the input images in exactly one of 'image' or "
+                "'image_reference'")
         if isinstance(self.image, list) and not self.image:
             raise ValueError("image must contain at least one input image")
+        if isinstance(self.image_reference, list) and not self.image_reference:
+            raise ValueError(
+                "image_reference must contain at least one input image")
+        return self
+
+    @model_validator(mode="after")
+    def _check_paired_dimensions(self):
         if (self.width is None) != (self.height is None):
             raise ValueError(
                 "width and height must be sent together; got width="
@@ -176,7 +234,7 @@ class ImageEditRequest(OpenAIBaseModel):
         return self
 
 
-class ImageObject(OpenAIBaseModel):
+class ImageObject(_VisualGenBaseModel):
     """Generated image object in the response."""
     b64_json: Optional[str] = None
     url: Optional[str] = None
@@ -184,7 +242,7 @@ class ImageObject(OpenAIBaseModel):
     revised_prompt: Optional[str] = None
 
 
-class ImageGenerationResponse(OpenAIBaseModel):
+class ImageGenerationResponse(_VisualGenBaseModel):
     """Response from image generation endpoint.
 
     ``output_format`` reports the encoding actually applied to the
@@ -200,44 +258,14 @@ class ImageGenerationResponse(OpenAIBaseModel):
     size: Optional[str] = None
 
 
-class MediaReferenceItem(OpenAIBaseModel):
-    """One media reference (image / video / audio) for conditioning (mirrors ``MediaRef``).
-
-    ``format`` declares how to read ``content``; it is required, so no wire form
-    is ever guessed. The request field it sits in (``image_reference`` /
-    ``video_reference`` / ``audio_reference``) fixes the modality. ``role`` is
-    required only when it is ambiguous — a model with more than one required role
-    for that modality; a single role, or a single required role (e.g. i2v
-    first_frame), is inferred.
-    """
-
-    content: str = Field(
-        description="The reference payload, in the form declared by ``format``."
-    )
-    format: Literal["path", "url", "base64"] = Field(description=(
-        "Wire form of ``content``: ``path`` (a server-side file under the "
-        "directory named by ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``; a ``file://`` "
-        "URI is also accepted; at most 200 MiB per file and 512 MiB across "
-        "the ``path`` references of one request), ``url`` (``http(s)``, fetched "
-        "through the SSRF-guarded loader), or ``base64`` (a ``data:`` URI is "
-        "also accepted). Raw bytes reach the server as a multipart upload, "
-        "which carries no ``format`` of its own. Distinct from the top-level "
-        "``format``, which selects the *output* encoding."))
-    role: Optional[MediaRole] = Field(
-        default=None,
-        description="Which conditioning slot this reference fills. Required only "
-        "when the target model accepts this modality in more than one slot; omit "
-        "it when the model leaves no ambiguity.",
-    )
-
-
-class VideoGenerationRequest(OpenAIBaseModel):
+class VideoGenerationRequest(_VisualGenBaseModel):
     """Video generation request (extended API).
 
     Universal per-request fields map 1:1 to :class:`VisualGenParams`.
     Model-specific knobs travel through ``extra_params``. Unknown
     top-level fields are rejected with HTTP 422 via the inherited
-    ``extra="forbid"`` policy.
+    ``extra="forbid"`` policy. ``format="path"`` references are capped at
+    200 MiB per file and 512 MiB across one request's ``path`` references.
     """
 
     # Prompt + transport
@@ -388,7 +416,7 @@ class VideoGenerationRequest(OpenAIBaseModel):
         return value
 
 
-class VideoJob(OpenAIBaseModel):
+class VideoJob(_VisualGenBaseModel):
     """Metadata for an asynchronous video generation job.
 
     Follows the OpenAI Videos API specification:
@@ -460,7 +488,7 @@ class VideoJob(OpenAIBaseModel):
     )
 
 
-class VideoJobList(OpenAIBaseModel):
+class VideoJobList(_VisualGenBaseModel):
     """Response from listing video jobs endpoint."""
     data: List[VideoJob] = Field(description="List of video jobs")
     object: str = Field(default="list", description="Object type")
@@ -475,7 +503,7 @@ SessionErrorCode = Literal["invalid_request", "unavailable", "capacity",
                            "internal"]
 
 
-class SessionOpenRequest(OpenAIBaseModel):
+class SessionOpenRequest(_VisualGenBaseModel):
     """Client ``open`` message on ``/v1/sessions``.
 
     Shares the generation parameters of :class:`VideoGenerationRequest` while
@@ -527,7 +555,7 @@ class SessionOpenRequest(OpenAIBaseModel):
         return self
 
 
-class SessionSubmitInputItem(OpenAIBaseModel):
+class SessionSubmitInputItem(_VisualGenBaseModel):
     """One named input entry inside a client ``submit`` message."""
 
     name: str
@@ -549,20 +577,20 @@ class SessionSubmitInputItem(OpenAIBaseModel):
         return self
 
 
-class SessionSubmitRequest(OpenAIBaseModel):
+class SessionSubmitRequest(_VisualGenBaseModel):
     """Client ``submit`` message on ``/v1/sessions``."""
 
     type: Literal["submit"] = "submit"
     inputs: List[SessionSubmitInputItem]
 
 
-class SessionCloseRequest(OpenAIBaseModel):
+class SessionCloseRequest(_VisualGenBaseModel):
     """Client ``close`` message on ``/v1/sessions``."""
 
     type: Literal["close"] = "close"
 
 
-class SessionCapabilityInput(OpenAIBaseModel):
+class SessionCapabilityInput(_VisualGenBaseModel):
     """Wire declaration of one session input inside ``opened.capabilities``."""
 
     name: str
@@ -574,7 +602,7 @@ class SessionCapabilityInput(OpenAIBaseModel):
     description: Optional[str] = None
 
 
-class SessionCapabilityStream(OpenAIBaseModel):
+class SessionCapabilityStream(_VisualGenBaseModel):
     """Wire declaration of one output stream inside ``opened.capabilities``."""
 
     name: str
@@ -585,7 +613,7 @@ class SessionCapabilityStream(OpenAIBaseModel):
     rate: Optional[float] = None
 
 
-class SessionCapabilitiesPayload(OpenAIBaseModel):
+class SessionCapabilitiesPayload(_VisualGenBaseModel):
     """Wire declaration of a session's capabilities inside ``opened``."""
 
     inputs: List[SessionCapabilityInput] = Field(default_factory=list)
@@ -596,7 +624,7 @@ class SessionCapabilitiesPayload(OpenAIBaseModel):
     queue_depth: int = 8
 
 
-class SessionOpenedResponse(OpenAIBaseModel):
+class SessionOpenedResponse(_VisualGenBaseModel):
     """Server ``opened`` message."""
 
     type: Literal["opened"] = "opened"
@@ -604,14 +632,14 @@ class SessionOpenedResponse(OpenAIBaseModel):
     capabilities: SessionCapabilitiesPayload
 
 
-class SessionAdmittedResponse(OpenAIBaseModel):
+class SessionAdmittedResponse(_VisualGenBaseModel):
     """Server ``admitted`` message."""
 
     type: Literal["admitted"] = "admitted"
     advance_index: int
 
 
-class SessionRejectedResponse(OpenAIBaseModel):
+class SessionRejectedResponse(_VisualGenBaseModel):
     """Server ``rejected`` message (connection stays open)."""
 
     type: Literal["rejected"] = "rejected"
@@ -619,7 +647,7 @@ class SessionRejectedResponse(OpenAIBaseModel):
     message: str
 
 
-class SessionResultStreamMeta(OpenAIBaseModel):
+class SessionResultStreamMeta(_VisualGenBaseModel):
     """Header metadata for one binary stream frame following ``result``."""
 
     name: str
@@ -629,7 +657,7 @@ class SessionResultStreamMeta(OpenAIBaseModel):
     count: int
 
 
-class SessionResultHeader(OpenAIBaseModel):
+class SessionResultHeader(_VisualGenBaseModel):
     """Server ``result`` JSON header preceding per-stream binary frames."""
 
     type: Literal["result"] = "result"
@@ -638,7 +666,7 @@ class SessionResultHeader(OpenAIBaseModel):
     streams: List[SessionResultStreamMeta]
 
 
-class SessionDoneResponse(OpenAIBaseModel):
+class SessionDoneResponse(_VisualGenBaseModel):
     """Server ``done`` terminal message."""
 
     type: Literal["done"] = "done"
@@ -646,13 +674,13 @@ class SessionDoneResponse(OpenAIBaseModel):
     error: Optional[str] = None
 
 
-class SessionClosedResponse(OpenAIBaseModel):
+class SessionClosedResponse(_VisualGenBaseModel):
     """Server ``closed`` reply to a client ``close`` message."""
 
     type: Literal["closed"] = "closed"
 
 
-class SessionErrorResponse(OpenAIBaseModel):
+class SessionErrorResponse(_VisualGenBaseModel):
     """Server ``error`` message sent before closing the WebSocket."""
 
     type: Literal["error"] = "error"

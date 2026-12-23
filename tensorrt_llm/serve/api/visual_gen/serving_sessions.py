@@ -74,6 +74,7 @@ WS_CLOSE_INTERNAL_ERROR = 1011
 WS_CLOSE_TRY_AGAIN_LATER = 1013
 
 SESSION_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+_DEFAULT_OPEN_TIMEOUT_S = 30.0
 _DEFAULT_SEND_TIMEOUT_S = 30.0
 _DEFAULT_LEASE_WATCH_INTERVAL_S = 0.02
 
@@ -342,7 +343,9 @@ class VisualGenSessionHandler:
         max_submit_binary_bytes: int = SESSION_MAX_MESSAGE_BYTES,
         send_timeout_s: float = _DEFAULT_SEND_TIMEOUT_S,
         lease_watch_interval_s: float = _DEFAULT_LEASE_WATCH_INTERVAL_S,
+        open_timeout_s: float = _DEFAULT_OPEN_TIMEOUT_S,
     ) -> None:
+        self._open_timeout_s = open_timeout_s
         self._send_timeout_s = send_timeout_s
         self._generator = generator
         self._parse_params = parse_params or parse_visual_gen_params
@@ -443,7 +446,12 @@ class VisualGenSessionHandler:
 
         # ---- Stage 1: wait for the initial ``open`` message
         try:
-            raw_open = await _receive_text_frame(websocket)
+            try:
+                raw_open = await asyncio.wait_for(
+                    _receive_text_frame(websocket), timeout=self._open_timeout_s
+                )
+            except asyncio.TimeoutError as exc:
+                raise _ProtocolError("timed out waiting for the initial 'open' message") from exc
             open_obj = _parse_json_object(raw_open)
             if open_obj["type"] != "open":
                 raise _ProtocolError(

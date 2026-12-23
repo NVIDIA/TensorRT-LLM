@@ -58,7 +58,7 @@ from .cuda_graph_runner import (
     wrap_blocks_with_cuda_graphs,
 )
 from .mapping import _VisualGenAutotuneDist
-from .modules.vae.parallel_vae_interface import ParallelVAEFactory
+from .modules.vae.parallel_vae_interface import ParallelVAEFactory, ParallelVAEResolutionError
 from .offloading import OffloadPipelineStage, PipelineOffloader, transformer_component_offload_name
 from .profiler import VisualGenProfiler
 from .quantization.transformer_quant_dispatcher import (
@@ -1082,6 +1082,22 @@ class BasePipeline(nn.Module):
                     f"({h_mul}x{w_mul}) for {self.__class__.__name__}."
                 )
 
+    def validate_parallel_vae_resolution(
+        self, height: int, width: int, *, latent: bool = False
+    ) -> None:
+        """Check the effective VAE spatial extent on every pipeline rank."""
+        if not getattr(self, "_parallel_vae_enabled", False):
+            return
+        parallel = self.pipeline_config.parallel
+        ParallelVAEFactory.validate_resolution(
+            self.vae,
+            height,
+            width,
+            parallel.parallel_vae_split_dim,
+            parallel.parallel_vae_size,
+            latent=latent,
+        )
+
     def resolve_warmup_plan(self) -> Tuple[List[Tuple[int, int, int]], int]:
         """Resolve warmup shapes and steps from config or model defaults.
 
@@ -1172,13 +1188,14 @@ class BasePipeline(nn.Module):
     def classify_request_failure(self, exc: BaseException) -> Optional[str]:
         """Failure class for the response channel, or ``None`` if unknown.
 
-        Opt-in per pipeline: a pipeline that knows which of its failures are
-        caused by the request's own content returns ``"client"`` or
-        ``"capacity"`` for those. The default leaves every failure
-        unclassified, because the exception's built-in type alone does not say
-        whose fault it was -- a ``ValueError`` is just as likely to be an
-        internal invariant as a rejected input.
+        A parallel VAE resolution error is a request error on every pipeline.
+        Subclasses may classify additional known failures as ``"client"`` or
+        ``"capacity"``. Other failures stay unclassified: a ``ValueError``
+        alone does not establish whether the request or an internal invariant
+        caused it.
         """
+        if isinstance(exc, ParallelVAEResolutionError):
+            return "client"
         return None
 
     def infer(self, req: "DiffusionRequest"):
@@ -2472,6 +2489,44 @@ class BasePipeline(nn.Module):
         for state in self._iter_attention_metadata_states():
             clear_attention_metadata_state(state)
 
+    def _release_async_ulysses_ops(self) -> None:
+        """Release C++ AsyncUlyssesOp slot buffers owned by this pipeline's modules.
+
+        Run on every rank after resetting CUDA graphs; synchronizes the pipeline
+        device (and any side streams) before releasing each group name process-wide.
+        """
+        from .attention.backends.parallel import UlyssesAttention, release_async_ulysses_op
+
+        if not getattr(self, "_modules", None):
+            return
+
+        boxed_groups: dict[int, torch.ScriptObject] = {}
+        for module in self.modules():
+            for attr in (
+                "attn",
+                "_attn",
+                "_bf16_attn",
+                "_masked_attn",
+                "_attn_default",
+                "_bf16_attn_default",
+                "_attn_stage2",
+                "_bf16_attn_stage2",
+            ):
+                backend = getattr(module, attr, None)
+                if not isinstance(backend, UlyssesAttention):
+                    continue
+                pg_boxed = getattr(backend, "_pg_boxed", None)
+                if pg_boxed is not None:
+                    boxed_groups[id(pg_boxed)] = pg_boxed
+        if not boxed_groups:
+            return
+        if torch.cuda.is_available():
+            device = getattr(self, "_device", None)
+            if device is not None and device.type == "cuda":
+                torch.cuda.synchronize(device)
+        for pg_boxed in boxed_groups.values():
+            release_async_ulysses_op(pg_boxed)
+
     def cleanup(self):
         """Call before dist.destroy_process_group()."""
         self._profiler.close_window()
@@ -2489,7 +2544,9 @@ class BasePipeline(nn.Module):
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
         self._clear_attention_metadata_caches()
-        # Captured graphs hold addresses inside the CE pool until their runners clear.
+        # Captured graphs hold addresses inside the CE pool and async-Ulysses
+        # slot buffers until their runners clear.
         context = getattr(self, "_ulysses_ce_context", None)
         if context is not None:
             context.close()
+        self._release_async_ulysses_ops()

@@ -324,6 +324,19 @@ python streaming_session.py session.json --url ws://localhost:8000/v1/sessions
   can use more memory in total. Use `--timeout` to change the client's default
   120-second I/O timeout.
 
+### Session access and timeouts
+
+Protect both HTTP requests and WebSocket upgrades at your gateway or in an
+ASGI middleware class. A class passed with `--middleware` must check both
+`http` and `websocket` scopes. With `--visual_gen_streaming`, the server
+rejects HTTP-only async middleware functions and `BaseHTTPMiddleware`
+subclasses at startup. Enabling streaming does not authenticate clients.
+
+Send the complete `open` message within 30 seconds after the WebSocket
+handshake. Otherwise the server sends an `invalid_request` error and closes
+the connection with code 1008. This deadline applies only to the first
+message. The engine has its own idle timeout after the session opens.
+
 ### Session limits and recovery
 
 - The server accepts up to 16 MiB per incoming WebSocket message. This limit
@@ -681,6 +694,14 @@ You can customize these by:
 - `response_format`: `"url"` (default; HTTP URL to `/content`), `"b64_json"` (inline base64), or `"path"` (server-side on-disk path, for co-located clients)
 - `format`: Generation content encoding. Image encoders: `"png"`, `"webp"`, `"jpeg"`. Tensor formats: `"safetensors"`, `"pt"`.
 - Accept-and-warn OpenAI-shape fields (no engine semantic): `model`, `quality`, `style`, `user`. Sending `quality`/`style` logs a server-side WARNING; sending `model` warns on mismatch. None of these change generation behavior.
+
+### Image Editing
+- Send input images in one of two mutually exclusive fields (PNG or JPEG only; at most 16 images, 50 MiB per image, and 256 MiB total):
+  - `image`: OpenAI's field. Accepts base64 strings in JSON or uploaded files in a multipart request.
+  - `image_reference`: JSON `{content, format, role}` object or a list of them, where `format` is `"path"` (a server-side file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`) or `"base64"`. `format: "url"` is rejected with HTTP 400.
+    ```json
+    {"prompt": "make it a watercolor", "image_reference": {"content": "/data/inputs/photo.png", "format": "path"}}
+    ```
 
 ### Video Generation
 - `prompt`: Text description (required)

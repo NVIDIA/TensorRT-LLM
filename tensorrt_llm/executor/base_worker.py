@@ -24,6 +24,7 @@ import traceback
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
@@ -42,6 +43,7 @@ from .._torch.pyexecutor.request_inputs import (ExecutorRequest,
                                                 PythonRequestInputs)
 from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
                       nvtx_range_debug)
+from .._whisper_logits import _WhisperSuppressTokensLogitsProcessor
 from ..bindings import executor as tllm
 from ..bindings.BuildInfo import check_cuda_architecture_supported
 from ..disaggregated_params import DisaggScheduleStyle
@@ -60,6 +62,8 @@ from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
 from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
+from .packed_postproc import (PackedPostprocBucket, PackedPostprocDelivery,
+                              StreamingClients, is_wire_id, postproc_lane)
 from .request import GenerationRequest, LoRARequest, PostprocParams
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
@@ -147,6 +151,7 @@ class BaseWorker(GenerationExecutor):
     # with the built engine's verdict (None when it takes them).
     _speculative_prompt_embeds_reason: Optional[
         str] = "the engine is not set up"
+    _streaming_clients: Optional[StreamingClients] = None
 
     class WorkerExit(GeneratorExit):
         pass
@@ -621,6 +626,20 @@ class BaseWorker(GenerationExecutor):
         return isinstance(getattr(self.engine, "kv_cache_manager", None),
                           KVCacheManagerV2)
 
+    def _request_logits_processors(self,
+                                   sampling_params: SamplingParams) -> list:
+        processors = sampling_params.logits_processor
+        callbacks = processors if isinstance(
+            processors, list) else ([processors] if processors else [])
+        if begin_suppress := sampling_params._begin_suppress_token_ids:
+            return [
+                *callbacks,
+                _WhisperSuppressTokensLogitsProcessor(
+                    suppress_token_ids=(),
+                    begin_suppress_token_ids=begin_suppress)
+            ]
+        return callbacks
+
     def _enqueue_request(self,
                          request: GenerationRequest,
                          result_wait_queue=None) -> int:
@@ -842,7 +861,6 @@ class BaseWorker(GenerationExecutor):
             if request.multimodal_params is not None:
                 # Resolve worker-handoff handles before constructing the input envelope.
                 request.multimodal_params.to_tensor("multimodal_data")
-            processors = request.sampling_params.logits_processor
             executor_request = ExecutorRequest(
                 executor_request,
                 PythonRequestInputs(
@@ -865,9 +883,8 @@ class BaseWorker(GenerationExecutor):
                     multimodal_data=(request.multimodal_params.multimodal_data
                                      if request.multimodal_params is not None
                                      else None),
-                    logits_post_processors=(processors if isinstance(
-                        processors, list) else [processors])
-                    if processors else None,
+                    logits_post_processors=self._request_logits_processors(
+                        request.sampling_params) or None,
                     scheduling_params=request.scheduling_params,
                     conversation_params=request.conversation_params,
                     kv_hints=request.kv_hints,
@@ -1070,7 +1087,20 @@ class BaseWorker(GenerationExecutor):
                 if external_tensor_clients is not None:
                     external_tensor_clients.discard(client_id)
         # request_id returned from backend is necessary for the abort_request method.
-        self._client_id_to_request_id[client_id] = request_id
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        refused = getattr(self, "_refused_client_ids", None)
+        with lock:
+            if refused is not None and client_id in refused:
+                self._client_id_to_request_id[client_id] = request_id
+                try:
+                    self.abort_request(client_id)
+                except (RuntimeError, ValueError, OSError) as err:
+                    logger.warning(
+                        f"Failed aborting client_id {client_id}: {err}")
+                finally:
+                    self._pop_result(client_id)
+            elif client_id in self._results:
+                self._client_id_to_request_id[client_id] = request_id
 
         self._handle_background_error()
 
@@ -1979,7 +2009,11 @@ class BaseWorker(GenerationExecutor):
 
     def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
         """Retire the result and return it, or None if another path already retired it."""
-        with self._results_lock:
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        with lock:
+            clients = getattr(self, "_streaming_clients", None)
+            if clients is not None and is_wire_id(client_id):
+                clients.discard(client_id)
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
             if origins := getattr(self, "_wire_request_origins", None):
@@ -1992,6 +2026,22 @@ class BaseWorker(GenerationExecutor):
 
             clear_client_wire_state(self, client_id)
         return result
+
+    def _retire_and_abort_client(self, client_id: int) -> bool:
+        """Atomically refuse, abort, and pop an active request under ``_results_lock``."""
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        with lock:
+            if client_id not in self._results:
+                return False
+            if (refused := getattr(self, "_refused_client_ids",
+                                   None)) is not None:
+                refused.add(client_id)
+            try:
+                self.abort_request(client_id)
+            except (RuntimeError, ValueError, OSError) as err:
+                logger.warning(f"Failed aborting client_id {client_id}: {err}")
+            self._pop_result(client_id)
+            return True
 
     def __enter__(self):
         return self
@@ -2024,6 +2074,7 @@ class AwaitResponseHelper:
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
         self.worker = worker
+        self.io_gate: Optional[Callable[[], None]] = None
         self.handler_kind: AwaitResponseHelper.HandlerKind = AwaitResponseHelper.HandlerKind.unknown
         self.enable_postprocprocess_parallel = self.worker.enable_postprocess_parallel
         # The error responses when submit request failed will be put here
@@ -2111,6 +2162,8 @@ class AwaitResponseHelper:
             # _await_any_response) is also a clear signal to broadcast
             # and stop the thread.
             return self._broadcast_event_loop_error(e)
+        if responses and (wait_for_io := self.io_gate) is not None:
+            wait_for_io()
         self.process_and_handle_responses(responses)
 
         # Even when await_responses returned normally (e.g. via
@@ -2256,6 +2309,23 @@ class AwaitResponseHelper:
         if async_queues:
             _SyncQueue.notify_many(event_loop, async_queues)
 
+    def _forward_packed_updates(self, responses: Iterable,
+                                batches: list[list[PostprocWorker.Input
+                                                   | PackedPostprocDelivery]],
+                                clients: StreamingClients) -> Iterable:
+        """Keep fallback records in place relative to each lane's packed updates."""
+        for response in responses:
+            if not isinstance(response, PackedPostprocBucket):
+                yield response
+            elif (not self.worker._has_background_error()
+                  and not self.worker._refused_client_ids
+                  and not getattr(self.worker.postproc_queues[0], "relay", None)
+                  and clients.accepts(response.metadata, response.lane,
+                                      len(batches))):
+                batches[response.lane].append(response.delivery)
+            else:
+                yield from response.delivery.responses()
+
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
         prepared_fallback: list[object] = []
@@ -2294,8 +2364,13 @@ class AwaitResponseHelper:
                           postproc_batches=postproc_batches,
                           rsp_batch=rsp_batch)
         else:
-            for response in responses:
-
+            records = responses
+            if postproc_batches and (clients := getattr(
+                    self.worker, "_streaming_clients", None)) is not None:
+                records = self._forward_packed_updates(responses,
+                                                       postproc_batches,
+                                                       clients)
+            for response in records:
                 if isinstance(response, PackedResponses):
                     packed.append(response)
                     continue
@@ -2343,9 +2418,20 @@ class AwaitResponseHelper:
                 self.worker._pop_result(client_id)
 
         if postproc_batches:
-            for wid, batch in enumerate(postproc_batches):
-                if batch:
-                    self.worker.postproc_queues[wid].put(batch)
+            pp_queues = self.worker.postproc_queues
+            relay = (getattr(pp_queues[0], "relay", None)
+                     if pp_queues else None)
+            if relay is not None:
+                relay.dispatch_batches(
+                    self.worker,
+                    postproc_batches,
+                    rsp_batch,
+                    release_response=release_undelivered_response,
+                )
+            else:
+                for wid, batch in enumerate(postproc_batches):
+                    if batch:
+                        pp_queues[wid].put(batch)
 
         if rsp_batch:
             if (lanes := self.worker.frontend_result_queues) is not None:
@@ -2514,6 +2600,7 @@ def _send_rsp_to_postproc(
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
     """Shard a raw response to the postproc workers (batched or direct put)."""
     result = worker._results.get(response.client_id, None)
+    sampling_params = None
     if result is None and isinstance(response, ErrorResponse):
         # The error of a request that registered no result, such as one its
         # submit rejected: the postproc worker passes an ErrorResponse through
@@ -2522,6 +2609,17 @@ def _send_rsp_to_postproc(
     else:
         sampling_params, postproc_params, disaggregated_params = (
             _get_params_for_first_rsp(worker, response.client_id))
+        # A streaming request can finish in its first response. _get_logprobs
+        # already cleared that result's temporary logprob parameters.
+        if (sampling_params is not None and
+            (clients := getattr(worker, "_streaming_clients", None)) is not None
+                and type(response) is LlmResponse
+                and response.result is not None and not response.result.is_final
+                and response.client_id is not None and result._streaming
+                and result._logprob_params is None
+                and not sampling_params.return_perf_metrics
+                and is_wire_id(response.client_id)):
+            clients.add(response.client_id)
         inp = PostprocWorker.Input(
             response,
             # sampling_params is necessary for creating fake GenerationResult
@@ -2537,7 +2635,23 @@ def _send_rsp_to_postproc(
     # Bucketing is used instead of random dispatching because the
     # incremental detokenization during postprocessing relies on the
     # prior CompletionOutput of a given request.
-    pid = response.client_id % worker.postproc_config.num_postprocess_workers
+    n_workers = worker.postproc_config.num_postprocess_workers
+    pp_queues = worker.postproc_queues
+    relay = getattr(pp_queues[0], "relay", None) if pp_queues else None
+    if relay is not None:
+        if result is not None:
+            stored_lane = getattr(result, "_postproc_lane", None)
+            if stored_lane is not None:
+                pid = stored_lane
+            elif sampling_params is not None:
+                pid = relay.pick_lane(response.client_id)
+                result._postproc_lane = pid
+            else:
+                pid = postproc_lane(response.client_id, n_workers)
+        else:
+            pid = relay.pick_lane(response.client_id)
+    else:
+        pid = postproc_lane(response.client_id, n_workers)
 
     if postproc_batches is None:
         worker.postproc_queues[pid].put(inp)

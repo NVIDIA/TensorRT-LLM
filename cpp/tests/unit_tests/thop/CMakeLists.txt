@@ -111,6 +111,10 @@ if(${BUILD_PYT})
       target_compile_definitions(torch${family}RegistrationTest
                                  PRIVATE TLLM_TEST_HAS_DSPARK_ATTENTION_H8)
     endif()
+    if(family STREQUAL "Moe" AND "103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
+      target_compile_definitions(torch${family}RegistrationTest
+                                 PRIVATE TLLM_TEST_HAS_SM103_DRAFT_MOE)
+    endif()
     if(family STREQUAL "Decoding" AND TARGET dspark_markov_sm103_src)
       target_compile_definitions(torch${family}RegistrationTest
                                  PRIVATE TLLM_TEST_HAS_DSPARK_MARKOV)

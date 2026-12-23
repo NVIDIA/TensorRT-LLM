@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Optional, TypedDict, Union
 
 from fastapi.responses import Response
 
-from tensorrt_llm.serve._base.serving import BaseServing
+from tensorrt_llm.serve.api.visual_gen.errors import \
+    create_visual_gen_error_response
 from tensorrt_llm.serve.api.visual_gen.protocol import (ImageEditRequest,
                                                         ImageGenerationRequest,
                                                         VideoGenerationRequest)
@@ -32,8 +33,10 @@ class VisualGenServingArgs(TypedDict):
     media_load_executor: ThreadPoolExecutor
 
 
-class VisualGenBaseServing(BaseServing):
+class VisualGenBaseServing:
     """Shared state and helpers of the VisualGen serving classes."""
+
+    create_error_response = staticmethod(create_visual_gen_error_response)
 
     def __init__(self, *, generator: "VisualGen", model: str,
                  media_storage_path: Path,

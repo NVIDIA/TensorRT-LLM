@@ -2256,8 +2256,24 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
     planner: Literal["lpt", "cost"] = Field(
         default="lpt",
         description=
-        "Weigh each expert by its counted routes (lpt), or by its modelled MegaMoE cost "
-        "(active experts and routed rows per rank; better at EP16 / EP32).",
+        "LPT uses route counts. Cost estimates MegaMoE work from active experts and routed picks. "
+        "On SM103, cost automatically uses a 256-row model tile from 512 planning rows per rank "
+        "in each pass, even without a target.",
+        status="prototype")
+    cost_min_batch_size_per_rank: Optional[PositiveInt] = Field(
+        default=None,
+        strict=True,
+        le=2**31 - 1,  # Match the executor batch size type (SizeType32).
+        description=
+        "Requires planner='cost'. Specify a positive integer for the minimum planning batch per EP rank. "
+        "This lower bound applies only to round max_migrations of the initial adaptation. "
+        "Higher measured loads take precedence. None uses measured rows. "
+        "An earlier deadline can freeze placement before this round. "
+        "A deadline without fresh rows skips planning. The lower bound never applies during re-adaptation. "
+        "Main uses one plus the draft length of rank zero's last counted forward. "
+        "Other passes use their registered rows per request. "
+        "Leave this field unset if draft length varies or steady load is unknown. "
+        "A high minimum can increase migration work. Route counters and migration thresholds stay unchanged.",
         status="prototype")
     min_pos: int = Field(
         default=0,
@@ -2321,6 +2337,13 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "
         "normalized routing distribution delta; 0 disables extrapolation.",
         status="prototype")
+
+    @model_validator(mode="after")
+    def _validate_cost_min_batch_size(self) -> "MoeWarmupPlacementConfig":
+        if self.cost_min_batch_size_per_rank is not None and self.planner != "cost":
+            raise ValueError(
+                "cost_min_batch_size_per_rank requires planner='cost'")
+        return self
 
 
 class _MoeLoadBalancerConfigBase(StrictBaseModel):
@@ -2803,7 +2826,7 @@ class MoeConfig(StrictBaseModel):
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
         "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
-        "attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; "
+        "attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "
         "ignored otherwise.",
         status="prototype",
     )
@@ -2811,7 +2834,8 @@ class MoeConfig(StrictBaseModel):
     use_low_precision_moe_combine: bool = Field(
         default=False,
         description=
-        "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance."
+        "Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets "
+        "use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput."
     )
 
     @field_validator("load_balancer", mode="before")
@@ -2987,7 +3011,8 @@ class AttentionDpConfig(StrictBaseModel):
         "passed over in 64 admitting rounds is admitted next. Useful on "
         "disaggregated generation workers. Has no effect with "
         "kv_cache_routing_conversation_affinity, or with "
-        "enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
+        "enable_kv_cache_aware_routing when KV cache block reuse is enabled. "
+        "You cannot combine it with enable_work_aware_routing.",
         status="prototype")
     enable_cuda_graph_bucket_routing: bool = Field(
         default=False,
@@ -3000,7 +3025,8 @@ class AttentionDpConfig(StrictBaseModel):
         "multi-return (child) requests, with "
         "kv_cache_routing_conversation_affinity, or when "
         "enable_kv_cache_aware_routing uses the KV cache-aware router (KV "
-        "cache block reuse on, no helix context parallelism).",
+        "cache block reuse on, no helix context parallelism). It also has no "
+        "effect when enable_work_aware_routing builds the work-aware router.",
         status="prototype")
     enable_kv_cache_aware_routing: bool = Field(
         default=False,
@@ -3133,6 +3159,29 @@ class AttentionDpConfig(StrictBaseModel):
         "another rank; 0 waits without limit. Only used when "
         "kv_cache_routing_strict_conversation_affinity is True.",
         status="prototype")
+    enable_work_aware_routing: bool = Field(
+        default=False,
+        description=
+        "Route attention-DP requests by estimated uncached prefill instead of "
+        "prompt length. A request's estimate is its prompt length minus the "
+        "longest of its conversation's last 8 prompt lengths that does not "
+        "exceed it. A request without conversation_params.conversation_id, or "
+        "without such a length, counts its whole prompt. A rank's load is the "
+        "prefill that its context requests have left, including requests that "
+        "wait for an asynchronous connector load. Before the connector answers "
+        "for a request's allocation, the request counts the smaller of its "
+        "estimate and its remaining context. Afterwards, it counts its "
+        "remaining context. New requests go, largest first, to the "
+        "least-loaded rank with room below max_num_active_requests for each of "
+        "their sequences. An n>1 request adds its estimate for each sequence. "
+        "Use it on context servers whose KV cache connector saves the prompts "
+        "they compute to a pool that every attention-DP rank loads from. For "
+        "mooncake-store, that is role 'both' without host_tier_chain, on a "
+        "disaggregated server. Without such a connector, the server logs a "
+        "warning and routes by load. You cannot combine it with "
+        "enable_kv_cache_aware_routing, kv_cache_routing_conversation_affinity "
+        "or enable_kv_balanced_admission.",
+        status="prototype")
 
     @model_validator(mode='after')
     def validate_attention_dp_config(self) -> 'AttentionDpConfig':
@@ -3168,6 +3217,15 @@ class AttentionDpConfig(StrictBaseModel):
                 "attention_dp_config.kv_cache_routing_home_wait_rounds and "
                 "kv_cache_routing_strict_conversation_affinity cannot be combined"
             )
+        if self.enable_work_aware_routing and (
+                self.enable_kv_cache_aware_routing
+                or self.kv_cache_routing_conversation_affinity
+                or self.enable_kv_balanced_admission):
+            raise ValueError(
+                "attention_dp_config.enable_work_aware_routing cannot be "
+                "combined with enable_kv_cache_aware_routing, "
+                "kv_cache_routing_conversation_affinity or "
+                "enable_kv_balanced_admission")
         return self
 
 
@@ -3920,6 +3978,32 @@ class MooncakeStoreConfig(StrictBaseModel):
         return value
 
 
+class KvCacheConnectorAdmissionConfig(StrictBaseModel):
+    """Admission-time connector queries for the KVCacheManagerV2 scheduler.
+
+    The scheduler asks a connector that declares
+    `KvCacheConnectorScheduler.supports_admission_query` for a first context
+    chunk's prefix during admission. It asks after it sizes the chunk and
+    allocates its pages, and then books the pages that a shifting offer needs.
+    Under enable_swa_scratch_reuse, or when a layer group has a sliding window,
+    prepare_resources grows those pages instead. When the KV cache cannot give
+    those pages, the scheduler still admits the chunk in that iteration. If
+    prepare_resources cannot grow them either, it serves only the whole blocks
+    that the chunk's pages hold.
+    """
+    max_uncharged_parks: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description="The maximum number of first context chunks per scheduling "
+        "iteration that the scheduler admits without a charge to "
+        "max_num_tokens. Each such chunk has at least two KV blocks, and the "
+        "connector loads its prefix asynchronously. These chunks still take a "
+        "batch slot and keep their pages. The cap limits the batch slots, KV "
+        "pages and store reads that they use in each iteration. It has an "
+        "effect only with a connector that loads asynchronously, for example "
+        "mooncake-store with async_load: true. 0 charges every chunk.")
+
+
 class KvCacheConnectorConfig(StrictBaseModel):
     """Configuration for the KV Cache Connector.
 
@@ -3981,6 +4065,24 @@ class KvCacheConnectorConfig(StrictBaseModel):
         "connector tracks never shrink. Admission rejects, with a per-request error, any "
         "request that needs decode; context-only requests and beam-width-one "
         "requests with max_tokens=1 are accepted.")
+
+    admission_query: Optional[KvCacheConnectorAdmissionConfig] = Field(
+        default=None,
+        status="prototype",
+        description="Ask the connector for a first context chunk's prefix while "
+        "the scheduler admits it, instead of after the batch is final. None "
+        "keeps final-batch queries. {} enables admission queries and page "
+        "booking, with no booking under enable_swa_scratch_reuse or with a "
+        "sliding-window layer group. max_uncharged_parks > 0 also admits "
+        "chunks that park for an asynchronous load without a token charge. "
+        "Requires KVCacheManagerV2 and disable_overlap_scheduler=True, which "
+        "the server checks at startup. It also needs context chunking: "
+        "enable_chunked_prefill=True, or the chunking that "
+        "kv_cache_config.block_reuse_config.enable_branch_snapshot forces on a "
+        "model with SWA layers. Without chunking it has no effect. The "
+        "executor ignores it and logs a warning under attention DP, for a "
+        "capacity-only role, for prefix-reservation connectors, and for "
+        "connectors without supports_admission_query.")
 
     @model_validator(mode="after")
     def _resolve_preset(self) -> "KvCacheConnectorConfig":
@@ -7289,6 +7391,26 @@ class RemoteDonorConfig(StrictBaseModel):
         "(a remainder below one chunk is not donated; the rank logs the size "
         "it donates).")
 
+    ranks: Optional[List[_StrictNonNegativeInt]] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "Per-server MPI ranks (`mapping.rank`) that donate host memory to "
+        "remote cache levels (default None: all ranks donate). Ranks outside "
+        "this list skip donation, and automatic host-tier sizing subtracts "
+        "only donating co-located ranks. When using "
+        "`remote_cache_config.level.expected.num_donors`, set it to the count "
+        "of donating ranks across all servers.")
+
+    @field_validator("ranks", mode="after")
+    @classmethod
+    def _check_ranks(cls, value):
+        if value is not None and (not value or len(set(value)) != len(value)):
+            raise ValueError(
+                "remote_cache_config.donor.ranks must be a nonempty list "
+                f"without duplicates, got {value}")
+        return value
+
 
 class RemoteExpectedDonorsConfig(StrictBaseModel):
     """The job's donors and claims, which only the launcher can count."""
@@ -7776,6 +7898,22 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler "
         "without pipeline parallelism.")
 
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    disagg_gen_prealloc_tokens: _StrictNonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Extra KV cache tokens preallocated on disaggregated generation "
+        "admission (default 0 disables preallocation). Consumed as credit "
+        "across early decode steps, returning speculative rewind tokens to "
+        "credit instead of shrinking preallocated blocks; falls back to the "
+        "base target and reclaims unused preallocated blocks on demand under "
+        "tight GPU memory. Only used by KV cache manager v2 (non-draft, "
+        "without block reuse, pipeline parallelism, helix CP, sparse KV "
+        "offload, SWA scratch reuse, history-managing KV compression, or a "
+        "custom gen-init admission gate); ignored with a warning on "
+        "unsupported generation worker configurations.")
+
     enable_kv_pool_rebalance: bool = Field(
         default=False,
         status="prototype",
@@ -8153,6 +8291,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             if self.enable_kv_pool_rebalance:
                 raise ValueError(
                     "KDA 2FP4 replay requires enable_kv_pool_rebalance=False.")
+        return self
+
+    @model_validator(mode='after')
+    def validate_v2_host_scheduling_options(self) -> 'KvCacheConfig':
+        if (self.use_kv_cache_manager_v2 is False
+                and self.disagg_gen_prealloc_tokens > 0):
+            raise ValueError(
+                "kv_cache_config.disagg_gen_prealloc_tokens requires "
+                "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
     @model_validator(mode='after')
@@ -9648,6 +9795,35 @@ def generation_prompt_readers(
     return [name for name, on in full_prompt_readers.items() if on]
 
 
+class ExecutorRuntimeConfig(StrictBaseModel):
+    """Configure executor I/O scheduling and streaming response delivery."""
+
+    stagger_stream_interval: bool = Field(
+        default=False,
+        description="Spread periodic stream responses across decoding iterations "
+        "by request ID. Keep the first content and final emission rules.")
+    stage_responses: bool = Field(
+        default=False,
+        description=
+        "With overlap and pipeline parallel size 1, publish responses "
+        "at the next GPU wait without changing request intake. This can add "
+        "one iteration. Early first tokens bypass staging.")
+    rank0_io_gate_ms: int = Field(
+        default=0,
+        ge=0,
+        le=30,
+        description="Maximum delay in milliseconds for rank-zero MPI worker I/O "
+        "during a forward or sampling launch. Requires overlap and pipeline "
+        "parallel size 1. Zero disables the gate. A positive value replaces "
+        "the intake wait of enable_client_io_during_gpu_wait but preserves "
+        "its response staging.")
+    packed_postproc: bool = Field(
+        default=False,
+        description="Forward packed stream updates from attention DP peers to "
+        "MPI worker-side IPC postprocessing workers. Requires the engine "
+        "protocol mode to be off and num_postprocess_workers above zero.")
+
+
 class TorchLlmArgs(BaseLlmArgs):
     # PyTorch backend specific configurations
     generation_config: Literal["auto", "trtllm"] = Field(
@@ -10026,15 +10202,20 @@ class TorchLlmArgs(BaseLlmArgs):
         "iter_perf_stats_interval iterations while enable_iter_perf_stats is true.",
         status="beta")
 
+    executor_runtime_config: Optional[ExecutorRuntimeConfig] = Field(
+        default=None,
+        description=
+        "Optional executor I/O scheduling and response delivery settings.",
+        status="prototype")
+
     enable_client_io_during_gpu_wait: bool = Field(
         default=False,
         description=
-        "With the overlap scheduler, publish the iteration's responses and "
-        "parse newly received requests while the executor waits on the GPU, "
-        "so the response and request threads do not compete with the "
-        "executor's own host work. Responses reach clients up to one "
-        "iteration later, and a new request is scheduled up to one iteration "
-        "later.",
+        "With overlap and pipeline parallel size 1, publish responses and "
+        "parse new requests during GPU waits. Either can take one extra "
+        "iteration. Early first tokens bypass staging. A positive "
+        "executor_runtime_config.rank0_io_gate_ms replaces the intake wait "
+        "but preserves response staging.",
         status="prototype")
 
     gen_prompt_tail_tokens: Optional[int] = Field(
@@ -10206,7 +10387,9 @@ class TorchLlmArgs(BaseLlmArgs):
         "Controls checkpoint storage I/O independently of checkpoint format. "
         "'auto' selects rank-striped read-ahead for compatible built-in "
         "PyTorch/HF loads and selects native I/O otherwise. "
-        "'native' preserves the existing loader. "
+        "'native' starts no background readers: it prefetches the checkpoint "
+        "into the page cache when host memory allows, then maps each "
+        "SafeTensors file one time. "
         "'rank_striped_read_ahead' lets node-local ranks read disjoint "
         "SafeTensors extents while native mapping, materialization, and H2D "
         "continue. For 'auto' and 'rank_striped_read_ahead', incompatible "
@@ -11491,6 +11674,26 @@ class TorchLlmArgs(BaseLlmArgs):
                 "attention DP or relaxed acceptance, or an embedded DSpark draft without "
                 "pipeline parallelism, and no rejection sampling, penalties or watermark_config"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_executor_runtime_config(self) -> 'TorchLlmArgs':
+        config = self.executor_runtime_config
+        if config is None:
+            return self
+        if ((config.stage_responses or config.rank0_io_gate_ms)
+                and (self.disable_overlap_scheduler
+                     or self.pipeline_parallel_size > 1)):
+            logger.warning("stage_responses and rank0_io_gate_ms require the "
+                           "overlap scheduler and pipeline_parallel_size=1.")
+        if config.packed_postproc and (not self.enable_attention_dp
+                                       or not self.num_postprocess_workers):
+            logger.warning("packed_postproc requires attention DP and IPC "
+                           "postprocessing workers on the MPI worker.")
+        if self.orchestrator_type == "ray" and (config.rank0_io_gate_ms
+                                                or config.packed_postproc):
+            logger.warning(
+                "rank0_io_gate_ms and packed_postproc require an MPI worker.")
         return self
 
     @model_validator(mode="after")

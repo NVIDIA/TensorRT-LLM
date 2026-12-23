@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import struct
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
 from starlette.applications import Starlette
@@ -41,6 +42,9 @@ from tensorrt_llm.visual_gen.session_errors import (
     SessionLeaseExpired,
     SessionQueueFull,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 pytestmark = pytest.mark.cpu_only
 
@@ -84,7 +88,7 @@ class _FakeTensor:
 class _FakeInputSpec:
     name: str
     type: str
-    dtype: Optional[_FakeDtype] = None
+    dtype: _FakeDtype | torch.dtype | None = None
     shape: Optional[Tuple[int, ...]] = None
     policy: str = "queued"
     default: Any = None
@@ -155,11 +159,14 @@ class _FakeResult:
 class _FakeResultsIterator:
     def __init__(self, queue: "asyncio.Queue[Optional[_FakeResult]]"):
         self._queue = queue
+        self.exited = asyncio.Event()
+        self.done_read = asyncio.Event()
 
     async def __aenter__(self) -> "_FakeResultsIterator":
         return self
 
     async def __aexit__(self, *exc) -> bool:
+        self.exited.set()
         return False
 
     def __aiter__(self) -> "_FakeResultsIterator":
@@ -171,6 +178,8 @@ class _FakeResultsIterator:
             raise StopAsyncIteration
         if isinstance(item, BaseException):
             raise item
+        if item.done:
+            self.done_read.set()
         return item
 
 
@@ -186,6 +195,7 @@ class _FakeSession:
         self.capabilities = capabilities
         self._on_submit = on_submit
         self._queue: asyncio.Queue[Optional[_FakeResult]] = asyncio.Queue()
+        self._results = _FakeResultsIterator(self._queue)
         self.submitted: List[Dict[str, Any]] = []
         self.closed_count = 0
         self._advance_counter = 0
@@ -205,7 +215,7 @@ class _FakeSession:
         return idx
 
     def results(self) -> _FakeResultsIterator:
-        return _FakeResultsIterator(self._queue)
+        return self._results
 
     async def close_async(self) -> None:
         self.closed_count += 1
@@ -458,6 +468,42 @@ def test_lockstep_session_end_to_end_ordering(monkeypatch):
     assert fake_session.submitted == [{"action": [0.1, 0.2]}, {"action": [0.3, 0.4]}]
 
 
+def test_binary_submit_and_non_contiguous_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    action = _FakeInputSpec(name="action", type="tensor", dtype=torch.float32, shape=(2, 2))
+    video = torch.arange(12, dtype=torch.uint8).reshape(1, 1, 2, 2, 3).transpose(2, 3)
+    assert not video.is_contiguous()
+    result = _FakeResult(
+        sequence=0, advance_index=0, _outputs={"video": video}, position={"video": (0, 1)}
+    )
+    session = _FakeSession(
+        request_id=35,
+        capabilities=_video_caps(inputs=(action,), lockstep=True),
+        initial_results=[result],
+    )
+    app = _make_app(_FakeGenerator(lambda *_: session), monkeypatch)
+    payload = struct.pack("<4f", 0.25, -1.0, 2.5, 0.0)
+
+    with TestClient(app).websocket_connect("/v1/sessions") as ws:
+        ws.send_json({"type": "open", "prompt": "hi"})
+        assert ws.receive_json()["type"] == "opened"
+        ws.send_json({"type": "submit", "inputs": [{"name": "action", "bytes": len(payload)}]})
+        ws.send_bytes(payload)
+        assert ws.receive_json() == {"type": "admitted", "advance_index": 0}
+        header = ws.receive_json()
+        assert header["type"] == "result"
+        assert header["streams"][0]["shape"] == list(video.shape)
+        assert ws.receive_bytes() == bytes([0, 1, 2, 6, 7, 8, 3, 4, 5, 9, 10, 11])
+        ws.send_json({"type": "close"})
+        assert ws.receive_json() == {"type": "closed"}
+
+    admitted = session.submitted[0]["action"]
+    assert admitted.dtype == torch.float32
+    assert admitted.shape == (2, 2)
+    assert admitted.tolist() == [[0.25, -1.0], [2.5, 0.0]]
+
+
 def test_refused_submits_keep_connection_open_and_drain_binary_bytes(monkeypatch):
     caps = _video_caps(
         inputs=(
@@ -552,10 +598,37 @@ def test_invalid_open_messages_return_error_and_close_1008(monkeypatch, bad_open
         err = json.loads(ws.receive_text())
         assert err["type"] == "error"
         assert err["code"] == "invalid_request"
-        with pytest.raises(Exception):
-            ws.receive_text()
+        frame = ws.receive()
+        assert frame["type"] == "websocket.close"
+        assert frame["code"] == WS_CLOSE_POLICY_VIOLATION
 
     assert gen.opened_calls == []
+
+
+def test_missing_open_times_out_before_engine_admission() -> None:
+    generator = _FakeGenerator(lambda *_: pytest.fail("The engine must not open a session"))
+    handler = VisualGenSessionHandler(generator=generator, open_timeout_s=0.05)
+    messages = asyncio.Queue()
+    messages.put_nowait({"type": "websocket.connect"})
+    sent = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    async def run() -> None:
+        ws = WebSocket({"type": "websocket"}, messages.get, send)
+        await asyncio.wait_for(handler.handle(ws), timeout=3)
+
+    asyncio.run(run())
+    accepted, error, closed = sent
+    assert accepted["type"] == "websocket.accept"
+    detail = json.loads(error["text"])
+    assert detail["type"] == "error"
+    assert detail["code"] == "invalid_request"
+    assert "open" in detail["message"]
+    assert closed["type"] == "websocket.close"
+    assert closed["code"] == WS_CLOSE_POLICY_VIOLATION
+    assert generator.opened_calls == []
 
 
 def test_open_engine_busy_and_shutting_down(monkeypatch):
@@ -642,23 +715,20 @@ def test_client_disconnect_closes_session(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+class _CloseAfterResultsExit(_FakeSession):
+    async def close_async(self) -> None:
+        self._queue.put_nowait(SessionEnded("session closed"))
+        await asyncio.wait_for(self.results().exited.wait(), timeout=2)
+        self.closed_count += 1
+
+
 def test_client_close_delivers_closed_when_send_loop_exits_before_close_completes(monkeypatch):
     """P0 regression: client close sends ``closed`` + 1000 even if _send_loop exits first.
 
     close_async wakes results() with SessionEnded before the worker confirms close.
     The handler must not cancel _recv_loop before it sends ``closed`` + 1000.
     """
-
-    class _SlowCloseSession(_FakeSession):
-        async def close_async(self) -> None:
-            self.closed_count += 1
-            # Mimic real SessionChannel.request_close(): immediately wake the
-            # results iterator with SessionEnded while worker teardown is still
-            # in progress.
-            self._queue.put_nowait(SessionEnded("client closed"))
-            await asyncio.sleep(0.05)
-
-    fake_session = _SlowCloseSession(request_id=20, capabilities=_video_caps())
+    fake_session = _CloseAfterResultsExit(request_id=20, capabilities=_video_caps())
     app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
 
     with TestClient(app).websocket_connect("/v1/sessions") as ws:
@@ -679,14 +749,7 @@ def test_malformed_message_delivers_1008_when_send_loop_exits_before_close_compl
 
     Ensures the terminal frame is still sent even if _send_loop exits before close completes.
     """
-
-    class _SlowCloseSession(_FakeSession):
-        async def close_async(self) -> None:
-            self.closed_count += 1
-            self._queue.put_nowait(SessionEnded("client error"))
-            await asyncio.sleep(0.05)
-
-    fake_session = _SlowCloseSession(request_id=21, capabilities=_video_caps())
+    fake_session = _CloseAfterResultsExit(request_id=21, capabilities=_video_caps())
     app = _make_app(_FakeGenerator(lambda _p, _params: fake_session), monkeypatch)
 
     with TestClient(app).websocket_connect("/v1/sessions") as ws:
@@ -699,6 +762,8 @@ def test_malformed_message_delivers_1008_when_send_loop_exits_before_close_compl
         frame = ws.receive()
         assert frame["type"] == "websocket.close"
         assert frame["code"] == WS_CLOSE_POLICY_VIOLATION
+
+    assert fake_session.closed_count == 1
 
 
 def test_done_waits_for_fully_received_in_flight_submit_before_sending_done(monkeypatch):
@@ -714,7 +779,7 @@ def test_done_waits_for_fully_received_in_flight_submit_before_sending_done(monk
             # Push terminal result right away so _send_loop sees done=True while
             # submit_async is still awaiting engine admission.
             self._queue.put_nowait(_FakeResult(sequence=0, advance_index=None, done=True))
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(self.results().done_read.wait(), timeout=2)
             raise SessionEnded("session ended before admission")
 
     fake_session = _SubmitRacingDoneSession(
@@ -1023,6 +1088,13 @@ def test_session_open_request_field_parity_with_video_generation_request():
 
 def test_lease_expired_blocks_queued_rejection_from_slipping_before_1011():
     """Keep pending replies off the wire after the lease expires."""
+    rejection_pending = asyncio.Event()
+
+    class _RejectingCapabilities(_FakeCapabilities):
+        def input(self, name: str) -> _FakeInputSpec:
+            assert name == "unknown"
+            rejection_pending.set()
+            raise ValueError(f"unknown input {name!r}")
 
     class _ExpiringResult(_FakeResult):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1043,7 +1115,7 @@ def test_lease_expired_blocks_queued_rejection_from_slipping_before_1011():
     )
     fake_session = _FakeSession(
         request_id=26,
-        capabilities=_video_caps(),
+        capabilities=_RejectingCapabilities(streams=_video_caps().streams),
         initial_results=[result],
     )
     handler = VisualGenSessionHandler(
@@ -1083,14 +1155,18 @@ def test_lease_expired_blocks_queued_rejection_from_slipping_before_1011():
                     ),
                 }
             )
-            await asyncio.sleep(0.01)
+            await rejection_pending.wait()
             result.expired = True
             await block_send.wait()
 
         async def close(self, code: int = 1000) -> None:
             events.append(("close", code))
 
-    asyncio.run(handler.handle(_ProbeWebSocket()))  # type: ignore[arg-type]
+    async def run() -> None:
+        await asyncio.wait_for(handler.handle(_ProbeWebSocket()), timeout=3)  # type: ignore[arg-type]
+
+    asyncio.run(run())
+    assert result.expired
 
     assert events == ["opened", "result", ("close", WS_CLOSE_INTERNAL_ERROR)]
     assert fake_session.closed_count == 1
@@ -1238,7 +1314,7 @@ def test_external_cancellation_during_open_cancels_open_task():
             nonlocal open_cancelled
             open_started.set()
             try:
-                await asyncio.sleep(10)
+                await asyncio.Event().wait()
             except asyncio.CancelledError:
                 open_cancelled = True
                 raise
@@ -1269,7 +1345,7 @@ def test_external_cancellation_during_open_cancels_open_task():
 
     async def _run() -> None:
         task = asyncio.create_task(handler.handle(_IdleWebSocket()))  # type: ignore[arg-type]
-        await open_started.wait()
+        await asyncio.wait_for(open_started.wait(), timeout=2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1293,6 +1369,7 @@ def test_done_racing_mid_binary_drain_exits_cleanly():
 
     class _RacingDrainWebSocket:
         def __init__(self) -> None:
+            self._first_drained = False
             self._incoming: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
             self._incoming.put_nowait(
                 {"type": "websocket.receive", "text": json.dumps({"type": "open", "prompt": "hi"})}
@@ -1302,13 +1379,13 @@ def test_done_racing_mid_binary_drain_exits_cleanly():
             return None
 
         async def receive(self) -> Dict[str, Any]:
+            if self._first_drained:
+                # Finish the session while the receiver waits for the second binary frame.
+                events.append("waiting_for_second_frame")
+                fake_session.push_result(_FakeResult(sequence=0, advance_index=None, done=True))
             frame = await self._incoming.get()
             if frame.get("bytes") == b"a":
-                # Emit terminal result right as the first drained frame completes.
-                fake_session._queue.put_nowait(
-                    _FakeResult(sequence=0, advance_index=None, done=True)
-                )
-                await asyncio.sleep(0.01)
+                self._first_drained = True
             return frame
 
         async def send_text(self, text: str) -> None:
@@ -1340,7 +1417,7 @@ def test_done_racing_mid_binary_drain_exits_cleanly():
         await asyncio.wait_for(handler.handle(_RacingDrainWebSocket()), timeout=1.0)  # type: ignore[arg-type]
 
     asyncio.run(_run())
-    assert events == ["opened", "done", ("close", 1000)]
+    assert events == ["opened", "waiting_for_second_frame", "done", ("close", 1000)]
 
 
 def test_overflow_json_float_is_rejected(monkeypatch):
@@ -1494,13 +1571,14 @@ def test_lease_expired_observed_before_send_done_wins_same_tick_race():
 def test_external_cancellation_during_non_host_close_still_closes_session():
     """Finish closing the device session even when the caller cancels the handler."""
     close_started = asyncio.Event()
+    allow_close = asyncio.Event()
     close_finished = asyncio.Event()
 
     class _SlowDeviceCloseSession(_FakeSession):
         async def close_async(self) -> None:
             close_started.set()
             self.closed_count += 1
-            await asyncio.sleep(0.02)
+            await allow_close.wait()
             close_finished.set()
 
     caps = _FakeCapabilities(
@@ -1542,10 +1620,11 @@ def test_external_cancellation_during_non_host_close_still_closes_session():
 
     async def _run() -> None:
         task = asyncio.create_task(handler.handle(_SimpleWebSocket()))  # type: ignore[arg-type]
-        await close_started.wait()
+        await asyncio.wait_for(close_started.wait(), timeout=2)
         task.cancel()
+        allow_close.set()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            await asyncio.wait_for(task, timeout=2)
         await asyncio.wait_for(close_finished.wait(), timeout=1.0)
 
     asyncio.run(_run())

@@ -1479,8 +1479,9 @@ private:
             // Check TWOSHOT constraint: seq_len >= tp_size
             if (mStrategy == AllReduceStrategyType::TWOSHOT && seq_len < mGroup.size())
             {
-                TLLM_LOG_WARNING("TWOSHOT strategy requires seq_len >= tp_size (%zu < %zu), falling back to ONESHOT",
-                    seq_len, mGroup.size());
+                TLLM_LOG_WARNING_ONCE("allreduce/twoshot_seq_len_fallback",
+                    "TWOSHOT strategy requires seq_len >= tp_size (%zu < %zu), falling back to ONESHOT", seq_len,
+                    mGroup.size());
                 return AllReduceStrategyType::ONESHOT;
             }
             return mStrategy;

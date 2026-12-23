@@ -48,7 +48,8 @@ from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 
 if TYPE_CHECKING:
     from tensorrt_llm.executor.ipc import IpcQueue
-    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
+    from tensorrt_llm.llmapi.llm_args import (KvCacheConnectorAdmissionConfig,
+                                              StoreHostDonorConfig)
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
@@ -78,7 +79,8 @@ from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
 from .config_utils import (is_decode_only, is_minimax_m3,
                            resolve_cache_transceiver_config,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
-from .connectors.kv_cache_connector import KvCacheConnectorManager
+from .connectors.kv_cache_connector import (KvCacheConnectorManager,
+                                            KvCacheConnectorScheduler)
 from .connectors.registry import uses_connector
 from .dwdp import DwdpManager, get_global_dwdp_manager
 from .engine.cuda_graph import decode_tokens_per_forward
@@ -489,6 +491,44 @@ def _validate_speculative_connector(spec_config: Optional[SpeculativeConfig],
         raise
 
 
+def _validate_connector_admission_query(
+        admission_query: Optional["KvCacheConnectorAdmissionConfig"],
+        connector: KvCacheConnectorManager, scheduler_cls: Optional[type],
+        disable_overlap_scheduler: bool) -> None:
+    """Refuse admission-time connector queries next to the overlap scheduler.
+
+    This runs before KV cache estimation and warmup, and shuts the connector
+    down before it raises. The executor repeats the check once it binds the
+    connector (`PyExecutor._check_admission_query_config`). This check skips
+    every case where the executor only warns. These are attention DP, a
+    capacity-only role, and a connector without `supports_admission_query`.
+    A scheduler that implements `reserve_prefix` may reserve its prefix
+    instead, which the executor decides later, so this check leaves it to the
+    executor.
+
+    Args:
+        admission_query: `kv_connector_config.admission_query`.
+        connector: The constructed connector manager.
+        scheduler_cls: The connector scheduler class, or None.
+        disable_overlap_scheduler: The resolved
+            `llm_args.disable_overlap_scheduler`.
+
+    Raises:
+        NotImplementedError: When the overlap scheduler is on and the
+            executor would ask this connector at admission.
+    """
+    if (admission_query is None or disable_overlap_scheduler
+            or not connector.admission_query_capable
+            or connector.capacity_only):
+        return
+    if getattr(scheduler_cls, "reserve_prefix",
+               None) is not KvCacheConnectorScheduler.reserve_prefix:
+        return
+    connector.shutdown()
+    raise NotImplementedError("kv_connector_config.admission_query requires "
+                              "disable_overlap_scheduler=True")
+
+
 def _validate_connector_kv_cache_manager(
         connector: KvCacheConnectorManager, *, enable_attention_dp: bool,
         speculative_prefill_only: bool, max_beam_width: int,
@@ -731,6 +771,7 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         raise ValueError(
             "Context parallelism is not supported for non-generation models; "
             "set context_parallel_size=1.")
+    runtime = llm_args.executor_runtime_config
     checks = (
         ("lora_config", llm_args.lora_config is not None),
         ("speculative_config", llm_args.speculative_config is not None),
@@ -744,6 +785,8 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         ("sleep_config", llm_args.sleep_config is not None),
         ("store_host_donor", llm_args.store_host_donor is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
+        ("executor_runtime_config", runtime is not None
+         and bool(runtime.model_dump(exclude_defaults=True))),
         ("enable_client_io_during_gpu_wait",
          llm_args.enable_client_io_during_gpu_wait),
     )
@@ -1738,10 +1781,21 @@ def _create_py_executor(
                 connector_scheduler,
                 enable_attention_dp=mapping.enable_attention_dp,
                 context_only=kv_connector_config.context_only,
-                speculative_prefill_only=speculative_prefill_only)
+                speculative_prefill_only=speculative_prefill_only,
+                # Read from the class, which every rank resolved above: under
+                # tensor parallelism only rank 0 holds a scheduler instance.
+                supports_admission_query=getattr(scheduler_cls,
+                                                 "supports_admission_query",
+                                                 False))
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")
             raise
+
+        # Before KV cache estimation and warmup, which the executor's own
+        # check follows.
+        _validate_connector_admission_query(kv_connector_config.admission_query,
+                                            kv_connector_manager, scheduler_cls,
+                                            llm_args.disable_overlap_scheduler)
 
         _validate_speculative_connector(spec_config, v2_selection,
                                         speculative_prefill_only,

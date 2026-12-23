@@ -62,23 +62,23 @@ def test_visual_gen_routes_match_reference(config, tmp_path):
 
 
 @pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
-def test_visual_gen_routes_keep_msgpack_route_class(config, tmp_path):
+def test_visual_gen_routes_use_plain_api_route(config, tmp_path):
     live = snapshot_config(config, tmp_path)
     for record in live["routes"]:
         methods, path, cls = record.split(" ")[:3]
         if path in _DOC_ROUTES:
             assert cls == "Route", record
         else:
-            assert cls == "_MsgspecRoute", (
-                f"{record}: every VisualGen API route must keep the msgpack route class, "
-                "like every other aggregated-server route."
+            assert cls == "APIRoute", (
+                f"{record}: standalone VisualGenServer registers FastAPI's plain APIRoute "
+                "(no disaggregated msgpack or KV-hints route class)."
             )
 
 
 @pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
 def test_visual_gen_openapi_descriptions_match_handlers(config, tmp_path):
     with isolated_serve_env(tmp_path) as env:
-        server = env.build_openai_server(config.build)
+        server = env.build_visual_gen_server(config.build)
         paths = server.app.openapi()["paths"]
 
     observed = {
@@ -112,7 +112,7 @@ def test_session_route_is_local_to_the_streaming_app(tmp_path, monkeypatch):
 
     def session_routes():
         with isolated_serve_env(tmp_path) as env:
-            app = env.build_openai_server(VISUAL_GEN_CONFIGS[0].build).app
+            app = env.build_visual_gen_server(VISUAL_GEN_CONFIGS[0].build).app
             return [
                 type(route).__name__
                 for path, route in effective_routes(app)

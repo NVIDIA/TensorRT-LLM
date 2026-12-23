@@ -114,7 +114,6 @@ def test_trtllm_native_skip_threshold_tracks_timestep(monkeypatch):
     attn = H3TrtllmContextAttention(
         num_heads=2,
         head_dim=128,
-        attention_metadata_state={},
         sparse_params=H3SkipSoftmax(4.0, 0.6),
     )
     thresholds = []
