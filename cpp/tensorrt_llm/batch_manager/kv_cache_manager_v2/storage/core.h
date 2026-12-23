@@ -40,6 +40,7 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+struct DiskFileHandle;
 struct DiskWriteBehindInstance;
 
 // ---------------------------------------------------------------------------
@@ -245,6 +246,7 @@ public:
 
     void expand(SlotCount newNumSlots);
     void prepareForShrink(SlotCount newNumSlots);
+    void abortShrink();
     bool finishShrink();
 
     [[nodiscard]] bool shrinkInProgress() const noexcept
@@ -555,6 +557,7 @@ public:
 private:
     int mFd = kBadFileDescriptor;
     uint64_t mFileGeneration = 0;
+    std::shared_ptr<DiskFileHandle> mFileHandle;
     std::shared_ptr<DiskWriteBehindInstance> mWriteBehindInstance;
     // Tracks the file size, which only resize() changes: the file is created unlinked and owned
     // solely by this pool, so nothing else can grow or shrink it behind us. Held here because

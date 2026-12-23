@@ -84,6 +84,7 @@ CoalescedBuffer = _cpp.CoalescedBuffer
 CacheTier = _cpp.CacheTier
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
+DiskPageFailedError = getattr(_cpp, "DiskPageFailedError", CuError)
 CuOOMError = _cpp.CuOOMError
 DiskCacheTierConfig = _cpp.DiskCacheTierConfig
 DiskOOMError = _cpp.DiskOOMError
@@ -326,6 +327,7 @@ __all__ = [
     "AttnLifeCycle",
     "CorruptedError",
     "CuError",
+    "DiskPageFailedError",
     "CuOOMError",
     "DiskOOMError",
     "HostOOMError",

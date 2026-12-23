@@ -134,6 +134,38 @@ def disk_write_behind_process_capacity_bytes() -> int:
     return int(cpp_introspection.disk_write_behind_process_capacity_bytes())
 
 
+def disk_write_behind_host_budget_snapshot() -> dict[str, int]:
+    """Return production disk write-behind host-budget snapshot.
+
+    Contains ``process_capacity_bytes``, ``active_positive_instances``, and ``resident_bytes``
+    (physically resident staging bytes only, excluding transient allocating/releasing bytes).
+    """
+    cpp_introspection = _cpp_introspection_module()
+    if cpp_introspection is None:
+        return {
+            "process_capacity_bytes": 0,
+            "active_positive_instances": 0,
+            "resident_bytes": 0,
+        }
+    if hasattr(cpp_introspection, "disk_write_behind_host_budget_snapshot"):
+        return {
+            k: int(v) for k, v in cpp_introspection.disk_write_behind_host_budget_snapshot().items()
+        }
+    if hasattr(cpp_introspection, "disk_write_behind_stats_for_testing"):
+        stats = cpp_introspection.disk_write_behind_stats_for_testing(False)
+        return {
+            "process_capacity_bytes": int(stats.get("process_capacity_bytes", 0)),
+            "active_positive_instances": int(stats.get("active_positive_instances", 0)),
+            "resident_bytes": int(stats.get("live_allocated_bytes", 0))
+            + int(stats.get("free_bytes", 0)),
+        }
+    return {
+        "process_capacity_bytes": 0,
+        "active_positive_instances": 0,
+        "resident_bytes": 0,
+    }
+
+
 def set_disk_write_behind_for_testing(bytes_cap: int) -> None:
     """Override the process-wide disk write-behind staging cap in bytes (0: off, resets process cap)."""
     _cpp().set_disk_write_behind_for_testing(bytes_cap)

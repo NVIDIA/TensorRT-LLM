@@ -67,6 +67,14 @@ struct DiskWriteBehindStats
     uint64_t rejectedFailedReads = 0;
 };
 
+//! Read-only host-memory budget snapshot for disk write-behind staging.
+struct DiskWriteBehindHostBudgetSnapshot
+{
+    size_t processCapacityBytes = 0;
+    size_t residentBytes = 0;
+    size_t activePositiveInstances = 0;
+};
+
 //! Environment variable limiting concurrent disk write workers (0: unlimited).
 inline constexpr char const* kDiskIoMaxWriteThreadsEnvVar = "TLLM_KV_DISK_IO_MAX_WRITE_THREADS";
 
@@ -101,6 +109,94 @@ void setFailDiskStagingAllocation(bool fail) noexcept;
 class DiskWriteBehindCore;
 struct DiskWriteBehindInstance;
 struct DiskPageSlotState;
+struct DiskFileHandle;
+
+//! Intrusive node tracking one in-flight untracked write batch targeting a specific file.
+//! Linked onto DiskFileHandle (or DiskWriteBehindCore's unregistered fallback list) at enqueue time
+//! and unlinked after completion or cancellation so exact-slot preflight checks incur zero heap
+//! allocation on the clean zero-quota path and never wait across unrelated slots.
+struct DiskInFlightUntrackedNode
+{
+    using MatchPosFn = bool (*)(void const* owner, int fd, ssize_t pos) noexcept;
+
+    std::shared_ptr<DiskFileHandle> fileHandle;
+    DiskWriteBehindCore* core = nullptr;
+    uint64_t enqueueOrder = 0;
+    MatchPosFn matchPos = nullptr;
+    void const* owner = nullptr;
+    DiskInFlightUntrackedNode* prev = nullptr;
+    DiskInFlightUntrackedNode* next = nullptr;
+    bool linked = false;
+};
+
+//! Mutex-guarded intrusive list of in-flight untracked write nodes.
+//! Shared by DiskFileHandle (per-file isolation) and DiskWriteBehindCore (unregistered fallback).
+struct DiskInFlightUntrackedList
+{
+    mutable std::mutex mutex;
+    DiskInFlightUntrackedNode* head = nullptr;
+    DiskInFlightUntrackedNode* tail = nullptr;
+
+    DiskInFlightUntrackedList() = default;
+    DiskInFlightUntrackedList(DiskInFlightUntrackedList const&) = delete;
+    DiskInFlightUntrackedList& operator=(DiskInFlightUntrackedList const&) = delete;
+
+    void link(DiskInFlightUntrackedNode& node) noexcept;
+    [[nodiscard]] bool unlink(DiskInFlightUntrackedNode& node) noexcept;
+    [[nodiscard]] bool hasPendingAfter(int targetFd, ssize_t pos, uint64_t minOrder) const noexcept;
+};
+
+//! Non-copyable, non-movable set of intrusive nodes for one write batch's distinct untracked files.
+//! Keeps the common single-file path allocation-free via inline storage and prevents linked nodes
+//! from ever being moved or reallocated.
+struct DiskInFlightUntrackedNodeSet
+{
+    DiskInFlightUntrackedNode primary{};
+    std::unique_ptr<DiskInFlightUntrackedNode[]> extra;
+    size_t extraCount = 0;
+
+    DiskInFlightUntrackedNodeSet() = default;
+    DiskInFlightUntrackedNodeSet(DiskInFlightUntrackedNodeSet const&) = delete;
+    DiskInFlightUntrackedNodeSet& operator=(DiskInFlightUntrackedNodeSet const&) = delete;
+    DiskInFlightUntrackedNodeSet(DiskInFlightUntrackedNodeSet&&) = delete;
+    DiskInFlightUntrackedNodeSet& operator=(DiskInFlightUntrackedNodeSet&&) = delete;
+
+    ~DiskInFlightUntrackedNodeSet() noexcept
+    {
+        unlinkAll(/*notifyWaiters=*/true);
+    }
+
+    void registerForFiles(DiskWriteBehindCore& wb, void const* owner, uint64_t enqueueOrder,
+        DiskInFlightUntrackedNode::MatchPosFn matchFn,
+        std::vector<std::pair<int, std::shared_ptr<DiskFileHandle>>> const& distinctUntrackedFiles);
+    void unlinkAll(bool notifyWaiters = true) noexcept;
+};
+
+//! Lifetime handle for a registered disk pool file descriptor.
+//! Transfers and tracked slots retain shared ownership so ::close(fd) is deferred past any late
+//! CUDA callback or in-flight worker piece during poisoned teardown, preventing OS fd-reuse corruption.
+struct DiskFileHandle
+{
+    int fd = -1;
+    uint64_t fileGeneration = 0;
+    std::shared_ptr<DiskWriteBehindInstance> instance;
+    bool ownsFd = false;
+    std::atomic<bool> retired{false};
+    DiskInFlightUntrackedList inFlightWrites;
+
+    DiskFileHandle(int fdIn, uint64_t genIn, std::shared_ptr<DiskWriteBehindInstance> instIn, bool ownsFdIn) noexcept
+        : fd(fdIn)
+        , fileGeneration(genIn)
+        , instance(std::move(instIn))
+        , ownsFd(ownsFdIn)
+    {
+    }
+
+    ~DiskFileHandle() noexcept;
+
+    DiskFileHandle(DiskFileHandle const&) = delete;
+    DiskFileHandle& operator=(DiskFileHandle const&) = delete;
+};
 
 //! Key identifying one page slot within a specific open file generation.
 struct DiskPageKey
@@ -206,6 +302,7 @@ struct DiskPageSlotState
 {
     DiskPageKey key{};
     std::shared_ptr<DiskWriteBehindInstance> ownerInstance;
+    std::shared_ptr<DiskFileHandle> fileHandle;
     DiskPageState state = DiskPageState::kOnDisk;
     uint64_t latestSeq = 0;
     uint64_t stagedSeq = 0;
@@ -282,20 +379,37 @@ public:
     //! Unregister an instance; when the last positive instance exits, idle staging buffers are released.
     void unregisterInstance(std::shared_ptr<DiskWriteBehindInstance> instance) noexcept;
 
-    //! Register an open disk pool file descriptor under an instance and return its unique file generation.
+    //! Register an open disk pool file descriptor under an instance and return its unique file generation (non-owning).
     [[nodiscard]] uint64_t registerFile(int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
 
-    //! Unregister a file descriptor before closing it.
+    //! Register an open disk pool file descriptor and transfer ::close(fd) ownership to the returned DiskFileHandle.
+    [[nodiscard]] std::shared_ptr<DiskFileHandle> registerOwnedFile(
+        int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
+
+    //! Atomically retire \p handle under mPageMutex so no concurrent failure or write registration can
+    //! insert new slots for it, and wake any waiters blocked on its slots.
+    void retireFile(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
+
+    //! Unregister a file descriptor before closing/releasing it.
     void unregisterFile(int fd, uint64_t fileGeneration) noexcept;
 
     //! Resolve the current file generation and owning instance (nullptr for unregistered test fds).
     void resolveFile(
         int fd, uint64_t& fileGenerationOut, std::shared_ptr<DiskWriteBehindInstance>& instanceOut) const noexcept;
 
+    //! Resolve the current DiskFileHandle for \p fd (nullptr for unregistered raw fds).
+    [[nodiscard]] std::shared_ptr<DiskFileHandle> resolveFileHandle(int fd) const noexcept;
+
+    //! Link / unlink an in-flight untracked write batch for exact-slot preflight visibility.
+    void registerInFlightUntrackedWrite(DiskInFlightUntrackedNode& node) noexcept;
+    void unregisterInFlightUntrackedWrite(DiskInFlightUntrackedNode& node, bool notifyWaiters = true) noexcept;
+    [[nodiscard]] bool hasPendingUntrackedWriteAfter(
+        int fd, std::shared_ptr<DiskFileHandle> const& handle, ssize_t pos, uint64_t minOrder) const noexcept;
+
     //! Testing only: override process-wide write-behind capacity directly (0 disables and trims idle buffers).
     void setCapacityForTesting(size_t bytes) noexcept;
 
-    //! Reserve logical staging bytes for an instance (nullptr uses process cap C for raw unregistered test fds).
+    //! Reserve logical staging bytes for an active positive-quota instance (nullptr / unregistered fds return false).
     [[nodiscard]] bool tryReserveStaging(
         std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept;
 
@@ -317,15 +431,18 @@ public:
 
     //! Pre-allocate/ensure a slot entry before launching a write; returns nullptr on fast path for clean zero-quota
     //! slots when \p requireSlot is false. Throws std::bad_alloc if slot creation fails.
-    [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlot(
-        int fd, ssize_t pos, bool requireSlot, uint64_t& fileGenOut, std::shared_ptr<DiskWriteBehindInstance>& instOut);
+    //! When \p writeSeqOut is non-null, stores the monotonic enqueue-time write sequence for this write.
+    [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlot(int fd, ssize_t pos, bool requireSlot,
+        uint64_t& fileGenOut, std::shared_ptr<DiskWriteBehindInstance>& instOut, uint64_t* writeSeqOut = nullptr);
 
     //! Variant of prepareWriteSlot() reusing a caller-cached (fileGen, inst) resolution without relocking mQuotaMutex.
-    [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlotResolved(
-        int fd, ssize_t pos, bool requireSlot, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst);
+    [[nodiscard]] std::shared_ptr<DiskPageSlotState> prepareWriteSlotResolved(int fd, ssize_t pos, bool requireSlot,
+        uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst, uint64_t* writeSeqOut = nullptr);
 
-    //! Cancel a prepared write slot that never activated (optionally marking the slot failed).
-    void cancelPreparedWrite(std::shared_ptr<DiskPageSlotState> const& slot, bool markFailed) noexcept;
+    //! Cancel a prepared write slot that never activated (optionally marking the slot failed if \p writeSeq is not
+    //! already superseded by a newer write).
+    void cancelPreparedWrite(
+        std::shared_ptr<DiskPageSlotState> const& slot, bool markFailed, uint64_t writeSeq = 0) noexcept;
 
     //! Check whether \p (fd, pos) is already known failed with no pending write queued ahead of this read.
     [[nodiscard]] bool isKnownFailedForRead(int fd, ssize_t pos) const noexcept;
@@ -376,8 +493,9 @@ public:
             && !mHasEmergencyFailure.load(std::memory_order_acquire);
     }
 
-    //! Activate a staged write on \p slot and return its monotonic write sequence.
-    [[nodiscard]] uint64_t activateStagedWrite(std::shared_ptr<DiskPageSlotState> const& slot) noexcept;
+    //! Activate a staged write on \p slot and return its monotonic write sequence (0 if superseded or retiring).
+    [[nodiscard]] uint64_t activateStagedWrite(
+        std::shared_ptr<DiskPageSlotState> const& slot, uint64_t writeSeq = 0) noexcept;
 
     //! Publish a completed staged copy for \p seq; returns false if superseded or retiring.
     [[nodiscard]] bool publishStagedPage(
@@ -387,9 +505,9 @@ public:
     [[nodiscard]] bool fallbackStagedToDirect(
         std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, size_t piecesPerTask) noexcept;
 
-    //! Activate a direct write on \p slot and return its monotonic write sequence.
+    //! Activate a direct write on \p slot and return its monotonic write sequence (0 if superseded or retiring).
     [[nodiscard]] uint64_t activateDirectWrite(
-        std::shared_ptr<DiskPageSlotState> const& slot, size_t piecesPerTask) noexcept;
+        std::shared_ptr<DiskPageSlotState> const& slot, size_t piecesPerTask, uint64_t writeSeq = 0) noexcept;
 
     //! Attempt to start executing a physical write piece for direct write \p seq.
     [[nodiscard]] DiskPageOpStatus tryBeginDirectWritePiece(
@@ -441,7 +559,7 @@ public:
 
     //! Synchronous page write honoring slot versioning, draining older writers/readers, and failure tracking.
     [[nodiscard]] bool writePageSync(std::shared_ptr<DiskPageSlotState> const& slot, int fd, uint64_t fileGeneration,
-        ssize_t pos, void const* src, ssize_t numBytes) noexcept;
+        ssize_t pos, void const* src, ssize_t numBytes, uint64_t submitOrder = 0) noexcept;
 
     //! Wait (outside any pool lock / writer slot) until \p slot has no active readers or conflicting physical writers.
     void waitSlotWritable(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq) noexcept;
@@ -468,16 +586,13 @@ public:
     //! Snapshot of write-behind, buffer pool, quota, and failure statistics.
     [[nodiscard]] DiskWriteBehindStats stats(bool reset = false) noexcept;
 
+    //! Read-only host-memory budget snapshot for production sizing.
+    [[nodiscard]] DiskWriteBehindHostBudgetSnapshot hostBudgetSnapshot() const noexcept;
+
     //! Testing only: reset monotonic counters (allocations, reuses, peak physical, failure counters).
     void resetCountersForTesting() noexcept;
 
 private:
-    struct FileInfo
-    {
-        uint64_t generation = 0;
-        std::shared_ptr<DiskWriteBehindInstance> instance;
-    };
-
     struct EmergencyFailedEntry
     {
         DiskPageKey key{};
@@ -496,7 +611,7 @@ private:
         DiskPageKey const& key, uint64_t submitOrder, uint64_t failOrder, bool pinActive) noexcept;
     void clearEmergencyFailureKeyLocked(DiskPageKey const& key) noexcept;
     void clearEmergencyFailuresForFileLocked(int fd, uint64_t fileGeneration, ssize_t minPos) noexcept;
-    void syncBufferCapacity(size_t newCapacity, bool keepIdle) noexcept;
+    void syncBufferCapacity(uint64_t configEpoch, size_t newCapacity, bool keepIdle) noexcept;
 
     // Leaf lock 1: process cap, logical reservations, instances, and fd registry.
     mutable std::mutex mQuotaMutex;
@@ -504,17 +619,19 @@ private:
     std::atomic<size_t> mCapacityAtomic{0};
     size_t mProcessConfiguredCap = 0;
     bool mTestOverrideActive = false;
+    uint64_t mConfigEpoch = 0;
     size_t mLogicalReservedTotal = 0;
     size_t mActivePositiveInstances = 0;
     uint64_t mNextInstanceId = 1;
     uint64_t mNextFileGeneration = 1;
-    std::unordered_map<int, FileInfo> mFdRegistry;
+    std::unordered_map<int, std::shared_ptr<DiskFileHandle>> mFdRegistry;
 
     struct DeferredBufferRelease;
 
     // Leaf lock 2: physical staging buffer accounting and free lists.
     mutable std::mutex mBufferMutex;
     std::condition_variable mBufferCv;
+    uint64_t mBufferConfigEpoch = 0;
     size_t mBufferCapacity = 0;
     bool mKeepIdleBuffers = false;
     size_t mLiveAllocatedBytes = 0;
@@ -547,6 +664,9 @@ private:
     bool mEmergencyFailedOverflow = false;
     std::atomic<bool> mHasEmergencyFailure{false};
 
+    // Fallback leaf list ONLY for unregistered raw fds without a DiskFileHandle.
+    DiskInFlightUntrackedList mUnregisteredInFlightWrites;
+
     // Callbacks (set at initialization or in tests).
     mutable std::mutex mHookMutex;
     StateChangeCallback mOnStateChanged;
@@ -562,6 +682,7 @@ struct DiskIoReadTask
     ssize_t pos = 0;
     std::shared_ptr<DiskReadTaskPin> pin;
     uint64_t fileGeneration = 0;
+    std::shared_ptr<DiskFileHandle> fileHandle;
 };
 
 struct DiskIoWriteTask
@@ -574,6 +695,7 @@ struct DiskIoWriteTask
     uint64_t writeSeq = 0;
     DiskUntrackedFailurePin failurePin{};
     bool untrackedFailurePinned = false;
+    std::shared_ptr<DiskFileHandle> fileHandle;
 };
 
 //! Pure-CPU unit of async disk work executed by DiskIoPoolCore.
@@ -618,8 +740,10 @@ struct DiskIoTransfer
     std::atomic<bool> ok{true};
     CompleteCallback onComplete;
     DestroyCallback onDestroy;
+    DiskInFlightUntrackedNodeSet inFlightUntrackedNodes;
 
     [[nodiscard]] size_t numTasks() const noexcept;
+    void unlinkInFlightUntracked(bool notifyWaiters = true) noexcept;
     void finish() noexcept;
     void wait() const noexcept;
 };

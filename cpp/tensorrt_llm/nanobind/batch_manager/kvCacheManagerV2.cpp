@@ -956,27 +956,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     static nb::object sResourceBusyError = nb::exception<kv::ResourceBusyError>(m, "ResourceBusyError");
     static nb::object sOutOfPagesError = nb::exception<kv::OutOfPagesError>(m, "OutOfPagesError");
     static nb::object sCuError = nb::exception<kv::CuError>(m, "CuError");
+    static nb::object sDiskPageFailedError = nb::exception<kv::DiskPageFailedError>(m, "DiskPageFailedError", sCuError);
     static nb::object sCorruptedError = nb::exception<kv::CorruptedError>(m, "CorruptedError");
     static nb::object sRemoteMemError = nb::exception<kv::RemoteMemError>(m, "RemoteMemError");
     // Default attribute so the class mirrors the pure-Python CuError surface.
     sCuError.attr("error_code") = nb::none();
+    sDiskPageFailedError.attr("error_code") = nb::none();
 
-    // Translate kv::CuError so the Python instance carries the numeric CUDA
-    // error code (mirrors the pure-Python CuError.error_code). Registered after
-    // the nb::exception<kv::CuError> auto-translator so it is tried first.
+    // Translate kv::CuError (and its subclass kv::DiskPageFailedError) so the Python
+    // instance carries the numeric CUDA error code (mirrors the pure-Python CuError.error_code).
+    // Registered after the nb::exception auto-translators so it is tried first.
     nb::register_exception_translator(
         [](std::exception_ptr const& p, void*)
         {
-            try
+            auto setCuErrorObject = [](nb::object const& excType, kv::CuError const& e)
             {
-                if (p)
-                {
-                    std::rethrow_exception(p);
-                }
-            }
-            catch (kv::CuError const& e)
-            {
-                nb::object inst = sCuError(nb::str(e.what()));
+                nb::object inst = excType(nb::str(e.what()));
                 // Match Python's error_code type (cuda.bindings.driver.CUresult)
                 // when available; fall back to a plain int otherwise.
                 nb::object code;
@@ -991,7 +986,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     code = nb::cast(static_cast<int>(e.errorCode));
                 }
                 inst.attr("error_code") = code;
-                PyErr_SetObject(sCuError.ptr(), inst.ptr());
+                PyErr_SetObject(excType.ptr(), inst.ptr());
+            };
+            try
+            {
+                if (p)
+                {
+                    std::rethrow_exception(p);
+                }
+            }
+            catch (kv::DiskPageFailedError const& e)
+            {
+                setCuErrorObject(sDiskPageFailedError, e);
+            }
+            catch (kv::CuError const& e)
+            {
+                setCuErrorObject(sCuError, e);
             }
         });
 
@@ -2567,6 +2577,19 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     mIntrospection.def(
         "disk_write_behind_process_capacity_bytes", []() { return kv::diskWriteBehindProcessCapacityBytes(); },
         "Active process-wide disk write-behind staging cap in bytes (0 when unconfigured or disabled).");
+    mIntrospection.def(
+        "disk_write_behind_host_budget_snapshot",
+        []()
+        {
+            kv::DiskWriteBehindHostBudgetSnapshot const snap = kv::diskWriteBehindHostBudgetSnapshot();
+            nb::dict out;
+            out["process_capacity_bytes"] = snap.processCapacityBytes;
+            out["active_positive_instances"] = snap.activePositiveInstances;
+            out["resident_bytes"] = snap.residentBytes;
+            return out;
+        },
+        "Return production disk write-behind host-budget snapshot (process cap, active positive instances, physically "
+        "resident bytes excluding in-flight allocating/releasing transient bytes).");
     mIntrospection.def(
         "set_disk_write_behind_for_testing", [](size_t bytes) { kv::setDiskWriteBehindForTesting(bytes); },
         nb::arg("bytes"),

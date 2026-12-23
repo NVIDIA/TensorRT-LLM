@@ -51,6 +51,9 @@ class CuError(Exception):
 
     error_code: Any
 
+class DiskPageFailedError(CuError):
+    """Synchronous preflight rejected a disk read whose source page is already known failed."""
+
 class OutOfMemoryError(Exception): ...
 
 class HostOOMError(OutOfMemoryError):

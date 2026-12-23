@@ -5441,9 +5441,16 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     // numActiveSlots() is a monotone high-water mark of issued ids.
     if (allocator.numActiveSlots() <= newNumSlots)
     {
+        auto shrinkGuard = FuncGuard(
+            [&]()
+            {
+                Poison::set("StorageManager::shrinkPoolGroup",
+                    "exception left SlotAllocator and pool backing inconsistent during shrink");
+            });
         allocator.prepareForShrink(newNumSlots);
         allocator.finishShrink();
         pg.resizePools(newNumSlots, localityDomainId);
+        shrinkGuard.cancel();
         return;
     }
 
@@ -5477,7 +5484,10 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
         throw OutOfPagesError("Not enough slots to hold all persistent pages");
     }
 
-    // Mark the allocator for shrink.
+    // Mark the allocator for shrink. If eviction, defragmentation, or preflight rejection
+    // (such as DiskPageFailedError) aborts before finishShrink, roll back the allocator's
+    // target capacity and overflow list so it stays usable and consistent with pool backing.
+    auto abortShrinkGuard = FuncGuard([&]() { allocator.abortShrink(); });
     allocator.prepareForShrink(newNumSlots);
 
     // Calculate minimum number of lowest-priority pages to evict.
@@ -5526,9 +5536,18 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     TLLM_CHECK_DEBUG_WITH_INFO(allocator.numOverflowSlots() == allocator.numActiveSlots() - allocator.targetCapacity(),
         "Post-defrag overflow slot count mismatch");
 
-    // Finalize shrink and resize pools.
+    // Finalize shrink and resize pools. Once finishShrink commits the new capacity,
+    // an exception before resizePools completes leaves allocator and backing mismatched.
+    abortShrinkGuard.cancel();
+    auto finishShrinkGuard = FuncGuard(
+        [&]()
+        {
+            Poison::set("StorageManager::shrinkPoolGroup",
+                "exception left SlotAllocator and pool backing inconsistent during shrink");
+        });
     allocator.finishShrink();
     pg.resizePools(newNumSlots, localityDomainId);
+    finishShrinkGuard.cancel();
 }
 
 SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(

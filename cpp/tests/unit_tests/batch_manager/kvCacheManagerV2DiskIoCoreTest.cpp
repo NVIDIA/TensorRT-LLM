@@ -158,16 +158,30 @@ TEST(DiskIoCoreTest, ReadBypassesHeldWritersUnderCap)
     auto const seedRead = makePattern(kTestPageBytes, 11);
     ASSERT_TRUE(diskWriteAll(file.fd(), 0, seedRead.data(), kTestPageBytes));
 
-    DiskIoPoolCore pool(kTestPageBytes);
-    ASSERT_EQ(pool.start(4, /*maxWriters=*/2, /*detach=*/false), 4u);
-
+    // Declare borrowed I/O buffers before the pool so early ASSERT_* exits still join worker threads
+    // before any write or read buffer is destroyed.
     std::vector<std::vector<std::byte>> writeBufs;
-    std::vector<std::shared_ptr<DiskIoTransfer>> writeTransfers;
     for (int i = 0; i < 4; ++i)
     {
         writeBufs.push_back(makePattern(kTestPageBytes, static_cast<uint8_t>(20 + i)));
     }
+    std::vector<std::byte> readBack(static_cast<size_t>(kTestPageBytes), std::byte{0});
 
+    DiskIoPoolCore pool(kTestPageBytes);
+    ASSERT_EQ(pool.start(4, /*maxWriters=*/2, /*detach=*/false), 4u);
+
+    struct HoldGuard
+    {
+        DiskIoPoolCore& pool;
+
+        ~HoldGuard()
+        {
+            pool.holdWrites(std::chrono::seconds(0));
+            pool.waitIdle();
+        }
+    } holdGuard{pool};
+
+    std::vector<std::shared_ptr<DiskIoTransfer>> writeTransfers;
     pool.holdWrites(std::chrono::seconds(5));
     for (int i = 0; i < 4; ++i)
     {
@@ -179,7 +193,6 @@ TEST(DiskIoCoreTest, ReadBypassesHeldWritersUnderCap)
 
     ASSERT_TRUE(waitForPeakWriters(pool, 2, std::chrono::seconds(2)));
 
-    std::vector<std::byte> readBack(static_cast<size_t>(kTestPageBytes), std::byte{0});
     auto readTransfer = makeReadTransfer(file.fd(), 0, readBack.data(), kTestPageBytes);
     auto const start = std::chrono::steady_clock::now();
     pool.submit(readTransfer);
@@ -751,13 +764,37 @@ TEST(DiskIoCoreTest, LateW1FlushCannotOverwriteNewerW2)
     auto w1EnteredFuture = w1Entered.get_future();
     auto w1ReleaseFuture = w1Release.get_future();
     std::atomic<bool> hookedOnce{false};
+    std::atomic<bool> w1Released{false};
+    auto releaseW1 = [&]()
+    {
+        if (!w1Released.exchange(true))
+        {
+            w1Release.set_value();
+        }
+    };
+
+    struct FlushHookGuard
+    {
+        DiskWriteBehindCore& wb;
+        DiskIoPoolCore& pool;
+        std::function<void()> release;
+
+        ~FlushHookGuard()
+        {
+            release();
+            wb.setPhysicalWriteHookForTesting(nullptr);
+            pool.delayFlushes(std::chrono::seconds(0));
+            pool.waitIdle();
+        }
+    } w1HookGuard{wb, pool, releaseW1};
+
     wb.setPhysicalWriteHookForTesting(
         [&](int fd, ssize_t pos, uint64_t /*seq*/, bool isFlush)
         {
             if (isFlush && fd == file.fd() && pos == 0 && !hookedOnce.exchange(true))
             {
                 w1Entered.set_value();
-                w1ReleaseFuture.wait();
+                w1ReleaseFuture.wait_for(std::chrono::seconds(5));
             }
         });
 
@@ -773,7 +810,7 @@ TEST(DiskIoCoreTest, LateW1FlushCannotOverwriteNewerW2)
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     EXPECT_FALSE(w2->completed.load());
 
-    w1Release.set_value();
+    releaseW1();
     w2->wait();
     pool.waitIdle();
     wb.setPhysicalWriteHookForTesting(nullptr);
@@ -807,13 +844,22 @@ TEST(DiskIoCoreTest, LateW1FlushCannotOverwriteNewerW2)
     auto dw1EnteredFuture = dw1Entered.get_future();
     auto dw1ReleaseFuture = dw1Release.get_future();
     std::atomic<bool> directHookedOnce{false};
+    std::atomic<bool> dw1Released{false};
+    auto releaseDw1 = [&]()
+    {
+        if (!dw1Released.exchange(true))
+        {
+            dw1Release.set_value();
+        }
+    };
+    FlushHookGuard dw1HookGuard{wb, pool, releaseDw1};
     wb.setPhysicalWriteHookForTesting(
         [&](int fd, ssize_t pos, uint64_t /*seq*/, bool isFlush)
         {
             if (!isFlush && fd == file.fd() && pos == 0 && !directHookedOnce.exchange(true))
             {
                 dw1Entered.set_value();
-                dw1ReleaseFuture.wait();
+                dw1ReleaseFuture.wait_for(std::chrono::seconds(5));
             }
         });
 
@@ -826,7 +872,7 @@ TEST(DiskIoCoreTest, LateW1FlushCannotOverwriteNewerW2)
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     EXPECT_FALSE(dw2->completed.load());
 
-    dw1Release.set_value();
+    releaseDw1();
     dw1->wait();
     dw2->wait();
     pool.waitIdle();
@@ -2178,6 +2224,256 @@ TEST(DiskIoCoreTest, ConcurrentDiscardPagesAndPurgeRetiredFlushes)
         pool.waitIdle();
         EXPECT_EQ(wb.stagedPageCount(), 0u);
     }
+}
+
+TEST(DiskIoCoreTest, DiscardPagesZeroMinPosKeepsLiveFileReusable)
+{
+    constexpr ssize_t kPageBytes = 4096;
+    TempFile file(static_cast<size_t>(kPageBytes * 2));
+    auto const firstBytes = makePattern(kPageBytes, 41);
+    auto const secondBytes = makePattern(kPageBytes, 82);
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kPageBytes, &wb);
+    wb.setStateChangeCallback([&pool]() { pool.onPageStateChanged(); });
+    ASSERT_EQ(pool.start(/*numThreads=*/2, /*maxWriters=*/1, /*detach=*/false), 2u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes * 2));
+    int const ownedFd = ::dup(file.fd());
+    ASSERT_GE(ownedFd, 0);
+    auto fileHandle = wb.registerOwnedFile(ownedFd, inst);
+    ASSERT_NE(fileHandle, nullptr);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            wb.retireFile(fileHandle);
+            wb.discardPages(ownedFd, 0, fileHandle->fileGeneration);
+            wb.unregisterFile(ownedFd, fileHandle->fileGeneration);
+            fileHandle.reset();
+            wb.unregisterInstance(std::move(inst));
+        });
+    auto const stopPool = FuncGuard(
+        [&]()
+        {
+            pool.delayFlushes(std::chrono::milliseconds(0));
+            pool.stop();
+        });
+
+    pool.delayFlushes(std::chrono::seconds(2));
+    auto w1 = makeTrackedWriteTransfer(wb, ownedFd, 0, firstBytes.data(), kPageBytes, true, true);
+    ASSERT_TRUE(w1->staged);
+    pool.submit(w1);
+    w1->wait();
+    ASSERT_TRUE(w1->ok.load());
+
+    // discardPages(fd, 0) on a live file (e.g., clearing unused staging or shrinking to 0 before re-expanding)
+    // must NOT permanently retire the file handle.
+    wb.discardPages(ownedFd, 0, fileHandle->fileGeneration);
+    EXPECT_FALSE(fileHandle->retired.load(std::memory_order_acquire));
+
+    auto w2 = makeTrackedWriteTransfer(wb, ownedFd, 0, secondBytes.data(), kPageBytes, true, true);
+    ASSERT_NE(w2, nullptr);
+    ASSERT_TRUE(w2->staged);
+    pool.submit(w2);
+    w2->wait();
+    ASSERT_TRUE(w2->ok.load());
+
+    std::vector<std::byte> readOut(static_cast<size_t>(kPageBytes), std::byte{0});
+    ASSERT_TRUE(wb.readPageSync(ownedFd, 0, readOut.data(), kPageBytes));
+    EXPECT_EQ(readOut, secondBytes);
+}
+
+TEST(DiskIoCoreTest, CancelledNewerWriteInvalidatesLateOlderWriteAndPreservesLaterWrite)
+{
+    constexpr ssize_t kPageBytes = 4096;
+    TempFile file(static_cast<size_t>(kPageBytes * 2));
+    auto const w1Bytes = makePattern(kPageBytes, 42);
+    auto const w3Bytes = makePattern(kPageBytes, 99);
+
+    DiskWriteBehindCore wb;
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes * 4));
+    uint64_t const gen = wb.registerFile(file.fd(), inst);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            wb.discardPages(file.fd(), 0, gen);
+            wb.unregisterFile(file.fd(), gen);
+            wb.unregisterInstance(std::move(inst));
+        });
+
+    auto makePage = [&](std::vector<std::byte> const& src)
+    {
+        EXPECT_TRUE(wb.tryReserveStaging(inst, static_cast<size_t>(kPageBytes)));
+        auto buf = wb.takeBuffer(static_cast<size_t>(kPageBytes));
+        EXPECT_NE(buf, nullptr);
+        std::memcpy(buf.get(), src.data(), static_cast<size_t>(kPageBytes));
+        return std::make_shared<StagedDiskPage>(wb, inst, std::move(buf), static_cast<size_t>(kPageBytes));
+    };
+
+    // Case 1: W1 and W2 prepared in order; W2 cancelled with markFailed=true.
+    // Late W1 must NOT be allowed to publish staged bytes or fall back to direct write.
+    uint64_t fg = 0;
+    uint64_t seq1 = 0;
+    uint64_t seq2 = 0;
+    std::shared_ptr<DiskWriteBehindInstance> resolved;
+    auto slot1 = wb.prepareWriteSlot(file.fd(), 0, true, fg, resolved, &seq1);
+    auto slot2 = wb.prepareWriteSlot(file.fd(), 0, true, fg, resolved, &seq2);
+    ASSERT_NE(slot1, nullptr);
+    ASSERT_EQ(slot1, slot2);
+    ASSERT_GT(seq2, seq1);
+
+    uint64_t const act1 = wb.activateStagedWrite(slot1, seq1);
+    ASSERT_EQ(act1, seq1);
+    wb.cancelPreparedWrite(slot2, /*markFailed=*/true, seq2);
+    EXPECT_EQ(wb.stats(false).failedPages, 1u);
+
+    auto stalePage = makePage(w1Bytes);
+    EXPECT_FALSE(wb.publishStagedPage(slot1, seq1, std::move(stalePage)));
+    EXPECT_FALSE(wb.fallbackStagedToDirect(slot1, seq1, 1));
+    EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+
+    // Case 2: W2 and W3 prepared; W3 completes first, then stale W2 cancellation must NOT clobber W3.
+    uint64_t seqA = 0;
+    uint64_t seqB = 0;
+    auto slotA = wb.prepareWriteSlot(file.fd(), kPageBytes, true, fg, resolved, &seqA);
+    auto slotB = wb.prepareWriteSlot(file.fd(), kPageBytes, true, fg, resolved, &seqB);
+    ASSERT_NE(slotA, nullptr);
+    ASSERT_EQ(slotA, slotB);
+    ASSERT_GT(seqB, seqA);
+
+    uint64_t const actB = wb.activateStagedWrite(slotB, seqB);
+    ASSERT_EQ(actB, seqB);
+    auto freshPage = makePage(w3Bytes);
+    ASSERT_TRUE(wb.publishStagedPage(slotB, seqB, std::move(freshPage)));
+
+    wb.cancelPreparedWrite(slotA, /*markFailed=*/true, seqA);
+    EXPECT_TRUE(wb.preflightReadSource(file.fd(), kPageBytes));
+    std::vector<std::byte> out(static_cast<size_t>(kPageBytes), std::byte{0});
+    ASSERT_TRUE(wb.readPageSync(file.fd(), kPageBytes, out.data(), kPageBytes));
+    EXPECT_EQ(out, w3Bytes);
+}
+
+TEST(DiskIoCoreTest, RetireFileStopsQueuedFlushesWithoutRetryAndFailsPendingReadsSafely)
+{
+    constexpr ssize_t kPageBytes = 4096;
+    TempFile file(static_cast<size_t>(kPageBytes));
+    auto const data = makePattern(kPageBytes, 55);
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kPageBytes, &wb);
+    wb.setStateChangeCallback([&pool]() { pool.onPageStateChanged(); });
+    ASSERT_EQ(pool.start(/*numThreads=*/1, /*maxWriters=*/1, /*detach=*/false), 1u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes * 2));
+    int const ownedFd = ::dup(file.fd());
+    ASSERT_GE(ownedFd, 0);
+    auto fileHandle = wb.registerOwnedFile(ownedFd, inst);
+    ASSERT_NE(fileHandle, nullptr);
+    auto const stopPool = FuncGuard(
+        [&]()
+        {
+            wb.setPhysicalWriteHookForTesting(nullptr);
+            pool.delayFlushes(std::chrono::milliseconds(0));
+            pool.stop();
+        });
+
+    std::atomic<int> flushAttempts{0};
+    wb.setPhysicalWriteHookForTesting(
+        [&](int, ssize_t, uint64_t, bool isFlush)
+        {
+            if (isFlush)
+            {
+                flushAttempts.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+    pool.delayFlushes(std::chrono::seconds(2));
+    auto w1 = makeTrackedWriteTransfer(wb, ownedFd, 0, data.data(), kPageBytes, true, true);
+    ASSERT_TRUE(w1->staged);
+    pool.submit(w1);
+    w1->wait();
+    ASSERT_TRUE(w1->ok.load());
+
+    // Queue a read behind the delayed flush, then retire the file before the flush runs.
+    std::vector<std::byte> readDst(static_cast<size_t>(kPageBytes), std::byte{0});
+    auto r1 = makeTrackedReadTransfer(wb, ownedFd, 0, readDst.data(), kPageBytes);
+    wb.retireFile(fileHandle);
+    pool.submit(r1);
+    pool.delayFlushes(std::chrono::milliseconds(0));
+    r1->wait();
+    pool.waitIdle();
+
+    EXPECT_FALSE(r1->ok.load());
+    EXPECT_EQ(flushAttempts.load(), 0);
+    EXPECT_EQ(wb.stats(false).flushPermanentFailures, 0u);
+
+    wb.discardPages(ownedFd, 0, fileHandle->fileGeneration);
+    wb.unregisterFile(ownedFd, fileHandle->fileGeneration);
+    fileHandle.reset();
+    wb.unregisterInstance(std::move(inst));
+    EXPECT_FALSE(wb.hasTrackedState());
+    EXPECT_FALSE(wb.hasFailureState());
+}
+
+TEST(DiskIoCoreTest, ConcurrentZeroAndPositiveInstanceRegistrationPreservesProcessCap)
+{
+    constexpr size_t kPageBytes = 4096;
+    DiskWriteBehindCore wb;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+
+    auto worker = [&](size_t quota)
+    {
+        for (int round = 0; round < 128; ++round)
+        {
+            auto inst = wb.registerInstance(quota);
+            if (quota > 0)
+            {
+                ASSERT_TRUE(wb.tryReserveStaging(inst, kPageBytes));
+                auto buf = wb.takeBuffer(kPageBytes);
+                ASSERT_NE(buf, nullptr);
+                wb.returnPhysicalBuffer(std::move(buf), kPageBytes);
+                wb.unreserveStaging(inst, kPageBytes);
+            }
+            wb.unregisterInstance(std::move(inst));
+        }
+    };
+
+    std::thread t0(
+        [&]()
+        {
+            ready.fetch_add(1);
+            while (!go.load(std::memory_order_acquire))
+            {
+            }
+            worker(0);
+        });
+    std::thread t1(
+        [&]()
+        {
+            ready.fetch_add(1);
+            while (!go.load(std::memory_order_acquire))
+            {
+            }
+            worker(2 * kPageBytes);
+        });
+    std::thread t2(
+        [&]()
+        {
+            ready.fetch_add(1);
+            while (!go.load(std::memory_order_acquire))
+            {
+            }
+            worker(2 * kPageBytes);
+        });
+    while (ready.load() < 3)
+    {
+    }
+    go.store(true, std::memory_order_release);
+    t0.join();
+    t1.join();
+    t2.join();
+    EXPECT_EQ(wb.stats(false).activePositiveInstances, 0u);
 }
 
 } // namespace

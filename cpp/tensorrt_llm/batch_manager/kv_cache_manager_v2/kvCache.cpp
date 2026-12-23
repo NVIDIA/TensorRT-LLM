@@ -1164,6 +1164,10 @@ bool KvCache::prefetch(CacheLevel target)
     {
         return false;
     }
+    catch (DiskPageFailedError const&)
+    {
+        return false;
+    }
     return true;
 }
 

@@ -45,10 +45,18 @@ void configureAsyncDiskIo(size_t numThreads) noexcept;
 //! Unregister a disk cache level instance; trims idle staging buffers once the last positive instance exits.
 void unregisterDiskWriteBehindInstance(std::shared_ptr<DiskWriteBehindInstance> instance) noexcept;
 
-//! Register a disk pool file descriptor and return its unique monotonic file generation.
+//! Register a disk pool file descriptor and return its unique monotonic file generation (non-owning).
 [[nodiscard]] uint64_t registerDiskWriteBehindFile(int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
 
-//! Unregister a disk pool file descriptor before closing it.
+//! Register a disk pool file descriptor and transfer ::close(fd) ownership to the returned handle so
+//! closing the descriptor is automatically deferred past any pending callback or in-flight I/O piece.
+[[nodiscard]] std::shared_ptr<DiskFileHandle> registerDiskWriteBehindOwnedFile(
+    int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
+
+//! Atomically retire \p handle under mPageMutex before draining I/O and discarding pages.
+void retireDiskWriteBehindFile(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
+
+//! Unregister a disk pool file descriptor before releasing its DiskFileHandle.
 void unregisterDiskWriteBehindFile(int fd, uint64_t fileGeneration) noexcept;
 
 //! Drain active readers/writers and drop staged/failed write-behind state for (\p fd, \p fileGeneration) at
@@ -57,6 +65,16 @@ void discardDiskWriteBehindPages(int fd, ssize_t minPos, uint64_t fileGeneration
 
 //! Active process-wide write-behind staging cap in bytes (0 if unconfigured / disabled).
 [[nodiscard]] size_t diskWriteBehindProcessCapacityBytes() noexcept;
+
+//! Read-only host-memory budget snapshot for disk write-behind staging (production-safe).
+[[nodiscard]] DiskWriteBehindHostBudgetSnapshot diskWriteBehindHostBudgetSnapshot() noexcept;
+
+//! Whether (\p fd, \p pos) is currently known failed with no unsettled write targeting the same slot.
+[[nodiscard]] bool isDiskPageKnownFailed(int fd, ssize_t pos) noexcept;
+
+//! Consume the thread-local flag indicating that the immediately preceding copyDiskToHost / copyDiskToDisk
+//! call failed solely because synchronous preflight rejected a known-failed disk page (no global poison).
+[[nodiscard]] bool consumeLastDiskPreflightRejected() noexcept;
 
 //! Whether the last write to the disk page at (\p fd, \p pos) failed; reports each failure once for retained-copy
 //! validation without clearing normal restore-read rejection.
