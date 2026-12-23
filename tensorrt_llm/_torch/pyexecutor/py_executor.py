@@ -7921,11 +7921,8 @@ class PyExecutor:
                 and all(batch is None for batch in self.micro_batches))
 
     def _sync_gen_only_benchmark_has_insufficient_kv(
-            self,
-            scheduler_fitting_disagg_gen_init_requests: List[LlmRequest],
-            wait_for_disagg_gen_transfer_progress: bool,
-            *,
-            gen_init_release_paused: bool = False) -> bool:
+            self, scheduler_fitting_disagg_gen_init_requests: List[LlmRequest],
+            wait_for_disagg_gen_transfer_progress: bool) -> bool:
         """Return whether benchmark fill has terminal KV exhaustion.
 
         Model-parallel ranks can make different local scheduling decisions.
@@ -7958,10 +7955,13 @@ class PyExecutor:
                               for req in self.active_requests)
         local_all_fetched = (self._benchmark_stage_fetched()
                              >= self.benchmark_req_queues_size)
+        # A release guard can defer INIT for one pass even when KV fits.
+        scheduler = self._inner_v2_scheduler()
+        release_paused = scheduler is not None and scheduler.gen_init_paused
         local_no_fit = (local_has_stuck
                         and not scheduler_fitting_disagg_gen_init_requests
                         and not wait_for_disagg_gen_transfer_progress
-                        and not gen_init_release_paused)
+                        and not release_paused)
         # A terminal vote exits every rank. Allow a rank's receive to settle
         # first, even if only a peer is short of KV: error cleanup otherwise
         # parks the request and the loop exits before its response or release.
@@ -8101,10 +8101,6 @@ class PyExecutor:
 
         scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
         )
-        v2_scheduler = self._inner_v2_scheduler()
-        gen_init_release_paused = bool(v2_scheduler is not None
-                                       and v2_scheduler.gen_init_paused)
-
         if getattr(self, "_check_helix_schedule", False):
             self._check_helix_schedule_consistency(scheduled_batch)
         self._fail_scheduler_requests(scheduled_batch)
@@ -8151,8 +8147,7 @@ class PyExecutor:
             # temporarily consuming the transfer budget.
             has_insufficient_kv = self._sync_gen_only_benchmark_has_insufficient_kv(
                 scheduler_fitting_disagg_gen_init_requests,
-                wait_for_disagg_gen_transfer_progress,
-                gen_init_release_paused=gen_init_release_paused)
+                wait_for_disagg_gen_transfer_progress)
             if has_insufficient_kv:
                 error_msg = (
                     f"Insufficient KV cache for gen-only benchmark mode: "
