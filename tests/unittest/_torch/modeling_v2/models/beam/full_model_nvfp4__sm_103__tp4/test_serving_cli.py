@@ -17,7 +17,7 @@ from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 i
     weights,
 )
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, TorchLlmArgs
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
@@ -305,7 +305,8 @@ def _check_settings(args: TorchLlmArgs, drafter: str) -> None:
         and cache.use_kv_cache_manager_v2
     )
     spec = args.speculative_config
-    assert type(spec).__name__ == "DFlashDecodingConfig" and str(spec.speculative_model) == drafter
+    assert type(spec) is DFlashDecodingConfig
+    assert str(spec.speculative_model) == drafter
     assert (spec.max_draft_len, spec.attention_backend) == (7, "TRTLLM")
     assert args.disable_overlap_scheduler and args.cuda_graph_config is None
 
