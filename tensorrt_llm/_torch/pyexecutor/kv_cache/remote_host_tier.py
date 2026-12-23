@@ -236,12 +236,58 @@ def _small_int(name: str, text: str, low: int, high: int) -> int:
     return value
 
 
+LENDER_INDEX_FROM_NODELIST_ENV = "TLLM_KV_REMOTE_HOST_LENDER_INDEX_FROM_NODELIST"
+
+
+def _expand_nodelist(text: str) -> List[str]:
+    """Slurm hostlist expression (``a[01-03,07],b5``) -> host names, in Slurm order."""
+    parts, depth, cur = [], 0, ""
+    for ch in text:
+        depth += ch == "["
+        depth -= ch == "]"
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    out: List[str] = []
+    for part in parts:
+        m = re.match(r"^(.*?)\[(.*)\](.*)$", part)
+        if not m:
+            out.append(part)
+            continue
+        pre, body, post = m.groups()
+        for r in body.split(","):
+            if "-" in r:
+                a, b = r.split("-")
+                out += ["%s%0*d%s" % (pre, len(a), n, post) for n in range(int(a), int(b) + 1)]
+            else:
+                out.append(pre + r + post)
+    return out
+
+
 def _lender_index(env: Mapping[str, str]) -> Union[None, int, str]:
     """``TLLM_KV_REMOTE_HOST_LENDER_INDEX``: an index, LENDER_INDEX_AUTO, or None when unset or empty.
 
     0 is a valid index.
     """
     text = env.get(LENDER_INDEX_ENV, "").strip()
+    if not text and env.get(LENDER_INDEX_FROM_NODELIST_ENV, "").strip():
+        # Opt-in (unset = unchanged): TLLM_KV_REMOTE_HOST_LENDER_INDEX_FROM_NODELIST=P with no explicit index derives
+        # it as (position of this host in SLURM_JOB_NODELIST) - P, i.e. the generation node's rank after P context
+        # nodes in srtctl's placement; out of [0, MAX_LENDERS) raises.
+        skip = int(env[LENDER_INDEX_FROM_NODELIST_ENV].strip())
+        nodes = _expand_nodelist(env.get("SLURM_JOB_NODELIST", ""))
+        me = (env.get("SLURMD_NODENAME") or socket.gethostname()).split(".")[0]
+        if me not in nodes:
+            raise ValueError(
+                f"{LENDER_INDEX_FROM_NODELIST_ENV}: host {me} not in SLURM_JOB_NODELIST {nodes}"
+            )
+        text = str(nodes.index(me) - skip)
+        logger.info(
+            f"{LOG_PREFIX} lender index {text} from the node list (host {me}, {skip} context nodes first)"
+        )
     if not text:
         return None
     if text == LENDER_INDEX_AUTO:

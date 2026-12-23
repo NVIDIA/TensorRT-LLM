@@ -64,7 +64,10 @@ K_TILES = (64, 128)
 #: Token widths of a pair tile (kernel N). 256 (``tile_n``, the split_k-1 scatter producer only) puts a whole
 #: 129..256-row call on one token tile: one 2-CTA MMA of N 256 per K block, ceil(N / 128) pairs in one wave
 #: instead of two token tiles' pairs in two. Each element is still one full-K FP32 accumulation in K order.
-TILE_NS = (64, 128, 256)
+#: 192 / 256 on the plain store (MUSESPARK_OPEN_TEP8_WIDE64_TOKEN_TILE, 257..512-row QKV calls at split_k 2): the weight
+#: streams once per 192 / 256 tokens instead of per 128, and 257..512 rows stay at 2 token tiles (36 x 2 x split_k 2 =
+#: 144 CTAs, one wave; three 128-token tiles at split_k 2 are 216 CTAs, two waves). The scatter takes 192 nowhere.
+TILE_NS = (64, 128, 192, 256)
 #: Split-K sizes this kernel serves (cluster (2, split_k) <= 8 CTAs: portable).
 SPLIT_KS = (1, 2, 4)
 _OPTIN_SMEM_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
@@ -153,10 +156,12 @@ class SplitK2CtaGemmKernel:
         self.requested_stages = int(ab_stages)
         self.acc_dtype = cutlass.Float32
         if int(tile_n) not in TILE_NS or (
-            int(tile_n) > PAIR_TILE_MN[1] and (int(split_k) != 1 or int(scatter_slots) <= 0)
+            int(scatter_slots) > 0
+            and int(tile_n) > PAIR_TILE_MN[1]
+            and (int(split_k) != 1 or int(tile_n) == 192)
         ):
             raise ValueError(
-                f"tile_n is one of {TILE_NS}; above {PAIR_TILE_MN[1]} only for the split_k-1 scatter, got "
+                f"tile_n is one of {TILE_NS}; the scatter takes 256 only at split_k 1 and never 192, got "
                 f"{tile_n} at split_k {split_k}"
             )
         #: Tokens of one pair tile (kernel N).
@@ -799,7 +804,7 @@ def run_splitk_2cta(
     vec_store: bool = False,
 ) -> _torch.Tensor:
     """``out = x @ w.T`` in one launch (see the module docstring); ``rs`` the reduce-scatter
-    epilogue (``SplitK2CtaGemmKernel``)."""
+    epilogue (``SplitK2CtaGemmKernel``); ``tile_n`` the pair tile's tokens (``TILE_NS``)."""
     rows, n, k = check(x, w, out, split_k, k_tile)
     compiled = _compiled(
         int(split_k),

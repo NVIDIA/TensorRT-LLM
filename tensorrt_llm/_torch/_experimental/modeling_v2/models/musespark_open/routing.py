@@ -149,14 +149,17 @@ def apply_deployment_defaults(
     if shape != _SHAPE:
         return
     cc = tuple(compute_capability)
-    if not (
-        (cc == _SM103 and (_tep(mapping) or _dwdp(mapping) or _dep(mapping, _DEP_SIZES)))
-        or (cc == _SM107 and (_tep(mapping) or _pp_ctx(mapping)))
+    if (cc == _SM103 and (_tep(mapping) or _dwdp(mapping) or _dep(mapping, _DEP_SIZES))) or (
+        cc == _SM107 and (_tep(mapping) or _pp_ctx(mapping))
     ):
-        return
-    from . import deployment_defaults
+        from . import deployment_defaults
 
-    deployment_defaults.apply(compute_capability, mapping, facts)
+        deployment_defaults.apply(compute_capability, mapping, facts)
+    # A named packaged expert cubin set (MUSESPARK_OPEN_EXPERT_CUBINS): after the defaults, which may name one
+    # (the sm107 release points do), and still before ``route`` imports the target.
+    from . import expert_cubins
+
+    expert_cubins.apply()
 
 
 def _pp_ctx(m: Any) -> bool:

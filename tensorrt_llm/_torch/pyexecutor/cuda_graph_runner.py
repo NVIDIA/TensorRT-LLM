@@ -104,6 +104,20 @@ class KeyType(NamedTuple):
     # Attention-DP own-size decode graphs (``adp_own_graph.py``): the batch size
     # of the MoE all-to-all layout this graph was captured for; 0 when off.
     adp_layout_batch_size: int = 0
+    # Whether some request of the batch filters its sampling distribution
+    # (top_k below the vocabulary, min_p > 0, and top_p < 1 unless the only
+    # fast path that asked applies top_p itself;
+    # ``SpecMetadata.has_sampling_filters``). Always False unless a fast path
+    # asked for it (``speculative.interface.set_sampling_filters_in_graph_key``):
+    # one that cannot sample filtered rows then refuses them on the host, and
+    # filtered and unfiltered batches replay different graphs.
+    has_sampling_filters: bool = False
+    # Whether some request filters without a short top-k support
+    # (``SpecMetadata.has_wide_sampling_filters``; only with
+    # ``speculative.interface.set_wide_sampling_filters_kcap``): a fast path
+    # that applies short top-k filtered rows refuses wide batches on the host,
+    # and wide and short-top-k filtered batches replay different graphs.
+    has_wide_sampling_filters: bool = False
 
 
 #: Attribute of an own-size graph's attention metadata holding its layout's
@@ -520,6 +534,11 @@ class CUDAGraphRunner:
         # this field (non-one-engine paths or non-spec batches).
         is_all_greedy_sample = bool(
             getattr(spec_metadata, "is_all_greedy_sample", True))
+        # False unless a fast path keys the graphs on it (see KeyType).
+        has_sampling_filters = bool(
+            getattr(spec_metadata, "has_sampling_filters", False))
+        has_wide_sampling_filters = bool(
+            getattr(spec_metadata, "has_wide_sampling_filters", False))
 
         # Sampling tier this graph must contain. Only meaningful when the fast
         # sampler is enabled; otherwise it stays FULL so every batch shares one
@@ -559,7 +578,9 @@ class CUDAGraphRunner:
                        context_query_len=context_query_len,
                        num_encoder_tokens=num_encoder_tokens,
                        peft_cache_data_type=peft_cache_data_type,
-                       use_lora_graph=use_lora_graph)
+                       use_lora_graph=use_lora_graph,
+                       has_sampling_filters=has_sampling_filters,
+                       has_wide_sampling_filters=has_wide_sampling_filters)
 
     def set_capture_sample_type(self,
                                 sample_type: Optional[SampleType]) -> None:
@@ -726,7 +747,8 @@ class CUDAGraphRunner:
                 rank_info[2] == graph_batch_info[0][2]
                 for rank_info in graph_batch_info) else SampleType.FULL)
 
-        if not self.enabled or not can_run_cuda_graph:
+        from .pre_forward_hooks import graph_eager
+        if not self.enabled or not can_run_cuda_graph or graph_eager():
             return None, None, None
         if self.config.use_mrope and any(
                 self._needs_mrope_delta_cache_update(request)
@@ -1162,8 +1184,15 @@ class CUDAGraphRunner:
                 new_batch_size = max(rank_info[1]
                                      for rank_info in graph_batch_info)
 
+        # A lockstep model's per-step floor (pre_forward_hooks.graph_min_batch; 0 = none): e.g. the dual-chain
+        # shared-EP decode pads a small group's batch onto the larger graphs' collective path for this step.
+        from .pre_forward_hooks import graph_eager, graph_min_batch
+        min_batch = graph_min_batch()
+        if min_batch > new_batch_size:
+            new_batch_size = min_batch
+
         if (not self.enabled or not self.padding_enabled
-                or not can_run_cuda_graph
+                or not can_run_cuda_graph or graph_eager()
                 or new_batch_size > self.max_supported_batch_size):
             return 0
 

@@ -268,6 +268,8 @@ SERVED_AT = {
     "swa_eight_requests": ({(107, 4), (107, 8)}, "lossless-numeric", "LL"),
     "tep8_ring_buddy_wide": ({(107, 8)}, "lossless-numeric", "LL"),
     "tep8_ring_buddy_pdl": ({(107, 8)}, "lossless-bitwise", "LL"),
+    "prerouted_p2t_spread_pad": ({(107, 8)}, "lossless-bitwise", "LL"),
+    "tep8_ring_buddy_wide_meta": ({(107, 8)}, "lossless-bitwise", "LL"),
     "tep8_tile_placement": ({(107, 8)}, "lossless-numeric", "LL"),
     "tep8_router_push": ({(107, 8)}, "lossless-numeric", "LL"),
     "tep8_router_prewait": ({(107, 8)}, "lossless-bitwise", "LL"),
@@ -325,6 +327,8 @@ SERVED_AT = {
     "step_loop_inline_commits": ({(107, 8)}, "lossless-bitwise", "LL"),
     "rejection_sampler": ({(107, 8)}, "composition", "LL"),
     "swa_block_long_splits": ({(107, 4), (107, 8)}, "lossless-numeric", "LL"),
+    "spin_timeout": ({(107, 4), (107, 8)}, "lossless-bitwise", "LL"),
+    "rs_fast_top_k_grid": ({(107, 4), (107, 8)}, "lossless-bitwise", "LL"),
     "batch_swa_block": ({(107, 4)}, "lossless-numeric", "midc"),
     "batch_half_window_experts": ({(107, 4)}, "lossless-numeric", "midc"),
 }
@@ -342,7 +346,12 @@ def test_the_rule_table_is_the_lever_registry():
 # --------------------------------------------------------------------------
 # The regions under auto
 # --------------------------------------------------------------------------
-LL = {"step_loop_on_execution_stream", "incremental_block_offsets", "head_sampler_coop_fold"}
+LL = {
+    "step_loop_on_execution_stream",
+    "incremental_block_offsets",
+    "head_sampler_coop_fold",
+    "rs_fast_top_k_grid",
+}
 #: The drafter-arena levers: their stores and commits are a dense full-length arena's or the KV
 #: cache manager's pages (``dispatch.UNWINDOWED_ARENA_LEVERS``).
 DENSE = {"drafter_kv_side_chain", "drafter_fc_early_fork", "drafter_preamble_from_commit"}
@@ -407,6 +416,12 @@ WIDE_STEPS = {
     "wide_qkv_prefetch",
     "wide_capture_fold",
 }
+#: ``wide_capture_fold`` is served on TEP8 too (``_SM107_TEP8_LL_LEVERS``) and builds on
+#: ``capture_fold`` alone: its row is on wherever that path is, at TEP8 and under replay knob sets
+#: that turn ``wide_direct_transports`` off. ``layers.py`` installs it only over a wide direct
+#: workspace (TEP4's ``wide_direct_transports``, TEP8's ``tep8_unpool_direct_wide`` knob), so the
+#: row alone changes no launch.
+CAPTURE_ROW = {"wide_capture_fold"}
 #: ... and the full-attention prep fold those servers run on the same steps
 #: (``full_attention_fold_multi``'s rule in the aggregated sm107 band).
 AGG_WIDE = WIDE_STEPS | {"full_attention_fold_multi"}
@@ -509,7 +524,7 @@ REGIONS = [
         "agg",
         (1,),
         "dense",
-        LL | DENSE | VR_SINGLE | SINGLE,
+        LL | DENSE | VR_SINGLE | SINGLE | CAPTURE_ROW,
         id="ll-agg-tep8-mbs1",
     ),
     pytest.param(
@@ -1292,15 +1307,15 @@ def test_the_single_request_set_is_the_sm107_tep8_set():
 
 def test_agg_tep8_mbs1_dense():
     lever_table = table((107, 8), 1, "agg", "dense")
-    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE
+    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE | CAPTURE_ROW
     assert base_off(lever_table) == set()
 
 
 def test_agg_tep8_mbs1_paged():
     lever_table = table((107, 8), 1, "agg", "paged")
-    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE
+    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE | CAPTURE_ROW
     assert rule_levers_on(rs_table(arena="paged")) == (
-        LL | DENSE | SINGLE | VR_SINGLE | SINGLE_TAIL | SINGLE_RS
+        LL | DENSE | SINGLE | VR_SINGLE | SINGLE_TAIL | SINGLE_RS | CAPTURE_ROW
     )
 
 
@@ -1314,7 +1329,7 @@ def test_the_draft_head_tail_waits_for_a_drafter_without_a_logit_transform(trans
     lever_table = rule_table_for(
         TARGET_PATHS, sm, tp, 1, "agg", "dense", None, None, draft_logit_transform=transform
     )
-    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE | expected
+    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE | CAPTURE_ROW | expected
     if not expected:
         with pytest.raises(ValueError, match="logit transform"):
             rule_table_for(
@@ -1423,7 +1438,7 @@ def rs_table(key=(107, 8), mbs=1, role="agg", arena="dense", knob_set=None, **fa
 )
 def test_the_rejection_sampler_needs_rejection_sampling(transform, rejection_sampling, expected):
     lever_table = rs_table(draft_logit_transform=transform, rejection_sampling=rejection_sampling)
-    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE | expected
+    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | VR_SINGLE | CAPTURE_ROW | expected
     decision = lever_table.decisions["rejection_sampler"]
     assert decision.source == ("default" if rejection_sampling is True else "structural")
 
@@ -1460,10 +1475,10 @@ def test_the_rejection_sampler_is_the_only_difference_rejection_sampling_makes()
 
 def test_the_rejection_sampler_follows_its_knob():
     off = rs_table(knob_set=knobs(rejection_sampler="off"))
-    assert rule_levers_on(off) == LL | DENSE | SINGLE | VR_SINGLE | SINGLE_TAIL
+    assert rule_levers_on(off) == LL | DENSE | SINGLE | VR_SINGLE | SINGLE_TAIL | CAPTURE_ROW
     assert off.decisions["rejection_sampler"].source == "knob"
     off_tail = rs_table(knob_set=knobs(draft_head_tail="off"))
-    assert rule_levers_on(off_tail) == LL | DENSE | SINGLE | VR_SINGLE | SINGLE_RS
+    assert rule_levers_on(off_tail) == LL | DENSE | SINGLE | VR_SINGLE | SINGLE_RS | CAPTURE_ROW
     assert off_tail.decisions["rejection_sampler"].source == "default"
     off_folds = rs_table(knob_set=knobs(drafter_folds="off"))
     assert off_folds.decisions["rejection_sampler"].source == "dependency"
@@ -1577,7 +1592,7 @@ def test_the_numerics_levers_are_switchable_and_the_megakernel_needs_them():
     for name, off in ((nb, {nb, bh}), (bh, {bh}), (rl, {rl})):
         lever_table = table((107, 8), 1, "agg", "dense", knobs(**{name: "off"}))
         assert rule_levers_on(lever_table) == (
-            LL | DENSE | VR_SINGLE | SINGLE - {"megakernel"} - off
+            LL | DENSE | VR_SINGLE | CAPTURE_ROW | SINGLE - {"megakernel"} - off
         ), name
     with pytest.raises(ValueError):
         table((107, 8), 1, "agg", "dense", knobs(megakernel_zero_exchange_boundary="on"))
@@ -1628,7 +1643,8 @@ def test_the_two_to_four_request_step_levers_by_default(role, sizes, on):
 
 
 def test_the_two_to_four_request_step_levers_are_tep4_only():
-    for name in WIDE_STEPS:
+    assert CAPTURE_ROW <= TARGET_PATHS[(107, 8)].served
+    for name in WIDE_STEPS - CAPTURE_ROW:
         assert name not in TARGET_PATHS[(107, 8)].served, name
         with pytest.raises(ValueError, match=re.escape(f"does not serve {name}")):
             table((107, 8), 2, "gen", "windowed", knobs(**{name: "on"}))
@@ -1647,7 +1663,6 @@ def test_the_two_to_four_request_step_levers_follow_their_knobs_and_paths():
         ("next_qkv_prefetch", "wide_qkv_prefetch"),
         ("wide_dense_gemms", "wide_qkv_prefetch"),
         ("capture_fold", "wide_capture_fold"),
-        ("wide_direct_transports", "wide_capture_fold"),
     ):
         lever_table = table((107, 4), 3, "agg", "windowed", knobs(**{base: "off"}))
         assert lever_table.decisions[lever].source == "dependency", (base, lever)
@@ -1702,6 +1717,7 @@ GAINED_BITWISE = {
     "multi_request_ffn_join",
     "pool_gemm_pin",
     "pool_group_tail_marks",
+    "rs_fast_top_k_grid",
 }
 GAINED_LL = {"tep8_unpool_direct_wide", "wide_split_sampler"}
 GAINED_HC = GAINED_BITWISE | {
@@ -1769,7 +1785,9 @@ B_LL = {
 
 def test_r_ll_selects_the_low_latency_set():
     lever_table = table((107, 8), 1, "agg", "dense", R_LL)
-    assert rule_levers_on(lever_table) == LL | DENSE | SINGLE | {"head_multimem_gather"}
+    assert rule_levers_on(lever_table) == (
+        LL | DENSE | SINGLE | CAPTURE_ROW | {"head_multimem_gather"}
+    )
     assert lever_table.decisions["head_multimem_gather"].source == "knob"
     assert not lever_table.on("lm_head_inbox") and not lever_table.on("graph_start_qkv_prefetch")
 
@@ -1831,7 +1849,7 @@ R_B1 = dict(
     B_LL,
     **knobs(wide_finalize_transport="off", wide_direct_transports="off", wide_oproj_publish="off"),
 )
-_LL_REPLAY = LL | DENSE | SINGLE | {"head_multimem_gather"}
+_LL_REPLAY = LL | DENSE | SINGLE | CAPTURE_ROW | {"head_multimem_gather"}
 
 
 @pytest.mark.parametrize(
@@ -1849,7 +1867,8 @@ _LL_REPLAY = LL | DENSE | SINGLE | {"head_multimem_gather"}
             R_H,
             HC
             | PREFILL
-            | {"context_fp8_dense", "context_fp8_attn_gather", "graph_start_qkv_prefetch"},
+            | {"context_fp8_dense", "context_fp8_attn_gather", "graph_start_qkv_prefetch"}
+            | CAPTURE_ROW,
             set(),
             id="hc-tep4-mbs48",
         ),
@@ -1894,13 +1913,13 @@ def test_a_replay_set_is_the_whole_plan_it_replays(key, mbs, role, arena, knob_s
 
 
 #: The wide and fold levers ``R_H_CORE`` turns off: lossless-bitwise, so the default table runs
-#: them at the high-concurrency selection too (the capture fold with the direct transports).
+#: them at the high-concurrency selection too. The capture fold's row stays on under both
+#: (``CAPTURE_ROW``: it builds on ``capture_fold`` alone).
 HC_BITWISE = {
     "wide_direct_transports",
     "wide_oproj_publish",
     "wide_finalize_transport",
     "head_sampler_coop_fold",
-    "wide_capture_fold",
 }
 
 
@@ -2368,6 +2387,7 @@ SPEC_RETIRED = (
     "MUSESPARK_OPEN_DR_DRAFT_TAIL",
     "MUSESPARK_OPEN_GR_INLINE_COMMIT",
     "MUSESPARK_OPEN_IA_FOLD",
+    "MUSESPARK_OPEN_SPIN_TIMEOUT_MS",
     "MUSESPARK_OPEN_RS_FUSED",
     "MUSESPARK_OPEN_RS_FORCED",
     # The resolver settings the one lever table replaced.
@@ -2936,6 +2956,7 @@ _PUBLISH_NAMES = (
     "TEP8_POOL_CARVEOUT_TILE",
     "UNPOOL_SLICE",
     "CERTIFIED_SPLITK_PRODUCERS_TP8",
+    "_NOWAIT_SAFE",
 )
 _PUBLISH_FUNCTIONS = (
     "configure",
@@ -2948,6 +2969,7 @@ _PUBLISH_FUNCTIONS = (
     "_wide_pool_tactic",
     "_wide_unpool_tactic",
     "_splitk_site_key",
+    "_nowait_note_unpool",
 )
 
 
@@ -4600,6 +4622,66 @@ def test_on_outside_a_numeric_gate_warns():
     assert any("outside its accuracy gates" in warning for warning in lever_table.warnings)
 
 
+@pytest.mark.parametrize(
+    "key, mbs, role, arena",
+    [
+        ((107, 8), 1, "agg", "dense"),
+        ((107, 8), 8, "gen", "dense"),
+        ((107, 4), 4, "gen", "windowed"),
+    ],
+)
+def test_the_spin_timeout_is_on_only_by_its_knob(key, mbs, role, arena):
+    auto = table(key, mbs, role, arena)
+    assert not auto.on("spin_timeout")
+    assert auto.decisions["spin_timeout"].source == "default"
+    assert auto.decisions["spin_timeout"].why == "opt-in: on only by its knob"
+    on = table(key, mbs, role, arena, knobs(spin_timeout="on"))
+    assert on.on("spin_timeout") and on.param("spin_timeout", "MS") == 60000
+    assert on.paths() == auto.paths() | {"spin_timeout"}
+    bound = table(key, mbs, role, arena, knobs(spin_timeout="on", spin_timeout__MS=10000))
+    assert bound.param("spin_timeout", "MS") == 10000
+    for bad in (0, 600001):
+        with pytest.raises(ValueError, match="SPIN_TIMEOUT__MS"):
+            table(key, mbs, role, arena, knobs(spin_timeout="on", spin_timeout__MS=bad))
+
+
+@pytest.mark.parametrize(
+    "key, mbs, role",
+    [
+        ((107, 8), 1, "agg"),
+        ((107, 8), 8, "gen"),
+        ((107, 8), 32, "gen"),
+        ((107, 4), 4, "gen"),
+    ],
+)
+def test_the_rs_fast_top_k_grid_is_on_by_default_and_off_by_its_knob(key, mbs, role):
+    arena = "dense" if key == (107, 8) else "windowed"
+    auto = table(key, mbs, role, arena)
+    assert auto.on("rs_fast_top_k_grid")
+    assert auto.decisions["rs_fast_top_k_grid"].source == "default"
+    off = table(key, mbs, role, arena, knobs(rs_fast_top_k_grid="off"))
+    assert not off.on("rs_fast_top_k_grid")
+    assert off.paths() == auto.paths() - {"rs_fast_top_k_grid"}
+    module = "kernels.split_sampler.rs_fast_settings"
+    # On (the module's default): the settings module is not configured (nor imported) for it.
+    assert _settings(auto)[module] == ({"fast_top_k": True}, {"fast_top_k": True})
+    # Off: the one-CTA path, an A/B arm.
+    assert _settings(off)[module] == ({"fast_top_k": False}, {"fast_top_k": True})
+
+
+def test_the_rs_fast_settings_module_configures_and_imports_nothing():
+    module = importlib.import_module(f"{_PACKAGE}.kernels.split_sampler.rs_fast_settings")
+    tree = ast.parse(Path(module.__file__).read_text())
+    assert not [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert module.FAST_TOP_K is True
+    try:
+        module.configure(fast_top_k=False)
+        assert module.FAST_TOP_K is False
+    finally:
+        module.configure()
+    assert module.FAST_TOP_K is True
+
+
 @pytest.mark.parametrize("key, mbs, role", [((107, 8), 1, "agg"), ((107, 4), 4, "gen")])
 def test_the_long_swa_splits_are_on_only_by_their_knob(key, mbs, role):
     arena = "dense" if key == (107, 8) else "windowed"
@@ -5566,6 +5648,9 @@ _RBA_HOST_NAMES = frozenset(
         "_BF16_TILE_COST",
         "_BF16_TILE",
         "BF16_TILE_CHOICES",
+        "_P2T_SPREAD",
+        "_WIDE_META_MIN_ROWS",
+        "WIDE_META_ROWS_RANGE",
     }
 )
 _RBA_HOST_FUNCTIONS = frozenset(
@@ -5647,6 +5732,169 @@ def test_the_tile_cost_knobs_reach_ring_buddy_assign(cost):
     assert rba._TILE_COST == (a, b)
     assert rba.expert_cost(9, 8) == a + b  # two 8-token tiles; the configured cost
     assert rba.expert_cost(9, 8, cost=(20, 11)) == 31  # an explicit cost still wins
+
+
+# ---------------------------------------------------------------------------
+# prerouted_p2t_spread_pad: the ring-buddy table writer fills the padded p2t rows
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mbs, arena", [(8, "paged"), (8, "windowed"), (16, "windowed")])
+def test_the_p2t_spread_pad_is_on_only_by_its_knob(mbs, arena):
+    """Opt-in (NEVER): off on every TEP8 generation table; its knob turns on only itself and reaches
+    ``ring_buddy_assign.configure`` as ``p2t_spread_pad`` (off: False, the default)."""
+    auto = table((107, 8), mbs, "gen", arena)
+    assert auto.on("prerouted_experts") and auto.on("replicated_experts"), (mbs, arena)
+    decision = auto.decisions["prerouted_p2t_spread_pad"]
+    assert not auto.on("prerouted_p2t_spread_pad")
+    assert decision.source == "default" and decision.why == "opt-in: on only by its knob"
+    values, defaults = _settings(auto)["ops.moe.ring_buddy_assign"]
+    assert values["p2t_spread_pad"] is False and defaults["p2t_spread_pad"] is False
+    on = table((107, 8), mbs, "gen", arena, knobs(prerouted_p2t_spread_pad="on"))
+    assert on.on("prerouted_p2t_spread_pad")
+    assert LEVER_ROWS["prerouted_p2t_spread_pad"].kind is LEVERS.Kind.BITWISE
+    assert on.paths() == auto.paths() | {"prerouted_p2t_spread_pad"}
+    assert rule_levers_on(on) == rule_levers_on(auto) | {"prerouted_p2t_spread_pad"}
+    assert _settings(on)["ops.moe.ring_buddy_assign"][0]["p2t_spread_pad"] is True
+
+
+def test_the_p2t_spread_pad_is_not_served_at_tep4():
+    with pytest.raises(ValueError, match="sm107 tep4 does not serve prerouted_p2t_spread_pad"):
+        table((107, 4), 8, "gen", "windowed", knobs(prerouted_p2t_spread_pad="on"))
+
+
+def test_the_p2t_spread_pad_reaches_the_table_writer():
+    rba = _ring_buddy_assign_host()
+    assert rba._P2T_SPREAD is False
+    rba.configure(p2t_spread_pad=True)
+    assert rba._P2T_SPREAD is True
+    rba.configure()
+    assert rba._P2T_SPREAD is False
+
+
+@pytest.mark.parametrize("mbs, arena", [(8, "paged"), (16, "windowed")])
+def test_the_p2t_spread_pad_is_refused_with_the_cuda_tables(mbs, arena):
+    """tep8_router_push__RB_CUDA=1 writes the tables of up to 128 rows with the CUDA program, which leaves the
+    padded p2t rows unwritten: the knob would change nothing there, so it is refused, not ignored."""
+    cuda = table((107, 8), mbs, "gen", arena, knobs(tep8_router_push__RB_CUDA=1))
+    assert cuda.on("tep8_router_push") and cuda.param("tep8_router_push", "RB_CUDA") == 1
+    decision = cuda.decisions["prerouted_p2t_spread_pad"]
+    assert not decision.on and decision.source == "structural", decision
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "MUSESPARK_OPEN_LEVER_PREROUTED_P2T_SPREAD_PAD=on, but tep8_router_push__RB_CUDA=1"
+        ),
+    ):
+        table(
+            (107, 8),
+            mbs,
+            "gen",
+            arena,
+            knobs(prerouted_p2t_spread_pad="on", tep8_router_push__RB_CUDA=1),
+        )
+    # With the router push off, RB_CUDA reaches nothing and the knob holds.
+    off = table(
+        (107, 8),
+        mbs,
+        "gen",
+        arena,
+        knobs(prerouted_p2t_spread_pad="on", tep8_router_push="off", tep8_router_push__RB_CUDA=1),
+    )
+    assert off.on("prerouted_p2t_spread_pad")
+    assert not _settings(off)["ops.moe.ring_buddy_assign"][0]["cuda_tables"]
+    rba = _ring_buddy_assign_host()
+    with pytest.raises(ValueError, match="p2t_spread_pad with cuda_tables"):
+        rba.configure(p2t_spread_pad=True, cuda_tables=True)
+    assert rba._P2T_SPREAD is False and rba._CUDA_TABLES is False  # nothing is set
+
+
+# ---------------------------------------------------------------------------
+# tep8_ring_buddy_wide_meta: the table writer's placement per expert
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mbs, arena", [(8, "paged"), (16, "windowed")])
+def test_the_wide_meta_is_on_only_by_its_knob(mbs, arena):
+    """Opt-in (NEVER): off on every TEP8 generation table; its knob turns on only itself and reaches
+    ``ring_buddy_assign.configure`` as ``wide_meta_min_rows`` (its MIN_ROWS, 33 by default; off: 0), with or
+    without prerouted_p2t_spread_pad."""
+    auto = table((107, 8), mbs, "gen", arena)
+    decision = auto.decisions["tep8_ring_buddy_wide_meta"]
+    assert not auto.on("tep8_ring_buddy_wide_meta")
+    assert decision.source == "default" and decision.why == "opt-in: on only by its knob"
+    values, defaults = _settings(auto)["ops.moe.ring_buddy_assign"]
+    assert values["wide_meta_min_rows"] == 0 and defaults["wide_meta_min_rows"] == 0
+    on = table((107, 8), mbs, "gen", arena, knobs(tep8_ring_buddy_wide_meta="on"))
+    assert on.on("tep8_ring_buddy_wide_meta")
+    assert LEVER_ROWS["tep8_ring_buddy_wide_meta"].kind is LEVERS.Kind.BITWISE
+    assert on.paths() == auto.paths() | {"tep8_ring_buddy_wide_meta"}
+    assert rule_levers_on(on) == rule_levers_on(auto) | {"tep8_ring_buddy_wide_meta"}
+    assert _settings(on)["ops.moe.ring_buddy_assign"][0]["wide_meta_min_rows"] == 33
+    both = table(
+        (107, 8),
+        mbs,
+        "gen",
+        arena,
+        knobs(
+            tep8_ring_buddy_wide_meta="on",
+            tep8_ring_buddy_wide_meta__MIN_ROWS=65,
+            prerouted_p2t_spread_pad="on",
+        ),
+    )
+    call = _settings(both)["ops.moe.ring_buddy_assign"][0]
+    assert call["wide_meta_min_rows"] == 65 and call["p2t_spread_pad"] is True
+
+
+@pytest.mark.parametrize("bad", [32, 257])
+def test_the_wide_meta_min_rows_is_refused_out_of_range(bad):
+    with pytest.raises(ValueError, match="MIN_ROWS"):
+        table(
+            (107, 8),
+            8,
+            "gen",
+            "paged",
+            knobs(tep8_ring_buddy_wide_meta="on", tep8_ring_buddy_wide_meta__MIN_ROWS=bad),
+        )
+
+
+def test_the_wide_meta_is_not_served_at_tep4():
+    with pytest.raises(ValueError, match="sm107 tep4 does not serve tep8_ring_buddy_wide_meta"):
+        table((107, 4), 8, "gen", "windowed", knobs(tep8_ring_buddy_wide_meta="on"))
+
+
+def test_the_wide_meta_is_refused_with_the_cuda_tables():
+    cuda = table((107, 8), 8, "gen", "paged", knobs(tep8_router_push__RB_CUDA=1))
+    decision = cuda.decisions["tep8_ring_buddy_wide_meta"]
+    assert not decision.on and decision.source == "structural", decision
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            "MUSESPARK_OPEN_LEVER_TEP8_RING_BUDDY_WIDE_META=on, but tep8_router_push__RB_CUDA=1"
+        ),
+    ):
+        table(
+            (107, 8),
+            8,
+            "gen",
+            "paged",
+            knobs(tep8_ring_buddy_wide_meta="on", tep8_router_push__RB_CUDA=1),
+        )
+
+
+def test_the_wide_meta_reaches_the_table_writer_and_refuses_bad_settings():
+    rba = _ring_buddy_assign_host()
+    assert rba._WIDE_META_MIN_ROWS == 0
+    rba.configure(wide_meta_min_rows=33, p2t_spread_pad=True)
+    assert rba._WIDE_META_MIN_ROWS == 33 and rba._P2T_SPREAD is True
+    rba.configure()
+    assert rba._WIDE_META_MIN_ROWS == 0
+    for bad in (1, 32, 513):
+        with pytest.raises(ValueError, match="wide_meta_min_rows"):
+            rba.configure(wide_meta_min_rows=bad)
+    with pytest.raises(ValueError, match="wide_meta_min_rows with cuda_tables"):
+        rba.configure(wide_meta_min_rows=33, cuda_tables=True)
+    assert rba._WIDE_META_MIN_ROWS == 0 and rba._CUDA_TABLES is False  # nothing is set
 
 
 @pytest.mark.parametrize(
@@ -6070,7 +6318,7 @@ def test_the_ring_buddy_wide_warps_refuse_other_counts(bad):
 
 def test_the_placement_launch_takes_its_warps_from_program_warps():
     text = _RING_BUDDY_ASSIGN.read_text()
-    assert "num_warps=program_warps(slots, meta is not None)," in text
+    assert "num_warps=_da_warps or program_warps(slots, meta is not None)," in text
     assert "num_warps=_META_WARPS if meta is not None else NUM_WARPS" not in text
 
 
@@ -6708,20 +6956,18 @@ def test_the_norm_prefetch_configure_and_compile_key(path):
     (compile_fn,) = [
         n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_compile"
     ]
-    assert (
-        "prefetch: bool = False" in ast.unparse(compile_fn.args)
-        or compile_fn.args.args[-1].arg == "prefetch"
-    )
+    assert re.search(r"\bprefetch: bool ?= ?False\b", ast.unparse(compile_fn.args))
     assert "_log_prefetch(" in ast.unparse(
         compile_fn
     )  # the engagement line when the prefetched kernel builds
-    # the op passes the setting as the last _compile key
+    # the op passes the setting as the ``prefetch`` _compile key (later keys may follow it)
     call = [
         n
         for n in ast.walk(tree)
         if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_compile"
     ]
-    assert len(call) == 1 and ast.unparse(call[0].args[-1]) == "_NORM_PREFETCH"
+    at = [a.arg for a in compile_fn.args.args].index("prefetch")
+    assert len(call) == 1 and ast.unparse(call[0].args[at]) == "_NORM_PREFETCH"
 
 
 def _kernel_body(text):
@@ -7128,6 +7374,8 @@ def test_the_drafter_wide_max_rows_parameters_refuse_values_outside_their_kernel
 
 
 def _fixed_gemm_host(**stubs) -> types.ModuleType:
+    # ``import os as _os_d40`` (the DRAFT40 knob read in ``configure``): an empty environment.
+    stubs.setdefault("_os_d40", types.SimpleNamespace(environ={}))
     return _host_module(
         _TARGET / "ops/gemm/fixed_low_m_gemm.py",
         (
@@ -8990,10 +9238,13 @@ def test_the_drafter_gemm_pin_is_on_only_by_its_knob():
     assert DISPATCH.DEPENDS_ON[name] == ("drafter_fixed_gemms",)
     tuned = table((107, 4), 96, "gen", "paged", knobs(**{name: "on", f"{name}__ROWS": "584-640"}))
     assert tuned.decisions[name].params == {"ROWS": ((584, 640),)}
-    with pytest.raises(ValueError, match="520..768"):
-        table((107, 4), 96, "gen", "paged", knobs(**{name: "on", f"{name}__ROWS": "512-768"}))
-    with pytest.raises(ValueError, match=f"does not serve {name}"):
-        table((107, 8), 96, "gen", "paged", knobs(**{name: "on"}))
+    with pytest.raises(ValueError, match="256..768"):
+        table((107, 4), 96, "gen", "paged", knobs(**{name: "on", f"{name}__ROWS": "128-768"}))
+    # TEP8 serves it too (the TP8 drafter pins of 256..512 rows): off there unless its knob.
+    tep8 = table((107, 8), 96, "gen", "paged").decisions[name]
+    assert not tep8.on and tep8.source == "default"
+    forced8 = table((107, 8), 96, "gen", "paged", knobs(**{name: "on"})).decisions[name]
+    assert forced8.on and forced8.source == "knob"
 
 
 @pytest.mark.parametrize(

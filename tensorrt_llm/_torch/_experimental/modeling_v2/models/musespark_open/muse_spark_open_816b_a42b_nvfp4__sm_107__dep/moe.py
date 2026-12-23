@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402
 """The decode MoE call of a DEP rank as one target-owned sequence (``dep_decode_moe``).
 
 Under attention data parallelism each rank's MoE call holds that rank's own rows (its own
@@ -30,7 +31,9 @@ them.
    ``dep_finalize_into_combine`` into the one-sided combine's payload region of this rank's
    workspace (``finalize_into``), so the combine runs with ``payload_in_workspace`` and stages
    nothing; else into a fresh BF16 tensor the combine stages;
-7. the combine, then the built-in unpool.
+7. the combine, then the built-in unpool. With the push combine (``push_combine.py``, off in
+   this build) steps 6-7 are the finalize storing each partial into its home rank's
+   push region and the combine reducing from local memory, same bits (that module's docstring).
 
 With ``dep_router_overlap`` steps 1-2 run on a side stream (``DepMoeConfig.router_stream``)
 while step 3 runs on the layer's stream: the side stream waits for the layer's stream before the
@@ -379,6 +382,9 @@ def finalize_into(
     return out
 
 
+from . import dpd_router_fused as _router_fused  # off in this build (dpd_router_fused.ENABLED)
+
+
 def route(moe, hidden_states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Steps 1-2 of the module docstring: ``(slots int32, FP32 routing weights)``."""
     experts = moe.experts
@@ -390,6 +396,8 @@ def route(moe, hidden_states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]
             from . import router_feed as _router_feed
 
             logits = _router_feed.router_logits(moe, hidden_states)
+        if logits is None and _router_fused.enabled():
+            logits = _router_fused.router_logits(moe, hidden_states)
         if logits is None:
             logits = moe.router_logits(hidden_states)
         ids, weights = routing.apply(logits)
@@ -449,6 +457,11 @@ def decode_moe(moe, hidden_states: torch.Tensor, call: DepMoeCall) -> torch.Tens
     comm = experts.comm
     counts = list(call.all_rank_num_tokens)
     t_max = max(counts)
+    from . import push_combine as _push_combine
+
+    push = _push_combine.region_for(comm, t_max, moe.expert_hidden_size)
+    if push is not None:
+        _push_combine.begin(push, t_max)
     _probe(config, "start")
     if config.router_stream is not None:
         slots, weights, fp4, sf = route_beside_pool(moe, hidden_states, config)
@@ -474,7 +487,10 @@ def decode_moe(moe, hidden_states: torch.Tensor, call: DepMoeCall) -> torch.Tens
             gemm2_output, permuted = run_experts(moe, call, x_r, sf_r, slots_r, w_r)
         _probe(config, "experts")
         with moe.nvtx("finalize"):
-            if config.finalize_into_combine:
+            if push is not None:
+                payload = None
+                push.finalize(moe, gemm2_output, permuted, w_r, call.rows, t_max)
+            elif config.finalize_into_combine:
                 payload = comm.get_combine_payload_tensor_in_workspace(
                     t_max, moe.expert_hidden_size, torch.bfloat16
                 )
@@ -493,12 +509,18 @@ def decode_moe(moe, hidden_states: torch.Tensor, call: DepMoeCall) -> torch.Tens
                 )
         _probe(config, "finalize")
         with moe.nvtx("all_reduce"):
-            prior = comm.payload_in_workspace
-            comm.payload_in_workspace = bool(config.finalize_into_combine)
-            try:
-                combined = comm.combine(payload, all_rank_max_num_tokens=t_max)
-            finally:
-                comm.payload_in_workspace = prior
+            if push is not None:
+                # The dispatch's round state ends here, as the built-in combine ends it.
+                combined = push.combine(counts[moe.mapping.tp_rank], t_max)
+                comm.reset_state()
+            else:
+                _push_combine.note_barrier_call(comm, t_max)
+                prior = comm.payload_in_workspace
+                comm.payload_in_workspace = bool(config.finalize_into_combine)
+                try:
+                    combined = comm.combine(payload, all_rank_max_num_tokens=t_max)
+                finally:
+                    comm.payload_in_workspace = prior
         _probe(config, "combine")
     except BaseException:
         comm.reset_state()
@@ -517,6 +539,12 @@ class DepDecodeMoE:
     def forward(self, hidden_states, attn_metadata, *args, **kwargs):
         call = DepMoeCall.takes(self, hidden_states, attn_metadata, args, kwargs)
         if call is None:
+            from . import push_combine as _push_combine
+
+            if _push_combine.enabled():
+                counts = getattr(attn_metadata, "all_rank_num_tokens", None)
+                t_max = max(int(c) for c in counts) if counts else None
+                _push_combine.note_barrier_call(getattr(self.experts, "comm", None), t_max)
             return super().forward(hidden_states, attn_metadata, *args, **kwargs)
         return decode_moe(self, hidden_states, call)
 

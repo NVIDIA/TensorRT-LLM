@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """The lever table: which installable pieces of this target a model is built with, and why.
 
 A lever is any installable piece of the target: every entry of ``dispatch.FAST_PATHS``,
@@ -263,6 +264,8 @@ RETIRED: Mapping[str, str] = types.MappingProxyType(
         "MUSESPARK_OPEN_DR_DRAFT_TAIL": PREFIX + "DRAFT_HEAD_TAIL",
         "MUSESPARK_OPEN_GR_INLINE_COMMIT": PREFIX + "STEP_LOOP_INLINE_COMMITS",
         "MUSESPARK_OPEN_IA_FOLD": PREFIX + "STEP_LOOP_INLINE_COMMITS",
+        # The bounded device spin-waits (ops/spin_timeout.py) became a lever.
+        "MUSESPARK_OPEN_SPIN_TIMEOUT_MS": PREFIX + "SPIN_TIMEOUT__MS",
         # The fused rejection sampler's switches (sm107 TEP8).
         "MUSESPARK_OPEN_RS_FUSED": PREFIX + "REJECTION_SAMPLER",
         "MUSESPARK_OPEN_RS_FORCED": (
@@ -764,6 +767,30 @@ def _swa_block_long_splits(
 ) -> Tuple[bool, str]:
     rows = int(p["MIN_ROWS"])
     return _reaching(rows, f"sliding-window decode steps of {rows} or more rows")(d, t, p)
+
+
+def _p2t_spread_pad_excluded(d: Deployment, t: Resolving) -> Optional[str]:
+    """Why ``prerouted_p2t_spread_pad`` cannot be on ``d``: under ``tep8_router_push__RB_CUDA=1`` the
+    8-rank tables of up to 128 rows come from ``ring_buddy_cuda``'s program, which leaves the padded
+    p2t rows unwritten, so the knob would be set and change nothing on those calls."""
+    if t.on("tep8_router_push") and int(t.param("tep8_router_push", "RB_CUDA")):
+        return (
+            "tep8_router_push__RB_CUDA=1 writes the tables of up to 128 rows with the CUDA "
+            "program, which leaves the padded p2t rows unwritten"
+        )
+    return None
+
+
+def _wide_meta_excluded(d: Deployment, t: Resolving) -> Optional[str]:
+    """Why ``tep8_ring_buddy_wide_meta`` cannot be on ``d``: under ``tep8_router_push__RB_CUDA=1`` the
+    CUDA table program takes the table-writing calls of up to 128 rows first, so the knob would be set
+    and change nothing on those calls."""
+    if t.on("tep8_router_push") and int(t.param("tep8_router_push", "RB_CUDA")):
+        return (
+            "tep8_router_push__RB_CUDA=1 writes the tables of up to 128 rows with the CUDA "
+            "program, which takes those calls before the per-expert one"
+        )
+    return None
 
 
 def _attn_gather_excluded(d: Deployment, t: Resolving) -> Optional[str]:
@@ -1774,8 +1801,9 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # The most rows of a TP8 QKV call on the wide64 tactic (64: cuBLAS above); 65..MAX_ROWS
                 # (9..16 requests) in one launch of it, 64-row token tiles on the grid (each row's
                 # 1..64-row bits). o_proj keeps its 65..128-row paths (hop128 / cuBLAS).
-                # (To 256 with WIDE_TILE 2cta only: two 128-token pair tiles; PREP_FOLD to 128.)
-                Param("MAX_ROWS", 64, 64, 256, default_for=_tep8_gen_wide_winner(128, 64)),
+                # (To 256 with WIDE_TILE 2cta only: two 128-token pair tiles; PREP_FOLD to 128. To 512 with WIDE_TILE
+                # 2cta: 3..4 pair tiles, up to 64 requests.)
+                Param("MAX_ROWS", 64, 64, 512, default_for=_tep8_gen_wide_winner(128, 64)),
                 # That launch's tile, output columns x rows: 64x64 (the served tactic as is, two token
                 # tiles, 288 CTAs), 128x64 (144 CTAs) or 64x128 (one token tile, 144 CTAs: each weight
                 # slab read once); stages lowered to fit; same split_k, same bits. 2cta: the 2-CTA
@@ -1798,7 +1826,7 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 Param("PREP_FOLD", 0, 0, 1),
                 # The most rows PREP_FOLD folds: 128 (one token tile, default) .. 256 (both token
                 # tiles of a 129..256-row call; the same bytes as the GEMM + the packed prep).
-                Param("PREP_FOLD_MAX_ROWS", 128, 128, 256),
+                Param("PREP_FOLD_MAX_ROWS", 128, 128, 512),
                 # (0: off) The 2cta launch's split_k above 128 rows (2: one wave of 144 CTAs instead
                 # of 288 on 212 SMs; order-only for those rows, gated).
                 Param("WIDE2_SPLIT_K", 0, 0, 4, values=(0, 2, 4)),
@@ -1854,6 +1882,9 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                     choices=("64x32s3", "64x64s2", "64x32s2"),
                     one=True,
                 ),
+                # (0: WIDE_TILE_MIN_ROWS's) With POOL_CARVEOUT: pool slices of this..WIDE_TILE_MIN_ROWS - 1 rows
+                # (65..) take POOL_CARVEOUT_TILE too; the unpool keeps its tile (WIDE_TILE_MIN_ROWS moves both).
+                Param("POOL_CARVEOUT_MID_MIN_ROWS", 0, 0, 256, values=(0, *range(65, 257))),
             ),
             gates=(_ll_gate(),),
         ),
@@ -2060,9 +2091,8 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             _LOW_LATENCY_GENERATION,
             # The most rows of a TP8 two-window call on the prerouted tables (16-token tiles
             # above 64 rows, the stock call's tile there).
-            # (To 256, 32-token tiles at 129..256 rows.)
-            params=_ll_params()
-            + (Param("TEP8_MAX_ROWS", 64, 64, ROUTE_HI, default_for=_wide128(64)),),
+            # (To 256, 32-token tiles at 129..256 rows; to 512, 64-token tables at 257..512 rows.)
+            params=_ll_params() + (Param("TEP8_MAX_ROWS", 64, 64, 512, default_for=_wide128(64)),),
         ),
         "tep8_ring_buddy_wide": Lever(
             Kind.NUMERIC,
@@ -2070,8 +2100,8 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             params=_ll_params()
             + (
                 # The most rows the TP8 ring-buddy placement takes (its one program covers 256;
-                # 129..256 on a 2048-slot tile).
-                Param("MAX_ROWS", 64, 9, ROUTE_HI, default_for=_wide128(64)),
+                # 129..256 on a 2048-slot tile; 257..512 on a 4096-slot tile).
+                Param("MAX_ROWS", 64, 9, 512, default_for=_wide128(64)),
                 # Warps of its table-writing program on the 1024-slot tile (65..128 rows).
                 Param("WIDE_WARPS", 8, 4, 32, values=(4, 8, 16, 32)),
             ),
@@ -2087,13 +2117,35 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             # leaving the buffer's contents (outputs unchanged; default off).
             params=_ll_params() + (Param("TRIGGER", 0, 0, 1), Param("PAD", 0, 0, 1)),
         ),
+        "prerouted_p2t_spread_pad": Lever(
+            Kind.BITWISE,
+            # The TP8 ring-buddy table writer fills the padded rows of every expert's last tile in
+            # the prerouted p2t with token (row % tokens) instead of leaving the buffer's stale
+            # values, which FC1 still gathers (one repeated token: a hot spot that slows one rank's
+            # FC1). Valid rows and every other table unchanged. On only by its knob; refused
+            # with tep8_router_push__RB_CUDA=1 (the CUDA table program does not fill them).
+            NEVER,
+            after=("tep8_router_push",),
+            excluded=_p2t_spread_pad_excluded,
+        ),
+        "tep8_ring_buddy_wide_meta": Lever(
+            Kind.BITWISE,
+            # The TP8 ring-buddy table writer's placement (census and movers) per expert instead of
+            # the [slots x ranks] work, on balanced 8-rank table-writing calls of MIN_ROWS+ rows (and
+            # more than 256 slots); same tables, an expert's row order may differ.
+            # On only by its knob; refused with tep8_router_push__RB_CUDA=1.
+            NEVER,
+            params=(Param("MIN_ROWS", 33, 33, 256),),
+            after=("tep8_router_push",),
+            excluded=_wide_meta_excluded,
+        ),
         "tep8_tile_placement": Lever(
             Kind.NUMERIC,
             in_band(Band.DEFAULT, gated(_at_most("MAX_BATCH"))),
             params=_ll_params()
             + (
                 Param("MIN_ROWS", 41, 9, 64),  # the fewest rows placed by tile cost
-                Param("MAX_ROWS", 64, 9, ROUTE_HI),  # the most rows placed by tile cost (to 256)
+                Param("MAX_ROWS", 64, 9, 512),  # the most rows placed by tile cost (to 512)
                 # An expert's cost A + B * (tiles - 1), in 0.1 us (GB300's 20 and 11 by default).
                 Param("COST_A", 20, 1, 255),
                 Param("COST_B", 11, 0, 255),
@@ -2184,6 +2236,12 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # (ops/moe/finalize_two_phase, from the TEP16 target's B(ii)): owner-reduce + multicast gather,
                 # this transport's arithmetic (the same bits). 0: off.
                 Param("TWO_PHASE_MIN_TOKENS", 0, 0, 256),
+                # 1: the norm gain (an immutable .nc weight) loaded before the dependency wait
+                # (finalize_allreduce_transport.Transport.norm_early; the same bits). 0: off.
+                Param("NORM_EARLY", 0, 0, 1),
+                # 1: the warp reduction of a TOP_K slot this rank does not hold is skipped (its words are
+                # zeros: +0 either way; Transport.skip_empty; the same bits). 0: off.
+                Param("SKIP_EMPTY", 0, 0, 1),
             ),
         ),
         "hop_entry_trigger": Lever(
@@ -2240,6 +2298,10 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 # (tep8_pool_programmatic_fork) -- right after its cluster setup instead of past its last transport
                 # access, so they stage their weights while the hop polls (launch order only; same bits).
                 Param("ENTRY_TRIGGER", 0, 0, 1),
+                # The direct consumer's two-rows-per-512-thread-CTA map serves 41..WIDE_MAX_ROWS rows; above it one row per
+                # 4-CTA cluster of 256 threads (the module's one-row split: same bits, launch geometry only). 1024 (default):
+                # every row count on the two-row map.
+                Param("WIDE_MAX_ROWS", 1024, 41, 1024),
             ),
         ),
         "tep8_publish_join": Lever(
@@ -2247,7 +2309,17 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
             ALWAYS,
             # 1: the post-FFN join releases its dependent (the next QKV GEMM) at entry, before its own
             # dependency wait (launch order only; default off).
-            params=_ll_params() + (Param("ENTRY_TRIGGER", 0, 0, 1),),
+            # CARVEOUT (0 = unset, the default launch): the cluster join's CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+            # (percent). At 100 the SMs the join's CTAs hold keep the full shared memory, so the next layer's 2-CTA QKV GEMM
+            # can become resident beside them while the join waits (launch placement only: bitwise).
+            # The rows that take it: 65..128 (the 2-CTA QKV band); CARVEOUT_POST_WAIT 1: there the join triggers after
+            # its wait.
+            params=_ll_params()
+            + (
+                Param("ENTRY_TRIGGER", 0, 0, 1),
+                Param("CARVEOUT", 0, 0, 100),
+                Param("CARVEOUT_POST_WAIT", 0, 0, 1),
+            ),
         ),
         # UNPOOL_DIRECT_WIDE: the 2..4-request (16..32-row) steps at TP8 take the direct unpool
         # transport's wide layout (unpool_into_boundary): the unpool split-K's epilogue publishes its
@@ -2501,7 +2573,7 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
         "drafter_gemm_pin": Lever(
             Kind.BITWISE,
             NEVER,
-            params=(Param("ROWS", ((520, 768),), 520, 768, ranges=True),),
+            params=(Param("ROWS", ((520, 768),), 256, 768, ranges=True),),
         ),
         # Writes the bytes of the built-in dense projections (cuBLAS's split-K-1 kernels share
         # their K order; bitwise at every pinned row count on the checkpoint's weights). SITES:
@@ -2761,6 +2833,22 @@ LEVERS: Mapping[str, Lever] = types.MappingProxyType(
                 _on_single_request("rejection-sampled one-request decode steps"),
             ),
         ),
+        # Bounded device spin-waits (ops/spin_timeout.py): the cross-CTA / cross-rank flag waits of the row-split
+        # router, the persistent expert kernel, the SWA OTC tail and the row-sharded drafter hop read
+        # ``%globaltimer`` and trap once one wait exceeds MS milliseconds, so a peer that never writes becomes a
+        # CUDA error instead of a stalled server. A wait that completes is unchanged, so the results are the same
+        # bits; the bounded build changes the hot kernels' code, so on only by its knob (a debugging aid until a
+        # step-time A/B shows no cost).
+        "spin_timeout": Lever(
+            Kind.BITWISE,
+            NEVER,
+            params=(Param("MS", 60000, low=1, high=600000),),
+        ),
+        # rs_fast's top-k-only rows (kernels/split_sampler/rs_fast_settings.py): in a filtered verify, the rows with
+        # top_k alone (generation_config auto's top_k 64) find their threshold with rsx_b1's count descent spread over
+        # many CTAs per row instead of one CTA per row. Integer counts: the same threshold and row parameters, bit for
+        # bit; off selects the one-CTA path (an A/B arm).
+        "rs_fast_top_k_grid": Lever(Kind.BITWISE, ALWAYS),
         # The compositions' own paths: on wherever the composition serves them, in the stock engine too.
         "attention_output_into_hop": Lever(Kind.COMPOSITION, ALWAYS, stock=ALWAYS),
         "batch_dense_gemms": Lever(Kind.COMPOSITION, ALWAYS, stock=ALWAYS),

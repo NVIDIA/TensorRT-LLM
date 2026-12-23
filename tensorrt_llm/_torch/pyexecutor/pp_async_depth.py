@@ -162,3 +162,48 @@ def create_pp_host_lookahead(
     if depth == 1 or is_last_pp_rank:
         return None
     return PPHostLookahead(depth)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: host run-ahead of the follower stages only.
+#
+# Under the stage agreement (``pp_stage_agree.py``) a follower answers a reuse
+# proposal when its host adopts the schedule message that carries it, and its
+# host trails the first rank by about as many iterations as its device's
+# micro-batch backlog, because the one-behind synchronization ties the host to
+# the device. ``TLLM_PP_FOLLOWER_ASYNC_DEPTH=N`` gives every non-first stage a
+# host run-ahead of ``N`` (2 <= N <= lag - 2; larger values are clamped to
+# ``lag - 2``, see the bound above) and leaves the first rank as
+# ``TLLM_PP_ASYNC_DEPTH`` sets it. Host scheduling only, as for the run-ahead
+# above: forwards, their inputs and their order are unchanged. Unset (or 1):
+# every stage as without it.
+PP_FOLLOWER_ASYNC_DEPTH_ENV = "TLLM_PP_FOLLOWER_ASYNC_DEPTH"
+
+
+def requested_follower_async_depth() -> Optional[int]:
+    """``TLLM_PP_FOLLOWER_ASYNC_DEPTH`` as an int, or None when unset / empty."""
+    raw = os.environ.get(PP_FOLLOWER_ASYNC_DEPTH_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{PP_FOLLOWER_ASYNC_DEPTH_ENV}={raw!r} is not an integer") from None
+    if value < 1:
+        raise ValueError(f"{PP_FOLLOWER_ASYNC_DEPTH_ENV}={value} must be at least 1")
+    return value
+
+
+def resolve_follower_async_depth(pp_size: int, async_relay: bool, lag: int) -> Optional[int]:
+    """Host run-ahead depth of a follower stage under ``TLLM_PP_FOLLOWER_ASYNC_DEPTH``.
+
+    None when the knob is unset (the stock resolution applies); 1 when it asks for 1,
+    on a non-PP executor, with the asynchronous relay, or when the ring is too shallow
+    (``lag < 4``); else ``min(N, lag - 2)``.
+    """
+    value = requested_follower_async_depth()
+    if value is None:
+        return None
+    if value <= 1 or pp_size <= 1 or async_relay or lag - 2 < 2:
+        return 1
+    return min(value, lag - 2)

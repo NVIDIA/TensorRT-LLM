@@ -493,6 +493,9 @@ shared_ep_assign_cuda(const int* sel, const float* w, int* local_ids, u16* wbf, 
   }
 #endif
   if (pdl) asm volatile("griddepcontrol.wait;" ::: "memory");  // the routing wrote the ids
+#if defined(FC1_TRIGGER) && FC1_TRIGGER
+  if (pdl) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");  // FC1_PDL: FC1 resident early
+#endif
   constexpr int RPT = (MAX_SLOTS / 8 + NT - 1) / NT;  // rows per thread
   int g[RPT][8];
 #pragma unroll
@@ -722,6 +725,26 @@ shared_ep_assign_cuda(const int* sel, const float* w, int* local_ids, u16* wbf, 
   if (!meta) return;
   __syncthreads();
   if (t < 32) {
+#if WINT > 32
+    // exclusive scan of the window experts' tile counts (32 < WINT <= 64, EPLB_WIN64: one warp, two passes; the
+    // integers of a one-pass scan over the same counts)
+    static_assert(WINT <= 64, "EPLB_WIN64: windows up to 64 rows");
+    int carry = 0;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int x = t + 32 * h;
+      const int c = x < WINT ? (ecnt[x] + tile - 1) / tile : 0;
+      int v = c;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const int u = __shfl_up_sync(0xffffffffu, v, o);
+        if (t >= o) v += u;
+      }
+      if (x < WINT) eoff[x] = carry + v - c;
+      carry += __shfl_sync(0xffffffffu, v, 31);
+    }
+    if (t == 31) { eoff[WINT] = carry; *nnc = carry; *tnp = carry * tile; }
+#else
     // exclusive scan of the window experts' tile counts (WINT <= 32: one warp)
     const int c = t < WINT ? (ecnt[t] + tile - 1) / tile : 0;
     int v = c;
@@ -732,6 +755,7 @@ shared_ep_assign_cuda(const int* sel, const float* w, int* local_ids, u16* wbf, 
     }
     if (t < WINT) eoff[t] = v - c;
     if (t == 31) { eoff[WINT] = v; *nnc = v; *tnp = v * tile; }
+#endif
   }
   __syncthreads();
 #pragma unroll
@@ -870,6 +894,9 @@ shared_ep_assign_fast(const int* sel, const float* w, int* local_ids, u16* wbf, 
   }
 #endif
   if (pdl) asm volatile("griddepcontrol.wait;" ::: "memory");  // the routing wrote the ids and weights
+#if defined(FC1_TRIGGER) && FC1_TRIGGER
+  if (pdl) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");  // FC1_PDL: FC1 resident early
+#endif
   int g[RPT][8];
   u32 pk[RPT][4];
 #pragma unroll
@@ -1038,6 +1065,24 @@ shared_ep_assign_fast(const int* sel, const float* w, int* local_ids, u16* wbf, 
       if (l < WINT && tot[e] > 0) atomicAdd(&ecnt[l], tot[e]);
     }
     __syncwarp();
+#if WINT > 32
+    static_assert(WINT <= 64, "EPLB_WIN64: windows up to 64 rows");
+    int carry = 0;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int x = t + 32 * h;
+      const int c = x < WINT ? TILES(ecnt[x]) : 0;
+      int v = c;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const int u = __shfl_up_sync(FULL, v, o);
+        if (t >= o) v += u;
+      }
+      if (x < WINT) eoff[x] = carry + v - c;
+      carry += __shfl_sync(FULL, v, 31);
+    }
+    if (cr == 0 && t == 31) { *nnc = carry; *tnp = carry * tile; }
+#else
     const int c = t < WINT ? TILES(ecnt[t]) : 0;
     int v = c;
 #pragma unroll
@@ -1047,19 +1092,27 @@ shared_ep_assign_fast(const int* sel, const float* w, int* local_ids, u16* wbf, 
     }
     if (t < WINT) eoff[t] = v - c;
     if (cr == 0 && t == 31) { *nnc = v; *tnp = v * tile; }
+#endif
   }
   __syncthreads();
   if (meta && cr == CL - 1 && t >= NT - 32 && t - (NT - 32) < WINT) {  // every CTA's expert and row limit
-    const int x = t - (NT - 32);
-    const int n = TILES(ecnt[x]), off = eoff[x], end = off * tile + ecnt[x];
-    for (int k = 0; k < n; ++k) {
-      const int cta = off + k;
-      c2b[cta] = x;
-      c2m[cta] = (cta + 1) * tile < end ? (cta + 1) * tile : end;
-    }
-#if PAD_SPREAD
-    for (int pos = end; n > 0 && pos < (off + n) * tile; ++pos) p2t[pos] = pos % nrows;
+#if WINT > 32
+    // (EPLB_WIN64: lane x also writes window entry x + 32)
+    for (int x = t - (NT - 32); x < WINT; x += 32) {
+#else
+    {
+      const int x = t - (NT - 32);
 #endif
+      const int n = TILES(ecnt[x]), off = eoff[x], end = off * tile + ecnt[x];
+      for (int k = 0; k < n; ++k) {
+        const int cta = off + k;
+        c2b[cta] = x;
+        c2m[cta] = (cta + 1) * tile < end ? (cta + 1) * tile : end;
+      }
+#if PAD_SPREAD
+      for (int pos = end; n > 0 && pos < (off + n) * tile; ++pos) p2t[pos] = pos % nrows;
+#endif
+    }
   }
 #pragma unroll
   for (int j = 0; j < RPT; ++j) {
@@ -1217,6 +1270,11 @@ def place_split_reference(
     return local, where
 
 
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_WIN64=1`` (kernels/shared_ep/eplb.py WIN64): EPLB windows of 33..64 stack rows
+#: (16 domain ranks); the CUDA programs then scan the window in two warp passes (``#if WINT > 32``).
+WIN64 = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_WIN64", "").strip() == "1"
+
+
 class SharedEpAssignCuda:
     """``shared_ep_assign``'s placement and tables from one NVRTC CTA (``ASSIGN_ENV=cuda``); same call and returns."""
 
@@ -1233,14 +1291,16 @@ class SharedEpAssignCuda:
         fast: bool = False,
         rowbal: int = 0,
         pad: bool = False,
+        trigger: bool = False,
     ):
         """``window``: 0 without EPLB, else the call's window (stack rows) of the EPLB build; ``rowbal``: the
-        ``ROWBAL`` cost tile of the fast build (0: the count rule)."""
+        ``ROWBAL`` cost tile of the fast build (0: the count rule); ``trigger``: the ``FC1_TRIGGER`` build."""
         key = (
             (ranks, device.index, bool(split), int(window), int(slots))
             + (("fast",) if fast else ())
             + ((("rowbal", int(rowbal)),) if rowbal else ())
             + (("pad",) if pad else ())
+            + (("fc1_trigger",) if trigger else ())
         )
         if key not in self._fn:
             from cuda.bindings import driver as cu
@@ -1281,6 +1341,8 @@ class SharedEpAssignCuda:
             if pad:
                 assert fast, "the padding rows are written by the fast build"
                 opts.append(b"-DPAD_SPREAD=1")
+            if trigger:
+                opts.append(b"-DFC1_TRIGGER=1")
             r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
             if int(r[0]) != 0:
                 n = chk(nvrtc.nvrtcGetProgramLogSize(prog))
@@ -1318,11 +1380,15 @@ class SharedEpAssignCuda:
         fast: Optional[bool] = None,
         rowbal: Optional[int] = None,
         pad: Optional[bool] = None,
+        trigger: bool = False,
     ):
         """``split_min_slots``: the split runs only when the call's valid slots (every group's) reach it; ``cost_tile``:
         the split's cost tile (default ``meta_tile``). Both must be the same on every rank of the domain. ``eplb``:
         ``(tables, ctl, window)`` of ``eplb_tables`` (online expert placement; needs ``loads``). ``fast`` /
-        ``rowbal`` / ``pad``: override ``ASSIGN_FAST`` / ``ROWBAL`` / the fast build's padding rows (tests)."""
+        ``rowbal`` / ``pad``: override ``ASSIGN_FAST`` / ``ROWBAL`` / the fast build's padding rows (tests).
+        ``trigger`` (with ``pdl``; ``MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL``): the kernel triggers its programmatic
+        dependent (the expert call's FC1) right after its own dependency wait, so FC1 is resident before the placement
+        ends; FC1 still waits for the placement's completion before any read. Launch only: bitwise."""
         import ctypes
 
         if split is None:
@@ -1332,7 +1398,9 @@ class SharedEpAssignCuda:
         assert eplb is None or loads is not None, "EPLB counts calls in the loads accumulator"
         block = RING_SIZES[ranks]
         window = 2 * block if eplb is None else int(eplb[2])
-        assert window <= 32, "one warp scans the window"
+        assert window <= (64 if WIN64 else 32), (
+            "one warp scans the window (two passes up to 64 with EPLB_WIN64=1)"
+        )
         dev = selected.device
         num_slots = selected.numel()
         local_ids = torch.empty_like(selected, dtype=torch.int32)
@@ -1365,6 +1433,7 @@ class SharedEpAssignCuda:
             fast,
             rowbal,
             pad,
+            bool(trigger) and bool(pdl),
         )
         ctile = int(cost_tile or meta_tile or 8)
         assert ctile in (8, 16, 32, 64), "the split's cost tile: 8..64"

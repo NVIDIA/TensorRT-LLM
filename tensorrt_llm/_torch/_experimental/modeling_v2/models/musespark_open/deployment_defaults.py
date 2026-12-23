@@ -27,8 +27,9 @@ Profiles, sm_103 only, keyed on the tensor-parallel size, the role and ``max_bat
   sharded pool / unpool projections, the bit-identical context-step fusions and the
   FlashInfer BF16 MoE tactic pin (tiling only, same bits).
 
-sm_107 (Vera Rubin): ``SM107_POINTS``, the switches of the measured VR points, keyed exactly on
-``(tp_size, pp_size, role, max_batch_size)``; any other sm_107 deployment gets none.
+sm_107 (Vera Rubin): ``SM107_POINTS``, the switches of the measured VR points and of the release line's servers
+(``SM107_RELEASE``), keyed exactly on ``(tp_size, pp_size, role, max_batch_size)``; any other sm_107 deployment gets
+none.
 
 The role is ``MUSESPARK_OPEN_LEVER__ROLE`` when set. Otherwise a server without a cache
 transceiver is ``agg``, and a disaggregated one is ``gen`` when its ``max_num_tokens`` is at
@@ -195,12 +196,13 @@ F11_POINTS: Mapping[int, Mapping[str, str]] = {
 }
 
 
-#: sm107 (Vera Rubin) profiles: the switches of the measured AgentX points, keyed exactly on
-#: (tp_size, pp_size, role, max_batch_size); another deployment gets none. The values are the measured
-#: points' own, so their recipes set no lever knob or model switch. The TEP4 context (max_batch_size 32) and
-#: TEP8 generation (2, 3, 4, 8, 16, 32) profiles are the v5.3 points'; the TEP8 b6 profile is still the c334
-#: point's. A v5.3 generation server still names its expert cubin set (TLLM_BMM_CUBIN_OVERRIDE_DIR) in its recipe.
-SM107_POINTS: Mapping[Tuple[int, int, str, int], Mapping[str, str]] = {
+#: sm107 (Vera Rubin) measured profiles (``SM107_POINTS`` adds the release line's): the switches of the measured
+#: AgentX points, keyed exactly on (tp_size, pp_size, role, max_batch_size); another deployment gets none. The values
+#: are the measured points' own, so their recipes set no lever knob or model switch. The TEP4 context
+#: (max_batch_size 32) and TEP8 generation (2, 3, 4, 8, 16, 32) profiles are the v5.3 points'; the TEP8 b6 profile is
+#: still the c334 point's. A v5.3 generation server still names its expert cubin set (TLLM_BMM_CUBIN_OVERRIDE_DIR)
+#: in its recipe.
+_SM107_MEASURED: Mapping[Tuple[int, int, str, int], Mapping[str, str]] = {
     #: agg TEP8, max_batch_size 1: the c1 and c8 points;
     #: both set these five; their lever sets are the lever table's own default (head_multimem_gather included).
     (8, 1, "agg", 1): {
@@ -964,6 +966,230 @@ SM107_POINTS: Mapping[Tuple[int, int, str, int], Mapping[str, str]] = {
     },
 }
 
+#: The exact rejection-sampler fast paths (rs_fast, its compact q, the fused E2 verify) of every release decode
+#: server (aggregated and generation): bit-identical sampling output.
+_RELEASE_RS: Mapping[str, str] = {
+    "MUSESPARK_OPEN_RSOPT_COMPACT_Q": "on",
+    "MUSESPARK_OPEN_RSOPT_E2": "on",
+    "MUSESPARK_OPEN_RSOPT_FAST": "on",
+}
+
+#: Every release TEP8 generation server: the rejection-sampler fast paths, the PDL fold / one-stream close / staged
+#: slot ids, the cluster drafter window (up to 16 requests), the bddf sliding-window kernel from 4 requests with
+#: the tp4attn O2 band, and the router's FMA K tree (no tensor-core build).
+_RELEASE_TEP8_GEN: Mapping[str, str] = _merge(
+    _RELEASE_RS,
+    {
+        "MUSESPARK_OPEN_PDLB_FOLD": "1",
+        "MUSESPARK_OPEN_PDLC_ONE_STREAM_DEFER_CLOSE": "1",
+        "MUSESPARK_OPEN_PDLC_STAGE_SLOT_IDS": "1",
+        "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_KF_WINDOW": "on",
+        "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_KF_WINDOW__MAX_REQUESTS": "16",
+        "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5": "bddf",
+        "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2": "1",
+        "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5__MIN_REQUESTS": "4",
+        "MUSESPARK_OPEN_TEP8_ROUTER_TC_DEFAULT": "0",
+    },
+)
+
+#: The InferenceX AgentX Vera Rubin release line (vr_e2el_line): the switches its recipes set per server, keyed as
+#: ``SM107_POINTS`` and merged into it, so the recipes no longer set them. Each entry holds the values every release
+#: server of its key sets alike; a switch two servers of one key set differently, the switches read before the model
+#: is built (logging pipes, the step-loop timing events, the host-tier NUMA bind, the built-in model's context
+#: finalize) and the topology of a deployment (H1 / shared-EP group layout, the remote host tier's lender index) stay
+#: in the recipes. The release recipes' attention-DP generation servers (x121 / x127, TEP16 attention DP) are not
+#: routed here, and their PP4 context servers turn this table off (``ENABLE_ENV=0``).
+SM107_RELEASE: Mapping[Tuple[int, int, str, int], Mapping[str, str]] = {
+    #: PP4 context: the servers of x240_c252, x391_c620, x700m10_c275, x833_c170 (and the x700_c260 candidate):
+    #: their common switches (each point's own others stay in its recipe).
+    (1, 4, "ctx", 64): {
+        "MUSESPARK_OPEN_PP_FMK_V53": "1",
+        "TLLM_KV_ONBOARD_AHEAD": "3",
+        "TLLM_PP_EARLY_KV_SEND": "1",
+        "TLLM_PP_STAGE_AGREE_EARLY_ACCEPT": "1",
+    },
+    #: TEP4 context, max_batch_size 32: the servers of x523_c220.
+    (4, 1, "ctx", 32): {
+        "MUSESPARK_OPEN_PREFILL_CUTEDSL_MAX_ROWS": "16384",
+    },
+    #: Aggregated TEP8, max_batch_size 1: x1170_c1.
+    (8, 1, "agg", 1): _RELEASE_RS,
+    #: TEP8 generation, max_batch_size 8: x833_c170 and the x700_c260 candidate (TLLM_GEN_BURST_BASE, 4 vs 6, stays in
+    #: each recipe).
+    (8, 1, "gen", 8): _merge(
+        _RELEASE_TEP8_GEN,
+        {
+            "MUSESPARK_OPEN_DLF_HOP_CLUSTERLESS": "1",
+            "MUSESPARK_OPEN_DLF_HOP_TRIGGER": "1",
+            "MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK": "1",
+            "MUSESPARK_OPEN_DRAFT_HEAD_TAIL": "1",
+            "MUSESPARK_OPEN_DRAFT_PATH_LATTICE": "1",
+            "MUSESPARK_OPEN_EDGE_PEX": "1",
+            "MUSESPARK_OPEN_EXPERT_CUBINS": "v53_dlc2",
+            "MUSESPARK_OPEN_ROUTER_TCX": "1",
+            "MUSESPARK_OPEN_ROUTER_TCX__MAX_ROWS": "224",
+            "MUSESPARK_OPEN_ROUTER_TCX__MIN_ROWS": "9",
+            "MUSESPARK_OPEN_RSOPT_E2_XCHG": "fabric",
+            "MUSESPARK_OPEN_SAMPLED_WALK_TAIL": "1",
+            "MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE": "on",
+            "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__CLAIM": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__ENTRY": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__FC2K": "128",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__PA1K": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__RXF": "2",
+            "MUSESPARK_OPEN_TEP8_ROUTE_RSEL": "1",
+            "MUSESPARK_OPEN_TEP8_TILE_FAST": "3",
+            "MUSESPARK_OPEN_TOPK_DRAFT40": "1",
+            "MUSESPARK_OPEN_TOPK_EDGE40": "1",
+            "MUSESPARK_OPEN_TOPK_GATHER_TRIGGER": "1",
+            "MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER": "1",
+            "MUSESPARK_OPEN_TSS_INLINE_ROWS": "128",
+            "MUSESPARK_OPEN_TSS_INLINE_WORDS": "1024",
+            "MUSESPARK_OPEN_TSS_QKV_DEEP_RING": "1",
+            "TLLM_GEN_BURST_GATE": "1",
+            "TLLM_GEN_BURST_MHI": "8",
+            "TLLM_GEN_BURST_QOFF": "1",
+            "TLLM_GEN_BURST_QTHR": "7",
+        },
+    ),
+    #: TEP8 generation, max_batch_size 10: x700m10_c275.
+    (8, 1, "gen", 10): _merge(
+        _RELEASE_TEP8_GEN,
+        {
+            "MUSESPARK_OPEN_DLF_HOP_CLUSTERLESS": "1",
+            "MUSESPARK_OPEN_DLF_HOP_TRIGGER": "1",
+            "MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK": "1",
+            "MUSESPARK_OPEN_DRAFT_HEAD_TAIL": "1",
+            "MUSESPARK_OPEN_DRAFT_PATH_LATTICE": "1",
+            "MUSESPARK_OPEN_EDGE_PEX": "1",
+            "MUSESPARK_OPEN_EXPERT_CUBINS": "v53_dlc2",
+            "MUSESPARK_OPEN_ROUTER_TCX": "1",
+            "MUSESPARK_OPEN_ROUTER_TCX__MAX_ROWS": "224",
+            "MUSESPARK_OPEN_ROUTER_TCX__MIN_ROWS": "9",
+            "MUSESPARK_OPEN_RSOPT_E2_XCHG": "fabric",
+            "MUSESPARK_OPEN_SAMPLED_WALK_TAIL": "1",
+            "MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE": "on",
+            "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__CLAIM": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__ENTRY": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__FC2K": "128",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__PA1K": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__RXF": "2",
+            "MUSESPARK_OPEN_TEP8_ROUTE_RSEL": "1",
+            "MUSESPARK_OPEN_TEP8_TILE_FAST": "3",
+            "MUSESPARK_OPEN_TOPK_DRAFT40": "1",
+            "MUSESPARK_OPEN_TOPK_EDGE40": "1",
+            "MUSESPARK_OPEN_TOPK_GATHER_TRIGGER": "1",
+            "MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER": "1",
+            "MUSESPARK_OPEN_TSS_INLINE_ROWS": "128",
+            "MUSESPARK_OPEN_TSS_INLINE_WORDS": "1024",
+            "MUSESPARK_OPEN_TSS_QKV_DEEP_RING": "1",
+            "TLLM_GEN_BURST_BASE": "6",
+            "TLLM_GEN_BURST_GATE": "1",
+            "TLLM_GEN_BURST_MHI": "10",
+            "TLLM_GEN_BURST_QOFF": "0",
+            "TLLM_GEN_BURST_QTHR": "2",
+        },
+    ),
+    #: TEP8 generation, max_batch_size 16: x523_c220 (its H1 group topology stays in the recipe).
+    (8, 1, "gen", 16): _merge(
+        _RELEASE_TEP8_GEN,
+        {
+            "MUSESPARK_OPEN_DRAFTER_HOP_TWO_SHOT_BF16": "65",
+            "MUSESPARK_OPEN_DRAFT_HEAD_TAIL": "1",
+            "MUSESPARK_OPEN_DRAFT_PATH_LATTICE": "1",
+            "MUSESPARK_OPEN_EXPERT_CUBINS": "v53_dlc2",
+            "MUSESPARK_OPEN_H1_GROUP_ROWS": "128",
+            "MUSESPARK_OPEN_H1_PLACEFREE": "2",
+            "MUSESPARK_OPEN_H1_POOL_TACTIC": "64x16s4",
+            "MUSESPARK_OPEN_H1_TCX": "1",
+            "MUSESPARK_OPEN_H1_TCX_MODE": "pad",
+            "MUSESPARK_OPEN_PEX_ROWS_SLOTS": "160",
+            "MUSESPARK_OPEN_RB_SPLIT": "3",
+            "MUSESPARK_OPEN_RSOPT_E2_XCHG": "fabric",
+            "MUSESPARK_OPEN_TEP16_ASSIGN_CUDA": "1",
+            "MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE": "on",
+            "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS": "1",
+            "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS__PA1K": "1",
+            "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS__PA1K_MIN_ROWS": "89",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__CLAIM": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__FC2K": "128",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__PA1K": "1",
+            "MUSESPARK_OPEN_TSS_INLINE_ROWS": "128",
+            "MUSESPARK_OPEN_TSS_INLINE_WORDS": "1024",
+            "MUSESPARK_OPEN_TSS_QKV_DEEP_RING": "1",
+            "TRTLLM_ADMHOST_DESCRIBE_SHADOW": "0",
+            "TRTLLM_ADMHOST_FAST_DESCRIBE": "1",
+        },
+    ),
+    #: TEP8 generation, max_batch_size 32: x391_c620 (its shared-EP domain topology stays in the recipe).
+    (8, 1, "gen", 32): _merge(
+        _RELEASE_TEP8_GEN,
+        {
+            "MUSESPARK_OPEN_DSH_ROWSHARD_FAN": "2",
+            "MUSESPARK_OPEN_DSH_ROWSHARD_MIN_ROWS": "192",
+            "MUSESPARK_OPEN_EXPERT_CUBINS": "v53_exk1c",
+            "MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS": "512",
+            "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW": "on",
+            "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MAX_REQUESTS": "64",
+            "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MIN_REQUESTS": "17",
+            "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__BDDF_MAX_REQUESTS": "23",
+            "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__OTC": "1",
+            "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE": "256",
+            "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_WIN64": "1",
+            "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_KF01C71": "1",
+            "MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL": "1",
+            "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY_MIN_ROWS": "160",
+            "MUSESPARK_OPEN_TEP8_SHARED_EP_PREFERRED_CONFIG": "default",
+            "MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS": "256",
+        },
+    ),
+    #: TEP8 generation, max_batch_size 64: x240_c252.
+    (8, 1, "gen", 64): _merge(
+        _RELEASE_TEP8_GEN,
+        {
+            "MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK": "1",
+            "MUSESPARK_OPEN_DRAFTER_QKV_PIN": "1",
+            "MUSESPARK_OPEN_DRAFTER_QKV_PIN__ROWS": "384-512",
+            "MUSESPARK_OPEN_DRAFT_HEAD_TAIL": "1",
+            "MUSESPARK_OPEN_DRAFT_HEAD_TAIL__MAX_REQUESTS": "64",
+            "MUSESPARK_OPEN_DRAFT_PATH_LATTICE": "1",
+            "MUSESPARK_OPEN_EXPERT_CUBINS": "v53_exk1c",
+            "MUSESPARK_OPEN_LOWDENSE_FC_TP8_ROWS": "512",
+            "MUSESPARK_OPEN_LOWFRONT2_RRS_MODE": "fused",
+            "MUSESPARK_OPEN_LOWJUMP_DA_MODE": "M16",
+            "MUSESPARK_OPEN_LOWJUMP_DA_MODE__MIN_ROWS": "257",
+            "MUSESPARK_OPEN_LOWMOE_FOLDX": "1",
+            "MUSESPARK_OPEN_PROJECTION_PUBLISH_MAX_ROWS": "512",
+            "MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS": "512",
+            "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW": "on",
+            "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MAX_REQUESTS": "64",
+            "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MIN_REQUESTS": "17",
+            "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__BDDF_MAX_REQUESTS": "23",
+            "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__OTC": "1",
+            "MUSESPARK_OPEN_TEP8_PEXS_T8": "1",
+            "MUSESPARK_OPEN_TEP8_PEXS_T8__ARMED": "1",
+            "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__DIE": "1",
+            "MUSESPARK_OPEN_TEP8_ROUTER_FOLD": "1",
+            "MUSESPARK_OPEN_TEP8_ROUTER_FOLD__TRIGGER": "0",
+            "MUSESPARK_OPEN_TEP8_WIDE64_TOKEN_TILE": "1",
+            "MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS": "256",
+        },
+    ),
+}
+
+
+#: Each sm107 profile: the measured point's switches plus the release line's (``SM107_RELEASE``; the two share no
+#: switch).
+SM107_POINTS: Mapping[Tuple[int, int, str, int], Mapping[str, str]] = {
+    key: _merge(_SM107_MEASURED.get(key, {}), SM107_RELEASE.get(key, {}))
+    for key in sorted(set(_SM107_MEASURED) | set(SM107_RELEASE))
+}
+
 
 def infer_role(env: Mapping[str, str], facts: Any) -> Tuple[Optional[str], str]:
     """``(role, source)``: ``agg``, ``ctx``, ``gen``, or None without engine facts."""
@@ -1401,6 +1627,217 @@ IMPORT_READERS: Mapping[str, Tuple[str, ...]] = {
     "TRTLLM_RS_NAN_GUARD": ("tensorrt_llm._torch.speculative.rs_guard",),
     "TRTLLM_RT_POST_SAME_SLOT_PREP": ("tensorrt_llm._torch.pyexecutor.rt_post_budget",),
     "TRTLLM_SPEC_PAD_ONEHOT_ASYNC": ("tensorrt_llm._torch.speculative.interface",),
+    # The release line's switches (SM107_RELEASE) read at module import: every reader is a module of the sm107 targets,
+    # which ``route`` imports after ``apply``, or the KV cache transceiver's (imported when the executor creates it).
+    "MUSESPARK_OPEN_DRAFTER_HOP_TWO_SHOT_BF16": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.drafter_hops.hops",
+    ),
+    "MUSESPARK_OPEN_DSH_ROWSHARD_FAN": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.drafter_hops.hops",
+    ),
+    "MUSESPARK_OPEN_DSH_ROWSHARD_MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.drafter_hops.hops",
+    ),
+    "MUSESPARK_OPEN_H1_PLACEFREE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.h1_shared.install",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.h1_ep_router",
+    ),
+    "MUSESPARK_OPEN_H1_POOL_TACTIC": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.comm.projection_publish",
+    ),
+    "MUSESPARK_OPEN_H1_TCX": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.h1_ep_router",
+    ),
+    "MUSESPARK_OPEN_H1_TCX_MODE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.h1_ep_router",
+    ),
+    "MUSESPARK_OPEN_LOWDENSE_FC_TP8_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.spec_worker",
+    ),
+    "MUSESPARK_OPEN_LOWFRONT2_RRS_MODE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.router_gemm.router",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.router_row_split",
+    ),
+    "MUSESPARK_OPEN_LOWJUMP_DA_MODE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.ring_buddy_assign",
+    ),
+    "MUSESPARK_OPEN_LOWJUMP_DA_MODE__MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.ring_buddy_assign",
+    ),
+    "MUSESPARK_OPEN_LOWMOE_FOLDX": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.router_fold",
+    ),
+    "MUSESPARK_OPEN_PDLB_FOLD": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.capture_fold.fold",
+    ),
+    "MUSESPARK_OPEN_PDLC_ONE_STREAM_DEFER_CLOSE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.dispatch",
+    ),
+    "MUSESPARK_OPEN_PDLC_STAGE_SLOT_IDS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.runtime",
+    ),
+    "MUSESPARK_OPEN_PEX_ROWS_SLOTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_kernel",
+    ),
+    "MUSESPARK_OPEN_PP_FMK_V53": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__pp.kernels.fmk_pure_context_fmha.stage_library",
+    ),
+    "MUSESPARK_OPEN_PREFILL_CUTEDSL_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.prefill_cutedsl_experts.install",
+    ),
+    "MUSESPARK_OPEN_PROJECTION_PUBLISH_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.projection_publish.publish",
+    ),
+    "MUSESPARK_OPEN_RB_SPLIT": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.ring_buddy_cuda16",
+    ),
+    "MUSESPARK_OPEN_ROUTER_TCX": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.router_push",
+    ),
+    "MUSESPARK_OPEN_ROUTER_TCX__MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.router_push",
+    ),
+    "MUSESPARK_OPEN_ROUTER_TCX__MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.router_push",
+    ),
+    "MUSESPARK_OPEN_RSOPT_COMPACT_Q": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.split_sampler.target_head",
+    ),
+    "MUSESPARK_OPEN_RSOPT_E2_XCHG": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.split_sampler.target_head",
+    ),
+    "MUSESPARK_OPEN_RSOPT_FAST": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.split_sampler.target_head",
+    ),
+    "MUSESPARK_OPEN_SAMPLED_WALK_TAIL": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.verify_fold.fold",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_KF_WINDOW": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.drafter",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.wide_drafter_window_attention.attention",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_KF_WINDOW__MAX_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.wide_drafter_window_attention.attention",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.drafter",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.wide_drafter_window_attention.attention",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MAX_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.wide_drafter_window_attention.attention",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MIN_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.wide_drafter_window_attention.attention",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.attention.swa_t5o2_tep8",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__BDDF_MAX_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__OTC": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.attention.swa_t5_otc",
+    ),
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5__MIN_REQUESTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.attention.swa_block",
+    ),
+    "MUSESPARK_OPEN_TEP16_ASSIGN_CUDA": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.ring_buddy_assign",
+    ),
+    "MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.finalize_allreduce_transport",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.ring_buddy_assign",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS__PA1K": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_kernel",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS__PA1K_MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEXS_T8": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEXS_T8__ARMED": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__CLAIM": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__DIE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__ENTRY": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__FC2K": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__PA1K": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__RXF": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.pex_experts",
+    ),
+    "MUSESPARK_OPEN_TEP8_ROUTER_FOLD": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.router_gemm.router",
+    ),
+    "MUSESPARK_OPEN_TEP8_ROUTER_FOLD__TRIGGER": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.router_gemm.router",
+    ),
+    "MUSESPARK_OPEN_TEP8_ROUTER_TC_DEFAULT": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.router_push",
+    ),
+    "MUSESPARK_OPEN_TEP8_ROUTE_RSEL": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.router_push",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_WIN64": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.shared_ep_assign",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.shared_ep.install",
+    ),
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY_MIN_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.shared_ep.install",
+    ),
+    "MUSESPARK_OPEN_TEP8_TILE_FAST": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.moe.ring_buddy_assign",
+    ),
+    "MUSESPARK_OPEN_TEP8_WIDE64_TOKEN_TILE": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.dense_gemms.dispatcher",
+    ),
+    "MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.layers",
+    ),
+    "MUSESPARK_OPEN_TOPK_DRAFT40": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.gemm.splitk_gemm",
+    ),
+    "MUSESPARK_OPEN_TOPK_EDGE40": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.kernels.edge_pex.edgepex_op",
+    ),
+    "MUSESPARK_OPEN_TOPK_GATHER_TRIGGER": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.comm.pool_gather_fp4quant",
+    ),
+    "MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.comm.pool_publish_fp4quant",
+    ),
+    "MUSESPARK_OPEN_TSS_INLINE_ROWS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.runtime.step_commit_inline",
+    ),
+    "MUSESPARK_OPEN_TSS_INLINE_WORDS": (
+        "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__tep.ops.runtime.step_commit_inline",
+    ),
+    "TRTLLM_ADMHOST_DESCRIBE_SHADOW": ("tensorrt_llm._torch.disaggregation.resource.cache_reuse",),
+    "TRTLLM_ADMHOST_FAST_DESCRIBE": ("tensorrt_llm._torch.disaggregation.resource.cache_reuse",),
 }
 
 #: sm_103 DWDP context server (tp 1, dwdp_size > 1): the context servers of every GB300 deployment.

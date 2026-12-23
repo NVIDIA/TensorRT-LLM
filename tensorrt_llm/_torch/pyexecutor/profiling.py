@@ -55,6 +55,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import get_global_profiler
 
+from .perf_metrics_manager import timing_event as _timing_event
+
 # Environment-variable names used by both the env-var-driven legacy
 # path and the runtime HTTP-endpoint path. They are duplicated as
 # module-level constants here so callers that only need the manager
@@ -680,9 +682,9 @@ class PyExecutorProfileManager:
         # batch. We need two sets of start-end events so that the
         # ping-pong pattern works with the overlap scheduler.
         start_event_1 = None
-        end_event_1 = torch.cuda.Event(enable_timing=True)
+        end_event_1 = _timing_event()
         start_event_2 = None
-        end_event_2 = torch.cuda.Event(enable_timing=True)
+        end_event_2 = _timing_event()
         prev_device_step_time = None
         # Cumulative fetch counter as of the previous iter log line; the
         # per-iteration ``num_fetched`` on the log line is the delta.
@@ -945,11 +947,11 @@ class PyExecutorProfileManager:
             if should_capture_timing:
                 if it % 2 == 0:
                     if start_event_1 is None:
-                        start_event_1 = torch.cuda.Event(enable_timing=True)
+                        start_event_1 = _timing_event()
                     start_event_1.record()
                 else:
                     if start_event_2 is None:
-                        start_event_2 = torch.cuda.Event(enable_timing=True)
+                        start_event_2 = _timing_event()
                     start_event_2.record()
 
         try:

@@ -76,6 +76,7 @@ except ImportError:  # the pre-3.2 layout
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
 
 from ..gemm.dense_gemm import _bulk_prefetch_l2
+from . import swa_t5o2_tep8 as _t5o2
 from .paged_decode_attention import (
     BLOCK_N,
     MAX_ROWS,
@@ -1662,6 +1663,120 @@ _CL8_TEP8_FAST_TWO_CTA = False
 _F2_SHADOW = __import__("os").environ.get("MUSESPARK_OPEN_SWA_F2_SHADOW", "") == "1"
 _F2_SHADOW_EVERY = 200
 _F2_SHADOW_STATS = {}
+#: ``MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5`` (default off): ``bddf`` sends every TEP8 CL8 step of at
+#: most ``_KF_T5_MAX_REQUESTS`` requests that the kernel fits (``swa_t5_kernel.ineligible``: 8 rows per request, the raw
+#: non-permuted projection at row stride 2304 and its gate view, RoPE, int32 positions) to the fused SWA kernel
+#: swa_t5 (ops/attention/swa_t5_kernel.py; grid (4, 2, requests), 4-CTA clusters, one CTA per SM). ORDER-ONLY vs
+#: swa_cl8f / f2 (the same rounding points; the MMA accumulation order and the merge association
+#: differ); the appended K/V bytes are BITWISE. Band: ``_KF_T5_MIN_REQUESTS``..``_KF_T5_MAX_REQUESTS`` requests (the floor is
+#: ``MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5__MIN_REQUESTS``, default 12 = the f2 two-CTA band; 2..16, anything else
+#: raises). Every other step (below the floor; above 16 requests: the fused gate's 128-row cap) keeps the paths below, unchanged.
+#: Unset / "" / "0" / "off": nothing changes.
+_KF_T5 = __import__("os").environ.get("MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5", "").strip().lower()
+if _KF_T5 in ("0", "off"):
+    _KF_T5 = ""
+if _KF_T5 not in ("", "bddf"):
+    raise ValueError(
+        f"MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5 is unset, 0, off or bddf, got {_KF_T5!r}"
+    )
+_KF_T5_MAX_REQUESTS = 16
+_KF_T5_MIN_RAW = (
+    __import__("os").environ.get("MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5__MIN_REQUESTS", "").strip()
+)
+if not _KF_T5_MIN_RAW:
+    _KF_T5_MIN_REQUESTS = 12
+elif _KF_T5_MIN_RAW.isdigit() and 2 <= int(_KF_T5_MIN_RAW) <= _KF_T5_MAX_REQUESTS:
+    _KF_T5_MIN_REQUESTS = int(_KF_T5_MIN_RAW)
+else:
+    raise ValueError(
+        "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5__MIN_REQUESTS is unset (12) or an integer 2..16, got "
+        + repr(_KF_T5_MIN_RAW)
+    )
+#: ``MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__BDDF_MAX_REQUESTS`` (0 / unset = off; 17..23, with
+#: ``_KF_T5`` bddf): the O2-band TEP8 steps of up to that many requests launch swa_t5 bddf instead of O2 HKV 2 (one wave to 23
+#: requests; BITWISE vs O2 at 17..23).
+_KF_T5_O2_BDDF_MAX = int(
+    __import__("os").environ.get("MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__BDDF_MAX_REQUESTS", "")
+    or 0
+)
+if _KF_T5_O2_BDDF_MAX and not 17 <= _KF_T5_O2_BDDF_MAX <= 23:
+    raise ValueError(
+        f"MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__BDDF_MAX_REQUESTS is 0 or 17..23, got {_KF_T5_O2_BDDF_MAX}"
+    )
+#: The request counts swa_t5 has launched in this process (its once-per-count log), and the fallback reasons logged.
+_KF_T5_LOGGED = set()
+_KF_T5_WARNED = set()
+
+
+def _kf_t5_try(
+    qkv,
+    kv_pool,
+    block_tables,
+    seq_lens,
+    kv_scale_orig_quant,
+    cos_sin,
+    positions,
+    prep_eps,
+    q_scale,
+    gate,
+    gate_eps,
+    qkv_permuted,
+    enable_pdl,
+    rope,
+    pos64,
+    reqs,
+    rows,
+    num_q_heads,
+    num_kv_heads,
+):
+    """swa_t5 on a TEP8 CL8 step (``_KF_T5``): its output, or None for the served paths (each reason logged once)."""
+    from . import swa_t5_kernel as _t5
+
+    if reqs > _KF_T5_MAX_REQUESTS:
+        why = f"more than {_KF_T5_MAX_REQUESTS} requests"
+    else:
+        why = _t5.ineligible(qkv, gate, rows, rope, pos64, qkv_permuted, num_q_heads, num_kv_heads)
+    fn = None
+    if why is None:
+        fn = _t5.t5_function(qkv.device)
+        if fn is None:
+            why = "first call inside a CUDA-graph capture (swa_t5 compiles on an eager call)"
+    if why is not None:
+        if why not in _KF_T5_WARNED:
+            _KF_T5_WARNED.add(why)
+            _cl8_log(
+                f"[musespark_open] swa_block t5: a TEP8 CL8 step of {reqs} requests keeps the served path ({why})",
+                warning=True,
+            )
+        return None
+    out = torch.empty(
+        (qkv.shape[0], num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device
+    )
+    _t5.launch(
+        fn,
+        qkv,
+        kv_pool,
+        block_tables,
+        seq_lens,
+        kv_scale_orig_quant,
+        cos_sin,
+        positions,
+        prep_eps,
+        q_scale,
+        gate,
+        gate_eps,
+        out,
+        enable_pdl,
+    )
+    if reqs not in _KF_T5_LOGGED:
+        _KF_T5_LOGGED.add(reqs)
+        _cl8_log(
+            f"[musespark_open] swa_block t5 (TEP8): decode steps of {reqs} requests run swa_t5 {_KF_T5} "
+            f"(band {_KF_T5_MIN_REQUESTS}-{_KF_T5_MAX_REQUESTS} requests; grid 4 x 2 x {reqs}, cluster 4, 640 threads)"
+        )
+    return out
+
+
 _CL8F_HELPERS = r"""
 // ======== swa_cl8f (cl8_tep8_fast): swa_cl8's exact arithmetic, restructured (every change BITWISE: the same ops on the
 // same operands, only which CTA / warp / thread runs them):
@@ -2434,6 +2549,41 @@ def _cl8_fast_companions(device, pos64: bool, hkv: int) -> None:
         _cl8_function(device, pos64, hkv, fast_rs=rs)
     if _CL8_TEP8_FAST_TWO_CTA and _CL8_TEP8_TWO_CTA_MIN_REQUESTS:
         _cl8_function(device, pos64, hkv, two_cta=True, fast2=True)
+
+
+#: tp4attn O2 at TEP8 (``swa_t5o2_tep8``): engagement / fallback logged once each.
+_T5O2_LOGGED = set()
+
+
+def t5o2_tep8_ready(device_index: int) -> bool:
+    """Whether a swa_t5o2_tep8 step on ``device_index`` launches O2 HKV 2 now: compiled, or no capture is running."""
+    if not _t5o2.ENABLED:
+        return False
+    from . import swa_t5_o2 as _o2
+
+    return _o2.compiled(device_index, 2) or not torch.cuda.is_current_stream_capturing()
+
+
+def t5o2_tep8_precompile(device: torch.device):
+    """Compile O2 HKV 2 on ``device`` now (eager, ``install_multi``)."""
+    from . import swa_t5_o2 as _o2
+
+    fn = _o2.o2_function(device, 2)
+    if fn is None:
+        raise RuntimeError("swa_t5o2_tep8: precompile ran inside a CUDA-graph capture")
+    if _t5o2.TAIL:
+        from . import swa_t5_kernel as _t5k
+
+        _t5k.t5_function(
+            device
+        )  # SWA_ONEWAVE OT: the tail's bddf build, before any capture # codespell:ignore
+        from . import swa_t5_otc as _otc
+
+        if _otc.ENABLED:
+            _otc.otc_function(
+                device
+            )  # SWA_OTC: the concurrent cluster-free tail (+ its workspace), before any capture
+    return fn
 
 
 def _cl8_function(
@@ -4670,7 +4820,13 @@ class SwaBlockMultiAttention(OpWrapper):
             # ONE2 lifts the cap to 8 at TEP8 (2 KV heads), and CL8's TEP8 build to its
             # _CL8_TEP8_MAX_REQUESTS, as kernels/swa_block/attention.py's caller does; 4 KV heads
             # take 2..4, and 5..BATCH_MAX_REQUESTS under batch_swa_block.
-            not 2 <= reqs <= (cl8_tep8_requests() if num_kv_heads == 2 else BATCH_MAX_REQUESTS)
+            not 2
+            <= reqs
+            <= (
+                (reqs if _t5o2.in_band(reqs, num_kv_heads) else cl8_tep8_requests())
+                if num_kv_heads == 2
+                else BATCH_MAX_REQUESTS
+            )
             or rows * reqs != total
             or not 1 <= rows <= MAX_ROWS
             or qkv.dtype != torch.bfloat16
@@ -4736,6 +4892,195 @@ class SwaBlockMultiAttention(OpWrapper):
                 f"swa_block_multi's gate must be BF16 [rows, H * {HEAD_DIM}] or "
                 f"[rows, H, {HEAD_DIM}] with unit last stride, got {gate.dtype} {tuple(gate.shape)}"
             )
+        if _t5o2.in_band(reqs, num_kv_heads):
+            # tp4attn O2 at TEP8 (MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2): TEP8 steps of R_MIN..R_MAX requests (above every served
+            # TEP8 block path) on the overlapped two-head swa_t5 HKV 2 build. The caller routed the step here
+            # (kernels/swa_block/attention.py) and multi_request_prep_append stood down.
+            from . import swa_t5_kernel as _t5k
+            from . import swa_t5_o2 as _o2
+
+            pos64 = rope and positions.dtype == torch.int64
+            o2_why = None
+            if not fused_prep or gate is None or not q_fp8 or window != 2048 or page != BLOCK_N:
+                o2_why = (
+                    f"call not swa_t5-eligible (fused_prep {fused_prep}, gate {gate is not None}, q_fp8 {q_fp8}, "
+                    f"window {window}, page {page})"
+                )
+            else:
+                o2_why = _t5k.ineligible(
+                    qkv, gate, rows, rope, pos64, qkv_permuted, num_q_heads, num_kv_heads
+                )
+            if o2_why is None and _KF_T5 and reqs <= _KF_T5_O2_BDDF_MAX:
+                # The in-band steps up to BDDF_MAX requests on swa_t5 bddf (grid 4 x 2 x reqs) instead of O2 HKV 2:
+                # the same call (eligibility checked above), BITWISE vs O2 at 17..23 requests. O2 when bddf is not compiled
+                # (capture).
+                t5_fn = _t5k.t5_function(qkv.device)
+                if t5_fn is not None:
+                    out = torch.empty(
+                        (total, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device
+                    )
+                    _t5k.launch(
+                        t5_fn,
+                        qkv,
+                        kv_pool,
+                        block_tables,
+                        seq_lens,
+                        kv_scale_orig_quant,
+                        cos_sin,
+                        positions,
+                        prep_eps,
+                        q_scale,
+                        gate,
+                        gate_eps,
+                        out,
+                        enable_pdl,
+                    )
+                    if ("bddf", reqs) not in _T5O2_LOGGED:
+                        _T5O2_LOGGED.add(("bddf", reqs))
+                        _cl8_log(
+                            f"[musespark_open] swa_block bddf band: TEP8 decode steps of {reqs} requests run swa_t5 bddf "
+                            f"(grid 4 x 2 x {reqs}; O2 band {_t5o2.BAND[0]}-{_t5o2.BAND[1]}, bddf to {_KF_T5_O2_BDDF_MAX})"
+                        )
+                    return out
+            if o2_why is None:
+                o2_fn = _o2.o2_function(qkv.device, 2)
+                if o2_fn is not None:
+                    if ("on", reqs) not in _T5O2_LOGGED:
+                        _T5O2_LOGGED.add(("on", reqs))
+                        _cl8_log(
+                            f"[musespark_open] swa_block swa_t5o2_tep8: TEP8 decode steps of {reqs} requests run swa_t5 O2 HKV 2 "
+                            f"(grid 4 x 1 x {reqs}, prep + append + attention + norm-gate in one launch; band "
+                            f"{_t5o2.BAND[0]}-{_t5o2.BAND[1]}; cubin {o2_fn[6]}; ORDER-ONLY vs the served chain)"
+                        )
+                    out = torch.empty(
+                        (total, num_q_heads * HEAD_DIM), dtype=torch.bfloat16, device=qkv.device
+                    )
+                    if _t5o2.TAIL and reqs > _t5o2.ONE_WAVE:
+                        # SWA_ONEWAVE OT: O2 on the first ONE_WAVE requests (one wave), the served bddf on the rest (one # codespell:ignore
+                        # wave); per-request slices of every per-request input (rows, table, lengths, positions, gate, out).
+                        k, kr = _t5o2.ONE_WAVE, _t5o2.ONE_WAVE * rows
+                        bddf_fn = _t5k.t5_function(qkv.device)
+                        if bddf_fn is None:
+                            raise RuntimeError(
+                                "swa_t5o2_tep8 tail: the bddf build is not compiled before this capture"
+                            )
+                        if ("tail", reqs) not in _T5O2_LOGGED:
+                            _T5O2_LOGGED.add(("tail", reqs))
+                            _cl8_log(
+                                f"[musespark_open] swa_block swa_t5o2_tep8 TAIL: {reqs}-request TEP8 decode steps run O2 on {k} "
+                                f"requests + swa_t5 bddf on {reqs - k} (two launches, bitwise to bddf)"
+                            )
+                        from . import swa_t5_otc as _otc
+
+                        if _otc.ENABLED and reqs <= _otc.OTC_MAX:
+                            # SWA_OTC: O2 as the o2otc build (triggers at entry, flags QKV done) + the tail as
+                            # swa_t5_otc (1-CTA launches on the SMs O2's clusters leave free, concurrently with O2; BITWISE
+                            # vs bddf); the same per-request slices.
+                            otc_fn = _otc.otc_function(qkv.device)
+                            if otc_fn is None:
+                                raise RuntimeError(
+                                    "swa_t5o2_tep8 OTC: the swa_t5_otc build is not compiled before this capture"
+                                )
+                            _otc.launch_o2(
+                                otc_fn,
+                                qkv[:kr],
+                                kv_pool,
+                                block_tables[:k],
+                                seq_lens[:k],
+                                kv_scale_orig_quant,
+                                cos_sin,
+                                positions[:kr] if positions is not None else None,
+                                prep_eps,
+                                q_scale,
+                                gate[:kr],
+                                gate_eps,
+                                out[:kr],
+                                enable_pdl,
+                            )
+                            if ("otc", reqs) not in _T5O2_LOGGED:
+                                _T5O2_LOGGED.add(("otc", reqs))
+                                _cl8_log(
+                                    f"[musespark_open] swa_block OTC: {reqs}-request TEP8 decode steps run O2 on {k} "
+                                    f"requests + swa_t5_otc on {reqs - k} concurrently (cubin {otc_fn[5]}, bitwise to bddf)"
+                                )
+                            _otc.launch(
+                                otc_fn,
+                                qkv[kr:],
+                                kv_pool,
+                                block_tables[k:],
+                                seq_lens[k:],
+                                kv_scale_orig_quant,
+                                cos_sin,
+                                positions[kr:] if positions is not None else None,
+                                prep_eps,
+                                q_scale,
+                                gate[kr:],
+                                gate_eps,
+                                out[kr:],
+                                enable_pdl,
+                            )
+                            return out
+                        _o2.launch(
+                            o2_fn,
+                            qkv[:kr],
+                            kv_pool,
+                            block_tables[:k],
+                            seq_lens[:k],
+                            kv_scale_orig_quant,
+                            cos_sin,
+                            positions[:kr] if positions is not None else None,
+                            prep_eps,
+                            q_scale,
+                            gate[:kr],
+                            gate_eps,
+                            out[:kr],
+                            enable_pdl,
+                        )
+                        _t5k.launch(
+                            bddf_fn,
+                            qkv[kr:],
+                            kv_pool,
+                            block_tables[k:],
+                            seq_lens[k:],
+                            kv_scale_orig_quant,
+                            cos_sin,
+                            positions[kr:] if positions is not None else None,
+                            prep_eps,
+                            q_scale,
+                            gate[kr:],
+                            gate_eps,
+                            out[kr:],
+                            enable_pdl,
+                        )
+                        return out
+                    _o2.launch(
+                        o2_fn,
+                        qkv,
+                        kv_pool,
+                        block_tables,
+                        seq_lens,
+                        kv_scale_orig_quant,
+                        cos_sin,
+                        positions,
+                        prep_eps,
+                        q_scale,
+                        gate,
+                        gate_eps,
+                        out,
+                        enable_pdl,
+                    )
+                    return out
+                o2_why = "the O2 HKV 2 build is not compiled (capture)"
+            if ("off", reqs, o2_why) not in _T5O2_LOGGED:
+                _T5O2_LOGGED.add(("off", reqs, o2_why))
+                _cl8_log(
+                    f"[musespark_open] swa_block swa_t5o2_tep8: a {reqs}-request TEP8 step fell back ({o2_why})",
+                    error=True,
+                )
+            raise ValueError(
+                f"swa_block_multi: a {reqs}-request TEP8 step reached the block for swa_t5o2_tep8 and O2 cannot take it ({o2_why}); "
+                "no other block path takes more than 16 sequences at 2 KV heads"
+            )
         if (
             _SWA_CL8 in ("1", "all")
             and reqs <= MULTI_MAX_REQUESTS
@@ -4798,6 +5143,33 @@ class SwaBlockMultiAttention(OpWrapper):
             # The one-cluster SWA block at TEP8 (``cl8_tep8``), on
             # cl8_tep8_min_requests..cl8_tep8_max_requests sequences (5..8 by default).
             pos64 = rope and positions.dtype == torch.int64
+            if _KF_T5 and reqs >= _KF_T5_MIN_REQUESTS:
+                if not torch.cuda.is_current_stream_capturing():
+                    # keep the served builds compiled for the steps swa_t5 does not take
+                    _cl8_function(qkv.device, pos64, num_kv_heads)
+                t5_out = _kf_t5_try(
+                    qkv,
+                    kv_pool,
+                    block_tables,
+                    seq_lens,
+                    kv_scale_orig_quant,
+                    cos_sin,
+                    positions,
+                    prep_eps,
+                    q_scale,
+                    gate,
+                    gate_eps,
+                    qkv_permuted,
+                    enable_pdl,
+                    rope,
+                    pos64,
+                    reqs,
+                    rows,
+                    num_q_heads,
+                    num_kv_heads,
+                )
+                if t5_out is not None:
+                    return t5_out
             fn = _cl8_function(qkv.device, pos64, num_kv_heads)
             wide = False
             if fn is not None and cl8_tep8_wide_takes(reqs):

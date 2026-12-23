@@ -556,8 +556,14 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Pp(MuseSparkOpenOmniForConditiona
         ``prefill_cutedsl_experts`` (which compiles over them) and ``context_fp8_dense`` (which
         copies the projections) can run; both are collective over the stages, and every
         stage reaches them before any CUDA graph is captured. Under ``NO_PATHS`` this is the
-        built-in load and nothing else.
+        built-in load and nothing else, after the prewarm below.
+
+        First, on every plan, the FlashInfer artifact prewarm (``cubin_prewarm.prewarm``,
+        collective over the stages).
         """
+        from .. import cubin_prewarm as _cubin_prewarm
+
+        _cubin_prewarm.prewarm(self.model_config.mapping)
         result = _weights.load(self, weights, weight_mapper)
         plan = self._plan
         if plan and not self._loaded_installed:

@@ -76,6 +76,7 @@ the kernel and its merge on a small synthetic call.
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 from typing import Optional, Sequence, Tuple
 
@@ -128,7 +129,18 @@ TRIPLE_KWARGS = dict(KERNEL_KWARGS, kv_stage=8)
 WINDOW_PLAN_KWARGS = dict(min_piece=8, piece_overhead=6.0)
 
 
+#: ``MUSESPARK_OPEN_FMK_TRIPLE_ROUTE=wide`` (read by ``install``; unset = the KF route below): every
+#: full-attention call whose requests all have at least ``TRIPLE_WIDE_MIN_KV`` keys runs the
+#: triple-issuer build, whatever its request count, row count or depth. The dual and triple builds
+#: give the same output bitwise.
+TRIPLE_ROUTE_ENV = "MUSESPARK_OPEN_FMK_TRIPLE_ROUTE"
+TRIPLE_WIDE_MIN_KV = 16384
+_ROUTE = {"wide": False}
+
+
 def _triple(q_lens, kv_lens) -> bool:
+    if _ROUTE["wide"]:
+        return min(kv_lens) >= TRIPLE_WIDE_MIN_KV
     return (
         len(kv_lens) <= 4
         and sum(q_lens) >= 4096
@@ -913,6 +925,15 @@ def install(
     sm = sm_of(compute_capability)
     if ex2_emu:
         KERNEL_KWARGS["ex2_emu"] = TRIPLE_KWARGS["ex2_emu"] = int(ex2_emu)
+    route = os.environ.get(TRIPLE_ROUTE_ENV, "").strip()
+    if route not in ("", "kf", "wide"):
+        raise ValueError(f"{TRIPLE_ROUTE_ENV} must be kf or wide, got {route!r}")
+    _ROUTE["wide"] = route == "wide"
+    if _ROUTE["wide"]:
+        logger.info(
+            f"[musespark_open] fmk_context_fmha: triple route wide (full-attention calls with every "
+            f"request >= {TRIPLE_WIDE_MIN_KV} keys)"
+        )
     _SHADOW["left"] = int(shadow)
     chosen = [layer.self_attn for layer in model.layers if not layer.self_attn.is_sliding]
     sliding = (

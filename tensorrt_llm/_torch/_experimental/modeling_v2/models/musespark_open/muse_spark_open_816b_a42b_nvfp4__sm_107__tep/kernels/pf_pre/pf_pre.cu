@@ -106,7 +106,7 @@ __device__ __forceinline__ float rowSum(float s, float* red)
 }
 
 template <typename Id>
-__global__ void __launch_bounds__(kThreads) pfPreKernel(uint16_t const* __restrict__ table, Id const* __restrict__ ids,
+__global__ void __launch_bounds__(kThreads) pfPreKernel(uint16_t const* __restrict__ table, Id const* ids,
     int64_t vocab, uint16_t const* __restrict__ embedWeight, float embedEps, float embedBias,
     uint16_t const* __restrict__ qkvWeight, float qkvEps, float qkvBias, uint16_t* __restrict__ attnOut,
     float* __restrict__ residualOut)
@@ -244,7 +244,7 @@ __device__ __forceinline__ float rowSumCluster(float s, float* red, bool first)
 //! one-warp CTAs per row): ``pfPreKernel``'s statements with the norm weights loaded before the wait.
 template <typename Id, int kSplit>
 __global__ void __launch_bounds__(kThreads / kSplit) pfPreHoistKernel(uint16_t const* __restrict__ table,
-    Id const* __restrict__ ids, int64_t vocab, uint16_t const* __restrict__ embedWeight, float embedEps,
+    Id const* ids, int64_t vocab, uint16_t const* __restrict__ embedWeight, float embedEps,
     float embedBias, uint16_t const* __restrict__ qkvWeight, float qkvEps, float qkvBias,
     uint16_t* __restrict__ attnOut, float* __restrict__ residualOut)
 {

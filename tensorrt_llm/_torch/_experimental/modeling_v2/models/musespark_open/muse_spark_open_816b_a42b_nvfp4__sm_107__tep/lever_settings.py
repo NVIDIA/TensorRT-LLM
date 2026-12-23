@@ -569,6 +569,12 @@ def apply(plan: "_dispatch.Plan") -> None:
                     if on("tep8_ring_buddy_pdl")
                     else False
                 ),
+                p2t_spread_pad=on("prerouted_p2t_spread_pad"),
+                wide_meta_min_rows=(
+                    plan.param("tep8_ring_buddy_wide_meta", "MIN_ROWS")
+                    if on("tep8_ring_buddy_wide_meta")
+                    else 0
+                ),
             ),
             dict(
                 rb_pdl=False,
@@ -582,6 +588,8 @@ def apply(plan: "_dispatch.Plan") -> None:
                 wide_warps=8,
                 cuda_tables=False,
                 pad_spread=False,
+                p2t_spread_pad=False,
+                wide_meta_min_rows=0,
             ),
         ),
         (
@@ -664,6 +672,16 @@ def apply(plan: "_dispatch.Plan") -> None:
                     if finalize64
                     else 0
                 ),
+                norm_early=(
+                    bool(plan.param("tep8_finalize_transport_64", "NORM_EARLY"))
+                    if finalize64
+                    else False
+                ),
+                skip_empty=(
+                    bool(plan.param("tep8_finalize_transport_64", "SKIP_EMPTY"))
+                    if finalize64
+                    else False
+                ),
             ),
             dict(
                 tep8_max_tokens=16,
@@ -671,6 +689,8 @@ def apply(plan: "_dispatch.Plan") -> None:
                 index_prefetch=False,
                 tep8_chunked=False,
                 tep8_two_phase_min_tokens=0,
+                norm_early=False,
+                skip_empty=False,
             ),
         ),
         (
@@ -724,6 +744,9 @@ def apply(plan: "_dispatch.Plan") -> None:
                 entry_trigger=(
                     bool(plan.param("tep8_direct_hop", "ENTRY_TRIGGER")) if direct else False
                 ),
+                direct_wide_max_rows=(
+                    plan.param("tep8_direct_hop", "WIDE_MAX_ROWS") if direct else 1024
+                ),
                 early_launch=early,
                 multicast=early,
                 pad_rows=HOP_PAD_ROWS if early else (0, 1024),
@@ -740,6 +763,7 @@ def apply(plan: "_dispatch.Plan") -> None:
                 direct_poll_first=False,
                 direct_l2_prefetch=False,
                 entry_trigger=False,
+                direct_wide_max_rows=1024,
                 early_launch=False,
                 multicast=False,
                 pad_rows=(0, 1024),
@@ -773,10 +797,19 @@ def apply(plan: "_dispatch.Plan") -> None:
                 ),
                 tep8_publish_splitk_pool_carveout_tactic=pool_carveout_tactic,
                 tep8_publish_splitk_pool_carveout_tile=pool_carveout_tile,
+                tep8_publish_splitk_pool_carveout_mid_min_rows=(
+                    int(plan.param("tep8_publish_splitk", "POOL_CARVEOUT_MID_MIN_ROWS"))
+                    if pool_carveout
+                    else 0
+                ),
                 tep8_pool_programmatic=on("tep8_pool_programmatic_fork"),
                 tep8_join_pdl=join,
                 join_cluster=join,
                 join_entry_trigger=bool(plan.param("tep8_publish_join", "ENTRY_TRIGGER"))
+                if join
+                else False,
+                join_carveout=int(plan.param("tep8_publish_join", "CARVEOUT")) if join else 0,
+                join_carveout_post_wait=bool(plan.param("tep8_publish_join", "CARVEOUT_POST_WAIT"))
                 if join
                 else False,
             ),
@@ -789,10 +822,13 @@ def apply(plan: "_dispatch.Plan") -> None:
                 tep8_publish_splitk_wide_tile_min_rows=65,
                 tep8_publish_splitk_pool_carveout_tactic=None,
                 tep8_publish_splitk_pool_carveout_tile="",
+                tep8_publish_splitk_pool_carveout_mid_min_rows=0,
                 tep8_pool_programmatic=False,
                 tep8_join_pdl=False,
                 join_cluster=False,
                 join_entry_trigger=False,
+                join_carveout=0,
+                join_carveout_post_wait=False,
             ),
         ),
         (
@@ -809,6 +845,22 @@ def apply(plan: "_dispatch.Plan") -> None:
             "ops.comm.pool_gather_fp4quant",
             dict(norm_prefetch=norm_prefetch),
             dict(norm_prefetch=False),
+        ),
+        # The bounded device spin-waits (ops/spin_timeout.py): read by the kernels when they build.
+        (
+            "ops.spin_timeout",
+            dict(
+                timeout_ns=int(plan.param("spin_timeout", "MS")) * 10**6
+                if on("spin_timeout")
+                else 0
+            ),
+            dict(timeout_ns=0),
+        ),
+        # rs_fast's top-k-only verify rows (kernels/split_sampler/rs_fast_settings.py): read per verify call.
+        (
+            "kernels.split_sampler.rs_fast_settings",
+            dict(fast_top_k=on("rs_fast_top_k_grid")),
+            dict(fast_top_k=True),
         ),
         (
             "ops.runtime.step_commit",

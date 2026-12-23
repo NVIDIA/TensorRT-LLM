@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501, F841
 """``fmk_context_fmha``: the context rows of the full-attention layers' mixed steps on the
 multi-instance paged context FMHA (``ops/attention/context_fmha_fmk``), sm_107.
 
@@ -77,6 +78,7 @@ against each other.
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from typing import Optional, Sequence, Tuple
 
@@ -113,6 +115,28 @@ KERNEL_KWARGS = dict(kv_stage=12, s_stages=1, turn_groups=0, self_issue=False, p
 #: Engagement log: one line per ENGAGEMENT_EVERY context phases (16 full-attention layers per step).
 ENGAGEMENT_EVERY = 1600
 _ENGAGEMENT = {"ran": 0, "declined": 0, "since": 0}
+
+#: Context-prep fold on the PP stage libraries (``KERNEL_V53`` calls only); off in this build (``_pp_append_knobs``:
+#: mode 0, unchanged). Mode ``1`` (C2): the eager fmk call writes E4M3 Q, the K / V
+#: cache append and the scale words with ``ops/attention/ctx_append`` from the fused operand instead of
+#: ``thop.trtllm_gen_context_preprocess`` (the decoder-info + ``applyBiasRopeUpdateKVCacheV2`` kernels); bitwise vs the
+#: built-in preprocess by construction (``attention_v53``'s APPEND, ported to the stage libraries).
+#: Shadow N > 0: the first N appended calls (all layers) also run the built-in
+#: preprocess and log any byte difference of Q, the cache slots, cu_q or the scale words (``attention_v53._shadow_prep``),
+#: keeping the built-in results. Layers ``all`` (default) / ``full`` (full-attention
+#: layers only: the sliding-window libraries keep the built-in preprocess).
+PP_APPEND_LABEL = "context-prep append"
+
+
+def _pp_append_knobs():
+    """(append on, layers, shadow calls, fold on): mode 0, all layers, no shadow."""
+    mode, layers, shadow = "", "all", 0
+    return mode in ("1", "2"), layers, max(0, shadow), mode == "2"
+
+
+_PP_APPEND, _PP_APPEND_LAYERS, _PP_APPEND_SHADOW0, _PP_FOLD = _pp_append_knobs()
+#: Shadow calls left and tallies of the PP append (separate from ``attention_v53._SHADOW``).
+_PP_SHADOW = {"left": _PP_APPEND_SHADOW0, "calls": 0, "mismatch": 0, "appended": 0, "kept": 0}
 
 
 def kernel_kwargs() -> dict:
@@ -197,6 +221,104 @@ class StepPlans:
         return self._plan
 
 
+def _v53_modules():
+    """(op, library) of the served v53 kernel, imported on first use."""
+    global _V53_MODS
+    if _V53_MODS is None:
+        from ...ops.attention import context_fmha_fmk_v53 as op53
+        from . import attention_v53 as lib53
+
+        _V53_MODS = (op53, lib53)
+    return _V53_MODS
+
+
+_V53_MODS = None
+
+
+def _ck2_raw_stash(lib, qkv):
+    """mode 2: the TEP attention's fold stash when ``qkv`` is the raw projection, else None."""
+    if not _PP_FOLD or qkv is None or qkv.dim() != 2:
+        return None
+    stash = getattr(lib.attn, "_ck2_fold", None)
+    if stash is None:
+        return None
+    heads, kv_heads = stash[2], stash[3]
+    return stash if qkv.shape[1] == 2 * (heads + kv_heads) * lib.attn.head_dim else None
+
+
+def _ck2_fold_scales_ok(params) -> bool:
+    fwd = params.fwd
+    qkv = params.qkv_input
+    return (
+        fwd.kv_scale_orig_quant is not None
+        and fwd.kv_scale_quant_orig is not None
+        and fwd.out_scale is None
+        and qkv.dtype == torch.bfloat16
+        and qkv.stride(-1) == 1
+    )
+
+
+def _ck2_served_prep(params, stash, row_pos):
+    """The served context prep (the op the TEP attention would have run) on the raw projection."""
+    op, cos_sin, heads, kv_heads, eps, q_scale, permuted, row_vec = stash
+    rows = params.num_tokens
+    args = (
+        params.qkv_input[:rows],
+        cos_sin,
+        row_pos if cos_sin is not None else None,
+        heads,
+        kv_heads,
+        eps,
+        q_scale,
+        permuted,
+        False,
+    )
+    qkv_out, _ = op(*args, row_vec=True) if row_vec else op(*args)
+    return qkv_out
+
+
+def _ck2_cpa():
+    from ...ops.attention import ctx_prep_append as cpa
+
+    return cpa
+
+
+def _ck2_narrow(lib, q):
+    """mode 2: what the fallback's support check sees for a raw projection (the prepped operand's width)."""
+    if q is None or getattr(lib.attn, "_ck2_fold", None) is None or q.dim() != 2:
+        return q
+    stash = lib.attn._ck2_fold
+    heads, kv_heads, d = stash[2], stash[3], lib.attn.head_dim
+    if q.shape[1] != 2 * (heads + kv_heads) * d:
+        return q
+    return q[:, : (heads + 2 * kv_heads) * d]
+
+
+def _pp_shadow_prep(
+    layer, folded, before, q, kv_pool, block_tables, cu_q, bmm1, bmm2, rows, heads, head_dim
+):
+    """Context-prep fold: ``attention_v53._shadow_prep``'s byte comparison, tallied in ``_PP_SHADOW``."""
+    after = _v53_modules()[1]._slot_bytes(folded)
+    kv_bad = int((after != before).sum())
+    q_bad = int(
+        (
+            q.reshape(-1).view(torch.uint8)
+            != folded.q_fp8.reshape(-1)[: rows * heads * head_dim].view(torch.uint8)
+        ).sum()
+    )
+    cu_bad = int((cu_q[: folded.cu_q.numel()].to(torch.int32) != folded.cu_q).sum())
+    s_bad = int((bmm1[:2] != folded.bmm1[:2]).sum()) + int((bmm2[:1] != folded.bmm2[:1]).sum())
+    same_pool = kv_pool.data_ptr() == folded.kv_pool.data_ptr()
+    _PP_SHADOW["calls"] += 1
+    if kv_bad or q_bad or cu_bad or s_bad or not same_pool:
+        _PP_SHADOW["mismatch"] += 1
+    logger.info(
+        f"[musespark_open] {PP_APPEND_LABEL} SHADOW prep layer {layer}: rows {rows}, kv-slot bytes differing {kv_bad} / "
+        f"{before.numel()}, Q bytes differing {q_bad}, cu_q {cu_bad}, scale words {s_bad}, same pool {same_pool} "
+        f"(calls {_PP_SHADOW['calls']}, mismatching {_PP_SHADOW['mismatch']})"
+    )
+
+
 class _FmkContextPhase:
     """The context phase on the multi-instance context FMHA: the part ``FmkContextPhaseFmha``
     (mixed steps) and ``FmkPureContextFmha`` (pure context steps) share.
@@ -209,6 +331,10 @@ class _FmkContextPhase:
     #: The lever the library serves and the steps it takes (its log lines).
     LEVER = ""
     STEP = ""
+    #: Whether calls run the served v53 kernel (``context_fmha_fmk_v53``, ``attention_v53``'s build
+    #: and triple route) on plans of its planner (the PP stage libraries under
+    #: ``MUSESPARK_OPEN_PP_FMK_V53=1``).
+    KERNEL_V53 = False
 
     def _init_fmk(self, plans: StepPlans, workspace: _fmk.FmkWorkspace) -> None:
         self._plans = plans
@@ -216,6 +342,13 @@ class _FmkContextPhase:
         #: Context phases run on the multi-instance kernel, and declined (thop op).
         self.fmk_calls = 0
         self.declined_calls = 0
+        #: Context-prep fold: the PP stage libraries' C2 append (``_PP_APPEND``); None = built-in preprocess.
+        self._pp_rows = None
+        if _PP_APPEND and self.KERNEL_V53:
+            self._pp_rows = _v53_modules()[1].StepRows()
+            if _PP_FOLD:
+                # mode 2: the layer's TEP attention hands this call the raw projection (``_ck2_fold``)
+                self.attn._ck2_pp_lib = True
 
     def _run_declined(self, params: FmhaParams) -> None:
         raise NotImplementedError
@@ -225,6 +358,126 @@ class _FmkContextPhase:
         return f"{self.STEP} context rows", "step"
 
     def run_context(self, params: FmhaParams) -> None:
+        stash = _ck2_raw_stash(self, params.qkv_input)
+        if stash is None:
+            return self._run_context_prepped(params)
+        # mode 2: the operand is the raw projection; fold it, or prep it here and run the usual path
+        lengths = self._host_lengths(params)
+        reason = self._decline(params, lengths)
+        if reason is None and not _ck2_fold_scales_ok(params):
+            reason = "operand scales the fold does not take"
+        if reason is not None:
+            params = self._ck2_prep_eager(params, stash, lengths)
+            return self._run_context_prepped(params)
+        self._ck2_run_fold(params, stash, *lengths)
+        self.fmk_calls += 1
+        _log_engagement(True)
+        self.context_calls += 1
+
+    def _ck2_prep_eager(self, params: FmhaParams, stash, lengths):
+        """The served prep on the raw projection (its positions from the step's rows), for every path but the fold."""
+        qkv_out = _ck2_served_prep(params, stash, self._ck2_rows(params, lengths)[1])
+        call = getattr(self, "_call", None)
+        if call is not None:
+            self._call = (qkv_out,) + tuple(call[1:])
+        return dataclasses.replace(params, qkv_input=qkv_out)
+
+    def _ck2_rows(self, params: FmhaParams, lengths):
+        q_lens, kv_lens = lengths
+        return self._pp_rows.get(tuple(q_lens), tuple(kv_lens), params.qkv_input.device)
+
+    def _ck2_run_fold(self, params: FmhaParams, stash, q_lens, kv_lens) -> None:
+        attn, meta, fwd = params.attn, params.meta, params.fwd
+        raw = params.qkv_input
+        rows, batch = params.num_tokens, params.batch_size
+        op, cos_sin, heads, kv_heads, eps, q_scale, permuted, row_vec = stash
+        head_dim = attn.head_dim
+        row_req, row_pos, cu_q = self._ck2_rows(params, (q_lens, kv_lens))
+        kv_pool, block_tables, _ = thop.build_trtllm_gen_kv_cache_metadata(
+            meta.host_kv_cache_pool_pointers,
+            meta.host_kv_cache_pool_mapping,
+            meta.kv_cache_block_offsets,
+            attn.local_layer_idx,
+            kv_heads,
+            params.tokens_per_block,
+            head_dim,
+            params.kv_factor,
+            params.total_num_blocks,
+            attn.quant_mode,
+            0,
+            batch,
+            torch.bfloat16,
+        )
+        q_fp8 = torch.empty(rows * heads * head_dim, dtype=torch.float8_e4m3fn, device=raw.device)
+        scales = torch.empty(3, dtype=torch.float32, device=raw.device)
+        _ck2_cpa().ctx_prep_append(
+            raw[:rows],
+            cos_sin,
+            row_pos if cos_sin is not None else None,
+            heads,
+            kv_heads,
+            eps,
+            q_scale,
+            permuted,
+            kv_pool,
+            block_tables,
+            row_req,
+            row_pos,
+            fwd.kv_scale_orig_quant,
+            fwd.kv_scale_quant_orig,
+            q_fp8,
+            scales[0:2],
+            scales[2:3],
+            get_bmm1_scale(attn),
+            1.0,
+            write_qkv=False,
+            write_gate=False,
+        )
+        lib53 = _v53_modules()[1]
+        folded = lib53.FoldedPrep(
+            rows,
+            tuple(q_lens),
+            tuple(kv_lens),
+            q_fp8,
+            kv_pool,
+            block_tables,
+            cu_q,
+            scales[0:2],
+            scales[2:3],
+            row_pos,
+        )
+        _PP_SHADOW["appended"] += 1
+        if _PP_SHADOW["appended"] == 1:
+            logger.info(
+                f"[musespark_open] {PP_APPEND_LABEL} mode 2: stage fold engaged (layer {attn.layer_idx}, shadow {_PP_APPEND_SHADOW0})"
+            )
+        q, bmm1_scale, bmm2_scale = q_fp8.view(rows, heads, head_dim), folded.bmm1, folded.bmm2
+        if _PP_SHADOW["left"] > 0:
+            before = lib53._slot_bytes(folded)
+            prepped = dataclasses.replace(
+                params, qkv_input=_ck2_served_prep(params, stash, row_pos)
+            )
+            q, kv_pool, block_tables, cu_q, bmm1_scale, bmm2_scale = self._thop_preprocess(prepped)
+            _pp_shadow_prep(
+                attn.layer_idx,
+                folded,
+                before,
+                q,
+                kv_pool,
+                block_tables,
+                cu_q,
+                bmm1_scale,
+                bmm2_scale,
+                rows,
+                heads,
+                head_dim,
+            )
+            _PP_SHADOW["left"] -= 1
+        self._launch(
+            params, q_lens, kv_lens, q, kv_pool, block_tables, cu_q, bmm1_scale, bmm2_scale
+        )
+
+    def _run_context_prepped(self, params: FmhaParams) -> None:
         text, kind = self._step_kind(params)
         lengths = self._host_lengths(params)
         reason = self._decline(params, lengths)
@@ -308,6 +561,122 @@ class _FmkContextPhase:
         return None
 
     def _run_fmk(self, params: FmhaParams, q_lens, kv_lens) -> None:
+        batch, num_tokens = params.batch_size, params.num_tokens
+        heads, head_dim = params.attn.num_heads, params.attn.head_dim
+        folded = None
+        if self._pp_rows is not None and not (
+            _PP_APPEND_LAYERS == "full" and int(getattr(self, "window", 0) or 0)
+        ):
+            folded = self._pp_append(params, q_lens, kv_lens)
+        shadow = folded is not None and _PP_SHADOW["left"] > 0
+        if folded is not None and not shadow:
+            q = folded.q_fp8.view(num_tokens, heads, head_dim)
+            kv_pool, block_tables, cu_q = folded.kv_pool, folded.block_tables, folded.cu_q
+            bmm1_scale, bmm2_scale = folded.bmm1, folded.bmm2
+        else:
+            if shadow:
+                lib53 = _v53_modules()[1]
+                before = lib53._slot_bytes(folded)
+            q, kv_pool, block_tables, cu_q, bmm1_scale, bmm2_scale = self._thop_preprocess(params)
+            if shadow:
+                _pp_shadow_prep(
+                    self.attn.layer_idx,
+                    folded,
+                    before,
+                    q,
+                    kv_pool,
+                    block_tables,
+                    cu_q,
+                    bmm1_scale,
+                    bmm2_scale,
+                    num_tokens,
+                    heads,
+                    head_dim,
+                )
+                _PP_SHADOW["left"] -= 1
+        self._launch(
+            params, q_lens, kv_lens, q, kv_pool, block_tables, cu_q, bmm1_scale, bmm2_scale
+        )
+
+    def _pp_append(self, params: FmhaParams, q_lens, kv_lens):
+        """Context-prep fold (C2 on the stages): ``attention_v53``'s ``_append`` at the stage's heads; None
+        (the built-in preprocess runs) for an operand or scales the kernel does not take."""
+        attn, meta, fwd = params.attn, params.meta, params.fwd
+        qkv = params.qkv_input
+        rows, batch = params.num_tokens, params.batch_size
+        heads, kv_heads, head_dim = attn.num_heads, attn.num_kv_heads, attn.head_dim
+        if (
+            qkv is None
+            or qkv.dim() != 2
+            or qkv.shape[0] < rows
+            or qkv.stride(-1) != 1
+            or qkv.shape[1] != (heads + 2 * kv_heads) * head_dim
+            or qkv.dtype != torch.bfloat16
+            or fwd.kv_scale_orig_quant is None
+            or fwd.kv_scale_quant_orig is None
+            or fwd.out_scale is not None
+        ):
+            _PP_SHADOW["kept"] += 1
+            logger.info_once(
+                f"[musespark_open] {PP_APPEND_LABEL}: a stage call kept the built-in preprocess (operand / scales)",
+                key="musespark_open.pp_ctx_append.decline",
+            )
+            return None
+        lib53 = _v53_modules()[1]
+        row_req, row_pos, cu_q = self._pp_rows.get(tuple(q_lens), tuple(kv_lens), qkv.device)
+        kv_pool, block_tables, _ = thop.build_trtllm_gen_kv_cache_metadata(
+            meta.host_kv_cache_pool_pointers,
+            meta.host_kv_cache_pool_mapping,
+            meta.kv_cache_block_offsets,
+            attn.local_layer_idx,
+            kv_heads,
+            params.tokens_per_block,
+            head_dim,
+            params.kv_factor,
+            params.total_num_blocks,
+            attn.quant_mode,
+            0,
+            batch,
+            torch.bfloat16,
+        )
+        q_fp8 = torch.empty(rows * heads * head_dim, dtype=torch.float8_e4m3fn, device=qkv.device)
+        scales = torch.empty(3, dtype=torch.float32, device=qkv.device)
+        lib53._ctx_append(
+            qkv[:rows],
+            heads,
+            kv_heads,
+            kv_pool,
+            block_tables,
+            row_req,
+            row_pos,
+            fwd.kv_scale_orig_quant,
+            fwd.kv_scale_quant_orig,
+            q_fp8,
+            scales[0:2],
+            scales[2:3],
+            get_bmm1_scale(attn),
+            1.0,
+        )
+        _PP_SHADOW["appended"] += 1
+        if _PP_SHADOW["appended"] == 1:
+            logger.info(
+                f"[musespark_open] {PP_APPEND_LABEL} mode 1: stage C2 append engaged (layer {attn.layer_idx}, "
+                f"layers {_PP_APPEND_LAYERS}, shadow {_PP_APPEND_SHADOW0})"
+            )
+        return lib53.FoldedPrep(
+            rows,
+            tuple(q_lens),
+            tuple(kv_lens),
+            q_fp8,
+            kv_pool,
+            block_tables,
+            cu_q,
+            scales[0:2],
+            scales[2:3],
+            row_pos,
+        )
+
+    def _thop_preprocess(self, params: FmhaParams):
         attn, meta, fwd = params.attn, params.meta, params.fwd
         rope = attn.rope_params
         batch, num_tokens = params.batch_size, params.num_tokens
@@ -367,20 +736,58 @@ class _FmkContextPhase:
             .view(torch.float8_e4m3fn)
             .view(num_tokens, heads, head_dim)
         )
+        return q, kv_pool, block_tables, cu_q, bmm1_scale, bmm2_scale
+
+    def _launch(
+        self,
+        params: FmhaParams,
+        q_lens,
+        kv_lens,
+        q,
+        kv_pool,
+        block_tables,
+        cu_q,
+        bmm1_scale,
+        bmm2_scale,
+    ):
+        attn = params.attn
+        batch, num_tokens = params.batch_size, params.num_tokens
+        heads, head_dim = attn.num_heads, attn.head_dim
         plan = self._plans.get(q_lens, kv_lens, q.device)
-        _fmk.paged_context_fmha_fmk(
-            q,
-            kv_pool,
-            block_tables,
-            cu_q,
-            params.sequence_lengths[:batch],
-            plan,
-            bmm1_scale[1:2],
-            bmm2_scale[0:1],
-            params.output.view(num_tokens, heads, head_dim),
-            workspace=self._workspace,
-            **kernel_kwargs(),
-        )
+        if self.KERNEL_V53:
+            v53 = _v53_modules()
+            call_kwargs = (
+                v53[1].TRIPLE_KWARGS
+                if (not int(getattr(plan, "window", 0) or 0) and v53[1]._triple(q_lens, kv_lens))
+                else v53[1].KERNEL_KWARGS
+            )
+            v53[0].paged_context_fmha_fmk(
+                q,
+                kv_pool,
+                block_tables,
+                cu_q,
+                params.sequence_lengths[:batch],
+                plan,
+                bmm1_scale[1:2],
+                bmm2_scale[0:1],
+                params.output.view(num_tokens, heads, head_dim),
+                workspace=self._workspace,
+                **call_kwargs,
+            )
+        else:
+            _fmk.paged_context_fmha_fmk(
+                q,
+                kv_pool,
+                block_tables,
+                cu_q,
+                params.sequence_lengths[:batch],
+                plan,
+                bmm1_scale[1:2],
+                bmm2_scale[0:1],
+                params.output.view(num_tokens, heads, head_dim),
+                workspace=self._workspace,
+                **kernel_kwargs(),
+            )
 
 
 class FmkContextPhaseFmha(_FmkContextPhase, _mixed.ThopContextPhaseFmha):
@@ -469,7 +876,7 @@ class FmkPureContextFmha(_FmkContextPhase, PhasedFmha):
             return False
         if forward_args.output is None or forward_args.output_sf is not None:
             return False
-        return self._fallback.is_supported(q, k, v, metadata, forward_args)
+        return self._fallback.is_supported(_ck2_narrow(self, q), k, v, metadata, forward_args)
 
     def forward(self, q, k, v, metadata, forward_args) -> None:
         self._call = (q, k, v, metadata, forward_args)

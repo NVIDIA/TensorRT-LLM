@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """Fast path ``drafter_gemm_pin``: the drafter's wide decode GEMMs on pinned cuBLASLt algorithms.
 
 Where the calls are: a decode step of ``B`` requests runs the DFlash 2 drafter on ``8 B`` rows
@@ -67,8 +68,9 @@ from ..pool_gemm_pin.pin import (
     _library,
 )
 
-#: The row counts a pin may cover: drafter blocks of 65..96 requests (8 rows each).
-MIN_ROWS = 520
+#: The row counts a pin may cover: drafter blocks of 65..96 requests (8 rows each) at TP4, 32..64 requests at
+#: TP8 (the TP8 shapes' F.linear picks at 256..512 rows).
+MIN_ROWS = 256
 MAX_ROWS = 768
 ROW_STEP = 8
 
@@ -83,14 +85,26 @@ SITES: Mapping[str, Tuple[int, int]] = {
 #: The draft head's GEMM per rank: the target LM head's vocab shard (``[50512, 8192]``) on the
 #: block's 7 draft rows per request, so a decode step of ``B`` requests calls it on ``7 B`` rows.
 HEAD: Tuple[int, int] = (8192, 50512)
+#: The TP8 draft head shard (``[25256, 8192]``).
+HEAD_TP8: Tuple[int, int] = (8192, 25256)
+HEADS = (HEAD, HEAD_TP8)
 HEAD_ROWS_PER_REQUEST = 7
 
 
 def shape_rows(shape: Tuple[int, int], rows: Iterable[int]) -> FrozenSet[int]:
     """The row counts of ``shape``'s calls on the decode steps whose 8-row blocks have ``rows`` rows."""
-    if tuple(shape) == HEAD:
+    if tuple(shape) in HEADS:
         return frozenset(HEAD_ROWS_PER_REQUEST * (r // ROW_STEP) for r in rows)
     return frozenset(rows)
+
+
+def _cfg8(key: Tuple[int, ...]) -> Tuple[Tuple[str, int], ...]:
+    """A configuration from a census key ``(id, tile, splitk, red, swz, custom, stages, inner, cluster)``."""
+    names = ("id", "tile", "splitk", "red", "swz", "custom", "stages", "inner", "cluster")
+    assert len(key) == len(names) and key[2] == 1 and key[3] == 0, (
+        key
+    )  # split-K 1, no reduction: bitwise
+    return tuple(zip(names, key))
 
 
 def _cfg(tile: int, custom: int, cluster: int, stages: int = 35) -> Tuple[Tuple[str, int], ...]:
@@ -114,8 +128,28 @@ def _cfg(tile: int, custom: int, cluster: int, stages: int = 35) -> Tuple[Tuple[
 #: ``F.linear``'s bits at that row count, kept where it ran at least 2 % faster than ``F.linear``
 #: on three of four sm107 GPUs and faster on all four (cold weights, CUDA-graph timing).
 PIN_TABLE: Mapping[Tuple[int, int], Mapping[int, Tuple[Tuple[str, int], ...]]] = {
-    # conv_coef
+    # conv_coef (TP4 and TP8: the replicated [2048, 8192] projection)
     (8192, 2048): {
+        # TP8 pins
+        344: _cfg8((66, 318, 1, 0, 0, 3, 35, 0, 11)),
+        352: _cfg8((66, 318, 1, 0, 0, 3, 35, 0, 11)),
+        360: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        368: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        376: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        384: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        392: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        400: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        408: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        416: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        424: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        432: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        440: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        448: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        456: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        464: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        472: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        480: _cfg8((66, 26, 1, 0, 0, 1, 35, 0, 11)),
+        496: _cfg8((66, 27, 1, 0, 0, 2, 35, 0, 6)),
         552: _cfg(321, 3, 4, 35),
         560: _cfg(321, 3, 4, 35),
         568: _cfg(17, 3, 4, 35),
@@ -235,7 +269,80 @@ PIN_TABLE: Mapping[Tuple[int, int], Mapping[int, Tuple[Tuple[str, int], ...]]] =
         567: _cfg(421, 3, 5, 35),
         574: _cfg(421, 3, 5, 35),
     },
+    # TP8 pins (bitwise ws 0)
+    (8192, 7168): {
+        264: _cfg8((66, 30, 1, 0, 0, 2, 35, 0, 6)),
+        272: _cfg8((66, 30, 1, 0, 0, 2, 35, 0, 6)),
+        280: _cfg8((66, 30, 1, 0, 0, 2, 35, 0, 6)),
+        288: _cfg8((66, 30, 1, 0, 0, 2, 35, 0, 6)),
+        328: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 7)),
+        336: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 6)),
+        344: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 6)),
+        352: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 7)),
+        360: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 6)),
+        368: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 6)),
+        376: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 6)),
+        384: _cfg8((66, 21, 1, 0, 0, 0, 35, 0, 6)),
+        488: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+        496: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+        504: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+        512: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+    },
+    # TP8 pins (bitwise ws 0)
+    (3584, 8192): {
+        360: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+        368: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+        376: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+        384: _cfg8((66, 30, 1, 0, 0, 0, 35, 0, 5)),
+        488: _cfg8((66, 255, 1, 0, 0, 2, 35, 0, 5)),
+        496: _cfg8((66, 255, 1, 0, 0, 2, 35, 0, 5)),
+        504: _cfg8((66, 255, 1, 0, 0, 2, 35, 0, 5)),
+        512: _cfg8((66, 255, 1, 0, 0, 2, 35, 0, 5)),
+    },
+    # TP8 pins (bitwise ws 0)
+    HEAD_TP8: {
+        231: _cfg8((66, 23, 1, 0, 0, 1, 35, 0, 3)),
+        238: _cfg8((66, 23, 1, 0, 0, 1, 35, 0, 3)),
+        245: _cfg8((66, 23, 1, 0, 0, 1, 35, 0, 3)),
+        252: _cfg8((66, 23, 1, 0, 0, 1, 35, 0, 3)),
+        322: _cfg8((66, 428, 1, 0, 0, 1, 35, 0, 3)),
+        329: _cfg8((66, 428, 1, 0, 0, 1, 35, 0, 3)),
+        336: _cfg8((66, 428, 1, 0, 0, 1, 35, 0, 3)),
+        343: _cfg8((66, 428, 1, 0, 0, 1, 35, 0, 3)),
+        350: _cfg8((66, 428, 1, 0, 0, 1, 35, 0, 3)),
+        385: _cfg8((66, 435, 1, 0, 0, 1, 35, 0, 3)),
+        392: _cfg8((66, 435, 1, 0, 0, 1, 35, 0, 3)),
+        399: _cfg8((66, 435, 1, 0, 0, 1, 35, 0, 3)),
+        406: _cfg8((66, 435, 1, 0, 0, 1, 35, 0, 3)),
+        413: _cfg8((66, 435, 1, 0, 0, 1, 35, 0, 3)),
+        420: _cfg8((66, 552, 1, 0, 0, 1, 35, 0, 3)),
+        427: _cfg8((66, 552, 1, 0, 0, 1, 35, 0, 3)),
+        434: _cfg8((66, 513, 1, 0, 0, 0, 35, 0, 3)),
+        441: _cfg8((66, 513, 1, 0, 0, 0, 35, 0, 3)),
+    },
 }
+
+
+#: The TP8 drafter qkv shard ``[1280, 8192]`` on a split-K-1 configuration at 384..512 rows
+#: (b48..64), where F.linear's pick is split-K + a splitKreduce launch. NOT bitwise to F.linear (one fp32 accumulation
+#: and one rounding instead of split partials + reduce): accumulation order only, error vs fp64 <= F.linear's.
+#: Off unless ``MUSESPARK_OPEN_DRAFTER_QKV_PIN=1``; ``MUSESPARK_OPEN_DRAFTER_QKV_PIN__ROWS=lo-hi`` (default 384-512)
+#: picks the row counts, independently of the lever's ROWS (the qkv entries ride the installed pins). Filled from the census.
+QKV_TP8: Tuple[int, int] = (8192, 1280)
+QKV_TP8_TABLE: Mapping[int, Tuple[Tuple[str, int], ...]] = {
+    r: _cfg8((66, 15, 1, 0, 0, 2, 35, 0, 7)) for r in range(384, 513, 8)
+}
+
+
+def _qkv_knob_rows() -> FrozenSet[int]:
+    import os
+
+    if os.environ.get("MUSESPARK_OPEN_DRAFTER_QKV_PIN", "0") not in ("1", "on"):
+        return frozenset()
+    lo, hi = (
+        int(v) for v in os.environ.get("MUSESPARK_OPEN_DRAFTER_QKV_PIN__ROWS", "384-512").split("-")
+    )
+    return frozenset(r for r in QKV_TP8_TABLE if lo <= r <= hi)
 
 
 def pinned_rows(ranges: Iterable[Tuple[int, int]]) -> FrozenSet[int]:
@@ -501,6 +608,13 @@ class DrafterGemmPins:
         self.requested = frozenset(rows)
         self.table = PIN_TABLE if table is None else table
         restricted = table_for(self.requested, self.table)
+        qkv_rows = _qkv_knob_rows() if table is None else frozenset()
+        if qkv_rows:
+            restricted[QKV_TP8] = {r: QKV_TP8_TABLE[r] for r in sorted(qkv_rows)}
+            logger.info(
+                f"[musespark_open] drafter_gemm_pin: MUSESPARK_OPEN_DRAFTER_QKV_PIN qkv [1280, 8192] pins at "
+                f"{min(qkv_rows)}..{max(qkv_rows)} rows ({len(qkv_rows)} row counts; Q2 split-K 1)"
+            )
         if not restricted:
             raise ValueError(
                 "[musespark_open] drafter_gemm_pin: no pinned configuration at the chosen rows"
@@ -607,7 +721,7 @@ def head_reason(draft_model: nn.Module) -> Optional[str]:
     if lm_head.bias is not None or getattr(lm_head, "lora", None) is not None:
         return "the LM head has a bias or LoRA"
     weight = lm_head.weight
-    if weight.dtype != torch.bfloat16 or tuple(weight.shape) != (HEAD[1], HEAD[0]):
+    if weight.dtype != torch.bfloat16 or tuple(weight.shape) not in {(h[1], h[0]) for h in HEADS}:
         return f"the LM head shard is {weight.dtype} {tuple(weight.shape)}"
     return None
 
@@ -651,7 +765,8 @@ def install(
     for _, holder in holders:
         holder._drafter_gemm_pins = pins
     head = None
-    if HEAD in pins.shapes:
+    head_pinned = any(h in pins.shapes for h in HEADS)
+    if head_pinned:
         head = head_reason(draft_model)
         processor = getattr(draft_model, "logits_processor", None)
         if head is None:
@@ -666,7 +781,7 @@ def install(
         f"[musespark_open] drafter_gemm_pin: {len(holders)} drafter GEMM sites, "
         f"{sum(len(s.rows) for s in pins.shapes.values())} (shape, row count) pins over "
         f"{len(pins.shapes)} shapes at {covered[0]}..{covered[-1]} rows on cuBLASLt {pins.version}; "
-        f"draft head {'pinned' if head is None and HEAD in pins.shapes else f'not pinned ({head})'}; "
+        f"draft head {'pinned' if head is None and head_pinned else f'not pinned ({head})'}; "
         "other calls keep their path"
     )
     return pins

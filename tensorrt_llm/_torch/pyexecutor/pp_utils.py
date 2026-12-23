@@ -24,6 +24,10 @@ class PPCommTag(IntEnum):
     # Follower -> first rank reuse reports of TLLM_PP_STAGE_AGREE=1
     # (pp_stage_agree.py).
     STAGE_REUSE_REPORT = 20004
+    # Follower -> next follower: the requests poisoned in an iteration of
+    # optimistic admission with TLLM_PP_EARLY_KV_SEND=1
+    # (pp_stage_agree.py).
+    STAGE_OPT_POISON = 20005
     # Reserved and never sent, so the MPI progress pump's MPI_Iprobe always
     # misses. Kept well apart from the tags above, which share its
     # communicator.

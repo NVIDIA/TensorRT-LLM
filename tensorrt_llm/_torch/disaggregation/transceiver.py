@@ -1618,7 +1618,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def check_context_transfer_status(
         self, at_least_request_num: Optional[int], mark_complete: bool = False
     ) -> CtxTransferStatus:
-        if getattr(self, "_prefix_pull", None) is not None:
+        if getattr(self, "_prefix_pull", None) is not None and not self._prefix_pull.lagged:
             self._tick_prefix_pull()
         if self._pp_lagged_consensus:
             return self._check_context_transfer_status_lagged(at_least_request_num, mark_complete)
@@ -1730,9 +1730,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             missing.append("enable_pipelined_transfer off")
         if getattr(self, "_fp4_mla_bridge_enabled", False):
             missing.append("the FP4 MLA ownership bridge off")
-        if getattr(self, "_prefix_pull", None) is not None:
-            # The prefix pull agrees through a per-call collective the lagged mode avoids.
-            missing.append(f"{prefix_pull.PREFIX_PULL_ENV} off")
+        # The prefix pull (TLLM_KV_PREFIX_PULL=1) is covered: enable_pp_lagged_consensus moves its
+        # agreement from the per-tick allgather onto the lagged report / decision channel.
         return missing
 
     def enable_pp_lagged_consensus(self) -> None:
@@ -1750,6 +1749,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"{PP_DISAGG_LAGGED_CONSENSUS_ENV}=1 requires " + ", ".join(missing) + "."
             )
         self._pp_lagged_consensus = True
+        if getattr(self, "_prefix_pull", None) is not None:
+            self._prefix_pull.set_lagged(True)
         self._pp_lagged_released: List[tuple[int, Optional[LlmRequest]]] = []
         self._pp_lagged_failed: List[int] = []
 

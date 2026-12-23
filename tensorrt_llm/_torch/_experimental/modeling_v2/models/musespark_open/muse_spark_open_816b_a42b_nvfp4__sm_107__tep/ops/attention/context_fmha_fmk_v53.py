@@ -42,6 +42,7 @@ from __future__ import annotations
 import functools
 import heapq
 import math
+import os
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -63,6 +64,23 @@ ITEM_OVERHEAD = 8.0
 PIECE_OVERHEAD = 13.0
 #: Calls whose ideal per-CTA cost is below this (in key tiles) also try multifit packing.
 MULTIFIT_MAX_IDEAL = 1000.0
+#: fp16-pair exponent (the TEP library's knob of the
+#: same name). ``MUSESPARK_OPEN_FMK_EXP_F16X2=1`` (read once, at import; unset or ``0`` off = the
+#: served build, unchanged) makes every ``l_mma`` call that leaves ``exp_f16x2`` None run the
+#: kernel's ``exp_f16x2`` build: each exponent of P by ``ex2.approx.f16x2`` on the fp32 argument
+#: rounded to fp16, P rounded fp16 -> E4M3; the row sum stays the fp32 tensor-core sum of the E4M3
+#: P bytes (``l_mma`` = the TEP library's ``sum_mma``). Lossy (Q3); ~+15 % per call (MUFU-bound).
+EXP_F16X2_ENV = "MUSESPARK_OPEN_FMK_EXP_F16X2"
+_EXP_F16X2_RAW = os.environ.get(EXP_F16X2_ENV, "").strip()
+if _EXP_F16X2_RAW not in ("", "0", "1"):
+    raise ValueError(f"{EXP_F16X2_ENV} must be 0 or 1, got {_EXP_F16X2_RAW!r}")
+EXP_F16X2 = _EXP_F16X2_RAW == "1"
+if EXP_F16X2:
+    print(
+        "[musespark_open] fmk_context_fmha v53: fp16 exponent ON (MUSESPARK_OPEN_FMK_EXP_F16X2=1, "
+        "ex2.approx.f16x2 + l_mma row sum)",
+        flush=True,
+    )
 
 
 @dataclass
@@ -362,6 +380,7 @@ def _compiled_kernel(
     dual_mma: bool = False,
     window: int = 0,
     ex2_emu: int = 0,
+    exp_f16x2: bool = False,
 ):
     """The compiled kernel of one build on one device (every size is a runtime argument)."""
     import cuda.bindings.driver as cuda
@@ -390,6 +409,7 @@ def _compiled_kernel(
         trace=trace,
         window=window,
         ex2_emu=ex2_emu,
+        **({"exp_f16x2": True} if exp_f16x2 else {}),
     )
     gmem = cute.AddressSpace.gmem
     ptrs = [
@@ -555,6 +575,7 @@ def paged_context_fmha_fmk(
     l_mma: bool = False,
     dual_mma: bool = False,
     ex2_emu: int = 0,
+    exp_f16x2: Optional[bool] = None,
 ) -> torch.Tensor:
     """Causal (bottom-right) attention of the packed new rows ``q`` over their paged contexts
     (with ``plan.window`` > 0: sliding-window causal, the row at position p attends keys
@@ -576,6 +597,14 @@ def paged_context_fmha_fmk(
     heads, kv_heads = q.shape[1], kv_pool.shape[1]
     dev = q.device
     assert stats is None or trace is None
+    if exp_f16x2 is None:
+        exp_f16x2 = (
+            EXP_F16X2
+            and bool(l_mma)
+            and not ablate_mufu
+            and not ex2_emu
+            and not locals().get("exp_skip", False)
+        )
     compiled = _compiled_kernel(
         dev.index if dev.index is not None else torch.cuda.current_device(),
         heads,
@@ -596,6 +625,7 @@ def paged_context_fmha_fmk(
         bool(dual_mma),
         int(plan.window),
         int(ex2_emu),
+        **({"exp_f16x2": True} if exp_f16x2 else {}),
     )
     ws = workspace if workspace is not None else _WORKSPACE
     part_o, part_ml = ws.get(plan.num_slots, plan.num_inst, dev)

@@ -3013,6 +3013,12 @@ class OpenAIServer(_VideoRoutesMixin):
                     tokens_prompt = prompt
 
                 kv_l1_hint = self._kv_l1_hint(request)
+                # A signed prefix-source hint (cross-instance prefix pull) on a
+                # context-only completion, as on the chat path.
+                prefix_source = validate_prefix_source(
+                    getattr(self, "_internal_disagg_auth_key", None), request,
+                    getattr(self, "server_role", None),
+                    None if raw_request is None else raw_request.headers)
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,
                     sampling_params=sampling_params,
@@ -3021,8 +3027,9 @@ class OpenAIServer(_VideoRoutesMixin):
                     lora_request=request.lora_request,
                     disaggregated_params=disaggregated_params,
                     conversation_params=conversation_params,
-                    scheduling_params=None if kv_l1_hint is None else
-                    SchedulingParams(kv_l1_hint=kv_l1_hint),
+                    scheduling_params=None if kv_l1_hint is None
+                    and prefix_source is None else SchedulingParams(
+                        kv_l1_hint=kv_l1_hint, prefix_source=prefix_source),
                     trace_headers=trace_headers,
                     priority=request.priority if request.priority is not None
                     else DEFAULT_REQUEST_PRIORITY)

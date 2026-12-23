@@ -2169,6 +2169,10 @@ class GenSeatRouterConfig:
     growth_tokens: int = 1024
     check: bool = False
     log_every: int = 1000
+    # Router admission: hard aging bound. A request waiting in the router may be passed by at
+    # most this many later-arrived requests' placements; once it reaches the bound, no later request
+    # is placed (strict FIFO from it) until it is placed. 0 = off, stock behaviour.
+    max_bypass: int = 0
     # repr=False: the plain router's startup line lists only its own fields;
     # the best-fit values get their own line.
     place: str = field(default="", repr=False)
@@ -2192,6 +2196,8 @@ class GenSeatRouterConfig:
             repr(self.cost_b_ms_per_mtok),
             self.growth_tokens,
         )
+        if self.max_bypass:
+            fields_ = fields_ + (("max_bypass", self.max_bypass),)
         if not self.bestfit:
             return fields_
         return fields_ + (
@@ -2250,6 +2256,7 @@ def parse_gen_seat_router_config(env=None) -> Optional[GenSeatRouterConfig]:
             f"{GEN_ROUTER_PLACE_ENV} must be unset or {GEN_ROUTER_PLACE_BESTFIT!r}, got {place!r}"
         )
     check_retired_env(_GEN_ROUTER_BF_RETIRED_ENVS, env, context=GEN_ROUTER_LOG_PREFIX)
+    max_bypass = defaults.max_bypass
     return GenSeatRouterConfig(
         window=_env_int(env, GEN_ROUTER_WINDOW_ENV, defaults.window, 1),
         starve_rounds=_env_int(env, GEN_ROUTER_STARVE_ROUNDS_ENV, defaults.starve_rounds, 1),
@@ -2258,6 +2265,7 @@ def parse_gen_seat_router_config(env=None) -> Optional[GenSeatRouterConfig]:
         growth_tokens=_env_int(env, GEN_ROUTER_GROWTH_TOKENS_ENV, defaults.growth_tokens, 0),
         check=_env_int(env, GEN_ROUTER_CHECK_ENV, 0, 0) > 0,
         log_every=_env_int(env, GEN_ROUTER_LOG_EVERY_ENV, defaults.log_every, 0),
+        max_bypass=max_bypass,
         place=place,
     )
 
@@ -2798,6 +2806,8 @@ class GenSeatADPRouter(ADPRouter):
         self._round = 0
         # request id -> rounds it was passed by a later request while not placed.
         self._bypassed: Dict[int, int] = {}
+        # Router admission: request id -> placements of later-arrived requests while it waited.
+        self._placement_bypass: Dict[int, int] = {}
         self._last_seen: Dict[int, int] = {}
         # (request id, reserved rank) of the starvation guard, or None.
         self._guard: Optional[Tuple[int, int]] = None
@@ -3039,12 +3049,31 @@ class GenSeatADPRouter(ADPRouter):
                 and self._gate.decide(used[r], need, total[r]).admit
             ]
 
+        # Router admission aging bound: examined, unplaced indices older than the current one.
+        max_bypass = cfg.max_bypass
+        pending_older: List[int] = []
+        pb = self._placement_bypass
+
+        def aged_block() -> bool:
+            """True when an older waiting request has been passed max_bypass times."""
+            return bool(max_bypass) and any(
+                pb.get(new_requests[j].id, 0) >= max_bypass for j in pending_older
+            )
+
         def place(idx: int, r: int) -> None:
             assignments[r].append(new_requests[idx])
             count[r] += 1
             kv[r] += prompt_lens[idx]
             used[r] = [u + n for u, n in zip(used[r], needs[idx])]
             placed[idx] = True
+            if max_bypass:
+                for j in pending_older:
+                    if j < idx and not placed[j]:
+                        jid = new_requests[j].id
+                        pb[jid] = pb.get(jid, 0) + 1
+                        self.stats.max_placement_bypass = max(
+                            self.stats.max_placement_bypass, pb[jid]
+                        )
 
         def place_closest_to_fit(idx: int, ranks: List[int]) -> None:
             need = needs[idx]
@@ -3055,9 +3084,18 @@ class GenSeatADPRouter(ADPRouter):
         # Best fit: request index -> (eligible ranks, cap, forbidden rank), assigned jointly
         # after the window is examined.
         joint: Optional[Dict[int, tuple]] = {} if bestfit is not None else None
+        hol_hit = False
         for idx in range(examined):
             item = new_requests[idx]
             self._last_seen[item.id] = rnd
+            if max_bypass:
+                # Every examined index is "older" for the ones after it until it is placed.
+                if aged_block():
+                    # An older request reached the bound: nothing behind it is placed.
+                    hol_hit = True
+                    pending_older.append(idx)
+                    continue
+                pending_older.append(idx)
             need = needs[idx]
             cap = max_num_active_requests if self._is_generation_only(item) else regular_cap
             sp = getattr(item.request, "py_scheduling_params", None)
@@ -3124,6 +3162,7 @@ class GenSeatADPRouter(ADPRouter):
             req_id = new_requests[idx].id
             if placed[idx]:
                 self._bypassed.pop(req_id, None)
+                self._placement_bypass.pop(req_id, None)
                 self._last_seen.pop(req_id, None)
                 if guard is not None and guard[0] == req_id:
                     guard = None
@@ -3149,6 +3188,9 @@ class GenSeatADPRouter(ADPRouter):
             for req_id in stale:
                 self._last_seen.pop(req_id, None)
                 self._bypassed.pop(req_id, None)
+                self._placement_bypass.pop(req_id, None)
+        if hol_hit:
+            self.stats.aged_hol_rounds += 1
 
         if cfg.check:
             self._last_hash = self._decision_hash(rnd, assignments, deferred)
@@ -3360,6 +3402,9 @@ class GenSeatRouterStats:
         self.max_bypass = 0
         self.guard_activations = 0
         self.unfit_placed = 0
+        # Router admission: the aging bound's counters (cumulative).
+        self.max_placement_bypass = 0
+        self.aged_hol_rounds = 0
         self.reset()
 
     def reset(self) -> None:
@@ -3419,6 +3464,8 @@ class GenSeatRouterStats:
             f"promised_pages_mean={self.promised_sum / rounds:.1f} "
             f"max_bypass={self.max_bypass} guard_activations={self.guard_activations} "
             f"unfit_placed={self.unfit_placed} "
+            f"max_placement_bypass={self.max_placement_bypass} "
+            f"aged_hol_rounds={self.aged_hol_rounds} "
             f"host_loop_ms_mean_per_rank={host_ms} gather_wait_ms_mean_per_rank={wait_ms} "
             f"n_decoding={[t.num_decoding for t in tails]} "
             f"n_in_transfer={[t.num_in_transfer for t in tails]}"

@@ -556,7 +556,12 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep(MuseSparkOpenOmniForCondition
             _install_logits_bf16(self.llm, mapping, plan)
 
     def load_weights(self, weights, weight_mapper=None):
-        """The built-in load (the rank's slot window of every MoE layer)."""
+        """The FlashInfer artifact prewarm (``cubin_prewarm.prewarm``, collective over the
+        attention-DP ranks; with the trtllm-gen FMHA package, which the decode FMHA paths
+        load), then the built-in load (the rank's slot window of every MoE layer)."""
+        from .. import cubin_prewarm as _cubin_prewarm
+
+        _cubin_prewarm.prewarm(self.model_config.mapping, attention_fmha=True)
         return _weights.load(self, weights, weight_mapper)
 
     def load_draft_weights(self, *args, **kwargs):

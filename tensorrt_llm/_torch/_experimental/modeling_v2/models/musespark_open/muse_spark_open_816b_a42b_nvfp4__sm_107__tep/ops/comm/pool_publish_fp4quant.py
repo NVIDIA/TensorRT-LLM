@@ -69,6 +69,14 @@ _AVAILABLE = HAS_CUTE_DSL and _gather._AVAILABLE
 #: its GEMM at bs2 / 4; the pool branch is the step's floor at every bs once the router path is split.
 _NORM_PREFETCH = False
 
+#: (default off; bitwise: launch timing only) ``MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER=1`` makes the
+#: (non-PDL-launched) kernel execute ``griddepcontrol.launch_dependents`` at entry, so its programmatic dependent (the
+#: experts' pex, whose capture edge from this node is programmatic) may become resident and run its own-workspace
+#: prologue while the row is still being polled. The dependent reads this kernel's outputs only after its
+#: ``griddepcontrol.wait``, which returns once every programmatic predecessor (this kernel included) has completed and
+#: flushed. Same operations on the same values here: payload and scales are the same bits.
+_ENTRY_TRIGGER = __import__("os").environ.get("MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER", "0") == "1"
+
 
 def configure(*, norm_prefetch: bool = False) -> None:
     """``lever_settings.apply`` sets it from the plan (``NORM_PREFETCH``); the default is the served kernel."""
@@ -90,6 +98,21 @@ def _log_prefetch(name: str) -> None:
         _logger.info(
             f"[musespark_open] {name}: norm gain + global scale prefetched before the poll "
             "(TEP8_POOL_PROGRAMMATIC_FORK__NORM_PREFETCH)"
+        )
+    except Exception:  # noqa: BLE001 - logging only
+        pass
+
+
+def _log_trigger() -> None:
+    """The entry-trigger engagement line, once per process."""
+    if "trigger" in _PREFETCH_LOGGED:
+        return
+    _PREFETCH_LOGGED.add("trigger")
+    try:
+        from tensorrt_llm.logger import logger as _logger
+
+        _logger.info(
+            "[musespark_open] TOPSTEP_POOL_TRIGGER pool_publish_rmsnorm_fp4quant: launch_dependents at entry"
         )
     except Exception:  # noqa: BLE001 - logging only
         pass
@@ -118,6 +141,8 @@ if _AVAILABLE:
             guard_ns: int,
             guard_break: bool,
             prefetch: bool = False,
+            entry_trigger: bool = False,
+            chain: int = 0,
         ):
             major, minor = torch.cuda.get_device_capability()
             super().__init__(
@@ -153,6 +178,16 @@ if _AVAILABLE:
             self.guard_break = bool(guard_break)
             #: NORM_PREFETCH: the gain blocks and the global scale loaded before the poll (``configure``).
             self.prefetch = bool(prefetch)
+            #: MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER: launch_dependents at entry (non-PDL launches only).
+            self.entry_trigger = bool(entry_trigger)
+            #: (``chain``) placement of the PDL wait and trigger under ``enable_pdl``. 0: the wait at entry, the
+            #: trigger at the end. 1: this kernel reads nothing its stream predecessor writes (its rows arrive as
+            #: sentinel payloads), so it triggers its dependent once its own poll is done (every producer whose rows it
+            #: reads has stored them, hence is resident: a persistent dependent cannot starve one) and waits for its
+            #: predecessor just before its CTAs exit (the predecessor stays a prerequisite of the dependent's wait).
+            self.chain = int(chain)
+            if self.chain not in (0, 1):
+                raise ValueError(f"chain {chain}")
             #: 16-element scale blocks per thread (4 at H=4096, 64 threads per row).
             self.sf_per_thread = self.num_sf_blocks_per_row // self.threads_per_row
             if (
@@ -235,6 +270,10 @@ if _AVAILABLE:
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
 
+            if cutlass.const_expr(self.entry_trigger):
+                if not enable_pdl:
+                    cute.arch.griddepcontrol_launch_dependents()
+
             # NORM_PREFETCH (tep8_pool_programmatic_fork__NORM_PREFETCH): the norm gain (1 + w) and the global scale
             # are parameters (immutable), so this thread's gain blocks and the scale are loaded here, before the
             # dependency wait and the poll, instead of after the row's last vector arrived.
@@ -262,7 +301,8 @@ if _AVAILABLE:
                 gs_pre = mGlobalScale[0]
 
             if enable_pdl:
-                cute.arch.griddepcontrol_wait()
+                if cutlass.const_expr(self.chain == 0):
+                    cute.arch.griddepcontrol_wait()
 
             H = self.H
             block_size = self.block_size
@@ -358,6 +398,10 @@ if _AVAILABLE:
                         received[4 * v + 2],
                         received[4 * v + 3],
                     )
+
+            if enable_pdl:
+                if cutlass.const_expr(self.chain == 1):
+                    cute.arch.griddepcontrol_launch_dependents()
 
             # ==============================================================
             # Phase 2: sum of squares (flashinfer's, unchanged). Each thread
@@ -473,7 +517,10 @@ if _AVAILABLE:
                             _fp4.st_global_u64(out_ptr, packed64)
 
             if enable_pdl:
-                cute.arch.griddepcontrol_launch_dependents()
+                if cutlass.const_expr(self.chain == 0):
+                    cute.arch.griddepcontrol_launch_dependents()
+                else:
+                    cute.arch.griddepcontrol_wait()
 
     @functools.lru_cache(maxsize=16)
     def _compile(
@@ -484,10 +531,16 @@ if _AVAILABLE:
         guard_ns: int,
         guard_break: bool,
         prefetch: bool = False,
+        entry_trigger: bool = False,
+        chain: int = 0,
     ):
-        kernel = _PoolPublishRmsnormFp4QuantKernel(world, capacity, guard_ns, guard_break, prefetch)
+        kernel = _PoolPublishRmsnormFp4QuantKernel(
+            world, capacity, guard_ns, guard_break, prefetch, entry_trigger, chain
+        )
         if prefetch:
             _log_prefetch("pool_publish_rmsnorm_fp4quant")
+        if entry_trigger:
+            _log_trigger()
         rows = cute.sym_int()
         fake = cute.runtime.make_fake_compact_tensor
         with torch.cuda.device(device_index):
@@ -553,7 +606,12 @@ class PoolPublishRmsnormFp4Quant(OpWrapper):
         enable_pdl: bool = False,
         guard_ns: int = GUARD_NS,
         guard_break: bool = False,
+        chain: int = 0,
+        entry_trigger: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``chain`` (with ``enable_pdl``): the kernel's ``chain`` wait / trigger placement (0 = served).
+        ``entry_trigger`` (non-PDL launches; ``MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL``): ``launch_dependents`` at
+        entry, as ``MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER`` does for every call. Launch only: bitwise."""
         device = gain.device
         # The kernel's tile layout is derived from this tensor; it is never written.
         layout = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=device)
@@ -567,6 +625,8 @@ class PoolPublishRmsnormFp4Quant(OpWrapper):
             int(guard_ns),
             bool(guard_break),
             _NORM_PREFETCH,
+            (_ENTRY_TRIGGER or bool(entry_trigger)) and not enable_pdl,
+            int(chain) if enable_pdl else 0,
         )(
             layout,
             gain,

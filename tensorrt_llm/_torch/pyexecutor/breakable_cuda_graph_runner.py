@@ -39,6 +39,7 @@ class BreakableCUDAGraphRunner:
         self._memory_pool = None
         self._capture_stream = torch.cuda.Stream()
         self._shared_output: Optional[torch.Tensor] = None
+        self._shared_output_owner: Optional[torch.Tensor] = None
         self._state = BreakableCUDAGraphRunnerState.IDLE
         self._active_graph: Optional[BreakableCUDAGraph] = None
         self._active_num_tokens: Optional[int] = None
@@ -132,6 +133,7 @@ class BreakableCUDAGraphRunner:
             if created_memory_pool and not self._graphs:
                 self._memory_pool = None
                 self._shared_output = None
+                self._shared_output_owner = None
             raise
         finally:
             self._active_graph = None
@@ -158,6 +160,10 @@ class BreakableCUDAGraphRunner:
             raise RuntimeError("BCG output registered outside capture")
         num_tokens = self._active_num_tokens
         if self._shared_output is None:
+            # Own the largest bucket's output: the smaller buckets copy into it, so the graph pool must never
+            # hand its block to a later capture (a weak ref alone lets it, and the buckets whose output or
+            # intermediates land on it then replay corrupted rows).
+            self._shared_output_owner = output
             self._shared_output = make_weak_ref(output)
             return self._shared_output
         if num_tokens > self._shared_output.shape[0]:
@@ -235,4 +241,5 @@ class BreakableCUDAGraphRunner:
         self._graphs.clear()
         self._outputs.clear()
         self._shared_output = None
+        self._shared_output_owner = None
         self._memory_pool = None

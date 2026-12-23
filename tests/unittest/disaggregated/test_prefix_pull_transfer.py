@@ -24,6 +24,9 @@ compare every imported page, per layer, owner against reader.
 
 import gc
 import hashlib
+import pickle
+import queue
+import threading
 import time
 from types import SimpleNamespace
 from typing import Dict, List, Optional
@@ -124,15 +127,21 @@ def test_export_extent_is_the_block_aligned_prefix(monkeypatch):
         tc._px_publish_export(req, session=None, num_tokens=32)
 
 
-def test_lagged_pp_consensus_refuses_prefix_pull():
+def test_lagged_pp_consensus_moves_prefix_pull_onto_its_channel():
+    # The lagged PP agreement no longer refuses the prefix pull: it switches the service to the
+    # lagged report / decision channel, and the per-tick allgather (the status-poll tick) is skipped.
     from tensorrt_llm._torch.disaggregation import transceiver as tx_mod
 
     tc = object.__new__(tx_mod.KvCacheTransceiverV2)
     tc._mapping = SimpleNamespace(pp_size=4, tp_size=1, cp_size=1, enable_attention_dp=False)
     tc._enable_pipelined_transfer = False
-    tc._prefix_pull = object()
-    with pytest.raises(ValueError, match=px.PREFIX_PULL_ENV):
-        tc.enable_pp_lagged_consensus()
+    service = px.PrefixPullService(SimpleNamespace(), px.PrefixPullConfig(enabled=True))
+    tc._prefix_pull = service
+    assert tc.pp_lagged_consensus_refusal() == []
+    tc.enable_pp_lagged_consensus()
+    assert service.lagged
+    with pytest.raises(RuntimeError):
+        service.tick()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -266,10 +275,58 @@ def _queue_item(rid: int, tokens: List[int], owner_endpoint: str, num_tokens: in
     )
 
 
+class _World:
+    """Point-to-point objects between the PP stage threads of one instance (lagged agreement)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._queues = {}
+
+    def _queue(self, src, dst, tag):
+        with self._lock:
+            return self._queues.setdefault((src, dst, int(tag)), queue.Queue())
+
+    def isend(self, obj, src, dst, tag):
+        consumed = threading.Event()
+        self._queue(src, dst, tag).put((pickle.dumps(obj), consumed))
+        return SimpleNamespace(wait=lambda: consumed.wait(30.0) or _raise_timeout())
+
+    def recv(self, src, dst, tag):
+        payload, consumed = self._queue(src, dst, tag).get(timeout=30.0)
+        consumed.set()
+        return pickle.loads(payload)
+
+
+def _raise_timeout():
+    raise TimeoutError("lagged agreement isend never matched")
+
+
+class _P2PDist:
+    def __init__(self, world, rank, pp_size):
+        self._world = world
+        self.rank = rank
+        self.pp_rank = rank
+        self.pp_size = pp_size
+        self.tp_size = 1
+        self.cp_size = 1
+
+    def isend_object(self, obj, dest, tag):
+        return self._world.isend(obj, self.rank, dest, tag)
+
+    def recv_object(self, src, tag):
+        return self._world.recv(src, self.rank, tag)
+
+
+def _no_collective(*args, **kwargs):
+    raise AssertionError(
+        "the prefix pull entered its per-tick collective under the lagged agreement"
+    )
+
+
 class _Pair:
     """An owner and a reader TP2 context instance with prefix pull on."""
 
-    def __init__(self, harness, window: List[int], tp: int = 2, pp: int = 1):
+    def __init__(self, harness, window: List[int], tp: int = 2, pp: int = 1, lag: int = 0):
         import torch
 
         from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
@@ -298,6 +355,28 @@ class _Pair:
             )
             for tc in self.reader_tcs
         ]
+        # lag > 0: TLLM_PP_DISAGG_LAGGED_CONSENSUS=1 as the PP executor runs it. Every stage steps a
+        # real PPDisaggLaggedConsensus (follower reports reach the first stage ``lag`` iterations
+        # late) and the pull agrees over that channel; its per-tick allgather must never run.
+        self.consensus = {}
+        if lag:
+            from tensorrt_llm._torch.disaggregation.orchestration.pp_lagged_consensus import (
+                PPDisaggLaggedConsensus,
+            )
+
+            assert pp > 1 and tp == 1
+            for tcs in (self.owner_tcs, self.reader_tcs):
+                world = _World()
+                for stage, tc in enumerate(tcs):
+                    assert tc.pp_lagged_consensus_refusal() == []
+                    tc.enable_pp_lagged_consensus()
+                    assert tc._prefix_pull.lagged
+                    tc._prefix_pull.backend.allgather = _no_collective
+                    agreement = PPDisaggLaggedConsensus(
+                        _P2PDist(world, stage, pp), tc, lag, lambda: None
+                    )
+                    agreement.prefix_pull = tc._prefix_pull
+                    self.consensus[id(tc)] = agreement
 
     def endpoint(self) -> str:
         return self.h.get_ctx_info_endpoint(self.owner_tcs[0])
@@ -308,7 +387,11 @@ class _Pair:
             # has it bound (the cache manager's resume uses the driver API).
             torch.cuda.set_device(tc._device_id)
             CUASSERT(native_transfer.cudart.cudaSetDevice(tc._device_id))
-            return tc.check_context_transfer_status(0)
+            status = tc.check_context_transfer_status(0)
+            agreement = self.consensus.get(id(tc))
+            if agreement is not None:
+                agreement.step()
+            return status
 
         import torch
 
@@ -356,6 +439,10 @@ class _Pair:
         raise AssertionError(f"prefix pull state did not settle: {self.describe()}")
 
     def close(self):
+        if self.consensus:
+            self.h.run_concurrent(
+                self.owner_tcs + self.reader_tcs, lambda tc: self.consensus[id(tc)].drain()
+            )
         for tc in self.owner_tcs + self.reader_tcs:
             tc.shutdown()
         for mgr in self.owner_mgrs + self.reader_mgrs:
@@ -368,20 +455,31 @@ def pull_env(monkeypatch):
     monkeypatch.setenv(px.PREFIX_PULL_ENV, "1")
     monkeypatch.setenv(px.PREFIX_PULL_TIMEOUT_ENV, "10000")
     monkeypatch.setenv(px.PREFIX_PULL_PIN_TTL_ENV, "10000")
+    # These tests drive the pull itself: the first hint naming an owner would otherwise be the
+    # unparked warm-up (covered by the CPU tests).
+    monkeypatch.setenv(px.PREFIX_PULL_WARM_ENV, "0")
     yield
     px.install_service(None)
 
 
-@pytest.mark.parametrize("layout", [(2, 1), (1, 2)], ids=["tp2", "pp2"])
+LAYOUTS = [(2, 1, 0), (1, 2, 0), (1, 2, 1), (1, 2, 3)]
+LAYOUT_IDS = ["tp2", "pp2", "pp2-lagged1", "pp2-lagged3"]
+
+
+@pytest.mark.parametrize("layout", LAYOUTS, ids=LAYOUT_IDS)
 @pytest.mark.parametrize("window", [[MAX_SEQ_LEN], [MAX_SEQ_LEN, 64]], ids=["full", "vswa"])
 @pytest.mark.parametrize("mode", [px.MOVE, px.COPY])
 @pytest.mark.parametrize("prefix_len", [64, 256])
-def test_prefix_pull_end_to_end_pages_identical(pull_env, layout, window, mode, prefix_len):
+# extra: the reader's prompt runs this far past the owner's cached prefix (a new turn). With the
+# 64-token window, 100 puts the reader's whole window past the prefix end (the claim
+# must keep the window of the export end, not of the reader's prompt end).
+@pytest.mark.parametrize("extra", [24, 100])
+def test_prefix_pull_end_to_end_pages_identical(pull_env, layout, window, mode, prefix_len, extra):
     torch, harness = _gpu_harness()
     pair = _Pair(harness, window, *layout)
     try:
         rng = np.random.default_rng(prefix_len)
-        tokens = [int(t) for t in rng.integers(1, 30000, size=prefix_len + 24)]
+        tokens = [int(t) for t in rng.integers(1, 30000, size=prefix_len + extra)]
         for r, mgr in enumerate(pair.owner_mgrs):
             _seed_prefix(mgr, 100, tokens[:prefix_len])
         for q in pair.queues:
@@ -417,9 +515,10 @@ def test_prefix_pull_end_to_end_pages_identical(pull_env, layout, window, mode, 
         pair.close()
 
 
-def test_prefix_pull_cycles_leak_nothing(pull_env):
+@pytest.mark.parametrize("layout", [(2, 1, 0), (1, 2, 2)], ids=["tp2", "pp2-lagged2"])
+def test_prefix_pull_cycles_leak_nothing(pull_env, layout):
     torch, harness = _gpu_harness()
-    pair = _Pair(harness, [MAX_SEQ_LEN])
+    pair = _Pair(harness, [MAX_SEQ_LEN], *layout)
     try:
         free_slots = [m.index_mapper.num_free_slots() for m in pair.owner_mgrs + pair.reader_mgrs]
         rng = np.random.default_rng(7)
@@ -445,10 +544,11 @@ def test_prefix_pull_cycles_leak_nothing(pull_env):
         pair.close()
 
 
-def test_prefix_pull_unreachable_owner_times_out(pull_env, monkeypatch):
+@pytest.mark.parametrize("layout", [(2, 1, 0), (1, 2, 2)], ids=["tp2", "pp2-lagged2"])
+def test_prefix_pull_unreachable_owner_times_out(pull_env, monkeypatch, layout):
     monkeypatch.setenv(px.PREFIX_PULL_TIMEOUT_ENV, "300")
     torch, harness = _gpu_harness()
-    pair = _Pair(harness, [MAX_SEQ_LEN])
+    pair = _Pair(harness, [MAX_SEQ_LEN], *layout)
     try:
         tokens = list(range(1, 105))
         for mgr in pair.owner_mgrs:

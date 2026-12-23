@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """Die-alternating expert stacks for the die-local expert kernels (default off).
 
-A Rubin GPU is two dies (the driver's locality domains). Default allocations interleave them every 4 KiB, so a kernel
-streaming the expert weights reads about half of its bytes over the die-to-die link. With
-``MUSESPARK_OPEN_DIE_LOCAL_EXPERTS`` set, the ring buddy's per-layer expert stacks are allocated in one virtual range
-whose 2 MiB chunks alternate between the dies (chunk ``i`` on die ``i % 2``; the range starts on a 4 MiB boundary):
-the die of a byte is address bit 21. The byte layout, strides and every value are unchanged; only the physical home
-of each chunk changes. The die-local FC1 / FC2 cubins (loaded through ``TLLM_BMM_CUBIN_OVERRIDE_DIR``) then hand each
+A Rubin GPU exposes its two dies as CUDA driver locality domains. With ``MUSESPARK_OPEN_DIE_LOCAL_EXPERTS`` set,
+the ring buddy's per-layer expert stacks are allocated in one virtual range whose 2 MiB chunks alternate between
+the locality domains (chunk ``i`` in domain ``i % 2``). The byte layout, strides and every value are unchanged;
+only the physical placement of each chunk changes. The die-local FC1 / FC2 cubins (loaded through ``TLLM_BMM_CUBIN_OVERRIDE_DIR``) then hand each
 SM the 256 KiB weight tiles of its own die first. With the stock cubins the stacks read exactly as before.
 
 ``MUSESPARK_OPEN_DIE_LOCAL_EXPERTS``: ``fc1`` = the FC1 weights + block scales, ``fc12`` = also FC2's; unset = off.
@@ -437,12 +436,12 @@ DIE_LOCAL_CUBINS = {
     "fc1": (
         "Bmm_E2m1_E2m1E2m1_Fp32_Ab16_Bb16_Cb16_t128x8x512u2_s5_et128x8_m128x8x64_c1x1x1_rM_TN_transOut_"
         "schPd2x1x2x3_biasFp32M_bN_tma_tmaSf_rgTma_clmp_swiGlu_dynB_sm100f.cubin",
-        "5a5d259092de7c1ec4141fe3cfdb7fb4",
+        "ee955cca003acfe994db1da97bd9403b",
     ),
     "fc2": (
         "Bmm_Bfloat16_E2m1E2m1_Fp32_Ab16_Bb16_t128x8x512u2_s5_et128x8_m128x8x128_c1x1x1_rM_TN_transOut_"
         "schPd2x1x2x3_biasFp32M_bN_rgTma_clmp_dynB_sm107a.cubin",
-        "88a74064654628820bc0a0c3d1558031",
+        "c9e54e6d888fa6a06f52541efc25110b",
     ),
 }
 

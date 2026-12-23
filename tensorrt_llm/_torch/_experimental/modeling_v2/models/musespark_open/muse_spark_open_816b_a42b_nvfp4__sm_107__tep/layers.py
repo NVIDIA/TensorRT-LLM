@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """The layer-level installs of a composition and the fused post-attention hop's layer pieces."""
 
 from __future__ import annotations
@@ -373,6 +374,30 @@ class PostAttnHopCall:
 WIDE_BUILD_HEADROOM_BYTES = 64 * 2**20
 
 
+#: ``MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS`` (unset: 1024, every row count the wide op takes): decode steps of more rows
+#: than this run the built-in pair instead of ``post_attn_hop_wide`` -- the MNNVL o_proj all-reduce, then the built-in
+#: join -- exactly as a step the wide op does not take already does (``WideHopCall.takes``). A step the direct
+#: publication (``tep8_direct_hop``) takes is never declined (its peers poll the slots o_proj scattered into).
+#: Numerics: the all-reduce is the same (BF16 partials with -0 cleared, FP32
+#: sum in rank order from +0, one BF16 rounding); above 32 rows the built-in Triton join sums its two variance reductions
+#: in a different order than the wide op (order-only, ``post_attn_hop_wide`` module notes). 256..1024.
+_WIDE_HOP_MAX_ROWS_RAW = (
+    __import__("os").environ.get("MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS", "").strip()
+)
+if not _WIDE_HOP_MAX_ROWS_RAW:
+    WIDE_HOP_MAX_ROWS = _wide.WIDE_MAX_ROWS
+elif _WIDE_HOP_MAX_ROWS_RAW.isdigit() and 256 <= int(_WIDE_HOP_MAX_ROWS_RAW) <= _wide.WIDE_MAX_ROWS:
+    WIDE_HOP_MAX_ROWS = int(_WIDE_HOP_MAX_ROWS_RAW)
+else:
+    raise ValueError(
+        "MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS is unset (1024) or an integer in 256..1024, got "
+        + repr(_WIDE_HOP_MAX_ROWS_RAW)
+    )
+
+
+_WIDE_HOP_DECLINED: set = set()
+
+
 def _free_device_bytes() -> int:
     """The current device's free memory as the driver reports it."""
     return torch.cuda.mem_get_info()[0]
@@ -439,6 +464,16 @@ class WideHopCall:
         workspace (collective) when it does not exist yet and no capture is running.
         """
         if rows < self.min_rows or not _wide.wide_takes_rows(rows):
+            return False
+        if rows > WIDE_HOP_MAX_ROWS and not (
+            self.direct_publication is not None and self.direct_publication.takes(rows)
+        ):
+            if rows not in _WIDE_HOP_DECLINED:
+                _WIDE_HOP_DECLINED.add(rows)
+                logger.info(
+                    f"[musespark_open] multi_request_post_attention_hop: {rows}-row decode step above "
+                    f"MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS={WIDE_HOP_MAX_ROWS}: built-in MNNVL all-reduce + join"
+                )
             return False
         if _wide.capacity_for(rows) == _wide.MAX_ROWS:
             return True
@@ -946,6 +981,7 @@ def _build_wide_direct(
         # DIRECT_MAX_ROWS 256 -> a 256-row workspace.
         max_rows=_wide.DIRECT_MAX_ROWS if _wide.DIRECT128 else 64,
         wide_min_rows=_wide.SERVED_DIRECT_WIDE_MIN_ROWS,
+        wide_max_rows=_wide.SERVED_DIRECT_WIDE_MAX_ROWS,
         smem_pad=_wide.SERVED_DIRECT_PAD,
         pad_rows=_wide.DIRECT128_PAD_ROWS if _wide.DIRECT128 else (0, 1024),
         # tep8_direct_hop POLL_FIRST: the consumer polls before its dependency wait.
@@ -962,6 +998,7 @@ def _build_wide_direct(
             early_launch=True,
             max_rows=_wide.DIRECT512_MAX_ROWS,
             wide_min_rows=_wide.SERVED_DIRECT_WIDE_MIN_ROWS,
+            wide_max_rows=_wide.SERVED_DIRECT_WIDE_MAX_ROWS,
             smem_pad=_wide.SERVED_DIRECT_PAD,
             pad_rows=_wide.DIRECT128_PAD_ROWS,
             wait_first=not _wide.DIRECT_POLL_FIRST,

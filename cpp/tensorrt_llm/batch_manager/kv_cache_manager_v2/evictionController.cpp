@@ -22,6 +22,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include <cstddef>
+#include <cstdlib>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -33,9 +34,42 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 // LRUEvictionPolicy
 // ---------------------------------------------------------------------------
 
+namespace
+{
+// KV resume fast path (TLLM_KVRESUME_FAST=2): eviction-list nodes are recycled through a per-thread spare list
+// (std::list::splice keeps the node and its iterator), so schedule / exclude round trips do not allocate. Queue
+// contents and order are identical to push_front / push_back / erase.
+bool kvresFast2()
+{
+    static bool const on = []()
+    {
+        char const* e = std::getenv("TLLM_KVRESUME_FAST");
+        return e != nullptr && e[0] == '2';
+    }();
+    return on;
+}
+
+EvictionList& kvresSpareNodes()
+{
+    thread_local EvictionList spare;
+    return spare;
+}
+} // namespace
+
 NodeRef LRUEvictionPolicy::push(SharedPtr<Page> page, bool evictFirst)
 {
     TLLM_CHECK_DEBUG_WITH_INFO(!page->nodeRef.has_value(), "page must not already be scheduled for eviction");
+    if (kvresFast2())
+    {
+        auto& spare = kvresSpareNodes();
+        if (!spare.empty())
+        {
+            auto it = spare.begin();
+            *it = std::move(page);
+            mQueue.splice(evictFirst ? mQueue.begin() : mQueue.end(), spare, it);
+            return it;
+        }
+    }
     if (evictFirst)
     {
         mQueue.push_front(std::move(page));
@@ -63,6 +97,13 @@ SharedPtr<Page> LRUEvictionPolicy::remove(NodeRef node)
     auto page = *node;
     TLLM_CHECK_DEBUG_WITH_INFO(
         page->nodeRef.has_value() && page->nodeRef.value() == node, "node's page must reference this node");
+    if (kvresFast2() && kvresSpareNodes().size() < (size_t{1} << 16))
+    {
+        *node = SharedPtr<Page>();
+        auto& spare = kvresSpareNodes();
+        spare.splice(spare.end(), mQueue, node);
+        return page;
+    }
     mQueue.erase(node);
     return page;
 }

@@ -372,3 +372,64 @@ def test_runner_warmup_exception_restores_idle_state():
     with pytest.raises(ValueError, match="expected"):
         runner.warmup(fail)
     assert runner.state == BreakableCUDAGraphRunnerState.IDLE
+
+
+class _AllocatingBody(nn.Module):
+    """A body whose output is a fresh graph-pool allocation; records its address range."""
+
+    def __init__(self):
+        super().__init__()
+        self.ranges = []
+
+    def forward(self, value):
+        scratch = value * 3.0
+        out = scratch - 2.0 * value + 1.0
+        if torch.cuda.is_current_stream_capturing():
+            self.ranges.append((out.data_ptr(), out.data_ptr() + out.numel() * out.element_size()))
+        return out
+
+
+def test_runner_owns_largest_bucket_output_across_later_captures():
+    """Regression: the largest bucket's body output is the buffer every smaller bucket copies into.
+
+    Held only as a weak ref, its block went back to the graph pool after the first capture, and later
+    captures could place their own body output on its live rows; their replays then returned corrupted rows
+    (Muse Spark PP4 ctx: wrong first token for last chunks in the 4608..7680-row buckets). The runner must
+    keep the block allocated: no later capture's body output may overlap it, and every bucket replays exactly.
+    """
+    body = _AllocatingBody().cuda()
+    runner = BreakableCUDAGraphRunner(body)
+    inputs = {}
+
+    def engine_forward():
+        if runner.is_capturing:
+            return runner.capture_model_body(lambda: body(inputs["value"]))
+        return body(inputs["value"])
+
+    sizes = [64, 48, 40, 32, 16]
+    for n in sizes:
+        inputs[n] = torch.zeros((n, 4096), device="cuda")
+        inputs["value"] = inputs[n]
+        body.ranges.clear()
+        runner.capture(n, engine_forward)
+        if n == sizes[0]:
+            assert runner._shared_output_owner is not None
+            shared = runner._shared_output
+            shared_lo = shared.data_ptr()
+            row_bytes = shared.stride(0) * shared.element_size()
+        else:
+            live_hi = shared_lo + n * row_bytes
+            for lo, hi in body.ranges:
+                assert hi <= shared_lo or lo >= live_hi, (
+                    f"bucket {n}: body output [{lo:#x}, {hi:#x}) overlaps the shared output's live rows "
+                    f"[{shared_lo:#x}, {live_hi:#x})"
+                )
+
+    for n in sizes:
+        inputs[n].copy_(
+            torch.arange(n * 4096, device="cuda", dtype=torch.float32).reshape(n, 4096) + n
+        )
+        inputs["value"] = inputs[n]
+        result = runner.execute(n, engine_forward)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(result, inputs[n] + 1.0, rtol=0, atol=0)

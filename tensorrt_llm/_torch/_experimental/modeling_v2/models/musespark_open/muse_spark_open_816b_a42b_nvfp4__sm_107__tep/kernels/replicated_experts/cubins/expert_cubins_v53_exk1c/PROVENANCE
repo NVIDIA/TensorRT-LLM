@@ -1,0 +1,7 @@
+v53_exk1c: the v5.3 build of the exk1c expert FC1 / FC2 cubin family (tile-8 FC1, tile-16 FC1, tile-16 FC2, tile-8 FC2).
+The family: expert FC1 / FC2 cubins of the served TEP8 prerouted NVFP4 MoE cubin family, regenerated with trtllm-gen from the
+served configurations, with table reads through __ldcg, the B / SfB loaders reading their tables before the PDL wait, and
+griddepcontrol.wait at the top of the CLC work-id warp; bitwise vs the embedded cubins. (The repository's v4 build of the family,
+with the same description, is examples/musespark_open/vr_sm107/v4/expert_cubins_exk1c/; it is not part of the package.)
+All four files differ from those v4 copies. Selected with
+MUSESPARK_OPEN_EXPERT_CUBINS=v53_exk1c (musespark_open/expert_cubins.py); an explicit TLLM_BMM_CUBIN_OVERRIDE_DIR wins. MD5 lists the files.

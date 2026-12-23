@@ -111,6 +111,11 @@ draft_path_sample = DraftPathSample()
 #: ``draft_path_sample``'s threads per request (``MUSESPARK_OPEN_DRAFT_PATH_SAMPLE_BLOCK``; 0: the shipped block).
 DRAFT_PATH_SAMPLE_BLOCK = configured_path_sample_block()
 
+#: The fused multi-request tail (``head_tail.install``, ``MUSESPARK_OPEN_DRAFT_HEAD_TAIL``), or None (default).
+_HEAD_TAIL = None
+#: ``MUSESPARK_OPEN_DRAFT_HEAD_TAIL=shadow``: the served chain decides, the fused tail runs beside it and is compared.
+_HEAD_TAIL_SHADOW = False
+
 #: Attribute of the zero-copy block-logits stand-in that carries the draft tokens.
 TOKENS_ATTR = "_draft_head_tokens"
 
@@ -259,6 +264,35 @@ def selector_lattice(
     the lattice is the built-in one on the transformed logits. Keyword-only
     and required, so no call site drops it by accident.
     """
+    tail = _HEAD_TAIL
+    if tail is not None and tail.takes(local_logits, block_hidden_states, selector, allreduce):
+        if not _HEAD_TAIL_SHADOW:
+            return tail.lattice(
+                local_logits, block_hidden_states, anchor_tokens, selector, transform=transform
+            )
+        served = _served_lattice(
+            local_logits,
+            block_hidden_states,
+            anchor_tokens,
+            selector,
+            mapping,
+            allreduce,
+            transform,
+        )
+        fused = tail.lattice(
+            local_logits, block_hidden_states, anchor_tokens, selector, transform=transform
+        )
+        tail.shadow_compare(1, *zip(served, fused))
+        return served
+    return _served_lattice(
+        local_logits, block_hidden_states, anchor_tokens, selector, mapping, allreduce, transform
+    )
+
+
+def _served_lattice(
+    local_logits, block_hidden_states, anchor_tokens, selector, mapping, allreduce, transform
+):
+    """``selector_lattice`` on the served chain (shard top-k, key exchange, Triton merge, einsum)."""
     requests, positions, shard = local_logits.shape
     local = local_logits.reshape(requests * positions, shard)
     canon = canon_kwargs(transform)

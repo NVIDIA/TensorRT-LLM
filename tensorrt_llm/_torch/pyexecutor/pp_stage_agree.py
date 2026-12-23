@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402
 """Pipeline stages agree on the reused prefix of every context chunk (opt-in).
 
 Under pipeline parallelism the first rank schedules each micro-batch and the
@@ -104,6 +105,16 @@ every later stage, is silently wrong.
   arrival order. Only the order of new reservations changes; the protocol, the
   followers and the give-back under pressure (which keeps the first reservation
   of that order) do not.
+* **Age lead (opt-in, fairness).** With the shortest-uncached-first
+  order on, the scheduler's ``TRTLLM_SCHED_SPF_MAX_AGE_PASSES`` N > 0 (unset:
+  off) puts every first
+  chunk that has waited N or more iterations ahead of all others, oldest first,
+  without the aged-slot quota (that quota still bounds the ones aged by the
+  shorter SPF wait). The bound on outstanding reservations is unchanged, so
+  the lead only decides who takes the next free reservation. Length-blind:
+  only arrival iterations decide it. Order-only: what each request computes is
+  unchanged. ``age_lead_reserved`` / ``age_lead_jumped`` count the lead's
+  reservations and those it moved ahead of the SPF order.
 
 Unset, none of this runs and the PP loop is unchanged.
 """
@@ -164,6 +175,10 @@ DEFAULT_SPF_MAX_WAIT_ITERATIONS = 512
 # At most this many aged first chunks hold a reservation at a time. Unset:
 # a quarter of ``max_reserved``, at least 1.
 PP_STAGE_AGREE_SPF_AGED_SLOTS_ENV = "TLLM_PP_STAGE_AGREE_SPF_AGED_SLOTS"
+# Age lead: iterations after which a waiting first chunk leads every other one
+# in arrival order, outside the aged-slot quota:
+# ``TRTLLM_SCHED_SPF_MAX_AGE_PASSES`` (the scheduler's age lead), else 0 (off).
+SCHED_SPF_MAX_AGE_PASSES_ENV = "TRTLLM_SCHED_SPF_MAX_AGE_PASSES"
 
 # Default bound on the first chunks the first rank has proposed or confirmed but
 # not admitted yet. Each holds its matched prefix pages on every stage (never
@@ -354,6 +369,22 @@ def requested_spf_max_wait_iterations(environ: Optional[Mapping[str, str]] = Non
     return DEFAULT_SPF_MAX_WAIT_ITERATIONS
 
 
+def requested_age_lead_iterations(environ: Optional[Mapping[str, str]] = None) -> int:
+    """Iterations after which a waiting first chunk leads the reservation order (0: off).
+
+    The scheduler's ``TRTLLM_SCHED_SPF_MAX_AGE_PASSES``, else 0.
+
+    Raises:
+        ValueError: a set value is not a non-negative integer.
+    """
+    environ = os.environ if environ is None else environ
+    for name in (SCHED_SPF_MAX_AGE_PASSES_ENV,):
+        value = _read_int_env(environ, name, 0)
+        if value is not None:
+            return value
+    return 0
+
+
 def requested_spf_aged_slots(max_reserved: int, environ: Optional[Mapping[str, str]] = None) -> int:
     """Reservations aged first chunks may hold at a time.
 
@@ -457,6 +488,9 @@ class PPStageAgreement:
             (only with ``uncached_estimate``).
         aged_slots: reservations aged first chunks may hold at a time (only with
             ``uncached_estimate``; default ``max(1, max_reserved // 4)``).
+        age_lead_iterations: N > 0: a first chunk waiting N or more iterations
+            leads the order, oldest first, outside the aged-slot quota (only
+            with ``uncached_estimate``); 0 is off.
     """
 
     def __init__(
@@ -469,6 +503,7 @@ class PPStageAgreement:
         uncached_estimate: Optional[Callable[[Any], int]] = None,
         max_wait_iterations: int = DEFAULT_SPF_MAX_WAIT_ITERATIONS,
         aged_slots: Optional[int] = None,
+        age_lead_iterations: int = 0,
     ):
         if pp_size < 2:
             raise ValueError("the PP stage agreement needs pipeline_parallel_size > 1")
@@ -480,6 +515,8 @@ class PPStageAgreement:
             raise ValueError(f"max_wait_iterations {max_wait_iterations} must be at least 0")
         if aged_slots is not None and aged_slots < 1:
             raise ValueError(f"aged_slots {aged_slots} must be at least 1")
+        if age_lead_iterations < 0:
+            raise ValueError(f"age_lead_iterations {age_lead_iterations} must be at least 0")
         self.pp_rank = pp_rank
         self.pp_size = pp_size
         self.lag = lag
@@ -531,6 +568,10 @@ class PPStageAgreement:
         # not have matched yet.
         self._answers_out: Dict[int, Answer] = {}
         self._declined_out: List[int] = []
+        # Followers, optimistic admission (below):
+        # the optimistic first chunks this follower ran over pages it could not
+        # claim in the iteration being answered.
+        self._poisoned_out: List[int] = []
         self.num_declined = 0
         # Followers, TLLM_PP_FOLLOWER_EARLY_RELEASE=1 (``pre_release``): the
         # proposals of the current message already applied before the
@@ -573,12 +614,23 @@ class PPStageAgreement:
         self.num_out_of_order = 0
         self.num_aged_reserved = 0
         self.num_probes = 0
+        # Age lead: the bound, the leads this step's order moved ahead of
+        # the order without it, and counters (reservations made for a lead, and
+        # those made ahead of the order without the lead).
+        self.age_lead_iterations = age_lead_iterations
+        self._lead_jumps: Set[int] = set()
+        self.num_lead_reserved = 0
+        self.num_lead_jumped = 0
         # First rank, opt-in (TLLM_KV_STORE_TIER_ADMIT_RESIDENT=1, store_admit_gate.py), set by
         # the executor: whether a waiting first chunk still waits for store reads; such chunks are
         # reserved after the others (aged ones and the refused-alone tail keep their places).
         # None leaves the order as it is.
         self.deprioritize: Optional[Callable[[int], bool]] = None
         self.num_deprioritized = 0
+        # First rank, optimistic admission (below; off in this build),
+        # set by the executor: the optimistic admission of first chunks the
+        # agreement holds nothing for. None keeps every first chunk agreed first.
+        self.optimistic: Optional[Any] = None
 
     def _deprioritized_last(self, request_ids: List[int]) -> List[int]:
         """``request_ids`` with the ones ``deprioritize`` marks moved to the end, order kept."""
@@ -608,6 +660,13 @@ class PPStageAgreement:
     def _is_aged(self, request_id: int) -> bool:
         return self.iteration - self._first_seen[request_id] >= self.max_wait_iterations
 
+    def is_lead_aged(self, request_id: int) -> bool:
+        """Whether a waiting first chunk has waited the age-lead bound (False when off or unseen)."""
+        if self.age_lead_iterations <= 0 or not self.spf_order:
+            return False
+        first_seen = self._first_seen.get(request_id)
+        return first_seen is not None and self.iteration - first_seen >= self.age_lead_iterations
+
     def _reservation_order(self, waiting: Mapping[int, Any]) -> List[int]:
         """This step's order of the waiting first chunks for new reservations.
 
@@ -622,6 +681,20 @@ class PPStageAgreement:
         tail = list(self._tried_alone)
         if not self.spf_order:
             return self._deprioritized_last(fresh) + tail
+        lead = [r for r in fresh if self.is_lead_aged(r)] if self.age_lead_iterations > 0 else []
+        if lead:
+            # Age lead: these go first, oldest first, outside the aged-slot quota;
+            # the quota and SPF below order the others exactly as without them.
+            base = self._spf_order_of([r for r in fresh if r not in set(lead)], waiting)
+            without = self._spf_order_of(fresh, waiting)
+            position = {r: i for i, r in enumerate(without)}
+            self._lead_jumps = {r for i, r in enumerate(lead) if position[r] > i}
+            return lead + base + tail
+        self._lead_jumps = set()
+        return self._spf_order_of(fresh, waiting) + tail
+
+    def _spf_order_of(self, fresh: List[int], waiting: Mapping[int, Any]) -> List[int]:
+        """*fresh* in the shortest-uncached-first order with the aged-slot quota (no age lead)."""
         aged = [r for r in fresh if self._is_aged(r)]
         held_aged = {r for r in aged if r in self._proposed or r in self._confirmed}
         quota = max(self.aged_slots - len(held_aged), 0)
@@ -632,7 +705,7 @@ class PPStageAgreement:
             (r for r in fresh if r not in first),
             key=lambda r: (self._uncached_tokens(waiting[r]), arrival[r]),
         )
-        return [r for r in aged if r in first] + self._deprioritized_last(rest) + tail
+        return [r for r in aged if r in first] + self._deprioritized_last(rest)
 
     @property
     def follower_stages(self) -> List[int]:
@@ -667,6 +740,8 @@ class PPStageAgreement:
                 f"{report['iteration']}, but the first rank expected iteration "
                 f"{expected_iteration}; the pipeline ranks are out of step."
             )
+        if self.optimistic is not None:
+            self.optimistic.accept(stage, report)
         declined = report.get("declined", ())
         for request_id, (depth, claimed, own_prefix) in report["answers"].items():
             if (
@@ -746,6 +821,29 @@ class PPStageAgreement:
             waiting first chunk whose depth is not confirmed on every stage.
         """
         waiting = {req.py_request_id: req for req in waiting_first_chunks}
+        optimistic = self.optimistic
+        if optimistic is not None:
+            # Optimistic admission: a waiting first chunk the agreement
+            # holds nothing for is neither proposed nor held; the scheduler pass
+            # admits it at this rank's own claim (pp_stage_agree.py, optimistic admission).
+            optimistic.prune(waiting)
+            chosen = [r for r in waiting if not self.holds(r) and optimistic.eligible(r)]
+            cap = optimistic.max_uncached
+            if cap is not None and chosen:
+                # Optimistic uncached cap (max_uncached): only a first chunk
+                # whose uncached tokens (the memoized SPF probe) are at most the
+                # cap goes optimistic; a longer prompt takes the stock agreement,
+                # so its later chunks are never held behind an unverified first
+                # chunk (``held_started``). Queue state only (no output length).
+                kept = [r for r in chosen if self._uncached_tokens(waiting[r]) <= cap]
+                optimistic.num_capped += len(chosen) - len(kept)
+                chosen = kept
+            for request_id in chosen:
+                set_reuse_cap(waiting[request_id], None)
+                set_reserved_depth(waiting[request_id], None)
+            optimistic.begin_step(chosen)
+            if chosen:
+                waiting = {r: q for r, q in waiting.items() if r not in set(chosen)}
         for request_id in [r for r in (*self._proposed, *self._confirmed) if r not in waiting]:
             # Cancelled or finished while being agreed: the request's normal
             # release frees the reservation on every stage.
@@ -847,6 +945,12 @@ class PPStageAgreement:
                     self.num_out_of_order += 1
                 if self._is_aged(request_id):
                     self.num_aged_reserved += 1
+                if self.is_lead_aged(request_id):
+                    self.num_lead_reserved += 1
+                    jumped = request_id in self._lead_jumps
+                    self.num_lead_jumped += jumped
+                    if self.diag is not None:
+                        self.diag.age_lead_reserved(jumped)
             self._started[request_id] = self._num_started
             self._num_started += 1
             self._first_depth[request_id] = claimed
@@ -856,6 +960,9 @@ class PPStageAgreement:
         for request_id, depth in self._confirmed.items():
             set_reuse_cap(waiting[request_id], depth)
         held = {request_id for request_id in waiting if request_id not in self._confirmed}
+        if optimistic is not None:
+            # Later chunks of prompts admitted optimistically wait for the verdict.
+            held |= optimistic.held_started()
         self.num_held = len(held)
         if self.diag is not None:
             self.diag.agreement_held(len(held))
@@ -872,7 +979,9 @@ class PPStageAgreement:
         """The depth every stage confirmed for a request, or None."""
         return self._confirmed.get(request_id)
 
-    def check_admitted(self, request_id: int, position: int) -> Tuple[bool, Optional[str]]:
+    def check_admitted(
+        self, request_id: int, position: int, whole_prompt: bool = True
+    ) -> Tuple[bool, Optional[str]]:
         """Account a first chunk the first rank's scheduler pass admitted at ``position``.
 
         Returns:
@@ -883,12 +992,26 @@ class PPStageAgreement:
             for one of the first ``MAX_LOGGED_DISAGREEMENTS`` admitted chunks on
             which the stages disagreed, else None.
         """
+        optimistic = self.optimistic
+        if (
+            optimistic is not None
+            and request_id not in self._confirmed
+            and optimistic.is_step_optimistic(request_id)
+        ):
+            # Admitted without an agreement round: resolved by the followers'
+            # reports of this iteration (pp_stage_agree.py, optimistic admission).
+            optimistic.admitted(request_id, position, self.iteration - 1, whole_prompt)
+            self._tried_alone.clear()
+            self.exhausted = False
+            return True, None
         depth = self._confirmed.get(request_id)
         if depth is None or depth != position:
             self._drop(request_id)
             self.num_undone += 1
             return False, None
         self.num_admitted += 1
+        if optimistic is not None:
+            optimistic.note_pessimistic_admitted(request_id)
         # The pool changed: every waiting first chunk may be admissible again.
         self._tried_alone.clear()
         self.exhausted = False
@@ -1014,6 +1137,12 @@ class PPStageAgreement:
                 f"(max wait {self.max_wait_iterations} iterations, "
                 f"{self.aged_slots} aged slot(s)), {self.num_probes} prefix probe(s)."
             )
+            if self.age_lead_iterations > 0:
+                spf += (
+                    f" Age lead ({self.age_lead_iterations} iterations): "
+                    f"{self.num_lead_reserved} reservation(s), {self.num_lead_jumped} "
+                    "ahead of the order without it."
+                )
         return (
             f"PP stage agreement: {self.num_admitted} first chunk(s) admitted; "
             f"follower stages disagreed on {self.num_followers_disagreed} "
@@ -1178,8 +1307,559 @@ class PPStageAgreement:
         report = {"iteration": self.iteration, "answers": answers}
         if self._declined_out:
             report["declined"], self._declined_out = self._declined_out, []
+        if self._poisoned_out:
+            report["poisoned"], self._poisoned_out = self._poisoned_out, []
         return report
+
+    def add_poisoned(self, request_id: int) -> None:
+        """Follower, optimistic admission: this iteration's report lists
+        ``request_id`` as run over pages this stage could not claim."""
+        self._poisoned_out.append(request_id)
 
     def advance(self) -> None:
         """End this rank's agreement step for the current iteration."""
         self.iteration += 1
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: early acceptance of the followers' reuse answers.
+#
+# The first rank reads the followers' reuse answers as soon as they arrive (opt-in).
+#
+# Under ``TLLM_PP_STAGE_AGREE=1`` (``pp_stage_agree.py``) every follower sends one
+# report per PP loop iteration once it adopted that iteration's schedule, and the
+# first rank receives it ``lag`` iterations later (``probe_lag``: ring depth - 1),
+# where the blocking receive is known not to wait. A new request's first chunk is
+# held out of the first rank's scheduler pass until every stage confirmed its
+# reuse depth, so it waits at least ``lag`` iterations even when every follower
+# answered much earlier.
+#
+# ``TLLM_PP_STAGE_AGREE_EARLY_ACCEPT=1`` makes the first rank, at the top of each
+# iteration, receive every report that has already arrived (``MPI_Iprobe`` per
+# follower, then a receive that cannot block) and hand its reuse answers to the
+# agreement at once. Nothing else moves:
+#
+# * The followers are unchanged: they claim, answer and send exactly as before.
+# * Each report is still *consumed* at its due iteration: the iteration-order check
+#   and the admission back-pressure snapshot (``pp_admission.py``) are applied
+#   there, from the buffer, exactly as the blocking receive applied them.
+# * MPI does not reorder messages of one (source, tag) pair, so a stage's reports
+#   are buffered in iteration order and the due report is the oldest buffered one;
+#   when it has not arrived yet the stock blocking receive takes it.
+# * An answer counts only if it answers the proposal currently out for its request
+#   (``PPStageAgreement.accept``), so reading it earlier never confirms a stale
+#   proposal. A follower that answered holds its reservation (program order: the
+#   claim precedes its adoption of any later batch), so a chunk the first rank
+#   admits on an early answer is adopted from that reservation, at the same depth
+#   as with the stock lag.
+# * The first rank never waits longer than before: probes do not block, and the
+#   only blocking receive is the stock one at the stock iteration.
+#
+# ``TLLM_PP_STAGE_AGREE_EARLY_ACCEPT=file:<path>`` turns early reads on while
+# ``<path>`` exists (checked every ``CONTROL_PERIOD`` iterations), for same-server
+# A/B runs; switching is safe at any iteration (buffered reports not yet accepted
+# are accepted at their due iteration, as without the knob).
+#
+# How early an answer can arrive depends on how far each follower's host runs
+# behind the first rank; ``TLLM_PP_FOLLOWER_ASYNC_DEPTH`` (``pp_async_depth.py``)
+# lets the followers' hosts run ahead of their devices.
+#
+# Unset, nothing here runs and the PP loop is unchanged.
+
+import time as _time
+
+PP_STAGE_AGREE_EARLY_ACCEPT_ENV = "TLLM_PP_STAGE_AGREE_EARLY_ACCEPT"
+# Every this many iterations the first rank logs one cumulative line
+# ("PP agree early: ...") and, in file mode, checks the control file.
+CONTROL_PERIOD = 32
+LOG_PERIOD_S = 5.0
+# Histogram bins (iterations): arrival lag of a report, hold of a first chunk.
+LAG_BINS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 16)
+HOLD_BINS = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 64)
+
+
+def early_accept_setting(environ: Optional[Mapping[str, str]] = None) -> Tuple[bool, Optional[str]]:
+    """``(requested, control_path)`` for ``TLLM_PP_STAGE_AGREE_EARLY_ACCEPT``.
+
+    ``1``: always on (path None); ``file:<path>``: on while the file exists;
+    unset / ``0``: off.
+
+    Raises:
+        ValueError: any other value.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get(PP_STAGE_AGREE_EARLY_ACCEPT_ENV, "").strip()
+    if raw in ("", "0"):
+        return False, None
+    if raw == "1":
+        return True, None
+    if raw.startswith("file:") and len(raw) > 5:
+        return True, raw[5:]
+    raise ValueError(f"{PP_STAGE_AGREE_EARLY_ACCEPT_ENV}={raw!r}: expected 0, 1 or file:<path>")
+
+
+def _bin(value: int, bins: Tuple[int, ...]) -> int:
+    index = 0
+    for i, edge in enumerate(bins):
+        if value >= edge:
+            index = i
+    return index
+
+
+class EarlyReports:
+    """First rank: buffered follower reports and the early acceptance of their answers.
+
+    Args:
+        stages: the follower stages (the ranks the reports come from).
+        probe: ``probe(stage) -> bool``, whether a report from ``stage`` has arrived.
+        recv: ``recv(stage) -> report``, the (blocking) receive of the next one.
+        control_path: file mode (on while it exists), or None (always on).
+        clock: wall clock for the periodic log (seconds).
+    """
+
+    def __init__(
+        self,
+        stages: List[int],
+        probe: Callable[[int], bool],
+        recv: Callable[[int], Mapping[str, Any]],
+        control_path: Optional[str] = None,
+        clock: Callable[[], float] = _time.time,
+    ):
+        self.stages = list(stages)
+        self._probe = probe
+        self._recv = recv
+        self.control_path = control_path
+        self._clock = clock
+        self.on = control_path is None or os.path.exists(control_path)
+        # stage -> deque of [report, accepted]
+        self._buffer: Dict[int, Deque[List[Any]]] = {s: deque() for s in self.stages}
+        self._last_iteration: Dict[int, int] = {s: -1 for s in self.stages}
+        self._iterations = 0
+        self._last_log = clock()
+        # Counters (cumulative; the log line prints them).
+        self.lag_hist: Dict[int, List[int]] = {s: [0] * len(LAG_BINS) for s in self.stages}
+        self.early_accepted = 0
+        self.due_accepted = 0
+        self.blocking_recvs = 0
+        self.toggles = 0
+        # First-chunk hold accounting: request id -> first iteration seen waiting.
+        self._first_seen: Dict[int, int] = {}
+        self.hold_hist = [0] * len(HOLD_BINS)
+        self.hold_sum = 0
+        self.admitted = 0
+        # Fill accounting of scheduled batches while first chunks waited.
+        self.queued_iters = 0
+        self.queued_empty_iters = 0
+        self.queued_tokens = 0
+        self.queued_budget = 0
+        self.all_iters = 0
+        self.all_tokens = 0
+
+    # ------------------------------------------------------------ reports
+    def poll(self, iteration: int, accept: Callable[[int, Mapping[str, Any], int], None]) -> None:
+        """Top of the first rank's iteration ``iteration``: buffer every arrived report and,
+        when on, accept the answers of each (``accept(stage, report, report_iteration)``)."""
+        self._iterations += 1
+        if self.control_path is not None and self._iterations % CONTROL_PERIOD == 0:
+            on = os.path.exists(self.control_path)
+            if on != self.on:
+                self.on = on
+                self.toggles += 1
+        if not self.on:
+            return
+        for stage in self.stages:
+            buf = self._buffer[stage]
+            while self._probe(stage):
+                report = self._recv(stage)
+                self._check_order(stage, report)
+                self.lag_hist[stage][_bin(iteration - report["iteration"], LAG_BINS)] += 1
+                buf.append([report, False])
+            for item in buf:
+                if not item[1]:
+                    accept(stage, item[0], item[0]["iteration"])
+                    item[1] = True
+                    self.early_accepted += 1
+
+    def _check_order(self, stage: int, report: Mapping[str, Any]) -> None:
+        it = report["iteration"]
+        if it <= self._last_iteration[stage]:
+            raise RuntimeError(
+                f"PP stage {stage} report of iteration {it} arrived after iteration "
+                f"{self._last_iteration[stage]}; MPI order broken"
+            )
+        self._last_iteration[stage] = it
+
+    def take_due(self, stage: int, due: int) -> Tuple[Mapping[str, Any], bool]:
+        """The report of ``stage`` due at iteration ``due`` (buffered, else a blocking receive),
+        and whether its answers were already accepted."""
+        buf = self._buffer[stage]
+        if buf:
+            report, accepted = buf.popleft()
+        else:
+            report = self._recv(stage)
+            self._check_order(stage, report)
+            accepted = False
+            self.blocking_recvs += 1
+        if report["iteration"] != due:
+            raise RuntimeError(
+                f"PP stage {stage} sent its reuse report of iteration {report['iteration']}, "
+                f"but the first rank expected iteration {due}; the pipeline ranks are out of step."
+            )
+        if not accepted:
+            self.due_accepted += 1
+        return report, accepted
+
+    # ------------------------------------------------------------ holds / fill
+    def note_waiting(self, iteration: int, waiting_ids) -> None:
+        """Record the first iteration each waiting first chunk was seen (before the step)."""
+        live = set()
+        for request_id in waiting_ids:
+            live.add(request_id)
+            self._first_seen.setdefault(request_id, iteration)
+        for request_id in [r for r in self._first_seen if r not in live]:
+            del self._first_seen[request_id]
+
+    def note_admitted(self, iteration: int, request_id: int) -> None:
+        start = self._first_seen.pop(request_id, None)
+        if start is None:
+            return
+        hold = iteration - start
+        self.hold_hist[_bin(hold, HOLD_BINS)] += 1
+        self.hold_sum += hold
+        self.admitted += 1
+
+    def note_batch(self, tokens: int, budget: int, queued: bool) -> None:
+        """One scheduler pass: tokens scheduled, the token budget, and whether first
+        chunks were waiting (held) after the pass."""
+        self.all_iters += 1
+        self.all_tokens += tokens
+        if queued:
+            self.queued_iters += 1
+            self.queued_tokens += tokens
+            self.queued_budget += budget
+            if tokens == 0:
+                self.queued_empty_iters += 1
+
+    # ------------------------------------------------------------ log
+    def maybe_log(self, log: Callable[[str], None], final: bool = False) -> None:
+        now = self._clock()
+        if not final and now - self._last_log < LOG_PERIOD_S:
+            return
+        self._last_log = now
+        lags = " ".join(f"s{s}:" + ",".join(str(c) for c in self.lag_hist[s]) for s in self.stages)
+        log(
+            f"PP agree early: t={now:.3f} on={int(self.on)} toggles={self.toggles} "
+            f"iters={self._iterations} early_acc={self.early_accepted} due_acc={self.due_accepted} "
+            f"blocking={self.blocking_recvs} admitted={self.admitted} hold_sum={self.hold_sum} "
+            f"hold_hist={','.join(str(c) for c in self.hold_hist)} lag_hist[{lags}] "
+            f"q_iters={self.queued_iters} q_empty={self.queued_empty_iters} "
+            f"q_tok={self.queued_tokens} q_budget={self.queued_budget} "
+            f"all_iters={self.all_iters} all_tok={self.all_tokens}" + (" final" if final else "")
+        )
+
+    def drain(self, stage: int) -> Optional[Tuple[Mapping[str, Any], bool]]:
+        """Shutdown: the oldest buffered report of ``stage`` (and whether accepted), or None."""
+        buf = self._buffer[stage]
+        if not buf:
+            return None
+        report, accepted = buf.popleft()
+        return report, accepted
+
+
+# ---------------------------------------------------------------------------
+# Opt-in: optimistic admission of first context chunks.
+#
+# Optimistic admission of first context chunks under the PP stage agreement (not
+# enabled in this build: PyExecutor._create_pp_optimistic returns None).
+#
+# Under ``TLLM_PP_STAGE_AGREE=1`` (``pp_stage_agree.py``) the first rank holds a
+# new prompt's first chunk out of its scheduler pass until every follower stage
+# has confirmed that it can claim the same reused prefix. The confirmation is a
+# round trip through the followers' reports: the first chunk waits until the last
+# stage's host has adopted the iteration that carried the proposal, several
+# iterations of the PP ring, although the followers almost always confirm the
+# depth the first rank proposed.
+#
+# Optimistic admission admits a first chunk without that round:
+#
+# * **First rank.** A waiting first chunk that the agreement holds nothing for
+#   is not proposed and not held; its scheduler pass admits it at the first
+#   rank's own claim. The schedule message names every first chunk admitted this
+#   way (``PP_OPT_MESSAGE_ATTR``).
+# * **Followers.** A follower claims the prefix of such a chunk when it adopts
+#   the batch, capped at the first rank's position
+#   (``KVCacheV2Scheduler.adopt_first_context_chunk(optimistic=True)``). When the
+#   claim reaches the position, nothing else differs from an agreed chunk. When it
+#   falls short (a sliding-window stage whose interior window pages are gone), the
+#   follower still runs the chunk at the first rank's position -- every stage
+#   must run the same batch -- over freshly allocated pages for the tokens it
+#   could not claim, and marks the request *poisoned*: its own KV, and that of
+#   every later stage, is not the prompt's KV. The follower's report of that
+#   iteration lists it.
+# * **Verdict.** The first rank receives every follower's report of iteration
+#   ``j`` at the top of iteration ``j + lag`` at the latest (``probe_lag``), the
+#   iteration in which every rank handles micro-batch ``j`` (synchronous relay).
+#   Once it holds every report of ``j`` it resolves each first chunk admitted
+#   optimistically in ``j``: poisoned if any follower listed it. The verdicts ride
+#   the next schedule message, which every follower adopts before it handles
+#   ``j``.
+# * **Abort.** At its handle of the micro-batch, every rank takes a poisoned
+#   request out of the batch before anything reads it -- the sampler skips it, no
+#   token, response or KV hand-off follows, and its blocks are never committed for
+#   reuse -- and restarts it from its first chunk (``PyExecutor._pp_opt_restart``).
+#   The restarted request is agreed by the stock protocol (it never goes
+#   optimistic again), so it runs at a depth every stage can claim exactly.
+# * **Early KV sends.** With ``TLLM_PP_EARLY_KV_SEND=1`` a follower publishes a
+#   request's KV when its own forward finished, before any verdict. Stages after a
+#   poisoned one computed from wrong hidden states without knowing it, so each
+#   follower forwards the poisoned requests of an iteration to the next stage
+#   right after its adoption (``STAGE_OPT_POISON``, one small message per
+#   iteration that admitted a first chunk optimistically); a stage never publishes
+#   or commits a request it knows to be poisoned. A stage before the poisoned one
+#   holds correct KV; its early send is cancelled at the abort.
+# * **Later chunks.** A prompt whose first chunk did not cover the whole prompt
+#   is held out of the first rank's pass from its second chunk on until its
+#   verdict, so an abort only ever discards the micro-batch of its first chunk.
+#
+# Every token emitted and every block committed therefore comes from a chunk that
+# every stage ran at a depth it claimed exactly; an aborted chunk only costs the
+# compute it took. A control path turns new optimistic admissions on while it
+# exists (checked every ``CONTROL_PERIOD`` iterations); switching is safe at
+# any iteration (admissions already made are resolved as above, and requests
+# already in the agreement stay in it).
+#
+# Off, nothing here runs and the PP loop is unchanged.
+
+
+# Instance attribute of the schedule message (SerializableSchedulerOutput):
+# {"chunks": {request id: position}, "verdicts": {request id: poisoned}}.
+PP_OPT_MESSAGE_ATTR = "pp_optimistic"
+# Key of a follower report: the request ids this follower poisoned in the
+# iteration the report answers.
+POISONED_REPORT_KEY = "poisoned"
+# Attribute set on a request a stage ran over pages it could not claim.
+POISONED_ATTR = "py_pp_opt_poisoned"
+
+
+def is_poisoned(req: Any) -> bool:
+    """Whether this stage ran ``req``'s first chunk over pages it could not claim."""
+    return bool(getattr(req, POISONED_ATTR, False))
+
+
+def set_poisoned(req: Any, poisoned: bool) -> None:
+    setattr(req, POISONED_ATTR, poisoned)
+
+
+class PPOptimisticAdmission:
+    """One rank's state of the optimistic first-chunk admission.
+
+    First rank: ``control`` once per iteration; ``eligible`` / ``begin_step``
+    from ``PPStageAgreement.step``; ``admitted`` from
+    ``PPStageAgreement.check_admitted``; ``accept`` for every follower report;
+    ``take_message`` into the schedule message; ``held_started`` for the pass.
+    Every rank: ``on_message`` with the schedule message; ``take_abort`` /
+    ``unverified`` at the handle of a micro-batch.
+
+    Args:
+        pp_rank: this rank's pipeline stage.
+        follower_stages: the follower stages (first rank only reads them).
+        control_path: file mode (on while it exists), or None (always on).
+        clock: wall clock for the periodic log (seconds).
+    """
+
+    def __init__(
+        self,
+        pp_rank: int,
+        follower_stages: Iterable[int],
+        control_path: Optional[str] = None,
+        clock: Callable[[], float] = _time.time,
+    ):
+        self.pp_rank = pp_rank
+        self.stages = list(follower_stages)
+        self.control_path = control_path
+        self._clock = clock
+        self.on = control_path is None or os.path.exists(control_path)
+        self._iterations = 0
+        self._last_log = clock()
+        # First rank: per iteration, the first chunks admitted optimistically
+        # (request id -> (position, covers the whole prompt)), the follower
+        # stages whose report of it was accepted, and the poisoned ids listed.
+        self._pending: Dict[int, Dict[int, Tuple[int, bool]]] = {}
+        self._seen: Dict[int, Set[int]] = {}
+        self._poison: Dict[int, Set[int]] = {}
+        # First rank: prompts admitted optimistically whose first chunk did not
+        # cover the prompt, held until their verdict; verdicts for the next
+        # message; requests that take the stock agreement from now on; this
+        # step's optimistic first chunks.
+        self._held_started: Dict[int, int] = {}
+        self._verdicts_out: Dict[int, bool] = {}
+        self._chunks_out: Dict[int, int] = {}
+        self._pessimistic: Set[int] = set()
+        self._step_ids: Set[int] = set()
+        # Every rank: optimistic first chunks without a verdict yet (request id
+        # -> iteration seen), and the poisoned ones to abort at their handle.
+        self.unverified: Dict[int, int] = {}
+        self.abort: Set[int] = set()
+        # Counters.
+        self.num_admitted = 0
+        self.num_admitted_partial = 0
+        self.num_verified = 0
+        self.num_poisoned = 0
+        self.num_aborted = 0
+        self.num_aborted_cancelled = 0
+        self.num_held_started_iters = 0
+        self.num_poisoned_here = 0
+        self.num_chain_msgs = 0
+        self.chain_wait_s = 0.0
+        self.toggles = 0
+        self.num_pessimistic_admitted = 0
+        # First rank, optimistic uncached cap: the uncached
+        # token cap of an optimistic first chunk (None: no cap) and how many
+        # eligible first chunks it sent to the stock agreement.
+        self.max_uncached: Optional[int] = None
+        self.num_capped = 0
+
+    # ------------------------------------------------------------ first rank
+    def control(self) -> None:
+        """Top of the first rank's iteration: re-read the control file every ``CONTROL_PERIOD``."""
+        self._iterations += 1
+        if self.control_path is not None and self._iterations % CONTROL_PERIOD == 0:
+            on = os.path.exists(self.control_path)
+            if on != self.on:
+                self.on = on
+                self.toggles += 1
+
+    def eligible(self, request_id: int) -> bool:
+        """Whether a waiting first chunk the agreement holds nothing for goes optimistic now."""
+        return self.on and request_id not in self._pessimistic
+
+    def prune(self, waiting_ids: Iterable[int]) -> None:
+        """Forget the pessimistic marks of requests no longer waiting (admitted, cancelled)."""
+        live = set(waiting_ids)
+        self._pessimistic &= live
+
+    def begin_step(self, request_ids: Iterable[int]) -> None:
+        self._step_ids = set(request_ids)
+
+    def is_step_optimistic(self, request_id: int) -> bool:
+        return request_id in self._step_ids
+
+    def admitted(self, request_id: int, position: int, iteration: int, whole_prompt: bool) -> None:
+        """The first rank's pass of ``iteration`` admitted an optimistic first chunk at ``position``."""
+        self._step_ids.discard(request_id)
+        self._pending.setdefault(iteration, {})[request_id] = (position, whole_prompt)
+        self._chunks_out[request_id] = position
+        self.unverified[request_id] = iteration
+        self.num_admitted += 1
+        if not whole_prompt:
+            self._held_started[request_id] = iteration
+            self.num_admitted_partial += 1
+
+    def accept(self, stage: int, report: Mapping[str, Any]) -> None:
+        """A follower report, accepted once (early or at its due iteration)."""
+        iteration = report["iteration"]
+        if iteration not in self._pending:
+            if report.get(POISONED_REPORT_KEY):
+                raise RuntimeError(
+                    f"PP stage {stage} reported poisoned requests "
+                    f"{report[POISONED_REPORT_KEY]} for iteration {iteration}, in which "
+                    "the first rank admitted no first chunk optimistically."
+                )
+            return
+        poisoned = set(report.get(POISONED_REPORT_KEY, ()))
+        unknown = poisoned - set(self._pending[iteration])
+        if unknown:
+            raise RuntimeError(
+                f"PP stage {stage} reported requests {sorted(unknown)} poisoned in iteration "
+                f"{iteration}, which the first rank did not admit optimistically there."
+            )
+        self._poison.setdefault(iteration, set()).update(poisoned)
+        seen = self._seen.setdefault(iteration, set())
+        seen.add(stage)
+        if len(seen) < len(self.stages):
+            return
+        bad = self._poison.pop(iteration, set())
+        del self._seen[iteration]
+        for request_id in self._pending.pop(iteration):
+            poisoned_here = request_id in bad
+            self._verdicts_out[request_id] = poisoned_here
+            if not poisoned_here:
+                # A poisoned one stays held until its restart (mark_pessimistic):
+                # its abort runs at its handle, which may be iterations later.
+                self._held_started.pop(request_id, None)
+            self._resolve(request_id, poisoned_here)
+            if poisoned_here:
+                self.num_poisoned += 1
+            else:
+                self.num_verified += 1
+
+    def held_started(self) -> Set[int]:
+        """Prompts whose later chunks wait for the verdict of their optimistic first chunk."""
+        self.num_held_started_iters += len(self._held_started)
+        return set(self._held_started)
+
+    def take_message(self) -> Optional[Dict[str, Dict[int, Any]]]:
+        """The optimistic fields of this iteration's schedule message, or None."""
+        if not self._chunks_out and not self._verdicts_out:
+            return None
+        message = {"chunks": self._chunks_out, "verdicts": self._verdicts_out}
+        self._chunks_out, self._verdicts_out = {}, {}
+        return message
+
+    def mark_pessimistic(self, request_id: int) -> None:
+        """A restarted request: its next first chunk goes through the stock agreement."""
+        self._held_started.pop(request_id, None)
+        self._pessimistic.add(request_id)
+
+    def release_held(self, request_id: int) -> None:
+        """An aborted request left to its cancellation: stop holding it."""
+        self._held_started.pop(request_id, None)
+
+    def note_pessimistic_admitted(self, request_id: int) -> None:
+        if request_id in self._pessimistic:
+            self.num_pessimistic_admitted += 1
+
+    # ------------------------------------------------------------ every rank
+    def _resolve(self, request_id: int, poisoned: bool) -> None:
+        self.unverified.pop(request_id, None)
+        if poisoned:
+            self.abort.add(request_id)
+
+    def on_message(
+        self, message: Optional[Mapping[str, Mapping[int, Any]]], iteration: int
+    ) -> None:
+        """A follower adopts a schedule message's optimistic fields (the first rank applied its own)."""
+        if not message:
+            return
+        for request_id in message.get("chunks", {}):
+            self.unverified[request_id] = iteration
+        for request_id, poisoned in message.get("verdicts", {}).items():
+            self._resolve(request_id, bool(poisoned))
+
+    def take_abort(self, request_id: int) -> bool:
+        """At a handle: whether ``request_id`` is aborted (consumes the mark)."""
+        if request_id in self.abort:
+            self.abort.discard(request_id)
+            return True
+        return False
+
+    # ------------------------------------------------------------ log
+    def summary(self) -> str:
+        return (
+            f"PP agree optimistic: stage={self.pp_rank} on={int(self.on)} toggles={self.toggles} "
+            f"admitted={self.num_admitted} partial={self.num_admitted_partial} "
+            f"verified={self.num_verified} poisoned={self.num_poisoned} "
+            f"aborted={self.num_aborted} aborted_cancelled={self.num_aborted_cancelled} "
+            f"pessimistic_admitted={self.num_pessimistic_admitted} "
+            f"held_started_iters={self.num_held_started_iters} "
+            f"capped={self.num_capped} "
+            f"unverified={len(self.unverified)} poisoned_here={self.num_poisoned_here} "
+            f"chain_msgs={self.num_chain_msgs} chain_wait_ms={self.chain_wait_s * 1e3:.1f}"
+        )
+
+    def maybe_log(self, log: Callable[[str], None], final: bool = False) -> None:
+        now = self._clock()
+        if not final and now - self._last_log < LOG_PERIOD_S:
+            return
+        self._last_log = now
+        log(self.summary() + (" final" if final else ""))

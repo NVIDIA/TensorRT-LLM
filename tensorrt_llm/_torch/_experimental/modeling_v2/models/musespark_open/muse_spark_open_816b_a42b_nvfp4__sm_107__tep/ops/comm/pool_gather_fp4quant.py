@@ -6,6 +6,7 @@
 # (flashinfer/cute_dsl/rmsnorm_fp4quant.py, https://github.com/flashinfer-ai/flashinfer),
 # licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 # Modified by NVIDIA CORPORATION & AFFILIATES.
+# ruff: noqa: E501
 """The pool's column gather and the pre-expert RMSNorm + NVFP4 quantization, in one launch.
 
 Built-in decode at TP8 (TP4) with sharded projections prepares the experts' input on
@@ -91,6 +92,14 @@ _AVAILABLE = HAS_CUTE_DSL and _FlashinferKernel is not None
 #: (launch gap 0.35, GEMM-end spread 0.4); the earlier pool gather ends 5.9 us after
 #: its GEMM at bs2 / 4; the pool branch is the step's floor at every bs once the router path is split.
 _NORM_PREFETCH = False
+#: (default off; bitwise: launch timing only) ``MUSESPARK_OPEN_TOPK_GATHER_TRIGGER=1`` makes the
+#: kernel execute ``griddepcontrol.launch_dependents`` at entry instead of after its last store, so its programmatic
+#: dependent (the experts' pex at 9..24 rows, whose capture edge from this node is programmatic) may become resident and
+#: run its own-workspace prologue while the row is still being polled. The trigger fires only once every CTA of this
+#: grid executed it (the whole grid resident). The dependent reads this kernel's outputs only after its
+#: ``griddepcontrol.wait``, which returns once every programmatic predecessor (this kernel included) completed and
+#: flushed. Same operations on the same values: payload, scales and gathered row are the same bits.
+_ENTRY_TRIGGER = __import__("os").environ.get("MUSESPARK_OPEN_TOPK_GATHER_TRIGGER", "0") == "1"
 
 
 def configure(*, norm_prefetch: bool = False) -> None:
@@ -100,6 +109,21 @@ def configure(*, norm_prefetch: bool = False) -> None:
 
 
 _PREFETCH_LOGGED = set()
+
+
+def _log_trigger() -> None:
+    """The entry-trigger engagement line, once per process."""
+    if "trigger" in _PREFETCH_LOGGED:
+        return
+    _PREFETCH_LOGGED.add("trigger")
+    try:
+        from tensorrt_llm.logger import logger as _logger
+
+        _logger.info(
+            "[musespark_open] TOPK_GATHER_TRIGGER pool_gather_rmsnorm_fp4quant: launch_dependents at entry"
+        )
+    except Exception:  # noqa: BLE001 - logging only
+        pass
 
 
 def _log_prefetch(name: str) -> None:
@@ -189,6 +213,7 @@ if _AVAILABLE:
             stale_poll: bool = False,
             capacity: int = MAX_ROWS,
             prefetch: bool = False,
+            entry_trigger: bool = False,
         ):
             major, minor = torch.cuda.get_device_capability()
             super().__init__(
@@ -230,6 +255,8 @@ if _AVAILABLE:
             self.stale_poll = stale_poll
             #: NORM_PREFETCH: the gain blocks and the global scale loaded before the poll (``configure``).
             self.prefetch = bool(prefetch)
+            #: MUSESPARK_OPEN_TOPK_GATHER_TRIGGER: launch_dependents at entry instead of after the last store (PDL launches only).
+            self.entry_trigger = bool(entry_trigger)
             #: 16-element scale blocks per thread (4 at H=4096, 64 threads per row).
             self.sf_per_thread = self.num_sf_blocks_per_row // self.threads_per_row
             if (
@@ -317,6 +344,10 @@ if _AVAILABLE:
         ):
             tidx, _, _ = cute.arch.thread_idx()
             bidx, _, _ = cute.arch.block_idx()
+
+            if cutlass.const_expr(self.entry_trigger):
+                if enable_pdl:
+                    cute.arch.griddepcontrol_launch_dependents()
 
             # NORM_PREFETCH (tep8_pool_programmatic_fork__NORM_PREFETCH): the norm gain (1 + w) and the global scale
             # are parameters (immutable), so this thread's gain blocks and the scale are loaded here, before the
@@ -614,8 +645,9 @@ if _AVAILABLE:
                             )
                             _fp4.st_global_u64(out_ptr, packed64)
 
-            if enable_pdl:
-                cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(not self.entry_trigger):
+                if enable_pdl:
+                    cute.arch.griddepcontrol_launch_dependents()
 
     @functools.lru_cache(maxsize=32)
     def _compile(
@@ -627,8 +659,13 @@ if _AVAILABLE:
         world: int = 8,
         capacity: int = MAX_ROWS,
         prefetch: bool = False,
+        entry_trigger: bool = False,
     ):
-        kernel = _PoolGatherRmsnormFp4QuantKernel(peer_rank, world, stale_poll, capacity, prefetch)
+        kernel = _PoolGatherRmsnormFp4QuantKernel(
+            peer_rank, world, stale_poll, capacity, prefetch, entry_trigger
+        )
+        if entry_trigger:
+            _log_trigger()
         if prefetch:
             _log_prefetch("pool_gather_rmsnorm_fp4quant")
         rows = cute.sym_int()
@@ -729,6 +766,7 @@ class PoolGatherRmsnormFp4Quant(OpWrapper):
             inbox.world,
             inbox.max_rows,
             _NORM_PREFETCH,
+            _ENTRY_TRIGGER and bool(enable_pdl),
         )(
             gathered,
             gain,

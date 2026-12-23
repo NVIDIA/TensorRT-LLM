@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402, E501
 """BF16 ``y = x @ weight.T`` for at most 32 rows on the low-M split-K kernel, at a fixed tactic.
 
 The built-in low-M dispatcher (``_torch/modules/low_m_gemm.py``) races the
@@ -183,6 +184,13 @@ _TP8_DRAFTER_DEEP_STAGES: dict[int, dict[str, int]] = {
     },
 }
 TEP8_DRAFTER_DEEP_STAGES = False
+import os as _os_d40
+
+_TOPK_DRAFT40_STAGES: dict[int, dict[str, int]] = {
+    40: {"conv_coef": 11, "qkv": 11, "o_proj": 12, "down": 12, "gate_up": 12},
+    48: {"conv_coef": 10, "qkv": 10, "o_proj": 11, "down": 11, "gate_up": 11},
+}
+_TOPK_DRAFT40_LOGGED = [False]
 #: ``SM107_SPLITK_TACTICS`` as measured, before ``configure`` adds the wide entries.
 _SM107_SPLITK_TACTICS_BASE = dict(SM107_SPLITK_TACTICS)
 
@@ -349,6 +357,22 @@ def configure(
                 key = (rows, *_TP8_DRAFTER_WIDE_SHAPES[site])
                 if key in SM107_SPLITK_TACTICS:
                     SM107_SPLITK_TACTICS[key] = (*SM107_SPLITK_TACTICS[key][:3], stages)
+    if TEP8_DRAFTER_WIDE64 and _os_d40.environ.get("MUSESPARK_OPEN_TOPK_DRAFT40", "0") == "1":
+        # MUSESPARK_OPEN_TOPK_DRAFT40: 40 / 48-row drafter calls on 40 / 48-token tiles (split_k and mma_m kept: same bits,
+        # same grid; deeper rings). Stages = the deepest measured tactics.
+        for rows, sites in _TOPK_DRAFT40_STAGES.items():
+            for site, stages in sites.items():
+                key = (rows, *_TP8_DRAFTER_WIDE_SHAPES[site])
+                if key in SM107_SPLITK_TACTICS:
+                    t = SM107_SPLITK_TACTICS[key]
+                    SM107_SPLITK_TACTICS[key] = (t[0], rows, t[2], stages)
+        if not _TOPK_DRAFT40_LOGGED[0]:
+            _TOPK_DRAFT40_LOGGED[0] = True
+            print(
+                "TOPK DRAFT40: TP8 drafter GEMMs of 40 / 48 rows on mma_n 40 / 48 "
+                + str({k: v for k, v in SM107_SPLITK_TACTICS.items() if k[0] in (40, 48)}),
+                flush=True,
+            )
     MAX_M = 64 if TEP8_WIDE64 and (TEP8_DRAFTER_WIDE or TEP8_FC_WIDE) else 32
     if TEP8_DRAFTER_WIDE64 and TEP8_DRAFTER_MAX_ROWS > ONE_LAUNCH_ROWS:
         MAX_M = TEP8_DRAFTER_MAX_ROWS

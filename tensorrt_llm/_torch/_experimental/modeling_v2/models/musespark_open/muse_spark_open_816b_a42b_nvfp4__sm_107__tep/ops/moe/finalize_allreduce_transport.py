@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402, E501
 """The fused expert finalize + all-reduce at TP8 or TP4, on the fused hop's transport.
 
 The built-in ``FinalizeIpcWorkspace.finalize`` (``tensorrt_llm/_torch/models/
@@ -265,11 +266,30 @@ class Transport:
     #: from the post-wait entry, so every value used is the post-wait one: bit for bit today's.
     #: It takes the row-map round trip off the chain wait -> row map -> rows -> norms -> publish.
     prefetch: bool = False
+    #: ``norm_early`` (the ``tep8_finalize_transport_64`` lever's NORM_EARLY):
+    #: the norm gain -- an immutable weight, already read with ``.nc`` -- is loaded before
+    #: ``griddepcontrol.wait`` instead of after the expert rows, so its latency overlaps the dependency
+    #: wait. Load placement only: the same values, the same bits.
+    norm_early: bool = False
+    #: ``skip_empty`` (the ``tep8_finalize_transport_64`` lever's SKIP_EMPTY):
+    #: the warp reduction of a slot this rank does not hold is skipped. Such a slot's row words are
+    #: zeros, so its sum of squares is +0 on every lane and its reduction is +0 either way; the branch
+    #: is CTA-uniform (one token per CTA). The same bits.
+    skip_empty: bool = False
     #: Timer stamps (measurement only; 0 = none): the device address of an int64 buffer of
     #: ``16 * grid`` entries; thread 0 of CTA ``b`` writes ``%globaltimer`` at stage ``i``
     #: (``STAMP_STAGES``) into entry ``16 b + 2 i`` (entry ``16 b + 2 i + 1`` holds a word the
     #: stage produced, which keeps the stamp behind it). A compile-time constant.
     stamps: int = 0
+    #: ``sparse``: the call also takes ``srcmask`` (int32 per token, bit ``p``
+    #: set when rank ``p`` holds one of the token's 8 slots; the step's ring-buddy placement, identical on every rank).
+    #: A rank publishes a token's partial only when its own bit is set, polls only the set peers' slots (an absent
+    #: peer's words are +0, the partial that peer would have published: a rank without a slot computes +0 and
+    #: clears -0) and writes the sentinel back only into the slots it consumed; the rank-order FP32 sum still adds
+    #: every rank's words, so the result is the served one bit for bit whenever the mask contains every rank that
+    #: holds a slot. Sender and receiver read the SAME mask, so every polled slot is published and every published
+    #: slot is consumed.
+    sparse: bool = False
 
     def __post_init__(self):
         choices = {
@@ -283,12 +303,23 @@ class Transport:
                 raise ValueError(f"Transport.{name} must be one of {allowed}")
         if not isinstance(self.prefetch, bool):
             raise ValueError("Transport.prefetch must be a bool")
+        if not isinstance(self.norm_early, bool) or not isinstance(self.skip_empty, bool):
+            raise ValueError("Transport.norm_early and Transport.skip_empty must be bools")
+        if not isinstance(self.sparse, bool):
+            raise ValueError("Transport.sparse must be a bool")
         if not isinstance(self.stamps, int) or self.stamps < 0 or self.stamps % 8:
             raise ValueError("Transport.stamps must be 0 or an 8-byte-aligned device address")
 
     def label(self) -> str:
         base = f"{self.publish}/{self.arrival}/{self.reduction}/{self.trigger}"
-        return base + ("/prefetch" if self.prefetch else "") + ("/stamps" if self.stamps else "")
+        return (
+            base
+            + ("/prefetch" if self.prefetch else "")
+            + ("/norm_early" if self.norm_early else "")
+            + ("/skip_empty" if self.skip_empty else "")
+            + ("/sparse" if self.sparse else "")
+            + ("/stamps" if self.stamps else "")
+        )
 
 
 #: The stages ``Transport.stamps`` records, in order (entry ``i`` of a CTA's eight).
@@ -348,6 +379,8 @@ def configure(
     index_prefetch: bool = False,
     tep8_chunked: bool = False,
     tep8_two_phase_min_tokens: int = 0,
+    norm_early: bool = False,
+    skip_empty: bool = False,
 ) -> None:
     """Set the TP8 workspace layout and the trigger of the transport ``finalize_transport`` builds.
 
@@ -364,6 +397,8 @@ def configure(
             before the dependency wait, verified after it.
         tep8_chunked: ``TP8_CHUNKED``: TP8 workspaces built afterwards serve the built-in's
             chunked calls (129.. tokens) as consecutive calls on this transport.
+        norm_early: ``DEFAULT``'s ``norm_early`` (the lever's NORM_EARLY; ``Transport.norm_early``).
+        skip_empty: ``DEFAULT``'s ``skip_empty`` (the lever's SKIP_EMPTY; ``Transport.skip_empty``).
 
     Raises:
         ValueError: if ``tep8_max_tokens`` is not one of ``TP8_LAYOUTS``, or ``trigger`` is not
@@ -377,7 +412,12 @@ def configure(
         raise ValueError(
             f"finalize transport token cap {tokens}: one of {', '.join(map(str, TP8_LAYOUTS))}"
         )
-    transport = Transport(trigger=str(trigger).strip() or "late", prefetch=bool(index_prefetch))
+    transport = Transport(
+        trigger=str(trigger).strip() or "late",
+        prefetch=bool(index_prefetch),
+        norm_early=bool(norm_early),
+        skip_empty=bool(skip_empty),
+    )
     TP8_MAX_TOKENS = tokens
     DEFAULT = transport
     TP8_CHUNKED = bool(tep8_chunked)
@@ -576,6 +616,20 @@ if HAS_CUTE_DSL:
         )
 
     @dsl_user_op
+    def _store_multicast_x4_if(address, enabled, w0, w1, w2, w3, *, loc=None, ip=None):
+        """``_store_multicast_x4`` when ``enabled`` (sparse: a token this rank holds no slot of publishes nothing)."""
+        _asm(
+            None,
+            [_i64(address, loc, ip), _u32(enabled, loc, ip)]
+            + [_u32(w, loc, ip) for w in (w0, w1, w2, w3)],
+            "{\n.reg .pred p;\nsetp.ne.u32 p, $1, 0;\n"
+            "@p st.global.v4.b32 [$0], {$2, $3, $4, $5};\n}",
+            "l,r,r,r,r,r",
+            loc,
+            ip,
+        )
+
+    @dsl_user_op
     def _red_add(address, amount, *, loc=None, ip=None):
         """Add ``amount`` to an arrival counter; nothing waits for the result."""
         _asm(
@@ -700,6 +754,76 @@ if HAS_CUTE_DSL:
                 address = receive + (Int64(buffer) * self.ranks + p) * self.slab_bytes + slot
                 _reset_x4(address, Uint32(rank != p))
 
+        def publish_masked(self, own, buffer, slot, rank, mcast, peers, has):
+            """``publish`` when ``has`` (this rank's bit of the token's source mask), else no store."""
+            own_slab = self.slab_offset(buffer, rank)
+            if self.multicast:
+                _store_multicast_x4_if(
+                    mcast.toint() + own_slab + slot, has, own[0], own[1], own[2], own[3]
+                )
+            else:
+                for p in range(self.ranks):
+                    _store_peer_x4_if(
+                        peers[p].toint() + own_slab + slot,
+                        Uint32(rank != p) & has,
+                        own[0],
+                        own[1],
+                        own[2],
+                        own[3],
+                    )
+
+        @cute.jit
+        def poll_masked(
+            self,
+            values: cute.Tensor,
+            own0: Uint32,
+            own1: Uint32,
+            own2: Uint32,
+            own3: Uint32,
+            buffer: Int64,
+            slot: Int64,
+            rank: Int32,
+            receive: Int64,
+            mask: Uint32,
+        ):
+            """``poll`` over the mask's peers only: ``values[p]`` is this rank's words at ``p == rank``, the
+            polled words of a peer in the mask, and +0 words for a peer outside it (no access)."""
+            for p in cutlass.range_constexpr(self.ranks):
+                keep = ((mask >> Uint32(p)) & Uint32(1)) | Uint32(rank == p)
+                select = Uint32(0) - keep
+                values[p, 0] = own0 & select
+                values[p, 1] = own1 & select
+                values[p, 2] = own2 & select
+                values[p, 3] = own3 & select
+            stale = mask & Uint32((1 << self.ranks) - 1) & ~(Uint32(1) << Uint32(rank))
+            while stale != Uint32(0):
+                polled = stale
+                for p in cutlass.range_constexpr(self.ranks):
+                    address = receive + (Int64(buffer) * self.ranks + p) * self.slab_bytes + slot
+                    v0, v1, v2, v3 = _poll_x4(
+                        address,
+                        (polled >> Uint32(p)) & Uint32(1),
+                        values[p, 0],
+                        values[p, 1],
+                        values[p, 2],
+                        values[p, 3],
+                    )
+                    values[p, 0] = v0
+                    values[p, 1] = v1
+                    values[p, 2] = v2
+                    values[p, 3] = v3
+                stale = Uint32(0)
+                for p in cutlass.range_constexpr(self.ranks):
+                    stale = stale | _stale_bit(
+                        values[p, 0], values[p, 1], values[p, 2], values[p, 3], Uint32(1 << p)
+                    )
+
+        def retire_masked(self, buffer, slot, rank, receive, mask):
+            """``retire`` of the slots ``poll_masked`` consumed (the mask's peers) only."""
+            for p in range(self.ranks):
+                address = receive + (Int64(buffer) * self.ranks + p) * self.slab_bytes + slot
+                _reset_x4(address, Uint32(rank != p) & ((mask >> Uint32(p)) & Uint32(1)))
+
     class _FinalizeTransportKernel(LamportExchange):
         """The built-in cluster-8 finalize arithmetic on this module's transport.
 
@@ -746,6 +870,9 @@ if HAS_CUTE_DSL:
             self.warp_push = transport.reduction == "warp"
             self.entry_trigger = transport.trigger == "entry"
             self.prefetch = transport.prefetch
+            self.norm_early = transport.norm_early
+            self.skip_empty = transport.skip_empty
+            self.sparse = transport.sparse
             self.stamps = int(transport.stamps)
             self.pdl = pdl
 
@@ -768,6 +895,7 @@ if HAS_CUTE_DSL:
             weights: cute.Pointer,
             norm: cute.Pointer,
             out: cute.Pointer,
+            srcmask: cute.Pointer,
             control: cute.Pointer,
             receive: cute.Pointer,
             mcast: cute.Pointer,
@@ -793,6 +921,7 @@ if HAS_CUTE_DSL:
                 weights,
                 norm,
                 out,
+                srcmask,
                 control,
                 receive,
                 mcast,
@@ -827,6 +956,7 @@ if HAS_CUTE_DSL:
             weights: cute.Pointer,
             norm: cute.Pointer,
             out: cute.Pointer,
+            srcmask: cute.Pointer,
             control: cute.Pointer,
             receive: cute.Pointer,
             mcast: cute.Pointer,
@@ -895,6 +1025,10 @@ if HAS_CUTE_DSL:
                 if cutlass.const_expr(self.prefetch):
                     for k in cutlass.range_constexpr(TOP_K):
                         early_index.append(self.select_row(indices, rows, token, k)[0])
+                # norm_early: the norm gain is an immutable weight (``.nc``), safe to read before the wait.
+                norm_words = None
+                if cutlass.const_expr(self.norm_early):
+                    norm_words = _load_input_x4(norm.toint() + Int64(column) * 2, Uint32(1))
                 if cutlass.const_expr(self.pdl):
                     cute.arch.griddepcontrol_wait()
                     if cutlass.const_expr(self.entry_trigger):
@@ -902,6 +1036,13 @@ if HAS_CUTE_DSL:
                 if cutlass.const_expr(self.stamps != 0):
                     if tid == 0:
                         _stamp(stamp_base + 16, Uint32(block))
+                # sparse: the token's source mask (the placement's, written before FC1 started; read after the
+                # wait like the row map, issued first so it is in flight with the row loads).
+                mask = Uint32(0)
+                has = Uint32(0)
+                if cutlass.const_expr(self.sparse):
+                    mask = Uint32(_load_s32(srcmask.toint() + Int64(token) * 4))
+                    has = (mask >> Uint32(rank)) & Uint32(1)
 
                 # Selected rows and routing weights; invalid slots read nothing.
                 selection = Int64(token) * TOP_K
@@ -950,7 +1091,8 @@ if HAS_CUTE_DSL:
                         )
                         address = gemm_address + offset * 2
                         row_words.append(_load_row_x4(address, valid))
-                norm_words = _load_input_x4(norm.toint() + Int64(column) * 2, Uint32(1))
+                if cutlass.const_expr(not self.norm_early):
+                    norm_words = _load_input_x4(norm.toint() + Int64(column) * 2, Uint32(1))
 
                 # This call's buffer, then this CTA's arrival.
                 control_address = control.toint()
@@ -986,7 +1128,15 @@ if HAS_CUTE_DSL:
                         square_sum = (
                             square_sum + scaled_low * scaled_low + scaled_high * scaled_high
                         )
-                    partials.append(cute.arch.warp_reduction_sum(square_sum))
+                    if cutlass.const_expr(self.skip_empty):
+                        # skip_empty: an off-rank slot's words are zeros, so its sum is +0 on every
+                        # lane and its reduction +0; row_valid is per token, i.e. CTA-uniform.
+                        reduced_sum = Float32(0.0)
+                        if row_valid[k] != Uint32(0):
+                            reduced_sum = cute.arch.warp_reduction_sum(square_sum)
+                        partials.append(reduced_sum)
+                    else:
+                        partials.append(cute.arch.warp_reduction_sum(square_sum))
                 if cutlass.const_expr(self.stamps != 0):
                     if tid == 0:
                         _stamp(stamp_base + 32, _float_bits(partials[TOP_K - 1]))
@@ -1087,18 +1237,38 @@ if HAS_CUTE_DSL:
                 buffer = Int64(snapshot[0])
                 slot = self.slot_offset(token, column)
                 receive_address = receive.toint()
-                self.publish(own, buffer, slot, rank, mcast, peers)
+                if cutlass.const_expr(self.sparse):
+                    self.publish_masked(own, buffer, slot, rank, mcast, peers, has)
+                else:
+                    self.publish(own, buffer, slot, rank, mcast, peers)
                 if cutlass.const_expr(self.stamps != 0):
                     if tid == 0:
                         _stamp(stamp_base + 64, own[0])
                 values = cute.make_rmem_tensor(cute.make_layout((self.ranks, 4)), Uint32)
-                self.poll(
-                    values, own[0], own[1], own[2], own[3], buffer, slot, rank, receive_address
-                )
+                if cutlass.const_expr(self.sparse):
+                    self.poll_masked(
+                        values,
+                        own[0],
+                        own[1],
+                        own[2],
+                        own[3],
+                        buffer,
+                        slot,
+                        rank,
+                        receive_address,
+                        mask,
+                    )
+                else:
+                    self.poll(
+                        values, own[0], own[1], own[2], own[3], buffer, slot, rank, receive_address
+                    )
                 if cutlass.const_expr(self.stamps != 0):
                     if tid == 0:
                         _stamp(stamp_base + 80, values[self.ranks - 1, 0])
-                self.retire(buffer, slot, rank, receive_address)
+                if cutlass.const_expr(self.sparse):
+                    self.retire_masked(buffer, slot, rank, receive_address, mask)
+                else:
+                    self.retire(buffer, slot, rank, receive_address)
 
                 # The built-in sum: every rank's partial in rank order, FP32 from +0.
                 total_out = [Float32(0.0)] * VECTOR
@@ -1131,12 +1301,13 @@ if HAS_CUTE_DSL:
         Float32,  # weights
         BFloat16,  # norm
         BFloat16,  # out
+        Int32,  # srcmask (sparse only; any valid pointer otherwise)
         Uint32,  # control
         Uint32,  # receive
         Uint32,  # mcast
     ) + (Uint32,) * MAX_RANKS
     #: The built-in's assumptions: 4 bytes for the row map and the routing weights.
-    _POINTER_ALIGNMENTS = (16, 4, 4) + (16,) * (len(_POINTER_DTYPES) - 3)
+    _POINTER_ALIGNMENTS = (16, 4, 4, 16, 16, 4) + (16,) * (len(_POINTER_DTYPES) - 6)
 
     @functools.lru_cache(maxsize=32)
     def _compiled_kernel(
@@ -1165,6 +1336,91 @@ if HAS_CUTE_DSL:
                 stream,
                 options="--enable-tvm-ffi",
             )
+
+
+#: ---- (fusion SPARSE-FIN R3, sf_v2) in-server sparse routing ----------------------------------------------------------
+import collections as _collections
+import os as _os
+import threading as _threading
+import time as _time
+
+SPARSE_ENV = "MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE"
+SPARSE_MODE = _os.environ.get(SPARSE_ENV, "off").strip() or "off"
+if SPARSE_MODE not in ("off", "on", "shadow"):
+    raise ValueError(f"{SPARSE_ENV} must be off, on or shadow, got {SPARSE_MODE!r}")
+SPARSE_MIN_ROWS = int(_os.environ.get(SPARSE_ENV + "_MIN_ROWS", "80"))
+SPARSE_MAX_ROWS = int(_os.environ.get(SPARSE_ENV + "_MAX_ROWS", "128"))
+#: e2p data_ptr -> (e2p tensor, srcmask tensor). The e2p tensor is held, so its address cannot be reused by another tensor while
+#: it is registered: a lookup hit means ``indices`` is that table (or a view of it from its first element).
+_SRCMASK_REG = _collections.OrderedDict()
+_SRCMASK_REG_MAX = 8192
+_ROUTES = _collections.Counter()
+
+
+_LAST = [None]  # the latest registration not yet consumed by a finalize call: (e2p, srcmask, rows)
+
+
+def register_srcmask(e2p, srcmask):
+    """Called by the ring-buddy table program after it wrote ``e2p`` and ``srcmask`` for one call."""
+    key = e2p.data_ptr()
+    _SRCMASK_REG.pop(key, None)
+    _SRCMASK_REG[key] = (e2p, srcmask)
+    while len(_SRCMASK_REG) > _SRCMASK_REG_MAX:
+        _SRCMASK_REG.popitem(last=False)
+    _LAST[0] = (e2p, srcmask, e2p.numel() // TOP_K)
+
+
+def _lookup_srcmask(indices, num_tokens):
+    """(mask, how): the registered table ``indices`` is (``ptr``), else the latest unconsumed registration of the same row
+    count (``seq``: the layer's table program runs right before its expert call and finalize, the expert op may hand the
+    finalize its own row-map tensor); (None, reason) otherwise. Consumes the latest registration either way."""
+    last, _LAST[0] = _LAST[0], None
+    if indices.numel() != num_tokens * TOP_K:
+        return None, "shape"
+    e = _SRCMASK_REG.get(indices.data_ptr())
+    if e is not None and e[1].numel() >= num_tokens:
+        return e[1], "ptr"
+    if last is not None and last[2] == num_tokens:
+        return last[1], "seq"
+    return None, "nomask"
+
+
+def _route_log(rank, tokens, path):
+    key = (int(tokens), path)
+    _ROUTES[key] += 1
+    if _ROUTES[key] == 1:
+        print(
+            f"SPARSEFIN_ROUTE rank {rank} tokens {tokens} path {path} first (mode {SPARSE_MODE}, rows "
+            f"{SPARSE_MIN_ROWS}..{SPARSE_MAX_ROWS})",
+            flush=True,
+        )
+    if sum(_ROUTES.values()) % 4096 == 0:
+        print(
+            f"SPARSEFIN_ROUTES rank {rank} "
+            + " ".join(f"{t}:{p}:{n}" for (t, p), n in sorted(_ROUTES.items())),
+            flush=True,
+        )
+
+
+def _shadow_reader(ws):
+    s = torch.cuda.Stream(device=ws.device)
+    last = None
+    while True:
+        _time.sleep(30)
+        try:
+            with torch.cuda.stream(s):
+                v = torch.stack([ws._shadow_calls, ws._shadow_mism]).to("cpu", non_blocking=True)
+            s.synchronize()
+            cur = (int(v[0]), int(v[1]))
+            if cur != last:
+                print(
+                    f"SPARSEFIN_SHADOW rank {ws.rank} calls {cur[0]} mismatched_elements {cur[1]}",
+                    flush=True,
+                )
+                last = cur
+        except Exception as exc:  # noqa: BLE001 - reader only
+            print(f"SPARSEFIN_SHADOW_READER_ERROR rank {ws.rank} {exc!r}", flush=True)
+            return
 
 
 def _pdl_enabled() -> bool:
@@ -1325,7 +1581,8 @@ class FinalizeTransportWorkspace:
         #: The two-phase finalize of this workspace's TP8 calls of ``TP8_TWO_PHASE_MIN_TOKENS``.. tokens.
         self.two_phase = None
         self.two_phase_min_tokens = TP8_TWO_PHASE_MIN_TOKENS
-        if self.ranks == 8 and self.two_phase_min_tokens > 0:
+        self.sparse_ws = None
+        if self.ranks == 8 and self.two_phase_min_tokens > 0 and not transport.sparse:
             from . import finalize_two_phase as _two_phase
 
             self.two_phase = _two_phase.TwoPhaseWorkspace(
@@ -1336,8 +1593,23 @@ class FinalizeTransportWorkspace:
                 f"{_two_phase.MAX_TOKENS} tokens on the two-phase finalize (owner-reduce + multicast gather, "
                 f"{self.two_phase.nbytes / 2**20:.1f} MiB fabric per rank; the transport's arithmetic)"
             )
+        if self.ranks == 8 and SPARSE_MODE != "off" and not transport.sparse:
+            # collective on every rank alike (the knob is the deployment's env)
+            self.sparse_ws = FinalizeTransportWorkspace(
+                legacy, mapping, dataclasses.replace(transport, sparse=True), self.max_tokens
+            )
+            self._shadow_calls = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._shadow_mism = torch.zeros((), dtype=torch.int64, device=self.device)
+            self._shadow_thread = None
+            print(
+                f"SPARSEFIN_ARMED rank {self.rank} mode {SPARSE_MODE} rows {SPARSE_MIN_ROWS}..{SPARSE_MAX_ROWS} layout "
+                f"{self.max_tokens} two_phase_min {self.two_phase_min_tokens}",
+                flush=True,
+            )
 
-    def _launch(self, gemm, indices, weights, norm, out, rows, row_stride, tokens, eps, dry=0):
+    def _launch(
+        self, gemm, indices, weights, norm, out, rows, row_stride, tokens, eps, dry=0, srcmask=0
+    ):
         compiled = self._compiled_flat if tokens > CLUSTER8_TOKENS else self._compiled
         compiled(
             gemm,
@@ -1345,6 +1617,7 @@ class FinalizeTransportWorkspace:
             weights,
             norm,
             out,
+            srcmask if srcmask else self._fixed[0],
             *self._fixed,
             rows,
             row_stride,
@@ -1410,6 +1683,45 @@ class FinalizeTransportWorkspace:
 
         Calls the wide workspace takes go to it, every other call to the built-in.
         """
+        if self.sparse_ws is not None and SPARSE_MIN_ROWS <= num_tokens <= SPARSE_MAX_ROWS:
+            mask, how = _lookup_srcmask(indices, num_tokens)
+            if mask is None:
+                _route_log(self.rank, num_tokens, "served_" + how)
+            elif SPARSE_MODE == "on":
+                _route_log(self.rank, num_tokens, "sparse_" + how)
+                return self.sparse_ws.finalize_sparse(
+                    gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens, mask
+                )
+            else:
+                _route_log(self.rank, num_tokens, "shadow_" + how)
+                out = self._finalize_served(
+                    gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
+                )
+                sp = self.sparse_ws.finalize_sparse(
+                    gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens, mask
+                )
+                self._shadow_mism += (out.view(torch.int16) != sp.view(torch.int16)).sum()
+                self._shadow_calls += 1
+                if self._shadow_thread is None:
+                    self._shadow_thread = _threading.Thread(
+                        target=_shadow_reader, args=(self,), daemon=True
+                    )
+                    self._shadow_thread.start()
+                return out
+        return self._finalize_served(
+            gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
+        )
+
+    def _finalize_served(
+        self,
+        gemm2_output: torch.Tensor,
+        indices: torch.Tensor,
+        routing_weights: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """The default ``finalize`` statements."""
         if self._two_phase_takes(num_tokens):
             return self._finalize_two_phase(
                 gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens
@@ -1432,6 +1744,102 @@ class FinalizeTransportWorkspace:
             gemm2_output.data_ptr() if rows > 0 else 0,
             indices.data_ptr(),
             routing_weights.data_ptr(),
+            norm_weight.data_ptr(),
+            out.data_ptr(),
+            rows,
+            row_stride,
+            num_tokens,
+            float(eps),
+        )
+        return out
+
+    def finalize_sparse(
+        self,
+        gemm2_output: torch.Tensor,
+        indices: torch.Tensor,
+        routing_weights: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        num_tokens: int,
+        srcmask: torch.Tensor,
+    ) -> torch.Tensor:
+        """``finalize`` of 1..``max_tokens`` tokens in ONE launch of this (``sparse``) transport with the
+        tokens' source masks (``srcmask`` int32 [>= num_tokens]); validated in built-in-sized slices."""
+        if not self.transport.sparse:
+            raise ValueError("finalize_sparse needs a Transport(sparse=True) workspace")
+        if not (isinstance(num_tokens, int) and 1 <= num_tokens <= self.max_tokens):
+            raise ValueError(
+                f"finalize_sparse takes 1..{self.max_tokens} tokens, got {num_tokens!r}"
+            )
+        if (
+            srcmask.dtype != torch.int32
+            or not srcmask.is_contiguous()
+            or srcmask.device != self.device
+            or srcmask.numel() < num_tokens
+        ):
+            raise ValueError(
+                "srcmask must be a contiguous int32 device tensor of >= num_tokens entries"
+            )
+        if self.legacy._closed:
+            raise RuntimeError("the wrapped MuseSparkOpen finalize workspace is closed")
+        top_k = _legacy._TOP_K
+        flat_indices = indices.reshape(-1)
+        flat_weights = routing_weights.reshape(-1)
+        rows = row_stride = None
+        for begin in range(0, num_tokens, BUILTIN_MAX_TOKENS):
+            count = min(BUILTIN_MAX_TOKENS, num_tokens - begin)
+            slots = slice(begin * top_k, (begin + count) * top_k)
+            rows, row_stride = self.legacy._validate(
+                gemm2_output, flat_indices[slots], flat_weights[slots], norm_weight, eps, count
+            )
+        out = torch.empty((num_tokens, HIDDEN), dtype=torch.bfloat16, device=self.device)
+        self._launch(
+            gemm2_output.data_ptr() if rows > 0 else 0,
+            flat_indices.data_ptr(),
+            flat_weights.data_ptr(),
+            norm_weight.data_ptr(),
+            out.data_ptr(),
+            rows,
+            row_stride,
+            num_tokens,
+            float(eps),
+            0,
+            srcmask.data_ptr(),
+        )
+        return out
+
+    def finalize_dense_one(
+        self,
+        gemm2_output: torch.Tensor,
+        indices: torch.Tensor,
+        routing_weights: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """The served one-shot kernel of 1..``max_tokens`` tokens in ONE launch (the bench's dense arm at 129..256
+        tokens, where ``finalize`` would route to the built-in / chunked paths)."""
+        if self.transport.sparse:
+            raise ValueError("finalize_dense_one needs a dense transport")
+        if not (isinstance(num_tokens, int) and 1 <= num_tokens <= self.max_tokens):
+            raise ValueError(
+                f"finalize_dense_one takes 1..{self.max_tokens} tokens, got {num_tokens!r}"
+            )
+        top_k = _legacy._TOP_K
+        flat_indices = indices.reshape(-1)
+        flat_weights = routing_weights.reshape(-1)
+        rows = row_stride = None
+        for begin in range(0, num_tokens, BUILTIN_MAX_TOKENS):
+            count = min(BUILTIN_MAX_TOKENS, num_tokens - begin)
+            slots = slice(begin * top_k, (begin + count) * top_k)
+            rows, row_stride = self.legacy._validate(
+                gemm2_output, flat_indices[slots], flat_weights[slots], norm_weight, eps, count
+            )
+        out = torch.empty((num_tokens, HIDDEN), dtype=torch.bfloat16, device=self.device)
+        self._launch(
+            gemm2_output.data_ptr() if rows > 0 else 0,
+            flat_indices.data_ptr(),
+            flat_weights.data_ptr(),
             norm_weight.data_ptr(),
             out.data_ptr(),
             rows,

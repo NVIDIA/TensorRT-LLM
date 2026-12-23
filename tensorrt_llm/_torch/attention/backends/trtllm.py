@@ -2258,7 +2258,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             q_hidden_size = self.num_heads * self.head_dim
             qkv_hidden_size = q_hidden_size + 2 * self.num_kv_heads * self.head_dim
             has_q_only = q.size(-1) == q_hidden_size
-            forward_args.is_fused_qkv = q.size(-1) == qkv_hidden_size
+            # Context-prep fold, mode 2: the raw projection a PP ctx fmk library folds (2*(H+G)*d) counts as fused qkv.
+            ck2_raw = (getattr(self, "_ck2_fold", None) is not None
+                       and q.size(-1) == 2 *
+                       (q_hidden_size + self.num_kv_heads * self.head_dim))
+            forward_args.is_fused_qkv = q.size(-1) == qkv_hidden_size or ck2_raw
             forward_args.update_kv_cache = not has_q_only
         else:
             forward_args.is_fused_qkv = not metadata.is_cross and k is None
@@ -2407,7 +2411,10 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             if forward_args.is_fused_qkv:
                 qkv_hidden_size = (self.num_heads +
                                    2 * self.num_kv_heads) * self.head_dim
-                assert q.shape[1] == qkv_hidden_size
+                assert q.shape[1] == qkv_hidden_size or (
+                    getattr(self, "_ck2_fold", None) is not None
+                    and q.shape[1] == 2 *
+                    (self.num_heads + self.num_kv_heads) * self.head_dim)
             else:
                 q_hidden_size = self.num_heads * self.head_dim
                 assert q.shape[1] == q_hidden_size
@@ -2513,6 +2520,13 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             if fmha is None:
                 raise RuntimeError(
                     "No TRT-LLM attention FMHA library supports this request.")
+            if (getattr(self, "_ck2_fold", None) is not None and q.dim() == 2
+                    and q.shape[1] == 2 *
+                (self.num_heads + self.num_kv_heads) * self.head_dim
+                    and not hasattr(fmha, "_ck2_prep_eager")):
+                raise RuntimeError(
+                    f"Context-prep fold: mode-2 raw projection reached {type(fmha).__name__} "
+                    f"(layer {self.layer_idx}), which cannot fold or prep it")
             if metadata.is_cuda_graph or not fmha.supports_workspace_reclamation:
                 # Conservatively disable reclamation for metadata used by graphs
                 # or backends that can retain staged workspace state.

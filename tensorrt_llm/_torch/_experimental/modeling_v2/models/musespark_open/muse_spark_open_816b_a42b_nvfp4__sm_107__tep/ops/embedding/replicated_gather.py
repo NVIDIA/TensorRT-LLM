@@ -158,8 +158,13 @@ def _replicated_embedding_gather2_kernel(
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
     LAUNCH_WITH_PDL: tl.constexpr = False,
+    local_ptr=None,
+    local_id=-1,
+    LOCAL_ROW: tl.constexpr = False,
 ):
     # _replicated_embedding_gather_kernel's body, with the same bits also stored to copy_ptr.
+    # LOCAL_ROW (MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK): rows of id ``local_id`` read ``local_ptr``,
+    # a rank-local copy of that table row (the same bits), instead of the fabric table.
     row = tl.program_id(0)
     chunk = tl.program_id(1)
     if LAUNCH_WITH_PDL:
@@ -171,18 +176,75 @@ def _replicated_embedding_gather2_kernel(
     cols = chunk * BLOCK + tl.arange(0, BLOCK)
     in_row = cols < HIDDEN
     source = tl.where(valid, token, 0) * HIDDEN
-    bits = tl.load(table_ptr + source + cols, mask=in_row & valid, other=0)
+    if LOCAL_ROW:
+        if token == local_id:
+            bits = tl.load(local_ptr + cols, mask=in_row, other=0)
+        else:
+            bits = tl.load(table_ptr + source + cols, mask=in_row & valid, other=0)
+    else:
+        bits = tl.load(table_ptr + source + cols, mask=in_row & valid, other=0)
     magnitude = bits.to(tl.int32) & 0x7FFF
     bits = tl.where(magnitude == 0, tl.zeros_like(bits), bits)
     tl.store(out_ptr + row.to(tl.int64) * HIDDEN + cols, bits, mask=in_row)
     tl.store(copy_ptr + row.to(tl.int64) * HIDDEN + cols, bits, mask=in_row)
 
 
-def replicated_embedding_gather_twice(table: torch.Tensor, ids: torch.Tensor, pdl: bool = False):
+#: MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK (default off = the default gather): the drafter's
+#: noise block is ``[bonus, MASK x 7]`` per request, so 7 of its 8 rows read the mask token's row, which the fabric
+#: table holds on one peer rank (every rank's 7 B mask rows are remote reads of the same 16 KB). With the knob on,
+#: ``replicated_embedding_gather_twice(..., local_id=MASK)`` reads those rows from a rank-local copy of that row,
+#: made once per (table, id) outside graph capture. Bit copies either way: bitwise.
+_LOCAL_ROWS = {}
+_LOCAL_MISSED = set()
+
+
+def local_row_enabled() -> bool:
+    import os
+
+    v = os.environ.get("MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK", "").strip().lower()
+    if v in ("", "0", "off"):
+        return False
+    if v in ("1", "on"):
+        return True
+    raise ValueError(
+        f"MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK is unset, 0, off, 1 or on, got {v!r}"
+    )
+
+
+def local_row(table: torch.Tensor, token: int):
+    """The rank-local copy of ``table[token]`` (bf16 bits, -0.0 kept: the kernel canonicalizes), or None when it
+    does not exist yet and cannot be made now (inside a CUDA graph capture)."""
+    key = (table.data_ptr(), tuple(table.shape), int(token))
+    row = _LOCAL_ROWS.get(key)
+    if row is None:
+        from tensorrt_llm.logger import logger
+
+        if torch.cuda.is_current_stream_capturing() or not 0 <= int(token) < table.shape[0]:
+            if key not in _LOCAL_MISSED:
+                _LOCAL_MISSED.add(key)
+                logger.warning(
+                    f"[musespark_open] DRAFTER_NOISE_LOCAL_MASK: no local row of id {int(token)} yet "
+                    "(first call under graph capture or id outside the table): this call reads the fabric table"
+                )
+            return None
+        row = table[int(token)].clone()
+        torch.cuda.current_stream(table.device).synchronize()
+        _LOCAL_ROWS[key] = row
+        logger.info(
+            f"[musespark_open] DRAFTER_NOISE_LOCAL_MASK: rank-local copy of table row {int(token)} made "
+            f"({row.numel() * row.element_size()} B); the noise gather reads its mask rows from it"
+        )
+    return row
+
+
+def replicated_embedding_gather_twice(
+    table: torch.Tensor, ids: torch.Tensor, pdl: bool = False, local_id=None
+):
     """``(out, copy)``: ``replicated_embedding_gather(table, ids)`` and a second tensor with its bytes.
 
     One launch in place of the gather and a later ``out.clone()`` (the drafter's residual).
     ``pdl``: launched with PDL, waiting before its first read and releasing its dependent after.
+    ``local_id``: rows of that id read a rank-local copy of its table row (same bits; ``local_row``).
     """
     vocab, hidden = table.shape
     out = torch.empty((*ids.shape, hidden), dtype=table.dtype, device=table.device)
@@ -190,6 +252,7 @@ def replicated_embedding_gather_twice(table: torch.Tensor, ids: torch.Tensor, pd
     rows = ids.numel()
     if rows == 0:
         return out, copy
+    local = local_row(table, local_id) if local_id is not None else None
     _replicated_embedding_gather2_kernel[(rows, triton.cdiv(hidden, BLOCK))](
         table.view(torch.int16),
         ids.reshape(-1),
@@ -199,6 +262,11 @@ def replicated_embedding_gather_twice(table: torch.Tensor, ids: torch.Tensor, pd
         HIDDEN=hidden,
         BLOCK=BLOCK,
         **({"LAUNCH_WITH_PDL": True, "launch_pdl": True} if pdl else {}),
+        **(
+            {"local_ptr": local.view(torch.int16), "local_id": int(local_id), "LOCAL_ROW": True}
+            if local is not None
+            else {}
+        ),
         num_warps=4,
     )
     return out, copy

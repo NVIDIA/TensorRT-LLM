@@ -40,11 +40,34 @@ from ..._tep import module as _tep_module
 _library = _tep_module("kernels.fmk_context_fmha.attention")
 _fmk = _tep_module("ops.attention.context_fmha_fmk")
 
+#: ``MUSESPARK_OPEN_PP_FMK_V53=1`` runs the stage libraries (full-attention layers
+#: here, sliding-window layers in ``stage_swa``) on the served TEP4 ctx kernel instead of the TEP
+#: library's default build: ``ops/attention/context_fmha_fmk_v53`` with ``attention_v53``'s build
+#: (``KERNEL_KWARGS``: pair-shared S, l_mma row sums of the E4M3 P the P.V used, dual MMA issue;
+#: ``TRIPLE_KWARGS`` on the steps its ``_triple`` route takes) and its planner / workspace. Same
+#: thop preprocess and call path; the kernel is then order-only against the served TEP4 ctx
+#: (head-count and plan differences only). Unset or ``0`` (default): the default build.
+V53_ENV = "MUSESPARK_OPEN_PP_FMK_V53"
+_V53_RAW = __import__("os").environ.get(V53_ENV, "").strip()
+if _V53_RAW not in ("", "0", "1"):
+    raise ValueError(f"{V53_ENV} must be 0 or 1, got {_V53_RAW!r}")
+V53 = _V53_RAW == "1"
+#: The op (planner, workspace, kernel) of the stage libraries.
+_op = _tep_module("ops.attention.context_fmha_fmk_v53") if V53 else _fmk
+
+
+def stage_kernel_kwargs(window: int = 0) -> dict:
+    """The build arguments of a stage call: the v53 build under ``V53`` (``KERNEL_KWARGS``; the
+    caller routes ``TRIPLE_KWARGS``), else the default build's (sliding-window calls: ``kernel_kwargs``)."""
+    if V53:
+        return dict(_tep_module("kernels.fmk_context_fmha.attention_v53").KERNEL_KWARGS)
+    return dict(_library.kernel_kwargs()) if window else {}
+
 
 def _plan(q_lens, kv_lens, num_ctas: int, device) -> _fmk.FmkPlan:
     """The planner's work units of one context call at the stage's heads."""
     num_heads, num_kv_heads = _dispatch.FMK_STAGE_HEADS
-    return _fmk.plan_context_fmha(
+    return _op.plan_context_fmha(
         q_lens,
         kv_lens,
         num_ctas=num_ctas,
@@ -136,10 +159,21 @@ def stage_warm_up(device: torch.device, num_ctas: int, workspace: _fmk.FmkWorksp
         (1, num_heads, _fmk.HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=device
     )
     plan = _plan((1,), (pages * _fmk.PAGE,), num_ctas, device)
-    _fmk.paged_context_fmha_fmk(
-        q, pool, table, cu_q, kv_lens, plan, scales[0:1], scales[1:2], out, workspace=workspace
+    _op.paged_context_fmha_fmk(
+        q,
+        pool,
+        table,
+        cu_q,
+        kv_lens,
+        plan,
+        scales[0:1],
+        scales[1:2],
+        out,
+        workspace=workspace,
+        **stage_kernel_kwargs(),
     )
-    if plan.merge_meta is None or not bool(torch.isfinite(out).all()):
+    torch.cuda.synchronize(device)
+    if (plan.merge_meta is None and not V53) or not bool(torch.isfinite(out).all()):
         raise ValueError(
             f"{_dispatch.TAG} fmk_pure_context_fmha: the warm-up call did not run as planned "
             f"(merges {0 if plan.merge_meta is None else plan.merge_meta.shape[0]})"
@@ -154,12 +188,18 @@ def stage_prepare(device: torch.device, num_ctas: int) -> _fmk.FmkWorkspace:
     construction, so the active dispatch modes are popped while they run.
     """
     with _disable_current_modes():
-        workspace = _fmk.FmkWorkspace()
-        workspace.reserve(_fmk.max_slots(num_ctas), _library.NUM_INST, device)
+        workspace = _op.FmkWorkspace()
+        workspace.reserve(_op.max_slots(num_ctas), _library.NUM_INST, device)
         if workspace.part_o.is_meta or workspace.part_ml.is_meta:
             raise ValueError(f"{_dispatch.TAG} fmk_pure_context_fmha: the workspace has no storage")
         stage_warm_up(device, num_ctas, workspace)
     return workspace
+
+
+class StageFmkPureContextFmha(_library.FmkPureContextFmha):
+    """``FmkPureContextFmha`` on a pipeline stage (under ``V53``, the served v53 kernel)."""
+
+    KERNEL_V53 = V53
 
 
 @dataclasses.dataclass
@@ -183,7 +223,7 @@ class StageInstall:
             index = next(i for i, fmha in enumerate(libs) if isinstance(fmha, FallbackFmha))
             libs.insert(
                 index,
-                _library.FmkPureContextFmha(attn, libs[index], self.plans, self.workspace),
+                StageFmkPureContextFmha(attn, libs[index], self.plans, self.workspace),
             )
             attn._fmha_manager._cache.clear()
         return len(self.chosen)

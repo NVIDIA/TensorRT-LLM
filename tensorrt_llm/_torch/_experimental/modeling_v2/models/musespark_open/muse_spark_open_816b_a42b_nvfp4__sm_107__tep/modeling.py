@@ -413,6 +413,7 @@ rejection path.
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -1441,9 +1442,9 @@ _SM107_TEP4_CONTEXT_PATHS = frozenset({"context_sequence_parallel", "context_pre
 _PREFETCH_LEVERS = frozenset({"graph_start_qkv_prefetch"})
 #: The levers both sm107 compositions serve on top of their paths: the executor's step loop
 #: on the execution stream and its incremental block-offset copy, the windowed commit's
-#: parallel form (a windowed arena), the head sampler's cooperative kernel A and the
-#: sliding-window decode block on long key splits. Each lever's rule (``levers.LEVERS``)
-#: decides where it is on.
+#: parallel form (a windowed arena), the head sampler's cooperative kernel A, the
+#: sliding-window decode block on long key splits, the bounded device spin-waits and rs_fast's
+#: top-k grid descent. Each lever's rule (``levers.LEVERS``) decides where it is on.
 _SM107_LEVERS = frozenset(
     {
         "step_loop_on_execution_stream",
@@ -1451,6 +1452,8 @@ _SM107_LEVERS = frozenset(
         "windowed_commit_parallel",
         "head_sampler_coop_fold",
         "swa_block_long_splits",
+        "spin_timeout",
+        "rs_fast_top_k_grid",
     }
 )
 #: The levers sm107 TEP8 adds: the drafter's fused context-K/V side chain, its early fc fork and
@@ -1464,6 +1467,8 @@ _SM107_TEP8_LEVERS = frozenset(
         "drafter_preamble_from_commit",
         "head_multimem_gather",
         "packed_prep_append",
+        # The TP8 drafter GEMM pins at 256..512 rows (on only by its knob).
+        "drafter_gemm_pin",
     }
 )
 #: The levers of the single-request decode schedule sm107 TEP8 also serves
@@ -1613,6 +1618,8 @@ _SM107_TEP8_LL_LEVERS = frozenset(
         "tep8_fc_shard_wide",
         "tep8_ring_buddy_wide",
         "tep8_ring_buddy_pdl",
+        "prerouted_p2t_spread_pad",
+        "tep8_ring_buddy_wide_meta",
         "tep8_tile_placement",
         "tep8_router_push",
         "tep8_router_prewait",
@@ -1623,6 +1630,10 @@ _SM107_TEP8_LL_LEVERS = frozenset(
         "tep8_unpool_direct_wide",
         "tep8_pool_programmatic_fork",
         "tep8_wide_projection_gathers",
+        # The DFlash capture written by the wide direct boundary on the
+        # 16 / 24-row steps (tep8_unpool_direct_wide builds its capture variants already; off
+        # unless its knob, as at TEP4). Same bytes as the cast + copy-engine copy it replaces.
+        "wide_capture_fold",
     }
 )
 
@@ -1810,8 +1821,15 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Tep(MuseSparkOpenOmniForCondition
         With ``attention_output_into_hop`` it then checks the kernel the
         published o_proj runs (``verify_direct_publish``, collective, needs the
         loaded weight). Under ``NO_PATHS`` this is the built-in load and nothing
-        else.
+        else, after the prewarm below.
+
+        First, on every plan, the FlashInfer artifact prewarm (``cubin_prewarm.prewarm``,
+        collective): the artifact fetches and module loads of FlashInfer's trtllm-gen MoE
+        happen here, agreed on every rank, instead of lazily inside the first armed step.
         """
+        from .. import cubin_prewarm as _cubin_prewarm
+
+        _cubin_prewarm.prewarm(self.model_config.mapping)
         result = _weights.load(self, weights, weight_mapper)
         plan = self._plan
         if not plan:
@@ -1819,6 +1837,12 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Tep(MuseSparkOpenOmniForCondition
         _weights.install_loaded_features(
             self.llm.model, self.model_config.mapping, plan, device_compute_capability()
         )
+        # H1 (MUSESPARK_OPEN_H1_GROUP): the NVFP4 layers' decode MoE on the two-group EP16 domain, after every
+        # expert path is installed (collective over the domain and this group)
+        if os.environ.get("MUSESPARK_OPEN_H1_GROUP", "").strip():
+            from .kernels.h1_shared import install as _h1_shared
+
+            _h1_shared.install(self.llm.model, self.model_config.mapping)
         # The token embedding after the experts, so the expert replication's
         # all-gather and this one's never interleave.
         _weights.install_embedding_features(self.llm.model, self.model_config.mapping, plan)

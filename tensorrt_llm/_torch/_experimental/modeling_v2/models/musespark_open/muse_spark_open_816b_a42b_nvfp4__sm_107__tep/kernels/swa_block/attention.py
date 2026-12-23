@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """``swa_block``: a sliding-window layer's decode attention block in fewer launches.
 
 With ``preattn_prep`` and ``swa_paged_decode`` a sliding-window decode step runs, between the QKV
@@ -93,6 +94,7 @@ from tensorrt_llm.logger import logger
 from ...attention import MuseSparkOpenTepAttention, MuseSparkOpenTepDecodeAttention
 from ...dispatch import LAUNCH_PDL
 from ...ops.attention import swa_block as _swa_ops
+from ...ops.attention import swa_t5o2_tep8 as _t5o2
 from ...ops.attention.paged_decode_attention import window_splits
 from ...ops.attention.preattn_prep import HEAD_DIM, preattn_prep
 from ...ops.attention.swa_block import (
@@ -210,6 +212,10 @@ class _SwaBlock:
     _swa_multi: bool = False
     _swa_multi_max: int = MULTI_MAX_REQUESTS
     _swa_batch_prefetch: bool = False
+    #: tp4attn O2 at TEP8 (``install_multi`` with MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2=1, 2 KV heads): R_MIN..R_MAX-sequence decode
+    #: steps run O2 HKV 2 (``_t5o2_tep8_takes``) instead of the served chain; multi_request_prep_append stands down on them.
+    _swa_t5o2_tep8: bool = False
+    _swa_t5o2_tep8_static: Optional[str] = None
     _swa_blocks_per_program: Union[int, str] = 1
     _swa_block: Optional[SwaBlockPlan]
     _swa_raw: bool
@@ -373,7 +379,12 @@ class _SwaBlock:
             # launch at prep's entry.
             q = self._prep_now(q, trigger_at_entry=True)
             raw = False
-        gate = self._swa_gate if plan.fused_gate and self._fits_fused_gate(q) else None
+        # tp4attn O2 at TEP8: the kernel applies the norm-gate itself at any row count, so its in-band
+        # steps keep the raw gate view past the Triton norm-gate's 128-row limit.
+        t5_gate = (
+            self._swa_t5o2_tep8 and _t5o2.in_band(requests, self.num_key_value_heads)
+        ) and self._swa_gate is not None
+        gate = self._swa_gate if plan.fused_gate and (self._fits_fused_gate(q) or t5_gate) else None
         logger.info_once(
             f"[musespark_open] swa_block: sliding-window decode attention block runs swa_block "
             f"(fused_prep={raw}, fused_gate={gate is not None}, q_fp8={decode.q_fp8})",
@@ -416,6 +427,32 @@ class _SwaBlock:
             and 0 < rows <= 128
         )
 
+    def _t5o2_tep8_takes(self, md) -> bool:
+        """Whether this layer's step runs O2 HKV 2 (``ops/attention/swa_t5o2_tep8.route``): the same host-only decision in
+        ``multi_request_prep_append``'s forward (stand down) and in ``_step_requests``; in-band declines logged once per reason."""
+        if not self._swa_t5o2_tep8:
+            return False
+        routed, why = _t5o2.route(
+            num_kv_heads=self.num_key_value_heads,
+            num_q_heads=self.num_heads,
+            sliding=self.is_sliding,
+            num_seqs=int(getattr(md, "num_seqs", 0)),
+            num_generations=int(getattr(md, "num_generations", -1)),
+            num_contexts=int(getattr(md, "num_contexts", 0)),
+            beam_width=int(getattr(md, "beam_width", 1)),
+            rows=int(getattr(md, "num_tokens", 0)),
+            seq_lens=getattr(md, "seq_lens", None),
+            ready=lambda: _swa_ops.t5o2_tep8_ready(torch.cuda.current_device()),
+            static_why=self._swa_t5o2_tep8_static,
+        )
+        if why is not None:
+            logger.warning_once(
+                f"[musespark_open] swa_block swa_t5o2_tep8: a {getattr(md, 'num_seqs', '?')}-request TEP8 decode step keeps the "
+                f"served chain: {why}",
+                key=f"musespark_open.swa_block.t5o2_decline_{getattr(md, 'num_seqs', '?')}_{why}",
+            )
+        return routed
+
     def _step_requests(self, md) -> int:
         """The sequences of this step the block takes in one call: 1, or under ``_swa_multi`` the
         2..``_swa_multi_max`` generation sequences of a step whose host ``seq_lens`` are all
@@ -441,6 +478,9 @@ class _SwaBlock:
             wide = _swa_ops.cl8_tep8_requests()
             if n <= wide and _swa_ops.cl8_tep8_ready(torch.cuda.current_device()):
                 cap = wide
+        if self._swa_t5o2_tep8 and self._t5o2_tep8_takes(md):
+            # tp4attn O2 at TEP8: R_MIN..R_MAX sequences at 2 KV heads (prep-append stood down on them).
+            cap = max(cap, n)
         if (
             not 2 <= n <= cap
             or md.num_generations != n
@@ -489,6 +529,15 @@ class _SwaBlock:
         op = swa_block_multi_attention if multi else swa_block_attention
         keys = self._swa_block.split_keys(rows)
         extra = {}
+        o2_routed = (
+            multi and self._swa_t5o2_tep8 and _t5o2.in_band(requests, self.num_key_value_heads)
+        )
+        if o2_routed:
+            logger.info_once(
+                f"[musespark_open] swa_block swa_t5o2_tep8: {requests}-request TEP8 decode steps run swa_t5 O2 HKV 2 in one launch "
+                "(the served chain stands down)",
+                key=f"musespark_open.swa_block.t5o2_{requests}",
+            )
         if multi and requests > MULTI_MAX_REQUESTS and self.num_key_value_heads == 4:
             # batch_swa_block: the o_proj weight the multi-request decode prep would have
             # asked the L2 for on this step, now asked by the split grid.
@@ -571,6 +620,8 @@ class _SwaBlock:
         attention._swa_gated = False
         attention._swa_position_ids = None
         attention._swa_blocks_per_program = 1
+        attention._swa_t5o2_tep8 = False
+        attention._swa_t5o2_tep8_static = None
         return attention
 
 
@@ -649,6 +700,9 @@ def install_multi(
     count = 0
     one2 = 0
     batch = 0
+    t5o2 = []
+    if _t5o2.ENABLED and _t5o2.BAND_ERROR:
+        raise ValueError(_t5o2.BAND_ERROR)
     for layer in model.layers:
         attention = layer.self_attn
         if not attention.is_sliding:
@@ -682,6 +736,12 @@ def install_multi(
             if hasattr(attention, "_mr_append_min_seqs"):
                 attention._mr_append_min_seqs = max(attention._mr_append_min_seqs, max_requests + 1)
             batch += 1
+        if (
+            _t5o2.ENABLED
+            and attention.num_key_value_heads == _t5o2.KV_HEADS
+            and attention.num_heads == _t5o2.Q_HEADS
+        ):
+            t5o2.append(attention)
         count += 1
     logger.info(
         f"[musespark_open] wide_swa_block: swa_block on decode steps of 2..{MULTI_MAX_REQUESTS} "
@@ -701,7 +761,48 @@ def install_multi(
             f"prefetch {'on' if o_proj_prefetch else 'off'}); multi_request_prep_append stands "
             "down for them"
         )
+    _install_t5o2_tep8(t5o2)
     return count
+
+
+def _install_t5o2_tep8(attentions) -> int:
+    """tp4attn O2 at TEP8: mark ``attentions`` (the 2-KV-head sliding-window layers), record each layer's static ineligibility, and
+    compile O2 HKV 2 on this rank's device now, before any CUDA-graph capture. A failed compile
+    leaves every layer on the served path (logged). Returns the number of layers marked."""
+    if not _t5o2.ENABLED:
+        return 0
+    if not attentions:
+        logger.info(
+            f"[musespark_open] swa_block swa_t5o2_tep8: {_t5o2.KNOB}=1 but no sliding-window layer has {_t5o2.KV_HEADS} KV / "
+            f"{_t5o2.Q_HEADS} query heads per rank; inactive"
+        )
+        return 0
+    device = torch.device("cuda", torch.cuda.current_device())
+    try:
+        fn = _swa_ops.t5o2_tep8_precompile(device)
+    except Exception as e:  # noqa: BLE001
+        logger.error(
+            f"[musespark_open] swa_block swa_t5o2_tep8: the O2 HKV 2 build did not compile ({type(e).__name__}: "
+            f"{' '.join(str(e).split())[:300]}); {_t5o2.KNOB} inactive, every step keeps the served path"
+        )
+        return 0
+    static = {}
+    for attention in attentions:
+        why = None
+        if attention._qkv_layout_inverse is not None:
+            why = "permuted projection layout (swa_t5: raw [q|gate] rows)"
+        elif attention.skip_rope:
+            why = "no RoPE (swa_t5: RoPE)"
+        attention._swa_t5o2_tep8_static = why
+        attention._swa_t5o2_tep8 = True
+        static[why] = static.get(why, 0) + 1
+    logger.info(
+        f"[musespark_open] swa_block swa_t5o2_tep8: TEP8 decode steps of {_t5o2.BAND[0]}..{_t5o2.BAND[1]} requests run swa_t5 O2 "
+        f"HKV 2 on {len(attentions)} sliding-window layers (precompiled on device {torch.cuda.current_device()}, cubin {fn[6]}; "
+        f"static ineligibility { {k: v for k, v in static.items() if k} or 'none' }); the served chain (multi_request_prep_append + "
+        f"FMHA + norm-gate) stands down on them; ORDER-ONLY vs the served chain"
+    )
+    return len(attentions)
 
 
 __all__ = ["AUTO", "SwaBlockPlan", "attention_class", "install_multi", "log_installed"]

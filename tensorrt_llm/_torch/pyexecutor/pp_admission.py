@@ -75,6 +75,24 @@ ADMISSION_REPORT_KEY = "admission"
 MAX_LOGGED_HOLDS = 16
 
 
+def age_lead_first(candidates: Sequence[Any], is_lead: Any) -> Tuple[List[Any], int]:
+    """Stable partition of the ledger's candidates: those ``is_lead`` marks first (age lead).
+
+    Order within each part is kept, so with the leads already in front (the
+    usual case: candidates come oldest first) nothing moves.
+
+    Returns:
+        ``(reordered, moved)``: the candidates, and how many leads changed position.
+    """
+    lead = [c for c in candidates if is_lead(c)]
+    if not lead:
+        return list(candidates), 0
+    lead_ids = {id(c) for c in lead}
+    reordered = lead + [c for c in candidates if id(c) not in lead_ids]
+    moved = sum(1 for i, c in enumerate(reordered) if id(c) in lead_ids and candidates[i] is not c)
+    return reordered, moved
+
+
 def blocks_for(num_tokens: int, tokens_per_block: int) -> int:
     """Upper bound of the blocks ``num_tokens`` new tokens take in one life cycle (0 for none)."""
     if num_tokens <= 0:

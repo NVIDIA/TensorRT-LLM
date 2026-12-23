@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """The DFlash 2 sampled path walk and its draft distributions, in one launch.
 
 Rejection sampling drafts each block position under the token drawn before it
@@ -80,6 +81,10 @@ class DraftPathSample(OpWrapper):
     """
 
     ARCHS = frozenset({Arch.SM_107})
+    #: ``draft_path_sample_lattice`` instead of the served launch (``head_tail.install``, ``MUSESPARK_OPEN_DRAFT_HEAD_TAIL=1``).
+    force_lattice = False
+    #: ``MUSESPARK_OPEN_DRAFT_HEAD_TAIL=shadow``: the tail whose counters record lattice-vs-served mismatches.
+    shadow_tail = None
 
     note = """
     Metadata consumed: none. One launch: grid B x 1024 threads (512 above 128
@@ -113,7 +118,29 @@ class DraftPathSample(OpWrapper):
         slots: Optional[torch.Tensor] = None,
         block: int = 0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        tokens, probs = torch.ops.musespark_open_sm107_head_sampler.draft_path_sample(
+        library = torch.ops.musespark_open_sm107_head_sampler
+        op = library.draft_path_sample_lattice if self.force_lattice else library.draft_path_sample
+        shadow = self.shadow_tail
+        if shadow is not None:
+            # The lattice first, then the served launch: the served chain's draft_probs writes are the last ones.
+            lattice_tokens, lattice_probs = library.draft_path_sample_lattice(
+                edges,
+                unary,
+                candidate_ids,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                seed,
+                offset,
+                slot_base,
+                slot_span,
+                draft_probs,
+                slots,
+                block,
+            )
+            op = library.draft_path_sample
+        tokens, probs = op(
             edges,
             unary,
             candidate_ids,
@@ -126,6 +153,53 @@ class DraftPathSample(OpWrapper):
             slot_base,
             slot_span,
             draft_probs,
+            slots,
+            block,
+        )
+        if shadow is not None:
+            shadow.shadow_compare(2, (tokens, lattice_tokens), (probs, lattice_probs))
+        return tokens, probs.transpose(0, 1)
+
+    def lattice_cq(
+        self,
+        edges: torch.Tensor,
+        unary: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        min_ps: torch.Tensor,
+        seed: torch.Tensor,
+        offset: torch.Tensor,
+        slot_base: int,
+        slot_span: int,
+        cq_ids: torch.Tensor,
+        cq_p: torch.Tensor,
+        cq_valid: torch.Tensor,
+        slots: torch.Tensor,
+        block: int = 0,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The lattice form that also writes rs_fast's compact-q records of every request's slot.
+
+        ``cq_ids[slots[b], t] = candidate_ids[b, t]`` (int32), ``cq_p[slots[b], t]`` = position ``t``'s distribution
+        and ``cq_valid[slots[b]] = 1``: rs_fast's three writes after ``draft_path_sample``, in the walk kernel.
+        ``block`` as in ``forward`` (``BLOCK_ENV``; the lattice rows take 256 threads at block 256 and top_k <= 16).
+        """
+        tokens, probs = torch.ops.musespark_open_sm107_head_sampler.draft_path_sample_lattice_cq(
+            edges,
+            unary,
+            candidate_ids,
+            temperatures,
+            top_ks,
+            top_ps,
+            min_ps,
+            seed,
+            offset,
+            slot_base,
+            slot_span,
+            cq_ids,
+            cq_p,
+            cq_valid,
             slots,
             block,
         )

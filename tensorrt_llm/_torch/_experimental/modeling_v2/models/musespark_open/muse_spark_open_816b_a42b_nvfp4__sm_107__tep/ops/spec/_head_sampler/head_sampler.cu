@@ -62,6 +62,7 @@
 #include <torch/library.h>
 
 #include <climits>
+#include <cstdlib>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -283,7 +284,7 @@ __global__ void __launch_bounds__(THREADS) splitFoldKernel(SplitFoldParams p)
                 }
                 else
                 {
-                    buf[u] = __ldg(plainRow + v);
+                    buf[u] = plainRow[v];
                 }
             }
         }
@@ -423,7 +424,7 @@ __global__ void __launch_bounds__(THREADS) splitFoldCoopKernel(SplitFoldParams p
         int const v = vt0 + (i - j * VTS) + j * kSplitBlock;
         if (v < vecCount)
         {
-            uint2 const packed = __ldg(plainRow + v);
+            uint2 const packed = plainRow[v];
             __nv_bfloat16 const* elems = reinterpret_cast<__nv_bfloat16 const*>(&packed);
             float4 x;
             x.x = __fmul_rn(capOf(__bfloat162float(elems[0]), p.cap), tempInv);
@@ -777,7 +778,7 @@ __global__ void __launch_bounds__(kTopPCountThreads) splitTopPCountKernel(FusedS
             int const v = v0 + u * VB;
             if (v < vecCount)
             {
-                buf[u] = __ldg(rowVecs + v);
+                buf[u] = rowVecs[v];
             }
         }
 #pragma unroll
@@ -1404,7 +1405,7 @@ __global__ void __launch_bounds__(kVpFoldThreads) vpFoldKernel(VpParams p)
             int const l = l0 + u * VB;
             if (l < sv)
             {
-                buf[u] = __ldg(localRow + l);
+                buf[u] = localRow[l];
             }
         }
         if (!seeded)
@@ -1610,7 +1611,7 @@ __global__ void __launch_bounds__(VB, VB == kSplitNarrowBlock ? 2 : 1) vpDrawKer
         int const walkVectors = lead < sv ? (sv - lead + VB - 1) / VB : 0;
         if (tid < walkVectors)
         {
-            uint2 const packed = __ldg(localRow + lead + tid * VB);
+            uint2 const packed = localRow[lead + tid * VB];
             __nv_bfloat16 const* elems = reinterpret_cast<__nv_bfloat16 const*>(&packed);
 #pragma unroll
             for (int j = 0; j < 4; ++j)
@@ -2075,7 +2076,7 @@ __global__ void __launch_bounds__(kDsThreads, 1) dsSampleKernel(DsParams const p
             unsigned long long const tag = dsTag(flag0);
             for (int v = tid; v < sv; v += kDsThreads)
             {
-                uint2 const w = __ldg(localRow + v);
+                uint2 const w = localRow[v];
                 dsStorePair(mineLL + static_cast<unsigned long long>(v) * 16u, tag | w.x, tag | w.y);
             }
         }
@@ -2084,7 +2085,7 @@ __global__ void __launch_bounds__(kDsThreads, 1) dsSampleKernel(DsParams const p
             uint2* const mine = p.staging[rank] + stagedRow;
             for (int v = tid; v < sv; v += kDsThreads)
             {
-                mine[v] = __ldg(localRow + v);
+                mine[v] = localRow[v];
             }
         }
     }
@@ -3403,10 +3404,13 @@ at::Tensor dsSample(at::Tensor const& local, at::Tensor const& pending, at::Tens
 //! The DFlash 2 sampled path walk (draft_path_sample.cuh): the [B, K] int32 draft tokens and the [K, B, top_k]
 //! distributions the positions were drawn from. With draft_probs, also writes each position's distribution into
 //! its request's slot row at the candidates' vocabulary ids (the caller zeroes those rows first).
-std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::Tensor const& unary,
+std::tuple<at::Tensor, at::Tensor> draftPathSampleRun(at::Tensor const& edges, at::Tensor const& unary,
     at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
     at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
-    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots, int64_t block)
+    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots, int64_t block,
+    bool forceLattice, std::optional<at::Tensor> const& cqIds = std::nullopt,
+    std::optional<at::Tensor> const& cqP = std::nullopt, std::optional<at::Tensor> const& cqValid = std::nullopt,
+    std::optional<at::Tensor> const& cqSlots = std::nullopt)
 {
     TORCH_CHECK(unary.is_cuda() && unary.dim() == 3 && unary.scalar_type() == at::kFloat && unary.is_contiguous(),
         "unary must be a contiguous FP32 [B, K, top_k] CUDA tensor");
@@ -3476,6 +3480,60 @@ std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::
     p.numRows = static_cast<int32_t>(rows);
     p.numSteps = static_cast<int32_t>(steps);
     p.topK = static_cast<int32_t>(topK);
+    // MUSESPARK_OPEN_DRAFT_PATH_LATTICE=1 (default off): the lattice form (draftPathLatticeKernel, then
+    // draftPathWalkKernel), up to kWideBlockMaxRows rows, at the block the serial launch below would use. The same
+    // tokens, distributions and draft_probs writes bit for bit; latency of one body instead of K serial bodies.
+    static bool const kLattice = []
+    {
+        char const* e = std::getenv("MUSESPARK_OPEN_DRAFT_PATH_LATTICE");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    if (cqIds.has_value())
+    {
+        TORCH_CHECK(forceLattice && rows <= fs::kWideBlockMaxRows, "compact-q records are written by the lattice walk only");
+        auto const& ci = cqIds.value();
+        auto const& cp = cqP.value();
+        auto const& cv = cqValid.value();
+        auto const& cs = cqSlots.value();
+        TORCH_CHECK(ci.is_cuda() && ci.scalar_type() == at::kInt && ci.dim() == 3 && ci.is_contiguous() && ci.size(1) >= steps
+                && ci.size(2) == topK && cp.scalar_type() == at::kFloat && cp.sizes() == ci.sizes() && cp.is_contiguous()
+                && cv.scalar_type() == at::kInt && cv.dim() == 1 && cv.is_contiguous() && cv.size(0) == ci.size(0),
+            "compact-q records must be contiguous [slots, >= K, top_k] int32 / fp32 and [slots] int32");
+        checkRowVector(cs, "cq slots", at::kLong, rows);
+        TORCH_CHECK(ci.device() == unary.device() && cp.device() == unary.device() && cv.device() == unary.device()
+                && cs.device() == unary.device(),
+            "compact-q records must be on the device of unary");
+        p.cqIds = ci.data_ptr<int32_t>();
+        p.cqP = cp.data_ptr<float>();
+        p.cqValid = cv.data_ptr<int32_t>();
+        p.cqSlots = cs.data_ptr<int64_t>();
+        p.cqSlotStride = ci.stride(0);
+        p.cqStepStride = ci.stride(1);
+    }
+    if ((kLattice || forceLattice) && rows <= fs::kWideBlockMaxRows && topK <= 65535)
+    {
+        auto latRows = at::empty({steps, topK, rows, topK}, options);
+        auto latProbs = at::empty({steps, topK, rows, topK}, options);
+        auto latOffsets = at::empty({steps, topK, rows}, options.dtype(at::kLong));
+        auto latPicks = at::empty({steps, topK, rows}, options.dtype(at::kInt));
+        p.latRows = latRows.data_ptr<float>();
+        p.latProbs = latProbs.data_ptr<float>();
+        p.latOffsets = latOffsets.data_ptr<int64_t>();
+        p.latPicks = latPicks.data_ptr<int32_t>();
+        dim3 const grid(static_cast<unsigned>(rows), static_cast<unsigned>(topK), static_cast<unsigned>(steps));
+        // block 256 (MUSESPARK_OPEN_DRAFT_PATH_SAMPLE_BLOCK): the lattice rows on 256-thread CTAs, the same bits
+        // as the wide block for top_k <= 16 (one row's elements sit in warp 0; see the serial block-256 note).
+        if (block == 256 && topK <= 16)
+        {
+            launch(fs::draftPathLatticeKernel<256>, grid, dim3(256), false, p);
+        }
+        else
+        {
+            launch(fs::draftPathLatticeKernel<fs::kWideBlock>, grid, dim3(fs::kWideBlock), false, p);
+        }
+        launch(fs::draftPathWalkKernel, dim3(static_cast<unsigned>(rows)), dim3(32), true, p);
+        return {tokens, probs};
+    }
     // block 256: one CTA of 256 threads per request. A top_k-wide row (top_k <= 256) gives the body's
     // pass-1 threads 0..top_k/4 - 1 (16-byte vectors) or 0..top_k - 1 (scalar) the same elements at any
     // block of at least that many threads; the threads past them hold the reductions' identities
@@ -3513,6 +3571,36 @@ std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::
             false, p);
     }
     return {tokens, probs};
+}
+
+std::tuple<at::Tensor, at::Tensor> draftPathSample(at::Tensor const& edges, at::Tensor const& unary,
+    at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
+    at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
+    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots, int64_t block)
+{
+    return draftPathSampleRun(edges, unary, ids, temperatures, topKs, topPs, minPs, seed, offset, slotBase, slotSpan,
+        draftProbs, slots, block, false);
+}
+
+//! ``draft_path_sample`` on the lattice form whatever MUSESPARK_OPEN_DRAFT_PATH_LATTICE says (the last stage of the
+//! fused draft-head tail, ``kernels/draft_head/head_tail.py``); above kWideBlockMaxRows rows, the serial launch.
+std::tuple<at::Tensor, at::Tensor> draftPathSampleLattice(at::Tensor const& edges, at::Tensor const& unary,
+    at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
+    at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
+    std::optional<at::Tensor> const& draftProbs, std::optional<at::Tensor> const& slots, int64_t block)
+{
+    return draftPathSampleRun(edges, unary, ids, temperatures, topKs, topPs, minPs, seed, offset, slotBase, slotSpan,
+        draftProbs, slots, block, true);
+}
+
+//! ``draft_path_sample_lattice`` that also writes rs_fast's compact-q records (ids, distributions, valid) of each request's slot.
+std::tuple<at::Tensor, at::Tensor> draftPathSampleLatticeCq(at::Tensor const& edges, at::Tensor const& unary,
+    at::Tensor const& ids, at::Tensor const& temperatures, at::Tensor const& topKs, at::Tensor const& topPs,
+    at::Tensor const& minPs, at::Tensor const& seed, at::Tensor const& offset, int64_t slotBase, int64_t slotSpan,
+    at::Tensor const& cqIds, at::Tensor const& cqP, at::Tensor const& cqValid, at::Tensor const& cqSlots, int64_t block)
+{
+    return draftPathSampleRun(edges, unary, ids, temperatures, topKs, topPs, minPs, seed, offset, slotBase, slotSpan,
+        std::nullopt, std::nullopt, block, true, cqIds, cqP, cqValid, cqSlots);
 }
 
 } // namespace
@@ -3569,6 +3657,14 @@ TORCH_LIBRARY(musespark_open_sm107_head_sampler, m)
         "draft_path_sample(Tensor edges, Tensor unary, Tensor ids, Tensor temperatures, Tensor top_ks, "
         "Tensor top_ps, Tensor min_ps, Tensor seed, Tensor offset, int slot_base, int slot_span, "
         "Tensor(a!)? draft_probs, Tensor? slots, int block=0) -> (Tensor, Tensor)");
+    m.def(
+        "draft_path_sample_lattice(Tensor edges, Tensor unary, Tensor ids, Tensor temperatures, Tensor top_ks, "
+        "Tensor top_ps, Tensor min_ps, Tensor seed, Tensor offset, int slot_base, int slot_span, "
+        "Tensor(a!)? draft_probs, Tensor? slots, int block=0) -> (Tensor, Tensor)");
+    m.def(
+        "draft_path_sample_lattice_cq(Tensor edges, Tensor unary, Tensor ids, Tensor temperatures, Tensor top_ks, "
+        "Tensor top_ps, Tensor min_ps, Tensor seed, Tensor offset, int slot_base, int slot_span, "
+        "Tensor(a!) cq_ids, Tensor(b!) cq_p, Tensor(c!) cq_valid, Tensor cq_slots, int block=0) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(musespark_open_sm107_head_sampler, CUDA, m)
@@ -3587,4 +3683,6 @@ TORCH_LIBRARY_IMPL(musespark_open_sm107_head_sampler, CUDA, m)
     m.impl("vp_argmax", &vpArgmax);
     m.impl("ds_sample", &dsSample);
     m.impl("draft_path_sample", &draftPathSample);
+    m.impl("draft_path_sample_lattice", &draftPathSampleLattice);
+    m.impl("draft_path_sample_lattice_cq", &draftPathSampleLatticeCq);
 }

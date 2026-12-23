@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """The decode attention classes ``layers.adopt_model`` re-classes the built-in attention as."""
 
 from __future__ import annotations
@@ -94,6 +95,50 @@ def _builtin_prep_kernel_mismatch() -> Optional[str]:
             "(FLASHINFER_USE_CUDA_NORM=1 or an arch the CuTe DSL cannot target)"
         )
     return None
+
+
+#: Context-prep fold, mode 2 (off in this build: ``_CK2_FOLD``) on the PP ctx stages moves the
+#: context prep out of the captured piece into the eager fmk call, which runs ``ctx_prep_append`` (prep + E4M3 Q + K / V
+#: append + scale words in one launch, no BF16 operand, no gate copy; bitwise vs prep + the thop preprocess by
+#: construction). Only layers whose attention carries a PP stage fmk library (``_ck2_pp_lib``, set by that library) fold.
+_CK2_FOLD = False
+
+
+#: Context-prep fold: tallies of the mode-2 gate. ``folded``: context-prep calls that handed the PP stage library the raw
+#: projection; ``skipped``: context-prep calls on a layer with a PP stage library that were NOT pure context steps (mixed /
+#: generation rows present), which run the built-in served prep exactly as mode 0 (bitwise the baseline prep).
+_CK2_GATE = {"folded": 0, "skipped": 0}
+
+
+def _ck2_pure_context(meta) -> bool:
+    """The PP stage library's step predicate (``fmk_attention.takes_pure_context``): context requests, no generation
+    request, beam width 1. The stage library is offered only on such steps; on any other step the manager picks another
+    library (FallbackFmha), which cannot take the raw projection, so the fold must not be handed it (e.g.
+    the attention warmup's mixed shape num_tokens=9, num_gen_requests=1 hit the H3 guard on layer 0)."""
+    return (
+        meta is not None
+        and getattr(meta, "num_contexts", 0) > 0
+        and getattr(meta, "num_generations", 0) == 0
+        and getattr(meta, "beam_width", 1) == 1
+    )
+
+
+def _ck2_fold_ok(module) -> bool:
+    attn = getattr(module, "attn", None)
+    if attn is None or not getattr(attn, "_ck2_pp_lib", False):
+        return False
+    if _ck2_pure_context(getattr(module, "_ck2_meta", None)):
+        _CK2_GATE["folded"] += 1
+        return True
+    _CK2_GATE["skipped"] += 1
+    if _CK2_GATE["skipped"] <= 64 or _CK2_GATE["skipped"] % 4096 == 0:
+        meta = getattr(module, "_ck2_meta", None)
+        logger.info(
+            f"[musespark_open] context-prep fold gate: layer {module.layer_idx} step is not pure context "
+            f"(contexts {getattr(meta, 'num_contexts', None)}, generations {getattr(meta, 'num_generations', None)}): "
+            f"built-in prep, no fold (folded {_CK2_GATE['folded']}, skipped {_CK2_GATE['skipped']})"
+        )
+    return False
 
 
 class MuseSparkOpenTepAttention(MuseSparkOpenAttention):
@@ -213,11 +258,13 @@ class MuseSparkOpenTepAttention(MuseSparkOpenAttention):
     ) -> torch.Tensor:
         self._preattn_prep = preattn_prep
         self._context_prep = context_prep
+        self._ck2_meta = attn_metadata
         try:
             return super().forward(position_ids, hidden_states, attn_metadata, *args, **kwargs)
         finally:
             self._preattn_prep = None
             self._context_prep = None
+            self._ck2_meta = None
 
     def preprocess_qkv(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]):
         op = self._preattn_prep
@@ -231,6 +278,29 @@ class MuseSparkOpenTepAttention(MuseSparkOpenAttention):
         if not fits:
             return super().preprocess_qkv(qkv, position_ids)
         rope = not self.skip_rope
+        if _CK2_FOLD and op is self._context_prep and _ck2_fold_ok(self):
+            # Context-prep fold, mode 2: the PP stage's eager fmk call folds this prep (ctx_prep_append): hand it the
+            # projection itself and the gate as the strided view of it (what the built-in vectorized prep returns).
+            self.attn._ck2_fold = (
+                op,
+                self.rotary_emb.rotary_cos_sin if rope else None,
+                self.num_heads,
+                self.num_key_value_heads,
+                self.q_norm.variance_epsilon,
+                self.scale_query_by,
+                self._qkv_layout_inverse is not None,
+                row_vec,
+            )
+            rows = qkv.shape[0]
+            if self._qkv_layout_inverse is not None:
+                gate = qkv[
+                    :, (self.num_heads + 2 * self.num_key_value_heads) * _PREP_HEAD_DIM :
+                ].view(rows, self.num_heads, _PREP_HEAD_DIM)
+            else:
+                gate = qkv[:, : 2 * self.num_heads * _PREP_HEAD_DIM].view(
+                    rows, self.num_heads, 2, _PREP_HEAD_DIM
+                )[:, :, 1, :]
+            return qkv, None, None, gate
         args = (
             qkv,
             self.rotary_emb.rotary_cos_sin if rope else None,

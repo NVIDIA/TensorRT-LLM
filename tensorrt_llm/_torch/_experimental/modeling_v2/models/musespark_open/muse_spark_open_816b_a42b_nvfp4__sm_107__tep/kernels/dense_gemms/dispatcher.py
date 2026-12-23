@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """``dense_gemms`` / ``dense_gemm_prefetch``: the dense projections through ``ops/gemm/dense_gemm``.
 
 Where the built-in model chooses the GEMM: the built-in ``Linear`` (QKV and attention
@@ -58,6 +59,7 @@ work outside it.
 
 from __future__ import annotations
 
+import os as _os
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
@@ -205,6 +207,11 @@ def wide_steps(tp_size: int = 4) -> Dict[str, Tuple[Tuple[int, str], ...]]:
                 steps[site] = tuple((int(last), str(kernel)) for last, kernel in cells)
         return steps
     steps = dict(SM107_TP8_WIDE_KERNELS)
+    if _os.environ.get("MUSESPARK_OPEN_TSS_QKV_DEEP_RING", "") == "1":
+        # MUSESPARK_OPEN_TSS_QKV_DEEP_RING: the QKV 9..32-row tactics with the deepest weight ring the oversized
+        # shared memory holds (11 -> 15 stages at 16 rows, 9 -> 12 at 32 rows): more of each CTA's 16 k-tile weight
+        # share is staged before the PDL wait. The stage count changes no arithmetic (same split_k, same tile).
+        steps["qkv"] = ((16, "splitk:64,16,4,15"), (WIDE_MAX_ROWS, "splitk:64,32,4,12"))
     # The deepest pipeline each tactic's shared memory allows on this device (split_k 4 holds
     # more partials than the tep4 cells' split_k 2, so the tep4 stage counts can overflow).
     return {
@@ -771,7 +778,9 @@ TEP8_WIDE64_WIDE_MAX_ROWS = TEP8_WIDE64_MAX_ROWS
 #: The 1-CTA wide tiles stop at ``TEP8_WIDE64_1CTA_LIMIT``; the PREP_FOLD epilogue at
 #: ``TEP8_WIDE64_PREP_FOLD_MAX_ROWS`` (128 by default, one token tile: 129.. rows run the GEMM and the prep
 #: apart; ``tep8_wide64_prep_fold_max_rows`` up to 256 folds over both token tiles).
-TEP8_WIDE64_WIDE_LIMIT = 4 * TEP8_WIDE64_MAX_ROWS
+#: Up to 512 rows (64 requests) on ``2cta`` (``splitk_gemm_2cta.MAX_CALL_ROWS``); the lever's MAX_ROWS / PREP_FOLD_MAX_ROWS
+#: (256 in the served env) pick the band, so the default resolution is unchanged.
+TEP8_WIDE64_WIDE_LIMIT = 8 * TEP8_WIDE64_MAX_ROWS
 TEP8_WIDE64_1CTA_LIMIT = 2 * TEP8_WIDE64_MAX_ROWS
 TEP8_WIDE64_PREP_FOLD_MAX_ROWS = 2 * TEP8_WIDE64_MAX_ROWS
 #: The most rows of an o_proj call the direct publication may take (``_direct128``): 512
@@ -821,6 +830,15 @@ TEP8_WIDE64_WIDE_SPLIT_K = 0
 #: rows vs 7.0 at 128); split_k 2 is 144 CTAs (9.3..9.5 us). Changes the K-slice order of those
 #: rows (order-only, gated); <= 128-row calls keep the served split_k.
 TEP8_WIDE64_WIDE2_SPLIT_K = 0
+#: (2-CTA QKV tile) MUSESPARK_OPEN_TEP8_WIDE64_TOKEN_TILE=1 (default 0 = off): a 2cta call of 257..512
+#: rows (b33..64 at K = 7; with __MAX_ROWS / __PREP_FOLD_MAX_ROWS 512) runs two 192-token (257..384 rows) or
+#: 256-token (385..512) pair tiles at WIDE2_SPLIT_K 2 instead of three or four 128-token tiles: 144 CTAs (one wave)
+#: and the weight streamed once per tile. Every row is bitwise its <= 128-row call at the same split_k (checked:
+#: plain and PREP_FOLD, checkpoint QKV weights); the fold's prep runs on 8 warps with paired BF16 conversions and its
+#: operands loaded before the accumulator wait (the same bytes). Read at import.
+TEP8_WIDE64_TOKEN_TILE = (
+    __import__("os").environ.get("MUSESPARK_OPEN_TEP8_WIDE64_TOKEN_TILE", "0") == "1"
+)
 #: ``_wide_tiles_kernel`` per (served kernel, tile, K, N), resolved at install.
 _WIDE_TILES_KERNELS: Dict[tuple, str] = {}
 
@@ -1477,6 +1495,7 @@ class DenseGemmDispatcher:
         plan = site.plan
         n = int(weight.shape[0])
         split_k = TEP8_WIDE64_WIDE_SPLIT_K or parse_kernel(TEP8_WIDE64_KERNELS[site.role])[1][2]
+        token_tile = _two_max_rows()
         if TEP8_WIDE64_WIDE2_SPLIT_K and rows > _two_max_rows():
             split_k = TEP8_WIDE64_WIDE2_SPLIT_K
             logger.info_once(
@@ -1488,6 +1507,14 @@ class DenseGemmDispatcher:
         if error is not None:
             raise ValueError(f"[musespark_open] tep8_wide64_splitk WIDE_TILE 2cta: {error}")
         from ...ops.gemm import splitk_gemm_2cta as _two
+
+        if TEP8_WIDE64_TOKEN_TILE and rows > 2 * _two.MAX_ROWS and split_k == 2:
+            token_tile = 192 if rows <= 384 else 256
+            logger.info_once(
+                f"[musespark_open] tep8_wide64 TOKEN_TILE: 257..384-row 2cta calls on 192-token, 385..512 on "
+                f"256-token pair tiles (split_k 2, 144 CTAs; each row its <= 128-row call's bits); first at {rows} rows",
+                key="musespark_open.tep8_wide64_token_tile",
+            )
 
         fold = self.prep_fold
         self.prep_fold = None
@@ -1524,6 +1551,11 @@ class DenseGemmDispatcher:
                     split_k,
                     TEP8_WIDE64_2CTA_PRESTAGE,
                     **operands,
+                    **(
+                        {"token_tile": token_tile}
+                        if token_tile != _two.MAX_ROWS and not ad_kf
+                        else {}
+                    ),
                 )
                 fold.finish(out)
                 if ad_kf:
@@ -1547,6 +1579,7 @@ class DenseGemmDispatcher:
             split_k,
             rs=TEP8_WIDE64_2CTA_RS,
             prestage=TEP8_WIDE64_2CTA_PRESTAGE,
+            tile_n=token_tile,
         )
         served = parse_kernel(TEP8_WIDE64_KERNELS[site.role])[1][2]
         logger.info_once(

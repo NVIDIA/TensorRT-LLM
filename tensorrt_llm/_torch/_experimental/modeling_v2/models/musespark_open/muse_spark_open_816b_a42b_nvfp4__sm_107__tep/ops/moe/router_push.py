@@ -105,6 +105,8 @@ TEP8_MAX_ROWS = 128
 TEP8_CLUSTER = 8
 #: The most ``configure``'s ``tep8_max_rows`` may set (``TEP8_MAX_ROWS``), and the v2 band's
 #: cap (``tep8_route_row_max``: the 128 rows measured).
+#: Not MAX_ROWS: above 256 rows no plain build keeps every cluster resident (clusters =
+#: ceil(rows / bm) x expert groups exceed the resident limit), so a 384-row push fails at capture. Lifting it needs a narrower build.
 TEP8_WIDE_LIMIT = 256
 TEP8_V2_LIMIT = 128
 #: (``configure``'s ``tep8_route_wide_v2``; the ``tep8_router_push`` lever's ROUTE_WIDE_V2) calls above
@@ -152,6 +154,11 @@ TEP8_CL16_CLUSTER = 16
 #: the pool branch (pool GEMM + publication) ends 4.6 / 3.3 / 1.4 us before the ring buddy at
 #: bs9 / 12 / 16, so v2's ~3 us is on the critical path at bs9-12 and capped at ~1.4 us at bs16.
 TEP8_ROUTE_ROW_MAX = 64
+
+#: RSEL: routed builds take -DRSEL=1 (the per-row epilogue's warp-0 route select: same keys, same order,
+#: same weights; bitwise by construction). MUSESPARK_OPEN_TEP8_ROUTE_RSEL=1; default off = the served epilogue.
+_RSEL = os.environ.get("MUSESPARK_OPEN_TEP8_ROUTE_RSEL", "0") == "1"
+_RSEL_LOGGED = [False]
 #: TP8 v2 rows per CTA (``configure``'s ``tep8_route_rows_per_cta``): 1 (default) routes one row in each
 #: of a block's NEG x CL = 16 CTAs; 2 (the CL 8 routed build compiled with ``-DROW_PAIRS=1``) routes two
 #: rows in each of expert group 0's 8 CTAs while expert group 1's non-leaders leave after the split
@@ -184,6 +191,13 @@ TEP8_EARLY_TRIGGER_MIN_ROWS = 1
 #: call's outputs, and compares logits, selection and weights bit for bit (``[push_shadow]`` log lines with per-rank
 #: totals). Both runs use the exchange on every rank in the same order (rank-uniform: settings and the row count).
 _PUSH_SHADOW = os.environ.get("MUSESPARK_OPEN_PUSH_SHADOW", "0") == "1"
+#: The tcx build (BF16x3 tensor-core GEMV, W split in registers pre-wait, cp.async X; numerics: a reordered BF16x3
+#: accumulation, validated at 9..224 rows) for routed TP8 CL 8 calls of
+#: __MIN_ROWS..__MAX_ROWS rows.
+_TCX_ON = os.environ.get("MUSESPARK_OPEN_ROUTER_TCX", "0") == "1"
+_TCX_MIN_ROWS = int(os.environ.get("MUSESPARK_OPEN_ROUTER_TCX__MIN_ROWS", "9") or 9)
+_TCX_MAX_ROWS = int(os.environ.get("MUSESPARK_OPEN_ROUTER_TCX__MAX_ROWS", "64") or 64)
+_TCX_EXTRA = ("-DTC=1", "-DV2_ONLY=1", "-DTCR=1", "-DTCRX=1")
 _SHADOW_TOTALS = {"calls": 0, "rows": 0, "diff_elems": 0, "diff_calls": 0}
 
 #: Every TP8 build (plain, routed, v2-only wide, CL16 band, timed) computes its shard GEMM on the tensor cores with
@@ -191,7 +205,13 @@ _SHADOW_TOTALS = {"calls": 0, "rows": 0, "diff_elems": 0, "diff_calls": 0}
 #: accumulation) at the TP8 K split (KC 1024 at CL 8, 512 at CL 16). The staging fits the FMA layout's shared memory,
 #: so every build keeps its resident-cluster capacity. Other logit bits than the FMA K tree (the tensor cores'
 #: summation order): numeric.
-TEP8_TC_EXTRA: Tuple[str, ...] = ("-DTC=1",)
+#: ``-DTC_PHASES=1``: the whole CTA K range staged and multiplied in one phase (warp w takes K [w KW, (w + 1) KW) of
+#: KC), the TP8 builds' K order; the ``MUSESPARK_OPEN_ROUTER_TCX`` / two-phase builds keep ``TC_PHASES`` 2.
+#: ``MUSESPARK_OPEN_TEP8_ROUTER_TC_DEFAULT=0`` (default 1): the TP8 builds keep the FMA K tree (no ``-DTC``); BF16x3
+#: then runs only where ``MUSESPARK_OPEN_ROUTER_TCX`` / ``extra`` asks for it. Builds whose ``extra`` already
+#: carries ``-DTC=`` take their own TC options only.
+TEP8_TC_EXTRA: Tuple[str, ...] = ("-DTC=1", "-DTC_PHASES=1")
+TEP8_TC_DEFAULT = os.environ.get("MUSESPARK_OPEN_TEP8_ROUTER_TC_DEFAULT", "1").strip() != "0"
 
 
 def tep8_extra(world: int) -> Tuple[str, ...]:
@@ -305,6 +325,21 @@ def route_extra(world: int, cluster: int, early: bool = True) -> Tuple[str, ...]
     return extra
 
 
+def layout_extra(eg: int = 16, parts: int = 8) -> Tuple[str, ...]:
+    """A build's tile-layout NVRTC options: none for the served layout (16 experts per cluster tile, 8 K parts per
+    CTA, 4 x 2 logits per thread); an EG8 build (``eg`` 8) adds ``-DEGW=8`` and its part count and logit block
+    (``parts`` 8: 4 x 1 logits per thread; 16: 4 x 2). Every layout adds each logit's products in the same K tree
+    (module docstring), so every build computes the same bits."""
+    if (int(eg), int(parts)) == (16, 8):
+        return ()
+    if int(eg) != 8 or int(parts) not in (8, 16):
+        raise ValueError(
+            f"tp_router_push: layouts are (16, 8), (8, 8) or (8, 16), got ({eg}, {parts})"
+        )
+    ebl = 16 * int(eg) * int(parts) // THREADS // 4
+    return (f"-DEGW={int(eg)}", f"-DPARTS={int(parts)}", "-DRBLK=4", f"-DEBLK={ebl}")
+
+
 def cl16_takes(rows: int) -> bool:
     """Whether a TP8 push call of ``rows`` rows runs the CL16 builds (when they are built and keep the call's
     clusters resident; else the CL 8 build runs it, with the same bits). Rank-uniform: settings and the row count."""
@@ -355,14 +390,36 @@ typedef unsigned long long u64;
 #define HID 8192
 #define E 256
 #define L (E / WORLD)  // experts of this rank
-#define EG 16          // experts per cluster tile
-#define NEG (L / EG)   // expert groups (clusters) per row block: 1 at TP16, 4 at TP4
+// (EP32_BENCH) WORLD 32: one 8-expert cluster tile per row block (EG 8), 2-row thread blocks (RB 2) so the 256 threads
+// still cover the tile; the K tree of every logit is unchanged, so the logits are the other builds' bits
+#ifndef EGW
+#if L < 16
+#define EGW L          // experts per cluster tile (WORLD 32)
+#else
+#define EGW 16         // (EG8 band builds: 8) experts per cluster tile
+#endif
+#endif
+#define EG EGW         // experts per cluster tile
+#define NEG (L / EG)   // expert groups (clusters) per row block: 1 at TP16 / WORLD 32, 4 at TP4
 #define BM 16          // rows per cluster tile
-#define NL (BM * EG)   // 256 logits per cluster tile
+#define NL (BM * EG)   // logits per cluster tile: 256 (128 at WORLD 32)
 #define NT 256         // threads per CTA
-#define P 8            // contiguous K parts of a CTA (adjacent lanes), combined by shuffles
-#define RB 4           // rows of a thread's logit block
-#define EB 2           // experts of a thread's logit block
+#ifndef PARTS
+#define PARTS 8        // (EG8 band builds: 8 or 16)
+#endif
+#define P PARTS        // contiguous K parts of a CTA (adjacent lanes), combined by shuffles
+#ifndef RBLK
+#if L < 16
+#define RBLK 2         // (EP32_BENCH) WORLD 32
+#else
+#define RBLK 4
+#endif
+#endif
+#ifndef EBLK
+#define EBLK 2
+#endif
+#define RB RBLK        // rows of a thread's logit block
+#define EB EBLK        // experts of a thread's logit block
 #define KC (HID / CL)  // K per CTA
 #define KP (KC / P)    // K per part
 #define NCH (KP / 8)   // 8-element chunks per part
@@ -374,12 +431,27 @@ typedef unsigned long long u64;
 #endif
 #if TIMING
 #define STAMP(i) do { if (t == 0) { u64 g_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g_)); tmv[i] = g_; } } while (0)
+#define MFS_TP6 (&tmv[6])
+#ifndef PSRING
+#define PSRING 0
+#endif
+#if PSRING
+#define PS_CAPR 384
+#define FLUSH() do { if (t == 0 && blockIdx.x == 0 && timing) { \
+    const u32 reg_ = (u32)(((rows + 7) / 8) & 31); \
+    const u32 sl_ = atomicAdd(reinterpret_cast<unsigned int*>(timing) + reg_, 1u) % PS_CAPR; \
+    u64* rec_ = timing + 16 + ((u64)reg_ * PS_CAPR + sl_) * 10; \
+    u64 g9_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g9_)); \
+    for (int i_ = 0; i_ < 8; ++i_) rec_[i_] = tmv[i_]; rec_[8] = (u64)rows; rec_[9] = g9_; } } while (0)
+#else
 #define FLUSH() do { if (t == 0 && timing) { for (int i_ = 0; i_ < 8; ++i_) timing[blockIdx.x * 8 + i_] = tmv[i_]; } } while (0)
+#endif
 #else
 #define STAMP(i) do { } while (0)
+#define MFS_TP6 ((u64*)nullptr)
 #define FLUSH() do { } while (0)
 #endif
-static_assert(L % EG == 0 && (NCH & (NCH - 1)) == 0 && NT == (NL / (RB * EB)) * P && 8 % SUB == 0, "layout");
+static_assert(L % EG == 0 && (NCH & (NCH - 1)) == 0 && NT == (NL / (RB * EB)) * P && 8 % SUB == 0 && NL <= NT, "layout");
 constexpr int ilog2(int n) { return n <= 1 ? 0 : 1 + ilog2(n / 2); }
 static_assert(ilog2(NCH) < 6, "K tree depth");
 #ifndef ROUTE
@@ -390,6 +462,14 @@ static_assert(ilog2(NCH) < 6, "K tree depth");
 #endif
 #ifndef ROW_PAIRS
 #define ROW_PAIRS 0
+#endif
+#ifndef KHALF
+#define KHALF 0  // the CTA's K range staged in two halves (half the tiles' shared memory)
+#endif
+#if KHALF
+#define KPH (KP / 2)   // K per part per phase
+#define QXH (KPH + 8)  // padded activation part of one phase (BF16)
+#define QWH (KPH + 4)  // padded weight part of one phase (floats)
 #endif
 #ifndef EARLY_TRIGGER
 #define EARLY_TRIGGER 0
@@ -512,20 +592,44 @@ __device__ __forceinline__ long long goff(u32 buf, int row, int col) {
 #define TC 0
 #endif
 #if TC
-// TC (the TP8 builds): the shard GEMM on the tensor cores as BF16x3 (mma.sync m16n8k16, FP32 accumulate). The FP32 weight
+// TC (TP4): the shard GEMM on the tensor cores as BF16x3 (mma.sync m16n8k16, FP32 accumulate). The FP32 weight
 // splits exactly into three BF16 terms (truncations: hi = top 8 significant bits, mid = the next 8 of the remainder,
 // lo = the rest, which has at most 8 significant bits), so every product x * w_part is exact and the logit is the
 // tensor cores' FP32 sum of 3 x KC exact products per CTA: other bits than the FMA K tree. Staging: row-major
 // [BM][XLD] BF16 activations and [EG][WLD] FP32 weights (row pads of 8 elements: the fragment loads of a warp hit
-// disjoint banks); warp w takes K [w KW, (w + 1) KW) of the CTA's KC, then the 8 warp partials add as a fixed pairwise
-// tree, logit index row x EG + expert (the FMA path's).
-#define XLD (KC + 8)
-#define WLD (KC + 8)
-#define KW (KC / (NT / 32))
+// disjoint banks); warp w takes K [w KW, (w + 1) KW) of the staged K range, then the 8 warp partials add as a fixed
+// pairwise tree, logit index row x EG + expert (the FMA path's).
+// The CTA's K range is staged and multiplied in TC_PHASES halves through one buffer of KH = KC / TC_PHASES (half
+// the shared memory, so two CTAs fit an SM); the accumulators carry across phases. The tiles are staged by one
+// thread with bulk copies (cp.async.bulk, one per weight / activation row, completing on an mbarrier).
+#ifndef TC_PHASES
+#define TC_PHASES 2
+#endif
+#define KH (KC / TC_PHASES)
+// TC1P: the whole K range staged in ONE phase (W FP32 pre-wait, X post-wait); TCR: W never staged, each lane
+// loads its B-fragment FP32 values pre-wait and keeps the BF16x3 split in registers. Both keep TCP's logical K order (phase 0's
+// [w KW, (w+1) KW) then phase 1's), so the accumulation chains and the bits are TCP's.
+#ifndef TC1P
+#define TC1P 0
+#endif
+#ifndef TCR
+#define TCR 0
+#endif
+// TCRX: TCR with X staged by cp.async (16 B, all threads, as the served push) instead of
+// bulk copies on an mbarrier, and no mbarrier at all: tests whether the TC builds' longer cluster-sum phase comes from the async proxy.
+#ifndef TCRX
+#define TCRX 0
+#endif
+#if TC1P || TCR
+#define KSTG KC
+#else
+#define KSTG KH
+#endif
+#define XLD (KSTG + 8)
+#define WLD (KSTG + 8)
+#define KW (KH / (NT / 32))
 static_assert(KW % 16 == 0, "k16 steps per warp");
 static_assert(BM == 16 && EG == 16, "one m16 tile, two n8 tiles");
-// The tiles are staged by one thread with bulk copies (cp.async.bulk, one per weight / activation row, completing on
-// an mbarrier) instead of 16-byte cp.async by every thread.
 __device__ __forceinline__ void mbar_init(u64* b) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"((u32)__cvta_generic_to_shared(b)) : "memory"); }
 __device__ __forceinline__ void mbar_expect(u64* b, u32 bytes) {
@@ -555,13 +659,13 @@ __device__ __forceinline__ void mma_bf16(float* c, const u32* a, u32 b0, u32 b1)
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// The staged [BM][KC] x [EG][KC] tiles into the warp's accumulators: one per (n8 tile, weight term), six independent
-// MMA chains of KW / 16 steps.
-__device__ __forceinline__ void tc_mma(const u16* xs, const float* ws, float (&acc)[2][3][4], int t) {
+// The staged [BM][KH] x [EG][KH] tiles into the warp's accumulators: one per (n8 tile, weight term), six independent
+// MMA chains of KW / 16 steps per phase.
+__device__ __forceinline__ void tc_mma(const u16* xs, const float* ws, float (&acc)[2][3][4], int t, int koff) {
   const int warp = t >> 5, lane = t & 31, g = lane >> 2, tg = lane & 3;
 #pragma unroll 8
   for (int ks = 0; ks < KW; ks += 16) {
-    const int k = warp * KW + ks + 2 * tg;
+    const int k = koff + warp * KW + ks + 2 * tg;
     u32 a[4];
     a[0] = *reinterpret_cast<const u32*>(xs + g * XLD + k);
     a[1] = *reinterpret_cast<const u32*>(xs + (g + 8) * XLD + k);
@@ -579,6 +683,58 @@ __device__ __forceinline__ void tc_mma(const u16* xs, const float* ws, float (&a
     }
   }
 }
+#if TCR
+#define NKS (KW / 16)
+// TCR: the lane's B fragments of every (phase, k16 step, n8 tile), split pre-wait: bw[ph][s][n][0..5] = lo pair, mid pair, hi pair
+__device__ __forceinline__ void tcr_load(const float* w, int e0, int kb, u32 (&bw)[TC_PHASES][NKS][2][6], int t) {
+  const int warp = t >> 5, lane = t & 31, g = lane >> 2, tg = lane & 3;
+  float2 v0[TC_PHASES][NKS][2], v1[TC_PHASES][NKS][2];
+#pragma unroll
+  for (int ph = 0; ph < TC_PHASES; ++ph)
+#pragma unroll
+    for (int s = 0; s < NKS; ++s)
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        const float* wr = w + (long long)(e0 + n * 8 + g) * HID + kb + ph * KH + warp * KW + s * 16 + 2 * tg;
+        v0[ph][s][n] = *reinterpret_cast<const float2*>(wr);
+        v1[ph][s][n] = *reinterpret_cast<const float2*>(wr + 8);
+      }
+#pragma unroll
+  for (int ph = 0; ph < TC_PHASES; ++ph)
+#pragma unroll
+    for (int s = 0; s < NKS; ++s)
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        u32 h0, m0, l0, h1, m1, l1, h2, m2, l2, h3, m3, l3;
+        split3(v0[ph][s][n].x, h0, m0, l0); split3(v0[ph][s][n].y, h1, m1, l1);
+        split3(v1[ph][s][n].x, h2, m2, l2); split3(v1[ph][s][n].y, h3, m3, l3);
+        bw[ph][s][n][0] = l0 | (l1 << 16); bw[ph][s][n][1] = l2 | (l3 << 16);
+        bw[ph][s][n][2] = m0 | (m1 << 16); bw[ph][s][n][3] = m2 | (m3 << 16);
+        bw[ph][s][n][4] = h0 | (h1 << 16); bw[ph][s][n][5] = h2 | (h3 << 16);
+      }
+}
+// TCR MMAs: tc_mma's order (per k16 step: n 0 lo / mid / hi, n 1 lo / mid / hi), phases in order, A from the one-phase xs
+__device__ __forceinline__ void tcr_mma(const u16* xs, const u32 (&bw)[TC_PHASES][NKS][2][6], float (&acc)[2][3][4], int t) {
+  const int warp = t >> 5, lane = t & 31, g = lane >> 2, tg = lane & 3;
+#pragma unroll
+  for (int ph = 0; ph < TC_PHASES; ++ph)
+#pragma unroll
+    for (int s = 0; s < NKS; ++s) {
+      const int k = ph * KH + warp * KW + s * 16 + 2 * tg;
+      u32 a[4];
+      a[0] = *reinterpret_cast<const u32*>(xs + g * XLD + k);
+      a[1] = *reinterpret_cast<const u32*>(xs + (g + 8) * XLD + k);
+      a[2] = *reinterpret_cast<const u32*>(xs + g * XLD + k + 8);
+      a[3] = *reinterpret_cast<const u32*>(xs + (g + 8) * XLD + k + 8);
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        mma_bf16(acc[n][0], a, bw[ph][s][n][0], bw[ph][s][n][1]);
+        mma_bf16(acc[n][1], a, bw[ph][s][n][2], bw[ph][s][n][3]);
+        mma_bf16(acc[n][2], a, bw[ph][s][n][4], bw[ph][s][n][5]);
+      }
+    }
+}
+#endif
 // This CTA's [BM][EG] partial from the warps' accumulators; returns logit t's partial (thread t).
 // scratch: NT / 32 x NL floats, may alias xs / ws (written only after the barrier that ends the MMAs).
 __device__ __forceinline__ float tc_finish(const float (&acc)[2][3][4], float* scratch, int t) {
@@ -607,6 +763,23 @@ __device__ __forceinline__ float tc_finish(const float (&acc)[2][3][4], float* s
   return v[0];
 }
 #endif
+#ifndef CCX
+#define CCX 0
+#endif
+#if CCX
+// CCX: the exact CUDA-core K tree with an LDS-efficient layout. The CTA's K range is 16 parts of CPK = 64 (two per
+// warp: lanes 0-15 part 2w, lanes 16-31 part 2w + 1); lane (rg = (lane & 15) >> 1, eg = lane & 1) holds rows rg, rg + 8 x experts
+// eg + 2j (16 logits) over its part's 8 chunks (same SUB-FMA leaves, same 8-chunk binary counter = a balanced subtree), then
+// parts 2w + 2w+1 by shfl xor 16 (= the served part w of 128) and the 8 warps by a fixed pairwise tree (= the served xor 1 / 2 / 4
+// over parts): the balanced tree over the CTA's 128 chunks, hence the served bits. W rows are padded per part (CPP) and per expert
+// (CWLD) so a warp's W vectors hit distinct 16-byte bank groups; X is row-major [BM][CXLD] (row pitch = 1 bank group mod 128 B).
+#define CPK 64
+#define NCX (CPK / 8)
+#define CPP (CPK + 8)
+#define CWLD (16 * CPP + 4)
+#define CXLD (KC + 8)
+static_assert(KC == 16 * CPK && TC == 0, "ccx: 16 parts of 64 (CL 8), CUDA cores");
+#endif
 
 #if ROUTE
 // v2: calls of at most ROUTE_ROW_MAX rows route per row in each cluster CTA (CTA c: row 16 rb + c),
@@ -620,13 +793,108 @@ __device__ __forceinline__ float tc_finish(const float (&acc)[2][3][4], float* s
 #ifndef V2_ONLY
 #define V2_ONLY 0
 #endif
+// WBF16 (TP4): the v2 routing also stores each weight rounded to BF16 (round to nearest even, as
+// torch's FP32 -> BF16 cast of a finite value) into the u16 array that follows the rows x TOP_K FP32 weights.
+#ifndef WBF16
+#define WBF16 0
+#endif
+#if WBF16
+#define WBF16_PARAM , unsigned short* wtsb
+#define WBF16_ARG , reinterpret_cast<unsigned short*>(wts + (long long)rows * TOP_K)
+#else
+#define WBF16_PARAM
+#define WBF16_ARG
+#endif
 static_assert(NT == E, "one expert per thread in the per-row epilogue");
 __device__ __forceinline__ u32 ld_relaxed_gpu(const u32* p) {
   u32 v;
   asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v; }
+#ifndef RSEL
+#define RSEL 0
+#endif
+#if RSEL
+// RSEL: warp 0 polls and routes the row alone; the served keys, total order and weight arithmetic.
+__device__ __forceinline__ void rsel_ce(unsigned long long& a, unsigned long long& b) {  // descending
+  const unsigned long long x = a, y = b;
+  const bool s = y > x;
+  a = s ? y : x;
+  b = s ? x : y;
+}
 __device__ __forceinline__ void route_row_cta(char* gather, u32 buf, int grow, float* out, float* scratch,
-                                              const float* bias_s, float eps, int* sel, float* wts, int t) {
+                                              const float* bias_s, float eps, int* sel, float* wts, int t, u64* tp6) {
+  float* scs = scratch + 2 * E;                          // [E] unbiased scores (served slot)
+  if (t >= 32) {
+    asm volatile("bar.sync 1, %0;" :: "r"(NT) : "memory");  // leave at warp 0's poll done (served trigger point)
+    return;
+  }
+  const int lane = t;
+  char* gp0 = gather + goff(buf, grow, 8 * lane);
+  char* gp1 = gp0 + 16;
+  uint4 q0, q1;
+  bool p0 = true, p1 = true;
+  do {
+    if (p0) { q0 = ld_poll(gp0); p0 = stale4(q0); }
+    if (p1) { q1 = ld_poll(gp1); p1 = stale4(q1); }
+  } while (p0 | p1);
+  st_plain(gp0, make_uint4(SENT, SENT, SENT, SENT));
+  st_plain(gp1, make_uint4(SENT, SENT, SENT, SENT));
+  st_plain(out + (long long)grow * E + 8 * lane, q0);
+  st_plain(out + (long long)grow * E + 8 * lane + 4, q1);
+  __syncwarp();
+  asm volatile("bar.arrive 1, %0;" :: "r"(NT) : "memory");
+  if (t == 0 && tp6) { u64 g_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g_)); *tp6 = g_; }
+  const u32 lw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+  const float4 b0 = *reinterpret_cast<const float4*>(bias_s + 8 * lane);
+  const float4 b1 = *reinterpret_cast<const float4*>(bias_s + 8 * lane + 4);
+  const float bb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+  unsigned long long key[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int e = 8 * lane + j;
+    const float s = sig_tri(__uint_as_float(lw[j]));
+    float r = __fadd_rn(s, bb[j]);
+    r = r == 0.0f ? 0.0f : r;  // signed zeros equal before the id tie-break
+    const u32 b = __float_as_uint(r);
+    const u32 o = (b >> 31) ? ~b : (b ^ 0x80000000u);
+    key[j] = ((unsigned long long)o << 32) | (unsigned long long)(u32)(255 - e);
+    scs[e] = s;
+  }
+  // Batcher odd-even merge sort, n = 8 (19 comparators), descending
+  rsel_ce(key[0], key[1]); rsel_ce(key[2], key[3]); rsel_ce(key[4], key[5]); rsel_ce(key[6], key[7]);
+  rsel_ce(key[0], key[2]); rsel_ce(key[1], key[3]); rsel_ce(key[4], key[6]); rsel_ce(key[5], key[7]);
+  rsel_ce(key[1], key[2]); rsel_ce(key[5], key[6]); rsel_ce(key[0], key[4]); rsel_ce(key[3], key[7]);
+  rsel_ce(key[1], key[5]); rsel_ce(key[2], key[6]);
+  rsel_ce(key[1], key[4]); rsel_ce(key[3], key[6]);
+  rsel_ce(key[2], key[4]); rsel_ce(key[3], key[5]);
+  rsel_ce(key[3], key[4]);
+  int myid = 0;
+#pragma unroll
+  for (int k = 0; k < TOP_K; ++k) {
+    const u32 ho = (u32)(key[0] >> 32);
+    const u32 he = 255u - (u32)(key[0] & 0xffffffffull);
+    const u32 m = __reduce_max_sync(0xffffffffu, ho);
+    const u32 id = __reduce_min_sync(0xffffffffu, ho == m ? he : 0xffffffffu);
+    if (lane == k) myid = (int)id;
+    if (he == id) {
+#pragma unroll
+      for (int j = 0; j < 7; ++j) key[j] = key[j + 1];
+    }
+  }
+  __syncwarp();  // scs[] of every lane visible to the warp
+  const float p = lane < TOP_K ? scs[myid] : 0.0f;
+  float a = __fadd_rn(p, __shfl_xor_sync(0xffffffffu, p, TREE_S0));
+  a = __fadd_rn(a, __shfl_xor_sync(0xffffffffu, a, TREE_S1));
+  a = __fadd_rn(a, __shfl_xor_sync(0xffffffffu, a, TREE_S2));
+  const float denom = __fadd_rn(a, eps);
+  if (lane < TOP_K) {
+    sel[(long long)grow * TOP_K + lane] = myid;
+    wts[(long long)grow * TOP_K + lane] = __fdiv_rn(p, denom);
+  }
+}
+#else
+__device__ __forceinline__ void route_row_cta(char* gather, u32 buf, int grow, float* out, float* scratch,
+                                              const float* bias_s, float eps, int* sel, float* wts, int t, u64* tp6 WBF16_PARAM) {
   float* lgr = scratch;                                  // [E] logits
   u32* ords = reinterpret_cast<u32*>(scratch + E);       // [E] ordered ranked keys
   float* scs = scratch + 2 * E;                          // [E] unbiased scores
@@ -639,6 +907,7 @@ __device__ __forceinline__ void route_row_cta(char* gather, u32 buf, int grow, f
     *reinterpret_cast<uint4*>(lgr + 4 * t) = q;
   }
   __syncthreads();
+  if (t == 0 && tp6) { u64 g_; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(g_)); *tp6 = g_; }
   {
     const float s = sig_tri(lgr[t]);
     float r = __fadd_rn(s, bias_s[t]);
@@ -674,8 +943,14 @@ __device__ __forceinline__ void route_row_cta(char* gather, u32 buf, int grow, f
   if (lane < TOP_K) {
     sel[(long long)grow * TOP_K + lane] = myid;
     wts[(long long)grow * TOP_K + lane] = __fdiv_rn(p, denom);
+#if WBF16
+    u32 wb = __float_as_uint(__fdiv_rn(p, denom));
+    wb += 0x7fffu + ((wb >> 16) & 1u);
+    wtsb[(long long)grow * TOP_K + lane] = (unsigned short)(wb >> 16);
+#endif
   }
 }
+#endif  // RSEL
 #endif
 // A logit's K tree is one balanced binary tree over the 1024 8-element chunks of K (leaves: SUB exact-product FMAs
 // from 0, the leaves of a chunk added in order; then chunks added pairwise): a thread adds its part's NCH contiguous
@@ -694,9 +969,16 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   float* ws = reinterpret_cast<float*>(dyn + BM * XLD * 2);       // [EG][WLD] FP32
   static_assert(BM * XLD * 2 + EG * WLD * 4 <= BM * P * QX * 2 + EG * P * QW * 4, "TC staging fits the FMA layout");
   static_assert((XLD * 2) % 16 == 0 && (WLD * 4) % 16 == 0 && (BM * XLD * 2) % 16 == 0, "16-byte rows");
+#elif CCX
+  u16* xs = reinterpret_cast<u16*>(dyn);                          // [BM][CXLD] BF16
+  float* ws = reinterpret_cast<float*>(dyn + BM * CXLD * 2);      // [EG][CWLD] FP32, parts at CPP pitch
 #else
   u16* xs = reinterpret_cast<u16*>(dyn);                          // [BM][P][QX] BF16
+#if KHALF
+  float* ws = reinterpret_cast<float*>(dyn + BM * P * QXH * 2);   // [EG][P][QWH] FP32 (one phase)
+#else
   float* ws = reinterpret_cast<float*>(dyn + BM * P * QX * 2);    // [EG][P][QW] FP32
+#endif
 #endif
 #if ROUTE && V2_ONLY
   // v2-only build: no v1 routing tile; red holds the CL splits and route_row_cta's [3][E] scratch
@@ -728,6 +1010,38 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   STAMP(0);
   // every CTA of the cluster is running before any DSMEM store (the matching wait comes right before them)
   asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#if TC
+  __shared__ __align__(8) u64 tma_bar[2];
+  if (!TCRX && t == 0) {
+    mbar_init(&tma_bar[0]);
+    mbar_init(&tma_bar[1]);
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+#if TCR
+  // W straight into the lane's B-fragment registers (BF16x3 split) before the dependency wait: no W tile in shared memory
+  u32 bw[TC_PHASES][NKS][2][6];
+  tcr_load(w, e0, kb, bw, t);
+  (void)ws;
+#else
+  if (t == 0) {
+    mbar_expect(&tma_bar[0], EG * KSTG * 4);
+    for (int er = 0; er < EG; ++er) bulk_g2s(ws + er * WLD, w + (long long)(e0 + er) * HID + kb, KSTG * 4, &tma_bar[0]);
+  }
+#endif
+#elif CCX
+  // the weight tile (immutable) before the dependency wait, at the padded part pitch
+  for (int i = t; i < EG * (KC / 4); i += NT) {
+    const int er = i / (KC / 4), k = (i % (KC / 4)) * 4;
+    cp16(ws + er * CWLD + (k / CPK) * CPP + k % CPK, w + (long long)(e0 + er) * HID + kb + k, 16);
+  }
+#elif KHALF
+  // Two-phase build: phase 0 of the weight tile (each part's first KPH of K) before the dependency wait
+  for (int i = t; i < EG * P * (KPH / 4); i += NT) {
+    const int er = i / (P * (KPH / 4)), r2 = i % (P * (KPH / 4)), pp = r2 / (KPH / 4), kk = (r2 % (KPH / 4)) * 4;
+    cp16(ws + (er * P + pp) * QWH + kk, w + (long long)(e0 + er) * HID + kb + pp * KP + kk, 16);
+  }
+#else
   // the weight tile is immutable: its copy may precede the dependency wait
 #if TC
   __shared__ __align__(8) u64 tma_bar[2];
@@ -747,6 +1061,7 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
     cp16(ws + (er * P + k / KP) * QW + k % KP, w + (long long)(e0 + er) * HID + kb + k, 16);
   }
 #endif
+#endif
 #if ROUTE
   // the expert bias is a parameter (immutable): the leader stages it before the dependency wait as well
   if (t < E / 4) cp16(bias_s + 4 * t, bias + 4 * t, 16);  // every CTA: the per-row epilogue (v2) reads it
@@ -765,13 +1080,35 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   }
   // the activation tile, after the wait (the predecessor wrote it); rows past the call zero-filled
 #if TC
-  // (bulk: rows past the call copy row 0; their partials are never published)
+  // (rows past the call copy row 0; their partials are never published)
+#if TCRX
+  for (int i = t; i < BM * (KC / 8); i += NT) {
+    const int rr = i / (KC / 8), k = (i % (KC / 8)) * 8;
+    const int grow = rb * BM + rr;
+    cp16(xs + rr * XLD + k, x + (long long)(grow < rows ? grow : 0) * HID + kb + k, 16);
+  }
+  if (0) {
+#else
   if (t == 0) {
-    mbar_expect(&tma_bar[1], BM * KC * 2);
+#endif
+    mbar_expect(&tma_bar[1], BM * KSTG * 2);
     for (int rr = 0; rr < BM; ++rr) {
       const int grow = rb * BM + rr;
-      bulk_g2s(xs + rr * XLD, x + (long long)(grow < rows ? grow : 0) * HID + kb, KC * 2, &tma_bar[1]);
+      bulk_g2s(xs + rr * XLD, x + (long long)(grow < rows ? grow : 0) * HID + kb, KSTG * 2, &tma_bar[1]);
     }
+  }
+#elif CCX
+  for (int i = t; i < BM * (KC / 8); i += NT) {
+    const int rr = i / (KC / 8), k = (i % (KC / 8)) * 8;
+    const int grow = rb * BM + rr;
+    cp16(xs + rr * CXLD + k, x + (long long)(grow < rows ? grow : 0) * HID + kb + k, grow < rows ? 16 : 0);
+  }
+#elif KHALF
+  for (int i = t; i < BM * P * (KPH / 8); i += NT) {
+    const int rr = i / (P * (KPH / 8)), r2 = i % (P * (KPH / 8)), pp = r2 / (KPH / 8), kk = (r2 % (KPH / 8)) * 8;
+    const int grow = rb * BM + rr;
+    cp16(xs + (rr * P + pp) * QXH + kk, x + (long long)(grow < rows ? grow : 0) * HID + kb + pp * KP + kk,
+         grow < rows ? 16 : 0);
   }
 #else
   for (int i = t; i < BM * (KC / 8); i += NT) {
@@ -782,10 +1119,12 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   }
 #endif
   asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
-#if !TC
+#if !TC || TCRX
   __syncthreads();
 #endif
+#if !(TC && (TC1P || TCR))
   STAMP(2);
+#endif
 #if TC
   float acc[2][3][4];
 #pragma unroll
@@ -794,10 +1133,118 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
     for (int q = 0; q < 3; ++q)
 #pragma unroll
       for (int i = 0; i < 4; ++i) acc[n][q][i] = 0.0f;
+#if TCR
+#if !TCRX
+  mbar_wait(&tma_bar[1], 0);
+#endif
+  STAMP(2);  // X landed
+  tcr_mma(xs, bw, acc, t);
+#elif TC1P
   mbar_wait(&tma_bar[0], 0);
   mbar_wait(&tma_bar[1], 0);
-  tc_mma(xs, ws, acc, t);
+  STAMP(2);  // X landed
+#pragma unroll 1
+  for (int ph = 0; ph < TC_PHASES; ++ph) tc_mma(xs, ws, acc, t, ph * KH);
+#else
+#pragma unroll 1
+  for (int ph = 0; ph < TC_PHASES; ++ph) {
+    mbar_wait(&tma_bar[0], ph & 1);
+    mbar_wait(&tma_bar[1], ph & 1);
+    tc_mma(xs, ws, acc, t, 0);
+    if (ph + 1 < TC_PHASES) {
+      __syncthreads();  // every warp is done reading the buffer before the next phase's copies overwrite it
+      if (t == 0) {
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        const int kn = kb + (ph + 1) * KH;
+        mbar_expect(&tma_bar[0], EG * KH * 4);
+        for (int er = 0; er < EG; ++er) bulk_g2s(ws + er * WLD, w + (long long)(e0 + er) * HID + kn, KH * 4, &tma_bar[0]);
+        mbar_expect(&tma_bar[1], BM * KH * 2);
+        for (int rr = 0; rr < BM; ++rr) {
+          const int grow = rb * BM + rr;
+          bulk_g2s(xs + rr * XLD, x + (long long)(grow < rows ? grow : 0) * HID + kn, KH * 2, &tma_bar[1]);
+        }
+      }
+    }
+  }
+#endif
   const float pt = tc_finish(acc, reinterpret_cast<float*>(dyn), t);
+  STAMP(3);
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+  {
+    const u32 local = (u32)__cvta_generic_to_shared(&red[(int)crank * NL + t]);
+    u32 remote;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, 0;" : "=r"(remote) : "r"(local));
+    asm volatile("st.shared::cluster.f32 [%0], %1;" :: "r"(remote), "f"(pt) : "memory");
+  }
+  (void)part; (void)rg; (void)eb;
+#elif CCX
+  float pt;
+  {
+    const int warp = t >> 5, hh = lane >> 4, l16 = lane & 15, crg = l16 >> 1, ceg = l16 & 1;
+    const int cpart = warp * 2 + hh;
+    float lvl[2][8][ilog2(NCX) + 1];
+#pragma unroll
+    for (int c = 0; c < NCX; ++c) {
+      float xv[2][8];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint4 q = *reinterpret_cast<const uint4*>(xs + (crg + 8 * i) * CXLD + cpart * CPK + 8 * c);
+        xv[i][0] = bf_lo(q.x); xv[i][1] = bf_hi(q.x); xv[i][2] = bf_lo(q.y); xv[i][3] = bf_hi(q.y);
+        xv[i][4] = bf_lo(q.z); xv[i][5] = bf_hi(q.z); xv[i][6] = bf_lo(q.w); xv[i][7] = bf_hi(q.w);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float* src = ws + (ceg + 2 * j) * CWLD + cpart * CPP + 8 * c;
+        const float4 wa = *reinterpret_cast<const float4*>(src), wb = *reinterpret_cast<const float4*>(src + 4);
+        const float wv[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          float v = 0.0f;
+#pragma unroll
+          for (int h = 0; h < 8 / SUB; ++h) {
+            float leaf = 0.0f;
+#pragma unroll
+            for (int u = 0; u < SUB; ++u) leaf = __fmaf_rn(xv[i][h * SUB + u], wv[h * SUB + u], leaf);
+            v = h == 0 ? leaf : __fadd_rn(v, leaf);
+          }
+#pragma unroll
+          for (int b = 0; b <= ilog2(NCX); ++b) {
+            if ((c >> b) & 1) {
+              v = __fadd_rn(lvl[i][j][b], v);
+            } else {
+              lvl[i][j][b] = v;
+              break;
+            }
+          }
+        }
+      }
+    }
+    float pv[2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float v = lvl[i][j][ilog2(NCX)];
+        pv[i][j] = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));  // parts 2w, 2w+1 = the served part w
+      }
+    float* scratch = reinterpret_cast<float*>(dyn);
+    __syncthreads();  // every warp is done with xs / ws before the scratch (aliasing them) is written
+    if (hh == 0) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) scratch[warp * NL + (crg + 8 * i) * EG + ceg + 2 * j] = pv[i][j];
+    }
+    __syncthreads();
+    float v[NT / 32];
+#pragma unroll
+    for (int ww = 0; ww < NT / 32; ++ww) v[ww] = scratch[ww * NL + t];
+#pragma unroll
+    for (int span = 1; span < NT / 32; span *= 2)
+#pragma unroll
+      for (int ww = 0; ww < NT / 32; ww += 2 * span) v[ww] = __fadd_rn(v[ww], v[ww + span]);
+    pt = v[0];
+  }
   STAMP(3);
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
   {
@@ -811,16 +1258,44 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   float lvl[RB][EB][ilog2(NCH) + 1];
 #pragma unroll
   for (int c = 0; c < NCH; ++c) {
+#if KHALF
+    if (c == NCH / 2) {
+      // Two-phase build, phase 1: every thread is done with phase 0's tiles; stage each part's second KPH of K into
+      // the same buffers. The chunks keep their order (c continues), so the K tree and the bits are the one-phase build's.
+      __syncthreads();
+      for (int i = t; i < EG * P * (KPH / 4); i += NT) {
+        const int er = i / (P * (KPH / 4)), r2 = i % (P * (KPH / 4)), pp = r2 / (KPH / 4), kk = (r2 % (KPH / 4)) * 4;
+        cp16(ws + (er * P + pp) * QWH + kk, w + (long long)(e0 + er) * HID + kb + pp * KP + KPH + kk, 16);
+      }
+      for (int i = t; i < BM * P * (KPH / 8); i += NT) {
+        const int rr = i / (P * (KPH / 8)), r2 = i % (P * (KPH / 8)), pp = r2 / (KPH / 8), kk = (r2 % (KPH / 8)) * 8;
+        const int grow = rb * BM + rr;
+        cp16(xs + (rr * P + pp) * QXH + kk, x + (long long)(grow < rows ? grow : 0) * HID + kb + pp * KP + KPH + kk,
+             grow < rows ? 16 : 0);
+      }
+      asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;" ::: "memory");
+      __syncthreads();
+    }
+    const int cx = c % (NCH / 2);
+#endif
     float xv[RB][8], wv[EB][8];
 #pragma unroll
     for (int i = 0; i < RB; ++i) {
+#if KHALF
+      const uint4 q = *reinterpret_cast<const uint4*>(xs + ((rg * RB + i) * P + part) * QXH + 8 * cx);
+#else
       const uint4 q = *reinterpret_cast<const uint4*>(xs + ((rg * RB + i) * P + part) * QX + 8 * c);
+#endif
       xv[i][0] = bf_lo(q.x); xv[i][1] = bf_hi(q.x); xv[i][2] = bf_lo(q.y); xv[i][3] = bf_hi(q.y);
       xv[i][4] = bf_lo(q.z); xv[i][5] = bf_hi(q.z); xv[i][6] = bf_lo(q.w); xv[i][7] = bf_hi(q.w);
     }
 #pragma unroll
     for (int j = 0; j < EB; ++j) {
+#if KHALF
+      const float* src = ws + ((eb * EB + j) * P + part) * QWH + 8 * cx;
+#else
       const float* src = ws + ((eb * EB + j) * P + part) * QW + 8 * c;
+#endif
       const float4 wa = *reinterpret_cast<const float4*>(src), wb = *reinterpret_cast<const float4*>(src + 4);
       wv[j][0] = wa.x; wv[j][1] = wa.y; wv[j][2] = wa.z; wv[j][3] = wa.w;
       wv[j][4] = wb.x; wv[j][5] = wb.y; wv[j][6] = wb.z; wv[j][7] = wb.w;
@@ -888,6 +1363,11 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   static_assert(CL * 2 == BM && NEG == 2, "row pairs: expert group 0's CL CTAs route the block's BM rows");
   const bool per_row = rows <= ROUTE_ROW_MAX;
   if (crank != 0 && !(per_row && eg == 0)) { FLUSH(); return; }
+#elif NEG * CL > BM
+  // v2 in an EG8 build (TP8, CL 8, NEG 4): the first BM / CL expert groups' CTAs route one row each (CTA (eg, crank):
+  // row eg CL + crank); the other groups' non-leaders leave here (their leaders only publish, below)
+  const bool per_row = rows <= ROUTE_ROW_MAX;
+  if (crank != 0 && !(per_row && eg * CL < BM)) { FLUSH(); return; }
 #else
   // v2: each CTA of the block's NEG clusters routes one row (CTA (eg, crank): row eg CL + crank)
   const bool per_row = NEG * CL == BM && rows <= ROUTE_ROW_MAX;
@@ -900,6 +1380,9 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
   if (crank != 0) { FLUSH(); return; }
 #endif
   // ---- leader: the CL splits pairwise, the multiplier, publication; expert group 0 then takes the block's rows ----
+#if NL < NT
+  if (t < NL)  // EG8 builds: NL 128 logits per cluster tile
+#endif
   {
     float v[CL];
 #pragma unroll
@@ -939,17 +1422,20 @@ tp_router_push(const u16* x, const float* w, float scale, float* out, u32* rbcnt
 #else
 #if ROW_PAIRS
     const int grow = eg == 0 ? rb * BM + (int)crank : rows;  // and row grow + CL, below
+#elif NEG * CL > BM
+    const int grow = eg * CL < BM ? rb * BM + eg * CL + (int)crank : rows;  // EG8: the first BM / CL groups route
 #else
     const int grow = rb * BM + eg * CL + (int)crank;
 #endif
 #endif
-    if (grow < rows) route_row_cta(gather, buf, grow, out, red, bias_s, eps, sel, wts, t);
+    if (grow < rows) route_row_cta(gather, buf, grow, out, red, bias_s, eps, sel, wts, t, MFS_TP6 WBF16_ARG);
 #if ROW_PAIRS && !(CL == BM && NEG * CL != BM)
     if (grow + CL < rows) {
       __syncthreads();  // warp 0's selection of the first row is done with the scratch the second row reuses
-      route_row_cta(gather, buf, grow + CL, out, red, bias_s, eps, sel, wts, t);
+      route_row_cta(gather, buf, grow + CL, out, red, bias_s, eps, sel, wts, t, MFS_TP6 WBF16_ARG);
     }
 #endif
+    STAMP(7);
     FLUSH();
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     return;
@@ -1049,6 +1535,8 @@ class Kernel:
         timing: bool = False,
         route: bool = False,
         route_row_max: Optional[int] = None,
+        eg: int = 16,
+        parts: int = 8,
     ):
         from cuda.bindings import driver as cu
         from cuda.bindings import nvrtc
@@ -1075,8 +1563,24 @@ class Kernel:
                 else []
             )
             + [e.encode() for e in extra]
-            + [e.encode() for e in tep8_extra(world) if e not in extra]
+            + (
+                []
+                if (not TEP8_TC_DEFAULT or any(e.startswith("-DTC=") for e in extra))
+                else [e.encode() for e in tep8_extra(world) if e not in extra]
+            )
+            + (
+                [b"-DRSEL=1"]
+                if (self.route and _RSEL and not any("RSEL" in e for e in extra))
+                else []
+            )
+            + [e.encode() for e in layout_extra(eg, parts)]
         )
+        if self.route and _RSEL and not _RSEL_LOGGED[0]:
+            _RSEL_LOGGED[0] = True
+            print(
+                "[musespark_open] router push RSEL route select engaged (routed builds -DRSEL=1)",
+                flush=True,
+            )
         r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
         if int(r[0]) != 0:
             n = _chk(nvrtc.nvrtcGetProgramLogSize(prog))
@@ -1089,11 +1593,25 @@ class Kernel:
         self.cubin = b" " * n
         _chk(nvrtc.nvrtcGetCUBIN(prog, self.cubin))
         self.world, self.cluster, self.tpl, self.max_rows = world, cluster, tpl, max_rows
+        self.eg, self.parts = int(eg), int(parts)
         self.threads = 256
-        kp = HIDDEN // cluster // 8
-        self.dyn_smem = 16 * 8 * (kp + 8) * 2 + 16 * 8 * (kp + 4) * 4
+        kp = HIDDEN // cluster // self.parts
+        self.khalf = any("KHALF=1" in e for e in extra)
+        if self.khalf:  # the two-phase build stages half of each part's K at a time
+            self.dyn_smem = (
+                16 * self.parts * (kp // 2 + 8) * 2 + self.eg * self.parts * (kp // 2 + 4) * 4
+            )
+        else:
+            self.dyn_smem = 16 * self.parts * (kp + 8) * 2 + self.eg * self.parts * (kp + 4) * 4
+        if "-DTC=1" in extra:  # (ROUTER) the TC builds' staging
+            kc = HIDDEN // cluster
+            self.dyn_smem = 16 * (kc // 2 + 8) * 2 + 16 * (kc // 2 + 8) * 4
+            if "-DTCR=1" in extra:
+                self.dyn_smem = max(16 * (kc + 8) * 2, 8 * 256 * 4)
         self.bm = 16
-        self.neg = (EXPERTS // world) // 16
+        self.neg = max(
+            1, (EXPERTS // world) // self.eg
+        )  # (EP32_BENCH) WORLD 32: one 8-expert tile per row block
         with torch.cuda.device(device_index):
             self.module = _chk(cu.cuModuleLoadData(self.cubin))
             self.fn = _chk(cu.cuModuleGetFunction(self.module, b"tp_router_push"))
@@ -1302,6 +1820,9 @@ class RouterPush:
         self.rbcnt = torch.zeros(self.kernel.clusters(MAX_ROWS), dtype=torch.int32, device=device)
         self._timed: Dict[int, Kernel] = {}
         self._keepalive = keepalive
+        #: (ROUTER) tcx builds (early / late trigger), compiled with route_build
+        self.tcx_kernel: Optional[Kernel] = None
+        self.tcx_late_kernel: Optional[Kernel] = None
 
     def route_build(self) -> Kernel:
         if self.route_kernel is None:
@@ -1335,7 +1856,47 @@ class RouterPush:
                     + ("-DV2_ONLY=1",),
                     route_row_max=MAX_ROWS,
                 )
+            if _TCX_ON and self.world == 8 and self.cluster == 8:
+                from tensorrt_llm.logger import logger
+
+                self.tcx_kernel = Kernel(
+                    self.device.index,
+                    8,
+                    8,
+                    self.kernel.tpl,
+                    route=True,
+                    route_row_max=MAX_ROWS,
+                    extra=_TCX_EXTRA + (("-DEARLY_TRIGGER=1",) if TEP8_EARLY_TRIGGER else ()),
+                )
+                self.tcx_late_kernel = Kernel(
+                    self.device.index,
+                    8,
+                    8,
+                    self.kernel.tpl,
+                    route=True,
+                    route_row_max=MAX_ROWS,
+                    extra=_TCX_EXTRA,
+                )
+                logger.warning(
+                    f"[musespark_open] ROUTER tcx engaged: routed TP8 calls of {_TCX_MIN_ROWS}..{_TCX_MAX_ROWS} rows run the "
+                    f"tcx build (smem {self.tcx_kernel.smem} regs {self.tcx_kernel.regs} resident clusters "
+                    f"{self.tcx_kernel.max_clusters})"
+                )
         return self.route_kernel
+
+    def tcx_build(self, rows: int) -> Optional[Kernel]:
+        """(ROUTER) the tcx build of a routed ``rows``-row call when the knob's band takes it, else None."""
+        if not (_TCX_ON and _TCX_MIN_ROWS <= rows <= _TCX_MAX_ROWS):
+            return None
+        self.route_build()
+        k = self.tcx_kernel
+        if (
+            k is not None
+            and rows < TEP8_EARLY_TRIGGER_MIN_ROWS
+            and self.tcx_late_kernel is not None
+        ):
+            k = self.tcx_late_kernel
+        return k if k is not None and k.fits(rows) else None
 
     def route_build_for(self, rows: int) -> Kernel:
         """The routed build of a ``rows``-row call: the v2-only wide build above ``TEP8_V2_LIMIT`` rows when
@@ -1495,10 +2056,11 @@ class RouterPush:
         if out is None:
             out = torch.empty((rows, EXPERTS), dtype=torch.float32, device=x.device)
         rargs = None
+        kx = self.tcx_build(rows) if route is not None and tpl is None and timing is None else None
         if route is not None:
             bias, eps, sel, wts = route
-            k16 = self.cl16_build(rows, route=True)
-            k = k16 or self.route_build_for(rows)
+            k16 = None if kx is not None else self.cl16_build(rows, route=True)
+            k = kx or k16 or self.route_build_for(rows)
             if not k.fits(rows):
                 raise RuntimeError(
                     f"tp_router_push: the routed build does not keep {rows} rows resident"
@@ -1518,6 +2080,7 @@ class RouterPush:
                         self.device.index, self.world, k.cluster, k.tpl, timing=True
                     )
                 k = self._timed[k.tpl]
+        tptr = 0 if timing is None else timing.data_ptr()
         k.launch(
             rows,
             x.data_ptr(),
@@ -1530,7 +2093,7 @@ class RouterPush:
             self.rank,
             torch.cuda.current_stream(x.device).cuda_stream,
             pdl=pdl,
-            timing=0 if timing is None else timing.data_ptr(),
+            timing=tptr,
             route=rargs,
         )
         if _PUSH_SHADOW and route is not None:
@@ -1572,9 +2135,12 @@ def _push_for(mapping, x: torch.Tensor, weight: torch.Tensor) -> Optional[Router
     """This device's push for the call, or None (the caller's op runs). Decided on what every rank shares (row count,
     dtypes, shapes), never on an address; the transport is created at the first eager call (collective)."""
     world = getattr(mapping, "tp_size", None)
-    if world != 8 or not armed():
+    if world not in (8, 16) or not armed():
         return None
     min_rows, max_rows, cluster = TEP8_MIN_ROWS, min(TEP8_MAX_ROWS, MAX_ROWS), TEP8_CLUSTER
+    if world == 16:
+        # TEP16: the kernel's TP16 layout (16 experts per rank: one 16-CTA cluster per 16-row block, step A v2)
+        cluster = CLUSTER
     if (
         x.dim() != 2
         or x.dtype != torch.bfloat16
@@ -1640,7 +2206,8 @@ def _push_for(mapping, x: torch.Tensor, weight: torch.Tensor) -> Optional[Router
                     f"{max(min_rows, TEP8_CL16_MIN_ROWS)}..{TEP8_CL16_MAX_ROWS} rows keep the CL {cluster} build"
                 )
         if push.build_for(x.shape[0]) is None:
-            # The creating call itself may be one no build keeps resident: the caller's op runs it.
+            # A first call the build cannot keep resident (the wide band's 376 / 384 rows) keeps the
+            # caller's op, as every later one does above, instead of raising in the launch
             return None
     return push
 

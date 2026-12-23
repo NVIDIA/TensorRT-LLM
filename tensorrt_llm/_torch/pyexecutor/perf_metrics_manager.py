@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 
 """Performance metrics manager for PyExecutor.
 
@@ -8,6 +9,7 @@ and per-request metric bookkeeping.  Extracted from PyExecutor to improve
 readability and separation of concerns.
 """
 
+import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Optional
@@ -18,6 +20,62 @@ from tensorrt_llm._utils import get_steady_clock_now_in_seconds
 from tensorrt_llm.logger import logger
 
 from .llm_request import PerfTimingInfo
+
+#: ``TLLM_SIDE_STREAM_TIMING_EVENTS=1`` records every step-loop timing event
+#: (this manager's forward / sample events and ``profiling``'s iteration events) on a side stream behind a
+#: non-timing marker event on the caller's stream, instead of on the caller's stream itself. A timing-enabled
+#: cudaEventRecord between two kernels on one stream leaves the device idle between them, a non-timing record
+#: does not. The decode step records
+#: five (iteration start / end, forward start / end, sample end) between its two decode graphs. Timestamps move by
+#: the side stream's constant latency at both ends, so elapsed times keep their meaning; nothing reads data.
+SIDE_STREAM_TIMING_EVENTS = os.environ.get("TLLM_SIDE_STREAM_TIMING_EVENTS", "") == "1"
+_side_stream = None
+if SIDE_STREAM_TIMING_EVENTS:
+    logger.info(
+        "[PerfMetricsManager] TLLM_SIDE_STREAM_TIMING_EVENTS=1: step-loop timing events record on a side stream"
+    )
+
+
+class SideTimingEvent:
+    """A timing event whose record runs on a side stream behind a free marker on the recording stream.
+
+    ``record`` records a non-timing event on the stream (default: current) and makes the side stream wait for
+    it, then records the timing event on the side stream; ``query`` / ``synchronize`` / ``elapsed_time`` use
+    the timing event (it completes after the marked work). Inside a stream capture it records directly.
+    """
+
+    def __init__(self):
+        self._mark = torch.cuda.Event()
+        self._t = torch.cuda.Event(enable_timing=True)
+
+    def record(self, stream=None):
+        global _side_stream
+        s = stream if stream is not None else torch.cuda.current_stream()
+        if torch.cuda.is_current_stream_capturing():
+            self._t.record(s)
+            return
+        if _side_stream is None:
+            _side_stream = torch.cuda.Stream()
+        self._mark.record(s)
+        _side_stream.wait_event(self._mark)
+        self._t.record(_side_stream)
+
+    def query(self) -> bool:
+        return self._t.query()
+
+    def synchronize(self) -> None:
+        self._t.synchronize()
+
+    def wait(self, stream=None) -> None:
+        self._mark.wait(stream)
+
+    def elapsed_time(self, end) -> float:
+        return self._t.elapsed_time(end._t if isinstance(end, SideTimingEvent) else end)
+
+
+def timing_event():
+    """A timing-enabled event: ``SideTimingEvent`` under ``TLLM_SIDE_STREAM_TIMING_EVENTS=1``, else ``torch.cuda.Event``."""
+    return SideTimingEvent() if SIDE_STREAM_TIMING_EVENTS else torch.cuda.Event(enable_timing=True)
 
 
 class PerfMetricsManager:
@@ -59,8 +117,8 @@ class PerfMetricsManager:
             return None, None, None
         if self._perf_events is None:
             self._perf_events = [
-                tuple(torch.cuda.Event(enable_timing=True) for _ in range(3)),
-                tuple(torch.cuda.Event(enable_timing=True) for _ in range(3)),
+                tuple(timing_event() for _ in range(3)),
+                tuple(timing_event() for _ in range(3)),
             ]
             self._perf_event_idx = 0
         events = self._perf_events[self._perf_event_idx % 2]
@@ -71,7 +129,7 @@ class PerfMetricsManager:
         """Borrow a forward-only pair when the ping-pong perf events are unavailable."""
         if self._forward_event_pool:
             return self._forward_event_pool.pop()
-        return (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+        return (timing_event(), timing_event())
 
     def release_forward_timing_events(self, start_event, end_event) -> None:
         if start_event is not None and end_event is not None:

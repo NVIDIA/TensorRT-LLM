@@ -1,0 +1,8 @@
+v53_dlc2: the v5.3 build of the dlc2 expert FC1 / FC2 cubin family: the exk1c set (see expert_cubins_v53_exk1c/PROVENANCE) with
+the die-local tile-8 FC1 and a die-local tile-8 FC2 (the exk1c tile-8 FC2 with die-local claiming, the reset-to-tag slot rule and the
+work-id warpgroup's setmaxnreg raised from 24 to 48 registers for the claim, spill-free); bitwise vs the stock cubins (op-level bit
+checks, real-input replay, multi-rank shadow comparison, graph-mode token identity). Meant for MUSESPARK_OPEN_DIE_LOCAL_EXPERTS=fc12.
+Tile-16 FC1 / FC2 equal v53_exk1c's. (The repository's v4 build of the family is examples/musespark_open/vr_sm107/v4/expert_cubins_dlc2/;
+it is not part of the package.)
+Selected with MUSESPARK_OPEN_EXPERT_CUBINS=v53_dlc2 (musespark_open/expert_cubins.py); an explicit TLLM_BMM_CUBIN_OVERRIDE_DIR wins, and
+so does this knob over the die_local fc12 default (expert_cubins_dlc2b). MD5 lists the files.

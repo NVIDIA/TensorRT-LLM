@@ -75,7 +75,9 @@ from tensorrt_llm._torch.speculative import (
 from tensorrt_llm._torch.speculative.block_verification import poll_block_verification_stats
 from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    sampling_filters_in_graph_key,
     spec_skip_greedy_graphs,
+    wide_sampling_filters_kcap,
 )
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len, resolve_draft_len
@@ -224,6 +226,84 @@ def _make_single_token_context_graph_batch(
 NON_GREEDY_CAPTURE_SAMPLING_PARAMS = SamplingParams(
     temperature=0.7, top_k=50, top_p=0.9, min_p=0.05
 )
+# Non-greedy params without any filter (no top_k / top_p / min_p): the warmup
+# requests of the advanced-sampling graphs keyed has_sampling_filters=False,
+# captured only while the key carries that flag
+# (speculative.interface.sampling_filters_in_graph_key).
+NON_GREEDY_NO_FILTER_CAPTURE_SAMPLING_PARAMS = SamplingParams(temperature=0.7)
+# Non-greedy filtered params without a top_k (the warmup requests of the graphs
+# keyed has_wide_sampling_filters=True), captured only while the key carries that
+# bit (speculative.interface.wide_sampling_filters_kcap() > 0).
+NON_GREEDY_WIDE_CAPTURE_SAMPLING_PARAMS = SamplingParams(temperature=0.7, top_p=0.9, min_p=0.05)
+
+
+def _non_greedy_capture_sampling_params(kcap: int) -> SamplingParams:
+    """The filtered advanced warmup params: NON_GREEDY_CAPTURE_SAMPLING_PARAMS, with its top_k lowered to the wide
+    cap when a cap below it is set (those graphs are keyed has_wide_sampling_filters=False)."""
+    if 0 < kcap < NON_GREEDY_CAPTURE_SAMPLING_PARAMS.top_k:
+        return SamplingParams(temperature=0.7, top_k=kcap, top_p=0.9, min_p=0.05)
+    return NON_GREEDY_CAPTURE_SAMPLING_PARAMS
+
+
+#: rs_e2 first-step stale-record mark: set by the sampler glue's E2 setup (MUSESPARK_OPEN_RSOPT_E2 = on | shadow); False
+#: otherwise, and then nothing of it runs. A disaggregated generation request's first step on this server verifies the
+#: ctx server's drafts (the [0] * K dummy fill) against its slot's record, which is still the previous occupant's
+#: (valid 1; no context phase ran here to replace it): the input preparation hands those slots to
+#: spec_metadata.rs_e2_mark_first, which marks them stale (valid 1 -> 2: stock's q_d = 0 rule in E2's verify).
+RS_E2_MARK_FIRST_STEP = False
+
+
+def _rse2_first_step_slot(request, is_promoted_context):
+    """The slot of a generation request on its FIRST step on this server, else None: no batch index yet (the extend
+    loop sets it on every step, so only the first step sees None), not a promoted context, not a dummy, and a
+    generation-only (disaggregated) request."""
+    if (
+        request.py_batch_idx is None
+        and not is_promoted_context
+        and not request.is_dummy
+        and getattr(request, "is_generation_only_request", False)
+    ):
+        return request.py_seq_slot
+    return None
+
+
+def _sampling_filters_mem_log(runner, tag: str) -> None:
+    """Rank 0's device memory around the CUDA graph capture, while the graph key carries
+    has_sampling_filters (the rs_e2 arms: a second advanced graph set is captured). Called on the
+    executor thread outside any capture: cudaMemGetInfo, the caching allocator's totals, the graph
+    pool's reserved bytes (from the allocator snapshot's segments of that pool) and the captured
+    generation graphs by kind."""
+    if runner.mapping.rank != 0 or torch.cuda.is_current_stream_capturing():
+        return
+    gib = 2**30
+    free, total = torch.cuda.mem_get_info()
+    line = (
+        f"rs_e2 mem: {tag}: free {free / gib:.3f} GiB of {total / gib:.3f} GiB; torch reserved "
+        f"{torch.cuda.memory_reserved() / gib:.3f} GiB, allocated {torch.cuda.memory_allocated() / gib:.3f} GiB"
+    )
+    graph_runner = getattr(runner, "cuda_graph_runner", None)
+    pool = graph_runner.get_graph_pool() if graph_runner is not None else None
+    if pool is not None:
+        try:
+            pool_id = tuple(pool)
+            pool_bytes = sum(
+                segment["total_size"]
+                for segment in torch.cuda.memory_snapshot()
+                if tuple(segment.get("segment_pool_id", ())) == pool_id
+            )
+            line += f"; graph pool {pool_bytes / gib:.3f} GiB reserved"
+        except Exception as error:  # noqa: BLE001 - diagnostics only
+            line += f"; graph pool n/a ({type(error).__name__})"
+    if graph_runner is not None:
+        keys = list(getattr(graph_runner, "graphs", {}))
+        greedy = sum(1 for key in keys if getattr(key, "is_all_greedy_sample", True))
+        filtered = sum(1 for key in keys if getattr(key, "has_sampling_filters", False))
+        wide = sum(1 for key in keys if getattr(key, "has_wide_sampling_filters", False))
+        line += (
+            f"; generation graphs {len(keys)} (greedy {greedy}, advanced filtered {filtered - wide}, "
+            f"advanced wide {wide}, advanced unfiltered {len(keys) - greedy - filtered})"
+        )
+    logger.info(line)
 
 
 class ExtraInputsCollector:
@@ -342,9 +422,11 @@ class DecoderRunner(ScheduledModelRunner):
         return self._forward_decoder(inputs, resource_manager, is_dummy=is_dummy)
 
     def warmup(self, resource_manager: ResourceManager) -> None:
+        from ....pre_forward_hooks import warmup_scope
+
         kv_cache_manager = resource_manager.get_resource_manager(self.kv_cache_manager_key)
         # Retain a partial summary when a phase raises.
-        with self._warmup_timer:
+        with self._warmup_timer, warmup_scope():
             self._warmup_scheduled(resource_manager, kv_cache_manager)
 
     def release_graphs(self) -> None:
@@ -784,6 +866,8 @@ class DecoderRunner(ScheduledModelRunner):
         # captures without resizing the workspace.
         # Capture with the steady-state MoE all-to-all budget: the timeout is a
         # launch argument and is baked into every later replay.
+        if sampling_filters_in_graph_key():
+            _sampling_filters_mem_log(self, "before the CUDA graph warmup")
         with (
             self._warmup_timer.phase("cuda_graph_capture"),
             moe_a2a_steady_state_budget_for_capture(),
@@ -797,6 +881,8 @@ class DecoderRunner(ScheduledModelRunner):
                 self.cuda_graph_runner.padding_dummy_requests = {}
                 self._run_cuda_graph_warmup(resource_manager)
         log_mem_snapshot("warmup/after_cuda_graph_capture")
+        if sampling_filters_in_graph_key():
+            _sampling_filters_mem_log(self, "after the CUDA graph capture (all sets)")
         # Pre-compile DeepGEMM paged_mqa_logits_metadata for every 32-aligned
         # batch bucket the runtime can produce (max_batch_size scaled by the
         # MTP / DSL expansion factor when applicable). CUDA-graph warmup only
@@ -2031,6 +2117,8 @@ class DecoderRunner(ScheduledModelRunner):
             label: str,
             force_lora_graph: bool,
             sample_type: SampleType | None = None,
+            no_filters: bool = False,
+            wide_filters: bool = False,
         ) -> None:
             assert self._force_lora_graph_for_capture is None
             self._force_lora_graph_for_capture = force_lora_graph
@@ -2061,6 +2149,8 @@ class DecoderRunner(ScheduledModelRunner):
                             draft_len,
                             max_seq_len,
                             force_non_greedy=force_non_greedy,
+                            no_filters=no_filters,
+                            wide_filters=wide_filters,
                         )
                         with self._release_batch_context(warmup_request, resource_manager) as batch:
                             if batch is None:
@@ -2129,7 +2219,11 @@ class DecoderRunner(ScheduledModelRunner):
         )
 
         def _capture_variant(
-            label: str, force_non_greedy: bool = False, sample_type: SampleType | None = None
+            label: str,
+            force_non_greedy: bool = False,
+            sample_type: SampleType | None = None,
+            no_filters: bool = False,
+            wide_filters: bool = False,
         ) -> None:
             for use_lora_graph in lora_graph_cases:
                 variant_label = label
@@ -2140,6 +2234,8 @@ class DecoderRunner(ScheduledModelRunner):
                     label=variant_label,
                     force_lora_graph=use_lora_graph,
                     sample_type=sample_type,
+                    no_filters=no_filters,
+                    wide_filters=wide_filters,
                 )
 
         if uses_own_spec_decoder:
@@ -2156,6 +2252,20 @@ class DecoderRunner(ScheduledModelRunner):
             if not spec_skip_greedy_graphs():
                 _capture_variant("greedy")
             _capture_variant("advanced sampling", force_non_greedy=True)
+            if sampling_filters_in_graph_key():
+                # The key carries has_sampling_filters (a fast path that samples
+                # unfiltered rows only asked for it): the warmup params above
+                # filter, so the unfiltered batches' graphs are captured here.
+                _capture_variant(
+                    "advanced sampling, no filters", force_non_greedy=True, no_filters=True
+                )
+                if wide_sampling_filters_kcap() > 0:
+                    # The key also carries has_wide_sampling_filters (a fast path that samples short top-k
+                    # filtered rows only asked for it): the filtered warmup params above have such a top_k,
+                    # so the wide batches' graphs are captured here.
+                    _capture_variant(
+                        "advanced sampling, wide filters", force_non_greedy=True, wide_filters=True
+                    )
         else:
             # TorchSampler branch: FULL carries no sampling in the graph and is
             # what every batch replays unless in-graph sampling is enabled, so it
@@ -2506,9 +2616,20 @@ class DecoderRunner(ScheduledModelRunner):
         draft_len: int,
         max_seq_len: int = None,
         force_non_greedy: bool = False,
+        no_filters: bool = False,
+        wide_filters: bool = False,
     ) -> ScheduledRequests | None:
         """Creates a dummy ScheduledRequests tailored for CUDA graph capture."""
-        capture_sampling_params = NON_GREEDY_CAPTURE_SAMPLING_PARAMS if force_non_greedy else None
+        assert not (no_filters and wide_filters)
+        capture_sampling_params = (
+            _non_greedy_capture_sampling_params(wide_sampling_filters_kcap())
+            if force_non_greedy
+            else None
+        )
+        if force_non_greedy and no_filters:
+            capture_sampling_params = NON_GREEDY_NO_FILTER_CAPTURE_SAMPLING_PARAMS
+        if force_non_greedy and wide_filters:
+            capture_sampling_params = NON_GREEDY_WIDE_CAPTURE_SAMPLING_PARAMS
         kv_cache_manager = resource_manager.get_resource_manager(self.kv_cache_manager_key)
         draft_kv_cache_manager = self._get_draft_kv_cache_manager(resource_manager)
 
@@ -2966,7 +3087,24 @@ class DecoderRunner(ScheduledModelRunner):
         if not (self.mapping.enable_lm_head_tp_in_adp and spec_metadata.use_rejection_sampling):
             return
         local_flag = bool(spec_metadata.is_all_greedy_sample)
-        all_flags = self.dist.tp_allgather_int64([local_flag])[:, 0]
+        if sampling_filters_in_graph_key():
+            # has_sampling_filters joins the key too: OR over the group, in the same exchange
+            # (and has_wide_sampling_filters with it, when that bit is keyed).
+            wide_keyed = wide_sampling_filters_kcap() > 0
+            local = [local_flag, bool(spec_metadata.has_sampling_filters)]
+            if wide_keyed:
+                local.append(bool(spec_metadata.has_wide_sampling_filters))
+            flags = self.dist.tp_allgather_int64(local)
+            spec_metadata.group_has_sampling_filters = bool(flags[:, 1].any())
+            spec_metadata.has_sampling_filters = spec_metadata.group_has_sampling_filters
+            if wide_keyed:
+                spec_metadata.group_has_wide_sampling_filters = bool(flags[:, 2].any())
+                spec_metadata.has_wide_sampling_filters = (
+                    spec_metadata.group_has_wide_sampling_filters
+                )
+            all_flags = flags[:, 0]
+        else:
+            all_flags = self.dist.tp_allgather_int64([local_flag])[:, 0]
         spec_metadata.group_all_greedy_sample = bool(all_flags.all())
         # Also overwrite the live flag directly: this iteration's scan already
         # ran (update_is_all_greedy_sample just returned) and the CUDA graph
@@ -3573,6 +3711,8 @@ class DecoderRunner(ScheduledModelRunner):
         previous_pos_indices = []
         runtime_tokens_per_gen_step = self.get_runtime_tokens_per_gen_step(runtime_draft_len)
         runtime_draft_token_buffer_width = runtime_tokens_per_gen_step - 1
+        if RS_E2_MARK_FIRST_STEP:
+            rs_e2_first_slots = []
         for request in extend_requests:
             is_promoted_context = request.py_request_id in promoted_context_request_ids
             if getattr(request, "py_needs_onehot_draft_probs", False):
@@ -3580,6 +3720,11 @@ class DecoderRunner(ScheduledModelRunner):
                     padding_gen_slots.append(request.py_seq_slot)
                 request.py_needs_onehot_draft_probs = False  # consume once
             request_ids.append(request.py_request_id)
+            if RS_E2_MARK_FIRST_STEP:
+                # before the branches below set py_batch_idx (it is None only on the first step on this server)
+                rs_e2_slot = _rse2_first_step_slot(request, is_promoted_context)
+                if rs_e2_slot is not None:
+                    rs_e2_first_slots.append(int(rs_e2_slot))
             # the request has no previous tensor:
             # (1) next_draft_tokens_device is None, which means overlap scheduler is disabled; or
             # (2) a dummy request; or
@@ -4395,6 +4540,9 @@ class DecoderRunner(ScheduledModelRunner):
             # requests that produced no draft tokens this step, so the (possibly
             # captured) rejection kernel reads a legal placeholder distribution.
             spec_metadata.write_padding_onehot_draft_probs(padding_gen_slots, runtime_draft_len)
+            if RS_E2_MARK_FIRST_STEP:
+                # after the one-hot writes above (a slot written there keeps its fresh one-hot record)
+                spec_metadata.rs_e2_mark_first(rs_e2_first_slots, padding_gen_slots)
             inputs["spec_metadata"] = spec_metadata
 
             if self._config.enable_attention_dp:

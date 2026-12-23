@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """This target's head and verify sampler (fast paths ``split_sampler`` and ``lm_head_inbox``).
 
 The built-in step ends with the target logits processor
@@ -123,6 +124,7 @@ from ...dispatch import LAUNCH_PDL
 from ...ops.spec import head_sampler as _hs
 from ..pv_logits import gather as _pv_logits
 from ..rs_sampler import rs_common as _rs_common
+from . import rs_fast_settings as _rsf_settings
 from . import sparse_rs as _sparse_rs
 from .head_gemm_report import HeadGemmReport
 
@@ -1801,3 +1803,2221 @@ def install(
         + f"worker class {composed.__name__}"
     )
     return head
+
+
+# ---- rs_fast (default off): MUSESPARK_OPEN_RSOPT_FAST = off | on | shadow -----------------------------------------
+# On a pure decode step (no context rows, no ragged verify, draft vocabulary == target vocabulary, fused sampling mode)
+# SpecWorkerBase._sample_and_accept_draft_tokens_rejection is replaced by
+#   rsx_b1.row_params(strict=True): the stock fused_compute_probs_from_logits row parameters (maxScaled / totalMass and
+#     keptMass by the stock family's exact per-thread folds + block reductions; the top-p threshold by the stock
+#     findThreshold code on the stock CTA shape) without the dense [rows, vocab] write; filtered batches (the graph key's
+#     has_sampling_filters) take rsx_b1.row_params_f, which adds the rows' top_k / min_p (the body's passes 2 / 3 on its
+#     CTA shape: strictFilterKernel);
+#   rsx_chain.chain_b1: flashinfer 0.6.18 ChainSpeculativeSampling's arithmetic, residual mass tile-parallel, the target
+#     probability computed on the fly (the stock statement as non-ftz PTX), q read from the dense rows as given;
+# then the built-in tail (forced draft copy, _apply_force_accepted_tokens). shadow: the built-in result is returned and
+# the pre-force tokens / counts of both paths are compared on the device; a daemon thread logs the counters.
+# The CUDA sources are rsf/rsx_b1.cu and rsf/rsx_chain.cu next to this module, JIT-built from there with
+# torch.utils.cpp_extension; rsx_b1.cu includes the head sampler's fusedSampling headers (ops/spec/_head_sampler).
+import hashlib as _rsf_hash  # noqa: E402
+import os as _rsf_os  # noqa: E402
+import threading as _rsf_thr  # noqa: E402
+import time as _rsf_time  # noqa: E402
+
+_RSF_MODE = _rsf_os.environ.get("MUSESPARK_OPEN_RSOPT_FAST", "off").strip().lower()
+
+
+# B1 runs B1-strict on every row (the stock findThreshold code on the stock CTA shape for top_p < 1 rows).
+def _rsf_strict(rows):
+    return True
+
+
+_RSF = {"orig": None, "counters": None, "refusals": {}, "snap": None, "snap_t": 0.0}
+# A3 (section below); read here for _rsf_diag_on.
+_RSF_CQ_MODE = _rsf_os.environ.get("MUSESPARK_OPEN_RSOPT_COMPACT_Q", "off").strip().lower()
+
+
+#: rs_fast's CUDA sources (this package's rsf/) and the fusedSampling headers rsx_b1.cu includes, which are the head
+#: sampler's (ops/spec/_head_sampler; the shipped fusedSampling library's copies).
+_RSF_DIR = _rsf_os.path.join(_rsf_os.path.dirname(_rsf_os.path.abspath(__file__)), "rsf")
+_RSF_INCLUDE_DIR = _rsf_os.path.join(
+    _rsf_os.path.dirname(
+        _rsf_os.path.dirname(_rsf_os.path.dirname(_rsf_os.path.abspath(__file__)))
+    ),
+    "ops",
+    "spec",
+    "_head_sampler",
+)
+_RSF_SOURCE_FILES = ("rsx_b1.cu", "rsx_chain.cu")
+_RSF_INCLUDE_FILES = (
+    "fusedSamplingKernels.h",
+    "fusedSamplingKernelsCommon.cuh",
+    "fusedSamplingKernelsInternal.h",
+)
+
+
+def _rsf_sources_digest():
+    """12 hex digits of SHA-256 over the compiled sources and the included headers (the JIT build names)."""
+    h = _rsf_hash.sha256()
+    for d, names in ((_RSF_DIR, _RSF_SOURCE_FILES), (_RSF_INCLUDE_DIR, _RSF_INCLUDE_FILES)):
+        for name in names:
+            with open(_rsf_os.path.join(d, name), "rb") as f:
+                h.update(name.encode() + b"\0" + f.read() + b"\0")
+    return h.hexdigest()[:12]
+
+
+def _rsf_build():
+    import flashinfer
+    from torch.utils.cpp_extension import load
+
+    digest = _rsf_sources_digest()
+    gen = ["-gencode=arch=compute_107a,code=sm_107a"]
+    load(
+        name=f"rsx_b1_{digest}",
+        sources=[_rsf_os.path.join(_RSF_DIR, "rsx_b1.cu")],
+        extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr", "--expt-extended-lambda", "-lineinfo"]
+        + gen,
+        extra_include_paths=[_RSF_INCLUDE_DIR],
+        is_python_module=False,
+    )
+    fi_inc = _rsf_os.path.join(_rsf_os.path.dirname(flashinfer.__file__), "data", "include")
+    load(
+        name=f"rsx_chain_{digest}",
+        sources=[_rsf_os.path.join(_RSF_DIR, "rsx_chain.cu")],
+        extra_cuda_cflags=[
+            "-use_fast_math",
+            "-DFLASHINFER_ENABLE_F16",
+            "-DFLASHINFER_ENABLE_BF16",
+            "-DNDEBUG",
+            "-O3",
+            "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U__CUDA_NO_HALF_CONVERSIONS__",
+            "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+            "-U__CUDA_NO_HALF2_OPERATORS__",
+        ]
+        + gen,
+        extra_include_paths=[fi_inc],
+        is_python_module=False,
+    )
+    return digest
+
+
+def _rsf_a4_plain(logits):
+    """The rows a fallback consumer gets: as given (E2 rebinds this for its marked pending row)."""
+    return logits
+
+
+# Diagnostics (off by default): the device counters, their main-thread snapshots and the logger thread
+# exist only in a check mode (shadow, MUSESPARK_OPEN_RSOPT_COMPACT_Q=check), which needs the counters. Default: no counter
+# tensor, no counter kernels, no snapshot syncs, no thread.
+
+
+class _RsfNoCounters:
+    """The counters when diagnostics are off: every 'c[i] += x' is a no-op on the host (no tensor, no kernel)."""
+
+    def __getitem__(self, i):
+        return self
+
+    def __setitem__(self, i, v):
+        pass
+
+    def __iadd__(self, v):
+        return self
+
+
+_RSF_NO_COUNTERS = _RsfNoCounters()
+
+
+def _rsf_diag_on():
+    return _RSF_MODE == "shadow" or _RSF_CQ_MODE == "check"
+
+
+def _rsf_counters(device):
+    if not _rsf_diag_on():
+        return _RSF_NO_COUNTERS
+    if _RSF["counters"] is None:
+        _RSF["counters"] = torch.zeros(16, dtype=torch.int64, device=device)
+    return _RSF["counters"]
+
+
+def _rsf_target(self, logits, spec_metadata, batch_size, k):
+    """The B1 target side: (rowp, chain(store, slots, tok, seed, offset, out, acc, emit, cq_ids, cq_p, cq_valid)).
+    FP32 materialized rows (the stock zero fill of padding rows, in place)."""
+    rows = batch_size * (k + 1)
+    temps, tps = spec_metadata.temperatures[:rows], spec_metadata.top_ps[:rows]
+    strict = _rsf_strict(rows)
+    gen = self._zero_padding_rows(
+        logits[:rows], spec_metadata, 0, batch_size, k + 1, packed_verify=True, inplace=True
+    )
+    gen = gen.contiguous()
+    if getattr(spec_metadata, "has_sampling_filters", False):
+        # A filtered graph (has_sampling_filters is a graph-key field): the rows' top_k / min_p join the row
+        # parameters (row_params_f: the stock body's passes 2 / 3 on its CTA shape; with FAST_TOP_K, rows with
+        # top_k alone take the count descent over many CTAs per row, same bits). Unfiltered graphs launch
+        # exactly row_params' kernels, as before.
+        rowp = torch.ops.rsx_b1.row_params_f(
+            gen,
+            temps,
+            spec_metadata.top_ks[:rows],
+            tps,
+            spec_metadata.min_ps[:rows],
+            rows,
+            strict,
+            True,
+            _rsf_settings.FAST_TOP_K,
+        )
+        if _rsf_diag_on():
+            # Diagnostics only (no tensor work with diagnostics off): rows of filtered calls, rows with top_k in
+            # effect, rows with min_p in effect, and rows that took the top-k grid descent (top_k alone).
+            c = _rsf_counters(gen.device)
+            vocab = gen.shape[1]
+            tk = spec_metadata.top_ks[:rows]
+            mp = spec_metadata.min_ps[:rows]
+            has_k = (tk > 0) & (tk < vocab)
+            has_mp = mp > 0
+            c[6] += rows
+            c[7] += has_k.sum()
+            c[8] += has_mp.sum()
+            if _rsf_settings.FAST_TOP_K:
+                c[9] += (has_k & ~has_mp & (tps >= 1.0)).sum()
+    else:
+        rowp = torch.ops.rsx_b1.row_params(gen, temps, tps, rows, strict)
+
+    def chain(store, slots, tok, seed, offset, out, acc, emit, ci=None, cp=None, cv=None):
+        torch.ops.rsx_chain.chain_b1(
+            store, slots, tok, gen, rowp, seed, offset, out, acc, emit, ci, cp, cv
+        )
+
+    return rowp, chain
+
+
+def _rsf_block_verification():
+    """Whether the built-in body verifies drafted blocks jointly (TRTLLM_SPEC_BLOCK_VERIFICATION=1, default off).
+
+    rs_fast implements the token-level rule only, so it leaves those steps to the built-in body.
+    """
+    from tensorrt_llm._torch.speculative.block_verification import block_verification_enabled
+
+    return block_verification_enabled()
+
+
+def _rsf_filter_refusal(spec_metadata):
+    """Why rs_fast leaves this step to the built-in body for its sampling filters, or None.
+
+    rs_fast applies each target row's temperature, top_k, min_p and top_p with the built-in body's statements
+    (rsx_b1 row_params_f for filtered batches). Which row-parameter op runs is a host choice made from
+    SpecMetadata.has_sampling_filters, so that flag must be a CUDA graph key field (rs_fast's install sets it,
+    interface.set_sampling_filters_in_graph_key(True, count_top_p=False)): then a captured graph's choice holds on
+    every replay, and filtered and unfiltered batches replay different graphs. Without the key field, or with an
+    interface.py that lacks the flag, every step is refused.
+    """
+    from tensorrt_llm._torch.speculative.interface import sampling_filters_in_graph_key
+
+    if not sampling_filters_in_graph_key():
+        return "sampling filters not keyed"
+    if not hasattr(spec_metadata, "has_sampling_filters"):  # older interface.py: refuse
+        return "sampling filters"
+    return None
+
+
+def _rsf_refusal(logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata):
+    # Built-in options rs_fast does not implement (both default off) go to the built-in body: joint block
+    # verification, and draft rows that are not a dense tensor (TRTLLM_RS_COMPACT_DRAFT_PROBS's DeferredDraftProbs,
+    # which has no strides), checked before any tensor method is called on them.
+    if _rsf_block_verification():
+        return "block_verification"
+    if not isinstance(draft_probs, torch.Tensor):
+        return "deferred_draft_probs"
+    if num_contexts != 0:
+        return "context rows"
+    if batch_size <= 0:
+        return "no gen rows"
+    if getattr(spec_metadata, "is_ragged_verify", False):
+        return "ragged verify"
+    mode = getattr(spec_metadata, "advanced_sampling_mode", None)
+    if mode is None or not mode.is_fused:
+        return "sampling mode not fused"
+    why = _rsf_filter_refusal(spec_metadata)
+    if why is not None:
+        return why
+    want = torch.float32
+    if logits.dim() != 2 or logits.dtype != want or not logits.is_contiguous():
+        return "logits not fp32 2D contiguous"
+    k = draft_tokens.shape[1]
+    vocab = logits.shape[1]
+    if logits.shape[0] < batch_size * (k + 1) or vocab % 4 or vocab < 65536:
+        return "logits shape"
+    if (
+        draft_probs.dim() != 3
+        or draft_probs.shape[-1] != vocab
+        or draft_probs.stride(-1) != 1
+        or draft_probs.shape[0] != batch_size
+        or draft_probs.shape[1] != k
+    ):
+        return "draft probs shape / vocab"
+    return None
+
+
+def _rsf_rejection_deferred(
+    self, logits, draft_tokens, dq, num_contexts, batch_size, spec_metadata
+):
+    """A3 verify: q from the compact records (valid slots) or the dense rows (the rest), no gather."""
+    if _rsf_block_verification():
+        _RSF["refusals"]["block_verification"] = _RSF["refusals"].get("block_verification", 0) + 1
+        return _RSF["orig"](
+            self,
+            _rsf_a4_plain(logits),
+            draft_tokens,
+            dq.gather(),
+            num_contexts,
+            batch_size,
+            spec_metadata,
+        )
+    why = _rsf_filter_refusal(spec_metadata)
+    if why is not None:
+        _RSF["refusals"][why] = _RSF["refusals"].get(why, 0) + 1
+        return _RSF["orig"](
+            self,
+            _rsf_a4_plain(logits),
+            draft_tokens,
+            dq.gather(),
+            num_contexts,
+            batch_size,
+            spec_metadata,
+        )
+    k = draft_tokens.shape[1]
+    vocab = logits.shape[1] if logits.dim() == 2 else -1
+    want = torch.float32
+    if (
+        num_contexts != 0
+        or getattr(spec_metadata, "is_ragged_verify", False)
+        or dq.vocab != vocab
+        or not getattr(spec_metadata, "advanced_sampling_mode", None).is_fused
+        or logits.dtype != want
+        or not logits.is_contiguous()
+        or vocab % 4
+        or vocab < 65536
+        or dq.draft_len != k
+        or logits.shape[0] < batch_size * (k + 1)
+    ):
+        _RSF["refusals"]["deferred refused"] = _RSF["refusals"].get("deferred refused", 0) + 1
+        return _RSF["orig"](
+            self,
+            _rsf_a4_plain(logits),
+            draft_tokens,
+            dq.gather(),
+            num_contexts,
+            batch_size,
+            spec_metadata,
+        )
+    c = _rsf_counters(logits.device)
+    _rowp, chain = _rsf_target(self, logits, spec_metadata, batch_size, k)
+    seed, offset = self._rng_state_per_request(
+        spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot
+    )
+    slots = dq.slots.to(torch.int64).contiguous()
+    tok = draft_tokens.to(torch.int32).contiguous()
+    out = torch.empty((batch_size, k + 1), dtype=torch.int32, device=logits.device)
+    acc = torch.zeros(batch_size, dtype=torch.int32, device=logits.device)
+    emit = torch.zeros(batch_size, dtype=torch.int32, device=logits.device)
+    chain(
+        dq.store,
+        slots,
+        tok,
+        seed.contiguous(),
+        offset.contiguous(),
+        out,
+        acc,
+        emit,
+        _CQ["ids"],
+        _CQ["p"],
+        _CQ["valid"],
+    )
+    if _RSF_CQ_MODE == "check":
+        out2 = torch.empty_like(out)
+        acc2 = torch.zeros_like(acc)
+        emit2 = torch.zeros_like(emit)
+        chain(
+            dq.store,
+            slots,
+            tok,
+            seed.contiguous(),
+            offset.contiguous(),
+            out2,
+            acc2,
+            emit2,
+            _CQ["ids"],
+            _CQ["p"],
+            _CQ["would"],
+        )
+        c[4] += ((out2 != out).any(dim=1) | (emit2 != emit)).sum()
+    num = emit + 1
+    if self.force_num_accepted_tokens != 0.0:
+        out[:, 1 : k + 1].copy_(tok)
+    num = self._apply_force_accepted_tokens(num, 0, k, spec_metadata=spec_metadata)
+    c[0] += 1
+    c[1] += batch_size
+    c[5] += 1
+    return out, num
+
+
+def _rsf_fast(self, logits, draft_tokens, draft_probs, batch_size, spec_metadata):
+    """Pre-force (tokens [B, K + 1] int32, emitted + 1 [B] int32, draft tokens int32): the stock
+    rejection_sampling_one_model outputs."""
+    k = draft_tokens.shape[1]
+    _rowp, chain = _rsf_target(self, logits, spec_metadata, batch_size, k)
+    seed, offset = self._rng_state_per_request(
+        spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot
+    )
+    slots = torch.arange(batch_size, dtype=torch.int64, device=logits.device)
+    tok = draft_tokens.to(torch.int32).contiguous()
+    out = torch.empty((batch_size, k + 1), dtype=torch.int32, device=logits.device)
+    acc = torch.zeros(batch_size, dtype=torch.int32, device=logits.device)
+    emit = torch.zeros(batch_size, dtype=torch.int32, device=logits.device)
+    chain(draft_probs, slots, tok, seed.contiguous(), offset.contiguous(), out, acc, emit)
+    return out, emit + 1, tok
+
+
+def _rsf_snapshot():
+    """Main-thread safe point (eager, not capturing): copy the device counters to the host, at most once
+    per 60 s. The logger thread must not read the device counters itself: a read during the main
+    thread's CUDA graph capture (global capture mode) fails the capture ('operation not permitted when
+    stream is capturing') and kills the server. The thread touches no CUDA; it prints this snapshot."""
+    c = _RSF["counters"]
+    now = _rsf_time.time()
+    if (
+        not _rsf_diag_on()
+        or c is None
+        or now - _RSF["snap_t"] < 60.0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    _RSF["snap"] = c.tolist()
+    _RSF["snap_t"] = now
+
+
+def _rsf_log_loop():
+    while True:
+        _rsf_time.sleep(120)
+        v = _RSF["snap"]  # host-side snapshot only (no CUDA call from this thread)
+        if v is None:
+            continue
+        logger.info(
+            f"[musespark_open] rs_fast {_RSF_MODE}: calls {v[0]} requests {v[1]} token_mismatch {v[2]} "
+            f"emit_mismatch {v[3]} cq_check_mismatch {v[4]} deferred_calls {v[5]} refusals {_RSF['refusals']} "
+            f"cq_capture_refusals {_CQ['capture_refusals']} "
+            f"filtered_rows {v[6]} topk_rows {v[7]} minp_rows {v[8]} fast_topk_rows {v[9]}"
+        )
+
+
+def _rsf_rejection(
+    self, logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata
+):
+    _rsf_snapshot()
+    orig = _RSF["orig"]
+    if isinstance(draft_probs, _RsfDeferredQ):
+        return _rsf_rejection_deferred(
+            self, logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata
+        )
+    why = _rsf_refusal(logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata)
+    if why is not None:
+        _RSF["refusals"][why] = _RSF["refusals"].get(why, 0) + 1
+        return orig(
+            self,
+            _rsf_a4_plain(logits),
+            draft_tokens,
+            draft_probs,
+            num_contexts,
+            batch_size,
+            spec_metadata,
+        )
+    c = _rsf_counters(logits.device)
+    k = draft_tokens.shape[1]
+    if _RSF_MODE == "shadow":
+        from tensorrt_llm._torch.speculative.interface import rejection_sampling_one_model
+
+        ref = orig(self, logits, draft_tokens, draft_probs, num_contexts, batch_size, spec_metadata)
+        rows = batch_size * (k + 1)
+        out, num, tok = _rsf_fast(
+            self, logits, draft_tokens, draft_probs, batch_size, spec_metadata
+        )
+        target = self._compute_probs_from_logits(
+            spec_metadata.advanced_sampling_mode,
+            logits[:rows],
+            spec_metadata.temperatures[:rows],
+            spec_metadata.top_ks[:rows],
+            spec_metadata.top_ps[:rows],
+            spec_metadata.min_ps[:rows],
+        )
+        seed, offset = self._rng_state_per_request(
+            spec_metadata, 0, batch_size, slot=spec_metadata.rng_accept_slot
+        )
+        s_tok, s_num = rejection_sampling_one_model(
+            draft_probs,
+            tok,
+            target.reshape(batch_size, k + 1, -1),
+            deterministic=True,
+            seed=seed,
+            offset=offset,
+        )
+        c[0] += 1
+        c[1] += batch_size
+        c[2] += (out != s_tok.to(torch.int32)).any(dim=1).sum()
+        c[3] += (num != s_num.to(torch.int32)).sum()
+        return ref
+    out, num, tok = _rsf_fast(self, logits, draft_tokens, draft_probs, batch_size, spec_metadata)
+    if self.force_num_accepted_tokens != 0.0:
+        out[:, 1 : k + 1].copy_(tok)
+    num = self._apply_force_accepted_tokens(num, 0, k, spec_metadata=spec_metadata)
+    c[0] += 1
+    c[1] += batch_size
+    return out, num
+
+
+if _RSF_MODE in ("on", "shadow"):
+    from tensorrt_llm._torch.speculative import interface as _rsf_itf
+
+    if (
+        "TargetHead" in globals()
+    ):  # target_head.py (the unit test execs this block without the model classes)
+        _rsf_orig_head_init = TargetHead.__init__
+
+        def _rsf_head_init(self, *a, **kw):
+            _rsf_orig_head_init(self, *a, **kw)
+            if _rsf_diag_on():
+                _rsf_counters(
+                    self.device
+                )  # eagerly, at model construction (before any CUDA graph capture)
+
+        TargetHead.__init__ = _rsf_head_init
+
+    _rsf_digest = _rsf_build()
+    # Key the CUDA graphs on top_k / min_p (filtered batches take row_params_f); see _rsf_filter_refusal.
+    _rsf_itf.set_sampling_filters_in_graph_key(True, count_top_p=False)
+    _RSF["orig"] = _rsf_itf.SpecWorkerBase._sample_and_accept_draft_tokens_rejection
+    _rsf_itf.SpecWorkerBase._sample_and_accept_draft_tokens_rejection = _rsf_rejection
+    if _rsf_diag_on():  # diagnostics only (a gate mode); the shipping default starts no thread
+        _rsf_thr.Thread(target=_rsf_log_loop, name="rs_fast_log", daemon=True).start()
+    logger.warning(
+        f"[musespark_open] rs_fast installed: MUSESPARK_OPEN_RSOPT_FAST={_RSF_MODE} sources {_rsf_digest} "
+        f"draft_path_block {_rsf_os.environ.get('MUSESPARK_OPEN_DRAFT_PATH_SAMPLE_BLOCK', 'stock')} "
+        f"diag {'on' if _rsf_diag_on() else 'off'} "
+        f"top_k grid {'on' if _rsf_settings.FAST_TOP_K else 'off'}"
+    )
+
+
+# ---- A3 (MUSESPARK_OPEN_RSOPT_COMPACT_Q = off | on | check; needs MUSESPARK_OPEN_RSOPT_FAST=on) ----------------------------------
+# The draft distributions are kept as the draft path's 16-lane (id, p) records per slot and position
+# instead of the dense [slots, K, vocab] rows (dense zeroing + scatter + verify gather dropped). A
+# slot's record stands for the dense row the stock would hold (zeros except the 16 candidate ids,
+# which are distinct); valid[slot] = 1 means the record is authoritative and the dense row stale.
+# Every other writer of draft_probs (context / padding one-hot, the built-in walk,
+# advanced_sample_draft*) marks its slots dense-authoritative (valid 0), and any verify that falls back
+# to the stock body first rebuilds the stale dense rows (densify). check: the stock dense path keeps
+# running and the record path is compared on the device (token mismatches counted, logged with the
+# rs_fast counters).
+# would: check mode only, the validity the on mode would hold (set by the draft hook, cleared by every
+# invalidation / densify); the check compares the dense path with the record path under exactly that
+# validity (forcing all slots valid would compare stale records of slots whose q is the context
+# one-hot).
+_CQ = {"key": None, "ids": None, "p": None, "valid": None, "would": None, "capture_refusals": 0}
+
+
+class _RsfDeferredQ:
+    """The verify's draft distributions as (dense store, gen slot ids): the stock gather, deferred."""
+
+    def __init__(self, store, slots, draft_len, vocab):
+        self.store, self.slots, self.draft_len, self.vocab = store, slots, draft_len, vocab
+        self.shape = (slots.shape[0], draft_len, vocab)
+
+    def dim(self):
+        return 3
+
+    def gather(self):
+        _rsf_cq_densify(self.store, self.slots)
+        return self.store[self.slots, : self.draft_len, : self.vocab]
+
+
+#: Largest request count of the lattice walk that writes the compact-q records (head sampler kWideBlockMaxRows).
+_CQ_FOLD_MAX_REQUESTS = 128
+
+
+def _rsf_cq_store(dp):
+    key = (dp.data_ptr(), dp.shape[0], dp.shape[1])
+    if _CQ["key"] != key:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        s, k = dp.shape[0], dp.shape[1]
+        _CQ.update(
+            key=key,
+            ids=torch.zeros(s, k, 16, dtype=torch.int32, device=dp.device),
+            p=torch.zeros(s, k, 16, dtype=torch.float32, device=dp.device),
+            valid=torch.zeros(s, dtype=torch.int32, device=dp.device),
+        )
+        if _RSF_CQ_MODE == "check":  # check harness only
+            _CQ["would"] = torch.zeros(s, dtype=torch.int32, device=dp.device)
+    return _CQ
+
+
+def _rsf_cq_invalidate(slots=None):
+    if _CQ["valid"] is None:
+        return
+    if slots is None:
+        _CQ["valid"].zero_()
+    else:
+        _CQ["valid"].index_fill_(0, slots.to(torch.long), 0)
+    if _RSF_CQ_MODE == "check":  # check harness only: the on mode's validity, cleared the same way
+        if slots is None:
+            _CQ["would"].zero_()
+        else:
+            _CQ["would"].index_fill_(0, slots.to(torch.long), 0)
+
+
+def _rsf_cq_densify(dp, slots):
+    """Rebuild the dense rows of the stale slots among ``slots`` (the stock zero + scatter), then mark them dense."""
+    if _CQ["valid"] is None or _CQ["key"] != (dp.data_ptr(), dp.shape[0], dp.shape[1]):
+        return
+    slots = slots.to(torch.long)
+    v = _CQ["valid"][slots].to(torch.bool)
+    keep = (~v).to(dp.dtype)[:, None, None]
+    k = _CQ["ids"].shape[1]
+    rows = dp[slots, :k] * keep
+    ids = _CQ["ids"][slots].to(torch.long)
+    vals = torch.where(v[:, None, None], _CQ["p"][slots], rows.gather(2, ids))
+    rows.scatter_(2, ids, vals)
+    dp[slots, :k] = rows
+    _CQ["valid"].index_fill_(0, slots, 0)
+    if _RSF_CQ_MODE == "check":
+        _CQ["would"].index_fill_(0, slots, 0)  # the on mode densifies these slots here
+
+
+def _rsf_install_cq():
+    from tensorrt_llm._torch.speculative import interface as itf
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    from ..draft_head import head as H
+
+    def wrap_invalidate_all(cls, name):
+        orig = getattr(cls, name)
+
+        def f(self, *a, **k):
+            out = orig(self, *a, **k)
+            _rsf_cq_invalidate()
+            return out
+
+        setattr(cls, name, f)
+
+    for name in ("advanced_sample_draft", "advanced_sample_draft_block"):
+        if hasattr(itf.SpecWorkerBase, name):
+            wrap_invalidate_all(itf.SpecWorkerBase, name)
+    wrap_invalidate_all(DFlashWorker, "_sample_dflash2_block")
+
+    orig_ctx = itf.SpecWorkerBase.write_context_onehot_draft_probs
+
+    def ctx(self, spec_metadata, num_contexts, num_gens, draft_len, gen_vocab=None):
+        orig_ctx(self, spec_metadata, num_contexts, num_gens, draft_len, gen_vocab)
+        if num_contexts > 0 and getattr(spec_metadata, "draft_probs", None) is not None:
+            _rsf_cq_invalidate(spec_metadata.batch_slot_ids[:num_contexts])
+
+    itf.SpecWorkerBase.write_context_onehot_draft_probs = ctx
+    orig_pad = itf.SpecMetadata.write_padding_onehot_draft_probs
+
+    def pad(self, padding_slot_ids, draft_len):
+        orig_pad(self, padding_slot_ids, draft_len)
+        if padding_slot_ids and _CQ["valid"] is not None:
+            _rsf_cq_invalidate(
+                torch.tensor(padding_slot_ids, dtype=torch.long).to(_CQ["valid"].device)
+            )
+
+    itf.SpecMetadata.write_padding_onehot_draft_probs = pad
+
+    orig_draft = H.ShardedDraftHeadDFlashWorker._sample_dflash2_block
+
+    def draft(
+        self,
+        draft_model,
+        gen_logits,
+        block_hidden_states,
+        anchor_tokens,
+        spec_metadata,
+        num_contexts,
+        batch_size,
+    ):
+        dp = getattr(spec_metadata, "draft_probs", None)
+        selector = draft_model.candidate_selector
+        full_vocab = selector.predecessor_codebook.shape[0]
+        cq = _rsf_cq_store(dp) if dp is not None else None
+        if (
+            cq is None
+            or gen_logits.shape[-1] == full_vocab
+            or not self._draft_head_takes(draft_model, gen_logits, spec_metadata, full_vocab)
+        ):
+            if dp is not None and cq is None and torch.cuda.is_current_stream_capturing():
+                _CQ["capture_refusals"] += 1
+            out = orig_draft(
+                self,
+                draft_model,
+                gen_logits,
+                block_hidden_states,
+                anchor_tokens,
+                spec_metadata,
+                num_contexts,
+                batch_size,
+            )
+            _rsf_cq_invalidate()
+            return out
+        edges, unary, ids = H.selector_lattice(
+            gen_logits,
+            block_hidden_states,
+            anchor_tokens,
+            selector,
+            self.mapping,
+            self.__dict__.get("_draft_head_allreduce"),
+            transform=self._draft_head_transform_for(draft_model, gen_logits),
+        )
+        gen = slice(num_contexts, batch_size)
+        slots = spec_metadata.batch_slot_ids[gen]
+        steps = unary.shape[1]
+        check = _RSF_CQ_MODE == "check"
+        if check:
+            dp[slots, :steps, :full_vocab] = dp.new_zeros(())
+        spec_metadata.draft_probs_last_dim = full_vocab
+        if (
+            not check
+            and H.draft_path_sample.force_lattice
+            and unary.shape[0] <= _CQ_FOLD_MAX_REQUESTS
+            and cq["ids"].shape[2] == unary.shape[2]
+        ):
+            # MUSESPARK_OPEN_DRAFT_HEAD_TAIL=1: the lattice walk writes the compact-q records below itself.
+            tokens, _ = H.draft_path_sample.lattice_cq(
+                edges,
+                unary,
+                ids,
+                spec_metadata.request_temperatures[gen],
+                spec_metadata.request_top_ks[gen],
+                spec_metadata.request_top_ps[gen],
+                spec_metadata.request_min_ps[gen],
+                spec_metadata.request_seeds[gen],
+                spec_metadata.request_offsets[gen],
+                spec_metadata.rng_draft_slot(0),
+                H._RNG_SLOT_SPAN,
+                cq["ids"],
+                cq["p"],
+                cq["valid"],
+                slots.to(torch.long),
+                H.DRAFT_PATH_SAMPLE_BLOCK,
+            )
+            return tokens, full_vocab
+        tokens, probs = H.draft_path_sample(
+            edges,
+            unary,
+            ids,
+            spec_metadata.request_temperatures[gen],
+            spec_metadata.request_top_ks[gen],
+            spec_metadata.request_top_ps[gen],
+            spec_metadata.request_min_ps[gen],
+            spec_metadata.request_seeds[gen],
+            spec_metadata.request_offsets[gen],
+            spec_metadata.rng_draft_slot(0),
+            H._RNG_SLOT_SPAN,
+            dp if check else None,
+            slots if check else None,
+            H.DRAFT_PATH_SAMPLE_BLOCK,
+        )
+        sl = slots.to(torch.long)
+        cq["ids"][sl, :steps] = ids.to(torch.int32)
+        cq["p"][sl, :steps] = probs.contiguous()
+        cq["valid"].index_fill_(0, sl, 0 if check else 1)
+        if check:
+            cq["would"].index_fill_(0, sl, 1)
+        return tokens, full_vocab
+
+    H.ShardedDraftHeadDFlashWorker._sample_dflash2_block = draft
+
+    orig_accept = itf.SpecWorkerBase._accept_draft_tokens
+
+    def accept(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata):
+        dp = getattr(spec_metadata, "draft_probs", None) if spec_metadata is not None else None
+        num_gens = batch_size - num_contexts
+        if (
+            dp is None
+            or _CQ["valid"] is None
+            or num_gens <= 0
+            or not self._can_use_rejection_sampling(spec_metadata)
+        ):
+            return orig_accept(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata)
+        if num_contexts == 0 and not spec_metadata.is_ragged_verify:
+            logits = self._apply_occurrence_penalties(
+                logits, draft_tokens, num_contexts, batch_size, spec_metadata
+            )
+            draft_len = draft_tokens.shape[1]
+            stored_vocab = (
+                spec_metadata.draft_probs_last_dim
+                if spec_metadata.draft_probs_last_dim > 0
+                else spec_metadata.draft_probs_vocab_size
+            )
+            if self._rejection_buffers_valid(
+                draft_tokens,
+                draft_len,
+                stored_vocab,
+                num_contexts,
+                batch_size,
+                logits,
+                spec_metadata,
+            ):
+                dq = _RsfDeferredQ(
+                    dp,
+                    spec_metadata.batch_slot_ids[num_contexts:batch_size],
+                    draft_len,
+                    stored_vocab,
+                )
+                accepted = self._sample_and_accept_draft_tokens_rejection(
+                    logits, draft_tokens, dq, num_contexts, batch_size, spec_metadata
+                )
+                return self._commit_occurrence_counts(accepted, batch_size, spec_metadata)
+        _rsf_cq_densify(dp, spec_metadata.batch_slot_ids[num_contexts:batch_size])
+        return orig_accept(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata)
+
+    itf.SpecWorkerBase._accept_draft_tokens = accept
+
+
+if _RSF_MODE == "on" and _RSF_CQ_MODE in ("on", "check"):
+    _rsf_install_cq()
+    logger.warning(
+        f"[musespark_open] rs_fast compact q installed: MUSESPARK_OPEN_RSOPT_COMPACT_Q={_RSF_CQ_MODE}"
+    )
+
+
+# ---- E2 (default OFF): MUSESPARK_OPEN_RSOPT_E2 = off | on | shadow -----------------------------------------------------------------
+# A fused rejection-sampling verify for pure decode steps of up to MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS (256: bs <= 32, K = 7) rows. It has the
+# same law as the stock body, the same p (soft-capped BF16 target logits, FP32) and the same q (rs_fast A3's compact
+# records), but a different Philox stream: each row's target-row window slot (SpecMetadata.seeds / offsets), not the
+# acceptance slot. It never sets worker._rs or head.rs (MUSESPARK_OPEN_LEVER_REJECTION_SAMPLER stays off).
+#   K1 rs_mr.fold     this rank's logits columns -> 24 words per row {M, Z, the race winner, the candidates' x, digests}
+#   exchange          words [rows, 24] all-gathered over the LM head's TP group (TRT-LLM's NCCL allgather; ~25 KB at bs 32)
+#   K2 rs_mr.decide   every rank, the same gathered words -> out int32 [B, 8], emit int32 [B]
+# Sources:
+#   shard  the head left the row resident as this rank's [rows, shard] BF16 LM-head output (head.pending_local: the
+#          coop-fold DIST branch, DIST_CHUNK above 128 rows, vocab_parallel_head); W = TP size.
+#   full   any other pending head row, gathered as the head gathers it (_gather_now); W = 1, no exchange.
+# Hook: TargetHeadDFlashWorker._accept_draft_tokens (outermost) decides on the host. A refused step is handed to the
+# previous accept (rs_fast / A4 / B2a exactly as without E2). A taken step passes the still-pending row object down the
+# worker MRO to rs_fast A3's compact-q accept, whose rejection body (_rsf_rejection -> _rsf_rejection_deferred, rebound
+# here) runs E2 and then the forced-acceptance tail with the same statements as rs_fast's (_e2_force_tail: the draft
+# copy, ONE _apply_force_accepted_tokens). verify_fold's rejection_fold then takes (out, num) as given. Any other consumer
+# that receives the pending row (a fallback inside the built-in body) gets the stock FP32 rows (head.materialize).
+# on: E2's output is used; the kernels are the trap build (an impossible state traps: draft_not_in_record, candidate
+# ownership). A NaN target row the chain reaches is counted (nonfinite_reached) and gets a deterministic in-range token;
+# the count reaches the log as a rate-limited ERROR line. shadow: rs_fast's output is used; E2 runs after it on the same
+# step with the counter build (refusals counted, never sampled) for the counters, the rank-agreement check and the
+# natural-acceptance comparison (pre-force emits of both paths).
+# Filters (P7): SpecMetadata.has_sampling_filters joins the CUDA graph key (interface.set_sampling_filters_in_graph_key,
+# set at setup), and the runner captures the unfiltered advanced graphs separately (its advanced warmup params filter:
+# top_k 50 / top_p 0.9 / min_p 0.05). With MUSESPARK_OPEN_RSOPT_E2_KCAP > 0 (default 64) E2 decides filtered rows whose
+# top_k is in [1, kcap] (any min_p / top_p on top) by the stock filtered law: filtered graphs run the fold with the
+# filters, the word exchange, rs_mr.collect (each rank's ids that can be kept), a second exchange, and the decision
+# with the kept set. SpecMetadata.has_wide_sampling_filters (a second graph-key bit, interface
+# set_wide_sampling_filters_kcap) marks batches with a row outside that contract; E2 refuses those on the host, so a
+# wide graph never contains E2. Unfiltered graphs run exactly the kernels and exchange they ran without filters.
+# KCAP 0 (or a failed setup self-test, rs_mr.self_test): E2 refuses every filtered batch, as before.
+# A batch E2 hands back reaches rs_fast, which applies top_k / min_p / top_p itself (row_params_f, the built-in
+# body's statements; with E2 set up the key counts top_p too, so top_p-only batches also take the filtered graphs).
+# Diagnostics: off in on mode, on in shadow. The device counters reach the
+# host through an async copy into pinned memory, issued and read on the executor thread at most once per 60 s from the
+# interface's per-iteration hook. Never during a capture, no sync, no helper thread.
+# Stale records: _CQ["valid"] == 2 means "this slot's record was not written for the
+# drafts being verified" (it holds an older step's or the slot's previous occupant's ids / q). _e2_mark_stale turns 1
+# into 2 (never 0: a slot without a record stays strict) on the gen slots of every draft step that skips the record
+# write: (a) the greedy draft branch (sample_draft_tokens without wants_advanced_draft_sampling, including the draft
+# head's TOKENS_ATTR early return), (b) the K = 0 skip_drafting step, (c) a partial-K block (fewer than 7 positions
+# written); and (d) at input preparation, on the slots of disaggregated generation requests on their FIRST step on
+# this server (runner.py RS_E2_MARK_FIRST_STEP -> SpecMetadata.rs_e2_mark_first): they verify the ctx server's drafts
+# (the [0] * K dummy fill) against the previous occupant's record, since no context phase ran here; a first-step slot
+# without a record (valid 0) gets an empty one (16 placeholder ids at q 0) and valid 2, so every first step takes
+# stock's q_d = 0 rule. The next record write clears
+# it (rs_fast's draft hook: 1; densify / invalidations: 0; E2's ctx / pad one-hot hooks, at the next input preparation:
+# 1). K2 decides a stale row whose draft is not among the ids by stock's rule (q_d = 0: accepted iff p_d >= FLT_MIN, as
+# stock's fast-math chain flushes a denormal p_d; else the residual race), counted stale_first_rows / _rejects / _requests and logged at INFO in every mode; valid 1 without the
+# draft still traps. rs_fast reads valid != 0 (rsx_chain.cu, densify .to(bool)): 2 is the record it reads already
+# (stock's stale dense row). The hooks are installed by the setup (on and shadow), so off mode is untouched.
+# First steps under the stock fix (TLLM_SPEC_DISAGG_FIRST_STEP_NO_DRAFT, on unless a forced acceptance is set or the
+# knob is 0): the receipt flags every disaggregated first step with placeholder drafts (greedy included), the runner
+# puts its slot in the padding one-hot write (E2's pad hook: the one-hot record, valid 1), and rs_e2_mark_first keeps
+# that record (counted "first_step no_draft"). E2 then verifies the placeholders against q = e_0 at every position: the
+# placeholder at k is accepted w.p. p_k(0) (in-record q = 1), else the residual max(p_k - e_0, 0) races; speculative
+# sampling with a deterministic proposal, the stock-with-fix law (not bitwise: E2's Philox stream). The stale /
+# empty-record marks above remain for the first steps the fix leaves alone (a forced acceptance, the knob at 0,
+# rejection sampling off), where they reproduce the stock body as before.
+# MUSESPARK_OPEN_RSOPT_E2=off: nothing below the knob parse runs. No rs_fast function, class attribute, hook or graph key changes.
+#: The kernel sources (rs_mr.cu, rs_mr_kernels.cuh) and their wrapper (rs_mr.py) live in this package's e2/; the wrapper
+#: is imported as a module of the package and JIT-builds the kernels (rs_mr.build) at TargetHead construction.
+_E2_SOURCE_FILES = ("rs_mr.py", "rs_mr.cu", "rs_mr_kernels.cuh")
+#: md5 of each embedded file (integrity check of the embedded sources).
+#: Remap padding requests' slots to -1 (strict rows, never a record) and pass an explicit pad mask. Needed while the
+#: kernel applies the draft-in-record check to padding requests (the CUDA-graph dummies share one slot whose record is
+#: the last writer's); off once the kernel makes padding rows strict itself.
+_E2_PAD_SLOT_REMAP = False
+#: The base commit the E2 sources were generated against, and the head sampler's source digest (its JIT build name)
+#: in that base: head_sampler.cu is the one base file that differs between the supported bases and that E2 does not
+#: replace. E2 refuses to set up on a build with another digest, so sources generated for one base never run
+#: silently on another.
+_E2_BASE_COMMIT = "0f8abe44fa"
+_E2_BASE_HEAD_SAMPLER_DIGEST = "fddfc7a0b9a8"
+#: Head sampler digests E2 sets up on: the base's, and the base's sources plus head-sampler-only changes on its line
+#: that leave every op rs_fast / E2 call byte-identical in source and every draft-step output (tokens, proposal,
+#: draft_probs / compact-q rows) bit for bit, with their knobs off or on:
+#: a973ec5c1a4f = + MUSESPARK_OPEN_DRAFT_PATH_LATTICE: draft_path_sample's lattice form
+#: (draftPathLatticeKernel + draftPathWalkKernel, knob-gated in draftPathSample only);
+#: 4780470e1e1d = + the draft_path_sample_lattice op (the fused draft-head tail's last stage, MUSESPARK_OPEN_DRAFT_HEAD_TAIL).
+#: fdb1c0555221 = + draft_path_sample_lattice_cq (the lattice walk also writes rs_fast's compact-q records, same values).
+#: 90667ecf3c42 = + plain coherent loads of the predecessor-written logits rows in place of __ldg (a read-only
+#: load can be hoisted above griddepcontrol.wait by ptxas; the load qualifier changes no value).
+#: 1c3e02ae2a63 = 90667ecf3c42 on this release's head sampler: + draft_path_sample's block argument
+#: (MUSESPARK_OPEN_DRAFT_PATH_SAMPLE_BLOCK, the same bits at every block; it replaces MUSESPARK_OPEN_RSOPT_DRAFT_PATH_BLOCK) on the
+#: serial, lattice and compact-q launches, and the warp / table draft-path kernels.
+_E2_HEAD_SAMPLER_DIGESTS = (
+    _E2_BASE_HEAD_SAMPLER_DIGEST,
+    "a973ec5c1a4f",
+    "4780470e1e1d",
+    "fdb1c0555221",
+    "90667ecf3c42",
+    "1c3e02ae2a63",
+)
+_E2_K = 7
+_E2_ROWS_PER_REQUEST = _E2_K + 1
+#: MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS: unset = 256 (bs <= 32 at K = 7, the served scope); up to 1024 (bs <= 128, head_sampler.WIDE_MAX_ROWS).
+#: Above 256 rows E2 decides with the same law and Philox-slot rule as at <= 256 (exact rejection sampling; not bitwise vs
+#: the rs_fast chain it replaces there, as at <= 256). Its per-row kernels and the NCCL word exchange take any row count;
+#: the hash table is sized by max_rows. Pair it with wide_split_sampler VP_MAX_ROWS so 257.. -row heads stay sharded.
+_E2_MAX_ROWS_DEFAULT = 256
+_E2_MAX_ROWS_LIMIT = 1024
+#: Host refusal reasons, in device-counter order (diagnostics); "late" covers the checks inside the rejection body.
+_E2_REASONS = (
+    "block_verification",
+    "deferred_draft_probs",
+    "context rows",
+    "ragged verify",
+    "penalties",
+    "sampling mode not fused",
+    "sampling filters",
+    "wide sampling filters",
+    "draft len != 7",
+    "d2t / draft vocab",
+    "rows > max",
+    "head.rs set",
+    "guided decoding",
+    "paged_wide_max_requests",
+    "attention dp",
+    "cq store missing (capture before setup)",
+    "not a pending head row",
+    "s2 / row-owner row",
+    "source layout",
+    "shard width",
+    "rejection buffers",
+    "late",
+)
+_E2_REASON_INDEX = {why: i for i, why in enumerate(_E2_REASONS)}
+#: Glue counters (device, diagnostics; after the kernel's 32 words).
+_E2_G = {
+    "verifies": 0,
+    "requests": 1,
+    "shard_steps": 2,
+    "full_steps": 3,
+    "rank_disagree": 4,
+    "rank_checks": 5,
+    "strict_dense_q": 6,
+    "real_requests": 7,
+    "e2_emit_sum": 8,
+    "rsf_emit_sum": 9,
+}
+_E2_GLUE_WORDS = 16
+#: The stale-record INFO line: its counters (rs_mr.STALE_COUNTERS) and its fixed prefix, which a log
+#: guard may require (one line per report at most, when stale_first_rows rose).
+_E2_STALE_COUNTERS = ("stale_first_rows", "stale_first_rejects", "stale_first_requests")
+_E2_STALE_LINE = "[musespark_open] rs_e2: stale-record first steps"
+#: The filtered-law line's fixed prefix (WARNING level so it shows at the default log level; one line per report at most,
+#: when E2 verified a step since the last report, i.e. at most once per 60 s).
+_E2_FILTER_LINE = "[musespark_open] rs_e2 filters:"
+
+
+def _e2_parse_knobs(env):
+    """(mode, max_rows, diag, refusal) from the environment; refusal is None when E2 may install (or mode is off)."""
+    mode = env.get("MUSESPARK_OPEN_RSOPT_E2", "off").strip().lower()
+    diag = mode == "shadow"
+    if mode not in ("off", "on", "shadow"):
+        return mode, 0, False, f"MUSESPARK_OPEN_RSOPT_E2={mode!r} is not off | on | shadow"
+    if mode == "off":
+        return mode, 0, False, None
+    fast = env.get("MUSESPARK_OPEN_RSOPT_FAST", "off").strip().lower()
+    if fast != "on":
+        return (
+            mode,
+            0,
+            diag,
+            f"needs MUSESPARK_OPEN_RSOPT_FAST=on (MUSESPARK_OPEN_RSOPT_FAST={fast})",
+        )
+    cq = env.get("MUSESPARK_OPEN_RSOPT_COMPACT_Q", "off").strip().lower()
+    if cq != "on":
+        return (
+            mode,
+            0,
+            diag,
+            f"needs MUSESPARK_OPEN_RSOPT_COMPACT_Q=on (MUSESPARK_OPEN_RSOPT_COMPACT_Q={cq})",
+        )
+    xchg = env.get("MUSESPARK_OPEN_RSOPT_E2_XCHG", "nccl").strip().lower()
+    if xchg not in ("nccl", "fabric", "check"):
+        return mode, 0, diag, f"MUSESPARK_OPEN_RSOPT_E2_XCHG={xchg!r}: nccl | fabric | check"
+    raw = env.get("MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS", str(_E2_MAX_ROWS_DEFAULT)).strip()
+    try:
+        max_rows = int(raw)
+    except ValueError:
+        return mode, 0, diag, f"MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS={raw!r} is not an integer"
+    if (
+        not (_E2_ROWS_PER_REQUEST <= max_rows <= _E2_MAX_ROWS_LIMIT)
+        or max_rows % _E2_ROWS_PER_REQUEST
+    ):
+        return (
+            mode,
+            0,
+            diag,
+            (
+                f"MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS={max_rows}: a multiple of {_E2_ROWS_PER_REQUEST} in "
+                f"[{_E2_ROWS_PER_REQUEST}, {_E2_MAX_ROWS_LIMIT}]"
+            ),
+        )
+    lever = env.get("MUSESPARK_OPEN_LEVER_REJECTION_SAMPLER", "off").strip().lower()
+    if lever not in ("off", ""):
+        return mode, 0, diag, f"MUSESPARK_OPEN_LEVER_REJECTION_SAMPLER={lever} (E2 needs it off)"
+    return mode, max_rows, diag, None
+
+
+_E2_MODE, _E2_MAX_ROWS, _E2_DIAG, _E2_KNOB_REFUSAL = _e2_parse_knobs(_rsf_os.environ)
+#: Most top_k the filtered law takes (rs_mr.MAX_KCAP).
+_E2_KCAP_DEFAULT = 64
+_E2_KCAP_LIMIT = 128
+
+
+def _e2_parse_kcap(env):
+    """(kcap, error): MUSESPARK_OPEN_RSOPT_E2_KCAP, the largest top_k E2 decides filtered rows for (0: E2 refuses every
+    filtered batch). An invalid value turns the filtered law off (error says why)."""
+    raw = env.get("MUSESPARK_OPEN_RSOPT_E2_KCAP", str(_E2_KCAP_DEFAULT)).strip()
+    try:
+        kcap = int(raw)
+    except ValueError:
+        return 0, f"MUSESPARK_OPEN_RSOPT_E2_KCAP={raw!r} is not an integer"
+    if not 0 <= kcap <= _E2_KCAP_LIMIT:
+        return 0, f"MUSESPARK_OPEN_RSOPT_E2_KCAP={kcap}: 0..{_E2_KCAP_LIMIT}"
+    return kcap, None
+
+
+_E2_KCAP_KNOB, _E2_KCAP_ERROR = _e2_parse_kcap(_rsf_os.environ)
+#: The word exchange's transport (nccl = TRT-LLM's NCCL all-gather; fabric = the model's one-shot projection-gather
+#: kernel on an own NVLink-fabric workspace, the same bytes; check = both, NCCL's used, mismatches counted).
+_E2_XCHG = _rsf_os.environ.get("MUSESPARK_OPEN_RSOPT_E2_XCHG", "nccl").strip().lower()
+#: Fabric gather launch shape: programs x block words per tile (rows * 24 words; 32 rows = 768 words, 128 rows = 3072).
+_E2_FX_PROGRAMS = 8
+_E2_FX_BLOCK = 256
+#: Row counts the setup self-tests (and pre-compiles: ELEMENTS is a Triton constexpr): every E2 step size the
+#: knob can serve, i.e. each multiple of _E2_ROWS_PER_REQUEST up to MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS (the loop stops at _E2["max_rows"]);
+#: the fabric exchange's rows 8..128 (mbs <= 16) keep 3 calls each, larger row counts (mbs 17..128) 1 call each.
+_E2_FX_TEST_ROWS = tuple(range(_E2_ROWS_PER_REQUEST, _E2_MAX_ROWS_LIMIT + 1, _E2_ROWS_PER_REQUEST))
+_E2_FX_TEST_REPS_ROWS = 128
+_E2 = {
+    "ready": False,
+    "ops": None,
+    "mr": None,
+    "cap": None,
+    "mapping": None,
+    "digest": None,
+    "ns": None,
+    "max_rows": _E2_MAX_ROWS,
+    "diag": _E2_DIAG,
+    "step": None,
+    "shadow": None,
+    "tap": None,
+    "prev_accept": None,
+    "orig_deferred": None,
+    "orig_plain": None,
+    "orig_target": None,
+    "orig_head_init": None,
+    "dev": None,
+    "kc": None,
+    "gc": None,
+    "rc": None,
+    "host": None,
+    "snap_ev": None,
+    "snap_t": 0.0,
+    "logged": None,
+    "onehot_ids": None,
+    "onehot_p": None,
+    "pos": None,
+    "hash_mul": None,
+    "refusals": {},
+    "sources": {},
+    "marks": {},
+    "mark_depth": 0,
+    "empty_ids": None,
+    "kcap": 0,
+    "filt_logged": None,
+}
+
+
+def _e2_refuse(why, detail=None):
+    """Count a refusal on the host (eager calls and captures) and, with diagnostics, on the device (every replay)."""
+    key = why if detail is None else f"{why} {detail}"
+    _E2["refusals"][key] = _E2["refusals"].get(key, 0) + 1
+    if _E2["diag"] and _E2["rc"] is not None:
+        _E2["rc"].narrow(0, _E2_REASON_INDEX.get(why, _E2_REASON_INDEX["late"]), 1).add_(1)
+
+
+def _e2_gadd(name, value):
+    """Add ``value`` (an int or a device scalar) to glue counter ``name`` (one kernel, captured with the step)."""
+    _E2["gc"].narrow(0, _E2_G[name], 1).add_(value)
+
+
+def _e2_rs_step(self, spec_metadata, num_contexts, batch_size):
+    """Whether the built-in acceptance verifies this step by rejection sampling at all (else E2 has nothing to take)."""
+    return (
+        spec_metadata is not None
+        and batch_size > num_contexts
+        and self._can_use_rejection_sampling(spec_metadata)
+    )
+
+
+def _e2_stored_vocab(spec_metadata):
+    return (
+        spec_metadata.draft_probs_last_dim
+        if spec_metadata.draft_probs_last_dim > 0
+        else spec_metadata.draft_probs_vocab_size
+    )
+
+
+def _e2_host_refusal(self, head, logits, draft_tokens, num_contexts, batch_size, spec_metadata):
+    """Why E2 leaves this rejection-sampling step to the previous accept (rs_fast), or None. Rank-uniform facts only, all
+    fixed by the CUDA graph key or the deployment, so a captured graph's choice holds on every replay."""
+    if _rsf_block_verification():
+        return "block_verification"
+    if (
+        getattr(spec_metadata, "compact_draft_probs", None) is not None
+        or getattr(spec_metadata, "draft_probs", None) is None
+    ):
+        return "deferred_draft_probs"
+    if num_contexts != 0:
+        return "context rows"
+    if getattr(spec_metadata, "is_ragged_verify", False):
+        return "ragged verify"
+    if getattr(spec_metadata, "enable_penalty", False):
+        return "penalties"
+    mode = getattr(spec_metadata, "advanced_sampling_mode", None)
+    if mode is None or not mode.is_fused:
+        return "sampling mode not fused"
+    if _E2["kcap"] > 0:
+        # Filtered rows with 1 <= top_k <= kcap are E2's; a batch with any other filtered row is wide (missing: refuse).
+        if getattr(spec_metadata, "has_wide_sampling_filters", True):
+            return "wide sampling filters"
+    elif getattr(
+        spec_metadata, "has_sampling_filters", True
+    ):  # missing (older interface.py): refuse
+        return "sampling filters"
+    if draft_tokens.dim() != 2 or draft_tokens.shape[1] != _E2_K:
+        return "draft len != 7"
+    vocab = logits.shape[-1]
+    vocab_size = getattr(spec_metadata, "vocab_size", 0)
+    if (
+        getattr(self, "_d2t", None) is not None
+        or _e2_stored_vocab(spec_metadata) != vocab
+        or vocab_size not in (0, vocab)
+    ):
+        return "d2t / draft vocab"
+    rows = batch_size * _E2_ROWS_PER_REQUEST
+    if rows > _E2["max_rows"]:
+        return "rows > max"
+    if head.rs is not None:
+        return "head.rs set"
+    if getattr(self, "guided_decoder", None) is not None:
+        return "guided decoding"
+    fork = vars(head.lm_head).get("_context_kv_fork")
+    if fork is not None and getattr(fork, "paged_wide_max_requests", None) is not None:
+        return "paged_wide_max_requests"
+    if getattr(head.mapping, "enable_attention_dp", False):
+        return "attention dp"
+    if _CQ["valid"] is None:
+        return "cq store missing (capture before setup)"
+    if not head.owns(logits):
+        return "not a pending head row"
+    if head.pending_s2 or head.pending_row_owner or head.row_owner is not None:
+        return "s2 / row-owner row"
+    if (
+        logits.dim() != 2
+        or logits.dtype != torch.bfloat16
+        or not logits.is_contiguous()
+        or logits.shape[0] < rows
+        or vocab % 4
+        or vocab < 65536
+    ):
+        return "source layout"
+    local = head.pending_local
+    if local is not None:
+        world, shard = int(head.lm_head.mapping.tp_size), int(local.shape[-1])
+        if (
+            local.dim() != 2
+            or local.dtype != torch.bfloat16
+            or local.stride(1) != 1
+            or local.shape[0] < rows
+            or not 1 <= world <= 32
+            or not (world - 1) * shard < vocab <= world * shard
+        ):
+            return "shard width"
+    if not self._rejection_buffers_valid(
+        draft_tokens,
+        _E2_K,
+        _e2_stored_vocab(spec_metadata),
+        num_contexts,
+        batch_size,
+        logits,
+        spec_metadata,
+    ):
+        return "rejection buffers"
+    return None
+
+
+def _e2_late_refusal(logits, draft_tokens, dq, batch_size):
+    """The rejection body's own checks (the host refusal covers them; a hit here is counted as "late")."""
+    if _rsf_block_verification():
+        return "block_verification"
+    if draft_tokens.shape[1] != _E2_K or dq.draft_len != _E2_K:
+        return "draft len"
+    if dq.vocab != logits.shape[-1]:
+        return "draft vocab"
+    if logits.shape[0] < batch_size * _E2_ROWS_PER_REQUEST:
+        return "rows"
+    return None
+
+
+def _e2_source_of(head, logits):
+    """The step's E2 source as the head holds it now (nothing consumed): this rank's shard, or the full row."""
+    local = head.pending_local
+    vocab = int(logits.shape[-1])
+    if local is not None:
+        mapping = head.lm_head.mapping
+        return {
+            "local": local,
+            "base": int(mapping.tp_rank) * int(local.shape[-1]),
+            "world": int(mapping.tp_size),
+            "vocab": vocab,
+            "kind": "shard",
+        }
+    return {"local": logits, "base": 0, "world": 1, "vocab": vocab, "kind": "full"}
+
+
+def _e2_take_source(head, logits):
+    """Consume the pending row for E2: a resident shard is taken as is (no all-gather; _gather_now's state reset),
+    any other row is gathered into the pending object as the head gathers it."""
+    src = _e2_source_of(head, logits)
+    if src["kind"] == "shard":
+        head.pending = None
+        head.pending_inbox = False
+        head.pending_local = None
+        head.pending_dist = False
+    else:
+        gathered = head._gather_now(logits)
+        if (
+            gathered is not None
+        ):  # (a resident shard is handled above; kept for a head that returns a new tensor)
+            src = {
+                "local": gathered,
+                "base": 0,
+                "world": 1,
+                "vocab": int(logits.shape[-1]),
+                "kind": "full",
+            }
+    _e2_count_source(src["kind"])
+    return src
+
+
+def _e2_count_source(kind):
+    """Host count of E2 verifies by source and phase: "eager" calls run their kernels once, "capture" calls record
+    them into a graph whose replays only the device counters see (replayed verifies = device verifies - eager)."""
+    key = f"{kind} {'capture' if torch.cuda.is_current_stream_capturing() else 'eager'}"
+    _E2["sources"][key] = _E2["sources"].get(key, 0) + 1
+
+
+def _e2_exchange(words, world):
+    """The words of every rank of the LM head's TP group, [world, rows, cols] in rank order: the NCCL all-gather the
+    head's own logits gather uses (tensorrt_llm._torch.distributed.allgather over lm_head.mapping, the model's
+    MPI-bootstrapped communicator, captured in CUDA graphs like that gather). No torch.distributed process group or
+    rendezvous."""
+    from tensorrt_llm._torch.distributed import allgather
+
+    if _E2_XCHG == "nccl" or _E2.get("fx") is None:
+        return allgather(words, _E2["mapping"], dim=0).view(world, words.shape[0], words.shape[1])
+    fab = _e2_fabric_gather(words, world)
+    if _E2_XCHG == "check":
+        ref = allgather(words, _E2["mapping"], dim=0).view(world, words.shape[0], words.shape[1])
+        bad = (ref.view(torch.int32) != fab.view(torch.int32)).any().to(torch.int64)
+        _E2["fxc"][0:1].add_(1)
+        _E2["fxc"][1:2].add_(bad)
+        return ref
+    return fab
+
+
+def _e2_fabric_gather(words, world):
+    """E2's words of every rank, [world, rows, cols] FP32 in rank order, gathered one-shot over the NVLink fabric
+    by the served projection-gather kernel on E2's own workspace (calls form one ordered chain on every rank, as the NCCL
+    collective's already do). LOCAL_COLUMNS = ELEMENTS = rows * 24 makes the kernel's column join a dim-0 concatenation."""
+    fx = _E2["fx"]
+    rows, cols = words.shape
+    n = rows * cols
+    if n > fx["slot_words"]:
+        raise RuntimeError(
+            f"[musespark_open] rs_e2 fabric xchg: {rows} rows exceed the workspace ({fx['slot_words']} words)"
+        )
+    src = words.contiguous().view(torch.int32).view(-1)
+    out = torch.empty((world * n,), dtype=torch.int32, device=words.device)
+    fx["kernel"][(_E2_FX_PROGRAMS,)](
+        src,
+        fx["data"],
+        fx["counters"],
+        out,
+        fx["data"].stride(0),
+        fx["slot_words"],
+        fx["rank"],
+        world,
+        n,
+        n,
+        _E2_FX_PROGRAMS,
+        _E2_FX_BLOCK,
+        num_warps=4,
+    )
+    return out.view(torch.float32).view(world, rows, cols)
+
+
+def _e2_fabric_setup(dev):
+    """The fabric exchange's workspace (collective over the LM head's TP group, at E2's setup) and its self-test:
+    every row count of _E2_FX_TEST_ROWS, rank-specific bit patterns (NaN / inf / denormal words included), fabric vs the NCCL
+    gather word for word; any mismatch on any rank raises on every rank."""
+    from tensorrt_llm._mnnvl_utils import MnnvlMemory
+    from tensorrt_llm._torch.distributed import allgather
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.models import musespark_open_projection_gather as _pg
+
+    m = _E2["mapping"]
+    world = m.tp_size
+    if not all(Distributed.get(m).tp_allgather(MnnvlMemory.supports_mnnvl())):
+        raise RuntimeError("[musespark_open] rs_e2 fabric xchg requires NVLink on every TP rank")
+    MnnvlMemory.initialize()
+    # The widest call: the first round's 24 words, or the collect round's words in filtered graphs.
+    cols = max(24, _E2["mr"].collect_words(_E2["kcap"])) if _E2["kcap"] > 0 else 24
+    slot_words = _E2["max_rows"] * cols
+    owner = _pg._ProjectionMnnvlMemory(m, 2 * world * slot_words * _pg._PAYLOAD_WORD_BYTES)
+    record = type(owner).allocated_map[owner.ptr]
+    if record.comm_size != world or record.comm_rank != m.tp_rank:
+        raise RuntimeError(
+            "[musespark_open] rs_e2 fabric xchg allocation does not match the TP group"
+        )
+    data = owner.as_torch_strided_tensor(torch.int64)
+    data[m.tp_rank].zero_()
+    counters = torch.zeros(_E2_FX_PROGRAMS, dtype=torch.uint64, device=dev)
+    torch.cuda.synchronize(dev)
+    Distributed.get(m).tp_allgather(True)
+    _E2["fx"] = {
+        "owner": owner,
+        "data": data,
+        "counters": counters,
+        "slot_words": slot_words,
+        "rank": m.tp_rank,
+        "kernel": _pg._gather_columns,
+    }
+    _E2["fxc"] = torch.zeros(2, dtype=torch.int64, device=dev)
+    from tensorrt_llm._utils import prefer_pinned
+
+    _E2["fxh"] = torch.zeros(2, dtype=torch.int64, pin_memory=prefer_pinned())
+    _E2["fx_logged"] = [0, 0]
+    bad = torch.zeros(1, dtype=torch.int64, device=dev)
+    # NaN 0x7FC00000, -inf 0xFF800000, min denormal 0x00000001, -0.0 0x80000000, FLT_MAX 0x7F7FFFFF, 0xFFFFFFFF (signed int32)
+    special = torch.tensor(
+        [2143289344, -8388608, 1, -2147483648, 2139095039, -1], dtype=torch.int32, device=dev
+    )
+    tested = 0
+    for rows in _E2_FX_TEST_ROWS:
+        if rows > _E2["max_rows"]:
+            break
+        for rep_ in range(3 if rows <= _E2_FX_TEST_REPS_ROWS else 1):
+            n = rows * 24
+            k = torch.arange(n, dtype=torch.int64, device=dev)
+            bits = (k * 2654435761 + (m.tp_rank + 1) * 97531 + rows * 7 + rep_ * 13) & 0xFFFFFFFF
+            bits = torch.where(bits >= (1 << 31), bits - (1 << 32), bits).to(torch.int32)
+            bits[: special.numel()] = special
+            words = bits.view(torch.float32).view(rows, 24)
+            fab = _e2_fabric_gather(words, world)
+            ref = allgather(words, m, dim=0).view(world, rows, 24)
+            bad += (ref.view(torch.int32) != fab.view(torch.int32)).sum()
+            tested += 1
+        if _E2["kcap"] > 0:
+            # The collect round's width (every row count a filtered graph can capture; compiles its kernel too).
+            n = rows * cols
+            k = torch.arange(n, dtype=torch.int64, device=dev)
+            bits = (k * 2654435761 + (m.tp_rank + 1) * 97531 + rows * 11) & 0xFFFFFFFF
+            bits = torch.where(bits >= (1 << 31), bits - (1 << 32), bits).to(torch.int32)
+            bits[: special.numel()] = special
+            words = bits.view(torch.float32).view(rows, cols)
+            fab = _e2_fabric_gather(words, world)
+            ref = allgather(words, m, dim=0).view(world, rows, cols)
+            bad += (ref.view(torch.int32) != fab.view(torch.int32)).sum()
+            tested += 1
+    everyone = allgather(bad.view(torch.float32), m, dim=0).view(
+        torch.int64
+    )  # [W] (bytes as fp32 words, as _e2_diag_step)
+    torch.cuda.synchronize(dev)
+    total = int(everyone.sum().item())
+    if total != 0:
+        raise RuntimeError(
+            f"[musespark_open] rs_e2 fabric xchg SELFTEST FAIL: {total} words differ from the NCCL gather "
+            f"(per rank {everyone.tolist()})"
+        )
+    logger.warning(
+        f"[musespark_open] rs_e2 fabric xchg SELFTEST PASS: {tested} calls, rows "
+        f"{_E2_FX_TEST_ROWS[0]}..{min(_E2_FX_TEST_ROWS[-1], _E2['max_rows'])}, W {world}, 0 words differ "
+        f"(mode {_E2_XCHG})"
+    )
+
+
+def _e2_fx_report():
+    if _E2.get("fxh") is None:
+        return
+    calls, bad = _E2["fxh"].tolist()
+    if (calls, bad) != tuple(_E2["fx_logged"]):
+        msg = f"[musespark_open] rs_e2 xchg check: calls {calls} mismatching {bad}"
+        (logger.error if bad else logger.warning)(msg)
+        _E2["fx_logged"] = [calls, bad]
+
+
+def _e2_verify(self, src, draft_tokens, dq, batch_size, spec_metadata):
+    """E2 on a step: pre-force (out int32 [B, 8], emit int32 [B], tok int32 [B, 7], slots int64 [B], pad int32 [B] or
+    None). K1 on this rank's columns, the exchange (W > 1), K2 on every rank."""
+    mr, ops = _E2["mr"], _E2["ops"]
+    rows = batch_size * _E2_ROWS_PER_REQUEST
+    tok = draft_tokens.to(torch.int32).contiguous()
+    slots = dq.slots.to(torch.int64).contiguous()
+    dummy = int(getattr(spec_metadata, "dummy_slot_row", 0))
+    pad = None
+    if dummy > 0:
+        # interface.py _zero_padding_rows' rule: a request routed to the dummy slot is padding (zero logits, never kept).
+        is_pad = slots == dummy
+        pad = is_pad.to(torch.int32)
+        if _E2_PAD_SLOT_REMAP:
+            slots = slots.masked_fill(is_pad, -1)
+    rsrc = mr.RowSource.from_store(
+        _CQ["ids"],
+        _CQ["p"],
+        _CQ["valid"],
+        slots,
+        tok,
+        dummy_slot=dummy if dummy > 0 else -1,
+        pad=pad,
+    )
+    seeds, offsets = self._rng_state_per_token(spec_metadata, rows)
+    top_ks, top_ps, min_ps = (
+        spec_metadata.top_ks[:rows],
+        spec_metadata.top_ps[:rows],
+        spec_metadata.min_ps[:rows],
+    )
+    # A filtered graph (has_sampling_filters is a graph-key field) takes the filtered law's collect round.
+    kcap = _E2["kcap"] if getattr(spec_metadata, "has_sampling_filters", False) else 0
+    local = src["local"][:rows]
+    temps = spec_metadata.temperatures[:rows]
+    world = src["world"]
+    if kcap:
+        words = mr.fold(
+            ops,
+            local,
+            src["base"],
+            src["vocab"],
+            _E2["cap"],
+            temps,
+            seeds,
+            offsets,
+            rsrc,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            min_ps=min_ps,
+            kcap=kcap,
+        )
+    else:
+        words = mr.fold(
+            ops, local, src["base"], src["vocab"], _E2["cap"], temps, seeds, offsets, rsrc
+        )
+    gathered = _e2_exchange(words, world) if world > 1 else words.view(1, rows, words.shape[1])
+    gathered2 = None
+    if kcap:
+        cwords = mr.collect(
+            ops,
+            local,
+            src["base"],
+            src["vocab"],
+            _E2["cap"],
+            temps,
+            seeds,
+            offsets,
+            rsrc,
+            top_ks,
+            top_ps,
+            min_ps,
+            kcap,
+            gathered,
+        )
+        gathered2 = (
+            _e2_exchange(cwords, world) if world > 1 else cwords.view(1, rows, cwords.shape[1])
+        )
+    out, emit, _ = mr.decide(
+        ops,
+        gathered,
+        src["vocab"],
+        rsrc,
+        seeds,
+        offsets,
+        top_ks,
+        top_ps,
+        min_ps,
+        counters=_E2["kc"],
+        gathered2=gathered2,
+        kcap=kcap,
+    )
+    return out, emit, tok, slots, pad
+
+
+def _e2_force_tail(self, out, emit, tok, k, spec_metadata):
+    """rs_fast _rsf_rejection_deferred's tail, statement for statement (glue_tests pin it): (out, emit + 1), the forced
+    draft copy, ONE _apply_force_accepted_tokens. verify_fold's rejection_fold then takes the pair as given."""
+    num = emit + 1
+    if self.force_num_accepted_tokens != 0.0:
+        out[:, 1 : k + 1].copy_(tok)
+    num = self._apply_force_accepted_tokens(num, 0, k, spec_metadata=spec_metadata)
+    return out, num
+
+
+def _e2_hash(out, emit):
+    """A per-step signature of (tokens, emits): sum_i (v_i + 2) m_i with fixed odd m_i < 2^31 (each term < 2^62; the
+    int64 sum wraps mod 2^64, the same on every rank and in any reduction order)."""
+    v = torch.cat((out.reshape(-1), emit)).to(torch.int64) + 2
+    return (v * _E2["hash_mul"][: v.numel()]).sum().view(1)
+
+
+def _e2_diag_step(src, out, emit, tok, slots, pad, dq, batch_size, spec_metadata):
+    """Diagnostics of one E2 verify (device ops only, captured with the step): the source, the rank agreement of the
+    outputs over the LM head's TP group and the strict rows whose dense q is not one-hot at the draft (inexact)."""
+    from tensorrt_llm._torch.distributed import allgather
+
+    _e2_gadd("verifies", 1)
+    _e2_gadd("requests", batch_size)
+    _e2_gadd("shard_steps" if src["kind"] == "shard" else "full_steps", 1)
+    h = _e2_hash(out, emit)
+    everyone = allgather(h.view(torch.float32), _E2["mapping"], dim=0).view(
+        torch.int64
+    )  # [W] (bytes as fp32 words)
+    _e2_gadd("rank_disagree", (everyone.max() != everyone.min()).to(torch.int64))
+    _e2_gadd("rank_checks", 1)
+    dp = getattr(spec_metadata, "draft_probs", None)
+    if dp is not None:
+        sl = dq.slots.to(torch.long)
+        strict = _CQ["valid"][sl] == 0
+        if pad is not None:
+            strict = strict & (pad == 0)
+        qd = dp[
+            sl[:, None], _E2["pos"][None, :_E2_K], tok.to(torch.long).clamp(0, dp.shape[-1] - 1)
+        ]
+        _e2_gadd("strict_dense_q", (strict[:, None] & (qd != 1.0)).sum())
+
+
+def _e2_on_verify(self, st, logits, draft_tokens, dq, num_contexts, batch_size, spec_metadata):
+    """The on-mode rejection body of a step the accept marked: E2, then the forced-acceptance tail."""
+    why = _e2_late_refusal(logits, draft_tokens, dq, batch_size)
+    if why is not None:
+        _e2_refuse("late", why)
+        return _E2["orig_deferred"](
+            self,
+            st["head"].materialize(logits),
+            draft_tokens,
+            dq,
+            num_contexts,
+            batch_size,
+            spec_metadata,
+        )
+    src = _e2_take_source(st["head"], logits)
+    out, emit, tok, slots, pad = _e2_verify(self, src, draft_tokens, dq, batch_size, spec_metadata)
+    if _E2["diag"]:
+        _e2_diag_step(src, out, emit, tok, slots, pad, dq, batch_size, spec_metadata)
+    return _e2_force_tail(self, out, emit, tok, draft_tokens.shape[1], spec_metadata)
+
+
+def _e2_shadow_verify(self, sh, draft_tokens, dq, batch_size, spec_metadata):
+    """Shadow: E2 on the step rs_fast just verified (its source kept by the accept), counters only."""
+    _e2_count_source(sh["src"]["kind"])
+    out, emit, tok, slots, pad = _e2_verify(
+        self, sh["src"], draft_tokens, dq, batch_size, spec_metadata
+    )
+    _e2_diag_step(sh["src"], out, emit, tok, slots, pad, dq, batch_size, spec_metadata)
+    real = emit >= 0  # the counter build refuses with emit -1
+    if pad is not None:
+        real = real & (pad == 0)
+    _e2_gadd("real_requests", real.sum())
+    _e2_gadd("e2_emit_sum", emit.masked_fill(~real, 0).sum())
+    rsf_emit = sh.get("rsf_emit")
+    if rsf_emit is not None:
+        _e2_gadd("rsf_emit_sum", rsf_emit.masked_fill(~real, 0).sum())
+
+
+def _e2_rejection_deferred(self, logits, draft_tokens, dq, num_contexts, batch_size, spec_metadata):
+    """rs_fast's A3 rejection body (rebound): E2 on the step the accept marked; shadow: rs_fast, then E2 alongside."""
+    st = _E2["step"]
+    if st is not None and logits is st["x"]:
+        _E2["step"] = None  # consumed once
+        return _e2_on_verify(
+            self, st, logits, draft_tokens, dq, num_contexts, batch_size, spec_metadata
+        )
+    sh = _E2["shadow"]
+    if sh is not None:
+        _E2["shadow"] = None
+        _E2["tap"] = sh
+        try:
+            result = _E2["orig_deferred"](
+                self, logits, draft_tokens, dq, num_contexts, batch_size, spec_metadata
+            )
+        finally:
+            _E2["tap"] = None
+        _e2_shadow_verify(self, sh, draft_tokens, dq, batch_size, spec_metadata)
+        return result
+    return _E2["orig_deferred"](
+        self, logits, draft_tokens, dq, num_contexts, batch_size, spec_metadata
+    )
+
+
+def _e2_plain(logits):
+    """rs_fast's _rsf_a4_plain (rebound): a fallback consumer handed the marked pending row gets the stock FP32 rows."""
+    st = _E2["step"]
+    if st is not None and logits is st["x"]:
+        _E2["step"] = None
+        _e2_refuse("late", "plain")
+        return st["head"].materialize(logits)
+    return _E2["orig_plain"](logits)
+
+
+def _e2_tap_target(self, logits, spec_metadata, batch_size, k):
+    """rs_fast's _rsf_target (rebound in shadow): its chain, recording the pre-force emits of the shadowed step."""
+    rowp, chain = _E2["orig_target"](self, logits, spec_metadata, batch_size, k)
+    tap = _E2["tap"]
+    if tap is None:
+        return rowp, chain
+
+    def chain_tap(store, slots, tok, seed, offset, out, acc, emit, ci=None, cp=None, cv=None):
+        chain(store, slots, tok, seed, offset, out, acc, emit, ci, cp, cv)
+        if tap.get("rsf_emit") is None:
+            tap["rsf_emit"] = emit
+
+    return rowp, chain_tap
+
+
+def _e2_accept(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata):
+    """TargetHeadDFlashWorker._accept_draft_tokens with E2 in front (installed outermost)."""
+    prev = _E2["prev_accept"]
+    if not _E2["ready"] or not _e2_rs_step(self, spec_metadata, num_contexts, batch_size):
+        return prev(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata)
+    head = self._split_sampler_head
+    why = _e2_host_refusal(
+        self, head, logits, draft_tokens, num_contexts, batch_size, spec_metadata
+    )
+    if why is not None:
+        _e2_refuse(why)
+        return prev(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata)
+    if _E2_MODE == "shadow":
+        # rs_fast verifies the step as without E2; E2 reads the same row afterwards (the shard stays referenced; a
+        # gathered row is in the pending object once the stock materialize gathered it).
+        _E2["shadow"] = {"src": _e2_source_of(head, logits), "rsf_emit": None}
+        try:
+            return prev(self, logits, draft_tokens, num_contexts, batch_size, spec_metadata)
+        finally:
+            _E2["shadow"] = None
+    # The built-in body with the lever's rs off up to its materialize (skipped: E2 reads the pending row), then the next
+    # body in the MRO with the pending object as given (A4's statements).
+    head.check_routed(logits, "_accept_draft_tokens")
+    _rs_common.check_forced_inert_metadata(spec_metadata, "_accept_draft_tokens")
+    _E2["step"] = {"head": head, "x": logits}
+    try:
+        return super(TargetHeadDFlashWorker, self)._accept_draft_tokens(
+            logits, draft_tokens, num_contexts, batch_size, spec_metadata
+        )
+    finally:
+        _E2["step"] = None
+
+
+def _e2_write_onehot(slots, draft_len):
+    """One-hot records for slots whose dense rows the stock writes one-hot at token 0 (context and padding slots, whose
+    placeholder draft is token 0): lane 0 = id 0 at q 1, lanes 1..15 = ids 1..15 at q 0 (distinct, in range; densify
+    rebuilds the same dense row), valid 1. The verify then reads them as records (the stock law exactly)."""
+    sl = slots.to(torch.long)
+    k = min(int(draft_len), _CQ["ids"].shape[1])
+    _CQ["ids"][sl, :k] = _E2["onehot_ids"]
+    _CQ["p"][sl, :k] = _E2["onehot_p"]
+    _CQ["valid"].index_fill_(0, sl, 1)
+
+
+def _e2_install_onehot_hooks():
+    """On mode: after rs_fast's ctx / pad hooks (dense one-hot written, slots invalidated), the one-hot records."""
+    from tensorrt_llm._torch.speculative import interface as itf
+
+    prev_ctx = itf.SpecWorkerBase.write_context_onehot_draft_probs
+
+    def ctx(self, spec_metadata, num_contexts, num_gens, draft_len, gen_vocab=None):
+        prev_ctx(self, spec_metadata, num_contexts, num_gens, draft_len, gen_vocab)
+        if (
+            _E2["ready"]
+            and num_contexts > 0
+            and getattr(spec_metadata, "draft_probs", None) is not None
+            and getattr(spec_metadata, "use_rejection_sampling", False)
+            and _CQ["valid"] is not None
+        ):
+            _e2_write_onehot(spec_metadata.batch_slot_ids[:num_contexts], draft_len)
+
+    itf.SpecWorkerBase.write_context_onehot_draft_probs = ctx
+    prev_pad = itf.SpecMetadata.write_padding_onehot_draft_probs
+
+    def pad(self, padding_slot_ids, draft_len):
+        prev_pad(self, padding_slot_ids, draft_len)
+        if (
+            _E2["ready"]
+            and padding_slot_ids
+            and getattr(self, "use_rejection_sampling", False)
+            and self.draft_probs is not None
+            and _CQ["valid"] is not None
+        ):
+            dev = _CQ["valid"].device
+            ids = torch.tensor(
+                list(padding_slot_ids), dtype=torch.long, pin_memory=torch.cuda.is_available()
+            )
+            _e2_write_onehot(ids.to(dev, non_blocking=True), draft_len)
+
+    itf.SpecMetadata.write_padding_onehot_draft_probs = pad
+
+
+def _e2_mark_stale(slots):
+    """valid 1 -> 2 on ``slots`` (a device int tensor of compact-store slots, e.g. a spec_metadata.batch_slot_ids
+    slice): "the latest draft step did not write this slot's record". 0 (no record) and 2 stay as they are. Device ops
+    only (index_select, compare, add, index_copy_; equal values for a repeated slot): no host sync, capture-safe. A no-op
+    before the setup or before rs_fast allocated the store."""
+    valid = _CQ["valid"]
+    if not _E2["ready"] or valid is None or slots is None or slots.numel() == 0:
+        return
+    sl = slots.to(torch.long)
+    cur = valid.index_select(0, sl)
+    valid.index_copy_(0, sl, cur + (cur == 1).to(cur.dtype))
+
+
+def _e2_mark_count(kind):
+    """Host count of mark calls by branch and phase ("capture" calls record the mark into a graph: its replays mark
+    without a host count)."""
+    key = f"{kind} {'capture' if torch.cuda.is_current_stream_capturing() else 'eager'}"
+    _E2["marks"][key] = _E2["marks"].get(key, 0) + 1
+
+
+#: The empty stale record (v6): 16 placeholder ids, the vocabulary's last 16 (distinct, in range and >= 0: rs_fast's
+#: densify gathers / scatters the dense row at the record's ids, so -1 would be a device-side index error), all at q 0.
+_E2_EMPTY_RECORD_LANES = 16
+
+
+def _e2_empty_ids(vocab, device):
+    """int32 [16]: the empty record's placeholder ids (vocab - 16 .. vocab - 1), built once per (vocab, device)."""
+    key = (int(vocab), str(device))
+    got = _E2.get("empty_ids")
+    if got is None or got[0] != key:
+        got = (
+            key,
+            torch.arange(
+                int(vocab) - _E2_EMPTY_RECORD_LANES, int(vocab), dtype=torch.int32, device=device
+            ),
+        )
+        _E2["empty_ids"] = got
+    return got[1]
+
+
+def _e2_mark_first(self, slots, padding_slot_ids=()):
+    """SpecMetadata.rs_e2_mark_first (the setup installs it, the runner calls it in _prepare_tp_inputs right after
+    write_padding_onehot_draft_probs when RS_E2_MARK_FIRST_STEP): every slot of this step's generation requests on their
+    first step on this server (host ints) becomes a stale record (valid 2), whatever its state, so E2 applies stock's
+    q_d = 0 rule on it:
+      valid 1 (the previous occupant's record): kept, marked 2;
+      valid 0 (no record: never written, invalidated or densified; v6): an EMPTY record, 16 placeholder ids at q 0 on
+        every position (_e2_empty_ids), marked 2. Left at 0, E2's strict race would accept a [0] * 7 draft only
+        w.p. p_0 per position while stock, reading a zero q row, accepts all seven;
+      valid 2: stays.
+    The empty record means q = 0 to every consumer: E2 (the draft is not among the placeholders -> the stale rule; a
+    rejection's residual races the whole vocabulary on e^x, stock's max(p - 0, 0)), rs_fast's chain (q 0 at every id)
+    and rs_fast's densify (an all-zero dense row). A slot the padding hook one-hot'ed in this same step
+    (``padding_slot_ids``: valid 1, the placeholder record) keeps it: with the stock fix (interface.py) that is every
+    first step with placeholder drafts (counted "first_step no_draft"); the stale / empty-record mark covers the first
+    steps the fix leaves alone (a forced acceptance, the knob at 0). Eager (the input preparation): a pinned
+    non-blocking upload, as the padding hook does, then device ops only (no host sync); never inside a capture (a graph
+    would bake the slots in)."""
+    valid = _CQ["valid"]
+    if not _E2["ready"] or valid is None or not slots:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        _e2_mark_count("first_step skipped")
+        return
+    skip = {int(s) for s in padding_slot_ids or ()}
+    keep = [int(s) for s in slots if s is not None and int(s) not in skip]
+    if len(keep) < sum(1 for s in slots if s is not None):
+        # first steps already one-hot'ed (the stock fix): their one-hot record stays
+        _e2_mark_count("first_step no_draft")
+    if not keep:
+        return
+    ids = torch.tensor(keep, dtype=torch.long, pin_memory=torch.cuda.is_available())
+    sl = ids.to(valid.device, non_blocking=True)
+    vocab = int(_e2_stored_vocab(self))
+    if vocab < _E2_EMPTY_RECORD_LANES:
+        # no room for the placeholders (never at MuseSpark's vocabulary): v5's mark, 1 -> 2 only
+        _e2_mark_count("first_step 1->2 only")
+        _e2_mark_stale(sl)
+        return
+    _e2_mark_count("first_step")
+    fresh = (valid.index_select(0, sl) == 0).view(-1, 1, 1)
+    _CQ["ids"].index_copy_(
+        0,
+        sl,
+        torch.where(fresh, _e2_empty_ids(vocab, valid.device), _CQ["ids"].index_select(0, sl)),
+    )
+    _CQ["p"].index_copy_(0, sl, torch.where(fresh, 0.0, _CQ["p"].index_select(0, sl)))
+    valid.index_fill_(0, sl, 2)
+
+
+def _e2_draft_head_module():
+    """kernels/draft_head/head.py (ShardedDraftHeadDFlashWorker), imported as rs_fast's compact-q install imports it."""
+    from ..draft_head import head as H
+
+    return H
+
+
+#: The draft-step methods the stale-record mark wraps: (module key, class name, method).
+_E2_MARK_HOOKS = (
+    ("itf", "SpecWorkerBase", "sample_draft_tokens"),
+    ("itf", "SpecWorkerBase", "skip_drafting"),
+    ("H", "ShardedDraftHeadDFlashWorker", "sample_draft_tokens"),
+    ("H", "ShardedDraftHeadDFlashWorker", "_sample_dflash2_block"),
+)
+
+
+def _e2_install_stale_marks(itf, H):
+    """The stale-record mark after each draft step that skips the record write (the setup, once; on and shadow):
+    (a) the greedy branch: SpecWorkerBase.sample_draft_tokens (interface.py, the not-advanced branch) and
+        ShardedDraftHeadDFlashWorker.sample_draft_tokens (draft_head/head.py: its TOKENS_ATTR early return never
+        reaches the base method), when not spec_metadata.wants_advanced_draft_sampling; a depth count marks once per
+        call chain, at the outermost return (the draft head's method calls the base one through super());
+    (b) SpecWorkerBase.skip_drafting (runtime draft len 0): every gen slot of the step;
+    (c) a partial-K block: ShardedDraftHeadDFlashWorker._sample_dflash2_block (rs_fast's compact-q hook: positions :K
+        of the record and valid 1; its fallback invalidates instead) when K < 7: positions K..6 hold an older step's.
+    Each mark follows the wrapped body on the stream, so it lands after any write that body made. The advanced
+    branch's own record write (rs_fast's hook at K = 7) sets valid 1 again; E2's ctx / pad one-hot hooks write valid 1
+    at the next input preparation."""
+
+    def wrap_sample(cls):
+        orig = cls.sample_draft_tokens
+
+        def sample_draft_tokens(self, logits, spec_metadata, batch_size, **kwargs):
+            _E2["mark_depth"] += 1
+            try:
+                tokens = orig(self, logits, spec_metadata, batch_size, **kwargs)
+            finally:
+                _E2["mark_depth"] -= 1
+            if (
+                _E2["mark_depth"] == 0
+                and _E2["ready"]
+                and spec_metadata is not None
+                and not getattr(spec_metadata, "wants_advanced_draft_sampling", True)
+            ):
+                _e2_mark_count("greedy")
+                _e2_mark_stale(
+                    spec_metadata.batch_slot_ids[kwargs.get("num_contexts", 0) : batch_size]
+                )
+            return tokens
+
+        cls.sample_draft_tokens = sample_draft_tokens
+
+    wrap_sample(itf.SpecWorkerBase)
+    wrap_sample(H.ShardedDraftHeadDFlashWorker)
+    orig_skip = itf.SpecWorkerBase.skip_drafting
+
+    def skip_drafting(
+        self,
+        input_ids,
+        position_ids,
+        hidden_states,
+        logits,
+        attn_metadata,
+        spec_metadata,
+        draft_model,
+    ):
+        out = orig_skip(
+            self,
+            input_ids,
+            position_ids,
+            hidden_states,
+            logits,
+            attn_metadata,
+            spec_metadata,
+            draft_model,
+        )
+        if _E2["ready"] and spec_metadata is not None:
+            _e2_mark_count("skip_drafting")
+            _e2_mark_stale(
+                spec_metadata.batch_slot_ids[attn_metadata.num_contexts : attn_metadata.num_seqs]
+            )
+        return out
+
+    itf.SpecWorkerBase.skip_drafting = skip_drafting
+    orig_block = H.ShardedDraftHeadDFlashWorker._sample_dflash2_block
+
+    def sample_block(
+        self,
+        draft_model,
+        gen_logits,
+        block_hidden_states,
+        anchor_tokens,
+        spec_metadata,
+        num_contexts,
+        batch_size,
+    ):
+        out = orig_block(
+            self,
+            draft_model,
+            gen_logits,
+            block_hidden_states,
+            anchor_tokens,
+            spec_metadata,
+            num_contexts,
+            batch_size,
+        )
+        # gen_logits [num_gens, K, vocab shard]: the block's K is the positions rs_fast's hook writes (unary.shape[1])
+        if _E2["ready"] and gen_logits.dim() == 3 and int(gen_logits.shape[1]) < _E2_K:
+            _e2_mark_count("partial_k")
+            _e2_mark_stale(spec_metadata.batch_slot_ids[num_contexts:batch_size])
+        return out
+
+    H.ShardedDraftHeadDFlashWorker._sample_dflash2_block = sample_block
+
+
+def _e2_load_wrapper():
+    """(rs_mr module, sources digest): e2/rs_mr.py imported as a module of this package (its build reads its sources
+    next to it); the digest is 12 hex digits of SHA-256 over the three files, for the logs and the rank agreement."""
+    from .e2 import rs_mr as module
+
+    here = _rsf_os.path.dirname(_rsf_os.path.abspath(module.__file__))
+    h = _rsf_hash.sha256()
+    for name in _E2_SOURCE_FILES:
+        with open(_rsf_os.path.join(here, name), encoding="utf-8", newline="") as f:
+            h.update(f"\n@@FILE@@ {name}\n{f.read()}".encode())
+    return module, h.hexdigest()[:12]
+
+
+def _e2_static_refusal(head):
+    """Why E2 cannot run on this rank at all (before the build), or None."""
+    from tensorrt_llm._torch.pyexecutor import cuda_graph_runner as cgr
+    from tensorrt_llm._torch.speculative import interface as itf
+
+    if (
+        not hasattr(itf, "set_sampling_filters_in_graph_key")
+        or "has_sampling_filters" not in cgr.KeyType._fields
+    ):
+        return "interface.py / cuda_graph_runner.py without the has_sampling_filters graph key (E2 needs both)"
+    try:
+        from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as _runner
+    except Exception as e:  # noqa: BLE001
+        return f"decoder runner not importable ({type(e).__name__}: {e})"
+    if not hasattr(_runner, "NON_GREEDY_NO_FILTER_CAPTURE_SAMPLING_PARAMS"):
+        return "runner.py without the unfiltered advanced capture pass (E2 needs it)"
+    if not hasattr(_runner, "RS_E2_MARK_FIRST_STEP"):
+        return "runner.py without RS_E2_MARK_FIRST_STEP (the first-step stale mark E2 needs)"
+    if _RSF["orig"] is None:
+        return "rs_fast not installed"
+    found = _hs.source_digest()
+    if found not in _E2_HEAD_SAMPLER_DIGESTS:
+        return (
+            f"head sampler sources differ from the E2 build's (base {_E2_BASE_COMMIT}, head sampler sources "
+            f"{_E2_BASE_HEAD_SAMPLER_DIGEST}; accepted: {', '.join(_E2_HEAD_SAMPLER_DIGESTS)}); this build has {found}: "
+            "E2 stays off"
+        )
+    mapping = head.lm_head.mapping
+    if getattr(head.mapping, "enable_attention_dp", False):
+        return "attention dp"
+    if not 1 <= int(mapping.tp_size) <= 32 or len(list(mapping.tp_group)) != int(mapping.tp_size):
+        return f"LM-head TP group of {mapping.tp_size} ranks"
+    if head.rs is not None:
+        return "head.rs set (rejection_sampler lever)"
+    try:
+        H = _e2_draft_head_module()
+    except Exception as e:  # noqa: BLE001
+        return f"draft head module not importable ({type(e).__name__}: {e}): the stale-record mark wraps it"
+    mods = {"itf": itf, "H": H}
+    for mod, cls_name, name in _E2_MARK_HOOKS:
+        cls = getattr(mods[mod], cls_name, None)
+        if cls is None or not callable(vars(cls).get(name)):
+            return f"{cls_name}.{name} not found (a hook of the stale-record mark)"
+    return None
+
+
+def _e2_filter_setup(mr, ops, cap, dev):
+    """(kcap, note): the filtered law's top_k cap after the knob and the setup self-test (rs_mr.self_test: capOf and
+    __expf non-decreasing, __expf(0) == 1, the facts the collect relies on); note says why it is 0 when it is."""
+    from tensorrt_llm._torch.speculative import interface as itf
+
+    if _E2_KCAP_ERROR is not None:
+        return 0, _E2_KCAP_ERROR
+    if _E2_KCAP_KNOB == 0:
+        return 0, None
+    if not hasattr(itf, "set_wide_sampling_filters_kcap"):
+        return 0, "interface.py without the wide sampling-filter graph key"
+    with torch.cuda.device(dev):
+        bad = mr.self_test(ops, cap)
+    logger.info(
+        f"[musespark_open] rs_e2 filters self-test: capOf violations {bad[0]}, __expf violations {bad[1]}, "
+        f"__expf(0) != 1: {bad[2]}"
+    )
+    if any(bad):
+        return 0, f"self-test failed {bad}"
+    return _E2_KCAP_KNOB, None
+
+
+def _e2_setup(head):
+    """Collective over the TP group, at TargetHead construction (before any capture): the build, the agreement, the
+    device state and the exchange's communicator, then the graph-key flag."""
+    if _E2["ready"] or _E2["ops"] is not None:
+        return
+    from tensorrt_llm._torch.modules.logit_soft_cap import soft_cap_constants
+
+    reason = _e2_static_refusal(head)
+    digest = ns = None
+    kcap, kcap_note = 0, None
+    if reason is None:
+        try:
+            mr, digest = _e2_load_wrapper()
+            ops = mr.build(
+                trap=_E2_MODE == "on", include_dir=_rsf_os.path.dirname(_rs_common.__file__)
+            )
+            if mr.trap_mode(ops) != (_E2_MODE == "on"):
+                reason = "kernel build mode differs from MUSESPARK_OPEN_RSOPT_E2"
+            if tuple(getattr(mr, "STALE_COUNTERS", ())) != _E2_STALE_COUNTERS:
+                reason = "kernel wrapper without the stale-record counters (embedded sources older than v6)"
+            cap = tuple(soft_cap_constants(head.multiplier, head.soft_cap))
+            if cap != tuple(mr.soft_cap_constants(head.multiplier, head.soft_cap)):
+                reason = f"soft-cap constants {cap} differ from rs_mr's mirror"
+            ns = getattr(ops, "name", None) or str(ops)
+            _E2.update(mr=mr, ops=ops, cap=cap)
+            if reason is None:
+                kcap, kcap_note = _e2_filter_setup(mr, ops, cap, head.device)
+        except Exception as e:  # noqa: BLE001 (a build failure refuses E2 on every rank; rs_fast keeps the steps)
+            reason = f"kernel build failed ({type(e).__name__}: {e})"
+    facts = (_E2_MODE, _E2["max_rows"], _E2["diag"], digest, _E2_PAD_SLOT_REMAP, kcap)
+    reason = _tp_agreement.agreed_refusal(head.mapping, reason, facts=facts)
+    if reason is not None:
+        _E2.update(mr=None, ops=None)
+        logger.error(
+            f"[musespark_open] rs_e2 NOT installed (MUSESPARK_OPEN_RSOPT_E2={_E2_MODE}): {reason}; rs_fast verifies every step"
+        )
+        return
+    from tensorrt_llm._torch.distributed import allgather
+    from tensorrt_llm._torch.speculative import interface as itf
+
+    dev = head.device
+    _E2["kcap"] = kcap
+    n = 32 + _E2_GLUE_WORDS + len(_E2_REASONS)
+    _E2["dev"] = torch.zeros(n, dtype=torch.int64, device=dev)
+    _E2["kc"], _E2["gc"], _E2["rc"] = (
+        _E2["dev"][:32],
+        _E2["dev"][32 : 32 + _E2_GLUE_WORDS],
+        _E2["dev"][32 + _E2_GLUE_WORDS :],
+    )
+    from tensorrt_llm._utils import prefer_pinned
+
+    _E2["host"] = torch.zeros(n, dtype=torch.int64, pin_memory=prefer_pinned())
+    _E2["logged"] = [0] * n
+    _E2["onehot_ids"] = torch.arange(16, dtype=torch.int32, device=dev)
+    _E2["onehot_p"] = torch.tensor([1.0] + [0.0] * 15, dtype=torch.float32).to(dev)
+    _E2["pos"] = torch.arange(_E2_K, dtype=torch.long, device=dev)
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(0x5EED_E2)
+    words = _E2["max_rows"] // _E2_ROWS_PER_REQUEST * (_E2_ROWS_PER_REQUEST + 1)
+    _E2["hash_mul"] = (
+        torch.randint(1 << 20, 1 << 30, (words,), generator=gen, dtype=torch.int64) * 2 + 1
+    ).to(dev)
+    _E2["mapping"] = head.lm_head.mapping
+    # The exchange's NCCL communicator, created here (every rank at this point) and not inside a capture.
+    allgather(
+        torch.zeros((_E2_ROWS_PER_REQUEST, 24), dtype=torch.float32, device=dev),
+        _E2["mapping"],
+        dim=0,
+    )
+    torch.cuda.synchronize(dev)
+    if _E2_XCHG in ("fabric", "check") and _E2["mapping"].tp_size > 1:
+        _e2_fabric_setup(dev)
+    _e2_install_stale_marks(itf, _e2_draft_head_module())
+    # (d) the first-step mark: the method the runner calls, then the runner's flag (its input preparation reads it)
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import runner as _runner
+
+    itf.SpecMetadata.rs_e2_mark_first = _e2_mark_first
+    _runner.RS_E2_MARK_FIRST_STEP = True
+    _E2.update(digest=digest, ns=ns, ready=True)
+    itf.set_sampling_filters_in_graph_key(True, step_hook=_e2_snapshot)
+    if kcap > 0:
+        itf.set_wide_sampling_filters_kcap(kcap)
+    if kcap_note is not None:
+        logger.error(
+            f"[musespark_open] rs_e2 filtered rows OFF: {kcap_note}; every filtered batch goes to rs_fast"
+        )
+    logger.warning(
+        f"[musespark_open] rs_e2 filters: kcap {kcap} ("
+        + (
+            f"rows with 1 <= top_k <= {kcap} decided by E2, wide batches to rs_fast; self-test PASS"
+            if kcap > 0
+            else "every filtered batch to rs_fast"
+        )
+        + ")"
+    )
+    logger.warning(
+        f"[musespark_open] rs_e2 installed: MUSESPARK_OPEN_RSOPT_E2={_E2_MODE} sources {digest} xchg {_E2_XCHG} "
+        f"max_rows {_E2['max_rows']}"
+    )
+    logger.info(
+        f"[musespark_open] rs_e2: kernels {ns} ({'trap' if _E2_MODE == 'on' else 'counter'} build); "
+        f"diag {'on' if _E2['diag'] else 'off'}; pad slot remap {'on' if _E2_PAD_SLOT_REMAP else 'off'}; "
+        f"LM-head TP {_E2['mapping'].tp_size}; has_sampling_filters joins the CUDA graph key; E2 base "
+        f"{_E2_BASE_COMMIT} (head sampler {_E2_BASE_HEAD_SAMPLER_DIGEST}); stale-record mark on (greedy draft, "
+        f"skip_drafting, partial-K, first step on this server); disaggregated first-step placeholder verify "
+        f"{'on' if itf.disagg_first_step_no_draft_enabled() else 'off'} "
+        f"({itf.DISAGG_FIRST_STEP_NO_DRAFT_ENV_VAR})"
+    )
+
+
+def _e2_report(vals):
+    """Log the counters a snapshot brought back (executor thread). A rise of nonfinite_reached (or, with diagnostics, of
+    rank_disagree / draft_not_in_record) since the last report is an ERROR line; the rest an INFO line (diagnostics)."""
+    mr = _E2["mr"]
+    kc, gc = vals[:32], vals[32 : 32 + _E2_GLUE_WORDS]
+    rc = vals[32 + _E2_GLUE_WORDS :]
+    last = _E2["logged"]
+    kcl, gcl = last[:32], last[32 : 32 + _E2_GLUE_WORDS]
+    nf = mr.COUNTERS["nonfinite_reached"]
+    if kc[nf] > kcl[nf]:
+        logger.error(
+            f"[musespark_open] rs_e2: {kc[nf] - kcl[nf]} request(s) reached a non-finite target logits row "
+            f"since the last report ({kc[nf]} in total); each got a deterministic in-range token"
+        )
+    # Stale-record rows (valid 2, draft outside the record): stock's rule, in every mode (a data condition, not a bug).
+    sr, sj, sq = (mr.COUNTERS[n] for n in _E2_STALE_COUNTERS)
+    if kc[sr] > kcl[sr]:
+        logger.info(
+            f"{_E2_STALE_LINE} +{kc[sr] - kcl[sr]} rows ({kc[sr]} total, rejects {kc[sj]}, requests "
+            f"{kc[sq]}): stock rule (q_d = 0)"
+        )
+    # Filtered law (every mode): steps of filtered / unfiltered graphs E2 verified (device, replays included), rows it
+    # decided, and the host's filter refusals (eager calls + captures; a refused graph replays without E2).
+    st, fs, fr, fsl, fb = (
+        mr.COUNTERS[n] for n in ("steps", "filt_steps", "filt_rows", "filt_slow", "filt_bad")
+    )
+    if kc[st] > kcl[st]:
+        ref = _E2["refusals"]
+        logger.warning(
+            f"{_E2_FILTER_LINE} steps filtered {kc[fs]} unfiltered {kc[st] - kc[fs]}; filtered rows "
+            f"{kc[fr]} (slow collect {kc[fsl]}, inconsistent {kc[fb]}); host refusals wide "
+            f"{ref.get('wide sampling filters', 0)} filters {ref.get('sampling filters', 0)} (eager + capture); "
+            f"kcap {_E2['kcap']}"
+        )
+    if kc[fb] > kcl[fb]:
+        logger.error(
+            f"[musespark_open] rs_e2: {kc[fb] - kcl[fb]} filtered row(s) with an inconsistent collect "
+            f"({kc[fb]} in total)"
+        )
+    rd, dn = _E2_G["rank_disagree"], mr.COUNTERS["draft_not_in_record"]
+    if _E2["diag"] and (gc[rd] > gcl[rd] or kc[dn] > kcl[dn]):
+        logger.error(
+            f"[musespark_open] rs_e2 {_E2_MODE}: rank_disagree +{gc[rd] - gcl[rd]} ({gc[rd]} in total), "
+            f"draft_not_in_record +{kc[dn] - kcl[dn]} ({kc[dn]} in total)"
+        )
+    if _E2["diag"]:
+        k = {name: kc[i] for name, i in mr.COUNTERS.items()}
+        dev_refusals = {w: rc[i] for i, w in enumerate(_E2_REASONS) if rc[i]}
+        real = max(gc[_E2_G["real_requests"]], 1)
+        al = ""
+        if _E2_MODE == "shadow":
+            al = (
+                f" natural AL (pre-force) e2 {1 + gc[_E2_G['e2_emit_sum']] / real:.4f} rs_fast "
+                f"{1 + gc[_E2_G['rsf_emit_sum']] / real:.4f} over {gc[_E2_G['real_requests']]} requests;"
+            )
+        eager = sum(v for key, v in _E2["sources"].items() if key.endswith(" eager"))
+        logger.info(
+            f"[musespark_open] rs_e2 {_E2_MODE}: verifies {gc[_E2_G['verifies']]} (replayed "
+            f"{gc[_E2_G['verifies']] - eager}) requests {gc[_E2_G['requests']]} "
+            f"shard_steps {gc[_E2_G['shard_steps']]} full_steps {gc[_E2_G['full_steps']]} rank_checks "
+            f"{gc[_E2_G['rank_checks']]} rank_disagree {gc[rd]} strict_dense_q {gc[_E2_G['strict_dense_q']]};{al} "
+            f"kernel {k}; device refusals {dev_refusals}; host refusals "
+            f"(eager + capture) {_E2['refusals']}; host sources {_E2['sources']}; stale marks (host, eager + capture) "
+            f"{_E2['marks']}"
+        )
+    _E2["logged"] = list(vals)
+
+
+def _e2_snapshot():
+    """The interface's per-iteration hook (executor thread, before the graph key): at most every 60 s an async copy of the
+    device counters into pinned memory; once its event has completed (queried, never waited on), the report."""
+    if _E2["dev"] is None or torch.cuda.is_current_stream_capturing():
+        return
+    ev = _E2["snap_ev"]
+    if ev is not None:
+        if ev.query():
+            _E2["snap_ev"] = None
+            _e2_report(_E2["host"].tolist())
+            if _E2_XCHG == "check":
+                _e2_fx_report()
+        return
+    now = _rsf_time.time()
+    if now - _E2["snap_t"] < 60.0:
+        return
+    _E2["snap_t"] = now
+    _E2["host"].copy_(_E2["dev"], non_blocking=True)
+    if _E2_XCHG == "check" and _E2.get("fxc") is not None:
+        _E2["fxh"].copy_(_E2["fxc"], non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record()
+    _E2["snap_ev"] = ev
+
+
+def _e2_head_init(self, *a, **kw):
+    _E2["orig_head_init"](self, *a, **kw)
+    _e2_setup(self)
+
+
+def _e2_install():
+    """Module import with MUSESPARK_OPEN_RSOPT_E2 = on | shadow and valid knobs: rebind rs_fast's verify entry points, put the accept in
+    front, wrap TargetHead construction for the (collective) setup; the wrappers stay inert until the setup succeeds."""
+    g = globals()
+    _E2["orig_deferred"] = g["_rsf_rejection_deferred"]
+    g["_rsf_rejection_deferred"] = _e2_rejection_deferred
+    _E2["orig_plain"] = g["_rsf_a4_plain"]
+    g["_rsf_a4_plain"] = _e2_plain
+    if _E2_MODE == "shadow":
+        _E2["orig_target"] = g["_rsf_target"]
+        g["_rsf_target"] = _e2_tap_target
+    _E2["prev_accept"] = TargetHeadDFlashWorker._accept_draft_tokens
+    TargetHeadDFlashWorker._accept_draft_tokens = _e2_accept
+    _E2["orig_head_init"] = TargetHead.__init__
+    TargetHead.__init__ = _e2_head_init
+    if _E2_MODE == "on":
+        _e2_install_onehot_hooks()
+
+
+if _E2_MODE != "off":
+    if _E2_KNOB_REFUSAL is not None:
+        logger.error(
+            f"[musespark_open] rs_e2 NOT installed (MUSESPARK_OPEN_RSOPT_E2={_E2_MODE}): {_E2_KNOB_REFUSAL}"
+        )
+    elif (
+        "TargetHead" in globals()
+    ):  # target_head.py (glue tests exec this block without the model classes)
+        _e2_install()

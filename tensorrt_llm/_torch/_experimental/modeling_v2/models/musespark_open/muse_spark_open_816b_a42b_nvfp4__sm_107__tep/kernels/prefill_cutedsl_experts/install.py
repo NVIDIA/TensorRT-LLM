@@ -25,6 +25,7 @@ compiles them. Agreed over the TP group (``agreed_install``).
 
 from __future__ import annotations
 
+import os
 import types
 from typing import List, Optional, Tuple
 
@@ -44,7 +45,9 @@ SERVED_TP_SIZE = 4
 
 #: Rows of the expert calls this path serves.
 MIN_ROWS = 4096
-MAX_ROWS = 8192
+#: MUSESPARK_OPEN_PREFILL_CUTEDSL_MAX_ROWS (default 8192) raises the top of the band,
+#: e.g. 16384 = full ctx steps on the CuTe GEMMs instead of TRTLLM-gen (order-only vs TRTLLM-gen at 8193..16384).
+MAX_ROWS = int(os.environ.get("MUSESPARK_OPEN_PREFILL_CUTEDSL_MAX_ROWS", "8192"))
 
 
 def serves(compute_capability: Optional[Tuple[int, int]], tp_size: int) -> bool:

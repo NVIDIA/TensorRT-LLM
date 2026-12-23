@@ -8,6 +8,8 @@ or 16; ``G * d`` = 16 or 32); ``MUSESPARK_OPEN_TEP8_SHARED_EP_GROUP`` is this
 server's index and ``MUSESPARK_OPEN_TEP8_SHARED_EP_DIR`` a directory every rank of every group sees, fresh per
 deployment (``ops/comm/shared_ep_domain``'s rendezvous). ``MUSESPARK_OPEN_TEP8_SHARED_EP_GROUP_ROWS`` is the most rows
 a decode step of one group carries (the requests of its largest CUDA graph times the verify width; default 128).
+``MUSESPARK_OPEN_TEP8_SHARED_EP_DOMAINS=D`` (default 1) runs ``D`` independent domains of ``d`` servers in one
+deployment, each with its own rendezvous ``<DIR>/d<domain>`` (see ``_group_index``).
 ``MUSESPARK_OPEN_TEP8_SHARED_EP_DROP_OWNER=1`` (default off; generation servers only): after warmup, the first shared
 decode call outside a CUDA graph capture frees the layer's EP``G`` NVFP4 expert tensors (the stack holds what decode
 needs: ~109 GB per rank at TEP4); any later call that does not take the shared path then raises.
@@ -44,6 +46,9 @@ GROUP_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_GROUP"
 DIR_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_DIR"
 ROWS_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_GROUP_ROWS"
 DROP_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_DROP_OWNER"
+DOMAINS_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_DOMAINS"
+NODE0_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_NODE0"
+NODES_PER_GROUP_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_NODES_PER_GROUP"
 #: Attention group sizes (the group's tensor-parallel size) and domain sizes this path serves.
 GROUP_SIZES = (4, 8, 16)
 DOMAIN_SIZES = (16, 32)
@@ -101,6 +106,25 @@ POOL_AFTER_PUSH_ONLY = _POOL_AFTER_PUSH_RAW == "2"
 #: stream priority, so its CTAs are dispatched before the routing's when both wait for SMs (otherwise the pool GEMM can
 #: start behind the push's CTAs). Scheduling only: bitwise.
 POOL_PRIORITY = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY", "").strip() == "1"
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY_MIN_ROWS=<rows per group>`` (default 0 = every step, POOL_PRIORITY's
+#: behaviour): with POOL_PRIORITY=1, only steps of at least that many rows per group take the high-priority pool stream
+#: (a second stream); smaller steps keep the default-priority pool stream exactly as with POOL_PRIORITY off (the
+#: priority helps the larger steps and costs the smaller ones). Each captured graph keeps its step's stream priority.
+#: Scheduling only: bitwise.
+_PP_MIN_RAW = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY_MIN_ROWS", "").strip()
+POOL_PRIORITY_MIN_ROWS = int(_PP_MIN_RAW) if _PP_MIN_RAW else 0
+if POOL_PRIORITY_MIN_ROWS < 0:
+    raise ValueError(
+        f"MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY_MIN_ROWS must be >= 0, got {_PP_MIN_RAW!r}"
+    )
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL=1`` (default off; with the CuteDSL expert call): the placement triggers its
+#: programmatic dependent (the expert call's FC1) right after its own dependency wait, and a pool consumer launched
+#: without PDL triggers at entry, so FC1 is resident before the placement ends; FC1 still waits
+#: (griddepcontrol.wait) for its producers' completion. Launch only: bitwise.
+_FC1_PDL_RAW = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL", "").strip()
+if _FC1_PDL_RAW not in ("", "0", "1"):
+    raise ValueError(f"MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL must be 0 or 1, got {_FC1_PDL_RAW!r}")
+FC1_PDL = _FC1_PDL_RAW == "1"
 #: The expert call's config where the build lists it for the tile: among the fastest of the first 12 valid configs of
 #: tiles 8 / 16 / 32 for 48..256 call rows on 16 ranks (placement + call, max over ranks), ahead of the stock default
 #: config there.
@@ -110,6 +134,30 @@ PREFERRED_CONFIG = 4
 #: default rule). The config only reschedules the same tiles (routed output rows bitwise equal to config 4's on served
 #: routing, 16 ranks emulated, 256 and 512 call rows).
 EXPERT_CONFIG_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_CONFIG"
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_PREFERRED_CONFIG`` (default unset = ``PREFERRED_CONFIG``): the expert call's config
+#: for the tiles ``EXPERT_CONFIG`` does not name. ``default``: the op's default config at the call's tile
+#: (``fp4_block_scale_moe_default_config``);
+#: ``<int>``: that config where the build lists it for the tile, else the op default. The config only
+#: reschedules the same tiles (bitwise).
+PREFERRED_CONFIG_ENV = "MUSESPARK_OPEN_TEP8_SHARED_EP_PREFERRED_CONFIG"
+
+
+def preferred_config() -> Optional[int]:
+    """``PREFERRED_CONFIG`` (knob unset), None (``default``: the op default) or the knob's config index."""
+    raw = os.environ.get(PREFERRED_CONFIG_ENV, "").strip().lower()
+    if not raw:
+        return PREFERRED_CONFIG
+    if raw == "default":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise ValueError(
+            f"{PREFERRED_CONFIG_ENV} must be 'default' or a config index >= 0, got {raw!r}"
+        )
+    return value
 
 
 def _expert_configs() -> dict:
@@ -180,11 +228,25 @@ class SharedEpState:
         from . import eplb as _eplb
 
         # EPLB: as many spare stack rows as held ones (any table change fits one flip); one warp scans the window
+        # (two passes of it with EPLB_WIN64=1: windows up to 64 rows, i.e. EPLB on 16 domain ranks; ASSIGN=cuda only)
         self.window = 2 * self.block * (2 if _eplb.enabled() else 1)
-        if self.window > 32:
+        win_max = 64 if _eplb.WIN64 else 32
+        if self.window > win_max:
             raise ValueError(
                 f"[musespark_open] shared_ep: {_eplb.EPLB_ENV}=1 needs 32 domain ranks (window "
-                f"{self.window} > 32)"
+                f"{self.window} > {win_max}; {_eplb.EPLB_ENV}_WIN64=1 allows 16)"
+            )
+        if self.window > 32:
+            from ...ops.moe import shared_ep_assign as _assign_w
+
+            if os.environ.get(_assign_w.ASSIGN_ENV, "triton").strip().lower() != "cuda":
+                raise ValueError(
+                    f"[musespark_open] shared_ep: window {self.window} > 32 needs the CUDA placement "
+                    f"({_assign_w.ASSIGN_ENV}=cuda)"
+                )
+            logger.info(
+                f"[musespark_open] shared_ep eplb: WIN64 window {self.window} rows on {self.n} ranks "
+                f"(two-pass tile scan)"
             )
         self.eplb = None
         self.group_rows = int(group_rows)
@@ -237,7 +299,18 @@ class SharedEpState:
         self.expert_indexes = torch.zeros(self.call_rows * TOP_K, dtype=torch.int32, device=dev)
         # the pool branch (slice GEMM, publication, NVFP4 quantization of every group's rows) runs beside the
         # routing branch (push, routing, placement), as the built-in MoE overlaps its pool with its router
-        self.pool_stream = torch.cuda.Stream(device=dev, priority=-1 if POOL_PRIORITY else 0)
+        gated = POOL_PRIORITY and POOL_PRIORITY_MIN_ROWS > 0
+        self.pool_stream = torch.cuda.Stream(
+            device=dev, priority=-1 if (POOL_PRIORITY and not gated) else 0
+        )
+        # POOL_PRIORITY_MIN_ROWS: the high-priority pool stream for steps of >= POOL_PRIORITY_MIN_ROWS rows per group
+        self.pool_stream_hi = torch.cuda.Stream(device=dev, priority=-1) if gated else None
+        if gated and self.rank == 0:
+            logger.info(
+                f"[musespark_open] shared_ep POOL_PRIORITY gate on: steps of >= {POOL_PRIORITY_MIN_ROWS} rows per "
+                f"group on the priority {self.pool_stream_hi.priority} pool stream, smaller steps on priority "
+                f"{self.pool_stream.priority}"
+            )
         self.pad_stream = torch.cuda.Stream(device=dev)
         self.act_type = int(act_type)
         self.intermediate = int(intermediate)
@@ -252,10 +325,10 @@ class SharedEpState:
                 raise ValueError(
                     f"{_cute_experts.READONCE_ENV} needs {_assign.ASSIGN_ENV}=cuda (the split's cost tile)"
                 )
-            self.cute = _cute_experts.SharedEpCuteExperts(
-                self.window, self.intermediate, self.call_rows, dev
-            )
+            self.cute = _cute_experts.make(self.window, self.intermediate, self.call_rows, dev)
         self._configs = {}
+        # the expert call's config for tiles EXPERT_CONFIG does not name (PREFERRED_CONFIG_ENV; unset: config 4)
+        self._preferred = preferred_config()
         self.stats = bool(os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_STATS", "").strip())
         self.valid_rows = None
         self.valid_rows_mode = os.environ.get(VALID_ROWS_ENV, "").strip()
@@ -316,14 +389,15 @@ class SharedEpState:
                     self.act_type,
                 )
             ]
-            config = EXPERT_CONFIGS.get(tile, PREFERRED_CONFIG)
-            if config not in valid and config != PREFERRED_CONFIG:
+            config = EXPERT_CONFIGS.get(tile, self._preferred)
+            if config is not None and config not in valid and config != self._preferred:
                 logger.warning(
                     f"[musespark_open] shared_ep: {EXPERT_CONFIG_ENV} config {config} is not valid for tile "
-                    f"{tile} at {self.call_rows} call rows; using config {PREFERRED_CONFIG}"
+                    f"{tile} at {self.call_rows} call rows; using "
+                    f"{'the op default' if self._preferred is None else f'config {self._preferred}'}"
                 )
-                config = PREFERRED_CONFIG
-            if config not in valid:
+                config = self._preferred
+            if config is None or config not in valid:
                 config = int(
                     torch.ops.trtllm.fp4_block_scale_moe_default_config(
                         tile,
@@ -336,9 +410,10 @@ class SharedEpState:
                     )
                 )
             self._configs[tile] = config
-            if tile in EXPERT_CONFIGS:
+            if tile in EXPERT_CONFIGS or self._preferred != PREFERRED_CONFIG:
                 logger.info(
-                    f"[musespark_open] shared_ep: expert call tile {tile} config {config} ({EXPERT_CONFIG_ENV})"
+                    f"[musespark_open] shared_ep: expert call tile {tile} config {config} ({EXPERT_CONFIG_ENV}, "
+                    f"{PREFERRED_CONFIG_ENV})"
                 )
         return tile, self._configs[tile]
 
@@ -428,7 +503,14 @@ class SharedEpMoE:
         gr = st.gr
         main = torch.cuda.current_stream()
         side = st.pool_stream
+        if st.pool_stream_hi is not None and rows >= POOL_PRIORITY_MIN_ROWS:
+            side = st.pool_stream_hi
         side.wait_stream(main)
+        cute = st.cute is not None and rows >= st.cute_rows
+        if cute and st.cute.early_alphas:
+            # the call's per-expert scales for this layer, gathered on the expert call's own stream forked here
+            # (after the step's EPLB row copies), beside the push and the routing; the call joins it before FC1
+            st.cute.alphas(self._shared_ep_stack)
         with torch.cuda.stream(side):
             # The pool projection's column slice of this rank into its slot of the domain's pool transport, then the
             # pre-expert norm and NVFP4 quantization of every group's rows.
@@ -454,6 +536,7 @@ class SharedEpMoE:
                     self._shared_ep_scale,
                     self.pre_expert_norm.variance_epsilon,
                     enable_pdl=POOL_CONSUMER_PDL,
+                    entry_trigger=FC1_PDL,
                 )
         # Router logits and routing of every group's rows; the placement waits for them (PDL).
         routing = self.experts.routing_method
@@ -481,6 +564,7 @@ class SharedEpMoE:
                         self._shared_ep_scale,
                         self.pre_expert_norm.variance_epsilon,
                         enable_pdl=False,
+                        entry_trigger=FC1_PDL,
                     )
 
         st.router(
@@ -514,14 +598,21 @@ class SharedEpMoE:
                     self._shared_ep_scale,
                     self.pre_expert_norm.variance_epsilon,
                     enable_pdl=False,
+                    entry_trigger=FC1_PDL,
                 )
         if st.replay is not None:
             st.replay(st.selected, st.group_rows, inplace=True)
         tile, config = st.tile_config(rows)
         kw = {} if st.eplb is None else {"eplb": st.eplb.args(self._shared_ep_eplb_layer)}
-        cute = st.cute is not None and rows >= st.cute_rows
         if cute:
             kw["cost_tile"] = tile
+            if FC1_PDL:
+                kw["trigger"] = True
+                logger.info_once(
+                    f"[musespark_open] shared_ep FC1_PDL on: the placement triggers the expert call's FC1 after "
+                    f"its wait (first at {rows} rows)",
+                    key="musespark_open_shared_ep_fc1_pdl",
+                )
         local_ids, weights_bf16, placed, meta = st.assign(
             st.selected,
             st.weights,
@@ -532,7 +623,7 @@ class SharedEpMoE:
             loads=self._shared_ep_loads,
             **kw,
         )
-        if cute:
+        if cute and not st.cute.early_alphas:
             st.cute.alphas(self._shared_ep_stack)
         if self._shared_ep_loads_last:
             from . import stats as _stats
@@ -550,7 +641,7 @@ class SharedEpMoE:
                     t.record_stream(main)
         s = self._shared_ep_stack
         if cute:
-            out = (st.cute(fp4, scale, s, meta),)
+            out = (st.cute(fp4, scale, s, meta, step_rows=rows),)
         else:
             out = torch.ops.trtllm.fp4_block_scale_moe_prerouted(
                 fp4,
@@ -729,43 +820,86 @@ def _shared_stack(
     return stacks
 
 
-def _group_index(directory: str, d: int, mapping) -> int:
-    """This server's group index: ``GROUP_ENV`` when it is a number; unset or ``auto``: the first free index of
-    ``directory``, claimed by the server's TP rank 0 (an exclusive create of ``group_claim.<g>``; the directory is
-    fresh per deployment) and broadcast over the server's MPI world (collective over it)."""
+def _group_index(directory: str, d: int, mapping):
+    """This server's group index and its domain's rendezvous directory (collective over the server's MPI world).
+
+    ``DOMAINS_ENV=D`` (default 1): the deployment runs ``D`` independent domains of ``d`` servers. Slot ``k`` in
+    ``0 .. D*d - 1`` gives group ``k % d`` of domain ``k // d``; with ``D > 1`` the domain's rendezvous is
+    ``<directory>/d<domain>`` (with ``D = 1``, ``directory`` itself). ``GROUP_ENV``:
+
+    * a number (``D = 1`` only): that group;
+    * unset or ``auto``: the first free slot of ``directory``, claimed by the server's TP rank 0 (an exclusive create
+      of ``group_claim.<k>``; the directory is fresh per deployment) and broadcast;
+    * ``nodelist``: the slot from TP rank 0's host position ``p`` in ``SLURM_JOB_NODELIST``: ``i = p - NODE0_ENV``
+      (the context nodes placed first), ``k = i // NODES_PER_GROUP_ENV`` (default 2: one TEP8 server per two
+      4-GPU nodes), so group ``i // npg % d`` of domain ``i // (npg * d)``; broadcast.
+    """
     raw = os.environ.get(GROUP_ENV, "").strip().lower()
-    if raw not in ("", "auto"):
+    domains = int(os.environ.get(DOMAINS_ENV, "").strip() or 1)
+    if domains < 1:
+        raise ValueError(f"[musespark_open] shared_ep: {DOMAINS_ENV}={domains} must be >= 1")
+    slots = domains * d
+    if raw not in ("", "auto", "nodelist"):
         group = int(raw)
+        if domains != 1:
+            raise ValueError(
+                f"[musespark_open] shared_ep: {GROUP_ENV}={group} needs {DOMAINS_ENV}=1 (use auto or nodelist)"
+            )
         if not 0 <= group < d:
             raise ValueError(f"[musespark_open] shared_ep: {GROUP_ENV}={group} outside 0..{d - 1}")
-        return group
+        return group, directory
     import socket
 
     from tensorrt_llm._utils import mpi_comm
 
-    group = None
+    slot = None
     if mapping.tp_rank == 0:
         os.makedirs(directory, exist_ok=True)
-        for g in range(d):
-            try:
-                fd = os.open(
-                    os.path.join(directory, f"group_claim.{g}"),
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+        if raw == "nodelist":
+            from tensorrt_llm._torch.pyexecutor.kv_cache.remote_host_tier import _expand_nodelist
+
+            nodes = _expand_nodelist(os.environ.get("SLURM_JOB_NODELIST", ""))
+            me = (os.environ.get("SLURMD_NODENAME") or socket.gethostname()).split(".")[0]
+            if me not in nodes:
+                raise ValueError(
+                    f"[musespark_open] shared_ep: {GROUP_ENV}=nodelist: host {me} not in {nodes}"
                 )
-            except FileExistsError:
-                continue
-            os.write(fd, f"{socket.gethostname()} {os.getpid()}\n".encode())
-            os.close(fd)
-            group = g
-            break
-        if group is None:
-            raise RuntimeError(
-                f"[musespark_open] shared_ep: all {d} group indexes of {directory} are claimed "
-                f"(the directory must be fresh per deployment)"
-            )
-    group = mpi_comm().bcast(group, root=0)
-    logger.info(f"[musespark_open] shared_ep: server claimed group {group} of {d} in {directory}")
-    return group
+            i = nodes.index(me) - int(os.environ.get(NODE0_ENV, "").strip() or 0)
+            npg = int(os.environ.get(NODES_PER_GROUP_ENV, "").strip() or 2)
+            if not 0 <= i < npg * slots:
+                raise ValueError(
+                    f"[musespark_open] shared_ep: {GROUP_ENV}=nodelist: host {me} is decode node {i}, outside "
+                    f"0..{npg * slots - 1} ({NODE0_ENV}, {NODES_PER_GROUP_ENV}={npg}, {slots} servers)"
+                )
+            slot = i // npg
+        else:
+            for k in range(slots):
+                try:
+                    fd = os.open(
+                        os.path.join(directory, f"group_claim.{k}"),
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    )
+                except FileExistsError:
+                    continue
+                os.write(fd, f"{socket.gethostname()} {os.getpid()}\n".encode())
+                os.close(fd)
+                slot = k
+                break
+            if slot is None:
+                raise RuntimeError(
+                    f"[musespark_open] shared_ep: all {slots} group indexes of {directory} are claimed "
+                    f"(the directory must be fresh per deployment)"
+                )
+    slot = mpi_comm().bcast(slot, root=0)
+    group, dom = slot % d, slot // d
+    if domains > 1:
+        directory = os.path.join(directory, f"d{dom}")
+        os.makedirs(directory, exist_ok=True)
+    logger.info(
+        f"[musespark_open] shared_ep: server claimed group {group} of {d}, domain {dom} of {domains} "
+        f"({raw or 'auto'}), rendezvous {directory}"
+    )
+    return group, directory
 
 
 def install(text_model, mapping) -> SharedEpState:
@@ -793,7 +927,7 @@ def install(text_model, mapping) -> SharedEpState:
     )
     if not directory:
         raise ValueError(f"[musespark_open] shared_ep: set {DIR_ENV} with {GROUPS_ENV}={d}")
-    group = _group_index(directory, d, mapping)
+    group, directory = _group_index(directory, d, mapping)
     group_rows = int(os.environ.get(ROWS_ENV, "128"))
     domain = SharedEpDomain(
         directory=directory, groups=d, group=group, group_rank=mapping.tp_rank, group_size=gs

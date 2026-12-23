@@ -83,6 +83,7 @@ from ..models.modeling_utils import DecoderModelForCausalLM
 from ..modules.decoder_layer import DecoderLayer
 from ..moe.expert_statistic import ExpertStatistic
 from ..speculative.drafter import Drafter
+from ..speculative.interface import disagg_first_step_draft_tokens
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import update_draft_len
@@ -139,11 +140,14 @@ from .min_batch_wait import min_batch_waiter_from_env
 from .model_engine import ModelEngine
 from .perf_metrics_manager import PerfMetricsManager
 from .pp_admission import (ADMISSION_REPORT_KEY, Candidate, PPAdmissionLedger,
-                           ScheduledChunk, StageSnapshot)
+                           ScheduledChunk, StageSnapshot, age_lead_first)
 from .pp_async_depth import (PPHostLookahead, create_pp_host_lookahead,
                              resolve_pp_async_depth)
 from .pp_ctx_diag import PP_CTX_DIAG_ENV, PPCtxDiag, pp_ctx_diag_enabled
 from .pp_ctx_diag import requested_settings as requested_pp_ctx_diag_settings
+from .pp_fork_coherent import FORK_COHERENT_ENV
+from .pp_fork_coherent import MESSAGE_ATTR as PP_FORK_MESSAGE_ATTR
+from .pp_fork_coherent import ForkCoherence, fork_coherent_requested
 from .pp_ring import (executed_microbatch_offset, last_rank_due_relay_slot,
                       relay_lag, resolve_num_micro_batches)
 from .pp_spec_relay import (compact_spec_relay_enabled,
@@ -152,17 +156,20 @@ from .pp_spec_relay import (compact_spec_relay_enabled,
                             relay_payload_bytes)
 # yapf: disable
 from .pp_stage_agree import (MAX_LOGGED_DISAGREEMENTS, MAX_LOGGED_PINS,
-                             PP_FOLLOWER_EARLY_RELEASE_ENV, PP_STAGE_AGREE_ENV,
-                             RESERVED_DEPTH_ATTR, PPStageAgreement,
-                             is_waiting_context, is_waiting_first_chunk,
+                             PP_FOLLOWER_EARLY_RELEASE_ENV, PP_OPT_MESSAGE_ATTR,
+                             PP_STAGE_AGREE_ENV, RESERVED_DEPTH_ATTR,
+                             PPOptimisticAdmission, PPStageAgreement,
+                             is_poisoned, is_waiting_context,
+                             is_waiting_first_chunk,
                              pp_adopt_leader_schedule_enabled,
                              pp_follower_early_release_enabled,
                              pp_follower_early_release_requested,
                              pp_stage_agree_requested,
                              pp_stage_agree_spf_order_enabled, probe_lag,
+                             requested_age_lead_iterations,
                              requested_max_reserved, requested_spf_aged_slots,
                              requested_spf_max_wait_iterations, reserved_depth,
-                             set_reserved_depth)
+                             set_poisoned, set_reserved_depth)
 # yapf: enable
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
@@ -216,6 +223,10 @@ def arm_ctx_batch_wait_skip() -> None:
     """Skip the batch wait on busy fetches while context work is held, in this process, unless killed."""
     global _CTX_BATCH_WAIT_SKIP
     _CTX_BATCH_WAIT_SKIP = not _CTX_BATCH_WAIT_SKIP_KILLED
+
+
+# Sentinel of PyExecutor._pp_fork_state (TLLM_PP_STAGE_AGREE_FORK_COHERENT).
+_PP_FORK_UNSET = object()
 
 
 class _ADPForwardIntent(IntEnum):
@@ -481,6 +492,87 @@ def _recv_sleep_wakeup_ack(comm, source: int, timeout_s: float) -> dict:
     """Receive a sleep/wakeup ACK with a bounded nonblocking poll loop."""
     return _recv_sleep_wakeup_ack_until(comm, source,
                                         time.monotonic() + timeout_s)
+
+
+# Queue-gated decode cap on a disaggregated generation worker (opt-in, default off).
+# TLLM_GEN_BURST_GATE=1 with TLLM_GEN_BURST_BASE=B (< max_batch_size) runs the worker at B decode rows and raises the
+# cap to TLLM_GEN_BURST_MHI (default: max_batch_size) while the waiting queue (requests not yet admitted to a sequence
+# slot; replicated on every TP rank) holds >= TLLM_GEN_BURST_QTHR requests. The cap returns to B once the queue holds
+# <= TLLM_GEN_BURST_QOFF (default 0); rows above B then drain as they finish (no new request is started while more
+# than the cap are decoding, none is paused). The engine must be built for MHI rows (max_batch_size >= MHI, CUDA graph
+# batch_sizes up to MHI, max_num_tokens >= MHI x (1 + max_draft_len)). Length-blind: reads the waiting-queue length and
+# the count of decoding rows only (no prompt or output length). Unset TLLM_GEN_BURST_GATE: no change.
+GEN_BURST_GATE_ENV = "TLLM_GEN_BURST_GATE"
+
+
+class _GenBurstCap:
+    """State of the queue-gated decode cap (see the comment above). Decisions use rank-replicated state only."""
+
+    LOG_S = 60.0
+
+    def __init__(self, engine_cap: int, environ=None):
+        env = os.environ if environ is None else environ
+
+        def _int(name, default):
+            raw = env.get(name, "").strip()
+            return default if not raw else int(raw)
+
+        self.engine_cap = engine_cap
+        self.base = _int("TLLM_GEN_BURST_BASE", engine_cap)
+        self.m_hi = _int("TLLM_GEN_BURST_MHI", engine_cap)
+        self.q_thr = _int("TLLM_GEN_BURST_QTHR", 4)
+        self.q_off = _int("TLLM_GEN_BURST_QOFF", 0)
+        if not 1 <= self.base <= self.m_hi <= engine_cap:
+            raise ValueError(
+                f"{GEN_BURST_GATE_ENV}: need 1 <= BASE ({self.base}) <= MHI ({self.m_hi}) <= "
+                f"max_batch_size ({engine_cap})")
+        if self.q_thr < 1 or self.q_off < 0 or self.q_off >= self.q_thr:
+            raise ValueError(
+                f"{GEN_BURST_GATE_ENV}: need QTHR >= 1 and 0 <= QOFF < QTHR, got "
+                f"{self.q_thr} / {self.q_off}")
+        self.high = False
+        self.cap = self.base
+        # Counters (logged every LOG_S s): iterations seen / in high mode, transitions, max queue, max rows.
+        self.iters = 0
+        self.high_iters = 0
+        self.raises = 0
+        self.max_queue = 0
+        self.max_rows = 0
+        self._last_log = time.monotonic()
+
+    def describe(self) -> str:
+        return (
+            f"base {self.base}, m_hi {self.m_hi} (engine {self.engine_cap}), q_thr {self.q_thr}, "
+            f"q_off {self.q_off}")
+
+    def update(self, queue_len: int, decoding_rows: int) -> int:
+        """One iteration: returns the decode-row cap (admission and forward) for this iteration."""
+        self.iters += 1
+        self.max_queue = max(self.max_queue, queue_len)
+        self.max_rows = max(self.max_rows, decoding_rows)
+        if not self.high and queue_len >= self.q_thr:
+            self.high = True
+            self.raises += 1
+        elif self.high and queue_len <= self.q_off:
+            self.high = False
+        if self.high:
+            self.high_iters += 1
+            self.cap = self.m_hi
+        else:
+            # Rows above the base drain as they finish; none is paused. The cap only falls while low (a first-token
+            # request that the scheduler orders ahead of a decoding row cannot ratchet it back up).
+            self.cap = max(self.base, min(self.cap, decoding_rows))
+        return self.cap
+
+    def maybe_log(self, rank: int) -> None:
+        now = time.monotonic()
+        if rank != 0 or now - self._last_log < self.LOG_S:
+            return
+        self._last_log = now
+        logger.info(
+            f"[gen-burst-cap] {self.describe()}: iters {self.iters}, high {self.high_iters}, raises "
+            f"{self.raises}, max queue {self.max_queue}, max decoding rows {self.max_rows}, now high "
+            f"{self.high} cap {self.cap}")
 
 
 def _adp_route_cap(executor,
@@ -980,6 +1072,16 @@ class PyExecutor:
     _pp_stage_agree: Optional[PPStageAgreement] = None
     _pp_stage_agree_held: frozenset = frozenset()
     _pp_stage_agree_exhausted_logged = False
+    # Onboard-ahead of held first-chunk prefixes (TLLM_KV_ONBOARD_AHEAD, kv_cache/onboard_ahead.py):
+    # built on the first step; False once the knob read found it off.
+    _kv_onboard_ahead = None
+    # TLLM_PP_STAGE_AGREE_EARLY_ACCEPT (pp_stage_agree.py): first rank only.
+    _pp_agree_early = None
+    # Optimistic admission (pp_stage_agree.py): every rank; off in this build.
+    _pp_opt = None
+    _pp_opt_fuzz = 0
+    _pp_opt_fuzz_count = 0
+    _pp_opt_fuzz_file = None
     # TRTLLM_DISAGG_GEN_STATUS_SKIP_IDLE and the session-lease load gate (TRTLLM_KV_SESSION_LEASE): __init__ sets
     # them; declared on the class so instances built without __init__ take the knob-off path.
     _gen_poll_skip_idle = False
@@ -1032,6 +1134,9 @@ class PyExecutor:
     # host state (TLLM_PP_COMPACT_SPEC_RELAY=1, pp_spec_relay.py). Declared on
     # the class so instances built without __init__ read it too.
     _pp_compact_spec_relay = False
+    # rank 0's idle waker under the prefix pull (kv_cache/idle_waker.py), or None.
+    # Declared on the class so instances built without __init__ read it too.
+    _idle_waker = None
     # Whether this follower applies the released reservations of a schedule
     # message before adopting its batch (TLLM_PP_FOLLOWER_EARLY_RELEASE=1,
     # _pp_stage_agree_early_release), what it applied in the current
@@ -1072,10 +1177,19 @@ class PyExecutor:
     # the class so instances built without __init__ read them too; there the
     # post-launch pass is off and every scheduling pass admits as before.
     _gen_admit_post_launch = False
+    _gen_admit_post_launch_armed = False
     _post_launch_fetched = False
     _defer_gen_init_this_pass = False
     _gen_admit_chunk_tokens = 0
     _gen_free_chunk_tokens = 0
+    # TLLM_PP_EARLY_KV_SEND=1:
+    # a follower PP stage publishes each context-only request's KV as soon as
+    # its own forward of the last chunk finished, instead of when it handles
+    # the micro-batch (lag - 1 iterations after launch, k stage periods after
+    # the first rank on stage k). Set by ``_init_pp_early_kv_send``.
+    _pp_early_kv = False
+    _pp_early_kv_pending: Optional[List[Any]] = None
+    _pp_early_kv_stats: Optional[Dict[str, float]] = None
 
     def __init__(
             self,
@@ -1574,6 +1688,20 @@ class PyExecutor:
             self._adp_seat_extra = 0
         self._adp_rank_request_cap = (self.max_num_active_requests +
                                       self._adp_seat_extra)
+        # Queue-gated decode cap (opt-in; see _GenBurstCap). Disaggregated generation workers without attention DP only.
+        self._gen_burst_cap: Optional[_GenBurstCap] = None
+        if os.environ.get(GEN_BURST_GATE_ENV, "0").strip() == "1":
+            if (kv_cache_transceiver is None or self.enable_attention_dp
+                    or not hasattr(self.scheduler, "max_num_requests")):
+                raise ValueError(
+                    f"{GEN_BURST_GATE_ENV}=1 needs a disaggregated generation worker without attention DP "
+                    f"and a scheduler with max_num_requests (got {type(self.scheduler).__name__})"
+                )
+            self._gen_burst_cap = _GenBurstCap(self.max_num_active_requests)
+            self.scheduler.max_num_requests = self._gen_burst_cap.cap
+            logger.info(
+                f"[gen-burst-cap] on: {self._gen_burst_cap.describe()}, prefetch seats "
+                f"{self.disagg_gen_prefetch_requests}")
         self.active_requests: List[LlmRequest] = []
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
@@ -1721,6 +1849,21 @@ class PyExecutor:
                 warn=logger.warning)
             pp_async_depth = (1 if self._pp_host_lookahead is None else
                               self._pp_host_lookahead.depth)
+        # Opt-in (TLLM_PP_FOLLOWER_ASYNC_DEPTH): the non-first stages get
+        # their own host run-ahead, so they adopt schedules (and answer reuse
+        # proposals) closer to the first rank. Unset: as above.
+        from .pp_async_depth import resolve_follower_async_depth
+        follower_depth = (resolve_follower_async_depth(
+            self.dist.pp_size, self.pp_async_broadcast_sample_state, pp_lag)
+                          if self.dist.pp_rank != 0 else None)
+        if follower_depth is not None:
+            if self.dist.is_last_pp_rank:
+                self._pp_last_rank_async_depth = follower_depth
+                self._pp_host_lookahead = None
+            else:
+                self._pp_host_lookahead = (PPHostLookahead(follower_depth)
+                                           if follower_depth > 1 else None)
+            pp_async_depth = follower_depth
         if pp_async_depth > 1:
             logger.info(f"PP stage {self.dist.pp_rank}: host runs up to "
                         f"{pp_async_depth} micro-batches ahead of its device "
@@ -1735,6 +1878,14 @@ class PyExecutor:
         # Opt-in cross-stage agreement on reused prefixes (pp_stage_agree.py).
         self._pp_stage_agree = self._create_pp_stage_agreement(
             kv_connector_manager)
+        # Opt-in (TLLM_PP_STAGE_AGREE_EARLY_ACCEPT, pp_stage_agree.py):
+        # the first rank reads the followers' reuse answers as soon as they
+        # arrive instead of ``lag`` iterations later. None keeps the stock read.
+        self._pp_agree_early = self._create_pp_agree_early()
+        # Optimistic admission (pp_stage_agree.py; off in this build): the
+        # first rank admits a first chunk without an agreement round; a stage
+        # that cannot claim its prefix poisons it and every rank restarts it.
+        self._pp_opt = self._create_pp_optimistic()
         # Opt-in admission back-pressure (pp_admission.py): the first rank
         # admits a new prompt only while every stage has KV room for it.
         self._pp_admission = self._create_pp_admission()
@@ -1972,6 +2123,29 @@ class PyExecutor:
         )
         if _CTX_BATCH_WAIT_SKIP:
             self.executor_request_queue.skip_batch_wait_when = self._holds_context_work
+        # rank 0's idle wait while the prefix pull is on (kv_cache/idle_waker.py): one wake
+        # token at a time, a pending inbox means "do not block", and the wait is bounded by a
+        # heartbeat of HEARTBEAT_DEFAULT_S (1 s).
+        self._idle_waker = None
+        if self.dist.rank == 0:
+            from .kv_cache import prefix_pull as _prefix_pull
+            if _prefix_pull.prefix_pull_enabled():
+                from .kv_cache import idle_waker as _idle_waker
+                _q = self.executor_request_queue
+                self._idle_waker = _idle_waker.IdleWaker(
+                    request_queue=_q.request_queue,
+                    enqueue_lock=_q.enqueue_lock,
+                    make_token=lambda: RequestQueueItem(
+                        PREFIX_LOAD_COMPLETION_REQUEST_ID,
+                        finished_prefix_load_ids=[],
+                        control_id=_idle_waker.WAKE_TOKEN_TAG),
+                    is_active=lambda: _q.active,
+                    pending_input=_prefix_pull.pending_input,
+                    heartbeat_s=_idle_waker.HEARTBEAT_DEFAULT_S)
+                # A PULL (owner) or reply (reader) wakes an executor that waits for requests.
+                _prefix_pull.install_waker(self._prefix_pull_wake)
+                logger.info(f"R1 idle: wake token + idle heartbeat "
+                            f"{self._idle_waker.heartbeat_s:g} s on rank 0")
         # When overlap scheduler is enabled then when starting to handle a new prompt,
         # _sample_async is called twice before the first call to update_requests:
         # - 1st time as a context request that operates on the 1st generated token
@@ -2105,6 +2279,7 @@ class PyExecutor:
         # Initialize disagg PP termination handler if needed
         self._init_disagg_pp_termination()
         self._init_kv_round_trip()
+        self._init_pp_early_kv_send()
 
         if self.dist.pp_size > 1:
             self.event_loop = self._executor_loop_pp
@@ -2128,8 +2303,15 @@ class PyExecutor:
         # receive start) after the step's forward is queued instead of before
         # it. That host work then overlaps the queued forward and the previous
         # one instead of delaying the launch. Applies only where
-        # _gen_admit_post_launch_supported() holds.
-        self._gen_admit_post_launch = self._gen_admit_post_launch_supported()
+        # _gen_admit_post_launch_supported() holds, and only on a generation
+        # server: on a context-only server there is no generation-init work to
+        # overlap, and moving the fetch after the launch only makes a request
+        # that arrives during a step wait one more step (TTFT). The executor
+        # does not know its disagg role up front (trtllm-serve's --server_role
+        # stays in the HTTP server), so by default the pass is armed here and
+        # turned on by the first generation-only request this executor fetches
+        # (_enable_gen_admit_post_launch_on).
+        post_launch_possible = self._init_gen_admit_post_launch()
         # Set by the post-launch pass: the next scheduling pass uses its fetch
         # and leaves generation-init admission to it.
         self._post_launch_fetched = False
@@ -2141,7 +2323,7 @@ class PyExecutor:
         # several steps instead of delaying the next launch. Requests stay in
         # arrival order: a request still growing blocks the later ones.
         self._gen_admit_chunk_tokens = (self._gen_admit_chunk_tokens_from_env()
-                                        if self._gen_admit_post_launch else 0)
+                                        if post_launch_possible else 0)
         # TRTLLM_DISAGG_GEN_FREE_CHUNK_TOKENS=N (default 0 = off; needs
         # TRTLLM_KV_DEFER_CLOSE=1): the post-launch flush of deferred closes
         # releases at most N tokens of capacity per step, so the release of a
@@ -4378,6 +4560,8 @@ class PyExecutor:
                 self.disagg.admit(fitting_disagg_gen_init_requests))
             reuse_proposals = (agreement.take_proposals()
                                if agreement is not None else None)
+            opt_message = (self._pp_opt.take_message()
+                           if self._pp_opt is not None else None)
             if self._pp_admission is not None:
                 self._pp_admission_record(scheduled_batch, reuse_proposals)
             serializable_schedule = SerializableSchedulerOutput.from_scheduler_result(
@@ -4392,6 +4576,21 @@ class PyExecutor:
                 subagent_idle_drops=self._take_subagent_idle_pending(),
                 longchain_ops=self._take_longchain_pending_ops(),
                 attach_pp_fields=self._pp_schedule_fields_on(agreement))
+            fork_state = (self._pp_fork_state()
+                          if agreement is not None else None)
+            if fork_state is not None:
+                # TLLM_PP_STAGE_AGREE_FORK_COHERENT: the first rank's fork
+                # points ride with its proposals (instance attribute; the
+                # message is unchanged without the knob).
+                fork_points = fork_state.outgoing(reuse_proposals,
+                                                  agreement.holds)
+                if fork_points:
+                    setattr(serializable_schedule, PP_FORK_MESSAGE_ATTR,
+                            fork_points)
+            if opt_message:
+                # Optimistic admission: this pass's optimistic first
+                # chunks and the verdicts resolved since the last message.
+                setattr(serializable_schedule, PP_OPT_MESSAGE_ATTR, opt_message)
 
         # Broadcast within first tp+cp group before send/recv chain to other tp+cp groups
         if self.dist.is_first_pp_rank:
@@ -4423,8 +4622,24 @@ class PyExecutor:
         if scheduled_batch is None:
             scheduled_batch, fitting_disagg_gen_init_requests, num_fitting_reqs = serializable_schedule.to_scheduler_result(
                 self.active_requests)
+            fork_state = self._pp_fork_state()
+            if fork_state is not None:
+                fork_state.incoming(
+                    getattr(serializable_schedule, PP_FORK_MESSAGE_ATTR, None))
             wait_for_disagg_gen_transfer_progress = (
                 serializable_schedule.wait_for_disagg_gen_transfer_progress)
+            opt_message = getattr(serializable_schedule, PP_OPT_MESSAGE_ATTR,
+                                  None)
+            if self._pp_opt is not None:
+                self._pp_opt.on_message(opt_message, self.iter_counter)
+            elif opt_message:
+                raise RuntimeError(
+                    f"PP rank {self.dist.pp_rank}: the first rank admitted first "
+                    f"chunks optimistically, but optimistic admission "
+                    "is not on for this rank.")
+        if self._pp_opt is not None:
+            scheduled_batch.pp_opt_chunks = frozenset((opt_message
+                                                       or {}).get("chunks", ()))
         return (scheduled_batch, fitting_disagg_gen_init_requests,
                 num_fitting_reqs, wait_for_disagg_gen_transfer_progress)
 
@@ -4558,6 +4773,226 @@ class PyExecutor:
                 termination_handler=self._disagg_pp_termination_handler,
                 environ=self._pp_environ)
 
+    # ------------------------------------------------------------------
+    # TLLM_PP_EARLY_KV_SEND
+    #
+    # Why. Under the PP loop a stage sends a context-only request's KV in
+    # ``_handle_executed_batch``, i.e. at its loop iteration ``lag - 1``
+    # after the launch. Each follower host runs one stage period behind the
+    # one before it (it synchronizes its own device), so stage k sends k
+    # stage periods after the first rank emitted the response, and the
+    # generation server's receive waits (pp_size - 1) stage periods for the
+    # last stage: a size-independent ~0.3 s floor at 8k-token micro-batches.
+    #
+    # What. On a follower stage (pp_rank >= 1), once this stage's forward of
+    # the micro-batch holding a request's last context chunk has finished on
+    # the device (its sampler event), the request's context frontier is
+    # committed (``_update_v2_context_resources`` for that request alone) and
+    # its KV published to the transceiver (``respond_and_send_async``). The
+    # request state the send sets is restored at once, and the rest of the
+    # stock send (index-slot release, ``start_transfer``, the state, the
+    # timeout clock) runs where it always ran, after ``_update_requests``.
+    # The bytes are the same pages the stock send would read: the frontier
+    # is committed (so a later rebase cannot move them) and the forward that
+    # wrote them has completed. The first rank keeps the stock send: it
+    # emits the response, so the generation peer cannot connect earlier, and
+    # its own send gates the lagged settlement after every stage's handle.
+    # ------------------------------------------------------------------
+    def _init_pp_early_kv_send(self) -> None:
+        raw = os.environ.get("TLLM_PP_EARLY_KV_SEND", "").strip()
+        if raw in ("", "0"):
+            return
+        if raw != "1":
+            raise ValueError(f"TLLM_PP_EARLY_KV_SEND={raw!r}: expected 0 or 1")
+        if self.dist.pp_size <= 1:
+            return
+        transceiver = self.kv_cache_transceiver
+        missing = []
+        if not transceiver:
+            missing.append("a KV cache transceiver (disaggregated server)")
+        else:
+            for name in ("respond_and_send_async", "cancel_request",
+                         "has_retired_send_session", "has_inflight_transfer",
+                         "_need_aux_transfer"):
+                if not callable(getattr(transceiver, name, None)):
+                    missing.append(
+                        "the Python KV cache transceiver (transceiver_runtime: "
+                        "PYTHON)")
+                    break
+            if getattr(transceiver, "pipeline_transfer_enabled", False):
+                missing.append("no pipelined KV transfer")
+            if getattr(transceiver, "_fp4_mla_bridge_enabled", False) is True:
+                missing.append("no FP4 MLA ownership bridge")
+        if self._pp_disagg_lag is None:
+            missing.append(
+                "TLLM_PP_DISAGG_LAGGED_CONSENSUS=1 (sends settle without "
+                "PP-group collectives)")
+        if not self._is_kv_manager_v2:
+            missing.append("KV cache manager V2")
+        if getattr(self, "_kv_connector_moves_kv", False):
+            missing.append("no KV connector")
+        for name in ("_registry", "_transfers", "_kv_cache_manager",
+                     "_draft_kv_cache_manager"):
+            if not hasattr(self.disagg, name):
+                missing.append("the disagg transfer coordinator")
+                break
+        if missing:
+            raise ValueError("TLLM_PP_EARLY_KV_SEND=1 requires " +
+                             ", ".join(missing) + ".")
+        if self.dist.pp_rank == 0:
+            logger.info(
+                "TLLM_PP_EARLY_KV_SEND=1: PP stage 0 keeps its KV send at the "
+                "handled micro-batch (it emits the response); followers "
+                "publish theirs when their forward finished.")
+            return
+        self._pp_early_kv = True
+        self._pp_early_kv_pending = []
+        self._pp_early_kv_stats = {
+            "early": 0,
+            "stock": 0,
+            "retracted": 0,
+            "lead_s": 0.0,
+            "next_log": time.monotonic() + 60.0,
+        }
+        logger.info(
+            f"TLLM_PP_EARLY_KV_SEND=1: PP stage {self.dist.pp_rank} of "
+            f"{self.dist.pp_size} publishes each context-only request's KV "
+            "once its own forward of the last chunk finished.")
+
+    def _pp_early_kv_track(self, batch_state) -> None:
+        """Launch hook: remember a micro-batch that holds last context chunks."""
+        if batch_state.scheduled_requests.context_requests_last_chunk:
+            batch_state.pp_early_kv_state = "pending"
+            self._pp_early_kv_pending.append(batch_state)
+
+    def _pp_early_kv_poll(self) -> None:
+        """Publish the KV of every tracked micro-batch whose forward finished
+        on this stage, oldest first (one stream: completion is in order)."""
+        pending = self._pp_early_kv_pending
+        while pending:
+            batch_state = pending[0]
+            if getattr(batch_state, "pp_early_kv_state", None) != "pending":
+                pending.pop(0)
+                continue
+            event = getattr(batch_state.sample_state, "sampler_event", None)
+            cuda_event = getattr(event, "cuda_event", None)
+            if cuda_event is None or not cuda_event.query():
+                break
+            pending.pop(0)
+            batch_state.pp_early_kv_state = "done"
+            self._pp_early_kv_publish(batch_state)
+        self._pp_early_kv_log()
+
+    def _pp_early_kv_publish(self, batch_state) -> None:
+        transceiver = self.kv_cache_transceiver
+        cancel_pending = set(self.disagg._registry.canceled_request_ids())
+        eligible = []
+        for req in batch_state.scheduled_requests.context_requests_last_chunk:
+            if (not req.is_context_only_request or req.is_child
+                    or getattr(req, "is_dummy_request", False)
+                    or req.is_finished_due_to_cancellation
+                    or getattr(req, "py_pp_early_kv", None) is not None
+                    or is_poisoned(req) or not req.is_context_finished
+                    or req.py_beam_width != 1
+                    or req.py_request_id in cancel_pending
+                    or transceiver._need_aux_transfer(req)
+                    or transceiver.has_retired_send_session(req)
+                    or transceiver.has_inflight_transfer(req)):
+                continue
+            kv_cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
+            if kv_cache is None or not kv_cache.is_active:
+                continue
+            eligible.append(req)
+        if not eligible:
+            return
+        # Commit the frontier first, exactly as the handle-time update would:
+        # a commit can rebase the request onto pages already in the tree, and
+        # the send must read the pages it ends up with.
+        sub_batch = ScheduledRequests()
+        sub_batch.context_requests_last_chunk = list(eligible)
+        self._update_v2_context_resources(sub_batch,
+                                          batch_state.context_chunk_ends)
+        now = time.perf_counter()
+        for req in eligible:
+            before = req.state
+            transceiver.respond_and_send_async(req)
+            # The stock send sets this state after _update_requests; keep the
+            # sampler's view of the request unchanged until then.
+            req.py_pp_early_kv = req.state
+            req.py_pp_early_kv_t = now
+            req.state = before
+            self._pp_early_kv_stats["early"] += 1
+
+    def _pp_early_kv_take(self, executed_batch) -> List[LlmRequest]:
+        """Handle hook: stop tracking the batch; its early-published requests."""
+        if getattr(executed_batch, "pp_early_kv_state", None) == "pending":
+            executed_batch.pp_early_kv_state = "handled"
+        return [
+            req for req in
+            executed_batch.scheduled_requests.context_requests_last_chunk
+            if getattr(req, "py_pp_early_kv", None) is not None
+        ]
+
+    @staticmethod
+    def _pp_early_kv_without(scheduled_requests, early) -> ScheduledRequests:
+        """The batch's context requests minus the early-published ones (whose
+        frontier is already committed), for the handle-time update."""
+        skip = set(id(req) for req in early)
+        view = ScheduledRequests()
+        view.context_requests_chunking = list(
+            scheduled_requests.context_requests_chunking)
+        view.context_requests_last_chunk = [
+            req for req in scheduled_requests.context_requests_last_chunk
+            if id(req) not in skip
+        ]
+        return view
+
+    def _pp_early_kv_complete(self, early: List[LlmRequest]) -> None:
+        """The rest of the stock ``send_completed_context`` for the requests
+        published early, at the point it always ran (after the sampler
+        update). A request the stock rule would not have sent (cancelled, or
+        finished at its first token by an end id) is retracted: the first
+        rank decides alike and does not send it, so no peer can connect."""
+        coordinator = self.disagg
+        transceiver = self.kv_cache_transceiver
+        cancel_pending = set(coordinator._registry.canceled_request_ids())
+        now = time.perf_counter()
+        stats = self._pp_early_kv_stats
+        for req in early:
+            sent_state = req.py_pp_early_kv
+            stats["lead_s"] += now - getattr(req, "py_pp_early_kv_t", now)
+            if (req.is_finished_due_to_cancellation
+                    or req.py_request_id in cancel_pending
+                    or transceiver.has_retired_send_session(req)
+                    or not (req.is_context_finished
+                            or req.is_finished_due_to_length)):
+                transceiver.cancel_request(req)
+                stats["retracted"] += 1
+                continue
+            for manager in (coordinator._kv_cache_manager,
+                            coordinator._draft_kv_cache_manager):
+                if hasattr(manager, "release_index_slot"):
+                    manager.release_index_slot(req.py_request_id)
+            coordinator._transfers.start_transfer(req)
+            req.state = sent_state
+            if transceiver.kv_transfer_timeout_ms is not None:
+                req.py_kv_transfer_start_time = time.monotonic()
+
+    def _pp_early_kv_log(self, final: bool = False) -> None:
+        stats = self._pp_early_kv_stats
+        if stats is None:
+            return
+        now = time.monotonic()
+        if not final and now < stats["next_log"]:
+            return
+        stats["next_log"] = now + 60.0
+        early = int(stats["early"])
+        logger.info(
+            f"[pp-early-kv] stage {self.dist.pp_rank}{' final' if final else ''}: "
+            f"early {early} stock {int(stats['stock'])} retracted "
+            f"{int(stats['retracted'])} mean lead "
+            f"{1000.0 * stats['lead_s'] / max(1, early):.1f} ms")
+
     def _create_pp_stage_agreement(
         self,
         kv_connector_manager: Optional[KvCacheConnectorManager] = None
@@ -4622,11 +5057,13 @@ class PyExecutor:
             max_wait = requested_spf_max_wait_iterations(self._pp_environ)
             aged_slots = requested_spf_aged_slots(max_reserved,
                                                   self._pp_environ)
+            age_lead = requested_age_lead_iterations(self._pp_environ)
             if self.enable_kv_cache_reuse and self.dist.rank == 0:
                 spf_kwargs = dict(
                     uncached_estimate=self._pp_stage_agree_uncached_estimate,
                     max_wait_iterations=max_wait,
-                    aged_slots=aged_slots)
+                    aged_slots=aged_slots,
+                    age_lead_iterations=age_lead)
         agreement = PPStageAgreement(self.dist.pp_rank,
                                      self.dist.pp_size,
                                      lag,
@@ -4636,7 +5073,11 @@ class PyExecutor:
         spf = ""
         if agreement.spf_order:
             spf = (f", spf_order=on (max wait {agreement.max_wait_iterations} "
-                   f"iterations, {agreement.aged_slots} aged slot(s))")
+                   f"iterations, {agreement.aged_slots} aged slot(s)")
+            if agreement.age_lead_iterations > 0:
+                spf += (f", age lead {agreement.age_lead_iterations} "
+                        "iterations")
+            spf += ")"
         logger.info(
             f"{PP_STAGE_AGREE_ENV}=1: pipeline stages agree on reused prefixes "
             f"(stage {self.dist.pp_rank} of {self.dist.pp_size}, reports "
@@ -4743,6 +5184,15 @@ class PyExecutor:
             candidates.append(
                 Candidate(req.py_request_id, depth,
                           req.prompt_len + get_draft_token_length(req)))
+        if getattr(agreement, "age_lead_iterations", 0) > 0 and candidates:
+            # Age lead: first chunks past the lead bound go first, in
+            # their listed order (stable; the active list is in arrival order,
+            # so this normally moves nothing). Fit test and head-of-line stop
+            # are unchanged.
+            candidates, moved = age_lead_first(
+                candidates, lambda c: agreement.is_lead_aged(c.request_id))
+            if moved and agreement.diag is not None:
+                agreement.diag.age_lead_ledger(moved)
         held, line = self._pp_admission.hold(agreement.iteration, candidates,
                                              live, waiting_first)
         if line is not None:
@@ -4810,6 +5260,8 @@ class PyExecutor:
                          **requested_pp_ctx_diag_settings(self._pp_environ))
         if self._pp_stage_agree is not None:
             self._pp_stage_agree.diag = diag
+            if getattr(self._pp_stage_agree, "age_lead_iterations", 0) > 0:
+                diag.enable_age_lead()
         for holder in (self.scheduler, self.kv_cache_manager,
                        getattr(self, "draft_kv_cache_manager", None)):
             if holder is not None and hasattr(type(holder), "ctx_diag"):
@@ -4879,6 +5331,33 @@ class PyExecutor:
             depth = None if draft_depth is None else min(depth, draft_depth)
         return depth
 
+    def _kv_onboard_ahead_step(self) -> None:
+        """TLLM_KV_ONBOARD_AHEAD (opt-in): onboard held first-chunk prefixes ahead of admission.
+
+        See ``kv_cache/onboard_ahead.py``. Placement and timing only; reads which
+        waiting first chunks hold a suspended cache, decides nothing else.
+        """
+        state = self._kv_onboard_ahead
+        if state is None:
+            if not self._is_kv_manager_v2:
+                self._kv_onboard_ahead = False
+                return
+            from .kv_cache.onboard_ahead import OnboardAhead
+            state = OnboardAhead.from_env(
+                f"rank {self.dist.rank} pp_rank {self.dist.pp_rank}")
+            self._kv_onboard_ahead = False if state is None else state
+            if state is None:
+                return
+        managers = [self.kv_cache_manager]
+        draft = getattr(self, "draft_kv_cache_manager", None)
+        if draft is not None and draft is not self.kv_cache_manager and isinstance(
+                draft, KVCacheManagerV2):
+            managers.append(draft)
+        state.step(
+            managers,
+            (req
+             for req in self.active_requests if is_waiting_first_chunk(req)))
+
     def _pp_stage_agree_exchange(self) -> None:
         """First rank: one iteration of the cross-stage reuse agreement, before scheduling.
 
@@ -4894,14 +5373,24 @@ class PyExecutor:
         if self.dist.rank != 0:
             return
         admission = self._pp_admission
+        early = self._pp_agree_early
+        if early is not None:
+            # Early accept: accept the reuse answers of every report that has
+            # arrived; each is still consumed at its due iteration below.
+            early.poll(agreement.iteration, agreement.accept)
         if agreement.reuse_enabled or admission is not None:
             due = agreement.reports_due()
             if due is not None:
                 for stage in agreement.follower_stages:
-                    report = self.dist.recv_object(stage,
-                                                   PPCommTag.STAGE_REUSE_REPORT)
-                    if agreement.reuse_enabled:
-                        agreement.accept(stage, report, due)
+                    if early is not None:
+                        report, accepted = early.take_due(stage, due)
+                        if agreement.reuse_enabled and not accepted:
+                            agreement.accept(stage, report, due)
+                    else:
+                        report = self.dist.recv_object(
+                            stage, PPCommTag.STAGE_REUSE_REPORT)
+                        if agreement.reuse_enabled:
+                            agreement.accept(stage, report, due)
                     if admission is not None:
                         if report["iteration"] != due:
                             raise RuntimeError(
@@ -4915,13 +5404,19 @@ class PyExecutor:
             if self._round_trip_held:
                 self._pp_stage_agree_drop_round_trip_held()
             kv_cache_map = self.kv_cache_manager.kv_cache_map
+            waiting_first = [
+                req for req in self.active_requests
+                if is_waiting_first_chunk(req)
+                and req.py_request_id not in self._round_trip_held
+            ]
+            if early is not None:
+                early.note_waiting(agreement.iteration,
+                                   (req.py_request_id for req in waiting_first))
+            if self._pp_opt is not None:
+                self._pp_opt.control()
             self._pp_stage_agree_held = frozenset(
                 agreement.step(
-                    [
-                        req for req in self.active_requests
-                        if is_waiting_first_chunk(req)
-                        and req.py_request_id not in self._round_trip_held
-                    ],
+                    waiting_first,
                     self._pp_stage_agree_reserve,
                     lambda req: req.py_request_id in kv_cache_map,
                 ))
@@ -4940,7 +5435,54 @@ class PyExecutor:
             self.scheduler.stage_held_context_candidates = held_candidates
         if admission is not None:
             self._pp_admission_hold()
+        if early is not None:
+            early.maybe_log(logger.info)
+        if self._pp_opt is not None:
+            self._pp_opt.maybe_log(logger.info)
         agreement.advance()
+
+    def _create_pp_optimistic(self) -> Optional[PPOptimisticAdmission]:
+        """Every rank, optimistic admission (pp_stage_agree.py): the optimistic
+        first-chunk admission, or None. Not enabled in this build: None.
+        """
+        return None
+
+    def _create_pp_agree_early(self):
+        """First rank, ``TLLM_PP_STAGE_AGREE_EARLY_ACCEPT`` (pp_stage_agree.py): the
+        early reader of the followers' reports, or None (stock lagged read)."""
+        from .pp_stage_agree import (PP_STAGE_AGREE_EARLY_ACCEPT_ENV,
+                                     EarlyReports, early_accept_setting)
+        requested, path = early_accept_setting(self._pp_environ)
+        if not requested:
+            return None
+        agreement = self._pp_stage_agree
+        if (agreement is None or self.dist.rank != 0
+                or not agreement.reuse_enabled):
+            if agreement is None:
+                logger.warning(f"{PP_STAGE_AGREE_EARLY_ACCEPT_ENV} is ignored: "
+                               "it needs TLLM_PP_STAGE_AGREE=1.")
+            return None
+        if self.dist.tp_size * self.dist.cp_size != 1:
+            # The reports come from world ranks 1..pp_size-1 (as the stock
+            # receive assumes); keep the stock path elsewhere.
+            logger.warning(f"{PP_STAGE_AGREE_EARLY_ACCEPT_ENV} is ignored: "
+                           "it needs tp_size = cp_size = 1.")
+            return None
+        from tensorrt_llm._utils import mpi_comm
+        comm = mpi_comm()
+        tag = int(PPCommTag.STAGE_REUSE_REPORT)
+        early = EarlyReports(agreement.follower_stages,
+                             lambda stage: comm.iprobe(source=stage, tag=tag),
+                             lambda stage: self.dist.recv_object(
+                                 stage, PPCommTag.STAGE_REUSE_REPORT),
+                             control_path=path)
+        logger.info(
+            f"{PP_STAGE_AGREE_EARLY_ACCEPT_ENV}: the first rank accepts the "
+            "followers' reuse answers as soon as they arrive (stock lag "
+            f"{agreement.lag} iterations; "
+            f"{'always on' if path is None else 'on while ' + path + ' exists'})."
+        )
+        return early
 
     def _pp_stage_agree_drop_round_trip_held(self) -> None:
         """First rank: end the agreement of the requests the KV round trip holds that it covers.
@@ -5237,6 +5779,182 @@ class PyExecutor:
             "pool group now "
             f"{utilization() if utilization is not None else 'unknown'}.")
 
+    # ------------------------------------------------------------------
+    # Optimistic admission (pp_stage_agree.py)
+    # ------------------------------------------------------------------
+    def _pp_opt_adopt_first(self, req, position: int, chunk_size: int) -> bool:
+        """Follower: adopt a first chunk the first rank admitted optimistically.
+
+        Claims the prefix capped at the first rank's position; a shorter claim
+        runs the chunk over unclaimed pages and poisons the request, which this
+        iteration's report lists. ``_pp_opt_fuzz`` = N
+        (test only): the last stage forces a short claim on every Nth such
+        chunk with a reused prefix.
+        """
+        force = False
+        if (self._pp_opt_fuzz and self.dist.is_last_pp_rank and position > 0
+                and (self._pp_opt_fuzz_file is None
+                     or os.path.exists(self._pp_opt_fuzz_file))):
+            self._pp_opt_fuzz_count += 1
+            force = self._pp_opt_fuzz_count % self._pp_opt_fuzz == 0
+        set_poisoned(req, False)
+        if force:
+            adopted = self.scheduler.adopt_first_context_chunk(req,
+                                                               position,
+                                                               chunk_size,
+                                                               optimistic=True,
+                                                               force_short=True)
+        else:
+            adopted = self.scheduler.adopt_first_context_chunk(req,
+                                                               position,
+                                                               chunk_size,
+                                                               optimistic=True)
+        if adopted and is_poisoned(req):
+            opt = self._pp_opt
+            opt.num_poisoned_here += 1
+            self._pp_stage_agree.add_poisoned(req.py_request_id)
+            if opt.num_poisoned_here <= MAX_LOGGED_DISAGREEMENTS:
+                logger.info(
+                    f"PP stage agreement (optimistic): stage {self.dist.pp_rank} "
+                    f"claimed less than position {position} for request "
+                    f"{req.py_request_id}{' (fuzz)' if force else ''}; it runs "
+                    "poisoned and restarts at its handle.")
+        return adopted
+
+    def _pp_opt_chain(self, scheduled_batch) -> None:
+        """Follower, with TLLM_PP_EARLY_KV_SEND=1: pass this iteration's poisoned
+        requests down the pipeline, right after the adoption.
+
+        A stage after a poisoned one computes the request's KV from wrong
+        hidden states without knowing it; it must not publish or commit that
+        KV before the verdict. Each follower receives the set from the previous
+        follower (stage 1 starts it), adds its own and sends it on, once per
+        iteration that admitted a first chunk optimistically (every rank knows
+        which from the schedule message). The previous follower sends right
+        after its own adoption of the same iteration, which precedes this
+        stage's forward of it, so the receive does not wait in steady state.
+        """
+        opt = self._pp_opt
+        chunks = scheduled_batch.pp_opt_chunks
+        mine = {
+            req.py_request_id
+            for req in scheduled_batch.context_requests
+            if req.py_request_id in chunks and is_poisoned(req)
+        }
+        upstream = set()
+        if self.dist.pp_rank >= 2:
+            start = time.perf_counter()
+            upstream = set(
+                self.dist.recv_object(self.dist.prev_pp_rank,
+                                      PPCommTag.STAGE_OPT_POISON))
+            opt.chain_wait_s += time.perf_counter() - start
+        if not self.dist.is_last_pp_rank:
+            sends = self._pp_opt_chain_sends
+            while len(sends) >= self.num_micro_batches:
+                sends.popleft().wait()
+            sends.append(
+                self.dist.isend_object(sorted(mine | upstream),
+                                       self.dist.next_pp_rank,
+                                       PPCommTag.STAGE_OPT_POISON))
+            opt.num_chain_msgs += 1
+        if upstream:
+            for req in scheduled_batch.context_requests:
+                if req.py_request_id in upstream:
+                    set_poisoned(req, True)
+
+    def _pp_opt_settle(self, executed_batch) -> List[LlmRequest]:
+        """Every rank, at the handle of a micro-batch: take its aborted optimistic
+        first chunks out of the batch before anything reads them.
+
+        The verdict of every optimistic first chunk is known here: the first
+        rank took every report of the micro-batch's iteration at the top of
+        this iteration, and its schedule message carried the verdict to every
+        follower before this handle. An aborted request is set
+        GENERATION_COMPLETE for the sampler update (it is skipped: no token,
+        response or KV hand-off) and leaves the batch's context lists, so its
+        chunk is neither committed for reuse nor sent; ``_pp_opt_restart``
+        restarts it right after the update.
+        """
+        opt = self._pp_opt
+        scheduled = executed_batch.scheduled_requests
+        doomed = []
+        for req in scheduled.context_requests:
+            request_id = req.py_request_id
+            if request_id in opt.unverified:
+                raise RuntimeError(
+                    f"PP rank {self.dist.pp_rank}: handling the optimistic first "
+                    f"chunk of request {request_id} before its verdict "
+                    "(optimistic admission needs the synchronous "
+                    "relay's report lag).")
+            if opt.take_abort(request_id):
+                doomed.append(req)
+            elif is_poisoned(req):
+                raise RuntimeError(
+                    f"PP rank {self.dist.pp_rank}: request {request_id} ran "
+                    "poisoned here but its verdict did not abort it.")
+        if not doomed:
+            return doomed
+        ids = {req.py_request_id for req in doomed}
+        for req in doomed:
+            req.state = LlmRequestState.GENERATION_COMPLETE
+        views = [scheduled]
+        sample_view = getattr(executed_batch.sample_state, "scheduled_requests",
+                              None)
+        if sample_view is not None and sample_view is not scheduled:
+            views.append(sample_view)
+        for view in views:
+            for key in ("context_requests_chunking",
+                        "context_requests_last_chunk"):
+                setattr(view, key, [
+                    req for req in getattr(view, key)
+                    if req.py_request_id not in ids
+                ])
+        return doomed
+
+    def _pp_opt_restart(self, doomed: List[LlmRequest]) -> None:
+        """Every rank: restart the aborted optimistic first chunks from their prompt.
+
+        Their pages go back uncommitted, an early KV send this stage published
+        is cancelled (the first rank never responds for the request, so no peer
+        connected), and each request is rewound to its first chunk. The first
+        rank agrees it again with the stock protocol. One cancelled meanwhile
+        is left to the cancellation path.
+        """
+        opt = self._pp_opt
+        registry = getattr(self.disagg, "_registry", None)
+        cancel_pending = (set(registry.canceled_request_ids())
+                          if registry is not None else set())
+        for req in doomed:
+            request_id = req.py_request_id
+            if getattr(req, "py_pp_early_kv", None) is not None:
+                self.kv_cache_transceiver.cancel_request(req)
+                req.py_pp_early_kv = None
+            set_poisoned(req, False)
+            alive = any(active is req for active in self.active_requests)
+            if (not alive or req.is_finished_due_to_cancellation
+                    or request_id in cancel_pending):
+                opt.num_aborted_cancelled += 1
+                if self.dist.rank == 0:
+                    opt.release_held(request_id)
+                continue
+            req.py_reset_cause = "pp_optimistic"
+            try:
+                self._free_request_resources(req)
+            finally:
+                req.py_reset_cause = None
+            req.reset_for_recompute(req.prompt_len)
+            rewind_context_after_cache_drop(
+                req, self.kv_cache_manager.tokens_per_block)
+            if self.dist.rank == 0:
+                opt.mark_pessimistic(request_id)
+            opt.num_aborted += 1
+            if opt.num_aborted <= MAX_LOGGED_DISAGREEMENTS:
+                logger.info(
+                    f"PP stage agreement (optimistic): request {request_id} "
+                    f"aborted on stage {self.dist.pp_rank} (a stage could not "
+                    "claim the first rank's prefix); restarted from its first "
+                    "chunk, agreed again by the stock protocol.")
+
     def _pp_stage_agree_reserve(self, req, cap: Optional[int]) -> Optional[int]:
         """Reserve a first chunk's prefix on this rank (``reserve_first_context_chunk``).
 
@@ -5254,6 +5972,13 @@ class PyExecutor:
         before = (pages() if pages is not None
                   and agreement.num_pin_logs < MAX_LOGGED_PINS else None)
         depth = self.scheduler.reserve_first_context_chunk(req, cap)
+        fork_state = self._pp_fork_state()
+        if fork_state is not None and depth is not None:
+            manager = self.kv_cache_manager
+            request_id = req.py_request_id
+            fork_state.on_reserve(
+                request_id, cap, lambda: manager.pp_fork_cell_value(request_id),
+                lambda fork: manager.pp_apply_fork_point(req, fork))
         if diag is not None:
             diag.reservation_claimed(held, depth)
         if before is None or depth is None:
@@ -5271,6 +5996,28 @@ class PyExecutor:
             f"level and pool group {pinned}; available after {after}; "
             f"{num_held} reservation(s) held on this stage).")
         return depth
+
+    def _pp_fork_state(self):
+        """``TLLM_PP_STAGE_AGREE_FORK_COHERENT=1`` (pp_fork_coherent.py): this
+        rank's coherent fork-anchor state, or None. Built on first use; needs
+        the stage agreement and a KV cache manager V2 that keeps fork cells
+        (``TRTLLM_KV_SWA_FORK_ANCHOR=1``)."""
+        state = getattr(self, "_pp_fork_coh", _PP_FORK_UNSET)
+        if state is _PP_FORK_UNSET:
+            state = None
+            if fork_coherent_requested():
+                if (getattr(self, "_pp_stage_agree", None) is not None
+                        and self._is_kv_manager_v2
+                        and getattr(self.kv_cache_manager, "_pp_fork_cells",
+                                    None) is not None):
+                    state = ForkCoherence.from_env(self.dist.pp_rank)
+                else:
+                    logger.warning(
+                        f"{FORK_COHERENT_ENV}=1 is ignored: it needs "
+                        "TLLM_PP_STAGE_AGREE=1, KV cache manager V2 and "
+                        "TRTLLM_KV_SWA_FORK_ANCHOR=1 with SWA endpoint rewind.")
+            self._pp_fork_coh = state
+        return state
 
     def _pp_stage_agree_release(self, req) -> None:
         """Drop the stage-agreement reservation a waiting first chunk holds here."""
@@ -5295,6 +6042,26 @@ class PyExecutor:
             return
         self._pp_stage_agree_undo_off_depth(scheduled_batch)
         self._pp_stage_agree_relieve(scheduled_batch)
+        if self._pp_agree_early is not None:
+            self._pp_agree_early_note_batch(scheduled_batch)
+
+    def _pp_agree_early_note_batch(self, scheduled_batch) -> None:
+        """Early accept, log-only: admitted first chunks' holds and the pass's token fill
+        while other first chunks waited."""
+        early = self._pp_agree_early
+        iteration = self._pp_stage_agree.iteration - 1
+        in_batch = set()
+        tokens = 0
+        for req in scheduled_batch.context_requests:
+            in_batch.add(req.py_request_id)
+            tokens += int(getattr(req, "context_chunk_size", 0) or 0)
+            if is_waiting_first_chunk(req):
+                early.note_admitted(iteration, req.py_request_id)
+        tokens += len(scheduled_batch.generation_requests)
+        queued = any(
+            is_waiting_first_chunk(req) and req.py_request_id not in in_batch
+            for req in self.active_requests)
+        early.note_batch(tokens, int(self.max_num_tokens or 0), queued)
 
     def _pp_stage_agree_undo_off_depth(self, scheduled_batch) -> None:
         """First rank: take first chunks admitted off the confirmed depth out of the batch."""
@@ -5303,8 +6070,10 @@ class PyExecutor:
         for req in scheduled_batch.context_requests:
             if not is_waiting_first_chunk(req):
                 continue
-            keep, line = agreement.check_admitted(req.py_request_id,
-                                                  req.context_current_position)
+            keep, line = agreement.check_admitted(
+                req.py_request_id, req.context_current_position,
+                req.context_current_position + req.context_chunk_size
+                >= req.prompt_len)
             if line is not None:
                 logger.info(line)
             if keep:
@@ -5380,13 +6149,23 @@ class PyExecutor:
         if not agreement.reuse_enabled and admission is None:
             return
         if self.dist.rank == 0:
+            early = self._pp_agree_early
             first = agreement.iteration - agreement.reports_in_flight()
             for iteration in range(first, agreement.iteration):
                 for stage in agreement.follower_stages:
+                    if early is not None:
+                        # Early accept: buffered reports first (MPI order), then the
+                        # stock blocking receive.
+                        report, accepted = early.take_due(stage, iteration)
+                        if agreement.reuse_enabled and not accepted:
+                            agreement.accept(stage, report, iteration)
+                        continue
                     report = self.dist.recv_object(stage,
                                                    PPCommTag.STAGE_REUSE_REPORT)
                     if agreement.reuse_enabled:
                         agreement.accept(stage, report, iteration)
+            if early is not None:
+                early.maybe_log(logger.info, final=True)
             if agreement.reuse_enabled:
                 logger.info(agreement.summary())
             if admission is not None:
@@ -5648,7 +6427,12 @@ class PyExecutor:
                     and req.context_chunk_size == chunk_size and
                 (not stage_agree or req.context_current_position == position)):
                 continue
-            if stage_agree and req.request_id in leader_first_chunks:
+            if (stage_agree and req.request_id in getattr(
+                    scheduled_batch, "pp_opt_chunks", ())):
+                # Optimistic admission: admitted without an
+                # agreement round; claim here, poison if this stage falls short.
+                adopted = self._pp_opt_adopt_first(req, position, chunk_size)
+            elif stage_agree and req.request_id in leader_first_chunks:
                 # The first rank admitted this first chunk at the depth every
                 # stage confirmed: resume this stage's reservation there.
                 adopted = self.scheduler.adopt_first_context_chunk(
@@ -5816,6 +6600,10 @@ class PyExecutor:
                     if self._pp_stage_agree is not None:
                         # Claim the proposed depths and report them.
                         self._pp_stage_agree_answer(scheduled_batch)
+                    if (self._pp_opt is not None and self._pp_early_kv
+                            and scheduled_batch.pp_opt_chunks):
+                        # Before any forward of this batch can publish KV.
+                        self._pp_opt_chain(scheduled_batch)
 
                 if self._pp_ctx_diag is not None:
                     self._pp_ctx_diag_step(scheduled_batch)
@@ -6024,6 +6812,14 @@ class PyExecutor:
                     )
 
                     self.micro_batches[microbatch_id] = batch_state
+                    if self._pp_early_kv:
+                        self._pp_early_kv_track(batch_state)
+
+                if self._kv_onboard_ahead is not False:
+                    # After this iteration's forward is queued: move the held
+                    # prefixes of the oldest waiting first chunks onto the GPU,
+                    # so their admission does not wait for the copies.
+                    self._kv_onboard_ahead_step()
 
                 # Stage 1.2: Sync sampler for previous microbatch to start new sample state comm chain.
                 # For last PP rank, we must synchronize the previous batch
@@ -6047,6 +6843,11 @@ class PyExecutor:
                 elif (self.dist.is_last_pp_rank
                       or can_queue) and previous_batch is not None:
                     self._sync_sampler_event(previous_batch)
+
+                if self._pp_early_kv:
+                    # After this stage's sampler sync: publish the KV of every
+                    # tracked micro-batch whose forward finished here.
+                    self._pp_early_kv_poll()
 
                 # Stage 2: Enqueue sample state for executed batch to ring broadcast it in background thread asynchronously.
                 # send/recv chain: (pp_size - 1) -> 0 -> 1 -> ... -> (pp_size - 2)
@@ -6166,11 +6967,17 @@ class PyExecutor:
 
             if self._pp_stage_agree is not None:
                 self._pp_stage_agree_drain()
+            if self._pp_opt is not None:
+                while self._pp_opt_chain_sends:
+                    self._pp_opt_chain_sends.popleft().wait()
+                self._pp_opt.maybe_log(logger.info, final=True)
             if self._pp_ctx_diag is not None:
                 logger.info(
                     self._pp_ctx_diag.line("final", self._pp_ctx_diag_queue()))
             if self._pp_disagg_lag is not None:
                 self._pp_disagg_lag.drain()
+            if self._pp_early_kv:
+                self._pp_early_kv_log(final=True)
 
             # Stage 5: Handle remaining executed batches in the queue.
             # Note: _event_loop_completed was already set at the break above,
@@ -6599,7 +7406,13 @@ class PyExecutor:
         finished_requests = []
         if executed_batch is not None:
             with torch.cuda.nvtx.range("_handle_executed_batch_pp"):
+                # Optimistic admission: poisoned first chunks leave
+                # the batch before anything reads them, then restart.
+                opt_aborted = (self._pp_opt_settle(executed_batch)
+                               if self._pp_opt is not None else [])
                 self._update_requests(executed_batch.sample_state)
+                if opt_aborted:
+                    self._pp_opt_restart(opt_aborted)
                 if self.speculation_gate is not None:
                     self._update_batch_acceptance_rate(
                         executed_batch.scheduled_requests,
@@ -6607,14 +7420,29 @@ class PyExecutor:
                         iteration_id=self.iter_counter)
 
                 scheduled_requests = executed_batch.scheduled_requests
+                # TLLM_PP_EARLY_KV_SEND: requests this follower stage already
+                # published (frontier committed); empty when the knob is off.
+                early_kv = (self._pp_early_kv_take(executed_batch)
+                            if self._pp_early_kv else [])
                 if self._is_kv_manager_v2:
                     # Finalize V2 context KV before disagg transfer/response
                     # handling can terminate the request.
                     self._update_v2_context_resources(
-                        scheduled_requests,
+                        self._pp_early_kv_without(scheduled_requests, early_kv)
+                        if early_kv else scheduled_requests,
                         getattr(executed_batch, "context_chunk_ends", None))
                 if self.kv_cache_transceiver:
                     finished_ctx_reqs = scheduled_requests.context_requests_last_chunk
+                    if early_kv:
+                        self._pp_early_kv_complete(early_kv)
+                        finished_ctx_reqs = [
+                            req for req in finished_ctx_reqs
+                            if getattr(req, "py_pp_early_kv", None) is None
+                        ]
+                    if self._pp_early_kv:
+                        self._pp_early_kv_stats["stock"] += sum(
+                            1 for req in finished_ctx_reqs
+                            if req.is_context_only_request)
                     self._send_kv_async(finished_ctx_reqs)
                 self._flush_pending_transfer_responses()
                 self._handle_canceled_requests()
@@ -9707,14 +10535,49 @@ class PyExecutor:
         The pass runs in the overlap loop of a disagg server with tensor
         parallelism only (every rank fetches and admits the same requests at
         the same point of the loop), on KVCacheManagerV2, outside the gen-only
-        benchmark mode (which has no generation-init receive).
+        benchmark mode (which has no generation-init receive), and not on a
+        server declared context-only (``llm_args.context_only``). It is
+        turned on by the first generation-only request.
         """
+        llm_args = getattr(self, "llm_args", None)
         return (self.kv_cache_transceiver is not None
                 and not self.disable_overlap_scheduler
                 and self.dist.pp_size == 1 and not self.enable_attention_dp
                 and self._is_kv_manager_v2
                 and hasattr(self.kv_cache_manager, "prepare_disagg_gen_init")
-                and not is_gen_only_no_context_benchmark())
+                and not is_gen_only_no_context_benchmark()
+                and getattr(llm_args, "context_only", False) is not True)
+
+    def _init_gen_admit_post_launch(self) -> bool:
+        """Set the post-launch gate at init; True if the pass may ever run.
+
+        Armed (turned on by the first generation-only request); off where
+        ``_gen_admit_post_launch_supported()`` fails.
+        """
+        supported = self._gen_admit_post_launch_supported()
+        mode = "auto" if supported else "off"
+        self._gen_admit_post_launch = mode == "on"
+        self._gen_admit_post_launch_armed = mode == "auto"
+        return mode != "off"
+
+    def _enable_gen_admit_post_launch_on(
+            self, new_requests: List[LlmRequest]) -> None:
+        """Turn the armed post-launch pass on at the first generation-only request.
+
+        Called with the requests one fetch activated, which are the same on
+        every rank of a tensor-parallel server (the only kind the pass runs
+        on), so every rank turns it on in the same iteration. The pass this
+        fetch belongs to schedules and admits as before; the post-launch pass
+        runs from this iteration's launch on. Once on, it stays on.
+        """
+        if not any(
+                getattr(req, "is_generation_only_request", False) is True
+                for req in new_requests):
+            return
+        self._gen_admit_post_launch_armed = False
+        self._gen_admit_post_launch = True
+        logger.info(f"rank {self.dist.rank}: post-launch generation admission "
+                    "on (first generation-only request)")
 
     @staticmethod
     def _env_tokens(name: str) -> int:
@@ -10915,6 +11778,26 @@ class PyExecutor:
                        request.is_context_init_state
                        for request in self.active_requests)
 
+    def _prefix_pull_wake(self) -> None:
+        """Any thread (TLLM_KV_PREFIX_PULL): one loop iteration on every rank when rank 0 waits
+        on its request queue. A prefix-load completion that names no load rides the request
+        broadcast and every rank drops it (no-op); nothing is queued while the queue holds
+        items (the loop is iterating then)."""
+        r1 = self._idle_waker
+        if r1 is not None:
+            # one queued wake token at a time (cleared when a fetch dequeues it),
+            # independent of the other items the queue holds.
+            r1.wake()
+            return
+        q = self.executor_request_queue
+        rq = q.request_queue
+        if not q.active or not rq.empty():
+            return
+        with q.enqueue_lock:
+            rq.put(
+                RequestQueueItem(PREFIX_LOAD_COMPLETION_REQUEST_ID,
+                                 finished_prefix_load_ids=[]))
+
     def _fetch_and_enqueue_requests(self, waiting_queue: WaitingQueue,
                                     total_num_live_requests: int) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue."""
@@ -10978,9 +11861,30 @@ class PyExecutor:
                 self.request_accumulated.clear()
                 # Reset timeout to 0 to avoid hanging when no new requests are available
                 timeout = datetime.timedelta(0)
-            with self.hang_detector.pause():
-                new_requests.extend(
-                    self.executor_request_queue.get_from_request_queue(timeout))
+            r1 = self._idle_waker
+            if r1 is None:
+                with self.hang_detector.pause():
+                    new_requests.extend(
+                        self.executor_request_queue.get_from_request_queue(
+                            timeout))
+            else:
+                # an idle wait never blocks past the heartbeat and never blocks while a
+                # prefix-pull message waits in the inbox; the stats line is rank 0's evidence.
+                idle_waker_wait = idle and (timeout is None
+                                            or timeout.total_seconds() > 0)
+                if idle_waker_wait:
+                    timeout = r1.idle_timeout(timeout)
+                r1_items = []
+                r1_t0 = time.monotonic()
+                try:
+                    with self.hang_detector.pause():
+                        r1_items = self.executor_request_queue.get_from_request_queue(
+                            timeout)
+                finally:
+                    r1.after_fetch(r1_items, idle_waker_wait,
+                                   time.monotonic() - r1_t0)
+                new_requests.extend(r1_items)
+                r1.maybe_log(logger.info)
 
         if connector is not None and not self.enable_attention_dp and self.dist.rank == 0:
             completed = connector.take_finished_prefix_loads()
@@ -11080,6 +11984,10 @@ class PyExecutor:
             # Per attention-DP rank, or per attention group (adp_groups).
             return (self.dist.tp_size // getattr(self, "_adp_group_tp", 1) *
                     _adp_route_cap(self))
+        gbc = getattr(self, "_gen_burst_cap", None)
+        if gbc is not None:
+            # Queue-gated cap: it replaces max_batch_size; the prefetch seats ride on top as without it.
+            return gbc.cap + getattr(self, "disagg_gen_prefetch_requests", 0)
         return (self.max_num_active_requests +
                 getattr(self, "disagg_gen_prefetch_requests", 0))
 
@@ -11483,9 +12391,22 @@ class PyExecutor:
         late_room: Optional[List[int]] = None,
     ) -> List[RequestQueueItem]:
         """Pop requests from waiting_queue based on available capacity."""
+        # (getattr: executors built without __init__, as in unit-test harnesses, have no gate)
+        gbc = getattr(self, "_gen_burst_cap", None)
+        if gbc is not None:
+            # Queue-gated cap: one gate update per iteration from rank-replicated state (waiting-queue length,
+            # decoding rows), before admission; the scheduler's forward budget follows the same cap.
+            decoding_rows = sum(
+                1 for r in self.active_requests
+                if r.state == LlmRequestState.GENERATION_IN_PROGRESS)
+            self.scheduler.max_num_requests = gbc.update(
+                len(waiting_queue), decoding_rows)
+            gbc.maybe_log(self.dist.rank)
         admission_capacity = self._get_request_admission_capacity()
 
         max_new_requests = admission_capacity - total_num_active_requests
+        if gbc is not None:
+            max_new_requests = max(0, max_new_requests)
         if late_room is not None:
             # Late binding: no more than the ranks can still be bound this round.
             max_new_requests = min(max_new_requests, sum(late_room))
@@ -11873,6 +12794,8 @@ class PyExecutor:
             if enqueue is not None:
                 enqueue(validated_requests, self.iter_counter)
 
+        if self._gen_admit_post_launch_armed and validated_requests:
+            self._enable_gen_admit_post_launch_on(validated_requests)
         self.active_requests.extend(validated_requests)
         if _MCB_DIAG:
             _mcb_now = time.time()
@@ -13509,6 +14432,18 @@ class PyExecutor:
                 # and the draft model will produce real tokens for next step.
                 ctx_draft_tokens = [0
                                     ] * self.model_engine.max_total_draft_tokens
+            if ctx_draft_tokens and getattr(self.model_engine,
+                                            "enable_spec_decode", False):
+                # Either handoff (the CTX placeholders, e.g. a DFlash block
+                # worker's [0] * K, or the fill above): no drafter proposed
+                # them on this server and the slot's draft-prob row is not
+                # theirs, so under rejection sampling they are verified against
+                # the one-hot placeholder row, see
+                # DISAGG_FIRST_STEP_NO_DRAFT_ENV_VAR.
+                spec_config = getattr(self.model_engine, "spec_config", None)
+                ctx_draft_tokens = disagg_first_step_draft_tokens(
+                    req, ctx_draft_tokens, spec_config is not None
+                    and spec_config.use_rejection_sampling)
             req.py_draft_tokens = [] if ctx_draft_tokens is None else ctx_draft_tokens
             beam_width = req.py_beam_width
             if not self._update_sampler_state_for_disagg_gen_request(

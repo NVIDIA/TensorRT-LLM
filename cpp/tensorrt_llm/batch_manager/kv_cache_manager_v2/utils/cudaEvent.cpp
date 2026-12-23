@@ -462,8 +462,28 @@ CachedCudaEvent mergeEvents(std::vector<CachedCudaEvent>& events)
         // Keep the latest event of every known stream (it completes after every other event
         // recorded there) and each event of unknown stream, then drop those already complete.
         // Only when more than one is left does the merge need a temporary stream.
-        std::vector<CUevent> handles;
-        std::vector<size_t> liveIndex;
+        // KV resume fast path (TLLM_KVRESUME_FAST=2): scratch vectors reused per thread (same values, no
+        // allocation per merge); otherwise per-call locals as upstream. Nothing below re-enters mergeEvents before
+        // the scratch is consumed (priors is built before the temporary stream exists).
+        static bool const kvresFast2 = []()
+        {
+            char const* e = std::getenv("TLLM_KVRESUME_FAST");
+            return e != nullptr && e[0] == '2';
+        }();
+        std::vector<CUevent> handlesLocal;
+        std::vector<size_t> liveIndexLocal;
+        std::vector<EventRecordInfo> infosLocal;
+        std::vector<size_t> selectedLocal;
+        std::vector<size_t> keepLocal;
+        thread_local std::vector<CUevent> handlesTl;
+        thread_local std::vector<size_t> liveIndexTl;
+        thread_local std::vector<EventRecordInfo> infosTl;
+        thread_local std::vector<size_t> selectedTl;
+        thread_local std::vector<size_t> keepTl;
+        auto& handles = kvresFast2 ? handlesTl : handlesLocal;
+        auto& liveIndex = kvresFast2 ? liveIndexTl : liveIndexLocal;
+        handles.clear();
+        liveIndex.clear();
         handles.reserve(numLive);
         liveIndex.reserve(numLive);
         for (size_t i = 0; i < events.size(); ++i)
@@ -475,11 +495,13 @@ CachedCudaEvent mergeEvents(std::vector<CachedCudaEvent>& events)
                 liveIndex.push_back(i);
             }
         }
-        std::vector<EventRecordInfo> infos(handles.size());
+        auto& infos = kvresFast2 ? infosTl : infosLocal;
+        infos.assign(handles.size(), EventRecordInfo{});
         EventRecordRegistry::instance().lookup(handles.data(), handles.size(), infos.data());
-        std::vector<size_t> selected;
+        auto& selected = kvresFast2 ? selectedTl : selectedLocal;
         selectStreamOrderedWaits(/*waiterId=*/0, infos, selected);
-        std::vector<size_t> keep;
+        auto& keep = kvresFast2 ? keepTl : keepLocal;
+        keep.clear();
         keep.reserve(selected.size());
         for (size_t const s : selected)
         {

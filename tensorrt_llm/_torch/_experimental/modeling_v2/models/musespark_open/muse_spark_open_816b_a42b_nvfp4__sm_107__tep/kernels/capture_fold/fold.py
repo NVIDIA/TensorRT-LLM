@@ -63,6 +63,7 @@ This rests on built-in code: the decoder layer's forward
 
 from __future__ import annotations
 
+import os
 from typing import Dict, FrozenSet, Optional, Tuple
 
 import torch
@@ -104,11 +105,41 @@ def capture_limit(join, wide: bool, hidden_states: torch.Tensor) -> int:
     per-capture host state, so the limit is a per-capture constant under a CUDA graph.
     """
     limit = capture_rows(join, wide)
+    # pdlB: a 33..448-row decode step armed on projection_publish: the TEP8 cluster join stores the
+    # capture (consume_unpool hands it the view); a call it does not store falls back below.
+    published = getattr(join, "_published", None) if _PDLB_FOLD else None
+    rows_pub = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
+    if (
+        published is not None
+        and published.is_armed
+        and rows_pub > limit
+        and rows_pub == getattr(published, "_rows", 0)
+    ):
+        return rows_pub
     joiner = getattr(join, "_multi_request_join", None)
     rows = hidden_states.shape[0] if hidden_states.dim() == 2 else 0
     if joiner is not None and rows > limit and joiner.serves(join, rows):
         return rows
     return limit
+
+
+#: pdlB knobs (read once at import): MUSESPARK_OPEN_PDLB_FOLD=1 lets the TEP8 cluster join store the capture of armed
+#: projection_publish steps (unset: the default behaviour).
+_PDLB_FOLD = os.environ.get("MUSESPARK_OPEN_PDLB_FOLD", "") == "1"
+_PDLB_SEEN: Dict[int, FrozenSet[int]] = {}
+
+
+def _pdlb_log_once(rows: int, layer_idx: int) -> None:
+    seen = _PDLB_SEEN.get(rows, frozenset())
+    if layer_idx in seen:
+        return
+    seen = seen | {layer_idx}
+    _PDLB_SEEN[rows] = seen
+    if seen == _FOLDED_LAYERS:
+        logger.info(
+            f"[musespark_open] PDLB_FOLD: on {rows}-row decode steps the TEP8 cluster join stores the DFlash capture "
+            f"of layers {sorted(seen)}"
+        )
 
 
 #: The row counts above 8 whose first capture stored by the wide direct boundary was logged.
@@ -306,7 +337,11 @@ class MuseSparkOpenTepCaptureDecoderLayer(MuseSparkOpenTepDecoderLayer):
             if view.shape[0] <= capture_rows(join, self._capture_fold_wide):
                 _log_wide_once(int(view.shape[0]))
             else:
-                _log_joined_once(int(view.shape[0]), self.layer_idx)
+                pub = getattr(join, "_published", None)
+                if _PDLB_FOLD and pub is not None and pub.is_armed:
+                    _pdlb_log_once(int(view.shape[0]), self.layer_idx)
+                else:
+                    _log_joined_once(int(view.shape[0]), self.layer_idx)
         if not stored:
             # The boundary took the built-in path: the built-in capture, where the
             # built-in layer makes it (after its last kernel).
@@ -366,6 +401,7 @@ def install(model, spec_config, wide: bool = False) -> dict:
             )
     folded = sorted(folded_layers(model, spec_config))
     _FOLDED_LAYERS = frozenset(folded)
+    logger.info(f"[musespark_open] PDLB capture fold: fold={_PDLB_FOLD}")
     wide = bool(wide)
     for layer in model.layers:
         layer.__class__ = MuseSparkOpenTepCaptureDecoderLayer

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """The DFlash 2 drafter's hop sites on the fused drafter hop (fast path ``drafter_hops``).
 
 A drafter layer has two hops, both in ``draft.windowed_block_decode`` (the
@@ -27,6 +28,7 @@ most ``MAX_ROWS`` rows keeps the first one.
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -69,6 +71,21 @@ TWO_SHOT_MAX_ROWS = 128
 #: than the built-in two-shot + convolution + add-RMSNorm it replaces there; at 25..64 rows it replaces the
 #: one-shot fused hop (-0.7 / -3.2 us per hop at 32 / 64 rows).
 TEP8_TWO_SHOT_MAX_ROWS = TWO_SHOT_MAX_ROWS
+#: ``MUSESPARK_OPEN_DRAFTER_HOP_TWO_SHOT_BF16=<rows>`` (default 0: off): two-shot fused hops of at least this many rows
+#: gather each owner's all-reduced BF16 columns (16 bytes per thread) instead of its FP32 ``h`` and chain sums, and every
+#: rank convolves, adds and normalizes as the one-shot does (``drafter_hop`` ``two_shot_bf16``): the same statements on
+#: the same reduced values, bit for bit. 1 (or any value up to ``TEP8_TWO_SHOT_MIN_ROWS``): every two-shot hop; above it,
+#: a second two-shot workspace takes the forwards from that row count on (8 ranks).
+TEP8_TWO_SHOT_BF16 = int(
+    os.environ.get("MUSESPARK_OPEN_DRAFTER_HOP_TWO_SHOT_BF16", "0").strip() or 0
+)
+#: ``MUSESPARK_OPEN_DSH_ROWSHARD_MIN_ROWS=<rows>`` (default 0: off): TP8 drafter forwards of ``rows``..256 rows (multiples
+#: of 8, above every fused band configured here) take the row-sharded fused hop (``ops/allreduce/drafter_hop_rowshard``)
+#: at all their sites: bit for bit the built-in MNNVL all-reduce + finish convolution + flashinfer fused add-RMSNorm (the
+#: residual is kept row-sharded across the sites; each rank updates the rows it owns).
+#: ``MUSESPARK_OPEN_DSH_ROWSHARD_FAN`` (1, 2 or 4; default 1): scatter helper clusters per owner cluster.
+DSH_MIN_ROWS = int(os.environ.get("MUSESPARK_OPEN_DSH_ROWSHARD_MIN_ROWS", "0") or 0)
+DSH_FAN = int(os.environ.get("MUSESPARK_OPEN_DSH_ROWSHARD_FAN", "1") or 1)
 
 
 def configure(
@@ -130,6 +147,13 @@ class DrafterHopCall:
         self.two_shot_min_rows = 0
         #: The two-shot's last row count (``TEP8_TWO_SHOT_MAX_ROWS``; its workspace holds ``TWO_SHOT_MAX_ROWS``).
         self.two_shot_max_rows = 0
+        #: The BF16-gather two-shot workspace of forwards from ``two_shot_bf16_min_rows`` on, or None.
+        self.two_shot_bf16: Optional["_hop.DrafterHopWorkspace"] = None
+        self.two_shot_bf16_min_rows = 0
+        #: The row-sharded workspace (``DSH_MIN_ROWS``) and its first row count, or None; row counts logged.
+        self.rowshard = None
+        self.rowshard_min_rows = 0
+        self._dsh_logged = set()
         #: The workspace of the forward ``takes`` admitted last.
         self.active = workspace
         #: Hops issued by this rank (a test counts them to see a forward took the fused path).
@@ -143,11 +167,27 @@ class DrafterHopCall:
         if rows <= _hop.MAX_ROWS:
             self.active = self.workspace
             return True
+        if (
+            self.two_shot_bf16 is not None
+            and self.two_shot_bf16_min_rows <= rows <= self.two_shot_max_rows
+        ):
+            self.active = self.two_shot_bf16
+            return True
         if self.two_shot is not None and self.two_shot_min_rows <= rows <= self.two_shot_max_rows:
             self.active = self.two_shot
             return True
         if self.wide is not None and rows <= self.wide.max_rows:
             self.active = self.wide
+            return True
+        if (
+            self.rowshard is not None
+            and self.rowshard_min_rows <= rows
+            and self.rowshard.takes(rows)
+        ):
+            self.active = self.rowshard
+            if rows not in self._dsh_logged:
+                self._dsh_logged.add(rows)
+                logger.info(f"[musespark_open] DSH_ROWSHARD engaged rows={rows} fan={DSH_FAN}")
             return True
         return False
 
@@ -167,6 +207,18 @@ class DrafterHopCall:
             partial = None if partial is None else partial.contiguous()
             delta = delta if delta.stride(-1) == 1 else delta.contiguous()
         self.calls += 1
+        if self.rowshard is not None and self.active is self.rowshard:
+            return self.rowshard.launch(
+                site,
+                partial.contiguous(),
+                residual,
+                delta,
+                base,
+                norm.weight,
+                norm.variance_epsilon,
+                block_size,
+                DSH_FAN,
+            )
         return _hop.drafter_hop(
             site,
             partial,
@@ -499,12 +551,63 @@ def install_wide(draft_model: Optional[nn.Module], mapping=None) -> None:
             pre_wait=[tensor for _, tensor in pre_wait_operands(draft_model)],
             max_rows=TWO_SHOT_MAX_ROWS,
             two_shot=True,
+            two_shot_bf16=0 < TEP8_TWO_SHOT_BF16 <= TEP8_TWO_SHOT_MIN_ROWS,
         )
         call.two_shot_min_rows = TEP8_TWO_SHOT_MIN_ROWS
         call.two_shot_max_rows = min(TEP8_TWO_SHOT_MAX_ROWS, call.two_shot.max_rows)
+        if TEP8_TWO_SHOT_BF16 > TEP8_TWO_SHOT_MIN_ROWS:
+            call.two_shot_bf16 = _hop.DrafterHopWorkspace(
+                layers[0].self_attn.o_proj.mapping,
+                sites=narrow.sites,
+                eps=eps,
+                early_trigger=narrow.early_trigger,
+                pre_wait=[tensor for _, tensor in pre_wait_operands(draft_model)],
+                max_rows=TWO_SHOT_MAX_ROWS,
+                two_shot=True,
+                two_shot_bf16=True,
+            )
+            call.two_shot_bf16_min_rows = TEP8_TWO_SHOT_BF16
         logger.info(
             f"[musespark_open] wide_drafter_hops: two-shot fused drafter hops on forwards of "
             f"{TEP8_TWO_SHOT_MIN_ROWS}..{call.two_shot_max_rows} rows ({call.two_shot.areas} areas, "
             f"{call.two_shot.nbytes() / 2**20:.1f} MiB of fabric memory on this rank; "
+            f"gather FP32{f', BF16 from {TEP8_TWO_SHOT_BF16} rows' if TEP8_TWO_SHOT_BF16 else ''}; "
             "wide_drafter_hops__TEP8_TWO_SHOT_MIN_ROWS)"
         )
+    if DSH_MIN_ROWS and call.rowshard is None:
+        _install_rowshard(draft_model, call, eps)
+
+
+def _install_rowshard(draft_model, call: "DrafterHopCall", eps) -> None:
+    """``DSH_MIN_ROWS``: the row-sharded workspace on a TP8 drafter (collective). Refuses (raises on every rank alike) a
+    ``DSH_MIN_ROWS`` that is not above every fused band configured here, or a group other than TP8."""
+    import importlib
+
+    _rs = importlib.import_module(
+        __name__.rsplit(".kernels.", 1)[0] + ".ops.allreduce.drafter_hop_rowshard"
+    )
+    _spin = importlib.import_module(__name__.rsplit(".kernels.", 1)[0] + ".ops.spin_timeout")
+    layers = draft_model.model.layers
+    mapping = layers[0].self_attn.o_proj.mapping
+    served = max(
+        _hop.MAX_ROWS,
+        call.wide.max_rows if call.wide is not None else 0,
+        call.two_shot_max_rows if call.two_shot is not None else 0,
+    )
+    if mapping.tp_size != 8 or DSH_MIN_ROWS <= served or DSH_FAN not in (1, 2, 4):
+        raise ValueError(
+            f"[musespark_open] DSH_ROWSHARD refused: tp {mapping.tp_size}, MIN_ROWS {DSH_MIN_ROWS} must exceed the "
+            f"fused band {served}, FAN {DSH_FAN} in 1 / 2 / 4"
+        )
+    call.rowshard = _rs.RowShardHopWorkspace(
+        mapping,
+        sites=call.workspace.sites,
+        eps=eps,
+        pre_wait=[t for _, t in pre_wait_operands(draft_model)],
+        timeout_ns=_spin.SPIN_TIMEOUT_NS,  # 0 (default): the unbounded polls, as before
+    )
+    call.rowshard_min_rows = DSH_MIN_ROWS
+    logger.info(
+        f"[musespark_open] DSH_ROWSHARD installed min_rows={DSH_MIN_ROWS} max_rows={call.rowshard.max_rows} "
+        f"fan={DSH_FAN} areas={call.rowshard.areas} {call.rowshard.nbytes() / 2**20:.1f} MiB"
+    )

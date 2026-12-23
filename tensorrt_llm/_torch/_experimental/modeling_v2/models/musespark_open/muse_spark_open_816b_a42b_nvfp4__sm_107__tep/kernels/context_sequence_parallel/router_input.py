@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402, E501
 """The attention-side residual join of a sequence-parallel layer also writes the router's FP32 input.
 
 On a sequence-parallel context step each rank's MoE routes its own rows: the built-in
@@ -156,6 +157,20 @@ def join_with_router_input(
         ):
             return None
     hidden_size = residual.shape[-1]
+    if gain is None and _cute_join_takes(join, residual):
+        # The CuTe DSL join (bit-identical; see ``_cute_join_kernels``).
+        _cute_join_kernels().launch3(
+            residual,
+            branch,
+            alpha,
+            beta,
+            next_norm.weight,
+            eps,
+            next_norm.variance_epsilon,
+            gain=None,
+            out=(updated, next_input, router_input),
+        )
+        return updated, next_input, router_input
     _join_with_router_input_kernel[(residual.shape[0],)](
         updated,
         residual,
@@ -351,3 +366,125 @@ def install(model, step: SequenceParallelStep, tail: bool = False) -> int:
         if tail:
             layer._sp_tail_pipeline = tail_pipeline
     return changed
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# The context residual joins as one persistent CuTe DSL kernel (``ctx_join_cute``), bit-identical to the
+# Triton kernels: the attention-side join above (with the router's FP32 store) and, through ``install_ffn_join``, the built-in
+# FFN-side join (``_gated_residual_after_rmsnorm_kernel`` with HAS_GAIN, FUSE_NEXT_NORM). Off unless
+# MUSESPARK_OPEN_CTX_CUTE_JOIN is truthy; calls of at least _CUTE_JOIN_MIN_ROWS rows (512: below it
+# the Triton kernels are as fast).
+import os as _cj_os
+
+_CUTE_JOIN = _cj_os.environ.get("MUSESPARK_OPEN_CTX_CUTE_JOIN", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_CUTE_JOIN_MIN_ROWS = 512
+_CUTE_JOIN_STATS = {"attn": 0, "ffn": 0}
+
+
+def _cute_join_kernels():
+    from . import ctx_join_cute
+
+    return ctx_join_cute
+
+
+def _cute_join_takes(join, residual) -> bool:
+    """The attention-side join's call (already past ``join_with_router_input``'s checks) takes the CuTe kernel."""
+    if not (
+        _CUTE_JOIN
+        and residual.shape[0] >= _CUTE_JOIN_MIN_ROWS
+        and residual.shape[1] == 8192
+        and not join._preqkv_norm_fp32
+    ):
+        return False
+    _CUTE_JOIN_STATS["attn"] += 1
+    return True
+
+
+class CuteFfnJoin:
+    """``MuseSparkOpenGatedResidual`` mixin for a layer's ``add_ffn``: an eligible FFN-side join (HAS_GAIN, FUSE_NEXT_NORM, no
+    DFlash capture, BF16 activations, FP32 residual, hidden 8192, at least ``_CUTE_JOIN_MIN_ROWS`` rows, the historical next-norm
+    ordering) runs the CuTe kernel; every other call is the built-in join."""
+
+    def _add_after_rmsnorm_and_norm(
+        self, residual, branch, eps, next_norm, gain=None, capture_out=None
+    ):
+        if (
+            capture_out is None
+            and gain is not None
+            and _CUTE_JOIN
+            and getattr(self, "_router_input_moe", None) is None
+            and self._fused_enabled
+            and not self._preqkv_norm_fp32
+            and residual.is_cuda
+            and residual.dtype == torch.float32
+            and branch.dtype == torch.bfloat16
+            and residual.ndim == 2
+            and residual.shape == branch.shape
+            and residual.shape[0] >= _CUTE_JOIN_MIN_ROWS
+            and residual.shape[1] == 8192
+            and residual.is_contiguous()
+            and branch.is_contiguous()
+            and next_norm.use_gemma
+            and next_norm.weight.dtype == branch.dtype
+            and next_norm.weight.is_contiguous()
+            and gain.dtype == branch.dtype
+            and gain.is_contiguous()
+            and not torch.compiler.is_compiling()
+        ):
+            alpha, beta = self.coefficients()
+            updated, next_input, _ = _cute_join_kernels().launch3(
+                residual,
+                branch,
+                alpha,
+                beta,
+                next_norm.weight,
+                eps,
+                next_norm.variance_epsilon,
+                gain=gain,
+            )
+            _CUTE_JOIN_STATS["ffn"] += 1
+            return updated, next_input
+        if capture_out is None:
+            return super()._add_after_rmsnorm_and_norm(residual, branch, eps, next_norm, gain)
+        return super()._add_after_rmsnorm_and_norm(
+            residual, branch, eps, next_norm, gain, capture_out=capture_out
+        )
+
+
+_CUTE_JOIN_CLASSES = {}
+
+
+def install_ffn_join(layers) -> int:
+    """Re-class every layer's ``add_ffn`` with ``CuteFfnJoin`` and compile the kernels for the layers' norm epsilons (before
+    any graph capture). Returns the layers re-classed (0 when the CuTe join is off)."""
+    if not _CUTE_JOIN:
+        return 0
+    eps = set()
+    for layer in layers:
+        for name in ("pre_qkv_proj_norm", "post_attn_norm", "pre_ffn_norm", "post_ffn_norm"):
+            norm = getattr(layer, name, None)
+            if norm is not None and hasattr(norm, "variance_epsilon"):
+                eps.add(float(norm.variance_epsilon))
+    n = 0
+    for layer in layers:
+        join = layer.add_ffn
+        base = type(join)
+        if not isinstance(join, MuseSparkOpenGatedResidual) or issubclass(base, CuteFfnJoin):
+            continue
+        if base not in _CUTE_JOIN_CLASSES:
+            _CUTE_JOIN_CLASSES[base] = type(
+                "CuteFfnJoinOver" + base.__name__, (CuteFfnJoin, base), {"__module__": __name__}
+            )
+        join.__class__ = _CUTE_JOIN_CLASSES[base]
+        n += 1
+    compiled = _cute_join_kernels().prepare([(a, b) for a in sorted(eps) for b in sorted(eps)])
+    logger.info(
+        f"[musespark_open] CuTe ctx joins: attention side on calls >= {_CUTE_JOIN_MIN_ROWS} rows, FFN side re-classed on "
+        f"{n} layers, {compiled} kernels compiled for eps {sorted(eps)}"
+    )
+    return n

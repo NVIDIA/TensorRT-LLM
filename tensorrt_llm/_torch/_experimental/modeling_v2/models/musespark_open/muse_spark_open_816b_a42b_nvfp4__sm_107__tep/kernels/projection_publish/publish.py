@@ -47,6 +47,7 @@ does not fit the armed shape raises on every rank alike instead of falling back.
 from __future__ import annotations
 
 import contextlib
+import os
 from typing import Iterator, List, Optional, Tuple
 
 import torch
@@ -60,10 +61,35 @@ from ...ops.comm import pool_publish_fp4quant as _pool
 from ...ops.comm import projection_publish as _publish
 from ..projection_gathers.gathers import MuseSparkOpenTepGatedResidual, MuseSparkOpenTepGatherMoE
 
-#: The rows of the decode steps this path arms. Above 448 rows the published join costs more
-#: than the slice GEMMs save (generation-worker decode steps of 57..64 requests), so those
-#: steps keep the built-in projections; the transports are sized to this bound.
-MIN_ROWS, MAX_ROWS = _publish.MIN_ROWS, 448
+#: The rows of the decode steps this path arms; the transports are sized to this bound.
+#: Default 448 (5..56 requests at K = 7). MUSESPARK_OPEN_PROJECTION_PUBLISH_MAX_ROWS
+#: raises it up to the comm layer's bound (512 = 64 requests): at 456..512 rows the built-in projections
+#: cost more than the published path (replicated pool / unpool
+#: weights on every rank, two standalone norm / quant kernels). Rows above 448 need the TP8 producer
+#: census at those rows (the census key is unchanged).
+MAX_ROWS_DEFAULT = 448
+MIN_ROWS = _publish.MIN_ROWS
+MAX_ROWS = int(os.environ.get("MUSESPARK_OPEN_PROJECTION_PUBLISH_MAX_ROWS", "") or MAX_ROWS_DEFAULT)
+if not MIN_ROWS <= MAX_ROWS <= _publish.MAX_ROWS:
+    raise ValueError(
+        f"MUSESPARK_OPEN_PROJECTION_PUBLISH_MAX_ROWS={MAX_ROWS} outside {MIN_ROWS}..{_publish.MAX_ROWS}"
+    )
+#: With MAX_ROWS above 448, the steps of up to 448 rows keep today's
+#: transports (sized to 448 rows: the same kernels, the same bits and the same cost as stock), and only
+#: the 449..MAX_ROWS-row steps publish into a second pair sized to MAX_ROWS ("split"). Chosen per forward
+#: from the row count alone, so every captured graph bakes in one pair, on every rank alike.
+SPLIT_ROWS = MAX_ROWS_DEFAULT
+SPLIT = MAX_ROWS > SPLIT_ROWS
+if MAX_ROWS != MAX_ROWS_DEFAULT:
+    logger.info(
+        f"[musespark_open] projection_publish: MAX_ROWS {MAX_ROWS} (env; default {MAX_ROWS_DEFAULT}); "
+        + (
+            f"split transports: {MIN_ROWS}..{SPLIT_ROWS}-row steps on the {SPLIT_ROWS}-row pair, "
+            f"{SPLIT_ROWS + 1}..{MAX_ROWS} on a {MAX_ROWS}-row pair"
+            if SPLIT
+            else f"one {MAX_ROWS}-row pair for every step"
+        )
+    )
 
 
 def _pool_args(moe) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
@@ -168,6 +194,14 @@ class PublishedProjections:
         self._comm = comm
         self.pool: Optional[_publish.PublishTransport] = None
         self.unpool: Optional[_publish.PublishTransport] = None
+        #: SPLIT: the pair the 449..MAX_ROWS-row steps publish into (None: those steps run the
+        #: built-in projections, as stock does).
+        self.pool_wide: Optional[_publish.PublishTransport] = None
+        self.unpool_wide: Optional[_publish.PublishTransport] = None
+        self._wide_refused: Optional[str] = None
+        #: The pair the armed forward uses (``armed``).
+        self._pool_t: Optional[_publish.PublishTransport] = None
+        self._unpool_t: Optional[_publish.PublishTransport] = None
         self.pool_layers: Tuple[int, ...] = ()
         self.unpool_layers: Tuple[int, ...] = ()
         self._built = False
@@ -199,6 +233,8 @@ class PublishedProjections:
             return False
         if rows > MAX_ROWS or self._refused is not None:
             return False
+        if SPLIT and rows > SPLIT_ROWS and self._wide_refused is not None:
+            return False
         if not self._built and (
             torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling()
         ):
@@ -225,6 +261,15 @@ class PublishedProjections:
         if self._refused is not None:
             yield
             return
+        wide = int(rows) > self.pool.max_rows
+        if wide and self.pool_wide is None:
+            # SPLIT, the wide pair refused (agreed over the group): these rows run the built-in
+            # projections on every rank alike, as stock's 449..512-row steps do.
+            yield
+            return
+        self._pool_t, self._unpool_t = (
+            (self.pool_wide, self.unpool_wide) if wide else (self.pool, self.unpool)
+        )
         self._armed = True
         self._rows = int(rows)
         self._unconsumed = 0
@@ -239,6 +284,7 @@ class PublishedProjections:
             self._armed = False
             self._rows = 0
             self._unconsumed = 0
+            self._pool_t = self._unpool_t = None
             if self.decode_qkv is not None:
                 self.decode_qkv.discard()
 
@@ -280,18 +326,20 @@ class PublishedProjections:
                 torch.device("cuda", torch.cuda.current_device()), self.mapping.tp_size
             )
         reason = _tp_agreement.agreed_refusal(self.mapping, reason)
+        narrow_rows = SPLIT_ROWS if SPLIT else MAX_ROWS
         if reason is None:
             try:
+                # Built first and in stock's order, so the <=448-row pair is the stock pair.
                 self.pool = _publish.PublishTransport(
                     self.mapping,
                     _publish.local_columns(_publish.POOL_HIDDEN, self.mapping.tp_size),
-                    MAX_ROWS,
+                    narrow_rows,
                     comm=self._comm,
                 )
                 self.unpool = _publish.PublishTransport(
                     self.mapping,
                     _publish.local_columns(_publish.UNPOOL_HIDDEN, self.mapping.tp_size),
-                    MAX_ROWS,
+                    narrow_rows,
                     comm=self._comm,
                 )
             except RuntimeError as error:
@@ -299,6 +347,29 @@ class PublishedProjections:
                 # every rank lands here alike.
                 self.pool = self.unpool = None
                 reason = f"a transport could not be built: {error}"
+        if reason is None and SPLIT:
+            try:
+                self.pool_wide = _publish.PublishTransport(
+                    self.mapping,
+                    _publish.local_columns(_publish.POOL_HIDDEN, self.mapping.tp_size),
+                    MAX_ROWS,
+                    comm=self._comm,
+                )
+                self.unpool_wide = _publish.PublishTransport(
+                    self.mapping,
+                    _publish.local_columns(_publish.UNPOOL_HIDDEN, self.mapping.tp_size),
+                    MAX_ROWS,
+                    comm=self._comm,
+                )
+            except RuntimeError as error:
+                # Agreed over the group like the narrow pair: every rank keeps the built-in
+                # projections at 449..MAX_ROWS rows alike.
+                self.pool_wide = self.unpool_wide = None
+                self._wide_refused = f"the {MAX_ROWS}-row transports could not be built: {error}"
+                logger.warning(
+                    f"[musespark_open] projection_publish: {self._wide_refused}; "
+                    f"{SPLIT_ROWS + 1}..{MAX_ROWS}-row decode steps run the built-in projections"
+                )
         if reason is not None:
             self._refused = reason
             logger.warning(
@@ -315,12 +386,36 @@ class PublishedProjections:
         self.unpool_layers = tuple(unpool_layers)
         self.pool.start_guard_watch("pool")
         self.unpool.start_guard_watch("unpool")
+        pairs = [(self.pool, self.unpool)]
+        if self.pool_wide is not None:
+            self.pool_wide.start_guard_watch("pool_wide")
+            self.unpool_wide.start_guard_watch("unpool_wide")
+            pairs.append((self.pool_wide, self.unpool_wide))
+            # The pool consumer is compiled per transport capacity (CuTe, cached): compile the
+            # wide pair's here, eagerly, so a 449..MAX_ROWS-row forward never compiles under a
+            # capture (stock compiles its one capacity at its first armed forward, also eager).
+            compile_fn = getattr(_pool, "_compile", None)
+            if compile_fn is not None and not torch.cuda.is_current_stream_capturing():
+                compile_fn(
+                    self.pool_wide.device.index,
+                    self.pool_wide.world,
+                    self.pool_wide.max_rows,
+                    False,
+                    int(_publish.GUARD_NS),
+                    False,
+                    bool(getattr(_pool, "_NORM_PREFETCH", False)),
+                )
+        top = MAX_ROWS if self._wide_refused is None else SPLIT_ROWS
         logger.info(
-            f"[musespark_open] projection_publish: decode steps of {MIN_ROWS}..{MAX_ROWS} rows publish "
+            f"[musespark_open] projection_publish: decode steps of {MIN_ROWS}..{top} rows publish "
             f"the pool slice from {len(pool_layers)} layers and the unpool slice from "
-            f"{len(unpool_layers)} layers into multicast transports "
-            f"({(self.pool.nbytes + self.unpool.nbytes) / 2**20:.1f} MiB per rank, "
-            f"{(self.pool.allocated + self.unpool.allocated) / 2**20:.1f} MiB of device memory)"
+            f"{len(unpool_layers)} layers into multicast transports ("
+            + " + ".join(
+                f"{p.max_rows}-row pair {(p.nbytes + u.nbytes) / 2**20:.1f} MiB per rank, "
+                f"{(p.allocated + u.allocated) / 2**20:.1f} MiB of device memory"
+                for p, u in pairs
+            )
+            + ")"
         )
 
     def _report(self, site: str, rows: int) -> None:
@@ -345,10 +440,10 @@ class PublishedProjections:
         """The slot the rank's slice GEMM of ``module`` just published into, or None when this
         layer's site does not publish."""
         if module is moe.pooler:
-            site, transport = "pool", self.pool
+            site, transport = "pool", self._pool_t
             buffer = getattr(moe, "_published_pool_buffer", None)
         elif module is moe.unpooler:
-            site, transport = "unpool", self.unpool
+            site, transport = "unpool", self._unpool_t
             buffer = getattr(moe, "_published_unpool_buffer", None)
         else:
             return None
@@ -403,7 +498,7 @@ class PublishedProjections:
         """The pre-expert NVFP4 input from the published pool slot ``pooled``, or None when
         ``pooled`` is not this layer's slot."""
         buffer = getattr(moe, "_published_pool_buffer", None)
-        if buffer is None or not self.pool.is_slot(pooled, buffer, self._rows):
+        if buffer is None or not self._pool_t.is_slot(pooled, buffer, self._rows):
             return None
         args = _pool_args(moe)
         if args is None:
@@ -413,7 +508,12 @@ class PublishedProjections:
             )
         gain, global_scale = args
         fp4, scale = _pool.pool_publish_rmsnorm_fp4quant(
-            self.pool, buffer, self._rows, gain, global_scale, moe.pre_expert_norm.variance_epsilon
+            self._pool_t,
+            buffer,
+            self._rows,
+            gain,
+            global_scale,
+            moe.pre_expert_norm.variance_epsilon,
         )
         self._unconsumed -= 1
         return Fp4QuantizedTensor(fp4, scale, is_sf_swizzled=False)
@@ -430,7 +530,7 @@ class PublishedProjections:
         """The post-FFN join's ``(updated, next_input)`` from the published unpool slot
         ``branch``, or None when ``branch`` is not this layer's slot."""
         buffer = getattr(join, "_published_unpool_buffer", None)
-        if buffer is None or not self.unpool.is_slot(branch, buffer, self._rows):
+        if buffer is None or not self._unpool_t.is_slot(branch, buffer, self._rows):
             return None
         rows = self._rows
         if not (
@@ -449,7 +549,7 @@ class PublishedProjections:
         target = getattr(join, "_decode_qkv_target", None)
         if self.decode_qkv is not None and target is not None:
             updated, next_input, values, scales = _publish.unpool_publish_join_mxfp8(
-                self.unpool,
+                self._unpool_t,
                 buffer,
                 rows,
                 residual,
@@ -464,8 +564,11 @@ class PublishedProjections:
             self.decode_qkv.offer(target, next_input, values, scales)
             self._unconsumed -= 1
             return updated, next_input
+        # pdlB: a capture layer's join also stores the DFlash capture view capture_fold handed it
+        # (``_capture_fold``) when the cluster join runs; else capture_fold makes the built-in capture.
+        capture = getattr(join, "_capture_fold", None)
         joined = _publish.unpool_publish_join(
-            self.unpool,
+            self._unpool_t,
             buffer,
             rows,
             residual,
@@ -476,7 +579,10 @@ class PublishedProjections:
             eps,
             next_norm.variance_epsilon,
             join._preqkv_norm_fp32,
+            capture=capture,
         )
+        if capture is not None and _publish.capture_stored():
+            join._capture_stored = True
         self._unconsumed -= 1
         return joined
 

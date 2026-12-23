@@ -344,6 +344,53 @@ class _PerProcessFile:
             self._file.flush()
 
 
+#: ``TLLM_LOG_PIPE_MB=<MiB>`` (default unset: unchanged): when stdout / stderr are pipes (a process launcher reading
+#: them), grow their kernel buffers to this size (capped at ``/proc/sys/fs/pipe-max-size``). This covers writers the
+#: TRT-LLM logger does not own (``print``, C++ logs): a slow pipe reader then stalls them only after the larger
+#: buffer fills.
+PIPE_MB_ENV_VARIABLE = "TLLM_LOG_PIPE_MB"
+
+
+def _set_pipe_size(fd: int, mb: float) -> str:
+    """Grow the kernel buffer of pipe ``fd`` to ``mb`` MiB; returns the new size, ``-`` (not a pipe) or the error."""
+    try:
+        import fcntl
+        import stat
+
+        if mb <= 0 or not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return "-"
+        want = int(mb * (1 << 20))
+        try:
+            with open("/proc/sys/fs/pipe-max-size") as f:
+                want = min(want, int(f.read().strip()))
+        except OSError:
+            pass
+        return str(fcntl.fcntl(fd, getattr(fcntl, "F_SETPIPE_SZ", 1031), want))
+    except Exception as ex:  # never raise from logging setup
+        return f"err:{type(ex).__name__}"
+
+
+def _grow_std_pipes(environ=None) -> None:
+    """Apply ``TLLM_LOG_PIPE_MB`` to fd 1 and fd 2 and report the result once on stderr."""
+    environ = os.environ if environ is None else environ
+    raw = (environ.get(PIPE_MB_ENV_VARIABLE, "") or "").strip()
+    if not raw:
+        return
+    try:
+        mb = float(raw)
+    except ValueError:
+        sys.stderr.write(f"[TRT-LLM] [W] {PIPE_MB_ENV_VARIABLE}={raw!r} is not a number; ignored\n")
+        return
+    fd1, fd2 = _set_pipe_size(1, mb), _set_pipe_size(2, mb)
+    try:
+        sys.stderr.write(
+            f"[TRT-LLM] [I] {PIPE_MB_ENV_VARIABLE}={raw} pid={os.getpid()} fd1={fd1} fd2={fd2}\n"
+        )
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def _make_handlers(environ=None, stream=None) -> list:
     """The TRT-LLM logger's handlers.
 
@@ -462,6 +509,7 @@ class Logger(metaclass=Singleton):
         # TLLM_LOG_DIR adds this process's own file and keeps stdout for warnings and errors (see _make_handlers).
         for handler in _make_handlers():
             self._logger.addHandler(handler)
+        _grow_std_pipes()
 
         # Parse per-module log level overrides.
         self._module_levels: Dict[str, int] = {}

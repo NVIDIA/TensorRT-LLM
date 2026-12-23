@@ -6,7 +6,7 @@
 # (flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py, https://github.com/flashinfer-ai/flashinfer),
 # licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 # Modified by NVIDIA CORPORATION & AFFILIATES.
-# ruff: noqa: E402
+# ruff: noqa: E402, E501
 """Blackwell low-M BF16/FP16 GEMM with an in-kernel cluster split-K reduction.
 
 Each cluster rank accumulates an exact K slice in FP32. Peers publish partials
@@ -1476,6 +1476,10 @@ _WIDE64_MAX_M = 64
 #: The kernel-N tiles ``wide64`` adds: 64, and 128 for ``run_splitk_dense_tiles``'s one-token-tile
 #: launch of 65..128 rows (validation only; same kernel code, a row's bits still its split_k's).
 _WIDE64_MMA_N = (64, 128)
+#: MUSESPARK_OPEN_TOPK_DRAFT40=1 (default off): wide64 also validates the 40- and 48-token tiles the TP8 drafter's 40 / 48-row
+#: calls take (fixed_low_m_gemm). Validation only: the kernel code is generic in mma_n; split_k fixes every element's bits.
+if __import__("os").environ.get("MUSESPARK_OPEN_TOPK_DRAFT40", "0") == "1":
+    _WIDE64_MMA_N = (40, 48, 64, 128)
 
 
 def _wide64_enabled() -> bool:

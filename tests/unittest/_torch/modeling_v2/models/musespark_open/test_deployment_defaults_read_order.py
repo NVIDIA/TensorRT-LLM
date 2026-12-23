@@ -199,6 +199,237 @@ MOVED_PROFILES: dict[str, set[str]] = {
     },
 }
 
+#: The release line's switches (``deployment_defaults.SM107_RELEASE``) the recipes set in the role environment until
+#: they moved into the sm107 profiles: every place that names one, with when it runs (see MOVED_READERS).
+_MSO = "_torch/_experimental/modeling_v2/models/musespark_open/"
+SM107_MOVED_READERS: dict[str, set[str]] = {
+    # The sm107 targets' modules: ``route`` imports them after ``apply`` (module-level readers are in IMPORT_READERS).
+    "MUSESPARK_OPEN_DLF_HOP_CLUSTERLESS": {
+        f"{_MV}sm_107__tep/ops/allreduce/drafter_hop.py:DrafterHopWorkspace.__init__",
+    },
+    "MUSESPARK_OPEN_DLF_HOP_TRIGGER": {
+        f"{_MV}sm_107__tep/ops/allreduce/drafter_hop.py:DrafterHopWorkspace.__init__",
+    },
+    "MUSESPARK_OPEN_DRAFTER_HOP_TWO_SHOT_BF16": {
+        f"{_MV}sm_107__tep/kernels/drafter_hops/hops.py:<module>",
+    },
+    "MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK": {
+        f"{_MV}sm_107__tep/ops/embedding/replicated_gather.py:local_row_enabled",
+    },
+    "MUSESPARK_OPEN_DRAFTER_QKV_PIN": {
+        f"{_MV}sm_107__tep/kernels/drafter_gemm_pin/pin.py:_qkv_knob_rows",
+    },
+    "MUSESPARK_OPEN_DRAFTER_QKV_PIN__ROWS": {
+        f"{_MV}sm_107__tep/kernels/drafter_gemm_pin/pin.py:_qkv_knob_rows",
+    },
+    "MUSESPARK_OPEN_DRAFT_HEAD_TAIL": {
+        f"{_MV}sm_107__tep/kernels/draft_head/head_tail.py:install",
+        f"{_MV}sm_107__tep/kernels/draft_head/head_tail.py:mode_from_env",
+    },
+    "MUSESPARK_OPEN_DRAFT_HEAD_TAIL__MAX_REQUESTS": {
+        f"{_MV}sm_107__tep/kernels/draft_head/head_tail.py:max_requests_from_env",
+    },
+    "MUSESPARK_OPEN_DSH_ROWSHARD_FAN": {f"{_MV}sm_107__tep/kernels/drafter_hops/hops.py:<module>"},
+    "MUSESPARK_OPEN_DSH_ROWSHARD_MIN_ROWS": {
+        f"{_MV}sm_107__tep/kernels/drafter_hops/hops.py:<module>",
+    },
+    "MUSESPARK_OPEN_EDGE_PEX": {
+        f"{_MV}sm_107__tep/kernels/replicated_experts/ring_buddy.py:_edge_pex_wrap",
+    },
+    "MUSESPARK_OPEN_H1_GROUP_ROWS": {
+        f"{_MV}sm_107__tep/kernels/h1_shared/install.py:H1Moe._h1_serves",
+        f"{_MV}sm_107__tep/kernels/h1_shared/install.py:H1State.__init__",
+        f"{_MV}sm_107__tep/kernels/h1_shared/install.py:install",
+    },
+    "MUSESPARK_OPEN_H1_PLACEFREE": {
+        f"{_MV}sm_107__tep/kernels/h1_shared/install.py:<module>",
+        f"{_MV}sm_107__tep/ops/moe/h1_ep_router.py:<module>",
+    },
+    "MUSESPARK_OPEN_H1_POOL_TACTIC": {f"{_MV}sm_107__tep/ops/comm/projection_publish.py:<module>"},
+    "MUSESPARK_OPEN_H1_TCX": {f"{_MV}sm_107__tep/ops/moe/h1_ep_router.py:<module>"},
+    "MUSESPARK_OPEN_H1_TCX_MODE": {f"{_MV}sm_107__tep/ops/moe/h1_ep_router.py:<module>"},
+    "MUSESPARK_OPEN_LOWDENSE_FC_TP8_ROWS": {f"{_MV}sm_107__tep/spec_worker.py:<module>"},
+    "MUSESPARK_OPEN_LOWFRONT2_RRS_MODE": {
+        f"{_MV}sm_107__tep/kernels/router_gemm/router.py:<module>",
+        f"{_MV}sm_107__tep/ops/moe/router_row_split.py:<module>",
+    },
+    "MUSESPARK_OPEN_LOWJUMP_DA_MODE": {f"{_MV}sm_107__tep/ops/moe/ring_buddy_assign.py:<module>"},
+    "MUSESPARK_OPEN_LOWJUMP_DA_MODE__MIN_ROWS": {
+        f"{_MV}sm_107__tep/ops/moe/ring_buddy_assign.py:<module>",
+    },
+    "MUSESPARK_OPEN_LOWMOE_FOLDX": {f"{_MV}sm_107__tep/ops/moe/router_fold.py:<module>"},
+    "MUSESPARK_OPEN_PDLB_FOLD": {f"{_MV}sm_107__tep/kernels/capture_fold/fold.py:<module>"},
+    "MUSESPARK_OPEN_PDLC_ONE_STREAM_DEFER_CLOSE": {f"{_MV}sm_107__tep/dispatch.py:<module>"},
+    "MUSESPARK_OPEN_PDLC_STAGE_SLOT_IDS": {f"{_MV}sm_107__tep/runtime.py:<module>"},
+    "MUSESPARK_OPEN_PEX_ROWS_SLOTS": {f"{_MV}sm_107__tep/ops/moe/pex_kernel.py:<module>"},
+    "MUSESPARK_OPEN_PP_FMK_V53": {
+        f"{_MV}sm_107__pp/kernels/fmk_pure_context_fmha/stage_library.py:<module>",
+    },
+    "MUSESPARK_OPEN_PREFILL_CUTEDSL_MAX_ROWS": {
+        f"{_MV}sm_107__tep/kernels/prefill_cutedsl_experts/install.py:<module>",
+    },
+    "MUSESPARK_OPEN_PROJECTION_PUBLISH_MAX_ROWS": {
+        f"{_MV}sm_107__tep/kernels/projection_publish/publish.py:<module>",
+    },
+    "MUSESPARK_OPEN_RB_SPLIT": {f"{_MV}sm_107__tep/ops/moe/ring_buddy_cuda16.py:<module>"},
+    "MUSESPARK_OPEN_ROUTER_TCX": {f"{_MV}sm_107__tep/ops/moe/router_push.py:<module>"},
+    "MUSESPARK_OPEN_ROUTER_TCX__MAX_ROWS": {f"{_MV}sm_107__tep/ops/moe/router_push.py:<module>"},
+    "MUSESPARK_OPEN_ROUTER_TCX__MIN_ROWS": {f"{_MV}sm_107__tep/ops/moe/router_push.py:<module>"},
+    "MUSESPARK_OPEN_RSOPT_COMPACT_Q": {
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:<module>",
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:_e2_parse_knobs",
+    },
+    "MUSESPARK_OPEN_RSOPT_E2": {
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:_e2_parse_knobs",
+    },
+    "MUSESPARK_OPEN_RSOPT_E2_MAX_ROWS": {
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:_e2_parse_knobs",
+    },
+    "MUSESPARK_OPEN_RSOPT_E2_XCHG": {
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:<module>",
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:_e2_parse_knobs",
+    },
+    "MUSESPARK_OPEN_RSOPT_FAST": {
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:<module>",
+        f"{_MV}sm_107__tep/kernels/split_sampler/target_head.py:_e2_parse_knobs",
+    },
+    "MUSESPARK_OPEN_SAMPLED_WALK_TAIL": {f"{_MV}sm_107__tep/kernels/verify_fold/fold.py:<module>"},
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_KF_WINDOW": {
+        f"{_MV}sm_107__tep/drafter.py:<module>",
+        f"{_MV}sm_107__tep/kernels/wide_drafter_window_attention/attention.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_KF_WINDOW__MAX_REQUESTS": {
+        f"{_MV}sm_107__tep/kernels/wide_drafter_window_attention/attention.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW": {
+        f"{_MV}sm_107__tep/drafter.py:<module>",
+        f"{_MV}sm_107__tep/kernels/wide_drafter_window_attention/attention.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MAX_REQUESTS": {
+        f"{_MV}sm_107__tep/kernels/wide_drafter_window_attention/attention.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW__MIN_REQUESTS": {
+        f"{_MV}sm_107__tep/kernels/wide_drafter_window_attention/attention.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5": {
+        f"{_MV}sm_107__tep/ops/attention/swa_block.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2": {
+        f"{_MV}sm_107__tep/ops/attention/swa_t5o2_tep8.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__BDDF_MAX_REQUESTS": {
+        f"{_MV}sm_107__tep/ops/attention/swa_block.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5_O2__OTC": {
+        f"{_MV}sm_107__tep/ops/attention/swa_t5_otc.py:<module>",
+    },
+    "MUSESPARK_OPEN_SM107_TEP8_SWA_KF_T5__MIN_REQUESTS": {
+        f"{_MV}sm_107__tep/ops/attention/swa_block.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP16_ASSIGN_CUDA": {f"{_MV}sm_107__tep/ops/moe/ring_buddy_assign.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE": {
+        f"{_MV}sm_107__tep/ops/moe/finalize_allreduce_transport.py:<module>",
+        f"{_MV}sm_107__tep/ops/moe/ring_buddy_assign.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS__PA1K": {
+        f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>",
+        f"{_MV}sm_107__tep/ops/moe/pex_kernel.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_PEX16_EXPERTS__PA1K_MIN_ROWS": {
+        f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_PEXS_T8": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEXS_T8__ARMED": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__CLAIM": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__DIE": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__ENTRY": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__FC2K": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__PA1K": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_PEX_EXPERTS__RXF": {f"{_MV}sm_107__tep/ops/moe/pex_experts.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_ROUTER_FOLD": {f"{_MV}sm_107__tep/kernels/router_gemm/router.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_ROUTER_FOLD__TRIGGER": {
+        f"{_MV}sm_107__tep/kernels/router_gemm/router.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_ROUTER_TC_DEFAULT": {f"{_MV}sm_107__tep/ops/moe/router_push.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_ROUTE_RSEL": {f"{_MV}sm_107__tep/ops/moe/router_push.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE": {
+        f"{_MV}sm_107__tep/weights.py:_shared_ep_bf16_ring_wide",
+        f"{_MV}sm_107__tep/weights.py:install_loaded_features",
+    },
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_WIN64": {
+        f"{_MV}sm_107__tep/ops/moe/shared_ep_assign.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_EXPERT_KF01C71": {
+        f"{_MV}sm_107__tep/ops/moe/shared_ep_cute_experts.py:SharedEpCuteExpertsSm107Chain.__init__",
+        f"{_MV}sm_107__tep/ops/moe/shared_ep_cute_experts.py:make",
+    },
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_FC1_PDL": {
+        f"{_MV}sm_107__tep/kernels/shared_ep/install.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_POOL_PRIORITY_MIN_ROWS": {
+        f"{_MV}sm_107__tep/kernels/shared_ep/install.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_SHARED_EP_PREFERRED_CONFIG": {
+        f"{_MV}sm_107__tep/kernels/shared_ep/install.py:SharedEpState.tile_config",
+        f"{_MV}sm_107__tep/kernels/shared_ep/install.py:preferred_config",
+    },
+    "MUSESPARK_OPEN_TEP8_TILE_FAST": {f"{_MV}sm_107__tep/ops/moe/ring_buddy_assign.py:<module>"},
+    "MUSESPARK_OPEN_TEP8_WIDE64_TOKEN_TILE": {
+        f"{_MV}sm_107__tep/kernels/dense_gemms/dispatcher.py:<module>",
+    },
+    "MUSESPARK_OPEN_TEP8_WIDE_HOP_MAX_ROWS": {f"{_MV}sm_107__tep/layers.py:<module>"},
+    "MUSESPARK_OPEN_TOPK_DRAFT40": {
+        f"{_MV}sm_107__tep/ops/gemm/fixed_low_m_gemm.py:configure",
+        f"{_MV}sm_107__tep/ops/gemm/splitk_gemm.py:<module>",
+    },
+    "MUSESPARK_OPEN_TOPK_EDGE40": {f"{_MV}sm_107__tep/kernels/edge_pex/edgepex_op.py:<module>"},
+    "MUSESPARK_OPEN_TOPK_GATHER_TRIGGER": {
+        f"{_MV}sm_107__tep/ops/comm/pool_gather_fp4quant.py:<module>",
+    },
+    "MUSESPARK_OPEN_TOPSTEP_POOL_TRIGGER": {
+        f"{_MV}sm_107__tep/ops/comm/pool_publish_fp4quant.py:<module>",
+    },
+    "MUSESPARK_OPEN_TSS_INLINE_ROWS": {
+        f"{_MV}sm_107__tep/ops/runtime/step_commit_inline.py:<module>",
+    },
+    "MUSESPARK_OPEN_TSS_INLINE_WORDS": {
+        f"{_MV}sm_107__tep/ops/runtime/step_commit_inline.py:<module>",
+    },
+    "MUSESPARK_OPEN_TSS_QKV_DEEP_RING": {
+        f"{_MV}sm_107__tep/kernels/dense_gemms/dispatcher.py:wide_steps",
+    },
+    # routing.apply_deployment_defaults runs expert_cubins.apply after deployment_defaults.apply.
+    "MUSESPARK_OPEN_EXPERT_CUBINS": {
+        f"{_MSO}expert_cubins.py:apply",
+        f"{_MSO}expert_cubins.py:resolve",
+    },
+    # The executor: PyExecutor.__init__ and later (pp_stage_agree reads the executor's environment snapshot).
+    "TLLM_GEN_BURST_BASE": {"_torch/pyexecutor/py_executor.py:_GenBurstCap.__init__"},
+    "TLLM_GEN_BURST_GATE": {
+        "_torch/pyexecutor/py_executor.py:PyExecutor.__init__",
+        "_torch/pyexecutor/py_executor.py:_GenBurstCap.__init__",
+    },
+    "TLLM_GEN_BURST_MHI": {"_torch/pyexecutor/py_executor.py:_GenBurstCap.__init__"},
+    "TLLM_GEN_BURST_QOFF": {"_torch/pyexecutor/py_executor.py:_GenBurstCap.__init__"},
+    "TLLM_GEN_BURST_QTHR": {"_torch/pyexecutor/py_executor.py:_GenBurstCap.__init__"},
+    "TLLM_KV_ONBOARD_AHEAD": {"_torch/pyexecutor/kv_cache/onboard_ahead.py:OnboardAhead.from_env"},
+    "TLLM_PP_EARLY_KV_SEND": {"_torch/pyexecutor/py_executor.py:PyExecutor._init_pp_early_kv_send"},
+    "TLLM_PP_STAGE_AGREE_EARLY_ACCEPT": {
+        "_torch/pyexecutor/pp_stage_agree.py:early_accept_setting",
+    },
+    # The KV cache transceiver's import (create_kv_cache_transceiver, after the model); in IMPORT_READERS.
+    "TRTLLM_ADMHOST_DESCRIBE_SHADOW": {
+        "_torch/disaggregation/resource/cache_reuse.py:<module>",
+        "_torch/disaggregation/resource/cache_reuse.py:_shadow_every",
+    },
+    "TRTLLM_ADMHOST_FAST_DESCRIBE": {"_torch/disaggregation/resource/cache_reuse.py:<module>"},
+    # The head sampler's CUDA source: a function-local static, read at its first draft-path call.
+    "MUSESPARK_OPEN_DRAFT_PATH_LATTICE": set(),
+}
+MOVED_READERS.update(SM107_MOVED_READERS)
+
 
 def _sites(keys: set[str]) -> dict[str, set[str]]:
     """``<file>:<scope>`` of every place under tensorrt_llm/ (but the profiles) that names one of ``keys``: a string
@@ -281,6 +512,12 @@ def test_the_moved_switches_are_in_their_profiles():
     assert not missing, (
         f"switches the recipes no longer set are missing from their profiles: {missing}"
     )
+
+
+def test_the_sm107_moved_switches_are_the_release_table():
+    """Every switch of ``SM107_RELEASE`` is listed above with its readers, and nothing else is."""
+    dd = _defaults_module()
+    assert set(SM107_MOVED_READERS) == set().union(*map(set, dd.SM107_RELEASE.values()))
 
 
 def test_every_reader_of_a_moved_switch_runs_after_the_defaults():

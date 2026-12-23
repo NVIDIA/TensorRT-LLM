@@ -491,6 +491,12 @@ class _Publication:
         self.workspace = type(
             "W", (), {"max_rows": window.max_rows, "fb_layout": True, "ranks": 8}
         )()
+        # The production methods read the armed step's space through ``_space`` (e1aaa210): one
+        # workspace, no second (hop128) workspace, no armed row count.
+        self.wide = None
+        self.rows = None
+        self.views = None
+        self._space = wide.DirectPublication._space.__get__(self)
         self.chunk_view = wide.DirectPublication.chunk_view.__get__(self)
         self.target_slots = wide.DirectPublication.target_slots.__get__(self)
 
@@ -3253,6 +3259,137 @@ def test_w10c_census_every_slot_element_once_with_its_final_value(census_carveou
         assert bool((early > 0).all()), f"{where}: {int((early == 0).sum())} elements unobserved"
         assert torch.equal(slot, chunks.view(torch.int16)), where
         assert bool((buf[rows:] == pp._SENTINEL_I16).all()), f"{where}: wrote past its slot"
+
+
+# --------------------------------------------------------------------------------------------------
+# W10d: POOL_CARVEOUT_MID: the right-sized pool tile 64x32s3 at 65..96 rows on the served path
+# --------------------------------------------------------------------------------------------------
+W10D_ROWS = [65, 72, 80, 96]
+W10D_TACTIC = (64, 32, 4, 3)
+
+
+@pytest.fixture(scope="module")
+def census_carveout_mid():
+    sk = _module("ops.gemm.splitk_gemm")
+    pp = _module("ops.comm.projection_publish")
+    sk.configure(wide64=True, right_sized=(W10D_TACTIC,), carveout=100)
+
+    def conf(mid: int):
+        # the served tep8_publish_splitk settings (MAX_ROWS 256, 64x64 wide tiles from 97 rows, POOL_CARVEOUT 64x32s3)
+        pp.configure(
+            tep8_publish_splitk=True,
+            tep8_publish_splitk_max_rows=256,
+            tep8_publish_splitk_wide_pool_tile="64x64",
+            tep8_publish_splitk_wide_unpool_tile="64x64",
+            tep8_publish_splitk_wide_tile_min_rows=97,
+            tep8_publish_splitk_pool_carveout_tactic=W10D_TACTIC,
+            tep8_publish_splitk_pool_carveout_tile="64x32s3",
+            tep8_publish_splitk_pool_carveout_mid_min_rows=mid,
+        )
+        assert pp._splitk_publisher() is not None
+
+    try:
+        with torch.no_grad():
+            yield sk, pp, conf
+    finally:
+        pp.configure()
+        sk.configure()
+
+
+@pytest.mark.parametrize("rows", W10D_ROWS)
+def test_w10d_pool_carveout_mid_served_path_bits_and_census(census_carveout_mid, monkeypatch, rows):
+    """``publish_projection`` (the served entry point, the PDL B fold's too) at 65..96 rows: with
+    POOL_CARVEOUT_MID_MIN_ROWS 65 the pool slice runs 64x32s3 (a spy on the launch), with 0 the served tile;
+    the slot is bit for bit the served path's; and the W10 census on the 64x32s3 path: a concurrent poller sees every
+    slot element only as the sentinel or its final value and every element as the sentinel at least once, nothing
+    past the slot written. Two trials per row count."""
+    sk, pp, conf = census_carveout_mid
+    k, n = pp.POOL_SLICE
+    taken = []
+    wide = pp._run_splitk_wide
+
+    def spy_wide(hidden, weight, slot, tactic):
+        taken.append(("wide", (tactic.mma_m, tactic.mma_n, tactic.split_k, tactic.ab_stages)))
+        return wide(hidden, weight, slot, tactic)
+
+    monkeypatch.setattr(pp, "_run_splitk_wide", spy_wide)
+    g = torch.Generator(device="cuda").manual_seed(3000 + rows)
+    for trial in range(2):
+        hidden = _randn(g, rows, k, 1.0 + trial)
+        if trial:
+            hidden[::7] = 0
+        weight = _randn(g, n, k, 0.02)
+        conf(0)
+        assert pp._splitk_state.get("carveout_pool") is None
+        served = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
+        pp.publish_projection(hidden, weight, served)
+        torch.cuda.synchronize()
+        conf(65)
+        assert pp._splitk_state.get("carveout_pool") == W10D_TACTIC
+        taken.clear()
+        out = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
+        pp.publish_projection(hidden, weight, out)
+        torch.cuda.synchronize()
+        assert taken == [("wide", W10D_TACTIC)], (rows, taken)
+        where = (rows, trial)
+        assert torch.equal(out.view(torch.int16), served.view(torch.int16)), where
+        buf = torch.full((rows + 8, n), pp._SENTINEL_I16, dtype=torch.int16, device="cuda")
+        slot = buf[:rows]
+        bad, early = _census_run(
+            pp,
+            lambda: pp.publish_projection(hidden, weight, slot.view(torch.bfloat16)),
+            slot,
+            served.view(torch.int16),
+        )
+        assert int(bad.sum()) == 0, f"{where}: {int((bad > 0).sum())} elements seen non-final"
+        assert bool((early > 0).all()), f"{where}: {int((early == 0).sum())} elements unobserved"
+        assert torch.equal(slot, served.view(torch.int16)), where
+        assert bool((buf[rows:] == pp._SENTINEL_I16).all()), f"{where}: wrote past its slot"
+
+
+def test_w10d_unpool_and_other_rows_keep_their_tiles(census_carveout_mid, monkeypatch):
+    """The band moves only the pool slice, and only inside MID_MIN..WIDE_TILE_MIN_ROWS - 1."""
+    sk, pp, conf = census_carveout_mid
+    conf(81)
+    run_dense, tactic_cls = pp._splitk_state["publisher"]
+    taken = []
+
+    def spy_dense(a, b, bias, out, pdl, tactic):
+        taken.append((tactic.mma_m, tactic.mma_n, tactic.split_k, tactic.ab_stages))
+        return run_dense(a, b, bias, out, pdl, tactic)
+
+    pp._splitk_state["publisher"] = (spy_dense, tactic_cls)
+    wide = pp._run_splitk_wide
+    monkeypatch.setattr(
+        pp,
+        "_run_splitk_wide",
+        lambda h, w, s, t: taken.append((t.mma_m, t.mma_n, t.split_k, t.ab_stages))
+        or wide(h, w, s, t),
+    )
+    g = torch.Generator(device="cuda").manual_seed(77)
+    served_pool = pp.TP8_PUBLISH_SPLITK_TACTICS[pp.POOL_SLICE]
+    for rows, site, want in (
+        (40, pp.POOL_SLICE, served_pool),
+        (72, pp.POOL_SLICE, served_pool),
+        (88, pp.POOL_SLICE, W10D_TACTIC),
+        (40, pp.UNPOOL_SLICE, pp.TP8_PUBLISH_SPLITK_TACTICS[pp.UNPOOL_SLICE]),
+        (88, pp.UNPOOL_SLICE, pp.TP8_PUBLISH_SPLITK_TACTICS[pp.UNPOOL_SLICE]),
+    ):
+        k, n = site
+        taken.clear()
+        out = torch.empty(rows, n, dtype=torch.bfloat16, device="cuda")
+        pp.publish_projection(_randn(g, rows, k), _randn(g, n, k, 0.02), out)
+        torch.cuda.synchronize()
+        assert taken == [tuple(want)], (rows, site, taken)
+
+
+@pytest.mark.parametrize("mid", [64, 449])
+def test_w10d_configure_refuses_bands_outside_their_rows(mid):
+    pp = _module("ops.comm.projection_publish")
+    before = (pp.TEP8_POOL_CARVEOUT_MID_MIN_ROWS, pp.TEP8_PUBLISH_SPLITK)
+    with pytest.raises(ValueError, match="pool_carveout_mid_min_rows"):
+        pp.configure(tep8_publish_splitk_pool_carveout_mid_min_rows=mid)
+    assert (pp.TEP8_POOL_CARVEOUT_MID_MIN_ROWS, pp.TEP8_PUBLISH_SPLITK) == before
 
 
 # --------------------------------------------------------------------------------------------------

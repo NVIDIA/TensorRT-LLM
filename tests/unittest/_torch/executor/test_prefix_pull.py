@@ -24,6 +24,7 @@ The fabric is the torn-access detector: it asserts that the owner still holds ev
 and the reader still holds every destination page when a write lands.
 """
 
+import dataclasses
 import hashlib
 import random
 import threading
@@ -35,6 +36,8 @@ import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.kv_cache import prefix_pull as px
+
+pytestmark = pytest.mark.cpu_only
 
 TPB = 4
 GROUPS = ("full", "swa", "draft")
@@ -232,8 +235,27 @@ class Faults:
     publish_fail_ranks: set = field(default_factory=set)  # owner ranks whose send never opens
 
 
+# Report lag of the emulated lagged PP agreement (TLLM_PP_DISAGG_LAGGED_CONSENSUS=1) for Worlds built
+# without an explicit ``lag``; 0 = the stock per-tick allgather.
+DEFAULT_LAG = 0
+# First-stage fast path (PrefixPullConfig.fast; only with a lag) for Worlds built without ``fast``.
+DEFAULT_FAST = False
+
+
 class World:
-    def __init__(self, seed=0, world_size=2, timeout_s=2.0, pin_ttl_s=2.0, max_write_steps=3):
+    def __init__(
+        self,
+        seed=0,
+        world_size=2,
+        timeout_s=2.0,
+        pin_ttl_s=2.0,
+        max_write_steps=3,
+        lag=None,
+        fast=None,
+    ):
+        self.lag = DEFAULT_LAG if lag is None else lag
+        self.fast = DEFAULT_FAST if fast is None else fast
+        self._lag_state = {}
         self.rng = random.Random(seed)
         self.clock = 0.0
         self.fabric = Fabric(self.rng, max_write_steps=max_write_steps)
@@ -241,7 +263,9 @@ class World:
         self.instances: Dict[str, List["FakeBackend"]] = {}
         self.services: Dict[str, List[px.PrefixPullService]] = {}
         self.queues: Dict[str, List[px.HoldUntilImportedQueue]] = {}
-        cfg = px.PrefixPullConfig(enabled=True, timeout_s=timeout_s, pin_ttl_s=pin_ttl_s)
+        cfg = px.PrefixPullConfig(
+            enabled=True, timeout_s=timeout_s, pin_ttl_s=pin_ttl_s, fast=self.fast
+        )
         for inst in ("owner", "reader"):
             coll = Collective(world_size)
             backends = [FakeBackend(self, inst, r, world_size, coll) for r in range(world_size)]
@@ -251,11 +275,36 @@ class World:
                 px.HoldUntilImportedQueue(FCFS(), service_lookup=(lambda s=s: s))
                 for s in self.services[inst]
             ]
+            if self.lag:
+                for s in self.services[inst]:
+                    s.set_lagged(True)
 
     def kv(self, inst, rank) -> FakeKV:
         return self.instances[inst][rank].kv
 
+    def _tick_lagged(self, inst):
+        """One iteration of pp_lagged_consensus.PPDisaggLaggedConsensus.step, in process: each
+        follower's report reaches the first stage ``lag`` iterations after it was built."""
+        svcs = self.services[inst]
+        n = len(svcs)
+        st = self._lag_state.setdefault(
+            inst, {"it": 0, "q": {r: [] for r in range(1, n)}, "latest": {}}
+        )
+        reports = [s.lagged_report() for s in svcs]
+        for r in range(1, n):
+            st["q"][r].append(reports[r])
+        if st["it"] - self.lag >= 0:
+            for r in range(1, n):
+                st["latest"][r] = st["q"][r].pop(0)
+        decision = svcs[0].lagged_decide(reports[0], [st["latest"].get(r) for r in range(1, n)])
+        for s in svcs:
+            s.lagged_apply(decision)
+        st["it"] += 1
+
     def tick(self, inst):
+        if self.lag:
+            self._tick_lagged(inst)
+            return
         errors = []
 
         def run(service):
@@ -376,6 +425,8 @@ class FakeBackend:
     def send_pull(self, source, msg):
         payload = msg.to_bytes()
         for r, service in enumerate(self.world.services[source.owner_ctx_endpoint]):
+            if msg.fast and r != 0:
+                continue  # fast path: the owner's first rank forwards it in its decision
             if r not in self.world.faults.drop_pull_to:
                 service.on_pull_message(payload)
         return True
@@ -572,6 +623,9 @@ def test_partial_owner_prefix_commits_longest_complete_chain():
 
 
 def test_no_park_when_local_hit_or_short_or_no_hint():
+    # A local hit is no longer a rank-local skip at registration (PP stages' caches
+    # diverge); the request parks for one agreement round, the first rank sends no pull, and every
+    # rank releases it as skipped:local_hit at the same decision.
     world = World()
     toks = _tokens(80)
     for r in range(2):
@@ -580,8 +634,14 @@ def test_no_park_when_local_hit_or_short_or_no_hint():
     world.submit(4, _tokens(6), num_tokens=6)  # shorter than two blocks
     for q in world.queues["reader"]:
         q.add_requests([SimpleNamespace(id=5, request=SimpleNamespace(py_scheduling_params=None))])
-        assert q.num_parked() == 0 and len(q) == 3
-    assert not any(s.imports for s in world.services["reader"])
+        assert q.num_parked() == 1 and len(q) == 3
+    world.drain()
+    assert world.popped() == [[(3, "skipped:local_hit"), (4, None), (5, None)]] * 2
+    for r in range(2):
+        assert world.services["reader"][r].counters.get("skip_local_hit") == 1
+        assert world.services["reader"][r].counters.get("pulls_sent") == 0
+        assert world.services["owner"][r].counters.get("owner_pulls_received") == 0
+    _assert_nothing_held(world)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -921,3 +981,303 @@ def test_create_waiting_queue_knob_off_is_plain(monkeypatch):
     wrapped = waiting_queue.create_waiting_queue(WaitingQueuePolicy.FCFS)
     assert isinstance(wrapped, px.HoldUntilImportedQueue)
     assert type(wrapped.inner) is waiting_queue.FCFSWaitingQueue
+
+
+# ---------------------------------------------------------------------------------------------
+# Lagged PP agreement (TLLM_PP_DISAGG_LAGGED_CONSENSUS=1): the same scenarios with the follower
+# reports reaching the first stage ``lag`` iterations late.
+# ---------------------------------------------------------------------------------------------
+
+_LAGGED_SCENARIOS = [
+    "test_owner_queue_length_keeps_the_owner_polling_while_a_lease_lives",
+    "test_reader_local_prefix_moves_only_missing_blocks",
+    "test_partial_owner_prefix_commits_longest_complete_chain",
+    "test_owner_depth_mismatch_is_refused",
+    "test_unverified_write_is_never_committed",
+    "test_owner_silent_reader_times_out",
+    "test_pull_reaching_one_owner_rank_expires_without_claim",
+    "test_owner_pin_ttl_releases_when_reader_never_takes_the_offer",
+    "test_cancel_while_write_in_flight_frees_only_when_quiet",
+    "test_owner_publish_failure_on_one_rank_aborts_and_frees_on_every_rank",
+    "test_queue_length_is_identical_on_every_rank_between_ticks",
+    "test_release_order_is_front_of_queue_and_identical_on_ranks",
+    "test_randomized_cycles_hold_all_invariants",
+]
+
+
+@pytest.mark.parametrize("lag", [1, 2, 4])
+@pytest.mark.parametrize("scenario", _LAGGED_SCENARIOS)
+def test_lagged_agreement_scenarios(monkeypatch, lag, scenario):
+    monkeypatch.setitem(globals(), "DEFAULT_LAG", lag)
+    assert World().lag == lag
+    globals()[scenario]()
+
+
+@pytest.mark.parametrize("lag", [1, 3])
+@pytest.mark.parametrize("mode", [px.MOVE, px.COPY])
+def test_lagged_agreement_commits_identical_pages(monkeypatch, lag, mode):
+    monkeypatch.setitem(globals(), "DEFAULT_LAG", lag)
+    test_pull_commits_identical_pages_and_releases(mode)
+
+
+def test_lagged_decide_waits_for_every_follower_and_never_redecides():
+    world = World(lag=3)
+    toks = _tokens(80)
+    _seed_owner(world, toks, 64)
+    world.submit(1, toks, num_tokens=64)
+    claims = []
+    for _ in range(400):
+        world.step()
+        claims.append(sum(1 for op, _ in world.kv("owner", 0).log if op == "claim"))
+    assert claims[-1] == 1  # claimed once, although stale follower reports kept "arrived" for 3 its
+    assert claims[2] == 0  # nothing decided before the first follower report landed
+    assert world.popped() == [[(1, "committed")], [(1, "committed")]]
+    _assert_nothing_held(world)
+    _assert_rank_logs_equal(world)
+
+
+def test_lagged_expiry_tombstones_a_rank_that_never_saw_the_pull():
+    world = World(lag=2, pin_ttl_s=0.3, timeout_s=0.5)
+    toks = _tokens(80)
+    _seed_owner(world, toks, 64)
+    world.faults.drop_pull_to = {1}
+    world.submit(1, toks, num_tokens=64)
+    world.drain()
+    for r in range(2):
+        svc = world.services["owner"][r]
+        assert svc.counters.get("owner_pull_expired") == 1
+        assert all(x.state == px.LeaseState.RELEASED for x in svc.leases.values())
+        assert svc.num_background_work() == 0
+    assert not any(op == "claim" for op, _ in world.kv("owner", 0).log)
+    _assert_nothing_held(world)
+
+
+def test_lagged_wire_round_trips():
+    d = px.Decisions(
+        claim=[3],
+        offer={3: 64},
+        owner_complete=[1],
+        owner_abort=[2],
+        owner_free=[4],
+        import_offer={5: 32},
+        import_commit=[6],
+        import_abort={7: "timeout"},
+        import_free=[8],
+    )
+    assert px.Decisions.from_wire(d.to_wire()) == d
+
+
+@pytest.mark.parametrize("lag", [0, 2])
+def test_first_pull_to_an_owner_is_an_unparked_copy_warmup(lag):
+    """A cold owner/reader pair is warmed by an unparked copy-mode pull with its own timeout;
+    later hints naming the same owner park as usual."""
+    world = World(lag=lag)
+    for svc in world.services["reader"] + world.services["owner"]:
+        svc.config = dataclasses.replace(svc.config, warm=True, warm_timeout_s=30.0)
+    toks = _tokens(80)
+    _seed_owner(world, toks, 64)
+    world.submit(7, toks, num_tokens=64, mode=px.MOVE)
+    # Not parked: the request is schedulable at once and is handed straight to the inner queue.
+    assert [q.num_parked() for q in world.queues["reader"]] == [0, 0]
+    assert all(bool(q) for q in world.queues["reader"])
+    # A hint naming the same owner while its warm-up is in flight is not parked either.
+    world.submit(9, _tokens(80, seed=9), num_tokens=64, mode=px.MOVE)
+    assert [q.num_parked() for q in world.queues["reader"]] == [0, 0]
+    world.drain()
+    assert world.popped() == [[(7, None), (9, None)], [(7, None), (9, None)]]
+    assert all(s.counters.get("skip_warming") == 1 for s in world.services["reader"])
+    for r in range(2):
+        snap = world.services["reader"][r].counters.snapshot()
+        assert snap.get("warm_started") == 1 and snap.get("warm_committed") == 1
+        assert "imports_committed" not in snap and snap["import_p90_ms"] is None
+        assert world.kv("reader", r).probe(toks, "s") == 64
+        assert not world.kv("owner", r).demoted  # copy mode: the owner chain is not demoted
+    _assert_nothing_held(world)
+    # The next hint naming the same owner parks and pulls as usual.
+    toks2 = _tokens(80, seed=5)
+    _seed_owner(world, toks2, 64)
+    world.submit(8, toks2, num_tokens=64, mode=px.MOVE)
+    assert [q.num_parked() for q in world.queues["reader"]] == [1, 1]
+    world.drain()
+    assert world.popped() == [[(8, "committed")], [(8, "committed")]]
+    _assert_nothing_held(world)
+
+
+def test_warmup_is_off_without_the_pull_and_on_by_default_with_it():
+    assert not px.PrefixPullConfig.from_env({}).warm
+    assert px.PrefixPullConfig.from_env({px.PREFIX_PULL_ENV: "1"}).warm
+    assert not px.PrefixPullConfig.from_env(
+        {px.PREFIX_PULL_ENV: "1", px.PREFIX_PULL_WARM_ENV: "0"}
+    ).warm
+
+
+def test_an_aborted_warmup_reopens_parking_at_once():
+    world = World()
+    for svc in world.services["reader"] + world.services["owner"]:
+        svc.config = dataclasses.replace(svc.config, warm=True, warm_timeout_s=0.05)
+    toks = _tokens(80)
+    world.submit(7, toks, num_tokens=64, mode=px.MOVE)  # owner holds nothing: refused / times out
+    world.drain()
+    for s in world.services["reader"]:
+        assert not s._warming and s.counters.get("warm_aborted") == 1
+    toks2 = _tokens(80, seed=5)
+    _seed_owner(world, toks2, 64)
+    world.submit(8, toks2, num_tokens=64, mode=px.MOVE)
+    assert [q.num_parked() for q in world.queues["reader"]] == [1, 1]
+    world.drain()
+    # The released request re-enters at the front of the queue.
+    assert world.popped() == [[(8, "committed"), (7, None)], [(8, "committed"), (7, None)]]
+
+
+# ---------------------------------------------------------------------------------------------
+# First-stage fast path under the lagged agreement (PrefixPullConfig.fast)
+# ---------------------------------------------------------------------------------------------
+
+# Not here, with a fast-path twin below: the one-rank PULL (the fast PULL reaches only the first
+# rank by design) and the depth mismatch (refused by the reader, not the owner).
+_FAST_SCENARIOS = [
+    x
+    for x in _LAGGED_SCENARIOS
+    if x
+    not in (
+        "test_pull_reaching_one_owner_rank_expires_without_claim",
+        "test_owner_depth_mismatch_is_refused",
+    )
+]
+
+
+@pytest.mark.parametrize("lag", [1, 2, 4])
+@pytest.mark.parametrize("scenario", _FAST_SCENARIOS)
+def test_fast_path_scenarios(monkeypatch, lag, scenario):
+    monkeypatch.setitem(globals(), "DEFAULT_LAG", lag)
+    monkeypatch.setitem(globals(), "DEFAULT_FAST", True)
+    w = World()
+    assert w.lag == lag and w.fast and all(s.fast for s in w.services["owner"])
+    globals()[scenario]()
+
+
+@pytest.mark.parametrize("lag", [1, 3])
+@pytest.mark.parametrize("mode", [px.MOVE, px.COPY])
+def test_fast_path_commits_identical_pages(monkeypatch, lag, mode):
+    monkeypatch.setitem(globals(), "DEFAULT_LAG", lag)
+    monkeypatch.setitem(globals(), "DEFAULT_FAST", True)
+    test_pull_commits_identical_pages_and_releases(mode)
+
+
+def _steps_to_commit(world, rid=1):
+    toks = _tokens(80)
+    _seed_owner(world, toks, 64)
+    world.submit(rid, toks, num_tokens=64)
+    for n in range(1, 400):
+        world.step()
+        if all(s.counters.get("imports_committed") == 1 for s in world.services["reader"]):
+            return n
+    raise AssertionError("no commit")
+
+
+@pytest.mark.parametrize("lag", [2, 4, 7])
+def test_fast_path_commit_does_not_wait_for_the_lag(lag):
+    """The stock lagged path needs ~3 lagged rounds (owner claim, owner offer, reader offer,
+    reader commit); the fast path decides claim, offer and commit on the first stage at once,
+    so its latency does not grow with the lag (the follower reports only free and release)."""
+    slow = _steps_to_commit(World(lag=lag, max_write_steps=1))
+    fast_world = World(lag=lag, fast=True, max_write_steps=1)
+    fast = _steps_to_commit(fast_world)
+    assert fast <= 5, fast  # pull sent, claim+offer, allocate+start, write, commit
+    assert slow >= fast + 2 * lag, (slow, fast)
+    fast_world.drain()
+    assert fast_world.popped() == [[(1, "committed")], [(1, "committed")]]
+    for r in range(2):
+        assert fast_world.services["owner"][r].counters.get("owner_fast_claims") == 1
+        assert fast_world.services["owner"][r].counters.get("owner_claims") == 1
+    _assert_nothing_held(fast_world)
+    _assert_rank_logs_equal(fast_world)
+
+
+def test_fast_path_pull_reaches_only_the_first_owner_rank_and_a_lost_pull_times_out():
+    world = World(lag=2, fast=True, timeout_s=0.5, pin_ttl_s=0.3)
+    toks = _tokens(80)
+    _seed_owner(world, toks, 64)
+    world.faults.drop_pull_to = {0}
+    world.submit(1, toks, num_tokens=64)
+    world.drain()
+    assert world.popped() == [[(1, "aborted:timeout")], [(1, "aborted:timeout")]]
+    for r in range(2):
+        assert not any(op == "claim" for op, _ in world.kv("owner", r).log)
+        assert world.services["owner"][r].counters.get("owner_pulls_received") == 0
+    _assert_nothing_held(world)
+
+
+def test_fast_path_follower_done_message_is_required_for_commit():
+    """The first reader rank never commits on its own verified receive alone."""
+    world = World(lag=1, fast=True, timeout_s=0.5, max_write_steps=1)
+    toks = _tokens(80)
+    _seed_owner(world, toks, 64)
+    orig = world.instances["reader"][1].send_data
+
+    def drop_done(endpoints, msg):
+        if msg.status == px.PullStatus.RECV_DONE:
+            return
+        orig(endpoints, msg)
+
+    world.instances["reader"][1].send_data = drop_done
+    world.submit(1, toks, num_tokens=64)
+    world.drain()
+    # Without the side channel, the stock lagged intersection still commits (just later).
+    assert world.popped() == [[(1, "committed")], [(1, "committed")]]
+    _assert_nothing_held(world)
+    _assert_rank_logs_equal(world)
+
+
+def test_fast_wire_and_env():
+    msg = px.PrefixPullMsg(
+        pull_id=px.make_pull_id("r", 1),
+        reader_instance="r",
+        reply_endpoints=["a"],
+        tokens=np.arange(8, dtype=np.int32),
+        fast=True,
+    )
+    back = px.PrefixPullMsg.from_bytes(msg.to_bytes())
+    assert back.fast and list(back.tokens) == list(range(8))
+    assert px.PrefixPullConfig.from_env({px.PREFIX_PULL_ENV: "1"}).fast
+    assert not px.PrefixPullConfig.from_env({}).fast
+
+
+@pytest.mark.parametrize("lag", [1, 3])
+def test_fast_path_owner_depth_mismatch_is_refused_by_the_reader(lag):
+    """Each owner rank offers its own claimed depth; unequal offers are refused by the reader,
+    whose cancel aborts the owner sends on every rank (nothing moves, nothing leaks)."""
+    world = World(lag=lag, fast=True)
+    toks = _tokens(80)
+    world.kv("owner", 0).seed(toks, "s", 64)
+    world.kv("owner", 1).seed(toks, "s", 48)
+    world.submit(1, toks, num_tokens=64)
+    world.drain()
+    assert world.popped() == [[(1, "aborted:refused")], [(1, "aborted:refused")]]
+    assert world.fabric.blocks_moved == 0
+    for r in range(2):
+        assert world.services["owner"][r].counters.get("owner_aborts") == 1
+    _assert_nothing_held(world)
+
+
+@pytest.mark.parametrize("lag", [1, 3])
+def test_fast_path_owner_rank_with_nothing_refuses_and_every_rank_frees(lag):
+    world = World(lag=lag, fast=True)
+    toks = _tokens(80)
+    world.kv("owner", 0).seed(toks, "s", 64)  # rank 1 holds nothing: claims nothing
+    world.submit(1, toks, num_tokens=64)
+    world.drain()
+    assert world.popped() == [[(1, "aborted:refused")], [(1, "aborted:refused")]]
+    assert world.fabric.blocks_moved == 0
+    assert world.services["owner"][1].counters.get("owner_refused") == 1
+    _assert_nothing_held(world)
+
+
+def test_fast_path_warmup_and_preconnect_once_per_owner(monkeypatch):
+    monkeypatch.setitem(globals(), "DEFAULT_FAST", True)
+    calls = []
+    monkeypatch.setattr(
+        FakeBackend, "preconnect", lambda self, src: calls.append(self.rank) or 1, raising=False
+    )
+    test_first_pull_to_an_owner_is_an_unparked_copy_warmup(2)
+    assert sorted(calls) == [0, 1]  # every reader rank, first sighting only

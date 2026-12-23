@@ -91,6 +91,13 @@ def install_loaded_features(
         # (their decode runs on the shared stack), the ring window on the BF16 layers
         _install_owner_window(split[0], mapping, plan)
         _install_ring_buddy(split[1], mapping, plan)
+        # MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE (default off): the wide row cap on the BF16 split only
+        _shared_ep_bf16_ring_wide(split[1])
+    elif os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE", "").strip():
+        raise ValueError(
+            "[musespark_open] MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE needs the shared-EP BF16 ring split "
+            "(MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING=1 or 2, shared EP on, an owner-window path)"
+        )
     elif plan.enabled("replicated_experts"):
         _install_ring_buddy(text_model, mapping, plan)
     elif plan.enabled("persistent_experts") or plan.enabled("bf16_routed_experts"):
@@ -254,22 +261,95 @@ def _shared_ep_bf16_ring(text_model, plan: "_dispatch.Plan"):
     return types.SimpleNamespace(layers=nvfp4), types.SimpleNamespace(layers=other)
 
 
+def _shared_ep_bf16_ring_wide(view) -> None:
+    """``MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE=<rows>`` (default off): the BF16 split's balanced TEP8
+    ring-buddy layers (``view``, just installed by ``_install_ring_buddy``) serve decode calls of up to ``rows`` rows on
+    the balanced two-window stack instead of the stock call above ``ring_buddy.MAX_ROWS`` (16): the row cap the
+    ``tep8_ring_buddy_wide`` lever sets through ``ring_buddy.configure(tep8_max_rows=...)``, which ``_State`` reads
+    once at construction into ``max_rows``; the stacked call and the routing patch read ``state.max_rows`` per call.
+    The lever's other effects do not reach a BF16 call (they act on table-writing placements only, and a BF16 call
+    writes no tables). Only the BF16 states get the cap; NVFP4 states are never touched."""
+    raw = os.environ.get("MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE", "").strip()
+    if not raw:
+        return
+    from tensorrt_llm.logger import logger
+
+    from .kernels.replicated_experts import ring_buddy as _ring_buddy
+
+    rows = int(raw)
+    if not 0 < rows <= _ring_buddy.TEP8_PREROUTED_MAX_ROWS:
+        raise ValueError(
+            f"[musespark_open] MUSESPARK_OPEN_TEP8_SHARED_EP_BF16_RING_WIDE={rows} is outside "
+            f"1..{_ring_buddy.TEP8_PREROUTED_MAX_ROWS} (ring_buddy_assign's one program)"
+        )
+    widened, kept = [], []
+    for layer in view.layers:
+        state = getattr(getattr(layer, "feed_forward", None), "_replicated_experts", None)
+        if state is None:
+            continue
+        if state.kind != "bf16":
+            raise ValueError(
+                f"[musespark_open] BF16_RING_WIDE: the BF16 split holds a {state.kind} ring-buddy layer; refusing"
+            )
+        idx = getattr(layer, "layer_idx", len(widened) + len(kept))
+        if state.half or state.block != 32:
+            kept.append(idx)  # the cap applies to non-half TEP8 (32-expert block) states only
+            continue
+        state.max_rows = rows
+        widened.append(idx)
+    if not widened:
+        raise ValueError(
+            "[musespark_open] BF16_RING_WIDE: no balanced TEP8 BF16 ring-buddy layer to widen"
+        )
+    logger.info(
+        f"[musespark_open] shared_ep BF16_RING_WIDE: BF16 layers {widened} place decode calls of up to {rows} rows "
+        f"on the balanced two-window stack; kept {kept}"
+    )
+
+
+def persistent_rows_for(
+    persistent: bool, wide: bool, pex_tile8: bool, compact_max_rows: int, wide_max_rows: int
+) -> Optional[int]:
+    """The ``persistent_rows`` the expert install passes ``ring_buddy.install`` (None: its default, 8).
+
+    ``persistent_experts`` with its per-slot compacted build serves every call up to ``compact_max_rows``
+    (17..64 rows on ``persistent_experts_compact16``), except where the tile-8 pex band
+    (``MUSESPARK_OPEN_TEP8_PEX_EXPERTS``, 9..64 rows, with P-A'1K's in-kernel finalize when armed) serves the
+    17..64-row calls: those calls need the prerouted meta that only a non-persistent call builds, so with pex on
+    the persistent kernel keeps its 1..8-row band (and the wide build's 9..16 rows under
+    ``wide_persistent_experts``), as before compact16. Otherwise ``wide_persistent_experts`` passes
+    ``wide_max_rows``.
+    """
+    if persistent and not pex_tile8:
+        return compact_max_rows
+    if wide:
+        return wide_max_rows
+    return None
+
+
+def _persistent_rows(plan: "_dispatch.Plan") -> Optional[int]:
+    """``persistent_rows_for`` on this plan and process (``pex_experts.MODE`` is read at import), for the
+    ``replicated_experts`` (TEP8 ring-buddy) install, where the tile-8 pex band runs."""
+    persistent = plan.enabled("persistent_experts")
+    wide = plan.enabled("wide_persistent_experts")
+    if not (persistent or wide):
+        return None
+    from .ops.moe import persistent_experts as _persistent
+    from .ops.moe import pex_experts as _pex
+
+    return persistent_rows_for(
+        persistent, wide, bool(_pex.MODE), _persistent.COMPACT_MAX_ROWS, _persistent.WIDE_MAX_ROWS
+    )
+
+
 def _install_ring_buddy(text_model, mapping, plan: "_dispatch.Plan") -> None:
     """``install_loaded_features``'s ``replicated_experts`` install."""
     from .kernels.replicated_experts import ring_buddy as _ring_buddy
 
     extra = {"persistent": True} if plan.enabled("persistent_experts") else {}
-    if plan.enabled("persistent_experts"):
-        # The persistent kernel's per-slot compacted build serves every call up to its row limit.
-        from .ops.moe import persistent_experts as _persistent
-
-        extra["persistent_rows"] = _persistent.COMPACT_MAX_ROWS
-    elif plan.enabled("wide_persistent_experts"):
-        # As _install_owner_window does: the persistent kernel's wide build serves the 9..16-row calls
-        # over the ring-buddy stack's 64-expert window (the stock install passes it only there).
-        from .ops.moe import persistent_experts as _persistent
-
-        extra["persistent_rows"] = _persistent.WIDE_MAX_ROWS
+    rows = _persistent_rows(plan)
+    if rows is not None:
+        extra["persistent_rows"] = rows
     if plan.enabled("three_window_placement"):
         extra["windows"] = 3
     if plan.enabled("bf16_routed_experts"):

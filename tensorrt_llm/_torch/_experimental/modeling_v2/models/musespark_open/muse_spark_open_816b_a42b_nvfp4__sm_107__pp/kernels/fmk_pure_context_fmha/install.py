@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """``fmk_pure_context_fmha`` on a stage: pure context steps' full-attention FMHA on the
 multi-instance paged context FMHA, at the stage's 128 query / 16 KV heads.
 
@@ -31,18 +32,37 @@ with the full-attention layers.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 from tensorrt_llm.logger import logger
 
 from ... import dispatch as _dispatch
+from ..._tep import module as _tep_module
 from . import stage_library as _stage
 from . import stage_swa as _swa
+
+#: ``MUSESPARK_OPEN_FMK_TRIPLE_ROUTE`` (unset / ``kf`` / ``wide``), the TEP knob of the v53
+#: build's triple-issuer route, honoured on the stages too (unset = the default route, the previous behaviour).
+TRIPLE_ROUTE_ENV = "MUSESPARK_OPEN_FMK_TRIPLE_ROUTE"
+
+
+def triple_route_knob() -> str:
+    """``""`` (unset: leave the route alone), ``"kf"`` or ``"wide"``.
+
+    Raises:
+        ValueError: for any other value.
+    """
+    value = os.environ.get(TRIPLE_ROUTE_ENV, "").strip()
+    if value not in ("", "kf", "wide"):
+        raise ValueError(f"{_dispatch.TAG} {TRIPLE_ROUTE_ENV}={value!r}: expected kf or wide")
+    return value
 
 
 def install(text_model, mapping, compute_capability: Optional[Tuple[int, int]]) -> int:
     """Put the multi-instance context FMHA in front of the thop fallback of every full-attention
-    layer of the stage; returns the number of layers changed.
+    layer of the stage, and its sliding-window build first in every sliding-window layer's FMHA
+    list (``stage_swa``); returns the number of full-attention layers changed.
 
     Collective over the stages (the outcome is agreed before any layer changes). Raises
     ``ValueError`` on every stage alike when some stage refuses (not sm107, a layer the kernel
@@ -50,6 +70,8 @@ def install(text_model, mapping, compute_capability: Optional[Tuple[int, int]]) 
     full-attention layer, or a failing compile / warm-up).
     """
     layers = _dispatch.owned_layers(text_model)
+
+    route = triple_route_knob()
 
     def build():
         if not any(not layer.self_attn.is_sliding for layer in layers):
@@ -88,4 +110,14 @@ def install(text_model, mapping, compute_capability: Optional[Tuple[int, int]]) 
         f"{_dispatch.FMK_STAGE_HEADS[1]} heads ({prepared.num_ctas} CTAs, workspace "
         f"{prepared.workspace.nbytes / 2**20:.1f} MiB; {_stage._fmk.build_note()}){swa_note}"
     )
+    if route:
+        # The v53 library's triple route is set only by the TEP install; the stages' v53 calls
+        # (attention.py ``_triple``) read the same module state, so set it here too (dual and triple builds are bitwise).
+        lib53 = _tep_module("kernels.fmk_context_fmha.attention_v53")
+        lib53._ROUTE["wide"] = route == "wide"
+        if lib53._ROUTE["wide"]:
+            logger.info(
+                f"{_dispatch.TAG} fmk_pure_context_fmha: stage {text_model._pp_stage} triple route wide "
+                f"(full-attention calls with every request >= {lib53.TRIPLE_WIDE_MIN_KV} keys)"
+            )
     return changed

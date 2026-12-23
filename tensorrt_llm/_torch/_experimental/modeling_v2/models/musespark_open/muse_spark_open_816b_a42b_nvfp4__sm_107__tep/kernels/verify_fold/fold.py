@@ -69,6 +69,7 @@ one must pass the accepted tokens and counts through unchanged.
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -81,6 +82,7 @@ from tensorrt_llm.logger import logger
 
 from ... import spec_worker as _drafter_worker
 from ...ops.embedding.replicated_gather import (
+    local_row_enabled,
     replicated_embedding_gather,
     replicated_embedding_gather_twice,
 )
@@ -92,13 +94,16 @@ from ...ops.spec.dflash_verify_fold import (
     dflash_verify_fold,
 )
 from ...ops.spec.draft_path_sample_tail import draft_path_sample_tail
-from ...ops.spec.draft_path_walk_tail import draft_path_walk_tail
+from ...ops.spec.draft_path_walk_tail import draft_path_walk_tail, draft_tail
 from ..draft_head import head as _draft_head
 from ..drafter_block_decode import block_decode as _block_decode
 from ..replicated_embedding import embedding as _replicated_embedding
 
 #: The drafter block width the fold writes positions for.
 MAX_BLOCK = 64
+
+#: MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK (default off): the noise gather's mask rows from a rank-local copy.
+_NOISE_LOCAL_MASK = local_row_enabled()
 
 #: ``drafter_preamble_late_join`` (``SpecLoopFoldDFlashWorker._fold_late_join``): on a forked
 #: folded step whose preamble the commit wrote and whose drafter forward is
@@ -270,6 +275,11 @@ class _Tail:
     next_tokens: torch.Tensor
     rewound: bool
     batch_indices: torch.Tensor
+
+
+#: ``MUSESPARK_OPEN_SAMPLED_WALK_TAIL=1``: ``SpecLoopFoldDFlashWorker._sampled_tail`` (default off).
+_SAMPLED_TAIL = os.environ.get("MUSESPARK_OPEN_SAMPLED_WALK_TAIL", "0") == "1"
+_SAMPLED_TAIL_LOGGED: list = []
 
 
 @dataclass
@@ -891,7 +901,15 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
                     noise_embed_2d, residual, normed = gather_norm(table, fold.noise_ids)
                 else:
                     noise_embed_2d, residual = replicated_embedding_gather_twice(
-                        table, fold.noise_ids, self._fold_verify_pdl
+                        table,
+                        fold.noise_ids,
+                        self._fold_verify_pdl,
+                        # MUSESPARK_OPEN_DRAFTER_NOISE_LOCAL_MASK: the mask rows from a rank-local copy.
+                        local_id=(
+                            self._fold_mask_token_id(draft_model)
+                            if _NOISE_LOCAL_MASK and draft_model is not None
+                            else None
+                        ),
                     )
             else:
                 noise_embed_2d = self._fold_noise_block(embed_tokens, fold, num_gens, block_size)
@@ -1016,6 +1034,82 @@ class SpecLoopFoldDFlashWorker(DFlashWorker):
         drafts takes strict rows. A drafter's logit transform that the draft head deferred
         for the fused walk is applied before the built-in sampler.
         """
+        if _SAMPLED_TAIL:
+            return self._sampled_tail(
+                self._sample_dflash2_block_inner(
+                    draft_model,
+                    gen_logits,
+                    block_hidden_states,
+                    anchor_tokens,
+                    spec_metadata,
+                    num_contexts,
+                    batch_size,
+                ),
+                gen_logits,
+                spec_metadata,
+                num_contexts,
+            )
+        return self._sample_dflash2_block_inner(
+            draft_model,
+            gen_logits,
+            block_hidden_states,
+            anchor_tokens,
+            spec_metadata,
+            num_contexts,
+            batch_size,
+        )
+
+    def _sampled_tail(self, out, gen_logits, spec_metadata, num_contexts):
+        """(``MUSESPARK_OPEN_SAMPLED_WALK_TAIL=1``, default off) A sampled step's draft tokens came
+        from a walk that wrote no tail (``draft_path_sample``'s lattice walk at more than one request): write the
+        step's next input tokens and KV-length rewind in one launch (``draft_tail``), as ``path_walk_tail`` does in
+        its walk, so ``_apply_kv_rewind_after_draft`` / ``_prepare_next_new_tokens`` hand them back instead of the
+        built-in seven launches. Same operands and integer arithmetic: bitwise. Any step it does not take keeps the
+        built-in path."""
+        tokens = out[0]
+        step = self._fold_current()
+        if (
+            step is None
+            or step.tail is not None
+            or num_contexts != 0
+            or not self._fold_path_walk_tail
+            or not isinstance(tokens, torch.Tensor)
+            or tokens.dtype != torch.int32
+            or tokens.dim() != 2
+            or not tokens.is_contiguous()
+            or gen_logits.dim() != 3
+            or tuple(tokens.shape) != tuple(gen_logits.shape[:2])
+        ):
+            return out
+        args = self._path_walk_tail_args(step, gen_logits, spec_metadata)
+        if args is None:
+            return out
+        kv_lens, rewind, batch_indices = args
+        next_tokens = draft_tail(
+            tokens, step.accepted, step.num_accepted, batch_indices, kv_lens, rewind
+        )
+        step.tail = _Tail(tokens, next_tokens, kv_lens is not None, batch_indices)
+        if kv_lens is not None:
+            # The tail has rewound kv_lens_cuda (as the path_walk_tail walk does).
+            self._kv_rewind_pending = False
+        if not _SAMPLED_TAIL_LOGGED:
+            _SAMPLED_TAIL_LOGGED.append(1)
+            logger.info(
+                "[musespark_open] sampled walk tail: next input tokens + KV rewind in one launch after the sampled "
+                f"draft walk (MUSESPARK_OPEN_SAMPLED_WALK_TAIL=1; {tokens.shape[0]} requests)"
+            )
+        return out
+
+    def _sample_dflash2_block_inner(
+        self,
+        draft_model,
+        gen_logits,
+        block_hidden_states,
+        anchor_tokens,
+        spec_metadata,
+        num_contexts,
+        batch_size,
+    ):
         rs = self.__dict__.get("_rs")
         if rs is not None:
             step = self._fold_current()

@@ -14,6 +14,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from typing import List, Sequence, Union
 
@@ -22,9 +23,32 @@ import numpy as np
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm.logger import logger
 
 from .page import AttentionLayerGroup
 from .utils import get_global_layer_ids
+
+# TRTLLM_ADMHOST_FAST_DESCRIBE: "1" reads an active cache's block table from its base page-index
+# buffer (zero copy) instead of iterating get_aggregated_page_indices; "0" (default) keeps the
+# iteration (rank-local: no collective depends on it).
+# TRTLLM_ADMHOST_DESCRIBE_SHADOW=N re-derives every Nth fast table the old way and compares them
+# element-wise; a mismatch is logged, counted and answered with the old table.
+_FAST_ENV = "TRTLLM_ADMHOST_FAST_DESCRIBE"
+_SHADOW_ENV = "TRTLLM_ADMHOST_DESCRIBE_SHADOW"
+_FAST_STATS = [0, 0, 0]  # fast tables, shadow-checked, mismatches
+_FAST_DESCRIBE = os.environ.get(_FAST_ENV, "0").strip() == "1"
+
+if _FAST_DESCRIBE:
+    logger.info(
+        f"[ADMHOST_DESCRIBE] armed at import: {_FAST_ENV}=1 shadow {os.environ.get(_SHADOW_ENV, '0')}"
+    )
+
+
+def _shadow_every() -> int:
+    try:
+        return max(0, int(os.environ.get(_SHADOW_ENV, "0") or 0))
+    except ValueError:
+        return 0
 
 
 class CacheReuseAdapter(ABC):
@@ -222,10 +246,38 @@ class _CacheReuseAdapterV2(CacheReuseAdapter):
         # valid_only=False yields one entry per block ordinal, with -1
         # (BAD_PAGE_INDEX) for out-of-window (SWA-evicted) and unbound blocks.
         # Position is the index; no length arithmetic needed.
+        kv_cache = self._mgr.kv_cache_map[req.py_request_id]
+        if _FAST_DESCRIBE and kv_cache.is_active:
+            # An active cache holds every page it has GPU-locked, and the lock publishes the
+            # page's slot into the base page-index buffer (BAD_PAGE_INDEX where the ordinal has
+            # no page), so the first num_blocks entries are the aggregated indices: one copy
+            # of a contiguous int32 buffer instead of a per-page Python iteration.
+            num_blocks = int(kv_cache.num_blocks)
+            fast = np.array(kv_cache.get_base_page_indices(group_idx)[:num_blocks], dtype=np.int64)
+            _FAST_STATS[0] += 1
+            shadow = _shadow_every()
+            if shadow > 0 and _FAST_STATS[0] % shadow == 0:
+                ref = np.fromiter(
+                    kv_cache.get_aggregated_page_indices(group_idx, valid_only=False),
+                    dtype=np.int64,
+                )
+                _FAST_STATS[1] += 1
+                if ref.size != fast.size or not np.array_equal(ref, fast):
+                    _FAST_STATS[2] += 1
+                    logger.warning(
+                        f"[ADMHOST_DESCRIBE] MISMATCH request {req.py_request_id} group {group_idx}: "
+                        f"fast {fast.size} vs aggregated {ref.size} entries, "
+                        f"{int(np.count_nonzero(ref[: fast.size] != fast[: ref.size]))} differ"
+                    )
+                    return ref
+            if _FAST_STATS[0] % 500 == 0:
+                logger.info(
+                    f"[ADMHOST_DESCRIBE] fast {_FAST_STATS[0]} shadow-checked {_FAST_STATS[1]} "
+                    f"mismatches {_FAST_STATS[2]}"
+                )
+            return fast
         return np.fromiter(
-            self._mgr.kv_cache_map[req.py_request_id].get_aggregated_page_indices(
-                group_idx, valid_only=False
-            ),
+            kv_cache.get_aggregated_page_indices(group_idx, valid_only=False),
             dtype=np.int64,
         )
 

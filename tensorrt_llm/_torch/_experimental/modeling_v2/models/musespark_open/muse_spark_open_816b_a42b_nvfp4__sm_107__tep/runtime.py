@@ -73,6 +73,7 @@ rest of the built-in prepare runs in its original order.
 from __future__ import annotations
 
 import math
+import os
 from collections import Counter
 from typing import Any, Optional
 
@@ -109,6 +110,11 @@ _MAX_BLOCK_RUNS = 4
 #: ``BAD_PAGE_INDEX`` of ``tensorrt_llm.runtime.kv_cache_manager_v2``: a host page index
 #: with no page, which the attention-op tables keep as their bad-page word.
 BAD_PAGE = -1
+#: MUSESPARK_OPEN_PDLC_STAGE_SLOT_IDS=1 (default off): the step-input window takes the speculative metadata's
+#: slot-id table upload (``SpecMetadata._upload_batch_slot_ids``, 8 B per request) into its own launch whether or
+#: not the fused rejection sampler is installed: the same bytes into the same buffer, written before the graph
+#: replay on the same stream, instead of a separate pinned H2D copy. Unset = the default behaviour.
+PDLC_STAGE_SLOT_IDS = os.environ.get("MUSESPARK_OPEN_PDLC_STAGE_SLOT_IDS", "") == "1"
 #: The knob of ``incremental_block_offsets``'s ``POOL_GROUPS`` (the log lines name it).
 POOL_GROUPS_KNOB = "MUSESPARK_OPEN_LEVER_INCREMENTAL_BLOCK_OFFSETS__POOL_GROUPS"
 
@@ -1041,7 +1047,7 @@ class StepInputStaging:
             spec_metadata,
             self.blocks_memo,
             self.plan,
-            stages_batch_slot_ids=_rs.installed(),
+            stages_batch_slot_ids=_rs.installed() or PDLC_STAGE_SLOT_IDS,
             tail_marks=self.tail_marks,
         )
 
@@ -1393,6 +1399,7 @@ def make_runtime_hooks(model: Any) -> RuntimeHooks:
         overlap_offsets_applier=_ia.build_applier(overlap_fold) if overlap_fold else None,
     )
     _sc.warm_up(inline_commit=inline_commit)
+    logger.info(f"[musespark_open] step input staging of the slot-id table: {PDLC_STAGE_SLOT_IDS}")
     logger.info(
         f"[musespark_open] executor hooks: step input staging {'on' if stager else 'off'}, "
         f"sampler store writer {'on' if writer else 'off'}, pp_size={pp_size}, step loop on "

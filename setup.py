@@ -232,6 +232,13 @@ package_data += [
     # the die-local expert cubins of the sm107 TEP target (die_local.PACKAGED_CUBIN_DIR)
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/replicated_experts/cubins/expert_cubins_dlc2b/*',
+    # the named expert cubin sets (musespark_open/expert_cubins.py)
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/replicated_experts/cubins/expert_cubins_v53_exk1c/*',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/replicated_experts/cubins/expert_cubins_v53_dlc2/*',
+    # the date-free chat template (checkpoint template without the "Current date" line)
+    '_torch/_experimental/modeling_v2/models/musespark_open/chat_templates/*.jinja',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/megakernel/*.cu',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
@@ -242,6 +249,8 @@ package_data += [
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/drafter_attn_pdl/_qk_norm_rope_pdl/*.cu',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/pf_pre/*.cu',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/draft_head/*.cu',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/pv_logits/*.cu',
     '_torch/_experimental/modeling_v2/models/musespark_open/'

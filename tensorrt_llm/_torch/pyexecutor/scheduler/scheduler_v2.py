@@ -5934,7 +5934,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             num_tokens += get_draft_token_length(req)
         return self._try_allocate_context(req, num_tokens)
 
-    def adopt_first_context_chunk(self, req: LlmRequest, position: int, chunk_size: int) -> bool:
+    def adopt_first_context_chunk(
+        self,
+        req: LlmRequest,
+        position: int,
+        chunk_size: int,
+        optimistic: bool = False,
+        force_short: bool = False,
+    ) -> bool:
         """Admit a first context chunk at the reuse depth another pipeline rank chose.
 
         PP stage agreement only (``pp_stage_agree.py``). The first rank
@@ -5947,16 +5954,34 @@ class KVCacheV2Scheduler(RequestScheduler):
         dropped and the prefix claimed afresh, capped at ``position``. Then the
         chunk is sized and allocated as ``adopt_context_chunk`` does.
 
+        ``optimistic`` (optimistic admission,
+        ``pp_stage_agree.py``): the first rank admitted the chunk without
+        an agreement round. When this rank can claim less than ``position``,
+        the chunk still runs at ``position`` (``_adopt_first_chunk_over_gap``)
+        and the request is marked poisoned, to be aborted on every rank at its
+        handle. ``force_short`` (test knob) caps the claim one block below
+        ``position`` so that path runs on demand.
+
         Returns False when the cache or the chunk cannot be allocated.
 
         Raises:
             RuntimeError: this rank can reuse less than ``position`` tokens of
-                the prompt, so it cannot run the chunk.
+                the prompt, so it cannot run the chunk (not ``optimistic``).
         """
         from ..pp_stage_agree import set_reserved_depth, set_reuse_cap
 
         if self.ctx_diag is not None:
             self.ctx_diag.first_chunk_adopted(reserved_depth(req), position)
+        if optimistic and force_short and position > 0:
+            short = max(position - self.kv_cache_manager.tokens_per_block, 0)
+            set_reserved_depth(req, None)
+            self.release_context_admission(req)
+            set_reuse_cap(req, short)
+            if not self._prepare_context_pair(req):
+                return False
+            return self._adopt_first_chunk_over_gap(
+                req, position, chunk_size, req.context_current_position
+            )
         set_reuse_cap(req, position)
         if not self._prepare_context_pair(req):
             return False
@@ -5969,6 +5994,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             if not self._prepare_context_pair(req):
                 return False
             reached = req.context_current_position
+        if reached != position and optimistic and reached < position:
+            return self._adopt_first_chunk_over_gap(req, position, chunk_size, reached)
         if reached != position:
             self.release_context_admission(req)
             raise RuntimeError(
@@ -5984,6 +6011,40 @@ class KVCacheV2Scheduler(RequestScheduler):
         if req.is_last_context_chunk:
             num_tokens += get_draft_token_length(req)
         return self._try_allocate_context(req, num_tokens)
+
+    def _adopt_first_chunk_over_gap(
+        self, req: LlmRequest, position: int, chunk_size: int, reached: int
+    ) -> bool:
+        """Run an optimistic first chunk at ``position`` from a claim that reached only ``reached``.
+
+        Every stage must run the batch the first rank scheduled, so the chunk
+        keeps the first rank's position and size. The tokens ``[reached,
+        position)`` this rank could not claim get pages like the chunk's own
+        (allocated as one context chunk from ``reached``), and the cursor moves
+        to ``position`` without computing them: the request's KV here, and that
+        of every later stage, is not the prompt's. It is marked poisoned
+        (``pp_stage_agree.set_poisoned``); every rank takes it out of the
+        batch at its handle, before its KV is committed, sent or sampled, and
+        restarts it (``PyExecutor._pp_opt_restart``). The pages hold finite
+        values (the pool is zeroed at warmup and only ever written by
+        forwards), so the wasted forward is well-formed.
+
+        Returns False when the pages cannot be allocated.
+        """
+        from ..pp_stage_agree import set_poisoned, set_reserved_depth
+
+        set_reserved_depth(req, None)
+        num_tokens = (position - reached) + chunk_size
+        if position + chunk_size >= req.prompt_len:
+            num_tokens += get_draft_token_length(req)
+        if not self._try_allocate_context(req, num_tokens):
+            return False
+        req.context_current_position = position
+        req.context_chunk_size = chunk_size
+        set_poisoned(req, True)
+        if self.ctx_diag is not None:
+            self.ctx_diag.first_chunk_reclaimed()
+        return True
 
     def reserve_first_context_chunk(self, req: LlmRequest, cap: Optional[int]) -> Optional[int]:
         """Claim and hold the reusable prefix of a waiting first chunk, capped at ``cap``.

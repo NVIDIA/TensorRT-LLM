@@ -3090,6 +3090,15 @@ class KVCacheManagerV2(BaseResourceManager):
         # point (see _swa_endpoint_priority). Eviction priority only.
         self._swa_fork_anchor = _swa_fork_anchor_enabled() and self._swa_endpoint_rewind > 0
         self._swa_fork_stats = [0, 0, 0]  # requests, fork anchors set, fork tokens
+        # Opt-in (TLLM_PP_STAGE_AGREE_FORK_COHERENT=1, pp_fork_coherent.py): keep each
+        # request's fork cell, so the first PP rank's fork point can be set on the
+        # capped claims (eviction priority only). None (nothing kept) when off.
+        self._pp_fork_cells = None
+        if self._swa_fork_anchor and not is_draft:
+            from ..pp_fork_coherent import fork_coherent_requested
+
+            if fork_coherent_requested():
+                self._pp_fork_cells = {}
         if self._swa_fork_anchor and not is_draft:
             logger.info(
                 "KVCacheManagerV2: TRTLLM_KV_SWA_FORK_ANCHOR=1: sliding-window pages at a "
@@ -11307,6 +11316,43 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"{expected_prompt_length}); pruned-away tokens so far {stats[2]}"
             )
 
+    def pp_fork_cell_value(self, request_id: int) -> Optional[int]:
+        """The fork point the cache of ``request_id`` holds (0: none), or None when no
+        fork cell is kept for it (TLLM_PP_STAGE_AGREE_FORK_COHERENT, pp_fork_coherent.py)."""
+        cells = getattr(self, "_pp_fork_cells", None)
+        cell = None if cells is None else cells.get(request_id)
+        return None if cell is None else int(cell[0])
+
+    def pp_apply_fork_point(self, req, fork: int) -> str:
+        """Set the first PP rank's fork point on ``req``'s claimed cache (pp_fork_coherent.py).
+
+        Same conditions as ``_set_swa_fork_point``: at least one block past the
+        claimed depth and before the endpoint-protected tail. Eviction priority
+        of pages not created yet only. Returns the outcome (applied / same /
+        cond / nocell).
+        """
+        from ..pp_fork_coherent import APPLIED, COND, NO_CELL, SAME, fork_point_applies
+
+        cells = getattr(self, "_pp_fork_cells", None)
+        request_id = req.py_request_id
+        cell = None if cells is None else cells.get(request_id)
+        kv_cache = self.kv_cache_map.get(request_id)
+        if cell is None or kv_cache is None:
+            return NO_CELL
+        prompt_length = req.total_input_len_cp if self._has_cp_helix else req.prompt_len
+        if not fork_point_applies(
+            int(fork),
+            int(kv_cache.num_committed_tokens),
+            int(prompt_length),
+            int(self.tokens_per_block),
+            int(self._swa_endpoint_rewind),
+        ):
+            return COND
+        if int(cell[0]) == int(fork):
+            return SAME
+        cell[0] = int(fork)
+        return APPLIED
+
     def _create_kv_cache(
         self,
         request_id: int,
@@ -11416,6 +11462,12 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         if fork_point is not None:
             self._set_swa_fork_point(kv_cache, fork_point, expected_prompt_length)
+            cells = getattr(self, "_pp_fork_cells", None)
+            if cells is not None:
+                if len(cells) >= 8192:
+                    for stale in [r for r in cells if r not in self.kv_cache_map]:
+                        del cells[stale]
+                cells[request_id] = fork_point
         if priority_kwargs and getattr(self, "_swa_demote_anchors", False):
             kv_cache.set_superseded_anchor_priority(self._swa_demote_prio)
         self.kv_cache_map[request_id] = kv_cache

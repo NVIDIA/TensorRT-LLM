@@ -206,6 +206,9 @@ class PPDisaggLaggedConsensus:
     # KV round trip (TRTLLM_KV_ROUND_TRIP=1): the runtime whose release ordinals ride the reports and decisions, or
     # None.
     kv_round_trip = None
+    # Cross-instance prefix pull (TLLM_KV_PREFIX_PULL=1): the PrefixPullService whose reports and
+    # decisions ride this channel instead of its own per-tick allgather, or None.
+    prefix_pull = None
 
     def __init__(
         self,
@@ -265,6 +268,9 @@ class PPDisaggLaggedConsensus:
         if kv_round_trip is not None:
             # KV round trip (TRTLLM_KV_ROUND_TRIP=1): a follower's released ordinals and terminal records.
             report["kv_round_trip"] = kv_round_trip.pp_report()
+        prefix_pull = self.prefix_pull
+        if prefix_pull is not None:
+            report["prefix_pull"] = prefix_pull.lagged_report()
         return report
 
     def _accept(self, stage: int, report: Mapping[str, Any], expected_iteration: int) -> None:
@@ -300,6 +306,14 @@ class PPDisaggLaggedConsensus:
             # KV round trip: the first rank's release ordinals and fetches, applied by every follower.
             decision["kv_round_trip"] = kv_round_trip.pp_decision()
         followers = [self._latest.get(stage) for stage in self.follower_stages]
+        prefix_pull = self.prefix_pull
+        if prefix_pull is not None:
+            # Decided even before every follower reported (it then decides nothing but still
+            # records first sightings), so every decision carries one.
+            decision["prefix_pull"] = prefix_pull.lagged_decide(
+                local["prefix_pull"],
+                [None if report is None else report.get("prefix_pull") for report in followers],
+            )
         if any(report is None for report in followers):
             return decision
         decision["ready"] = decide_common(local["ready"], [r["ready"] for r in followers])
@@ -367,6 +381,11 @@ class PPDisaggLaggedConsensus:
         kv_round_trip = self.kv_round_trip
         if kv_round_trip is not None and not self.is_first_rank:
             kv_round_trip.pp_apply(decision.get("kv_round_trip"))
+        prefix_pull = self.prefix_pull
+        if prefix_pull is not None:
+            prefix_pull.lagged_apply(decision.get("prefix_pull"))
+            if self.is_first_rank:
+                prefix_pull.maybe_log(logger.info)
         if self._termination_handler is not None and decision["terminate"]:
             self.num_terminated += len(decision["terminate"])
             self._termination_handler.apply(decision["terminate"])
@@ -455,6 +474,8 @@ def create_pp_disagg_lagged_consensus(
     consensus = PPDisaggLaggedConsensus(
         dist, transceiver, lag, release_outcomes, termination_handler
     )
+    # TLLM_KV_PREFIX_PULL=1: the pull agrees over this channel (enable_pp_lagged_consensus switched it).
+    consensus.prefix_pull = getattr(transceiver, "_prefix_pull", None)
     logger.info(
         f"{PP_DISAGG_LAGGED_CONSENSUS_ENV}=1: PP stage {dist.pp_rank} of {dist.pp_size} "
         f"settles KV sends{' and terminations' if termination_handler is not None else ''} "

@@ -270,6 +270,12 @@ class PPCtxDiag:
         self.admission_held_requests = 0
         self.admission_held_now = 0
         self._admission_held_ids: set = set()
+        # Age lead (opt-in): fields appear on the line only once a lead
+        # fires or ``enable_age_lead`` is called, so the line is unchanged without it.
+        self.age_lead = False
+        self.age_lead_reserved_n = 0
+        self.age_lead_jumped_n = 0
+        self.age_lead_ledger_moved = 0
         # Context chunks, and the gaps between the chunks of one prompt.
         self.iteration = 0
         self.chunks = {kind: 0 for kind in KINDS}
@@ -451,6 +457,23 @@ class PPCtxDiag:
         for level, pages in enumerate(pages_by_level):
             if level > 0 and pages:
                 onboarded[level] = onboarded.get(level, 0) + int(pages)
+
+    # --------------------------------------------------------------- age lead
+
+    def enable_age_lead(self) -> None:
+        """Put the age-lead counters on the line (the executor calls it when the lead is configured)."""
+        self.age_lead = True
+
+    def age_lead_reserved(self, jumped: bool) -> None:
+        """A reservation made for a first chunk led by age; ``jumped``: ahead of the order without the lead."""
+        self.age_lead = True
+        self.age_lead_reserved_n += 1
+        self.age_lead_jumped_n += int(jumped)
+
+    def age_lead_ledger(self, moved: int) -> None:
+        """Age-led first chunks the admission ledger's candidate order moved ahead of older-listed ones."""
+        self.age_lead = True
+        self.age_lead_ledger_moved += moved
 
     # -------------------------------------------------------- admission holds
 
@@ -659,6 +682,12 @@ class PPCtxDiag:
             fields += [
                 ("guard_host_ms_max", f"{self.guard_host_s_max * 1e3:.3f}"),
                 ("guard_prefix_hashes", self.guard_prefix_hashes),
+            ]
+        if self.age_lead:
+            fields += [
+                ("age_lead_reserved", self.age_lead_reserved_n),
+                ("age_lead_jumped", self.age_lead_jumped_n),
+                ("age_lead_ledger_moved", self.age_lead_ledger_moved),
             ]
         fields += [(f"q_{name}", count) for name, count in (queue or {}).items()]
         return LINE_TAG + " " + " ".join(f"{name}={value}" for name, value in fields)

@@ -56,7 +56,43 @@ TAG = "[musespark_open dep] dep_dense_gemm_pin:"
 TEP_MODULES: Mapping[str, str] = {
     "kernels.pool_gemm_pin.pin": "the cuBLASLt bindings: library lookup, algorithm and heuristic "
     "structures, enums and configuration attributes",
+    "ops.gemm.splitk_gemm": "the CuTe DSL cluster split-K BF16 GEMM (DSMEM owner reduction in "
+    "cluster-rank order, one BF16 rounding, no separate reduce launch; wide64 for 33..128 rows)",
 }
+
+#: The split-K pins (off in this build: ``SPLITK_ENABLED``) add
+#: ``SPLITK`` to the pins: the four sites at the listed decode row counts run the TEP target's split-K
+#: kernel instead of the built-in low-M race (<= 32 rows) or F.linear (> 32 rows). Numerics: order-only
+#: (Q2): FP32 sums of the same products in another K order, one BF16 rounding; a row's bits depend on
+#: split_k only (not on the row count or the tile), so the path is batch-invariant. ``check`` proves
+#: the row invariance and an error vs an FP64 product within F.linear's on the device, or refuses.
+SPLITK_ENABLED = False
+
+#: site -> ((row counts, (mma_m, mma_n, split_k, ab_stages)), ...): the pinned split-K tactics per decode row count.
+#: 24 rows takes the 32-row tactic (same tile).
+SPLITK: Mapping[str, Tuple[Tuple[Tuple[int, ...], Tuple[int, int, int, int]], ...]] = {
+    "qkv": (((8,), (64, 8, 2, 18)), ((16,), (128, 16, 1, 9)), ((24, 32), (128, 32, 1, 8))),
+    "o_proj": (
+        ((8,), (128, 8, 1, 9)),
+        ((16,), (128, 16, 1, 9)),
+        ((24, 32), (128, 32, 1, 8)),
+        ((40, 48, 56, 64), (64, 64, 1, 7)),
+    ),
+    "pool": (
+        ((8,), (128, 8, 4, 9)),
+        ((16,), (128, 16, 4, 8)),
+        ((24, 32), (128, 32, 4, 6)),
+        ((40, 48, 56, 64), (64, 64, 2, 9)),
+    ),
+    "unpool": (((8,), (128, 8, 1, 9)), ((16,), (128, 16, 1, 9)), ((24, 32), (128, 32, 1, 8))),
+}
+#: The row counts the split-K kernel takes in one launch, and with run_splitk_dense_tiles.
+SPLITK_MAX_ROWS = 64
+SPLITK_TILES_MAX_ROWS = 128
+
+
+def splitk_enabled() -> bool:
+    return SPLITK_ENABLED
 
 
 def tep(name: str) -> ModuleType:
@@ -229,6 +265,27 @@ class DensePins:
                 for rows in rows_list:
                     self._algos.setdefault(shape, {})[rows] = self._pin(shape, rows, tuple(config))
         self._reported = set()
+        #: (N, K) -> rows -> split-K tactic (``SPLITK``, under ``SPLITK_ENABLED``)
+        self._splitk: Dict[Tuple[int, int], Dict[int, object]] = {}
+        self._sk = None
+        if splitk_enabled() and SPLITK:
+            import os
+
+            sk = tep("ops.gemm.splitk_gemm")
+            sk.configure(wide64=True)
+            self._sk = sk
+            self._pdl = os.environ.get("TRTLLM_ENABLE_PDL", "0") == "1"
+            for site, cells in SPLITK.items():
+                shape = SITES[site][0]
+                self._sites[shape] = site
+                n, k = shape
+                for rows_list, fields in cells:
+                    tactic = sk.SplitKTactic(*(int(f) for f in fields))
+                    for rows in rows_list:
+                        if rows % ROW_STEP or not 0 < rows <= SPLITK_TILES_MAX_ROWS:
+                            raise ValueError(f"{TAG} split-K {site}: bad row count {rows}")
+                        sk.validate_tactic(tactic, min(rows, SPLITK_MAX_ROWS), n, k)
+                        self._splitk.setdefault(shape, {})[rows] = tactic
 
     @staticmethod
     def _ok(status: int, what: str) -> None:
@@ -338,12 +395,31 @@ class DensePins:
         return (found,) + layouts
 
     def shapes(self) -> Dict[Tuple[int, int], FrozenSet[int]]:
-        """``(N, K)`` -> the pinned row counts."""
-        return {shape: frozenset(by_rows) for shape, by_rows in self._algos.items()}
+        """``(N, K)`` -> the pinned row counts (cuBLASLt pins and split-K cells)."""
+        out = {shape: set(by_rows) for shape, by_rows in self._algos.items()}
+        for shape, by_rows in self._splitk.items():
+            out.setdefault(shape, set()).update(by_rows)
+        return {shape: frozenset(rows) for shape, rows in out.items()}
+
+    def _run_splitk(
+        self, hidden_states: torch.Tensor, weight: torch.Tensor, tactic
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        output = torch.empty(
+            (rows, weight.shape[0]), device=hidden_states.device, dtype=torch.bfloat16
+        )
+        if rows > SPLITK_MAX_ROWS:
+            self._sk.run_splitk_dense_tiles(hidden_states, weight.t(), output, self._pdl, tactic)
+        else:
+            self._sk.run_splitk_dense(hidden_states, weight.t(), None, output, self._pdl, tactic)
+        return output
 
     def __call__(self, hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """The pinned product of a call ``takes`` accepted, on the current stream."""
         rows = hidden_states.shape[0]
+        tactic = self._splitk.get(tuple(weight.shape), {}).get(rows)
+        if tactic is not None:
+            return self._run_splitk(hidden_states, weight, tactic)
         algo, w_layout, x_layout, d_layout = self._algos[tuple(weight.shape)][rows]
         output = torch.empty(
             (rows, weight.shape[0]), device=hidden_states.device, dtype=torch.bfloat16
@@ -375,9 +451,10 @@ class DensePins:
         weight = getattr(module, "weight", None)
         if weight is None or not isinstance(hidden_states, torch.Tensor):
             return False
-        pinned = self._algos.get(tuple(weight.shape))
+        shape = tuple(weight.shape)
+        pinned = set(self._algos.get(shape, ())) | set(self._splitk.get(shape, ()))
         return (
-            pinned is not None
+            bool(pinned)
             and not torch.compiler.is_compiling()
             and bias is None
             and not lora_params
@@ -418,13 +495,61 @@ class DensePins:
             tailed[:, :16].mul_(200.0)
             tailed[::7] = 0
             for rows in sorted(by_rows):
+                if rows in self._splitk.get((n, k), {}):
+                    continue  # order-only cells: prove_order_only
                 for x in (normal[:rows], tailed[:rows]):
                     if not torch.equal(self(x, weight), torch.nn.functional.linear(x, weight)):
                         differ.append(f"{self._sites.get((n, k))} at {rows} rows")
                         break
             del weight, normal, tailed
         torch.cuda.synchronize()
-        return differ
+        return differ + self.prove_order_only(seed)
+
+    def prove_order_only(self, seed: int = 0) -> List[str]:
+        """Every split-K cell that is not order-only (empty: none): for a seeded random weight and a
+        normal and a heavy-tailed input, (1) each row equals the same row of an 8-row call at the same
+        split_k bit for bit (the row's sum depends on split_k only), and (2) the max and mean error vs
+        the FP64 product are within F.linear's (x 1.25, + one BF16 ulp of the output scale)."""
+        bad = []
+        if not self._splitk:
+            return bad
+        generator = torch.Generator(device="cuda").manual_seed(seed + 1)
+        sk = self._sk
+        for (n, k), by_rows in sorted(self._splitk.items()):
+            weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16, generator=generator)
+            weight.mul_(0.02)
+            top = max(by_rows)
+            normal = torch.randn(top, k, device="cuda", dtype=torch.bfloat16, generator=generator)
+            tailed = torch.randn(top, k, device="cuda", dtype=torch.bfloat16, generator=generator)
+            tailed.mul_(0.3)
+            tailed[:, :16].mul_(200.0)
+            tailed[::7] = 0
+            for rows, tactic in sorted(by_rows.items()):
+                t8 = sk.SplitKTactic(tactic.mma_m, 8, tactic.split_k, 2)
+                for x in (normal[:rows].contiguous(), tailed[:rows].contiguous()):
+                    got = self._run_splitk(x, weight, tactic)
+                    head = self._run_splitk(x[:8].contiguous(), weight, t8)
+                    ref = x.double() @ weight.double().t()
+                    lin = torch.nn.functional.linear(x, weight)
+                    e_new = (got.double() - ref).abs()
+                    e_lin = (lin.double() - ref).abs()
+                    ulp = ref.abs().max().item() * 2.0**-8
+                    site = self._sites.get((n, k))
+                    if not torch.equal(head, got[:8]):
+                        bad.append(f"{site} at {rows} rows: not row-invariant")
+                        break
+                    if e_new.max().item() > 1.25 * e_lin.max().item() + ulp or (
+                        e_new.mean().item() > 1.25 * e_lin.mean().item()
+                    ):
+                        bad.append(
+                            f"{site} at {rows} rows: error {e_new.max().item():.3e} / "
+                            f"{e_new.mean().item():.3e} vs F.linear {e_lin.max().item():.3e} / "
+                            f"{e_lin.mean().item():.3e}"
+                        )
+                        break
+            del weight, normal, tailed
+        torch.cuda.synchronize()
+        return bad
 
 
 class PinnedDenseLinear:
@@ -530,4 +655,9 @@ def describe(pins: Optional[Mapping] = None) -> str:
         rows = sorted(pinned_rows(site, pins))
         if rows:
             parts.append(f"{site} at {len(rows)} row counts ({rows[0]}..{rows[-1]})")
+    if splitk_enabled():
+        for site, cells in SPLITK.items():
+            rows = sorted(r for rs, _ in cells for r in rs)
+            if rows:
+                parts.append(f"{site} split-K at {len(rows)} row counts ({rows[0]}..{rows[-1]})")
     return "; ".join(parts) or "nothing pinned"

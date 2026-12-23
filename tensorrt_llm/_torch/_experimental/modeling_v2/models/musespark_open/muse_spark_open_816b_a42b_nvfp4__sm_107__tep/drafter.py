@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """The drafter and DFlash worker installs of a composition, in install order."""
 
 from __future__ import annotations
@@ -8,6 +9,19 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from . import dispatch as _dispatch
+
+
+def _drafter_knob(name):
+    v = __import__("os").environ.get(name, "").strip().lower()
+    if v in ("", "0", "off"):
+        return ""
+    if v != "on":
+        raise ValueError(f"{name} is unset, 0, off or on, got {v!r}")
+    return v
+
+
+_TEP8_WIDE_WINDOW = _drafter_knob("MUSESPARK_OPEN_SM107_TEP8_DRAFTER_WIDE_WINDOW")
+_TEP8_KF_WINDOW = _drafter_knob("MUSESPARK_OPEN_SM107_TEP8_DRAFTER_KF_WINDOW")
 
 
 def adopt_drafter(shell, plan: "_dispatch.Plan") -> None:
@@ -65,6 +79,12 @@ def adopt_drafter(shell, plan: "_dispatch.Plan") -> None:
             plan.param("tep8_drafter_wide_gemms", "WIDE_WINDOW_WARPS"),
             plan.param("tep8_drafter_wide_gemms", "WIDE_WINDOW_STAGES"),
         )
+    elif _TEP8_WIDE_WINDOW or _TEP8_KF_WINDOW:
+        # Two bands (both default off): the TEP8 drafter's block decodes on dflash_window_attention_kf (2..X requests) and the
+        # wide op (X+1..32), each band behind its own knob.
+        from .kernels.wide_drafter_window_attention import attention as _wide_window
+
+        _wide_window.install_tep8_window(shell.llm.draft_model)
     if plan.enabled("draft_head"):
         from .kernels.draft_head import head as _draft_head
 
@@ -88,6 +108,11 @@ def adopt_drafter(shell, plan: "_dispatch.Plan") -> None:
         from .kernels.draft_head import head as _draft_head
 
         _draft_head.install_sampled(shell.llm)
+    if plan.enabled("draft_head"):
+        # MUSESPARK_OPEN_DRAFT_HEAD_TAIL (default off): the fused multi-request tail on the draft head just installed.
+        from .kernels.draft_head import head_tail as _draft_head_tail
+
+        _draft_head_tail.install(shell.llm)
     fc_shard = plan.enabled("drafter_fc_shard")
     fused_accept = plan.enabled("fused_accept")
     fixed_gemms = plan.enabled("drafter_fixed_gemms")

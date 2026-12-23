@@ -60,12 +60,31 @@ them is slower than local access.
   on each NUMA node (``move_pages`` on sampled pages) and the free memory of
   every node; that census only reads.
 
+* ``TRTLLM_KV_HOST_TIER_NUMA_BIND``: ``1`` binds the host tier to the NUMA node of this
+  rank's GPU. The tier is prefaulted by threads that inherit the building thread's memory
+  policy. Under the default policy two kernel fallbacks put tier pages on the other node
+  while the GPU's node still holds reclaimable page cache: a huge-page fault of a
+  ``MADV_HUGEPAGE`` range that cannot be served locally without reclaim retries on any
+  node, and a base-page fault takes another node's free pages before reclaiming the local
+  page cache (``zone_reclaim_mode`` 0). GPU copies to and from those pages cross the
+  socket link. With the knob set, the building thread runs under ``MPOL_BIND`` to the
+  GPU's node (``set_mempolicy``) while the KV cache manager v2 builds its host tier, so the
+  prefault reclaims local page cache instead of spilling, and the previous policy is
+  restored once every rank has built its tier. The bind is skipped (and logged) when the
+  node's free plus reclaimable file memory does not cover the tiers that land on it: this
+  rank's host quota, plus, for every other GPU attached to the node, the largest host tier
+  of another rank of this host (from the ``TRTLLM_PP_STAGE_HOST_BALANCE`` plan when it ran,
+  else this rank's quota), plus a 16 GiB floor, so the bind never runs the node out of
+  memory. Unset, empty or ``0``: off. Placement only; the tier's contents and size do not
+  change. With the knob set the census above is logged too.
+
 None needs privileges. Failures are logged and otherwise ignored.
 """
 
 import ctypes
 import os
 import platform
+import sys
 import time
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -75,6 +94,7 @@ DROP_PAGE_CACHE_ENV = "TRTLLM_KV_HOST_TIER_DROP_PAGE_CACHE"
 COLLAPSE_ENV = "TRTLLM_KV_HOST_TIER_COLLAPSE"
 ESTIMATION_FINAL_SIZE_ENV = "TRTLLM_KV_HOST_TIER_ESTIMATION_FINAL_SIZE"
 NUMA_RESERVE_ENV = "TRTLLM_KV_HOST_TIER_NUMA_RESERVE_GIB"
+NUMA_BIND_ENV = "TRTLLM_KV_HOST_TIER_NUMA_BIND"
 
 # From <linux/mman.h>; Python's mmap module does not export it.
 _MADV_COLLAPSE = 25
@@ -87,8 +107,12 @@ _MAP_FAILED = ctypes.c_void_p(-1).value
 _MADV_POPULATE_WRITE = 23
 _MPOL_BIND = 2
 _MPOL_MF_STRICT = 1
-# mbind and move_pages system call numbers per architecture (asm-generic for aarch64).
-_SYSCALLS = {"aarch64": (235, 239), "x86_64": (237, 279)}
+# mbind, move_pages, get_mempolicy and set_mempolicy system call numbers per architecture
+# (asm-generic for aarch64).
+_SYSCALLS = {"aarch64": (235, 239, 236, 237), "x86_64": (237, 279, 239, 238)}
+_MPOL_DEFAULT = 0
+# The bind leaves at least this much of the node free beyond the host tiers it places there.
+_BIND_FLOOR_BYTES = 16 << 30
 # The reserve never takes the last GiB of its node.
 _RESERVE_FLOOR_BYTES = 4 << 30
 # One census sample per this many bytes of host-tier mapping.
@@ -265,8 +289,51 @@ def _numa_reserve_spec() -> Dict[Optional[int], int]:
         return {}
 
 
+def numa_bind_enabled() -> bool:
+    return os.environ.get(NUMA_BIND_ENV, "").strip() not in ("", "0")
+
+
+# (hostname per rank, balanced host tier bytes per rank) of the last stage-host-balance plan.
+_STAGE_PLAN: Optional[Tuple[List[Optional[str]], Tuple[int, ...]]] = None
+
+
+def _record_stage_plans() -> None:
+    """Keep the stage-host-balance plan the bind guard sizes the node's tiers from."""
+    try:
+        from . import pp_stage_host_balance as balance
+    except ImportError:
+        return
+    original = balance.plan_stage_host_tiers
+    if getattr(original, "_numa_bind_recorder", False):
+        return
+
+    def recorder(shapes, *args, **kwargs):
+        global _STAGE_PLAN
+        plan, reason = original(shapes, *args, **kwargs)
+        if plan is not None:
+            _STAGE_PLAN = (
+                [None if shape is None else shape.hostname for shape in shapes],
+                tuple(plan.host_bytes),
+            )
+        return plan, reason
+
+    recorder._numa_bind_recorder = True
+    balance.plan_stage_host_tiers = recorder
+
+
+def _peer_host_tier_bytes(rank: int, own: int) -> Tuple[int, str]:
+    """Largest host tier of another rank of this host, from the balance plan, else ``own``."""
+    if _STAGE_PLAN is not None and 0 <= rank < len(_STAGE_PLAN[1]):
+        hosts, sizes = _STAGE_PLAN
+        peers = [size for i, size in enumerate(sizes) if i != rank and hosts[i] == hosts[rank]]
+        if peers:
+            return max(peers), "balance plan"
+    return own, "own quota"
+
+
 def numa_reserve_enabled() -> bool:
-    return bool(_numa_reserve_spec())
+    """True when the reserve or the bind is set: the caller then brackets the host-tier build."""
+    return bool(_numa_reserve_spec()) or numa_bind_enabled()
 
 
 def numa_reserve_bytes(node: Optional[int] = None) -> int:
@@ -370,6 +437,52 @@ def node_free_bytes(node: int) -> int:
     except (OSError, ValueError):
         pass
     return -1
+
+
+def node_meminfo_bytes(node: int) -> Dict[str, int]:
+    """Return the fields of one NUMA node's meminfo in bytes (empty when unreadable)."""
+    out: Dict[str, int] = {}
+    try:
+        with open(f"/sys/devices/system/node/node{node}/meminfo") as f:
+            for line in f:
+                fields = line.split()
+                # "Node <n> <Field>: <kB> kB"
+                if len(fields) >= 4 and fields[2].endswith(":"):
+                    out[fields[2][:-1]] = int(fields[3]) * 1024
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def gpu_numa_node() -> Optional[int]:
+    """Return the NUMA node of the current CUDA device's PCI function, else None."""
+    try:
+        import torch
+
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+        with open(f"/sys/bus/pci/devices/{bdf}/numa_node") as f:
+            node = int(f.read())
+        return node if node >= 0 else None
+    except Exception:  # noqa: BLE001 - any failure means "unknown"; the caller falls back.
+        return None
+
+
+def _gpus_on_node(node: int) -> int:
+    """Return how many NVIDIA PCI functions sit on ``node`` (0 when unknown)."""
+    base = "/sys/bus/pci/drivers/nvidia"
+    count = 0
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return 0
+    for name in names:
+        try:
+            with open(f"{base}/{name}/numa_node") as f:
+                count += int(f.read()) == node
+        except (OSError, ValueError):
+            continue
+    return count
 
 
 def _free_text() -> str:
@@ -486,17 +599,162 @@ class LocalNumaReserve:
         )
 
 
-def acquire_numa_reserve(rank: int) -> Optional[LocalNumaReserve]:
-    """Hold the reserve that ``TRTLLM_KV_HOST_TIER_NUMA_RESERVE_GIB`` gives this rank's NUMA node."""
+class LocalNumaBind:
+    """``MPOL_BIND`` of the calling thread to one node while the host tier is built.
+
+    Threads the build starts inherit the policy, so the tier's prefault places every page on
+    the node. ``release`` restores the thread's previous policy.
+    """
+
+    def __init__(self, rank: int, node: int, prev_mode: int, prev_mask, mask_bits: int):
+        self.rank = rank
+        self.node = node
+        self._prev_mode = prev_mode
+        self._prev_mask = prev_mask
+        self._mask_bits = mask_bits
+        self._start = time.monotonic()
+        self._active = True
+
+    @classmethod
+    def acquire(cls, rank: int, host_quota: Optional[int]) -> Optional["LocalNumaBind"]:
+        numbers = _syscall_numbers()
+        gpu_node = gpu_numa_node()
+        cpu_node = cpu_numa_node()
+        node = gpu_node if gpu_node is not None else cpu_node
+        if numbers is None or node is None:
+            logger.warning(
+                f"{NUMA_BIND_ENV}: rank={rank}: no bind (machine {platform.machine()}, GPU node "
+                f"{gpu_node}, CPU affinity node {cpu_node})"
+            )
+            return None
+        info = node_meminfo_bytes(node)
+        avail = info.get("MemFree", 0) + max(0, info.get("FilePages", 0) - info.get("Shmem", 0))
+        ranks = max(1, _gpus_on_node(node))
+        peer, peer_source = _peer_host_tier_bytes(rank, host_quota or 0)
+        need = (host_quota or 0) + peer * (ranks - 1) + _BIND_FLOOR_BYTES
+        if not host_quota or avail < need:
+            logger.warning(
+                f"{NUMA_BIND_ENV}: rank={rank}: no bind to node {node}: host quota "
+                f"{(host_quota or 0) / _GIB:.1f} GiB + {ranks - 1} x peer {peer / _GIB:.1f} GiB "
+                f"({peer_source}) + floor needs {need / _GIB:.1f} GiB, "
+                f"node free + reclaimable file {avail / _GIB:.1f} GiB"
+            )
+            return None
+        libc = _libc()
+        mask_words = max(node // 64 + 1, 16)
+        mask_bits = mask_words * 64
+        prev_mode = ctypes.c_int(0)
+        prev_mask = (ctypes.c_ulong * mask_words)()
+        if (
+            libc.syscall(
+                ctypes.c_long(numbers[2]),
+                ctypes.byref(prev_mode),
+                prev_mask,
+                ctypes.c_ulong(mask_bits),
+                ctypes.c_void_p(0),
+                ctypes.c_ulong(0),
+            )
+            != 0
+        ):
+            logger.warning(
+                f"{NUMA_BIND_ENV}: rank={rank}: get_mempolicy failed: errno {ctypes.get_errno()}"
+            )
+            return None
+        mask = (ctypes.c_ulong * mask_words)()
+        mask[node // 64] = 1 << (node % 64)
+        if (
+            libc.syscall(
+                ctypes.c_long(numbers[3]),
+                ctypes.c_long(_MPOL_BIND),
+                mask,
+                ctypes.c_ulong(mask_bits + 1),
+            )
+            != 0
+        ):
+            logger.warning(
+                f"{NUMA_BIND_ENV}: rank={rank}: set_mempolicy(MPOL_BIND, node {node}) failed: "
+                f"errno {ctypes.get_errno()}"
+            )
+            return None
+        logger.info(
+            f"{NUMA_BIND_ENV}: rank={rank}: host-tier build bound to node {node} (GPU node "
+            f"{gpu_node}, CPU affinity node {cpu_node}, previous mode {prev_mode.value}); host quota "
+            f"{host_quota / _GIB:.1f} GiB + {ranks - 1} x peer {peer / _GIB:.1f} GiB ({peer_source}) + "
+            f"floor = {need / _GIB:.1f} GiB <= node free + "
+            f"reclaimable file {avail / _GIB:.1f} GiB; node free GiB {_free_text()}"
+        )
+        return cls(rank, node, prev_mode.value, prev_mask, mask_bits)
+
+    def release(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        numbers = _syscall_numbers()
+        libc = _libc()
+        if self._prev_mode == _MPOL_DEFAULT:
+            ret = libc.syscall(
+                ctypes.c_long(numbers[3]),
+                ctypes.c_long(_MPOL_DEFAULT),
+                ctypes.c_void_p(0),
+                ctypes.c_ulong(0),
+            )
+        else:
+            ret = libc.syscall(
+                ctypes.c_long(numbers[3]),
+                ctypes.c_long(self._prev_mode),
+                self._prev_mask,
+                ctypes.c_ulong(self._mask_bits + 1),
+            )
+        if ret != 0:
+            logger.warning(
+                f"{NUMA_BIND_ENV}: rank={self.rank}: restoring mode {self._prev_mode} failed: "
+                f"errno {ctypes.get_errno()}"
+            )
+        logger.info(
+            f"{NUMA_BIND_ENV}: rank={self.rank}: unbound from node {self.node} after "
+            f"{time.monotonic() - self._start:.1f} s (mode {self._prev_mode} restored); node free GiB "
+            f"{_free_text()}"
+        )
+
+
+class HostTierPlacement:
+    """The reserve and the bind held around one host-tier build; ``release`` drops both."""
+
+    def __init__(self, reserve: Optional[LocalNumaReserve], bind: Optional[LocalNumaBind]):
+        self.reserve = reserve
+        self.bind = bind
+
+    def release(self) -> None:
+        if self.reserve is not None:
+            self.reserve.release()
+        if self.bind is not None:
+            self.bind.release()
+
+
+def _caller_host_quota() -> Optional[int]:
+    """Return ``host_quota`` of the KV cache manager v2 frame that builds the host tier, if any."""
+    frame = sys._getframe(2)
+    quota = frame.f_locals.get("host_quota") if frame is not None else None
+    return int(quota) if isinstance(quota, (int, float)) and quota > 0 else None
+
+
+def acquire_numa_reserve(rank: int) -> Optional[HostTierPlacement]:
+    """Hold the reserve of ``TRTLLM_KV_HOST_TIER_NUMA_RESERVE_GIB`` for this rank's NUMA node and
+    the bind of ``TRTLLM_KV_HOST_TIER_NUMA_BIND``; None when neither applies."""
+    reserve = None
     node = cpu_numa_node()
     requested = numa_reserve_bytes(node)
-    if requested <= 0:
+    if requested > 0:
+        reserve = LocalNumaReserve.acquire(rank, requested)
+    elif _numa_reserve_spec():
         logger.info(
             f"{NUMA_RESERVE_ENV}: rank={rank}: no reserve for CPU affinity node {node} "
             f"({os.environ.get(NUMA_RESERVE_ENV, '')!r} does not list it)"
         )
+    bind = LocalNumaBind.acquire(rank, _caller_host_quota()) if numa_bind_enabled() else None
+    if reserve is None and bind is None:
         return None
-    return LocalNumaReserve.acquire(rank, requested)
+    return HostTierPlacement(reserve, bind)
 
 
 def page_nodes(addresses: List[int]) -> List[int]:
@@ -556,3 +814,7 @@ def numa_census(
         f"{_cgroup_memory_text()}"
     )
     return per_node
+
+
+if numa_bind_enabled():
+    _record_stage_plans()

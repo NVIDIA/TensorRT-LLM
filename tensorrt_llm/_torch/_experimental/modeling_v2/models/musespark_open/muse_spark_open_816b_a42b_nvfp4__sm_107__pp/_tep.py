@@ -40,6 +40,10 @@ MODULES = {
     "context steps and its build constants (fmk_pure_context_fmha)",
     "ops.attention.context_fmha_fmk": "the multi-instance context FMHA's planner, workspace and "
     "kernel, which a stage plans and warms up at its own heads (fmk_pure_context_fmha)",
+    "ops.attention.context_fmha_fmk_v53": "the served TEP4 ctx FMHA kernel, planner and workspace "
+    "(fmk_pure_context_fmha under MUSESPARK_OPEN_PP_FMK_V53=1)",
+    "kernels.fmk_context_fmha.attention_v53": "the served v53 build's kernel arguments and triple "
+    "route (fmk_pure_context_fmha under MUSESPARK_OPEN_PP_FMK_V53=1)",
     "kernels.context_sequence_parallel.router_input": "the attention-side join that also "
     "writes the router's FP32 input (context_router_input)",
     "kernels.context_sequence_parallel.moe": "the BF16-storing finalize and the FP32 router "

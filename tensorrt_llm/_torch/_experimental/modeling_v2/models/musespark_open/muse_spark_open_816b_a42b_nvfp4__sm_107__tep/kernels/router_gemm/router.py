@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """Fast path ``router_gemm``: the MoE router logits of 9..512-row decode steps on ``ops/moe/router_gemm``.
 
 Where the op is called: every MoE layer's input prep asks its own
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import os
 from typing import Iterator, Optional
 
 import torch
@@ -55,6 +57,116 @@ _router_push = None
 #: Step A: the routing memo's version guard, as the routing method reads it (imported on the
 #: routed branch's first call).
 _version_or_none = None
+
+
+#: ``MUSESPARK_OPEN_TEP8_ROUTER_FOLD=1`` runs the armed router calls of ``__MIN_ROWS``..``__MAX_ROWS``
+#: rows (default 257..512) that the router push does not take as ``ops/moe/router_fold`` -- the op's BF16x3 split-K GEMM,
+#: its split sum in ``_router_gemm_sum_kernel``'s order and ``_full_routing_kernel``'s top-8 selection and weights in ONE
+#: kernel, bit for bit this path's logits + the routing method's result -- and memoizes the selection and weights for the
+#: layer's ``routing_method.apply`` calls (as the push's step A does). ``__TRIGGER``: 0 (default) = PDL dependents released at exit;
+#: 1 (after the MMAs) / 2 (after the dependency wait) are refused: they are UNSAFE in the served graph (an unidentified
+#: routing consumer reads before the fold completes; output texts changed). Default off.
+_FOLD = os.environ.get("MUSESPARK_OPEN_TEP8_ROUTER_FOLD", "0") == "1"
+_FOLD_MIN_ROWS = 257
+_FOLD_MAX_ROWS = 512
+_FOLD_TRIGGER = int(os.environ.get("MUSESPARK_OPEN_TEP8_ROUTER_FOLD__TRIGGER", "0") or 0)
+#: The trigger values the fold may run with (1 / 2 exist in the op for experiments only; see above).
+_FOLD_SAFE_TRIGGERS = (0,)
+if _FOLD_TRIGGER not in _FOLD_SAFE_TRIGGERS:
+    raise ValueError(
+        f"MUSESPARK_OPEN_TEP8_ROUTER_FOLD__TRIGGER={_FOLD_TRIGGER}: only 0 is accepted (1 / 2 release the PDL dependents "
+        "before the fold completes and changed output texts in the served graph)"
+    )
+if _FOLD and not (129 <= _FOLD_MIN_ROWS <= _FOLD_MAX_ROWS <= 512):
+    raise ValueError("MUSESPARK_OPEN_TEP8_ROUTER_FOLD: __MIN_ROWS / __MAX_ROWS within 129..512")
+_router_fold = None
+_fold_reported = set()
+#: ``MUSESPARK_OPEN_LOWFRONT2_RRS_MODE`` = off (default: unchanged) | separate | fused. The fold's 257..512-row
+#: (rows % 8 == 0) TP8 calls run the row-split router + (sel, wts) exchange of ``ops/moe/router_row_split`` (bitwise the fold's selection and weights; logits rows of other
+#: ranks' shares are not written: every consumer reads the routing memo set below). Imported only when not off.
+_RRS_MODE = os.environ.get("MUSESPARK_OPEN_LOWFRONT2_RRS_MODE", "off").strip() or "off"
+if _RRS_MODE not in ("off", "separate", "fused"):
+    raise ValueError(
+        f"MUSESPARK_OPEN_LOWFRONT2_RRS_MODE: off | separate | fused, got {_RRS_MODE!r}"
+    )
+_rrs = None
+_rrs_ready = [False]
+
+
+def _rrs_module():
+    global _rrs
+    if _rrs is None:
+        from ...ops.moe import router_row_split as _rrs_mod
+
+        _rrs = _rrs_mod
+    return _rrs
+
+
+def _rrs_memo_on(routing) -> bool:
+    """Whether the row-split router may serve this call: it writes only this rank's share of the logits rows, so every
+    consumer must take the selection and weights from the routing memo set with them. With the memo off
+    (MUSESPARK_OPEN_ROUTING_MEMO) the routing method would recompute from the unwritten rows; the fold runs instead.
+    (route_eligible already requires the memo; this keeps the row-split router's own precondition explicit.)"""
+    return bool(getattr(routing, "_memo_enabled", False)) and hasattr(routing, "_routing_memo")
+
+
+def _rrs_transport(moe, hidden_states: torch.Tensor) -> None:
+    mapping = getattr(moe, "mapping", None)
+    _rrs_ready[0] = True
+    if getattr(mapping, "tp_size", None) == 8 and hidden_states.is_cuda:
+        _rrs_module().transport_for(mapping, hidden_states.device)
+
+
+def _router_fold_call(moe, hidden_states: torch.Tensor, weight: torch.Tensor):
+    """The fold's logits with the routing memo set, or None (the op runs). Rank-uniform: row count and settings."""
+    global _router_fold
+    rows = int(hidden_states.shape[0])
+    if not _FOLD_MIN_ROWS <= rows <= _FOLD_MAX_ROWS:
+        return None
+    routing = getattr(getattr(moe, "experts", None), "routing_method", None)
+    guard = _routing_version_guard()
+    if guard is None:
+        return None
+    if _router_fold is None:
+        from ...ops.moe import router_fold as _rf
+        from ...ops.moe import router_push as _push
+
+        _router_fold = (_rf, _push.route_eligible)
+    rf, eligible = _router_fold
+    if not eligible(routing, rows) or not isinstance(moe.metap_multiplier, (int, float)):
+        if (rows, False) not in _fold_reported:
+            _fold_reported.add((rows, False))
+            logger.warning(
+                f"[musespark_open] router_fold: a {rows}-row call keeps the op (routing not eligible)"
+            )
+        return None
+    res = None
+    if _RRS_MODE != "off" and _FOLD_TRIGGER == 0 and _rrs_memo_on(routing):
+        res = _rrs_module().route(
+            getattr(moe, "mapping", None),
+            hidden_states,
+            weight,
+            float(moe.metap_multiplier),
+            routing.e_score_correction_bias,
+            float(routing.renorm_eps),
+        )
+    if res is None:
+        res = rf.router_fold(
+            hidden_states,
+            weight,
+            float(moe.metap_multiplier),
+            routing.e_score_correction_bias,
+            float(routing.renorm_eps),
+            trigger=_FOLD_TRIGGER,
+        )
+    out, selected, weights = res
+    routing._routing_memo = (out, guard(out), selected, weights)
+    if (rows, True) not in _fold_reported:
+        _fold_reported.add((rows, True))
+        logger.info(
+            f"[musespark_open] router_fold: a {rows}-row decode step runs the fold (trigger {_FOLD_TRIGGER})"
+        )
+    return out
 
 
 def _router_push_module():
@@ -173,6 +285,14 @@ class RouterGemmMoE:
             served = takes(hidden_states, weight, call.max_rows)
             call.report(hidden_states, served)
             if served:
+                if (
+                    _RRS_MODE != "off"
+                    and not _rrs_ready[0]
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    # Row-split router: create the exchange workspace (collective, every TP rank at the same armed call)
+                    # at the first eager armed call of any row count, so CUDA graph captures of 257..512-row steps find it.
+                    _rrs_transport(self, hidden_states)
                 if _router_push_module() is not None and _router_push.armed():
                     # This rank's router columns and their multicast all-gather in one kernel
                     # (ops/moe/router_push.py, TP8 under the tep8_router_push lever); None -> the
@@ -214,6 +334,10 @@ class RouterGemmMoE:
                         )
                         if out is not None:
                             return out
+                if _FOLD:
+                    folded = _router_fold_call(self, hidden_states, weight)
+                    if folded is not None:
+                        return folded
                 return _op.router_gemm(hidden_states, weight, self.metap_multiplier)
         return super().router_logits(hidden_states)
 

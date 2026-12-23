@@ -796,6 +796,17 @@ def _post_expert_norm_combine_sparse_kernel(
 
 _SPARSE_FINALIZE_NUM_WARPS = 4
 
+if os.environ.get("MUSESPARK_OPEN_CTX_FINALIZE_CUTE", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+):
+    # The CuTe DSL ctx MoE finalize (bitwise the Triton launch below).
+    from . import musespark_ctx_finalize_cute as _mf_cute
+else:
+    _mf_cute = None
+
 #: The smallest batch that ``MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE`` finalizes
 #: with the sparse-slot kernel. The tile kernel runs one program per token, so
 #: up to one program per SM (152 on GB300) it finishes in a single wave and is
@@ -816,6 +827,22 @@ def _sparse_post_expert_norm_combine(
     hidden_size: int,
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
+    if _mf_cute is not None:
+        # MUSESPARK_OPEN_CTX_FINALIZE_CUTE: the same bits from the CuTe kernel, or None.
+        out = _mf_cute.try_finalize(
+            gemm2_output,
+            expanded_idx_to_permuted_idx,
+            routing_weights,
+            norm_weight,
+            eps,
+            num_tokens=num_tokens,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            out_dtype=out_dtype,
+            kind="dense",
+        )
+        if out is not None:
+            return out
     out = torch.empty((num_tokens, hidden_size), dtype=out_dtype, device=gemm2_output.device)
     _post_expert_norm_combine_sparse_kernel[(num_tokens,)](
         out,

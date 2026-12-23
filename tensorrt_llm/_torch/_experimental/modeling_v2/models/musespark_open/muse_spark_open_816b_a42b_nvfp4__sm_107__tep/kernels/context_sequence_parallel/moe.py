@@ -169,6 +169,11 @@ def _rows_of(tensor, rows: int, shape_tail: Tuple[int, ...]):
     return tensor[:rows].reshape((rows, *shape_tail))
 
 
+def _builtin_mf_cute():
+    """The built-in model module's CuTe finalize module (None unless MUSESPARK_OPEN_CTX_FINALIZE_CUTE is on)."""
+    return getattr(_builtin, "_mf_cute", None)
+
+
 class _SparseFinalizeTo:
     """The built-in sparse-slot finalize launch, storing ``dtype`` instead of FP32.
 
@@ -192,6 +197,23 @@ class _SparseFinalizeTo:
         top_k: int,
         hidden_size: int,
     ) -> torch.Tensor:
+        if _builtin_mf_cute() is not None:
+            # MUSESPARK_OPEN_CTX_FINALIZE_CUTE: the same bits from the CuTe kernel, or None.
+            out = _builtin_mf_cute().try_finalize(
+                gemm2_output,
+                expanded_idx_to_permuted_idx,
+                routing_weights,
+                norm_weight,
+                eps,
+                num_tokens=num_tokens,
+                top_k=top_k,
+                hidden_size=hidden_size,
+                out_dtype=self.dtype,
+                kind="sparse",
+            )
+            if out is not None:
+                self.out = out
+                return out
         out = torch.empty((num_tokens, hidden_size), dtype=self.dtype, device=gemm2_output.device)
         _builtin._post_expert_norm_combine_sparse_kernel[(num_tokens,)](
             out,

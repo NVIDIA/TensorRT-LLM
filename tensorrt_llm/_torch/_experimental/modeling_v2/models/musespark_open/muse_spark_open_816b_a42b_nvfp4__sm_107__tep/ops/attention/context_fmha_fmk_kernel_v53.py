@@ -218,6 +218,30 @@ def _cvt_f32x4_to_e4m3x4(a, b, c, d, *, loc=None, ip=None) -> Int32:
     )
 
 
+@dsl_user_op
+def _ex2_f16x2_to_e4m3x4(a, b, c, d, *, loc=None, ip=None) -> Int32:
+    """2^a, 2^b, 2^c, 2^d in fp16 pairs (``exp_f16x2``):
+    each fp32 argument rounded to fp16 (``cvt.rn.f16x2.f32``), ``ex2.approx.f16x2`` (two results
+    per MUFU instruction), then rounded (satfinite) to E4M3 and packed into one word, a lowest.
+    The same exponent and P rounding as the TEP library's ``_ex2_f16x2`` +
+    ``_cvt_f16x2x2_to_e4m3x4`` (``MUSESPARK_OPEN_FMK_EXP_F16X2``)."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(x).ir_value(loc=loc, ip=ip) for x in (a, b, c, d)],
+            "{\n\t.reg .b32 h01, h23, e01, e23;\n\t.reg .b16 lo, hi;\n\t"
+            "cvt.rn.f16x2.f32 h01, $2, $1;\n\tcvt.rn.f16x2.f32 h23, $4, $3;\n\t"
+            "ex2.approx.f16x2 e01, h01;\n\tex2.approx.f16x2 e23, h23;\n\t"
+            "cvt.rn.satfinite.e4m3x2.f16x2 lo, e01;\n\tcvt.rn.satfinite.e4m3x2.f16x2 hi, e23;\n\t"
+            "mov.b32 $0, {lo, hi};\n\t}\n",
+            "=r,f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
 #: FMA-pipe exp2 (``ex2_emu``): degree-5 minimax
 #: polynomial of 2^f on [-0.5, 0.5] (relative, c0 = 1).
 #: With the clamp at -125, j = round(a) by the 1.5 * 2^23 add, f = a - j (exact), FP32 Horner
@@ -398,8 +422,18 @@ class PagedContextFmhaFmk:
         trace: bool = False,
         window: int = 0,
         ex2_emu: int = 0,
+        exp_f16x2: bool = False,
     ):
         assert num_heads % num_kv_heads == 0
+        # fp16-pair exponent (``exp_f16x2``): every exponent of P by ``ex2.approx.f16x2`` on fp16
+        # arguments, P rounded fp16 -> E4M3. Only with ``l_mma``: the row sum stays the fp32
+        # tensor-core sum of the E4M3 P bytes the P.V uses (the TEP library's ``sum_mma``), so
+        # no fp16 row sum exists in this build. Not with the FMA-pipe exp2, the exponent skip or
+        # the MUFU ablation.
+        assert not exp_f16x2 or (
+            l_mma and ex2_emu == 0 and not ablate_mufu and not locals().get("exp_skip", False)
+        ), "exp_f16x2 needs l_mma, ex2_emu 0, no exp_skip and no ablate_mufu"
+        self.exp_f16x2 = bool(exp_f16x2)
         # FMA-pipe exp2 on ``ex2_emu`` of every 16 groups of 4 scores of a row's key tile (spread
         # evenly), MUFU on the rest (the kernel is MUFU-bound: ncu XU 83-87 %).
         assert 0 <= ex2_emu <= 16 and (ex2_emu == 0 or (l_mma and tile_n == 64 and not ablate_mufu))
@@ -2565,7 +2599,9 @@ class PagedContextFmhaFmk:
                 a2, a3 = cute.arch.fma_packed_f32x2(
                     (rS[i + 2], rS[i + 3]), (scale, scale), (neg, neg)
                 )
-                if cutlass.const_expr(self.ex2_emu > 0 and self.emu_group(i // 4)):
+                if cutlass.const_expr(self.exp_f16x2):
+                    rP_i32[i // 4] = _ex2_f16x2_to_e4m3x4(a0, a1, a2, a3)
+                elif cutlass.const_expr(self.ex2_emu > 0 and self.emu_group(i // 4)):
                     e0, e1 = self.ex2_emu2(a0, a1)
                     e2, e3 = self.ex2_emu2(a2, a3)
                     rP_i32[i // 4] = _cvt_f32x4_to_e4m3x4(e0, e1, e2, e3)

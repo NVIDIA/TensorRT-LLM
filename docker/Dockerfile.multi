@@ -85,6 +85,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     # Remove any leftover namespace dirs or dist-info that pip missed
     rm -rf $(python3 -c "import site; print(site.getsitepackages()[0])")/nvidia_cutlass_dsl* && \
     pip3 install -r /tmp/constraints.txt && \
+    # The Muse Spark Open sm107 NVRTC kernels (swa_t5 O2 CUBIN_MD5) are graded for this NVRTC build;
+    # --no-deps keeps it independent of torch's cuda-toolkit pins (requirements.txt carries a floor only).
+    pip3 install --no-deps nvidia-cuda-nvrtc==13.5.37 && \
     rm /tmp/constraints.txt
 
 # Install UCX, NIXL, etcd
@@ -198,7 +201,9 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=bind,from=wheel,sour
     fi && \
     TRTLLM_WHEEL=$(find /tmp/wheel -maxdepth 1 -name 'tensorrt_llm*.whl' -print -quit) && \
     test -n "${TRTLLM_WHEEL}" && \
-    pip install "${TRTLLM_WHEEL}[mx,openengine]"
+    pip install "${TRTLLM_WHEEL}[mx,openengine]" && \
+    # Re-assert the graded NVRTC build after the wheel install (see the devel stage).
+    pip install --no-deps nvidia-cuda-nvrtc==13.5.37
 
 RUN --mount=type=bind,source=README.md,target=/mnt/ctx/README.md \
     --mount=type=bind,source=docs,target=/mnt/ctx/docs \

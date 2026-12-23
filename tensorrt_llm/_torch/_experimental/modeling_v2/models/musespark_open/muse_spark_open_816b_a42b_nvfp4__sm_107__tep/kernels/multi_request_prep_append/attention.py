@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """Every layer's decode preprocess folded into the decode prep on steps of two or more requests.
 
 On a decode step (no context rows) of ``B >= 2`` sequences, every target layer's
@@ -497,6 +498,15 @@ class MultiRequestPrepAppendAttention:
         counted = census is not None and census.sequences > 0
         if counted:
             census.record(self.layer_idx, NOT_TAKEN)
+        if (
+            takes
+            and getattr(self, "_swa_t5o2_tep8", False)
+            and kwargs.get("swa_block") is not None
+            and self._t5o2_tep8_takes(attn_metadata)
+        ):
+            # tp4attn O2 at TEP8 (kernels/swa_block/attention.py): O2 HKV 2 does this sliding-window layer's prep, K/V append and
+            # norm-gate on this step; no prep here (and no o_proj L2 prefetch).
+            takes = False
         self._mr_append_metadata = attn_metadata if takes else None
         self._mr_append_folded = None
         dispatcher = None

@@ -80,6 +80,21 @@ struct DraftPathSampleParams
     int32_t numRows{0};
     int32_t numSteps{0};
     int32_t topK{0};
+    //! Lattice form only (draftPathLatticeKernel / draftPathWalkKernel): every (position, predecessor) row's
+    //! scratch, [K, top_k, B, top_k] rows and probabilities, [K, top_k, B] offsets and drawn indices.
+    float* latRows{nullptr};
+    float* latProbs{nullptr};
+    int64_t* latOffsets{nullptr};
+    int32_t* latPicks{nullptr};
+    //! Optional (lattice form, draftPathWalkKernel): rs_fast's compact-q records, [slots, >= K, top_k] int32 candidate ids
+    //! and FP32 distributions at [cqSlots[b], t] and the [slots] int32 valid word of cqSlots[b] set to 1 -- the three
+    //! writes rs_fast's draft method issues after this op (ids.to(int32), the distributions, index_fill 1).
+    int32_t* cqIds{nullptr};
+    float* cqP{nullptr};
+    int32_t* cqValid{nullptr};
+    int64_t const* cqSlots{nullptr};
+    int64_t cqSlotStride{0};
+    int64_t cqStepStride{0};
 };
 
 template <int BLOCK>
@@ -686,6 +701,109 @@ __global__ void draftPathSampleTableKernel(DraftPathSampleParams p)
             p.picks[stepRows + b] = sPick[t];
             p.tokens[cell] = static_cast<int32_t>(p.ids[cell * topK + sPath[t]]);
         }
+    }
+}
+
+// The same walk in two launches. A position's row depends on the walk only through its predecessor, one of
+// top_k candidates, and its Philox offset does not depend on the walk at all. So the lattice kernel draws every
+// (position, predecessor) row at once: grid (B, top_k, K), CTA (b, pred, t) writes the row the serial kernel
+// would write at position t under predecessor pred (the same single FP32 add and nan_to_num) and the offset of
+// position t, then runs the shipped body on scratch laid out [t][pred][row], so the body's row is blockIdx.x == b
+// with request b's parameters and seed, as in the serial kernel. Position 0 reads predecessor 0 only. The walk
+// kernel then follows the drawn indices from predecessor 0, clamps each as the serial kernel does, and writes
+// the tokens, the [K, B, top_k] distributions and the draft_probs rows from the drawn lattice rows: the values
+// the serial kernel writes, bit for bit (each one is the same body's output on the same row, parameters and
+// offset). The lattice draws top_k - 1 rows per position that the walk discards.
+template <int BLOCK>
+__global__ void draftPathLatticeKernel(DraftPathSampleParams p)
+{
+    __shared__ FusedSamplingShared<BLOCK> shared;
+    int const b = blockIdx.x;
+    int const predecessor = blockIdx.y;
+    int const t = blockIdx.z;
+    if (t == 0 && predecessor != 0)
+    {
+        return;
+    }
+    int const tid = threadIdx.x;
+    int const topK = p.topK;
+    size_t const cell = static_cast<size_t>(b) * p.numSteps + t;
+    size_t const laneRows = (static_cast<size_t>(t) * topK + predecessor) * p.numRows;
+    float* const rows = p.latRows + laneRows * topK;
+    if (tid < topK)
+    {
+        float score = p.unary[cell * topK + tid] + p.edges[(cell * topK + predecessor) * topK + tid];
+        // nan_to_num(nan=0, posinf=0, neginf=0).
+        if (isnan(score) || isinf(score))
+        {
+            score = 0.0f;
+        }
+        rows[static_cast<size_t>(b) * topK + tid] = score;
+    }
+    if (tid == 0)
+    {
+        p.latOffsets[laneRows + b] = p.offset[b] + (p.slotBase + t) * p.slotSpan;
+    }
+    __syncthreads();
+
+    FusedSamplingParams fs;
+    fs.logits = rows;
+    fs.temperatures = p.temperatures;
+    fs.topKs = p.topKs;
+    fs.topPs = p.topPs;
+    fs.minPs = p.minPs;
+    fs.seed = reinterpret_cast<uint64_t const*>(p.seed);
+    fs.offset = reinterpret_cast<uint64_t const*>(p.latOffsets + laneRows);
+    fs.perRowRng = true;
+    fs.outputTokens = p.latPicks + laneRows;
+    fs.outputProbs = p.latProbs + laneRows * topK;
+    fs.numRows = p.numRows;
+    fs.vocabSize = topK;
+    fusedSamplingBody<float, BLOCK, true, true>(fs, shared);
+}
+
+//! One warp per request; launched as a programmatic dependent of draftPathLatticeKernel (waits before any load).
+__global__ void draftPathWalkKernel(DraftPathSampleParams p)
+{
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    int const b = blockIdx.x;
+    int const lane = threadIdx.x;
+    int const topK = p.topK;
+    int predecessor = 0;
+    for (int t = 0; t < p.numSteps; ++t)
+    {
+        size_t const cell = static_cast<size_t>(b) * p.numSteps + t;
+        size_t const laneRows = (static_cast<size_t>(t) * topK + predecessor) * p.numRows;
+        int index = p.latPicks[laneRows + b];
+        index = index < 0 ? 0 : (index > topK - 1 ? topK - 1 : index);
+        float const* const drawn = p.latProbs + (laneRows + b) * topK;
+        float* const proposal = p.probs + (static_cast<size_t>(t) * p.numRows + b) * topK;
+        for (int j = lane; j < topK; j += 32)
+        {
+            float const value = drawn[j];
+            proposal[j] = value;
+            if (p.draftProbs != nullptr)
+            {
+                p.draftProbs[p.slots[b] * p.draftProbsSlotStride + t * p.draftProbsStepStride
+                    + p.ids[cell * topK + j]]
+                    = value;
+            }
+            if (p.cqIds != nullptr)
+            {
+                int64_t const at = p.cqSlots[b] * p.cqSlotStride + t * p.cqStepStride + j;
+                p.cqIds[at] = static_cast<int32_t>(p.ids[cell * topK + j]);
+                p.cqP[at] = value;
+            }
+        }
+        if (lane == 0)
+        {
+            p.tokens[cell] = static_cast<int32_t>(p.ids[cell * topK + index]);
+        }
+        predecessor = index;
+    }
+    if (p.cqIds != nullptr && lane == 0)
+    {
+        p.cqValid[p.cqSlots[b]] = 1;
     }
 }
 

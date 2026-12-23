@@ -60,7 +60,11 @@ class StageAttnJoin:
             and moe.stage_takes(branch)
             and _stage_moe.fp32_router_input_takes(moe, branch)
         ):
-            joined = _rows.join_router_rows(self, residual, branch, eps, next_norm, gain)
+            joined = (
+                None
+                if _cute_joins()
+                else _rows.join_router_rows(self, residual, branch, eps, next_norm, gain)
+            )
             if joined is None:
                 router_input = _tep_module("kernels.context_sequence_parallel.router_input")
                 joined = router_input.join_with_router_input(
@@ -74,6 +78,12 @@ class StageAttnJoin:
 
 
 _CLASSES: Dict[Tuple[type, type], type] = {}
+
+
+def _cute_joins() -> bool:
+    """MUSESPARK_OPEN_CTX_CUTE_JOIN (read at import by the TEP target's ``router_input``): both residual joins
+    take the CuTe DSL kernel there instead of ``cuda_join`` (default off: the CUDA join)."""
+    return bool(_tep_module("kernels.context_sequence_parallel.router_input")._CUTE_JOIN)
 
 
 def _with_mixin(base: type, mixin: type = StageAttnJoin) -> type:
@@ -123,15 +133,25 @@ def install(text_model, mapping, step: "_stage_moe.StageStep") -> int:
         # MoE under the join's children (the module tree would hold it twice).
         object.__setattr__(join, "_stage_step", step)
         object.__setattr__(join, "_stage_moe", layer.feed_forward)
-        ffn_join = layer.add_ffn
-        if not isinstance(ffn_join, _rows.StageFfnJoin):
-            ffn_join.__class__ = _with_mixin(type(ffn_join), _rows.StageFfnJoin)
-        object.__setattr__(ffn_join, "_stage_step", step)
-    _rows._cuda_join.precompile()
+    if _cute_joins():
+        # MUSESPARK_OPEN_CTX_CUTE_JOIN: the residual joins of these layers on the TEP target's CuTe DSL kernel (both
+        # sides, calls of at least its MIN_ROWS rows; the built-in Triton joins below), in place of the CUDA join.
+        _tep_module("kernels.context_sequence_parallel.router_input").install_ffn_join(layers)
+    else:
+        for layer in layers:
+            ffn_join = layer.add_ffn
+            if not isinstance(ffn_join, _rows.StageFfnJoin):
+                ffn_join.__class__ = _with_mixin(type(ffn_join), _rows.StageFfnJoin)
+            object.__setattr__(ffn_join, "_stage_step", step)
+        _rows._cuda_join.precompile()
     logger.info(
         f"{_dispatch.TAG} context_router_input: the attention-side join of the {len(layers)} "
         f"layers of stage {text_model._pp_stage} writes the router's FP32 input on context "
         f"calls of {_stage_moe.MIN_ROWS} rows or more (no BF16 -> FP32 copy before the router)"
-        + "; both residual joins run the sm_107 vectorized CUDA join"
+        + (
+            "; both residual joins run the CuTe DSL join (MUSESPARK_OPEN_CTX_CUTE_JOIN)"
+            if _cute_joins()
+            else "; both residual joins run the sm_107 vectorized CUDA join"
+        )
     )
     return len(layers)

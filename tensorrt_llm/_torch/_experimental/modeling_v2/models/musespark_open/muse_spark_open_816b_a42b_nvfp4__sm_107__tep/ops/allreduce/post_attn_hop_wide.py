@@ -231,6 +231,7 @@ def configure(
     r2_min_rows: int = 33,
     smem_pad: int = 0,
     entry_trigger: bool = False,
+    direct_wide_max_rows: int = 1024,
 ) -> None:
     """Set the served wide workspace's publication, launch mode and grid, and the direct hop.
 
@@ -260,6 +261,8 @@ def configure(
         smem_pad: extra dynamic shared memory per CTA, in bytes (``SERVED_SMEM_PAD``).
         entry_trigger: every wide hop kernel releases its dependents right after its cluster setup
             (``SERVED_ENTRY_TRIGGER``; default off).
+        direct_wide_max_rows: the direct consumer's last two-rows-per-CTA row count
+            (``SERVED_DIRECT_WIDE_MAX_ROWS``; 1024, the default: every even row count from 41).
 
     Raises:
         ValueError: for an ``r2`` other than ``"0"``, ``"1"`` or ``"w"``, a ``direct_max_rows``
@@ -297,6 +300,8 @@ def configure(
     SERVED_EARLY_LAUNCH = bool(early_launch)
     global SERVED_ENTRY_TRIGGER
     SERVED_ENTRY_TRIGGER = bool(entry_trigger)
+    global SERVED_DIRECT_WIDE_MAX_ROWS
+    SERVED_DIRECT_WIDE_MAX_ROWS = int(direct_wide_max_rows)
     SERVED_MULTICAST = bool(multicast)
     SERVED_PAD_ROWS = (int(pad_rows[0]), int(pad_rows[1]))
     SERVED_R2 = r2 in ("1", "w")
@@ -1973,10 +1978,7 @@ if HAS_CUTE_DSL:
                     cute.arch.griddepcontrol_launch_dependents()
                 if cutlass.const_expr(self.pdl and self.wait_first):
                     cute.arch.griddepcontrol_wait()
-                # Immutable operands (the kernel's whole lifetime): safe before the wait.
-                a = self.load(alpha + offset, Float32)
-                b = self.load(beta + offset, Float32)
-                w = self.load(weight + offset, cutlass.BFloat16)
+                # M3 late operands: the alpha / beta / weight loads moved after the polls (same loads).
 
                 buffer = Int64(parity)
                 slot = (Int64(row) * HIDDEN + Int64(offset)) * 2
@@ -2103,6 +2105,9 @@ if HAS_CUTE_DSL:
                     cute.arch.griddepcontrol_launch_dependents()
                 if cutlass.const_expr(self.pdl and not self.wait_first):
                     cute.arch.griddepcontrol_wait()
+                a = self.load(alpha + offset, Float32)
+                b = self.load(beta + offset, Float32)
+                w = self.load(weight + offset, cutlass.BFloat16)
                 r = self.load(residual + row * HIDDEN + offset, Float32)
                 for k in cutlass.range_constexpr(4):
                     low, high = _unpack_bf16x2(reduced[k])
@@ -2627,6 +2632,7 @@ class WideDirectWorkspace:
         early_launch: bool = True,
         max_rows: int = 64,
         wide_min_rows: int = 41,
+        wide_max_rows: int = 1024,
         smem_pad: int = 177408,
         pad_rows: Tuple[int, int] = (9, 40),
         wait_first: bool = True,
@@ -2646,6 +2652,7 @@ class WideDirectWorkspace:
         self.early_launch = bool(early_launch)
         self.max_rows = int(max_rows)
         self.wide_min_rows = int(wide_min_rows)
+        self.wide_max_rows = int(wide_max_rows)
         self.smem_pad = int(smem_pad)
         self.pad_rows = (int(pad_rows[0]), int(pad_rows[1]))
         self.wait_first = bool(wait_first)
@@ -2701,7 +2708,7 @@ class WideDirectWorkspace:
 
     def variant(self, rows: int) -> Tuple[bool, int]:
         """``(wide, pad)`` of a call of ``rows`` rows (the row count only: the same on every rank)."""
-        wide = rows >= self.wide_min_rows and rows % 2 == 0
+        wide = self.wide_min_rows <= rows <= self.wide_max_rows and rows % 2 == 0
         pad = self.smem_pad if self.pad_rows[0] <= rows <= self.pad_rows[1] else 0
         return wide, pad
 
@@ -2899,6 +2906,9 @@ def owner_first_row(slot: int, rows: int, rank: int, ranks: int) -> int:
 #: The direct consumer's grid: two rows per 512-thread CTA from this many (even) rows; its SMEM
 #: pad (bytes, 0 off).
 SERVED_DIRECT_WIDE_MIN_ROWS = 41
+#: The direct consumer's last two-rows-per-CTA row count (``configure``'s ``direct_wide_max_rows``,
+#: ``tep8_direct_hop`` WIDE_MAX_ROWS): above it one row per 4-CTA cluster (the one-row split, same bits).
+SERVED_DIRECT_WIDE_MAX_ROWS = 1024
 SERVED_DIRECT_PAD = 177408
 
 

@@ -61,6 +61,12 @@ def enabled() -> bool:
     return os.environ.get(EPLB_ENV, "").strip() == "1"
 
 
+#: ``MUSESPARK_OPEN_TEP8_SHARED_EP_EPLB_WIN64=1`` (default off): allow EPLB windows of 33..64 stack rows (16 domain
+#: ranks: 2 x 16 held + 32 spare); the CUDA placement then scans the window's tile counts in two warp passes (the same
+#: integers as one pass for windows <= 32, whose build is unchanged).
+WIN64 = os.environ.get(f"{EPLB_ENV}_WIN64", "").strip() == "1"
+
+
 #: planning period and first plan (s), the gain gate (us per layer), the hold (s), calls between publication and flip,
 #: flip grid (calls), store lookup ahead of a grid call, copy wait ahead of the flip (calls), row copies per forward
 PERIOD = _knob("PERIOD", 60)

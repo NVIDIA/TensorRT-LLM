@@ -60,6 +60,28 @@ l0_cpu_musespark:
   - unittest/_torch/executor/test_pp_compact_spec_relay.py
   - unittest/_torch/executor/test_pp_adopt_admission_order.py
   - unittest/_torch/executor/test_pp_async_depth.py
+  - unittest/_torch/executor/test_py_executor_gen_admit_post_launch_role.py
+  - unittest/_torch/executor/test_gen_burst_cap.py
+  # The Muse Spark Open VR (sm_107) host-side and source-level tests: rs_fast's refusals (incl. top_k / min_p) and
+  # the sampling-filter graph key, the checked-in rs_fast / rs_e2 sources, the opt-in bounded device waits, the router
+  # fold / row-split router guards, the tuned Rubin MoE pair's layout, the expert cubin sets, the probe at enqueue
+  # and the prefix pull's idle waker.
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/split_sampler/test_modeling_v2_rs_fast_refusal.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/split_sampler/test_modeling_v2_split_sampler_sources.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/router_gemm/test_modeling_v2_router_fold_guards.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/ops/test_modeling_v2_spin_timeout.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/ops/moe/test_modeling_v2_tuned_pair_layout.py
+  - unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/replicated_experts/test_modeling_v2_pex_persistent_rows.py
+  - unittest/_torch/modeling_v2/models/musespark_open/test_expert_cubins.py
+  # The FlashInfer artifact prewarm of the sm107 targets (rank-agreed fetch and module load).
+  - unittest/_torch/modeling_v2/models/musespark_open/test_cubin_prewarm.py
+  - unittest/_torch/executor/test_py_executor_probe_at_enqueue.py
+  - unittest/_torch/executor/test_idle_waker.py
+  # The disaggregated first step's placeholder-draft verify (TLLM_SPEC_DISAGG_FIRST_STEP_NO_DRAFT, on by
+  # default) and the opt-in cross-instance prefix pull with its PP-stage agreement, on CPU harnesses.
+  - unittest/_torch/speculative/hw_agnostic/test_disagg_first_step_no_draft.py
+  - unittest/_torch/executor/test_prefix_pull.py
+  - unittest/_torch/executor/test_prefix_pull_divergence.py
   - unittest/_torch/executor/test_pp_ctx_diag.py
   - unittest/_torch/executor/test_pp_ctx_diag_executor.py
   - unittest/_torch/executor/test_pp_dead_gen_send_timeout_loop.py

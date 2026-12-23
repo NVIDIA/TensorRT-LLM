@@ -216,7 +216,27 @@ SPLITK_WIDE_UNPOOL_TILE = "64x32"
 #: differing elements (``_pool_carveout_shadow``).
 TEP8_POOL_CARVEOUT_TACTIC: Optional[Tuple[int, int, int, int]] = None
 TEP8_POOL_CARVEOUT_TILE = ""
+#: ``configure``'s ``tep8_publish_splitk_pool_carveout_mid_min_rows`` (the lever's POOL_CARVEOUT_MID_MIN_ROWS; 0, the
+#: default: ``SPLITK_WIDE_TILE_MIN_ROWS``'s): pool slices of this..``SPLITK_WIDE_TILE_MIN_ROWS`` - 1 rows (65..) also take
+#: the POOL_CARVEOUT tile in their one launch; the unpool keeps its tile there (WIDE_TILE_MIN_ROWS moves both).
+TEP8_POOL_CARVEOUT_MID_MIN_ROWS = 0
 _POOL_CARVEOUT_SHADOW = os.environ.get("MUSESPARK_OPEN_POOL_CARVEOUT_SHADOW", "") == "1"
+#: ``MUSESPARK_OPEN_H1_POOL_TACTIC`` (unset = off): a name of ``_H1_POOL_TACTICS``. The pool slice of
+#: ``_H1_POOL_ROWS`` rows (65..96) publishes from that right-sized
+#: split-K-4 tactic where the POOL_CARVEOUT_MID branch would publish from the POOL_CARVEOUT tile (same split_k:
+#: each row's one-request bits). Only while its producer key is in ``_H1_POOL_CERTIFIED`` at this SM count, else an ERROR line and the POOL_CARVEOUT tile.
+_H1_POOL_TACTICS = {"64x16s4": (64, 16, 4, 4)}
+_H1_POOL_TACTIC_NAME = os.environ.get("MUSESPARK_OPEN_H1_POOL_TACTIC", "").strip()
+_H1_POOL_ROWS = (65, 96)
+#: (SM count, producer key) pairs of the H1 pool tactics whose census passed (concurrent poller: every slot element read
+#: only as the sentinel or its final value; bit for bit the served path). Empty: no H1 pool tactic publishes.
+_H1_POOL_CERTIFIED: frozenset = frozenset(
+    {
+        # census: 64x16s4 bitwise the POOL_CARVEOUT tile and the served path at 65 / 72 / 80 / 88 / 96 rows x 3
+        # trials; a concurrent poller at 80 / 96 rows x 4 trials: 0 bad reads, 0 unobserved, final values equal.
+        (212, ("534e6f639ccb0b27b855884d278a2883", (64, 16, 4, 4), "owner", "v4", 96256, True)),
+    }
+)
 _pool_shadow_stats = {"calls": 0, "bad": 0, "rows": set()}
 #: ``configure``'s ``tep8_publish_splitk_wide_tile_min_rows`` (the lever's WIDE_TILE_MIN_ROWS): the
 #: fewest rows of a slice that takes WIDE_POOL_TILE / WIDE_UNPOOL_TILE; a 65..(this - 1)-row slice keeps
@@ -282,6 +302,9 @@ CERTIFIED_SPLITK_PRODUCERS_TP8 = frozenset(
         # read only as the sentinel or its final value and was observed before its store, at 97 / 104 / 128 / 129 / 160 /
         # 192 / 200 / 255 / 256 rows, two trials each; each row bitwise WIDE_POOL_TILE 64x64's one launch, the 33..64-row
         # tactic and the 8-row cells. Only the gate's flattened key set reads this entry (no publisher key has 4 fields).
+        # 64x32s3 at 33..96 rows (POOL_CARVEOUT_LOW / _MID bands, census): through publish_projection at 33 / 40 / 48 / 56 / 63 / 64 /
+        # 65 / 72 / 80 / 96 rows, two trials each, every slot element read only as the sentinel or its final value and
+        # observed before its store, bitwise the default path.
         (
             212,
             ("534e6f639ccb0b27b855884d278a2883", (64, 32, 4, 3), "owner", "v4", 100352, True),
@@ -345,6 +368,75 @@ def _wide_tile_tactic(
             if SPLITK_WIDE_TILE_MIN_ROWS > SPLITK_MAX_ROWS + 1
             else ""
         )
+    )
+    return tactic
+
+
+def _carveout_pool_tactic(splitk):
+    """``TEP8_POOL_CARVEOUT_TACTIC`` for the POOL_CARVEOUT_MID band when its producer key (at the 64-row launch's
+    options, which every 33..64-row call and every one launch compiles with) is certified at this SM count, else None
+    (the served tiles publish, with an ERROR line)."""
+    tactic = TEP8_POOL_CARVEOUT_TACTIC
+    try:
+        sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        key = _splitk_site_key(splitk, tactic, (SPLITK_MIN_ROWS, SPLITK_MAX_ROWS))
+    except Exception as error:  # noqa: BLE001 - no key: the served tiles publish
+        sms, key = None, f"unavailable ({error!r})"
+    certified = {
+        k for entry in CERTIFIED_SPLITK_PRODUCERS_TP8 if entry[0] == sms for k in entry[1:]
+    }
+    bands = f"{TEP8_POOL_CARVEOUT_MID_MIN_ROWS}..{SPLITK_WIDE_TILE_MIN_ROWS - 1} rows"
+    if key not in certified:
+        logger.error(
+            f"[musespark_open] projection_publish: tep8_publish_splitk POOL_CARVEOUT_MID ({bands}) ignored: "
+            f"{TEP8_POOL_CARVEOUT_TILE} {tactic}'s producer key {key} is not certified at {sms} SMs; the pool keeps "
+            "its served tiles there"
+        )
+        return None
+    logger.info(
+        f"[musespark_open] projection_publish: tep8_publish_splitk POOL_CARVEOUT_MID: the pool slice of {bands} "
+        f"publishes from {TEP8_POOL_CARVEOUT_TILE} {tactic} (a certified producer key; split_k 4: each row's one-request "
+        "bits); the unpool keeps its tiles"
+    )
+    return tactic
+
+
+def _h1_pool_tactic(splitk):
+    """(H1_POOL_TACTIC) ``_H1_POOL_TACTICS[_H1_POOL_TACTIC_NAME]`` when its producer key is certified here (after adding it to
+    splitk_gemm's ``right_sized`` set), else None with an ERROR line."""
+    import dataclasses
+
+    name = _H1_POOL_TACTIC_NAME
+    if name not in _H1_POOL_TACTICS:
+        logger.error(
+            f"[musespark_open] projection_publish: MUSESPARK_OPEN_H1_POOL_TACTIC {name!r} is not one of {list(_H1_POOL_TACTICS)}"
+        )
+        return None
+    tactic = _H1_POOL_TACTICS[name]
+    try:
+        sized = tuple(dataclasses.astuple(t) for t in splitk._RIGHT_SIZED)
+        if tactic not in sized:
+            splitk.configure(
+                mailbox_v4=splitk._MAILBOX_V4,
+                oversized_smem=splitk._OVERSIZED_SMEM,
+                rs_split_k=splitk._RS_SPLIT_K,
+                wide64=splitk._WIDE64,
+                right_sized=sized + (tactic,),
+                carveout=splitk._RIGHT_SIZED_CARVEOUT,
+            )
+        sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        key = _splitk_site_key(splitk, tactic, (SPLITK_MIN_ROWS, SPLITK_MAX_ROWS))
+    except Exception as error:  # noqa: BLE001 - no key: the carve tile publishes
+        sms, key = None, f"unavailable ({error!r})"
+    if (sms, key) not in _H1_POOL_CERTIFIED:
+        logger.error(
+            f"[musespark_open] projection_publish: MUSESPARK_OPEN_H1_POOL_TACTIC {name} {tactic} ignored: its producer "
+            f"key {key} is not certified at {sms} SMs; the pool keeps the POOL_CARVEOUT tile"
+        )
+        return None
+    logger.warning(
+        f"[musespark_open] projection_publish: H1_POOL_TACTIC engaged: the pool slice of {_H1_POOL_ROWS[0]}..{_H1_POOL_ROWS[1]} "
+        f"rows publishes from {name} {tactic} (right-sized, certified key {key}; split_k 4: each row's one-request bits)"
     )
     return tactic
 
@@ -462,6 +554,14 @@ def _splitk_publisher():
         or SPLITK_WIDE_POOL_TILES[SPLITK_WIDE_POOL_TILE] is not None
     ):
         _splitk_state["wide_pool"] = _wide_pool_tactic(splitk)
+    if (
+        publisher is not None
+        and TEP8_POOL_CARVEOUT_TACTIC is not None
+        and TEP8_POOL_CARVEOUT_MID_MIN_ROWS
+    ):
+        _splitk_state["carveout_pool"] = _carveout_pool_tactic(splitk)
+        if _H1_POOL_TACTIC_NAME and _splitk_state["carveout_pool"] is not None:
+            _splitk_state["h1_pool"] = _h1_pool_tactic(splitk)
     if publisher is not None and SPLITK_WIDE_UNPOOL_TILES[SPLITK_WIDE_UNPOOL_TILE] is not None:
         _splitk_state["wide_unpool"] = _wide_unpool_tactic(splitk)
     if publisher is not None:
@@ -571,6 +671,45 @@ JOIN_CLUSTER = False
 #: Rows from which the cluster size is 4 (measured: CL 8 -2.07 / -1.89 / -1.50 us at 40 / 64 / 128
 #: rows, CL 4 -0.80 at 192 where CL 8 ties).
 JOIN_CLUSTER_4_FROM_ROWS = 129
+#: ``join_carveout`` (``configure``; ``tep8_publish_join``'s CARVEOUT, 0 = unset): the cluster join kernel's
+#: CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, set once on each compiled function. Unset, the
+#: driver runs the join (144 B of static shared memory) in a small-shared-memory configuration, and the
+#: next layer's 2-CTA QKV GEMM (221 KB a CTA, PDL-launched at the join's entry trigger) starts only as the
+#: join's CTAs exit; at 100 those SMs keep the full shared memory and the GEMM's CTAs can become resident
+#: beside the polling join. Launch placement only: the same bytes.
+JOIN_CARVEOUT = 0
+#: ``join_carveout_rows``: the row counts whose joins take ``JOIN_CARVEOUT``
+#: (the 2-CTA QKV band, 65..128 rows by default); every other call launches as served. ``join_carveout_post_wait``
+#: (CARVEOUT_POST_WAIT): in that band the join releases its dependents after its dependency wait instead of at entry,
+#: so the early-resident QKV's weight prefetch overlaps the join's polling rather than this rank's unpool GEMM.
+JOIN_CARVEOUT_ROWS: Tuple[int, int] = (65, 128)
+JOIN_CARVEOUT_POST_WAIT = False
+#: Join no-wait (``NOWAIT``, off in this build; Q1, load order only): the post-FFN cluster
+#: join of a ``NOWAIT_ROWS`` (129..256) row call drops its ``griddepcontrol.wait`` when
+#: this rank's unpool publish of the same layer was launched by a producer that cannot fire its PDL trigger before its
+#: own wait : cuBLAS (``torch.mm``, no trigger), or a split-K tactic with
+#: ``0 < ab_stages < K tiles per split`` (its weight DMA warp blocks on empty barriers until the MMA has consumed the
+#: activations, which come after the producer's wait). Then the join launches only after every unpool CTA is past
+#: its wait (upstream complete and flushed), and the slots it reads are covered by the sentinel poll. Any other
+#: producer (an early-trigger / weight-stationary tactic) keeps the wait.
+NOWAIT = False
+NOWAIT_ROWS = (129, 256)
+_NOWAIT_SAFE = [False]
+_NOWAIT_LOGGED: list = []
+
+
+def _nowait_note_unpool(tactic, k: int) -> None:
+    """Record whether this unpool publish's producer is wait-safe for a no-wait join (``tactic`` None = cuBLAS)."""
+    if tactic is None:
+        _NOWAIT_SAFE[0] = True
+        return
+    # NOTE: valid for the image's split-K kernel only. A weight-stationary (WSU) producer issues all weight tiles and
+    # triggers at entry regardless of ab_stages: it must never reach here as "safe" (the wsu-h1 bundle needs the 6c
+    # load-move + fence join instead).
+    st, sk = int(getattr(tactic, "ab_stages", 0) or 0), int(getattr(tactic, "split_k", 1) or 1)
+    _NOWAIT_SAFE[0] = 0 < st < (int(k) // 128) // sk
+
+
 _JOIN_CL_FN: dict = {}
 _JOIN_CL_LOGGED: list = []
 
@@ -585,10 +724,14 @@ def configure(
     tep8_publish_splitk_wide_tile_min_rows: int = SPLITK_MAX_ROWS + 1,
     tep8_publish_splitk_pool_carveout_tactic: Optional[Tuple[int, int, int, int]] = None,
     tep8_publish_splitk_pool_carveout_tile: str = "",
+    tep8_publish_splitk_pool_carveout_mid_min_rows: int = 0,
     tep8_pool_programmatic: bool = False,
     tep8_join_pdl: bool = False,
     join_cluster: bool = False,
     join_entry_trigger: bool = False,
+    join_carveout: int = 0,
+    join_carveout_rows: Tuple[int, int] = (65, 128),
+    join_carveout_post_wait: bool = False,
 ) -> None:
     """Set the TP8 publication and post-FFN join settings this module reads at install and launch.
 
@@ -613,6 +756,7 @@ def configure(
         tep8_publish_splitk_pool_carveout_tactic: the pool slice's right-sized one-launch tactic
             (``TEP8_POOL_CARVEOUT_TACTIC``; split_k 4), named ``tep8_publish_splitk_pool_carveout_tile``;
             None: WIDE_POOL_TILE's.
+        tep8_publish_splitk_pool_carveout_mid_min_rows: ``TEP8_POOL_CARVEOUT_MID_MIN_ROWS`` (0, or 65..``SPLITK_WIDE_LIMIT``).
         tep8_pool_programmatic: the TP8 pool slice GEMM's fork edge from the post-attention hop
             is made programmatic while capturing (``TEP8_POOL_PROGRAMMATIC``).
         tep8_join_pdl: the post-FFN join launches with PDL and an entry trigger
@@ -620,6 +764,9 @@ def configure(
         join_cluster: the post-FFN join runs as the bitwise cluster kernel (``JOIN_CLUSTER``).
         join_entry_trigger: under ``tep8_join_pdl`` the join releases its dependents at entry
             (``JOIN_ENTRY_TRIGGER``).
+        join_carveout: the cluster join's preferred shared-memory carveout, 0 (unset) or 1..100
+            (``JOIN_CARVEOUT``; placement only), on ``join_carveout_rows`` (``JOIN_CARVEOUT_ROWS``) only.
+        join_carveout_post_wait: in that band the join triggers after its wait (``JOIN_CARVEOUT_POST_WAIT``).
 
     Raises:
         ValueError: for a ``tep8_publish_splitk_max_rows`` outside
@@ -637,6 +784,14 @@ def configure(
         JOIN_ENTRY_TRIGGER
     global SPLITK_WIDE_MAX_ROWS, PUBLISH_MIN_ROWS, SPLITK_WIDE_POOL_TILE, SPLITK_WIDE_UNPOOL_TILE
     global SPLITK_WIDE_TILE_MIN_ROWS, TEP8_POOL_CARVEOUT_TACTIC, TEP8_POOL_CARVEOUT_TILE
+    global JOIN_CARVEOUT, JOIN_CARVEOUT_ROWS, JOIN_CARVEOUT_POST_WAIT
+    if not 0 <= int(join_carveout) <= 100:
+        raise ValueError(f"projection_publish: join_carveout {join_carveout} is outside 0..100")
+    band_lo, band_hi = (int(v) for v in join_carveout_rows)
+    if not 1 <= band_lo <= band_hi:
+        raise ValueError(
+            f"projection_publish: join_carveout_rows {join_carveout_rows} is not an ascending row band"
+        )
     carveout_tactic = (
         None
         if tep8_publish_splitk_pool_carveout_tactic is None
@@ -646,6 +801,12 @@ def configure(
         raise ValueError(
             "projection_publish: tep8_publish_splitk_pool_carveout_tactic "
             f"{carveout_tactic} is not a split_k 4 tactic (mma_m, mma_n, 4, ab_stages)"
+        )
+    carve_mid = int(tep8_publish_splitk_pool_carveout_mid_min_rows)
+    if carve_mid and not SPLITK_MAX_ROWS + 1 <= carve_mid <= SPLITK_WIDE_LIMIT:
+        raise ValueError(
+            f"projection_publish: tep8_publish_splitk_pool_carveout_mid_min_rows {carve_mid} is not 0 or "
+            f"{SPLITK_MAX_ROWS + 1}..{SPLITK_WIDE_LIMIT}"
         )
     tile_rows = int(tep8_publish_splitk_wide_tile_min_rows)
     if not SPLITK_MAX_ROWS + 1 <= tile_rows <= SPLITK_WIDE_LIMIT:
@@ -682,17 +843,28 @@ def configure(
     SPLITK_WIDE_TILE_MIN_ROWS = tile_rows
     TEP8_POOL_CARVEOUT_TACTIC = carveout_tactic
     TEP8_POOL_CARVEOUT_TILE = str(tep8_publish_splitk_pool_carveout_tile)
+    global TEP8_POOL_CARVEOUT_MID_MIN_ROWS
+    TEP8_POOL_CARVEOUT_MID_MIN_ROWS = carve_mid
     TEP8_PUBLISH_SPLITK = bool(tep8_publish_splitk)
     TEP8_POOL_PROGRAMMATIC = bool(tep8_pool_programmatic)
     TEP8_JOIN_PDL = bool(tep8_join_pdl)
     JOIN_CLUSTER = bool(join_cluster)
     JOIN_ENTRY_TRIGGER = bool(join_entry_trigger)
+    JOIN_CARVEOUT = int(join_carveout)
+    JOIN_CARVEOUT_ROWS = (band_lo, band_hi)
+    JOIN_CARVEOUT_POST_WAIT = bool(join_carveout_post_wait)
     # The split-K producer is decided once from TEP8_PUBLISH_SPLITK (``_splitk_publisher``).
     _splitk_state.clear()
     if JOIN_CLUSTER:
         logger.info(
             "[musespark_open] projection_publish: join_cluster: the post-FFN join of 33..512-row "
             "decode steps runs as the bitwise cluster kernel (8 CTAs a row up to 128 rows, 4 above)"
+            + (
+                f"; preferred shared-memory carveout {JOIN_CARVEOUT} at {band_lo}..{band_hi} rows"
+                + (" (trigger after the wait there)" if JOIN_CARVEOUT_POST_WAIT else "")
+                if JOIN_CARVEOUT
+                else ""
+            )
         )
 
 
@@ -714,6 +886,9 @@ typedef unsigned long long u64;
 #endif
 #ifndef ENTRY_TRIG
 #define ENTRY_TRIG 0  // join_entry_trigger: release the dependents at entry (before the wait)
+#endif
+#ifndef CAP
+#define CAP 0  // pdlB capture_fold: also store cvt.rn.bf16.f32(updated) into the DFlash capture view
 #endif
 #define NT (512 / CL)
 #define NW (NT / 32)
@@ -778,7 +953,11 @@ __device__ __forceinline__ float row_sum(float s, float* wsum, u64* bar, int ran
 extern "C" __global__ void __launch_bounds__(NT)
 pubjoin4(float* out, const float* residual, const u16* branch, const u16* gain, const float* alpha, const float* beta,
          float eps, u16* next_out, const u16* next_w, float next_eps, int* guard, int buffer, int world, int capacity,
-         int columns, long long guard_rounds, int trigger) {
+         int columns, long long guard_rounds, int trigger
+#if CAP
+         , u16* cap, long long cap_ld
+#endif
+         ) {
   __shared__ __align__(16) float wsum0[16];
   __shared__ __align__(16) float wsum1[16];
   __shared__ __align__(8) u64 bars[2];
@@ -798,7 +977,9 @@ pubjoin4(float* out, const float* residual, const u16* branch, const u16* gain, 
   }
   __syncthreads();
   asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
+#if !NOWAIT
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
 #if !ENTRY_TRIG
   if (trigger) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
@@ -861,6 +1042,15 @@ pubjoin4(float* out, const float* residual, const u16* branch, const u16* gain, 
   *reinterpret_cast<float4*>(o + c0 + 4) = make_float4(u0[4], u0[5], u0[6], u0[7]);
   *reinterpret_cast<float4*>(o + c1) = make_float4(u1[0], u1[1], u1[2], u1[3]);
   *reinterpret_cast<float4*>(o + c1 + 4) = make_float4(u1[4], u1[5], u1[6], u1[7]);
+#if CAP
+  {  // the DFlash capture: the bytes of the built-in updated.to(bfloat16) (round to nearest even)
+    u16* co = cap + (long long)row * cap_ld;
+    *reinterpret_cast<uint4*>(co + c0) = make_uint4(f2bf(u0[0]) | (f2bf(u0[1]) << 16), f2bf(u0[2]) | (f2bf(u0[3]) << 16),
+                                                f2bf(u0[4]) | (f2bf(u0[5]) << 16), f2bf(u0[6]) | (f2bf(u0[7]) << 16));
+    *reinterpret_cast<uint4*>(co + c1) = make_uint4(f2bf(u1[0]) | (f2bf(u1[1]) << 16), f2bf(u1[2]) | (f2bf(u1[3]) << 16),
+                                                f2bf(u1[4]) | (f2bf(u1[5]) << 16), f2bf(u1[6]) | (f2bf(u1[7]) << 16));
+  }
+#endif
 #if NORM_FP32
   const float sum2 = thread_sum_mul(n0, n1);
 #else
@@ -895,10 +1085,65 @@ def _join_cl_check(r):
     return r[1] if len(r) == 2 else r[1:]
 
 
-def _join_cl_function(device: torch.device, has_gain: bool, norm_fp32: bool, cl: int):
-    """The compiled cluster join, or ``None`` if it is not compiled yet and a capture is running."""
+def _join_variants(rows: Optional[int] = None):
+    """``(entry trigger, carveout)`` of a join of ``rows`` rows, or (``rows`` None) every variant this
+    configuration launches: the served one, and the JOIN_CARVEOUT band's."""
+    served = (bool(JOIN_ENTRY_TRIGGER), 0)
+    band = (bool(JOIN_ENTRY_TRIGGER) and not JOIN_CARVEOUT_POST_WAIT, int(JOIN_CARVEOUT))
+    if not JOIN_CARVEOUT:
+        return served if rows is not None else (served,)
+    if rows is None:
+        return (served, band)
+    return band if JOIN_CARVEOUT_ROWS[0] <= rows <= JOIN_CARVEOUT_ROWS[1] else served
+
+
+def _join_cl_function(
+    device: torch.device,
+    has_gain: bool,
+    norm_fp32: bool,
+    cl: int,
+    cap: bool = False,
+    rows: int = 0,
+    nowait: bool = False,
+):
+    """The compiled cluster join of a ``rows``-row call, or ``None`` if it is not compiled yet and a capture
+    is running.
+
+    ``cap`` (pdlB): the variant that also stores the DFlash capture (``-DCAP=1``). An eager compile of
+    either variant compiles the other too, and every JOIN_CARVEOUT band variant, so a capture never finds
+    only one of them.
+    """
+    trig, carveout = _join_variants(rows)
+    fn = _join_cl_compiled(device, has_gain, norm_fp32, cl, cap, trig, carveout, nowait)
+    if fn is not None and not torch.cuda.is_current_stream_capturing():
+        for t, c in _join_variants():
+            for k in (cap, not cap):
+                for nw in (False, True) if NOWAIT else (False,):
+                    _join_cl_compiled(device, has_gain, norm_fp32, cl, k, t, c, nw)
+    return fn
+
+
+def _join_cl_compiled(
+    device: torch.device,
+    has_gain: bool,
+    norm_fp32: bool,
+    cl: int,
+    cap: bool,
+    entry_trig: bool,
+    carveout: int,
+    nowait: bool = False,
+):
     index = device.index if device.index is not None else torch.cuda.current_device()
-    key = (index, bool(has_gain), bool(norm_fp32), int(cl), bool(JOIN_ENTRY_TRIGGER))
+    key = (
+        index,
+        bool(has_gain),
+        bool(norm_fp32),
+        int(cl),
+        bool(entry_trig),
+        bool(cap),
+        int(carveout),
+        bool(nowait),
+    )
     fn = _JOIN_CL_FN.get(key)
     if fn is not None:
         return fn
@@ -928,7 +1173,9 @@ def _join_cl_function(device: torch.device, has_gain: bool, norm_fp32: bool, cl:
         f"-DHAS_GAIN={int(bool(has_gain))}".encode(),
         f"-DNORM_FP32={int(bool(norm_fp32))}".encode(),
         f"-DCL={int(cl)}".encode(),
-        f"-DENTRY_TRIG={int(bool(JOIN_ENTRY_TRIGGER))}".encode(),
+        f"-DENTRY_TRIG={int(bool(entry_trig))}".encode(),
+        f"-DCAP={int(bool(cap))}".encode(),
+        f"-DNOWAIT={int(bool(nowait))}".encode(),
     ]
     r = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
     if int(r[0]) != 0:
@@ -945,6 +1192,9 @@ def _join_cl_function(device: torch.device, has_gain: bool, norm_fp32: bool, cl:
     with torch.cuda.device(index):
         mod = _join_cl_check(cu.cuModuleLoadData(cubin))
         f = _join_cl_check(cu.cuModuleGetFunction(mod, b"pubjoin4"))
+        if carveout:
+            attr = cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+            _join_cl_check((cu.cuFuncSetAttribute(f, attr, int(carveout))[0], None))
     regs = int(
         _join_cl_check(cu.cuFuncGetAttribute(cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS, f))
     )
@@ -957,7 +1207,8 @@ def _join_cl_function(device: torch.device, has_gain: bool, norm_fp32: bool, cl:
     logger.info(
         "[musespark_open] projection_publish: join_cluster: post-FFN join cluster kernel "
         f"compiled for sm_{major}{minor} on device {index} (cluster {cl} x {512 // cl} threads, gain {bool(has_gain)}, "
-        f"FP32 next-norm residual {bool(norm_fp32)}, entry trigger {bool(JOIN_ENTRY_TRIGGER)}, regs {regs}, "
+        f"FP32 next-norm residual {bool(norm_fp32)}, entry trigger {bool(entry_trig)}, capture {bool(cap)}, "
+        f"carveout {int(carveout) or 'unset'}, no-wait {bool(nowait)}, regs {regs}, "
         f"local {lmem} B)"
     )
     return _JOIN_CL_FN[key]
@@ -984,6 +1235,7 @@ def _join_cl_launch(
     columns,
     guard_rounds,
     pdl,
+    capture=None,
 ):
     from cuda.bindings import driver as cu
 
@@ -1023,8 +1275,10 @@ def _join_cl_launch(
             int(columns),
             int(guard_rounds),
             int(bool(pdl)),
-        ),
-        (vp, vp, vp, vp, vp, vp, fl, vp, vp, fl, vp, ii, ii, ii, ii, ll, ii),
+        )
+        + (() if capture is None else (capture.data_ptr(), int(capture.stride(0)))),
+        (vp, vp, vp, vp, vp, vp, fl, vp, vp, fl, vp, ii, ii, ii, ii, ll, ii)
+        + (() if capture is None else (vp, ll)),
     )
     _join_cl_check((cu.cuLaunchKernelEx(cfg, fn[0], args, 0)[0], None))
 
@@ -1384,6 +1638,27 @@ def publish_projection(hidden: torch.Tensor, weight: torch.Tensor, slot: torch.T
         tactic, hidden, weight = _low_rows_operands(hidden, weight, slot)
     if tactic is not None:
         run_splitk_dense, splitk_tactic = _splitk_publisher()
+        rows = hidden.shape[0]
+        carve = (
+            _splitk_state.get("carveout_pool")
+            if (hidden.shape[1], weight.shape[0]) == POOL_SLICE
+            else None
+        )
+        if (
+            carve is not None
+            and TEP8_POOL_CARVEOUT_MID_MIN_ROWS
+            and TEP8_POOL_CARVEOUT_MID_MIN_ROWS <= rows < SPLITK_WIDE_TILE_MIN_ROWS
+        ):
+            # POOL_CARVEOUT_MID: the right-sized tile where the served one is the 33..64-row tactic
+            h1p = _splitk_state.get("h1_pool")
+            if h1p is not None and _H1_POOL_ROWS[0] <= rows <= _H1_POOL_ROWS[1]:
+                carve = (
+                    h1p  # (H1_POOL_TACTIC) certified right-sized split-K-4 tactic: the same bits
+                )
+            _run_splitk_wide(hidden, weight, slot, splitk_tactic(*carve))
+            if _POOL_CARVEOUT_SHADOW:
+                _pool_carveout_shadow(hidden, weight, carve, tactic, splitk_tactic, replaced=tactic)
+            return
         if hidden.shape[0] > SPLITK_MAX_ROWS:
             if hidden.shape[0] < SPLITK_WIDE_TILE_MIN_ROWS:
                 pass  # WIDE_TILE_MIN_ROWS: the served tile (the same bits)
@@ -1400,10 +1675,15 @@ def publish_projection(hidden: torch.Tensor, weight: torch.Tensor, slot: torch.T
                     return
             elif (hidden.shape[1], weight.shape[0]) == UNPOOL_SLICE:
                 tactic = _splitk_state.get("wide_unpool") or tactic
+                _nowait_note_unpool(splitk_tactic(*tactic), hidden.shape[1])
             _run_splitk_wide(hidden, weight, slot, splitk_tactic(*tactic))
             return
+        if (hidden.shape[1], weight.shape[0]) == UNPOOL_SLICE:
+            _nowait_note_unpool(splitk_tactic(*tactic), hidden.shape[1])
         run_splitk_dense(hidden, weight.t(), None, slot, _SPLITK_PDL, splitk_tactic(*tactic))
         return
+    if (hidden.shape[1], weight.shape[0]) == UNPOOL_SLICE:
+        _nowait_note_unpool(None, hidden.shape[1])
     torch.mm(hidden, weight.t(), out=slot)
 
 
@@ -1464,7 +1744,7 @@ def _low_rows_operands(hidden: torch.Tensor, weight: torch.Tensor, slot: torch.T
     return tactic, hidden, weight
 
 
-def _pool_carveout_shadow(hidden, weight, tactic, served, splitk_tactic) -> None:
+def _pool_carveout_shadow(hidden, weight, tactic, served, splitk_tactic, replaced=None) -> None:
     """``MUSESPARK_OPEN_POOL_CARVEOUT_SHADOW``: on an eager call (not captured), the pool slice on the
     POOL_CARVEOUT tile and on the tile it replaces (WIDE_POOL_TILE's, else the 33..64-row tactic),
     both into scratch tensors from the same operands (the slot itself is the transport's, polled and
@@ -1472,7 +1752,7 @@ def _pool_carveout_shadow(hidden, weight, tactic, served, splitk_tactic) -> None
     first 4 calls and every 500th. Synchronizes (the comparison's ``item``)."""
     if torch.cuda.is_current_stream_capturing():
         return
-    replaced = SPLITK_WIDE_POOL_TILES[SPLITK_WIDE_POOL_TILE] or served
+    replaced = replaced or SPLITK_WIDE_POOL_TILES[SPLITK_WIDE_POOL_TILE] or served
     rows = hidden.shape[0]
     out = torch.empty(rows, weight.shape[0], dtype=hidden.dtype, device=hidden.device)
     ref = torch.empty_like(out)
@@ -1809,7 +2089,12 @@ class UnpoolPublishJoin(OpWrapper):
         norm_fp32_residual: bool = False,
         guard: int = GUARD_ROUNDS,
         guard_break: bool = False,
+        capture: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # pdlB: ``capture`` (a DFlash capture view [rows, 8192] BF16, row stride a multiple of 8, 16-byte
+        # aligned) is stored by the cluster join as updated.to(bfloat16); ``_CAPTURE_STORED`` (host-side, per
+        # call; ``capture_stored()``) says whether it was. Not stored: the caller makes the built-in capture.
+        _CAPTURE_STORED[0] = False
         updated = torch.empty_like(residual)
         next_input = torch.empty(
             (rows, UNPOOL_HIDDEN), dtype=torch.bfloat16, device=residual.device
@@ -1823,7 +2108,25 @@ class UnpoolPublishJoin(OpWrapper):
         ):
             # The bitwise cluster join (JOIN_CLUSTER above).
             cl = _join_cl_size(rows)
-            fn = _join_cl_function(residual.device, gain is not None, bool(norm_fp32_residual), cl)
+            cap = capture is not None and _capture_ok(capture, rows, residual.device)
+            # Join no-wait only behind a wait-safe unpool producer of this rank's same layer (see NOWAIT)
+            nw = bool(
+                NOWAIT and pdl and NOWAIT_ROWS[0] <= rows <= NOWAIT_ROWS[1] and _NOWAIT_SAFE[0]
+            )
+            _NOWAIT_SAFE[0] = False
+            if NOWAIT and not _NOWAIT_LOGGED and nw:
+                _NOWAIT_LOGGED.append(True)
+                logger.info(
+                    f"[musespark_open] projection_publish: NOWAIT pubjoin4 no-wait engaged rows={rows} band {NOWAIT_ROWS}"
+                )
+            fn = _join_cl_function(
+                residual.device, gain is not None, bool(norm_fp32_residual), cl, cap, rows, nw
+            )
+            if fn is None and cap:
+                cap = False
+                fn = _join_cl_function(
+                    residual.device, gain is not None, bool(norm_fp32_residual), cl, False, rows, nw
+                )
             if fn is not None:
                 _join_cl_launch(
                     fn,
@@ -1846,7 +2149,9 @@ class UnpoolPublishJoin(OpWrapper):
                     transport.columns,
                     int(guard),
                     pdl,
+                    capture if cap else None,
                 )
+                _CAPTURE_STORED[0] = cap
                 return updated, next_input
         _unpool_publish_join_kernel[(rows,)](
             updated,
@@ -1889,6 +2194,7 @@ class UnpoolPublishJoin(OpWrapper):
         post_eps: float,
         pre_eps: float,
         norm_fp32_residual: bool = False,
+        capture: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The join on the concatenated slices, float64 between the built-in's BF16 roundings.
 
@@ -1950,6 +2256,29 @@ class UnpoolPublishJoin(OpWrapper):
                     f"expected a contiguous 16-byte aligned {dtype} {shape} tensor on "
                     f"{transport.device}, got {tensor.dtype} {tuple(tensor.shape)}"
                 )
+
+
+#: pdlB: whether the last ``unpool_publish_join`` call stored its ``capture`` (host-side).
+_CAPTURE_STORED = [False]
+
+
+def capture_stored() -> bool:
+    """pdlB: whether the last ``unpool_publish_join`` call stored the capture it was handed."""
+    return bool(_CAPTURE_STORED[0])
+
+
+def _capture_ok(capture: torch.Tensor, rows: int, device: torch.device) -> bool:
+    """pdlB: whether the cluster join's capture stores address ``capture`` correctly."""
+    return (
+        capture.dtype == torch.bfloat16
+        and capture.dim() == 2
+        and tuple(capture.shape) == (rows, UNPOOL_HIDDEN)
+        and capture.stride(1) == 1
+        and capture.stride(0) >= UNPOOL_HIDDEN
+        and capture.stride(0) % 8 == 0
+        and capture.data_ptr() % 16 == 0
+        and capture.device == device
+    )
 
 
 unpool_publish_join = UnpoolPublishJoin()

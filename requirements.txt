@@ -37,7 +37,9 @@ nvidia-nccl-cu13>=2.30.7,<=2.31.2
 # NCCL-EP uses nccl4py's nccl.ep package. The nccl-extensions wheel is built
 # from pinned source by CMake so it links against the container's NCCL.
 nccl4py>=0.4,<=0.5
-nvidia-cuda-nvrtc
+# Floor only, so this resolves next to torch's cuda-toolkit pins. The Muse Spark Open sm107 NVRTC kernels
+# (e.g. swa_t5 O2 CUBIN_MD5) are graded for nvidia-cuda-nvrtc 13.5.37, which docker/Dockerfile.multi installs.
+nvidia-cuda-nvrtc>=13.0.88
 transformers==5.5.4
 prometheus_client
 # 8.x is the first series to allow starlette>=1.0.0; 7.1.0 pins starlette<1.0.0

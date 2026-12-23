@@ -217,3 +217,69 @@ class DraftPathWalkTail(OpWrapper):
 
 
 draft_path_walk_tail = DraftPathWalkTail()
+
+
+@triton.jit
+def _draft_tail_kernel(
+    tokens_ptr,
+    num_positions,
+    accepted_ptr,
+    accepted_row_stride,
+    num_accepted_ptr,
+    batch_indices_ptr,
+    next_tokens_ptr,
+    kv_lens_ptr,
+    rewind_ptr,
+    BLOCK: tl.constexpr,
+    KV_REWIND: tl.constexpr,
+):
+    """``_draft_path_walk_tail_kernel``'s tail statements alone, on draft tokens another kernel wrote."""
+    b = tl.program_id(0)
+    next_row = next_tokens_ptr + b.to(tl.int64) * (num_positions + 1)
+    t = tl.arange(0, BLOCK)
+    live = t < num_positions
+    token = tl.load(tokens_ptr + b.to(tl.int64) * num_positions + t, mask=live)
+    # --- the next step's input tokens, columns 1..K: the draft tokens ---
+    tl.store(next_row + 1 + t, token, mask=live)
+    # --- column 0: accepted_tokens[batch_indices[b], num_accepted[b] - 1] ---
+    source_row = tl.load(batch_indices_ptr + b).to(tl.int64)
+    column = tl.load(num_accepted_ptr + b) - 1
+    column = tl.where(column < 0, column + num_positions + 1, column)
+    tl.store(next_row, tl.load(accepted_ptr + source_row * accepted_row_stride + column))
+    # --- the KV-length rewind of this request ---
+    if KV_REWIND:
+        rewound = tl.load(kv_lens_ptr + b) - tl.load(rewind_ptr + b)
+        tl.store(kv_lens_ptr + b, tl.maximum(rewound, 0))
+
+
+def draft_tail(
+    tokens: torch.Tensor,
+    accepted_tokens: torch.Tensor,
+    num_accepted: torch.Tensor,
+    batch_indices: torch.Tensor,
+    kv_lens: Optional[torch.Tensor],
+    rewind: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """The DFlash step's tail after a draft walk that did not write it (the sampled lattice walk):
+    ``next_tokens [B, K + 1]`` int32 (``accepted_tokens[batch_indices[:B], num_accepted - 1]``, then ``tokens``) and,
+    with ``kv_lens`` / ``rewind``, ``kv_lens[:B] = max(kv_lens[:B] - rewind, 0)`` in place. One launch instead of the
+    built-in seven; integer arithmetic, bitwise the built-in (``DraftPathWalkTail.reference``'s tail lines).
+    ``tokens`` must be int32 contiguous ``[B, K]``; the caller checks the other operands (``_path_walk_tail_args``)."""
+    requests, positions = tokens.shape
+    next_tokens = torch.empty((requests, positions + 1), dtype=torch.int32, device=tokens.device)
+    rewinds = kv_lens is not None and rewind is not None
+    _draft_tail_kernel[(requests,)](
+        tokens,
+        positions,
+        accepted_tokens,
+        accepted_tokens.stride(0),
+        num_accepted,
+        batch_indices,
+        next_tokens,
+        kv_lens if rewinds else tokens,
+        rewind if rewinds else tokens,
+        BLOCK=max(16, triton.next_power_of_2(positions)),
+        KV_REWIND=rewinds,
+        num_warps=1,
+    )
+    return next_tokens

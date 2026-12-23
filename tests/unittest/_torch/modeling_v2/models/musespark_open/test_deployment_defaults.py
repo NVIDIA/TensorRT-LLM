@@ -106,7 +106,7 @@ def test_apply_off():
 
 
 def test_apply_off_sm103():
-    # sm107 TP8 generation at an unmeasured max_batch_size (2, 3, 4, 6, 8, 16 and 32 are measured points).
+    # sm107 TP8 generation at an unmeasured max_batch_size (2, 3, 4, 6, 8, 10, 16, 32 and 64 have profiles).
     env = {}
     assert dd.apply((10, 7), _mapping(8), _facts(5, 40, True), env) == {}
     assert env == {}
@@ -124,8 +124,10 @@ _SM107_KEYS = [
     ((8, 1, "gen", 4), "sm107-tep8-gen-b4"),
     ((8, 1, "gen", 6), "sm107-tep8-gen-b6"),
     ((8, 1, "gen", 8), "sm107-tep8-gen-b8"),
+    ((8, 1, "gen", 10), "sm107-tep8-gen-b10"),
     ((8, 1, "gen", 16), "sm107-tep8-gen-b16"),
     ((8, 1, "gen", 32), "sm107-tep8-gen-b32"),
+    ((8, 1, "gen", 64), "sm107-tep8-gen-b64"),
 ]
 
 
@@ -137,6 +139,51 @@ def test_sm107_points_resolve_exactly(key, name):
     assert switches == dict(dd.SM107_POINTS[key]) and switches
     # Switches only: the role comes from infer_role, never from the table.
     assert dd.ROLE_ENV not in switches
+
+
+# ---- the release line (SM107_RELEASE): its recipes' switches, per server ----
+
+#: The release servers per key (dsb agentx/musespark/verarubin/vr_e2el_line).
+_RELEASE_KEYS = {
+    (8, 1, "agg", 1): "x1170_c1",
+    (1, 4, "ctx", 64): "x240_c252 / x391_c620 / x700m10_c275 / x833_c170 context",
+    (4, 1, "ctx", 32): "x523_c220 context",
+    (8, 1, "gen", 8): "x833_c170 generation",
+    (8, 1, "gen", 10): "x700m10_c275 generation",
+    (8, 1, "gen", 16): "x523_c220 generation",
+    (8, 1, "gen", 32): "x391_c620 generation",
+    (8, 1, "gen", 64): "x240_c252 generation",
+}
+
+
+def test_sm107_release_points():
+    assert set(dd.SM107_RELEASE) == set(_RELEASE_KEYS)
+    for key, release in dd.SM107_RELEASE.items():
+        tp, pp, role, mbs = key
+        switches, _ = dd.profile(107, tp, role, mbs, pp)
+        # The release switches are in the point's profile, and add to its measured switches without overriding one.
+        assert {k: switches[k] for k in release} == dict(release), _RELEASE_KEYS[key]
+        assert not set(release) & set(dd._SM107_MEASURED.get(key, {})), _RELEASE_KEYS[key]
+        assert switches == {**dd._SM107_MEASURED.get(key, {}), **release}
+        # Never the table's own switch or the role: those stay inputs.
+        assert not {dd.ENABLE_ENV, dd.ROLE_ENV} & set(release)
+    # Every release decode server runs the exact rejection-sampler fast paths; every TEP8 generation server the
+    # shared generation block.
+    for key, release in dd.SM107_RELEASE.items():
+        if key[2] in ("agg", "gen"):
+            assert dict(dd._RELEASE_RS).items() <= dict(release).items()
+        if key[2] == "gen":
+            assert dict(dd._RELEASE_TEP8_GEN).items() <= dict(release).items()
+
+
+def test_sm107_release_apply_keeps_the_environment():
+    # A recipe value still wins over the release default (the candidate x700_c260 keeps its burst base this way).
+    env = {"TLLM_GEN_BURST_GATE": "0", dd.ROLE_ENV: "gen"}
+    mapping = types.SimpleNamespace(tp_size=8, pp_size=1)
+    applied = dd.apply((10, 7), mapping, _facts(10, 80, True), env)
+    assert env["TLLM_GEN_BURST_GATE"] == "0" and "TLLM_GEN_BURST_GATE" not in applied
+    assert env["MUSESPARK_OPEN_EXPERT_CUBINS"] == "v53_dlc2"
+    assert env["TLLM_GEN_BURST_BASE"] == "6"
 
 
 @pytest.mark.parametrize(

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import os
 import pathlib
 from typing import (
     Any,
@@ -60,6 +61,14 @@ DRAFT_LEN = _levers.DRAFT_LEN
 
 #: The log tag of this family.
 TAG = "[musespark_open]"
+
+#: MUSESPARK_OPEN_PDLC_ONE_STREAM_DEFER_CLOSE=1 (default off) keeps
+#: ``step_loop_on_execution_stream`` out of the ``TRTLLM_KV_DEFER_CLOSE=1`` structural exclusion, so the
+#: executor's sample and step-input launches queue on the execution stream behind the decode graph (one
+#: stream; the same values written). Unset = the default rule.
+PDLC_ONE_STREAM_DEFER_CLOSE = (
+    os.environ.get("MUSESPARK_OPEN_PDLC_ONE_STREAM_DEFER_CLOSE", "") == "1"
+)
 
 #: Every fast path launches its kernels with programmatic dependent launch:
 #: ``TRTLLM_ENABLE_PDL`` on is a precondition of every composition (``PRECONDITIONS``).
@@ -688,6 +697,20 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         ("replicated_experts",),
     ),
     FastPath(
+        "prerouted_p2t_spread_pad",
+        "the TP8 ring-buddy table writer filling the padded rows of the prerouted p2t with "
+        "distinct in-range tokens",
+        "load",
+        ("replicated_experts", "prerouted_experts"),
+    ),
+    FastPath(
+        "tep8_ring_buddy_wide_meta",
+        "the TP8 ring-buddy table writer's placement per expert on table-writing calls of "
+        "MIN_ROWS+ rows",
+        "load",
+        ("replicated_experts", "prerouted_experts"),
+    ),
+    FastPath(
         "tep8_tile_placement",
         "the TP8 replicated experts placed by tile cost on decode steps of MIN_ROWS..MAX_ROWS "
         "(41..64) rows",
@@ -1001,7 +1024,10 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "the DFlash capture of 16..32-row decode steps written by the boundary on the wide "
         "direct transport",
         "construct",
-        ("capture_fold", "wide_direct_transports"),
+        # The wide direct transport is TEP4's wide_direct_transports or
+        # TEP8's tep8_unpool_direct_wide (a knob, not a path); layers.py's install check
+        # (unpool_direct.wide_workspace) decides, the same on every rank.
+        ("capture_fold",),
     ),
     # The single-request decode schedule of sm107 TEP8 (``SM107_TEP8_ONLY``).
     FastPath(
@@ -1113,6 +1139,18 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "draft",
         ("distributed_head_sampler", "drafter_folds", "verify_fold", "path_walk_tail"),
     ),
+    FastPath(
+        "rs_fast_top_k_grid",
+        "rs_fast's top-k-only verify rows: the top-k threshold by a count descent over many CTAs per row "
+        "(kernels/split_sampler/rs_fast_settings.py)",
+        "construct",
+    ),
+    FastPath(
+        "spin_timeout",
+        "bounded device spin-waits: a cross-CTA / cross-rank flag wait longer than MS milliseconds traps "
+        "(ops/spin_timeout.py)",
+        "construct",
+    ),
 )
 
 #: The levers of the single-request decode schedule: built for sm107 at TP8 with EP8 (the
@@ -1177,6 +1215,8 @@ LEVER_NAMES: FrozenSet[str] = frozenset(
         "prerouted_experts",
         "tep8_ring_buddy_wide",
         "tep8_ring_buddy_pdl",
+        "prerouted_p2t_spread_pad",
+        "tep8_ring_buddy_wide_meta",
         "tep8_tile_placement",
         "tep8_router_push",
         "tep8_router_prewait",
@@ -1231,6 +1271,8 @@ LEVER_NAMES: FrozenSet[str] = frozenset(
         "batch_half_window_experts",
         "ctx_gemm_pin",
         "ctx_bf16_moe_tile",
+        "spin_timeout",
+        "rs_fast_top_k_grid",
     }
     | SM107_TEP8_ONLY
 )
@@ -2046,7 +2088,11 @@ def structural_rules(served: FrozenSet[str], deployment: "_levers.Deployment") -
         exclusions["drafter_kv_glue"] = (
             "a paged drafter context has no worker-owned arena for its store"
         )
-    if deployment.facts.kv_defer_close and "step_loop_on_execution_stream" in served:
+    if (
+        deployment.facts.kv_defer_close
+        and "step_loop_on_execution_stream" in served
+        and not PDLC_ONE_STREAM_DEFER_CLOSE
+    ):
         exclusions["step_loop_on_execution_stream"] = (
             f"{_levers.KV_DEFER_CLOSE_ENV}=1: the deferred close is not validated with it"
         )

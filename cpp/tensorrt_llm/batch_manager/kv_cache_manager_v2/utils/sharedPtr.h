@@ -334,6 +334,8 @@ private:
     friend class EnableSharedFromThis;
     template <typename U, typename... Args>
     friend SharedPtr<U> makeShared(Args&&... args);
+    template <typename U, typename... Args>
+    friend SharedPtr<U> makeSharedPooled(Args&&... args);
     template <typename To, typename From>
     friend SharedPtr<To> dynamicPointerCast(SharedPtr<From> const&);
     template <typename U>
@@ -530,6 +532,8 @@ protected:
 private:
     template <typename U, typename... Args>
     friend SharedPtr<U> makeShared(Args&&... args);
+    template <typename U, typename... Args>
+    friend SharedPtr<U> makeSharedPooled(Args&&... args);
 
     mutable WeakPtr<T> mWeakThis;
 };
@@ -564,6 +568,109 @@ SharedPtr<T> makeShared(Args&&... args)
         result.mPtr->detail::template EnableBase<T>::mWeakThis = result;
     }
 
+    return result;
+}
+
+// =========================================================================
+// makeSharedPooled<T>(args...) (KV resume fast path, TLLM_KVRESUME_FAST=2): as makeShared, but the control block memory
+// is recycled through a per-thread free list (capped) instead of new/delete. Object lifetime and refcount semantics are
+// those of makeShared; only the allocation source changes.
+// =========================================================================
+
+namespace detail
+{
+template <typename T>
+struct PooledControlBlock final : ControlBlockBase
+{
+    alignas(T) unsigned char storage[sizeof(T)];
+    PooledControlBlock* nextFree = nullptr;
+
+    T* ptr() noexcept
+    {
+        return std::launder(reinterpret_cast<T*>(&storage));
+    }
+
+    void destroyObject() noexcept override
+    {
+        ptr()->~T();
+    }
+
+    void deallocate() noexcept override;
+};
+
+template <typename T>
+struct PooledFreeList
+{
+    PooledControlBlock<T>* head = nullptr;
+    size_t size = 0;
+
+    ~PooledFreeList()
+    {
+        while (head != nullptr)
+        {
+            auto* b = head;
+            head = b->nextFree;
+            delete b;
+        }
+    }
+};
+
+template <typename T>
+PooledFreeList<T>& pooledFreeList() noexcept
+{
+    thread_local PooledFreeList<T> list;
+    return list;
+}
+
+template <typename T>
+void PooledControlBlock<T>::deallocate() noexcept
+{
+    auto& list = pooledFreeList<T>();
+    if (list.size >= (size_t{1} << 16))
+    {
+        delete this;
+        return;
+    }
+    nextFree = list.head;
+    list.head = this;
+    ++list.size;
+}
+} // namespace detail
+
+template <typename T, typename... Args>
+SharedPtr<T> makeSharedPooled(Args&&... args)
+{
+    auto& list = detail::pooledFreeList<T>();
+    detail::PooledControlBlock<T>* cb = list.head;
+    if (cb != nullptr)
+    {
+        list.head = cb->nextFree;
+        --list.size;
+        cb->nextFree = nullptr;
+        cb->strongCount = 1;
+        cb->weakCount = 1;
+    }
+    else
+    {
+        cb = new detail::PooledControlBlock<T>();
+    }
+    try
+    {
+        new (cb->storage) T(std::forward<Args>(args)...);
+    }
+    catch (...)
+    {
+        delete cb;
+        throw;
+    }
+
+    SharedPtr<T> result;
+    result.mPtr = cb->ptr();
+    result.mCb = cb;
+    if constexpr (detail::hasEnable<T>)
+    {
+        result.mPtr->detail::template EnableBase<T>::mWeakThis = result;
+    }
     return result;
 }
 

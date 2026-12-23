@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E501
 """Fast path ``replicated_experts``: ring-buddy replicated experts with per-step balanced placement.
 
 Under tep8 expert parallelism rank ``r`` owns experts ``[32r, 32r+32)``. At the
@@ -103,6 +104,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ... import dispatch as _tp_agreement
+from ...ops.moe import pex_experts as _pex_experts
 from ...ops.moe import prerouted_experts as _prerouted
 from ...ops.moe.ring_buddy_assign import (
     BLOCK,
@@ -161,8 +163,9 @@ _X1_EXPERTS = int(__import__("os").environ.get("MUSESPARK_OPEN_S316_EXPERT_L2", 
 #: ``MUSESPARK_OPEN_TEP8_PREROUTED_MAX_ROWS=128``) passed its device gate and accuracy pair.
 _TEP8_PREROUTED_ROWS = range(9, 65)
 #: The prerouted tables' largest row count (sizes the op's index scratch).
-TEP8_PREROUTED_MAX_ROWS = 256
-#: 129..256 rows (17..32 requests) take 32-token tables (``_prerouted_tile``).
+TEP8_PREROUTED_MAX_ROWS = 512
+#: (Was 128.) 129..256 rows (17..32 requests) take 32-token tables (``_prerouted_tile``); 257..512 rows
+#: (33..64 requests) 64-token tables. The lever's TEP8_MAX_ROWS picks the band.
 #: The ``tep8_ring_buddy_wide`` lever (``configure(tep8_max_rows=64)``): the most decode rows the
 #: balanced tep8 stack serves (``_State.max_rows``); None keeps ``MAX_ROWS``.
 _TEP8_MAX_ROWS: Optional[int] = None
@@ -553,6 +556,9 @@ def ring_size(mapping) -> Optional[int]:
         return 8
     elif tp == 4:
         return 4
+    elif tp == 16:
+        # TEP16: 16 ranks of 16-expert blocks (ring_buddy_assign's 16-rank ring)
+        return 16
     return None
 
 
@@ -652,7 +658,7 @@ class _State:
         # stack's own block, and the prologue's half-window placement over all of it.
         self.half = half
         self.max_rows = HALF_MAX_ROWS if half else MAX_ROWS
-        if not half and self.block == 32:
+        if not half and self.block in (16, 32):
             # tep8 (32-expert blocks), the tep8_ring_buddy_wide lever: serve wider steps on the
             # balanced stack too (64 rows: up to eight requests); one ring_buddy_assign program
             # covers M * TOP_K <= MAX_SLOTS. None keeps the stock MAX_ROWS (16).
@@ -807,18 +813,13 @@ def _patch_routing(moe, state: _State) -> None:
         ):
             meta = None
             rows_in = router_logits.shape[0]
-            # 9..16-row calls stay on the prerouted path, not persistent_experts.
-            will_persist = (
-                state.persistent_rows > 0
-                and rows_in <= state.persistent_rows
-                and not 9 <= rows_in <= 16
-            )
+            will_persist = _will_persist(state.persistent_rows, rows_in)
             if (
                 _X1_EXPERTS > 0
                 and _TEP8_PREROUTED
                 and state.kind == "nvfp4"
                 and not state.half
-                and state.block == 32
+                and state.block in (16, 32)
                 and not will_persist
                 and rows_in in _TEP8_PREROUTED_ROWS
             ):
@@ -838,7 +839,7 @@ def _patch_routing(moe, state: _State) -> None:
                 _TEP8_PREROUTED
                 and state.kind == "nvfp4"
                 and not state.half
-                and state.block == 32
+                and state.block in (16, 32)
                 and rows_in in _TEP8_PREROUTED_ROWS
                 and _prerouted.available()
             ):
@@ -884,6 +885,12 @@ def _patch_routing(moe, state: _State) -> None:
 
     routing.apply = types.MethodType(apply, routing)
     routing.clear_routing_memo = types.MethodType(clear_routing_memo, routing)
+
+
+def _will_persist(persistent_rows: int, rows: int) -> bool:
+    """Whether a ``rows``-row routed call takes the persistent expert kernel (ids only, no prerouted meta) on a
+    layer whose install set ``persistent_rows`` (0 = off). The 9..16-row calls stay on the prerouted path."""
+    return persistent_rows > 0 and rows <= persistent_rows and not 9 <= rows <= 16
 
 
 def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persistent_rows=8):
@@ -1000,6 +1007,16 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
                 window,
                 x.fp4_tensor.shape[0],
             )
+        if (
+            meta is not None
+            and (_pex_experts.MODE or _pex_experts.MODE16)
+            and not AutoTuner.get().is_tuning_mode
+        ):
+            outputs = _pex_experts.call(
+                stacks, x.fp4_tensor, x_sf, weights_bf16, meta, intermediate, window
+            )
+            if outputs is not None:
+                return outputs
         if meta is not None and _TEP8_PREROUTED and not AutoTuner.get().is_tuning_mode:
             outputs = _tep8_prerouted_call(
                 stacks,
@@ -1088,7 +1105,36 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
     return call
 
 
+def _edge_pex_wrap(call):
+    """EDGE_PEX (knob ``MUSESPARK_OPEN_EDGE_PEX=1``, default off): the BF16 layers' stacked call of 1..32 rows
+    (1..64 with ``MUSESPARK_OPEN_TOPK_EDGE40=1``)
+    is ONE persistent launch (``kernels/edge_pex/edgepex_op.call``) instead of the FlashInfer routing-indices + FC1 + FC2 trio; it reads the same stacks in place and returns
+    ``[rows, weights_bf16, index [M, 8]]`` (the window-id row map: index t * 8 + k for a local slot, else -1). Every routed row is bitwise the served op's.
+    Other calls (and any call it declines) take ``call``. Off: ``call`` unchanged."""
+    import os as _os
+
+    if _os.environ.get("MUSESPARK_OPEN_EDGE_PEX", "0") != "1":
+        return call
+    from ..edge_pex import edgepex_op as _edgepex
+
+    logger.info(
+        f"[musespark_open] EDGE_PEX armed: BF16 stacked calls of 1..{_edgepex.MAX_ROWS} rows"
+    )
+
+    def edge_call(stacks, x, local_ids, weights_bf16):
+        out = _edgepex.call(stacks, x, local_ids, weights_bf16)
+        if out is not None:
+            return out
+        return call(stacks, x, local_ids, weights_bf16)
+
+    return edge_call
+
+
 def _bf16_call(backend, routing, unpacked: bool = False):
+    return _edge_pex_wrap(_bf16_call_served(backend, routing, unpacked))
+
+
+def _bf16_call_served(backend, routing, unpacked: bool = False):
     """The stacked call for the FlashInfer BF16 leaf, as its ``run_moe`` makes the built-in one.
 
     ``unpacked`` (``bf16_routed_experts``): the same FlashInfer op on the ids and the
@@ -1195,7 +1241,7 @@ def _patch_experts(
     def forward(self, x, router_logits, *args, do_finalize=True, **kwargs):
         if not state.active or do_finalize or args or not 0 < x.shape[0] <= state.max_rows:
             return builtin_forward(x, router_logits, *args, do_finalize=do_finalize, **kwargs)
-        routing.apply(router_logits)
+        routed = routing.apply(router_logits)
         placement = state.current(router_logits)
         if placement is None:
             return builtin_forward(x, router_logits, *args, do_finalize=do_finalize, **kwargs)
@@ -1203,7 +1249,16 @@ def _patch_experts(
         window = placement[5] if len(placement) > 5 else default_window
         meta = placement[6] if len(placement) > 6 else None
         if meta is not None and state.kind == "nvfp4":
-            outputs = stacked_call(by_window[window], x, local_ids, weights_bf16, meta=meta)
+            if _pex_experts.PA1K:
+                # P-A'1K: the finalize's inputs (the memoized FP32 routing weights the MoE forward will finalize with,
+                # the post-expert norm) for a pex call that finalizes in-kernel
+                _pex_experts.set_context(moe, routed[1], x.shape[0])
+                try:
+                    outputs = stacked_call(by_window[window], x, local_ids, weights_bf16, meta=meta)
+                finally:
+                    _pex_experts.set_context(None, None, 0)
+            else:
+                outputs = stacked_call(by_window[window], x, local_ids, weights_bf16, meta=meta)
         else:
             outputs = stacked_call(by_window[window], x, local_ids, weights_bf16)
         if outputs is None:
@@ -1518,6 +1573,15 @@ def install(
         if persistent and kind == "nvfp4" and persistent_eligible(_backend(moe)):
             state.persistent_rows = persistent_rows
         moe._replicated_experts = state
+        if (
+            ranks == 16
+            and _pex_experts.PA1K
+            and getattr(moe, "_finalize_ar_workspace", None) is None
+        ):
+            # TEP16: P-A'1K finalizes in pex through the layer's finalize workspace (its bypass); TP16 has no
+            # fused finalize, so the layer gets a shim whose finalize is the built-in unfused path (finalize, BF16
+            # cast, the layer's MoE all-reduce) bit for bit; the bypass returns pex's rows for P-A'1K calls.
+            moe._finalize_ar_workspace = _Tep16FinalizeShim(moe)
         if failed is None:
             _patch_routing(moe, state)
             try:
@@ -1624,6 +1688,20 @@ def install(
             "NVFP4 calls keep the stock expert call"
         )
     return sorted(installed + refreshed)
+
+
+class _Tep16FinalizeShim:
+    """(TEP16) A TP16 MoE layer's stand-in for the fused finalize workspace: ``finalize`` runs what the layer's
+    forward runs without one (``moe.finalize``, the cast to BF16, ``moe.all_reduce``), so every call the P-A'1K bypass
+    does not take is the built-in unfused path (prefill chunks up to 128 tokens, the BF16 layers, other bands)."""
+
+    def __init__(self, moe):
+        self._moe = moe
+
+    def finalize(self, gemm2_output, indices, routing_weights, norm_weight, eps, num_tokens):
+        moe = self._moe
+        combined = moe.finalize(gemm2_output, indices, routing_weights, num_tokens)
+        return moe.all_reduce(combined.to(torch.bfloat16))
 
 
 def _install_refusal(

@@ -574,7 +574,16 @@ if HAS_CUTE_DSL:
             max_rows: int = MAX_ROWS,
             timeout_ns: int = 0,
             two_shot: bool = False,
+            two_shot_bf16: bool = False,
+            trigger: int = 0,
+            clusterless: bool = False,
         ):
+            # Trigger 0 = default placement; 1 = right after
+            # griddepcontrol.wait (the dependent coefficient GEMM lands and streams its weight ring under the
+            # hop's fabric rounds); 2 = before the wait. clusterless: the FP32 two-shot takes its chain sums
+            # through the gather (no DSMEM), so it launches without clusters and skips the cluster sync.
+            self.trigger = int(trigger)
+            self.clusterless = bool(clusterless) and bool(two_shot) and not bool(two_shot_bf16)
             self.ranks = ranks
             self.eps = float(eps)
             self.pdl = pdl
@@ -586,6 +595,10 @@ if HAS_CUTE_DSL:
             # The two-shot by column slice (module docstring, ``TWO_SHOT``): CTA ``c`` of every row
             # belongs to rank ``c``.
             self.two_shot = bool(two_shot)
+            # The BF16 gather (``two_shot_bf16``): the owner multicasts its columns' all-reduced BF16 row (the
+            # one-shot's ``current``, 16 bytes per thread) instead of the FP32 h and chain sums; every CTA then
+            # convolves, adds and normalizes its own columns as the one-shot does (rows t and t - 1 from the gather).
+            self.two_shot_bf16 = bool(two_shot_bf16) and self.two_shot
             # Offsets of the gather slots and the chain sums inside a two-shot area.
             self.gather_bytes_offset = self.ranks * self.slab_bytes
             self.chain_bytes_offset = (
@@ -640,7 +653,7 @@ if HAS_CUTE_DSL:
             ).launch(
                 grid=[rows * CLUSTER, 1, 1],
                 block=[THREADS, 1, 1],
-                cluster=[CLUSTER, 1, 1],
+                cluster=[1 if self.clusterless else CLUSTER, 1, 1],
                 smem=SMEM_BYTES,
                 stream=stream,
                 use_pdl=self.pdl,
@@ -693,16 +706,21 @@ if HAS_CUTE_DSL:
                     cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, SUMS_BYTES)
                 cute.arch.mbarrier_init_fence()
                 cute.arch.barrier()
-                cute.arch.cluster_arrive_relaxed()
-                cute.arch.cluster_wait()
+                if cutlass.const_expr(not self.clusterless):
+                    cute.arch.cluster_arrive_relaxed()
+                    cute.arch.cluster_wait()
 
                 # Model parameters (written at load time only) before the wait.
                 column_bytes = Int64(column) * 2
                 w = _load_x4(weight + column_bytes)
                 b0 = _load_x4(base + column_bytes)
                 b1 = _load_x4(base + Int64(ROW_BYTES) + column_bytes)
+                if cutlass.const_expr(self.pdl and self.trigger == 2):
+                    cute.arch.griddepcontrol_launch_dependents()
                 if cutlass.const_expr(self.pdl):
                     cute.arch.griddepcontrol_wait()
+                if cutlass.const_expr(self.pdl and self.trigger == 1):
+                    cute.arch.griddepcontrol_launch_dependents()
 
                 has_prev = Uint32(row != 0)
                 # Two-shot: the CTA of cluster rank ``crank`` owns its columns on rank ``crank``.
@@ -789,14 +807,18 @@ if HAS_CUTE_DSL:
                                 )
                                 * GATHER_SLOT_BYTES
                             )
-                            _reset_x4(gather_prev, Uint32(1) - is_owner)
-                            _reset_x4(gather_prev + 16, Uint32(1) - is_owner)
-                            _reset_x4(
-                                previous
-                                + self.chain_bytes_offset
-                                + (Int64(reset_row) * THREADS + Int64(tid) * 4) * 4,
-                                Uint32(tid < THREADS // 4) & Uint32(crank == 0),
-                            )
+                            if cutlass.const_expr(self.two_shot_bf16):
+                                # Every CTA polls its columns' gather slots (rows t and t - 1), owner included.
+                                _reset_x4(gather_prev, Uint32(1))
+                            else:
+                                _reset_x4(gather_prev, Uint32(1) - is_owner)
+                                _reset_x4(gather_prev + 16, Uint32(1) - is_owner)
+                                _reset_x4(
+                                    previous
+                                    + self.chain_bytes_offset
+                                    + (Int64(reset_row) * THREADS + Int64(tid) * 4) * 4,
+                                    Uint32(tid < THREADS // 4) & Uint32(crank == 0),
+                                )
                 r = _load_x4(residual + row_offset)
                 group = Int64(column // GROUP_SIZE)
                 delta_address = delta + (Int64(row) * Int64(delta_row) + group) * 2
@@ -820,6 +842,9 @@ if HAS_CUTE_DSL:
                             on = on & is_owner
                         if cutlass.const_expr(half == 1):
                             on = on & has_prev
+                            if cutlass.const_expr(self.two_shot_bf16):
+                                # Row t - 1 arrives reduced, through the gather.
+                                on = Uint32(0)
                         mine = own if half == 0 else own_prev
                         v0, v1, v2, v3 = _poll_x4(
                             receive_row + Int64(p) * self.slab_bytes - half * ROW_BYTES,
@@ -868,23 +893,112 @@ if HAS_CUTE_DSL:
                         elapsed = _globaltimer() - start
                         _trap_if(Uint32((stale != Uint32(0)) & (elapsed > Int64(self.timeout_ns))))
                 # Early trigger: past the last transport access (the two-shot's comes after its gather).
-                if cutlass.const_expr(self.pdl and self.early_trigger and not self.two_shot):
+                if cutlass.const_expr(
+                    self.pdl and self.trigger == 0 and self.early_trigger and not self.two_shot
+                ):
                     cute.arch.griddepcontrol_launch_dependents()
 
                 keep = _keep(row % block)
+                reduced = cute.make_rmem_tensor(cute.make_layout((2, 4)), Uint32)
+                if cutlass.const_expr(self.two_shot_bf16):
+                    # The owner's all-reduce of row t (FP32 from +0 in rank order, one BF16 round), multicast to
+                    # every rank's gather slot (crank, row); then rows t and t - 1 of these columns from the gather.
+                    mine = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
+                    for k in cutlass.range_constexpr(4):
+                        total_lo = Float32(0.0)
+                        total_hi = Float32(0.0)
+                        for p in cutlass.range_constexpr(self.ranks):
+                            pair = _unpack_bf16x2(values[p, k])
+                            total_lo = _add_rn(total_lo, pair[0])
+                            total_hi = _add_rn(total_hi, pair[1])
+                        mine[k] = _pack_bf16x2(_round_bf16(total_lo), _round_bf16(total_hi))
+                    gather_t = (
+                        self.gather_bytes_offset
+                        + ((Int64(crank) * self.max_rows + Int64(row)) * THREADS + Int64(tid))
+                        * GATHER_SLOT_BYTES
+                    )
+                    gather_prev_row = gather_t - Int64(THREADS * GATHER_SLOT_BYTES)
+                    _store_x4_if(mcast + gather_t, is_owner, mine[0], mine[1], mine[2], mine[3])
+                    gather_on = cute.make_rmem_tensor(cute.make_layout((2,)), Uint32)
+                    gather_on[0] = Uint32(1) - is_owner
+                    gather_on[1] = has_prev
+                    gather_stale = Uint32(0)
+                    for j in cutlass.range_constexpr(2):
+                        address = receive + (gather_t if j == 0 else gather_prev_row)
+                        g0, g1, g2, g3 = _poll_x4(
+                            address, gather_on[j], Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        reduced[j, 0] = g0
+                        reduced[j, 1] = g1
+                        reduced[j, 2] = g2
+                        reduced[j, 3] = g3
+                        gather_stale = gather_stale | _stale_bit(
+                            g0, g1, g2, g3, gather_on[j] << Uint32(j)
+                        )
+                    gather_start = Int64(0)
+                    if cutlass.const_expr(self.timeout_ns > 0):
+                        gather_start = _globaltimer()
+                    while gather_stale != Uint32(0):
+                        polled_gather = gather_stale
+                        for j in cutlass.range_constexpr(2):
+                            address = receive + (gather_t if j == 0 else gather_prev_row)
+                            g0, g1, g2, g3 = _poll_x4(
+                                address,
+                                (polled_gather >> Uint32(j)) & Uint32(1),
+                                reduced[j, 0],
+                                reduced[j, 1],
+                                reduced[j, 2],
+                                reduced[j, 3],
+                            )
+                            reduced[j, 0] = g0
+                            reduced[j, 1] = g1
+                            reduced[j, 2] = g2
+                            reduced[j, 3] = g3
+                        gather_stale = Uint32(0)
+                        for j in cutlass.range_constexpr(2):
+                            gather_stale = gather_stale | _stale_bit(
+                                reduced[j, 0],
+                                reduced[j, 1],
+                                reduced[j, 2],
+                                reduced[j, 3],
+                                gather_on[j] << Uint32(j),
+                            )
+                        if cutlass.const_expr(self.timeout_ns > 0):
+                            elapsed = _globaltimer() - gather_start
+                            _trap_if(
+                                Uint32(
+                                    (gather_stale != Uint32(0)) & (elapsed > Int64(self.timeout_ns))
+                                )
+                            )
+                    for k in cutlass.range_constexpr(4):
+                        # The owner's row t is its own registers (the same words it multicast).
+                        reduced[0, k] = _float_bits(
+                            _select_f32(
+                                is_owner, _f32_from_bits(mine[k]), _f32_from_bits(reduced[0, k])
+                            )
+                        )
+                    # Early trigger: past the last transport access.
+                    if cutlass.const_expr(self.pdl and self.trigger == 0 and self.early_trigger):
+                        cute.arch.griddepcontrol_launch_dependents()
                 x = cute.make_rmem_tensor(cute.make_layout((VECTOR,)), Float32)
                 for e in cutlass.range_constexpr(VECTOR):
                     k = e // 2
-                    # All-reduce of rows t and t - 1: FP32 from +0 in rank order, one BF16 round.
-                    total = Float32(0.0)
-                    total_prev = Float32(0.0)
-                    for p in cutlass.range_constexpr(self.ranks):
-                        total = _add_rn(total, _unpack_bf16x2(values[p, k])[e % 2])
-                        total_prev = _add_rn(
-                            total_prev, _unpack_bf16x2(values[self.ranks + p, k])[e % 2]
-                        )
-                    current = _round_bf16(total)
-                    shifted = _round_bf16(total_prev)
+                    current = Float32(0.0)
+                    shifted = Float32(0.0)
+                    if cutlass.const_expr(self.two_shot_bf16):
+                        current = _unpack_bf16x2(reduced[0, k])[e % 2]
+                        shifted = _unpack_bf16x2(reduced[1, k])[e % 2]
+                    else:
+                        # All-reduce of rows t and t - 1: FP32 from +0 in rank order, one BF16 round.
+                        total = Float32(0.0)
+                        total_prev = Float32(0.0)
+                        for p in cutlass.range_constexpr(self.ranks):
+                            total = _add_rn(total, _unpack_bf16x2(values[p, k])[e % 2])
+                            total_prev = _add_rn(
+                                total_prev, _unpack_bf16x2(values[self.ranks + p, k])[e % 2]
+                            )
+                        current = _round_bf16(total)
+                        shifted = _round_bf16(total_prev)
                     # The finish-side block convolution, rounded where dflash2_block_conv rounds.
                     coefficient = _round_bf16(_add_rn(_unpack_bf16x2(b0[k])[e % 2], d0))
                     acc = _round_bf16(_mul_rn(coefficient, current))
@@ -907,7 +1021,7 @@ if HAS_CUTE_DSL:
                         chain = _fma_rn(value, value, chain)
                     chains[tid] = chain
                 cute.arch.barrier()
-                if cutlass.const_expr(self.two_shot):
+                if cutlass.const_expr(self.two_shot and not self.two_shot_bf16):
                     # Gather: the owner multicasts its columns' FP32 h and its 16 chain sums to
                     # every rank; a non-owner polls the owner's h of its columns, every CTA the
                     # row's 128 chain sums (the owner's own arrive through the multicast too).
@@ -1000,7 +1114,7 @@ if HAS_CUTE_DSL:
                                 )
                             )
                     # Early trigger: past the last transport access.
-                    if cutlass.const_expr(self.pdl and self.early_trigger):
+                    if cutlass.const_expr(self.pdl and self.trigger == 0 and self.early_trigger):
                         cute.arch.griddepcontrol_launch_dependents()
                     if tid < THREADS // 4:
                         for i in cutlass.range_constexpr(4):
@@ -1052,7 +1166,7 @@ if HAS_CUTE_DSL:
                 _store_x4(residual + row_offset, *updated)
                 _store_x4(output + row_offset, *normed)
                 # Late trigger: after every store (flashinfer's placement).
-                if cutlass.const_expr(self.pdl and not self.early_trigger):
+                if cutlass.const_expr(self.pdl and self.trigger == 0 and not self.early_trigger):
                     cute.arch.griddepcontrol_launch_dependents()
 
     @functools.lru_cache(maxsize=64)
@@ -1066,9 +1180,22 @@ if HAS_CUTE_DSL:
         max_rows: int = MAX_ROWS,
         timeout_ns: int = 0,
         two_shot: bool = False,
+        two_shot_bf16: bool = False,
+        trigger: int = 0,
+        clusterless: bool = False,
     ):
         kernel = _DrafterHopKernel(
-            ranks, eps, pdl, early_trigger, direct, max_rows, timeout_ns, two_shot
+            ranks,
+            eps,
+            pdl,
+            early_trigger,
+            direct,
+            max_rows,
+            timeout_ns,
+            two_shot,
+            two_shot_bf16,
+            trigger,
+            clusterless,
         )
         with torch.cuda.device(device_index):
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
@@ -1136,7 +1263,34 @@ class DrafterHopWorkspace:
         areas: Optional[int] = None,
         timeout_ns: int = 0,
         two_shot: bool = False,
+        two_shot_bf16: bool = False,
+        trigger: Optional[int] = None,
+        clusterless: Optional[bool] = None,
     ):
+        # Defaults: MUSESPARK_OPEN_DLF_HOP_TRIGGER=0|1|2 and
+        # MUSESPARK_OPEN_DLF_HOP_CLUSTERLESS=0|1 (unset: 0 / 0 = the default kernel exactly).
+        import os as _os
+
+        if trigger is None:
+            # Wide workspaces only (2+ requests); the 8-row narrow workspace (b1) keeps the served kernel.
+            trigger = (
+                int(_os.environ.get("MUSESPARK_OPEN_DLF_HOP_TRIGGER", "0") or 0)
+                if int(max_rows) > MAX_ROWS
+                else 0
+            )
+        if clusterless is None:
+            clusterless = _os.environ.get("MUSESPARK_OPEN_DLF_HOP_CLUSTERLESS", "0") not in (
+                "",
+                "0",
+            )
+        self.trigger = int(trigger)
+        self.clusterless = bool(clusterless)
+        if self.trigger or self.clusterless:
+            logger.info(
+                f"[musespark_open] DLF drafter hop: trigger {self.trigger} clusterless {int(self.clusterless)} "
+                f"(effective only on the FP32 two-shot: {int(bool(two_shot) and not bool(two_shot_bf16))}) "
+                f"max_rows {max_rows} two_shot {int(bool(two_shot))}"
+            )
         from tensorrt_llm._torch.distributed.ops import (
             _get_mnnvl_workspace_comm,
             _make_mnnvl_mcast_buffer,
@@ -1159,6 +1313,12 @@ class DrafterHopWorkspace:
         self.timeout_ns = int(timeout_ns)
         #: The two-shot by column slice (``TWO_SHOT``): a wide TP8 workspace only.
         self.two_shot = bool(two_shot)
+        #: The two-shot's BF16 gather (``two_shot_bf16``; the kernel's docstring): a two-shot workspace only.
+        self.two_shot_bf16 = bool(two_shot_bf16)
+        if self.two_shot_bf16 and not self.two_shot:
+            raise ValueError(
+                "two_shot_bf16 is a variant of the two-shot drafter hop (two_shot=True)"
+            )
         if self.two_shot and not (self.wide and self.ranks == MAX_RANKS and not self.direct):
             raise ValueError(
                 "the two-shot drafter hop is a wide (more than 8 rows), TP8, multicast workspace"
@@ -1295,6 +1455,9 @@ class DrafterHopWorkspace:
             self.max_rows,
             self.timeout_ns,
             self.two_shot,
+            self.two_shot_bf16,
+            self.trigger,
+            self.clusterless,
         )
         dummy = self._uc_base
         compiled(

@@ -25,10 +25,93 @@
 #include "tensorrt_llm/common/assert.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
+
+namespace
+{
+// KV resume fast path (TLLM_KVRESUME_FAST=1, read once, default off): host bookkeeping only, same outcome.
+//  (i) dedupe of shared pages with a flat open-addressing table instead of std::unordered_map (same insertion order,
+//      same conflict checks); (ii) consecutive duplicate ready-event handles are not re-pushed before streamWaitEvents
+//      (it removes duplicates itself: sort+unique, or stream-ordered selection), so the waits issued are the same.
+bool kvresFastOn()
+{
+    static bool const on = []()
+    {
+        char const* e = std::getenv("TLLM_KVRESUME_FAST");
+        bool const v1 = e != nullptr && e[0] == '1';
+        bool const v2 = e != nullptr && e[0] == '2';
+        if (v1)
+            std::fprintf(
+                stderr, "KV resume fast path engaged: TLLM_KVRESUME_FAST=1 (flat dedupe + ready-event dedupe)\n");
+        if (v2)
+            std::fprintf(stderr,
+                "KV resume fast path engaged: TLLM_KVRESUME_FAST=2 (flat dedupe + ready-event dedupe + pooled "
+                "UniqPageLock + LRU node recycle + mergeEvents scratch)\n");
+        return v1 || v2;
+    }();
+    return on;
+}
+
+// KV resume fast path (TLLM_KVRESUME_FAST=2, superset of 1): UniqPageLock control blocks from a per-thread pool.
+bool kvresFast2On()
+{
+    static bool const on = []()
+    {
+        char const* e = std::getenv("TLLM_KVRESUME_FAST");
+        return e != nullptr && e[0] == '2';
+    }();
+    return on;
+}
+
+// Open-addressing Page* -> CacheLevel table, sized >= 2x the target count; thread_local storage reused across calls.
+struct KvresFlatLevels
+{
+    std::vector<std::pair<Page*, CacheLevel>>& slots;
+    size_t mask = 0;
+    int shift = 0;
+
+    explicit KvresFlatLevels(std::vector<std::pair<Page*, CacheLevel>>& storage, size_t n)
+        : slots(storage)
+    {
+        size_t cap = 16;
+        int bits = 4;
+        while (cap < 2 * n)
+        {
+            cap <<= 1;
+            ++bits;
+        }
+        slots.assign(cap, {nullptr, kHotLevel});
+        mask = cap - 1;
+        shift = 64 - bits;
+    }
+
+    // Returns {stored level, inserted}.
+    std::pair<CacheLevel, bool> emplace(Page* p, CacheLevel level)
+    {
+        size_t i = static_cast<size_t>((reinterpret_cast<uint64_t>(p) * 0x9E3779B97F4A7C15ull) >> shift) & mask;
+        while (true)
+        {
+            auto& s = slots[i];
+            if (s.first == nullptr)
+            {
+                s = {p, level};
+                return {level, true};
+            }
+            if (s.first == p)
+                return {s.second, false};
+            i = (i + 1) & mask;
+        }
+    }
+};
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Page
@@ -310,7 +393,8 @@ SharedPageLock PageHolder::lock(
     auto ul = uniqLock.lock();
     if (!ul)
     {
-        ul = makeShared<UniqPageLock>(sharedFromThis());
+        ul = kvresFast2On() ? makeSharedPooled<UniqPageLock>(sharedFromThis())
+                            : makeShared<UniqPageLock>(sharedFromThis());
         uniqLock = ul;
     }
 
@@ -600,7 +684,12 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
 
     // Shared prefixes and beams may name the same physical page more than once.
     // Reserve and migrate once per page, but issue one lock per owner below.
+    bool const fast = kvresFastOn();
     std::unordered_map<Page*, CacheLevel> destinations;
+    thread_local std::vector<std::pair<Page*, CacheLevel>> flatStorage;
+    std::optional<KvresFlatLevels> flat;
+    if (fast)
+        flat.emplace(flatStorage, targets.size());
     TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> pagesByLevel(storeMgr->numCacheLevels());
     std::vector<SharedPtr<Page>> lockedHostPages;
     for (auto const& target : targets)
@@ -611,9 +700,21 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         {
             throw LogicError("Invalid destination for page locking; offload requires a separate handoff");
         }
-        auto const [it, inserted] = destinations.emplace(page.get(), level);
-        if (!inserted && it->second != level)
-            throw LogicError("Conflicting lock levels for a shared page");
+        bool inserted = false;
+        if (fast)
+        {
+            auto const [stored, ins] = flat->emplace(page.get(), level);
+            inserted = ins;
+            if (!inserted && stored != level)
+                throw LogicError("Conflicting lock levels for a shared page");
+        }
+        else
+        {
+            auto const [it, ins] = destinations.emplace(page.get(), level);
+            inserted = ins;
+            if (!inserted && it->second != level)
+                throw LogicError("Conflicting lock levels for a shared page");
+        }
         if (inserted)
         {
             pagesByLevel[level].push_back(page);
@@ -666,8 +767,20 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     {
         std::vector<CUevent> readyEvents;
         readyEvents.reserve(targets.size());
-        for (auto const& t : targets)
-            readyEvents.push_back(t.page->readyEvent.handle());
+        if (fast)
+        {
+            for (auto const& t : targets)
+            {
+                CUevent const h = t.page->readyEvent.handle();
+                if (readyEvents.empty() || readyEvents.back() != h)
+                    readyEvents.push_back(h);
+            }
+        }
+        else
+        {
+            for (auto const& t : targets)
+                readyEvents.push_back(t.page->readyEvent.handle());
+        }
         streamWaitEvents(reinterpret_cast<CudaStream>(kvCache.cudaStream()), std::move(readyEvents));
     }
 

@@ -42,7 +42,7 @@ WINDOW_PLAN_KWARGS = dict(min_piece=8, piece_overhead=6.0)
 
 def _window_plan(q_lens, kv_lens, num_ctas: int, window: int, device) -> "_fmk.FmkPlan":
     num_heads, num_kv_heads = _dispatch.FMK_STAGE_HEADS
-    return _fmk.plan_context_fmha(
+    return _stage._op.plan_context_fmha(
         q_lens,
         kv_lens,
         num_ctas=num_ctas,
@@ -80,6 +80,7 @@ class FmkPureContextSwaFmha(_library.FmkPureContextFmha):
     declined call runs the first of the layer's other libraries that takes it."""
 
     LEVER = "fmk_pure_context_fmha_swa"
+    KERNEL_V53 = _stage.V53
 
     def __init__(self, attn, fallback: FallbackFmha, plans: StageWindowPlans, workspace, others):
         super().__init__(attn, fallback, plans, workspace)
@@ -151,7 +152,7 @@ def stage_swa_warm_up(device, num_ctas: int, workspace, window: int) -> None:
         (rows, num_heads, _fmk.HEAD_DIM), float("nan"), dtype=torch.bfloat16, device=device
     )
     plan = _window_plan((rows,), (pages * _fmk.PAGE,), num_ctas, window, device)
-    _fmk.paged_context_fmha_fmk(
+    _stage._op.paged_context_fmha_fmk(
         q,
         pool,
         table,
@@ -162,7 +163,7 @@ def stage_swa_warm_up(device, num_ctas: int, workspace, window: int) -> None:
         scales[1:2],
         out,
         workspace=workspace,
-        **_library.kernel_kwargs(),
+        **_stage.stage_kernel_kwargs(window),
     )
     if not bool(torch.isfinite(out).all()):
         raise ValueError(f"{_dispatch.TAG} fmk SWA: the sliding-window warm-up call failed")

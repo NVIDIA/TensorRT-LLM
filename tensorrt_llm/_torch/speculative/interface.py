@@ -15,6 +15,7 @@
 
 import copy
 import os
+import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -358,6 +359,122 @@ def get_force_num_accepted_tokens_float() -> float:
         return 0.0
 
 
+# Disaggregated serving, generation server, a request's first generation step.
+# Its draft tokens were not proposed on this server: either the context server
+# supplied placeholders (a DFlash-family block worker drafts no context row and
+# sends [0] * K, dflash.py _forward_impl) or the context server sent none and
+# the receipt fills [0] * max_total_draft_tokens. Either way no drafter ran
+# here, so the slot's draft-probability row is uninitialized (fresh slot) or
+# holds the previous occupant's last q (reused slot). Rejection sampling
+# against that row is not the rule for these drafts: where q_0 = 0 it accepts
+# the placeholders whenever p_0 > 0 (token 0 up to K times), and where the
+# stale q is one-hot on a one-token target nucleus the rejection leaves an
+# empty residual (token -1 from the chain). With this knob on (default), the
+# receipt verifies such a step against its true proposal: the drafts become
+# the placeholder [0] * K and the slot gets the one-hot placeholder row
+# (q = 1 at token 0, the existing py_needs_onehot_draft_probs path), i.e.
+# speculative sampling with a deterministic proposal, exact at every position.
+# "0" restores the previous behaviour. Inert under the synthetic forced
+# acceptance (FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR), whose tokens stay as they were.
+DISAGG_FIRST_STEP_NO_DRAFT_ENV_VAR = "TLLM_SPEC_DISAGG_FIRST_STEP_NO_DRAFT"
+
+
+def disagg_first_step_no_draft_enabled() -> bool:
+    """Whether the disaggregated first-step placeholder verify is on: the knob
+    is not "0" and no forced acceptance is set (see
+    DISAGG_FIRST_STEP_NO_DRAFT_ENV_VAR)."""
+    return (os.environ.get(DISAGG_FIRST_STEP_NO_DRAFT_ENV_VAR, "1") != "0"
+            and get_force_num_accepted_tokens_float() == 0.0)
+
+
+# Counts of the receipts (disaggregated first generation steps that carry
+# placeholder drafts, either handoff), by outcome, logged by
+# _count_disagg_first_step in DISAGG_FIRST_STEP_SUMMARY_FORMAT. Every receipt
+# falls in exactly one of: rs_off (no rejection sampling), force (a forced
+# acceptance), knob (the knob at "0"), eligible (flagged), checked in that
+# order.
+_DISAGG_FIRST_STEP_COUNTS = {
+    "first_steps": 0,
+    "flagged": 0,
+    "eligible": 0,
+    "rs_off": 0,
+    "force": 0,
+    "knob": 0,
+}
+_DISAGG_FIRST_STEP_LOG = {"last": None}
+DISAGG_FIRST_STEP_SUMMARY_FORMAT = (
+    "Speculative decoding: first-step no-draft: flagged {flagged} of "
+    "{eligible} eligible disaggregated first steps ({first_steps} total; "
+    "ineligible: rs off {rs_off}, force {force}, knob {knob})")
+
+
+def disagg_first_step_no_draft_summary() -> str:
+    """The receipt counts so far (this process): flagged == eligible, and
+    total == eligible + rs off + force + knob."""
+    return DISAGG_FIRST_STEP_SUMMARY_FORMAT.format(**_DISAGG_FIRST_STEP_COUNTS)
+
+
+def _count_disagg_first_step(outcome: str) -> None:
+    counts = _DISAGG_FIRST_STEP_COUNTS
+    counts["first_steps"] += 1
+    counts[outcome] += 1
+    counts["flagged"] += int(outcome == "eligible")
+    # Every receipt up to 128 (the last line of a short run carries its
+    # totals), then at most once per 60 s.
+    now = time.monotonic()
+    last = _DISAGG_FIRST_STEP_LOG["last"]
+    if counts["first_steps"] <= 128 or last is None or now - last >= 60.0:
+        _DISAGG_FIRST_STEP_LOG["last"] = now
+        logger.info(disagg_first_step_no_draft_summary())
+
+
+def _disagg_first_step_outcome(rejection_on: bool) -> str:
+    """rs_off / force / knob / eligible, in that order (see
+    _DISAGG_FIRST_STEP_COUNTS)."""
+    if not rejection_on:
+        return "rs_off"
+    if get_force_num_accepted_tokens_float() != 0.0:
+        return "force"
+    if os.environ.get(DISAGG_FIRST_STEP_NO_DRAFT_ENV_VAR, "1") == "0":
+        return "knob"
+    return "eligible"
+
+
+def mark_disagg_first_step_no_draft(request, rejection_on: bool) -> bool:
+    """Flag a disaggregated generation request whose first step verifies
+    draft tokens no drafter proposed on this server (see
+    DISAGG_FIRST_STEP_NO_DRAFT_ENV_VAR): py_needs_onehot_draft_probs, so input
+    preparation writes the one-hot placeholder row into its slot. Only for
+    rejection sampling with the fix on (no forced acceptance, the knob not
+    "0"); greedy requests included (in a mixed batch their rows go through
+    rejection sampling too). Counts every call as one disaggregated first step
+    (disagg_first_step_no_draft_summary). Returns whether the request was
+    flagged.
+    """
+    outcome = _disagg_first_step_outcome(rejection_on)
+    if outcome == "eligible":
+        request.py_needs_onehot_draft_probs = True
+    _count_disagg_first_step(outcome)
+    return outcome == "eligible"
+
+
+def disagg_first_step_draft_tokens(request, draft_tokens, rejection_on: bool):
+    """The draft tokens a disaggregated generation request verifies on its
+    first step on this server, at the receipt
+    (PyExecutor._prepare_disagg_gen_transmission_complete), for both handoffs:
+    the context server's placeholders and the receipt's own dummy fill. No
+    drafter proposed them here, so a request mark_disagg_first_step_no_draft
+    flags verifies the placeholder [0] * len(draft_tokens) against the one-hot
+    row; otherwise the tokens are returned unchanged. Empty / None tokens
+    (nothing to verify) are returned as given and not counted.
+    """
+    if not draft_tokens:
+        return draft_tokens
+    if mark_disagg_first_step_no_draft(request, rejection_on):
+        return [0] * len(draft_tokens)
+    return draft_tokens
+
+
 class SpeculativeDecodingMode(IntEnum):
     # Values are explicit and must stay stable: this enum is in the
     # cross-process serialization allowlist (see llmapi/serialization.py), so a
@@ -594,6 +711,137 @@ def spec_skip_greedy_graphs() -> bool:
     return os.environ.get(SPEC_SKIP_GREEDY_GRAPHS_ENV, "0") == "1"
 
 
+# Whether the CUDA graph key carries ``SpecMetadata.has_sampling_filters``
+# (``cuda_graph_runner.KeyType``). Off by default: the flag then stays False and
+# the keys, the captured graphs and every computation are the ones without it.
+# A fast path that cannot apply some filters (the musespark_open rs_fast verify,
+# MUSESPARK_OPEN_RSOPT_FAST, which applies temperature and top_p but not top_k /
+# min_p; the rs_e2 verify, MUSESPARK_OPEN_RSOPT_E2, which applies none) turns it
+# on before any graph is captured; it then refuses batches with filters on the
+# host, and since the flag is part of the key, filtered and unfiltered batches
+# replay different graphs (the runner captures both).
+_SAMPLING_FILTERS_IN_KEY = False
+# Whether top_p < 1 counts as a filter for ``has_sampling_filters`` (top_k in
+# (0, vocab) and min_p > 0 always do). A caller that applies top_p itself
+# (rs_fast) asks for it off; once any caller counts it (rs_e2), it stays counted
+# until the flag is turned off.
+_SAMPLING_FILTERS_COUNT_TOP_P = True
+# With the flag on: a host callback run once per iteration (main thread, before
+# the graph key is built; ``update_is_all_greedy_sample``), or None.
+_SAMPLING_FILTERS_STEP_HOOK = None
+# Top-k cap of a fast path that applies filtered rows only when each row's
+# support is a short top-k list (the rs_e2 verify with filters: rows with
+# 1 <= top_k <= cap, any top_p / min_p on top). 0 = off: then
+# ``has_wide_sampling_filters`` stays False and is not part of any key value.
+# With a cap, a batch is "wide" when some request filters (as
+# ``has_sampling_filters`` counts it) without such a top_k; that fast path
+# refuses wide batches on the host, and the graph key carries the bit, so wide
+# and short-top-k filtered batches replay different graphs.
+_SAMPLING_FILTERS_WIDE_KCAP = 0
+
+
+def set_sampling_filters_in_graph_key(on: bool,
+                                      step_hook=None,
+                                      count_top_p: bool = True) -> None:
+    """Turn ``SpecMetadata.has_sampling_filters`` (and its graph-key field) on or off.
+
+    Call before any CUDA graph is captured. ``step_hook`` (optional, no
+    arguments) runs once per iteration on the executor thread while the flag
+    is on; a later call without one keeps the current hook. ``count_top_p``
+    says whether top_p < 1 is a filter for this caller; with several callers
+    the filter set is their union (a later ``count_top_p=False`` does not
+    narrow an earlier ``True``). ``on=False`` resets these and the wide
+    top-k cap (``set_wide_sampling_filters_kcap``).
+    """
+    global _SAMPLING_FILTERS_IN_KEY, _SAMPLING_FILTERS_STEP_HOOK, \
+        _SAMPLING_FILTERS_COUNT_TOP_P
+    global _SAMPLING_FILTERS_WIDE_KCAP
+    if not on:
+        _SAMPLING_FILTERS_IN_KEY = False
+        _SAMPLING_FILTERS_STEP_HOOK = None
+        _SAMPLING_FILTERS_COUNT_TOP_P = True
+        _SAMPLING_FILTERS_WIDE_KCAP = 0
+        return
+    if _SAMPLING_FILTERS_IN_KEY:
+        _SAMPLING_FILTERS_COUNT_TOP_P = (_SAMPLING_FILTERS_COUNT_TOP_P
+                                         or bool(count_top_p))
+    else:
+        _SAMPLING_FILTERS_COUNT_TOP_P = bool(count_top_p)
+    _SAMPLING_FILTERS_IN_KEY = True
+    if step_hook is not None:
+        _SAMPLING_FILTERS_STEP_HOOK = step_hook
+
+
+def sampling_filters_in_graph_key() -> bool:
+    """Whether the graph key carries ``has_sampling_filters`` (see above)."""
+    return _SAMPLING_FILTERS_IN_KEY
+
+
+def sampling_filters_count_top_p() -> bool:
+    """Whether top_p < 1 counts toward ``has_sampling_filters`` (see above)."""
+    return _SAMPLING_FILTERS_COUNT_TOP_P
+
+
+def set_wide_sampling_filters_kcap(kcap: int) -> None:
+    """Key the graphs on ``SpecMetadata.has_wide_sampling_filters`` with this
+    top-k cap (see ``_SAMPLING_FILTERS_WIDE_KCAP``); 0 turns the bit off.
+
+    Call before any CUDA graph is captured, after
+    ``set_sampling_filters_in_graph_key(True, count_top_p=True)``: the wide bit
+    refines ``has_sampling_filters`` and needs top_p counted.
+    """
+    global _SAMPLING_FILTERS_WIDE_KCAP
+    kcap = int(kcap)
+    if kcap < 0:
+        raise ValueError(
+            f"wide sampling filters top-k cap must be >= 0, got {kcap}")
+    if kcap and not (_SAMPLING_FILTERS_IN_KEY
+                     and _SAMPLING_FILTERS_COUNT_TOP_P):
+        raise RuntimeError(
+            "set_wide_sampling_filters_kcap needs set_sampling_filters_in_graph_key("
+            "True, count_top_p=True) first")
+    _SAMPLING_FILTERS_WIDE_KCAP = kcap
+
+
+def wide_sampling_filters_kcap() -> int:
+    """The wide-filter top-k cap; 0 when ``has_wide_sampling_filters`` is off."""
+    return _SAMPLING_FILTERS_WIDE_KCAP
+
+
+def batch_has_sampling_filters(per_request_normalized,
+                               vocab_size: int,
+                               count_top_p: bool = True) -> bool:
+    """Whether some request filters its distribution, from the normalized
+    ``(temperature, top_k, top_p, min_p, num_tokens)`` tuples of
+    ``SpecMetadata._scan_one_model_sampling``: top_k in (0, vocab), min_p > 0,
+    or (with ``count_top_p``) top_p < 1. Greedy requests carry the neutral
+    values (top_k INT32_MAX, top_p 1, min_p 0). ``vocab_size`` <= 0 (unknown)
+    counts every positive top_k below INT32_MAX."""
+    top_k_limit = vocab_size if vocab_size > 0 else torch.iinfo(torch.int32).max
+    return any(
+        0 < top_k < top_k_limit or (count_top_p and top_p < 1.0) or min_p > 0.0
+        for _, top_k, top_p, min_p, _ in per_request_normalized)
+
+
+def batch_has_wide_sampling_filters(per_request_normalized, vocab_size: int,
+                                    kcap: int) -> bool:
+    """Whether some request filters (top_k in (0, vocab), top_p < 1 or
+    min_p > 0, on the same normalized tuples as ``batch_has_sampling_filters``
+    with top_p counted) without a short top-k support: its top_k is not in
+    [1, ``kcap``]. A request with 1 <= top_k <= kcap is never wide, whatever its
+    top_p / min_p. ``kcap`` <= 0: always False."""
+    if kcap <= 0:
+        return False
+    top_k_limit = vocab_size if vocab_size > 0 else torch.iinfo(torch.int32).max
+    for _, top_k, top_p, min_p, _ in per_request_normalized:
+        has_top_k = 0 < top_k < top_k_limit
+        if has_top_k and top_k <= kcap:
+            continue
+        if has_top_k or top_p < 1.0 or min_p > 0.0:
+            return True
+    return False
+
+
 @dataclass
 class SpecMetadata:
     """
@@ -716,6 +964,26 @@ class SpecMetadata:
     # a greedy rank pulled onto the advanced path still samples greedily via
     # its sentinel params.
     group_all_greedy_sample: Optional[bool] = None
+    # Whether some request of the batch filters its sampling distribution
+    # (top_k below the vocabulary, top_p < 1, min_p > 0; normalized values).
+    # Computed only while ``sampling_filters_in_graph_key()`` is on (False
+    # otherwise), in the same scan as ``is_all_greedy_sample`` and before the
+    # CUDA graph key is built, which then carries it (``KeyType``).
+    has_sampling_filters: bool = False
+    # Group-synchronized override for ``has_sampling_filters`` (OR over the TP
+    # group's local flags; None = no group sync configured). Same contract as
+    # ``group_all_greedy_sample``.
+    group_has_sampling_filters: Optional[bool] = None
+    # Whether some request of the batch filters without a short top-k support
+    # (``batch_has_wide_sampling_filters``; implies ``has_sampling_filters``).
+    # Computed only while ``wide_sampling_filters_kcap()`` > 0 (False
+    # otherwise), in the same scan, before the CUDA graph key is built, which
+    # then carries it (``KeyType``).
+    has_wide_sampling_filters: bool = False
+    # Group-synchronized override for ``has_wide_sampling_filters`` (OR over
+    # the TP group; None = no group sync configured). Same contract as
+    # ``group_has_sampling_filters``.
+    group_has_wide_sampling_filters: Optional[bool] = None
     # Whether to use rejection sampling for one-model speculative decoding.
     use_rejection_sampling: bool = False
     # Advanced-sampling specialization (deploy-time; from DecodingBaseConfig.advanced_sampling_mode).
@@ -1575,6 +1843,21 @@ class SpecMetadata:
             self.is_all_greedy_sample = self.group_all_greedy_sample
         if spec_skip_greedy_graphs():
             self.is_all_greedy_sample = False
+        if _SAMPLING_FILTERS_IN_KEY:
+            # Same scan, same normalized values, same group-sync contract as the
+            # greedy flag above (the synced value is applied last).
+            self.has_sampling_filters = batch_has_sampling_filters(
+                per_request_normalized, self.vocab_size,
+                _SAMPLING_FILTERS_COUNT_TOP_P)
+            if self.group_has_sampling_filters is not None:
+                self.has_sampling_filters = self.group_has_sampling_filters
+            if _SAMPLING_FILTERS_WIDE_KCAP > 0:
+                self.has_wide_sampling_filters = batch_has_wide_sampling_filters(
+                    per_request_normalized, self.vocab_size,
+                    _SAMPLING_FILTERS_WIDE_KCAP)
+                if self.group_has_wide_sampling_filters is not None:
+                    self.has_wide_sampling_filters = (
+                        self.group_has_wide_sampling_filters)
         return per_request_normalized, per_request_slot_ids
 
     @property
@@ -1604,7 +1887,12 @@ class SpecMetadata:
         # Clear it before deriving this iteration's local flag; the caller
         # immediately recomputes the group decision before graph-key lookup.
         self.group_all_greedy_sample = None
+        if _SAMPLING_FILTERS_IN_KEY:
+            self.group_has_sampling_filters = None
+            self.group_has_wide_sampling_filters = None
         self._scan_one_model_sampling(requests)
+        if _SAMPLING_FILTERS_STEP_HOOK is not None:
+            _SAMPLING_FILTERS_STEP_HOOK()
 
     def populate_sampling_params_for_one_model(
             self, requests: list["LlmRequest"]) -> None:

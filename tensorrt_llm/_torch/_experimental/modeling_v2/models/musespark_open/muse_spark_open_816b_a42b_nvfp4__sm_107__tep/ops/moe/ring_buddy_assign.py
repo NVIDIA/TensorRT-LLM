@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E402, E501
 """Per-step expert placement for ring-buddy replicated experts (``replicated_experts``).
 
 Under expert parallelism over ``RANKS`` ranks (``RING_SIZES``: 8 ranks of 32-expert
@@ -66,7 +67,9 @@ RANKS = 8
 BLOCK = EXPERTS // RANKS
 TOP_K = 8
 #: The ring sizes the kernel serves: expert-parallel ranks -> experts per block.
-RING_SIZES = {8: EXPERTS // 8, 4: EXPERTS // 4}
+RING_SIZES = {8: EXPERTS // 8, 4: EXPERTS // 4, 16: EXPERTS // 16}
+#: 16 ranks of 16-expert blocks (16-bit presence words in the uint32 lanes); the same ring flow, count / tile rule and
+#: prerouted tables over the 32-expert two-window stack. 8 / 4 unchanged.
 
 
 #: The ``tep8_ring_buddy_pdl`` lever (``configure(rb_pdl=True)``): the 8-rank ring's
@@ -94,6 +97,67 @@ _CUDA_TABLES = False
 #: tile, padding rows too, and never reads their results; left as the buffer held them (a fresh
 #: ``torch.empty`` per call) they name arbitrary or identical rows. Off: left unwritten.
 _PAD_SPREAD = False
+#: ``MUSESPARK_OPEN_TEP16_ASSIGN_CUDA=1`` (or ``configure_cuda16(True)``): the 16-rank
+#: balanced two-window calls with tables (count or tile rule) of at most 2048 slots (256 rows) run
+#: ``ring_buddy_cuda16.rb16_tables`` (one CUDA CTA, PDL; the ``prerouted_p2t_spread_pad`` fill and the TRIGGER
+#: included) instead of the Triton program: the same ids, BF16 weights, stats, CTA tables and padded p2t rows; an
+#: expert's rows in token order. Off by default; 8 / 4 rings unchanged.
+_CUDA16_TABLES = (
+    __import__("os").environ.get("MUSESPARK_OPEN_TEP16_ASSIGN_CUDA", "0").strip() == "1"
+)
+
+
+def configure_cuda16(on: bool) -> None:
+    """Arm (or disarm) ``rb16_tables`` for the 16-rank table-writing calls (``_CUDA16_TABLES``)."""
+    global _CUDA16_TABLES
+    _CUDA16_TABLES = bool(on)
+
+
+#: The ``prerouted_p2t_spread_pad`` lever (``configure(p2t_spread_pad=True)``): the table-writing program
+#: also writes the padded rows of every expert's last tile in ``p2t`` (permuted row -> token): padded
+#: permuted row ``q`` names token ``q % tokens``, in range and distinct within the tile. Off: those rows
+#: keep whatever the buffer held (the prerouted expert op allows any value there, and its FC1 still
+#: gathers them). Stale padding that names one token for many rows makes FC1's gather a hot spot: one
+#: rank's FC1 runs measurably longer than the others' and the decode step slows; with the fill every rank
+#: is even. Valid rows, ``e2p``, every other table,
+#: the ids and the BF16 weights are unchanged, and the padded rows' FC1 / FC2 outputs are never read (the
+#: finalize reads ``e2p`` rows): bitwise. The CUDA program (``_CUDA_TABLES``) does not write them, so
+#: ``configure`` refuses the two together (``levers`` refuses the knob with ``tep8_router_push__RB_CUDA=1``).
+#: The first table-writing call with the fill logs ``P2T_SPREAD_ARMED_LINE`` once per process (the in-server
+#: guard counts it on every rank).
+_P2T_SPREAD = False
+P2T_SPREAD_ARMED_LINE = "M_P2T_SPREAD_PAD_ARMED"
+_P2T_SPREAD_ARMED = [False]
+#: The ``tep8_ring_buddy_wide_meta`` lever (``configure(wide_meta_min_rows=R)``): a
+#: balanced 8-rank table-writing call of at least R rows (and more than 256 slots) runs
+#: ``_ring_buddy_assign_wide_meta_kernel``: the placement's census and movers per expert ([EXPERTS] work) instead of the
+#: ``[SLOTS, RANKS]`` presence matrix and per-slot mover reductions, then this program's own table statements (and the
+#: ``prerouted_p2t_spread_pad`` fill). Local ids, BF16 weights, stats, nnc / tnp / c2b / c2m and each expert's set of
+#: rows are the same integer function of the ids as the narrow program's; only an expert's row order (CTA atomics)
+#: may differ, which no expert output depends on. 0 (default): off. Not with ``cuda_tables`` (the CUDA table program
+#: takes those calls first): ``configure`` refuses the two together and ``levers`` refuses the knob with
+#: ``tep8_router_push__RB_CUDA=1``.
+_WIDE_META_MIN_ROWS = 0
+WIDE_META_ROWS_RANGE = (33, 512)
+#: The first wide-META call logs ``WIDE_META_ARMED_LINE`` once per process (the in-server guard counts it on every rank).
+WIDE_META_ARMED_LINE = "M_RB_WIDE_META_ARMED"
+_WIDE_META_ARMED = [False]
+#: (fusion SPARSE-FIN sf_v1) the wide-META table program also writes ``meta["srcmask"]`` (int32 per row: bit p when rank p
+#: runs one of the row's slots), the sparse finalize's source mask; the placement it already computes, identical on every
+#: rank. On when the sparse finalize is (MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE on / shadow).
+import os as _os
+
+_SRCMASK = _os.environ.get("MUSESPARK_OPEN_TEP8_FINALIZE_SPARSE", "off").strip() in ("on", "shadow")
+#: ``MUSESPARK_OPEN_LOWJUMP_DA_MODE`` = W8 | W16 | W32 | M8 | M16 (default off) and ``__MIN_ROWS`` (default 257): the
+#: dense assign of the BF16 layers' no-table calls (see ``__call__``).
+_DA_MODE = _os.environ.get("MUSESPARK_OPEN_LOWJUMP_DA_MODE", "").strip().upper()
+if _DA_MODE and _DA_MODE not in ("W8", "W16", "W32", "M8", "M16"):
+    raise ValueError(
+        f"MUSESPARK_OPEN_LOWJUMP_DA_MODE is one of W8/W16/W32/M8/M16, got {_DA_MODE!r}"
+    )
+_DA_MIN_ROWS = int(_os.environ.get("MUSESPARK_OPEN_LOWJUMP_DA_MODE__MIN_ROWS", "257"))
+DA_ARMED_LINE = "LOWJUMP_DENSE_ASSIGN_ARMED"
+_DA_ARMED = [False]
 
 
 def block_of(ranks: int) -> int:
@@ -106,6 +170,8 @@ def block_of(ranks: int) -> int:
         return RING_SIZES[8]
     elif ranks == 4:
         return RING_SIZES[4]
+    elif ranks == 16:
+        return RING_SIZES[16]
     raise ValueError(f"ring_buddy_assign serves rings of {sorted(RING_SIZES)} ranks, got {ranks}")
 
 
@@ -115,10 +181,12 @@ def block_of(ranks: int) -> int:
 #: and, with its MAX_ROWS raised to 128, the 65..128-row ones (a 1024-slot tile); the kernel is
 #: the same [SLOTS, RANKS] program at every tile, and smaller calls keep their tile. (The GB300
 #: port, ``sm_103__tep8``, serves 128 rows on this program: device gate kernel == reference.)
-MAX_SLOTS = 2048
-#: 2048 slots (256 rows) let the same program place the 129..256-row TEP8 steps
+MAX_SLOTS = 4096
+#: ``MAX_SLOTS`` was 1024 (128 rows); 2048 lets the same program place the 129..256-row TEP8 steps
 #: (17..32 requests) when ``tep8_ring_buddy_wide``'s MAX_ROWS is raised past 128 (a 2048-slot tile). The
 #: CUDA tables program (``ring_buddy_cuda``, one 1024-thread CTA) keeps its own 1024-slot bound.
+#: 4096: the 257..512-row steps (33..64 requests) on a 4096-slot tile; a call's tile is
+#: next_power_of_2(slots), so smaller calls keep theirs.
 CUDA_MAX_SLOTS = 1024
 
 #: The half window (``half_window_experts``, tep4): a block's upper half starts at this
@@ -183,6 +251,12 @@ WIDE_WARPS_FROM_SLOTS = 1024
 #: layer at bs4-8 on the slowest rank's experts (8-rank nsys at bs12/16: the rank with the latest
 #: FC2 end is the one with the longest FC1 + FC2 in 93 % of layers), so the sm107 costs are an A/B.
 _TILE_PLACEMENT = False
+#: ``MUSESPARK_OPEN_TEP8_TILE_FAST``: the narrow program's tile rule takes its per-expert token counts
+#: from CTA-scope atomics on an [EXPERTS] scratch instead of the 2E-bin ``tl.histogram``: the same integer counts, so the same
+#: placement and tables (bitwise). 0 (default): the histogram. 2: also a leaner exact count-rule comparison (see TILEF 2).
+import os as _os_tf
+
+_TILE_FAST = int(_os_tf.environ.get("MUSESPARK_OPEN_TEP8_TILE_FAST", "0").strip() or 0)
 _TILE_MIN_ROWS = 33
 _TILE_MAX_ROWS = 64
 _TILE_COST = (20, 11)
@@ -215,6 +289,8 @@ def configure(
     bf16_tile_cost: Tuple[int, int] = (0, 0),
     bf16_tile: int = 8,
     pad_spread: bool = False,
+    p2t_spread_pad: bool = False,
+    wide_meta_min_rows: int = 0,
 ) -> None:
     """Set the settings this module reads when it launches the placement kernel.
 
@@ -242,12 +318,18 @@ def configure(
             ``BF16_TILE_CHOICES``, 8 by default).
         pad_spread: the ``tep8_ring_buddy_pdl`` lever's PAD: the Triton program's tabled calls
             write their padding rows as position % rows (``_PAD_SPREAD``).
+        p2t_spread_pad: the ``prerouted_p2t_spread_pad`` lever: the table-writing program fills
+            the padded rows of every expert's last tile in ``p2t`` (``_P2T_SPREAD``); not with
+            ``cuda_tables``.
+        wide_meta_min_rows: the ``tep8_ring_buddy_wide_meta`` lever: balanced 8-rank table-writing
+            calls of at least this many rows run the per-expert program (``_WIDE_META_MIN_ROWS``;
+            0 = off, else in ``WIDE_META_ROWS_RANGE``); not with ``cuda_tables``.
 
     Raises:
         ValueError: if ``tile_cost`` is not two integers in ``TILE_COST_A_RANGE`` /
             ``TILE_COST_B_RANGE``, ``bf16_tile_cost`` not two integers in 0..255, ``bf16_tile``
-            not one of ``BF16_TILE_CHOICES``, or ``wide_warps`` not one of
-            ``WIDE_WARPS_CHOICES`` (nothing is set).
+            not one of ``BF16_TILE_CHOICES``, ``wide_warps`` not one of
+            ``WIDE_WARPS_CHOICES``, or ``p2t_spread_pad`` with ``cuda_tables`` (nothing is set).
     """
     global \
         _RB_PDL, \
@@ -259,8 +341,25 @@ def configure(
         _WIDE_WARPS
     global _CUDA_TABLES, _PAD_SPREAD
     global _BF16_TILE_COST, _BF16_TILE
+    global _P2T_SPREAD, _WIDE_META_MIN_ROWS
     if int(wide_warps) not in WIDE_WARPS_CHOICES:
         raise ValueError(f"wide_warps is one of {WIDE_WARPS_CHOICES}, got {wide_warps!r}")
+    if int(wide_meta_min_rows) and not (
+        WIDE_META_ROWS_RANGE[0] <= int(wide_meta_min_rows) <= WIDE_META_ROWS_RANGE[1]
+    ):
+        raise ValueError(
+            f"wide_meta_min_rows is 0 or in {WIDE_META_ROWS_RANGE[0]}..{WIDE_META_ROWS_RANGE[1]}, "
+            f"got {wide_meta_min_rows!r}"
+        )
+    if int(wide_meta_min_rows) and cuda_tables:
+        raise ValueError(
+            "wide_meta_min_rows with cuda_tables: the CUDA table program takes the table-writing calls"
+        )
+    if p2t_spread_pad and cuda_tables:
+        raise ValueError(
+            "p2t_spread_pad with cuda_tables: the CUDA table program leaves the padded p2t rows "
+            "unwritten"
+        )
     bf16_cost = tuple(int(c) for c in bf16_tile_cost)
     if (
         len(bf16_cost) != 2
@@ -297,6 +396,28 @@ def configure(
     _TILE_MAX_ROWS = int(tile_max_rows)
     _BF16_TILE_COST = bf16_cost
     _BF16_TILE = int(bf16_tile)
+    _P2T_SPREAD = bool(p2t_spread_pad)
+    _WIDE_META_MIN_ROWS = int(wide_meta_min_rows)
+    if _WIDE_META_MIN_ROWS:
+        try:
+            from tensorrt_llm.logger import logger as _logger
+
+            _logger.info(
+                "[musespark_open] tep8_ring_buddy_wide_meta: balanced 8-rank table-writing calls of "
+                f"{_WIDE_META_MIN_ROWS}+ rows run the per-expert placement program"
+            )
+        except Exception:  # noqa: BLE001 - logging only
+            pass
+    if _P2T_SPREAD:
+        try:
+            from tensorrt_llm.logger import logger as _logger
+
+            _logger.info(
+                "[musespark_open] prerouted_p2t_spread_pad: the ring-buddy table writer fills the "
+                "padded rows of every expert's last tile in p2t with token (row % tokens)"
+            )
+        except Exception:  # noqa: BLE001 - logging only
+            pass
     if _TILE_PLACEMENT:
         try:
             from tensorrt_llm.logger import logger as _logger
@@ -378,7 +499,7 @@ def tile_rule(
         not _TILE_PLACEMENT
         or not balance
         or half
-        or ranks != 8
+        or ranks not in (8, 16, 32)
         or not _TILE_MIN_ROWS <= rows <= _TILE_MAX_ROWS
     ):
         return None
@@ -437,6 +558,7 @@ def _ring_buddy_assign_kernel(
     nnc_ptr,  # [1] int32 out, CTAs with rows
     tnp_ptr,  # [1] int32 out, padded permuted rows
     scratch_ptr,  # [4 * BLOCK] int32, the per-expert counters (zeroed here)
+    tcnt_ptr,  # (TILEF) [EXPERTS] int32 scratch, the tile rule's per-expert token counts (zeroed here)
     SLOTS: tl.constexpr,
     EXPERTS: tl.constexpr,
     RANKS: tl.constexpr,
@@ -453,6 +575,8 @@ def _ring_buddy_assign_kernel(
     PDL: tl.constexpr = False,
     TRIGGER: tl.constexpr = False,
     PAD_SPREAD: tl.constexpr = False,
+    P2T_SPREAD: tl.constexpr = False,
+    TILEF: tl.constexpr = 0,
 ):
     if PDL:
         # tep8_ring_buddy_pdl: wait for the routing kernel (a PDL predecessor) before reading
@@ -461,7 +585,9 @@ def _ring_buddy_assign_kernel(
         if TRIGGER:
             # TRIGGER: let the expert call's FC1 launch now (it waits for this grid before reading)
             gdc_launch_dependents()
-    tl.static_assert(BLOCK == 32 or BLOCK == 64, "one 32- or 64-bit presence word per block")
+    tl.static_assert(
+        BLOCK == 16 or BLOCK == 32 or BLOCK == 64, "one 16-, 32- or 64-bit presence word per block"
+    )
     tl.static_assert(not HALF or (BLOCK == 64 and BALANCE), "the half window: tep4, balanced")
     WIDE: tl.constexpr = BLOCK == 64
     UPPER: tl.constexpr = BLOCK // 2  # HALF_FROM
@@ -520,12 +646,26 @@ def _ring_buddy_assign_kernel(
         # short of the block's outflow (the last one only if the outflow is then overshot by no
         # more than it was missed). Pure integer arithmetic on the step's ids.
         tl.static_assert(BALANCE and not HALF, "tile placement: the balanced two-window placement")
-        hist = tl.histogram(
-            tl.where(smask, g, EXPERTS), 2 * EXPERTS
-        )  # [2E]; bin E takes the masked slots
-        cnt2 = tl.reshape(hist, (2, EXPERTS))
-        first = tl.arange(0, 2)[:, None] == 0
-        cnt = tl.sum(tl.where(first, cnt2, 0), axis=0)  # [EXPERTS] tokens per expert
+        if TILEF == 5:
+            # attribution (inexact): presence-only counts, no histogram
+            pw = tl.reshape(tl.broadcast_to(word[:, None], (RANKS, BLOCK)), (EXPERTS,))
+            li = tl.arange(0, EXPERTS) % BLOCK
+            cnt = ((pw >> li.to(pw.dtype)) & 1).to(tl.int32)
+        elif TILEF == 1:
+            # TILE_FAST: the same per-expert token counts from CTA-scope atomics (exact integers)
+            ev_t = tl.arange(0, EXPERTS)
+            tl.store(tcnt_ptr + ev_t, tl.zeros([EXPERTS], dtype=tl.int32))
+            tl.debug_barrier()
+            tl.atomic_add(tcnt_ptr + g, 1, mask=smask, sem="relaxed", scope="cta")
+            tl.debug_barrier()
+            cnt = tl.load(tcnt_ptr + ev_t)  # [EXPERTS] tokens per expert
+        else:
+            hist = tl.histogram(
+                tl.where(smask, g, EXPERTS), 2 * EXPERTS
+            )  # [2E]; bin E takes the masked slots
+            cnt2 = tl.reshape(hist, (2, EXPERTS))
+            first = tl.arange(0, 2)[:, None] == 0
+            cnt = tl.sum(tl.where(first, cnt2, 0), axis=0)  # [EXPERTS] tokens per expert
         tiles_e = (cnt + TILE - 1) // TILE
         cost_e = tl.where(cnt > 0, COST_A + COST_B * (tiles_e - 1), 0)  # [EXPERTS]
         cost_rb = tl.reshape(cost_e, (RANKS, BLOCK))  # [block, local index]
@@ -559,17 +699,50 @@ def _ring_buddy_assign_kernel(
         from_prev_r = ((ranks[:, None] + RANKS - 1) % RANKS) == ranks[
             None, :
         ]  # [r, b]: block b moves onto r
-        stay_t = tl.sum(tl.where(move_t, 0, cost_rb), axis=1)
-        out_t = tl.sum(tl.where(move_t, cost_rb, 0), axis=1)
-        stay_c = tl.sum(tl.where(move_c, 0, cost_rb), axis=1)
-        out_c = tl.sum(tl.where(move_c, cost_rb, 0), axis=1)
-        max_t = tl.max(stay_t + tl.sum(tl.where(from_prev_r, out_t[None, :], 0), axis=1), axis=0)
-        max_c = tl.max(stay_c + tl.sum(tl.where(from_prev_r, out_c[None, :], 0), axis=1), axis=0)
-        move = tl.where(max_t < max_c, move_t, move_c)
+        if TILEF == 2:
+            # TILE_FAST: the same two busiest-rank costs and moved counts from ONE [RANKS, BLOCK] reduction: per block
+            # the moved cost of each rule and its mover count, packed in int64 fields (tile cost bits 0-19, count-rule cost
+            # 20-39, tile movers 40-45, count movers 46-51; a block's moved cost < 2^17 and movers <= 32 for <= 128 rows), then
+            # stay = wload - out (wload is the same row sum) and one [RANKS, RANKS] inflow sum for both rules. Integer-exact.
+            c64 = cost_rb.to(tl.int64)
+            pk = tl.where(move_t, c64 + (1 << 40), 0) + tl.where(move_c, (c64 << 20) + (1 << 46), 0)
+            opk = tl.sum(pk, axis=1)  # [RANKS]
+            out_t = opk & 0xFFFFF
+            out_c = (opk >> 20) & 0xFFFFF
+            x_t2 = ((opk >> 40) & 63).to(tl.int32)
+            x_c2 = ((opk >> 46) & 63).to(tl.int32)
+            inflow = tl.sum(
+                tl.where(from_prev_r, (out_t + (out_c << 20))[None, :], 0), axis=1
+            )  # [RANKS]
+            w64 = wload.to(tl.int64)
+            max_t = tl.max(w64 - out_t + (inflow & 0xFFFFF), axis=0)
+            max_c = tl.max(w64 - out_c + (inflow >> 20), axis=0)
+        else:
+            stay_t = tl.sum(tl.where(move_t, 0, cost_rb), axis=1)
+            out_t = tl.sum(tl.where(move_t, cost_rb, 0), axis=1)
+            stay_c = tl.sum(tl.where(move_c, 0, cost_rb), axis=1)
+            out_c = tl.sum(tl.where(move_c, cost_rb, 0), axis=1)
+            max_t = tl.max(
+                stay_t + tl.sum(tl.where(from_prev_r, out_t[None, :], 0), axis=1), axis=0
+            )
+            max_c = tl.max(
+                stay_c + tl.sum(tl.where(from_prev_r, out_c[None, :], 0), axis=1), axis=0
+            )
+        if TILEF == 3:
+            move = move_t  # attribution (inexact): no count-rule comparison
+        elif TILEF == 4:
+            move = move_c  # attribution: histogram + count movers on the grid, no tile flow (DCE)
+        else:
+            move = tl.where(max_t < max_c, move_t, move_c)
         moved_e = tl.reshape(move.to(tl.int32), (EXPERTS,))
         mv = tl.gather(moved_e, g, 0)  # [SLOTS]
         er = (blk + mv) % RANKS
-        x = tl.sum(move.to(tl.int32), axis=1)  # [RANKS] experts moved (for the stats)
+        if TILEF == 2:
+            x = tl.where(
+                max_t < max_c, x_t2, x_c2
+            )  # [RANKS] experts moved (for the stats), same integers
+        else:
+            x = tl.sum(move.to(tl.int32), axis=1)  # [RANKS] experts moved (for the stats)
     else:
         # The x[b] present experts of block b with the highest local index move:
         # a slot's expert moves when fewer than x[b] present experts of its block
@@ -618,6 +791,15 @@ def _ring_buddy_assign_kernel(
         e2p = tl.where(valid, tl.gather(cta_off, eid, 0) * TILE + pos, -1)
         tl.store(e2p_ptr + s, e2p, mask=smask)
         tl.store(p2t_ptr + e2p, s // 8, mask=valid)
+        if P2T_SPREAD:
+            # prerouted_p2t_spread_pad: the padded rows of each expert's last tile (its rows
+            # cnt..tiles * TILE - 1, none of them a slot's) name token (permuted row % tokens)
+            pr = tl.arange(0, TILE)
+            last = cta_off + tiles - 1  # [BINS] each expert's last CTA
+            pin = (tiles - 1)[:, None] * TILE + pr[None, :]  # [BINS, TILE] row within the expert
+            pmask = (tiles > 0)[:, None] & (pin >= cnt[:, None])
+            prow = last[:, None] * TILE + pr[None, :]
+            tl.store(p2t_ptr + prow, prow % (num_slots // 8), mask=pmask)
         tt = tl.arange(0, MAXT)
         cta = cta_off[:, None] + tt[None, :]  # [BINS, MAXT]
         cmask = tt[None, :] < tiles[:, None]
@@ -635,6 +817,163 @@ def _ring_buddy_assign_kernel(
             pmask = (tiles[:, None] > 0) & (ppos >= (cta_off * TILE + cnt)[:, None])
             tl.store(p2t_ptr + ppos, ppos % (num_slots // 8), mask=pmask)
 
+    from_prev = ((ranks[:, None] + RANKS - 1) % RANKS) == ranks[None, :]
+    x_prev = tl.sum(tl.where(from_prev, x[None, :], 0), axis=1)
+    tl.store(stats_ptr + ranks, load)
+    tl.store(stats_ptr + RANKS + ranks, load - x + x_prev)
+
+
+@triton.jit
+def _ring_buddy_assign_wide_meta_kernel(
+    selected_ptr,
+    weights_ptr,
+    local_ids_ptr,
+    weights_bf16_ptr,
+    stats_ptr,
+    rank,
+    num_slots,
+    e2p_ptr,
+    p2t_ptr,
+    c2b_ptr,
+    c2m_ptr,
+    nnc_ptr,
+    tnp_ptr,
+    scratch_ptr,
+    SLOTS: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    RANKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TILE: tl.constexpr,
+    TILEW: tl.constexpr = False,
+    COST_A: tl.constexpr = 20,
+    COST_B: tl.constexpr = 11,
+    PDL: tl.constexpr = False,
+    TRIGGER: tl.constexpr = False,
+    P2T_SPREAD: tl.constexpr = False,
+    srcmask_ptr=None,
+    SRCMASK: tl.constexpr = False,
+):
+    """``tep8_ring_buddy_wide_meta``: the balanced 8-rank two-window placement of ``_ring_buddy_assign_kernel``
+    (count rule, or ``TILEW``'s tile rule) with the census and movers computed per expert, then that program's
+    table statements. Same integer outputs; an expert's row order may differ (CTA atomics)."""
+    if PDL:
+        gdc_wait()
+        if TRIGGER:
+            gdc_launch_dependents()
+    tl.static_assert(BLOCK == 32 and RANKS * BLOCK == EXPERTS, "the tep8 ring of 32-expert blocks")
+    s = tl.arange(0, SLOTS)
+    smask = s < num_slots
+    g = tl.load(selected_ptr + s, mask=smask, other=0)
+    w = tl.load(weights_ptr + s, mask=smask, other=0.0)
+    experts = tl.arange(0, EXPERTS)
+    ranks = tl.arange(0, RANKS)
+    # Census per expert (masked slots load id 0: removed from expert 0's count).
+    counts = tl.histogram(g, EXPERTS) - tl.where(experts == 0, SLOTS - num_slots, 0)
+    i_e = experts % BLOCK
+    blk_e = experts // BLOCK
+    bit_e = tl.where(
+        counts > 0,
+        tl.full([EXPERTS], 1, tl.uint32) << i_e.to(tl.uint32),
+        tl.zeros([EXPERTS], dtype=tl.uint32),
+    )
+    word = tl.reduce(tl.reshape(bit_e, [RANKS, BLOCK]), 1, _bit_or)  # [RANKS] presence words
+    load = _popc(word, False)
+    span = ranks + 1
+    back = (ranks[:, None] - ranks[None, :] + RANKS) % RANKS
+    inarc = back[:, None, :] < span[None, :, None]
+    arc = tl.sum(tl.where(inarc, load[None, None, :], 0), axis=2)
+    need = tl.where(
+        span[None, :] == RANKS,
+        (arc + RANKS - 1) // RANKS,
+        (arc + span[None, :]) // (span[None, :] + 1),
+    )
+    t = tl.max(tl.max(need, axis=1), axis=0)
+    x = tl.max(tl.maximum(arc - span[None, :] * t, 0), axis=1)  # [RANKS]
+    if TILEW:
+        # The narrow program's tile rule, statement for statement (per expert there too).
+        tiles_e = (counts + TILE - 1) // TILE
+        cost_e = tl.where(counts > 0, COST_A + COST_B * (tiles_e - 1), 0)
+        cost_rb = tl.reshape(cost_e, (RANKS, BLOCK))
+        wload = tl.sum(cost_rb, axis=1)
+        warc = tl.sum(tl.where(inarc, wload[None, None, :], 0), axis=2)
+        wneed = tl.where(
+            span[None, :] == RANKS,
+            (warc + RANKS - 1) // RANKS,
+            (warc + span[None, :]) // (span[None, :] + 1),
+        )
+        wt = tl.max(tl.max(wneed, axis=1), axis=0)
+        wx = tl.max(tl.maximum(warc - span[None, :] * wt, 0), axis=1)
+        after_c = tl.cumsum(cost_rb, axis=1, reverse=True)
+        before_c = after_c - cost_rb
+        wxb = wx[:, None]
+        move_t = (cost_rb > 0) & (before_c < wxb) & (2 * wxb >= before_c + after_c)
+        pres = (cost_rb > 0).to(tl.int32)  # codespell:ignore
+        above_n = tl.cumsum(pres, axis=1, reverse=True) - pres  # codespell:ignore
+        move_c = (pres > 0) & (above_n < x[:, None])  # codespell:ignore
+        from_prev_r = ((ranks[:, None] + RANKS - 1) % RANKS) == ranks[None, :]
+        stay_t = tl.sum(tl.where(move_t, 0, cost_rb), axis=1)
+        out_t = tl.sum(tl.where(move_t, cost_rb, 0), axis=1)
+        stay_c = tl.sum(tl.where(move_c, 0, cost_rb), axis=1)
+        out_c = tl.sum(tl.where(move_c, cost_rb, 0), axis=1)
+        max_t = tl.max(stay_t + tl.sum(tl.where(from_prev_r, out_t[None, :], 0), axis=1), axis=0)
+        max_c = tl.max(stay_c + tl.sum(tl.where(from_prev_r, out_c[None, :], 0), axis=1), axis=0)
+        move = tl.where(max_t < max_c, move_t, move_c)
+        er_e = (blk_e + tl.reshape(move.to(tl.int32), (EXPERTS,))) % RANKS
+        x = tl.sum(move.to(tl.int32), axis=1)
+    else:
+        # The x[b] present experts of block b with the highest local index move.
+        word_e = tl.reshape(tl.broadcast_to(word[:, None], [RANKS, BLOCK]), [EXPERTS])
+        x_e = tl.reshape(tl.broadcast_to(x[:, None], [RANKS, BLOCK]), [EXPERTS])
+        above_e = _popc((word_e >> i_e.to(tl.uint32)) >> 1, False)
+        er_e = (blk_e + (above_e < x_e).to(tl.int32)) % RANKS
+    local_e = tl.where(
+        er_e == rank,
+        tl.where(blk_e == rank, i_e, BLOCK + i_e),
+        2 * BLOCK + experts % (EXPERTS - 2 * BLOCK),
+    )
+    local = tl.gather(local_e, g, 0)
+    tl.store(local_ids_ptr + s, local, mask=smask)
+    tl.store(weights_bf16_ptr + s, w.to(tl.bfloat16), mask=smask)
+    if SRCMASK:
+        # sf_v1: the row's source mask, OR over its 8 slots of 1 << runner (rows are 8 consecutive slots).
+        bit_s = tl.full([SLOTS], 1, tl.int32) << tl.gather(er_e, g, 0)
+        row_bits = tl.reduce(tl.reshape(bit_s, [SLOTS // 8, 8]), 1, _bit_or)
+        rows_i = tl.arange(0, SLOTS // 8)
+        tl.store(srcmask_ptr + rows_i, row_bits, mask=rows_i < num_slots // 8)
+    # The prerouted tables: _ring_buddy_assign_kernel's META statements.
+    WIN: tl.constexpr = 2 * BLOCK
+    BINS: tl.constexpr = 2 * WIN
+    MAXT: tl.constexpr = (SLOTS // 8 + TILE - 1) // TILE
+    valid = smask & (local < WIN)
+    eid = tl.where(valid, local, WIN)
+    ev = tl.arange(0, BINS)
+    cnt = tl.where(ev < WIN, tl.histogram(eid, BINS), 0)
+    tiles = (cnt + TILE - 1) // TILE
+    cta_end = tl.cumsum(tiles, axis=0)
+    cta_off = cta_end - tiles
+    nnc = tl.sum(tiles, axis=0)
+    tl.store(scratch_ptr + ev, tl.zeros([BINS], dtype=tl.int32))
+    tl.debug_barrier()
+    pos = tl.atomic_add(scratch_ptr + eid, 1, mask=valid, sem="relaxed", scope="cta")
+    e2p = tl.where(valid, tl.gather(cta_off, eid, 0) * TILE + pos, -1)
+    tl.store(e2p_ptr + s, e2p, mask=smask)
+    tl.store(p2t_ptr + e2p, s // 8, mask=valid)
+    if P2T_SPREAD:
+        pr = tl.arange(0, TILE)
+        last = cta_off + tiles - 1
+        pin = (tiles - 1)[:, None] * TILE + pr[None, :]
+        pmask = (tiles > 0)[:, None] & (pin >= cnt[:, None])
+        prow = last[:, None] * TILE + pr[None, :]
+        tl.store(p2t_ptr + prow, prow % (num_slots // 8), mask=pmask)
+    tt = tl.arange(0, MAXT)
+    cta = cta_off[:, None] + tt[None, :]
+    cmask = tt[None, :] < tiles[:, None]
+    tl.store(c2b_ptr + cta, ev[:, None] + tt[None, :] * 0, mask=cmask)
+    tl.store(
+        c2m_ptr + cta, tl.minimum((cta + 1) * TILE, (cta_off * TILE + cnt)[:, None]), mask=cmask
+    )
+    tl.store(nnc_ptr, nnc)
+    tl.store(tnp_ptr, nnc * TILE)
     from_prev = ((ranks[:, None] + RANKS - 1) % RANKS) == ranks[None, :]
     x_prev = tl.sum(tl.where(from_prev, x[None, :], 0), axis=1)
     tl.store(stats_ptr + ranks, load)
@@ -785,6 +1124,9 @@ class RingBuddyAssign(OpWrapper):
             meta["tile"] = meta_tile
             ctas = max(16, triton.next_power_of_2(sizes["c2b"]))
         dummy = stats
+        tcnt = (
+            torch.empty(EXPERTS, dtype=torch.int32, device=selected.device) if _TILE_FAST else stats
+        )
         rule = tile_rule(selected.shape[0], meta_tile, balance, half, ranks, bf16)
         tilew = rule is not None
         cost_a, cost_b, tile = (
@@ -811,7 +1153,25 @@ class RingBuddyAssign(OpWrapper):
                 cost=(cost_a, cost_b),
             ):
                 return local_ids, weights_bf16, stats
-        pdl = _RB_PDL and meta is not None and ranks == 8
+        pdl = _RB_PDL and meta is not None and ranks in (8, 16, 32)
+        if _CUDA16_TABLES and meta is not None and ranks == 16 and balance and not half:
+            from . import ring_buddy_cuda16 as _rbc16
+
+            if _rbc16.takes(ranks, balance, half, num_slots, meta_tile) and _rbc16.launch(
+                selected,
+                weights,
+                rank,
+                meta_tile,
+                local_ids,
+                weights_bf16,
+                stats,
+                meta,
+                tilew=tilew,
+                cost=(cost_a, cost_b),
+                spread=_P2T_SPREAD,
+                trigger=pdl and _RB_TRIGGER,
+            ):
+                return local_ids, weights_bf16, stats, meta
         if (
             _CUDA_TABLES
             and meta is not None
@@ -832,6 +1192,132 @@ class RingBuddyAssign(OpWrapper):
                 cost=_TILE_COST,
             ):
                 return local_ids, weights_bf16, stats, meta
+        if _P2T_SPREAD and meta is not None and not _P2T_SPREAD_ARMED[0]:
+            _P2T_SPREAD_ARMED[0] = True
+            try:
+                from tensorrt_llm.logger import logger as _logger
+
+                _logger.info(
+                    f"[musespark_open] {P2T_SPREAD_ARMED_LINE} rank {rank}: the table writer fills "
+                    f"the padded p2t rows (first call {selected.shape[0]} rows, tile {meta_tile})"
+                )
+            except Exception:  # noqa: BLE001 - logging only
+                pass
+        if (
+            _WIDE_META_MIN_ROWS
+            and meta is not None
+            and ranks == 8
+            and balance
+            and not half
+            and static_from == block
+            and selected.shape[0] >= _WIDE_META_MIN_ROWS
+            and slots > 256
+        ):
+            # tep8_ring_buddy_wide_meta: the same placement and tables on the per-expert program
+            if _SRCMASK:
+                meta["srcmask"] = torch.empty(
+                    selected.shape[0], dtype=torch.int32, device=selected.device
+                )
+            if not _WIDE_META_ARMED[0]:
+                _WIDE_META_ARMED[0] = True
+                try:
+                    from tensorrt_llm.logger import logger as _logger
+
+                    _logger.info(
+                        f"[musespark_open] {WIDE_META_ARMED_LINE} rank {rank}: the per-expert placement "
+                        f"program writes the tables (first call {selected.shape[0]} rows, tile {tile})"
+                    )
+                except Exception:  # noqa: BLE001 - logging only
+                    pass
+            _ring_buddy_assign_wide_meta_kernel[(1,)](
+                selected,
+                weights,
+                local_ids,
+                weights_bf16,
+                stats,
+                rank,
+                num_slots,
+                *(meta[name] for name in META_FIELDS),
+                scratch,
+                SLOTS=slots,
+                EXPERTS=EXPERTS,
+                RANKS=ranks,
+                BLOCK=block,
+                TILE=tile,
+                TILEW=tilew,
+                COST_A=cost_a,
+                COST_B=cost_b,
+                PDL=pdl,
+                **({"TRIGGER": True} if pdl and _RB_TRIGGER else {}),
+                **({"P2T_SPREAD": True} if _P2T_SPREAD else {}),
+                **({"srcmask_ptr": meta["srcmask"], "SRCMASK": True} if "srcmask" in meta else {}),
+                num_warps=program_warps(slots, True),
+                launch_pdl=pdl,
+            )
+            if "srcmask" in meta:
+                from . import finalize_allreduce_transport as _fin
+
+                _fin.register_srcmask(meta["e2p"], meta["srcmask"])
+            return local_ids, weights_bf16, stats, meta
+        # Dense assign (MUSESPARK_OPEN_LOWJUMP_DA_MODE): the BF16 layers' no-table call of >= _DA_MIN_ROWS rows runs a narrower program with the same
+        # integer outputs (local_ids, weights_bf16, stats): "W<n>" = this narrow program at n warps (no META -> no atomics);
+        # "M<n>" = the per-expert wide-META program at n warps with throw-away tables (tile 8). Default off = node-for-node served.
+        if (
+            _DA_MODE
+            and meta is None
+            and bf16
+            and ranks == 8
+            and not half
+            and selected.shape[0] >= _DA_MIN_ROWS
+            and slots > 256
+        ):
+            if not _DA_ARMED[0]:
+                _DA_ARMED[0] = True
+                try:
+                    from tensorrt_llm.logger import logger as _logger
+
+                    _logger.info(
+                        f"[musespark_open] {DA_ARMED_LINE} rank {rank}: mode {_DA_MODE} from {_DA_MIN_ROWS} rows "
+                        f"(first call {selected.shape[0]} rows)"
+                    )
+                except Exception:  # noqa: BLE001 - logging only
+                    pass
+            if _DA_MODE[0] == "M" and (balance or half) and static_from == block and not tilew:
+                _rows = selected.shape[0]
+                _sizes = meta_sizes(_rows, 2 * block, 8)
+                _tmp = {
+                    name: torch.empty(count, dtype=torch.int32, device=selected.device)
+                    for name, count in _sizes.items()
+                }
+                _scr = torch.empty(4 * block, dtype=torch.int32, device=selected.device)
+                _ring_buddy_assign_wide_meta_kernel[(1,)](
+                    selected,
+                    weights,
+                    local_ids,
+                    weights_bf16,
+                    stats,
+                    rank,
+                    num_slots,
+                    *(_tmp[name] for name in META_FIELDS),
+                    _scr,
+                    SLOTS=slots,
+                    EXPERTS=EXPERTS,
+                    RANKS=ranks,
+                    BLOCK=block,
+                    TILE=8,
+                    TILEW=False,
+                    COST_A=cost_a,
+                    COST_B=cost_b,
+                    PDL=False,
+                    num_warps=int(_DA_MODE[1:]),
+                )
+                return local_ids, weights_bf16, stats
+            if _DA_MODE[0] == "W":
+                _da_warps = int(_DA_MODE[1:])
+            else:
+                _da_warps = None
+        else:
+            _da_warps = None
         _ring_buddy_assign_kernel[(1,)](
             selected,
             weights,
@@ -846,6 +1332,7 @@ class RingBuddyAssign(OpWrapper):
                 else (dummy,) * len(META_FIELDS)
             ),
             scratch if meta is not None else dummy,
+            tcnt,
             SLOTS=slots,
             EXPERTS=EXPERTS,
             RANKS=ranks,
@@ -862,7 +1349,9 @@ class RingBuddyAssign(OpWrapper):
             PDL=pdl,
             **({"TRIGGER": True} if pdl and _RB_TRIGGER else {}),
             **({"PAD_SPREAD": True} if _PAD_SPREAD and meta is not None else {}),
-            num_warps=program_warps(slots, meta is not None),
+            **({"P2T_SPREAD": True} if _P2T_SPREAD and meta is not None else {}),
+            TILEF=_TILE_FAST if tilew else 0,
+            num_warps=_da_warps or program_warps(slots, meta is not None),
             launch_pdl=pdl,
         )
         if meta is not None:

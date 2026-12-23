@@ -84,6 +84,7 @@ def _ctx_prep_append_kernel(
     BLOCK: tl.constexpr,
     WRITE_QKV: tl.constexpr = True,
     TRIGGER_AT_ENTRY: tl.constexpr = False,
+    WRITE_GATE: tl.constexpr = True,
 ):
     """``_preattn_prep_rows_vec_kernel`` (same loads, arithmetic and BF16 outputs, copied
     verbatim) plus what the context preprocess's QKV kernel (``applyBiasRopeUpdateKVCacheV2``,
@@ -117,8 +118,13 @@ def _ctx_prep_append_kernel(
             gate_in = (NUM_Q_HEADS + 2 * NUM_KV_HEADS) * D + head * D
         else:
             gate_in = head * 2 * D + D
-        gate = tl.load(in_row[:, None] + gate_in + d, mask=valid2)
-        tl.store(gate_out_ptr + row[:, None] * gate_out_stride + head * D + d, gate, mask=valid2)
+        if (
+            WRITE_GATE
+        ):  # False skips the gate copy only (the caller keeps the gate as a view of qkv)
+            gate = tl.load(in_row[:, None] + gate_in + d, mask=valid2)
+            tl.store(
+                gate_out_ptr + row[:, None] * gate_out_stride + head * D + d, gate, mask=valid2
+            )
     else:
         if QKV_PERMUTED:
             v_in = NUM_Q_HEADS * D + NUM_KV_HEADS * D + kv_head * D
@@ -248,6 +254,7 @@ def ctx_prep_append(
     o_scale: float = 1.0,
     enable_pdl: bool = False,
     write_qkv: bool = True,
+    write_gate: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """See the module docstring. ``kv_pool`` E4M3 ``[pages, G, P, 64]`` (contiguous);
     ``block_tables`` int32 ``[R, 2, width]`` (unit last stride); ``row_req`` / ``row_pos`` int32
@@ -279,7 +286,11 @@ def ctx_prep_append(
     qkv_out = torch.empty(
         (rows, (num_q_heads + 2 * num_kv_heads) * HEAD_DIM), dtype=qkv.dtype, device=qkv.device
     )
-    gate_out = torch.empty((rows, num_q_heads * HEAD_DIM), dtype=qkv.dtype, device=qkv.device)
+    gate_out = (
+        torch.empty((rows, num_q_heads * HEAD_DIM), dtype=qkv.dtype, device=qkv.device)
+        if write_gate
+        else torch.empty((1, num_q_heads * HEAD_DIM), dtype=qkv.dtype, device=qkv.device)
+    )
     positions = None
     if cos_sin is not None:
         positions = position_ids.reshape(-1)
@@ -320,6 +331,7 @@ def ctx_prep_append(
         LAUNCH_WITH_PDL=enable_pdl,
         BLOCK=ROW_VEC_BLOCK,
         WRITE_QKV=bool(write_qkv),
+        WRITE_GATE=bool(write_gate),
         num_warps=ROW_VEC_WARPS,
         launch_pdl=enable_pdl,
     )

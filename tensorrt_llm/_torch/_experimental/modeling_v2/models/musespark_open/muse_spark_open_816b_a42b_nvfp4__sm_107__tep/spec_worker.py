@@ -81,6 +81,7 @@ built-in, and why.
 
 from __future__ import annotations
 
+import os
 import types
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -144,6 +145,16 @@ FC_SHARD_PREWARM = False
 #: capacity at TP8 (``musespark_open_projection_gather._MAX_TOKENS``).
 FC_SHARD_WIDE_MAX_ROWS = 128
 
+#: LOWDENSE FCW512: ``MUSESPARK_OPEN_LOWDENSE_FC_TP8_ROWS`` (default 0 = off). With
+#: ``tep8_fc_shard_wide`` on, TP8 calls of up to that many rows (136..512) take the sharded fc,
+#: gathered on a ``WideProjectionGather`` of that many rows (TP8 opened under the knob only).
+#: Same numerics class as the sharded fc below 128 rows (only draft tokens can move).
+FC_TP8_WIDE_ROWS = int(os.environ.get("MUSESPARK_OPEN_LOWDENSE_FC_TP8_ROWS", "0") or 0)
+if FC_TP8_WIDE_ROWS and not (136 <= FC_TP8_WIDE_ROWS <= 512 and FC_TP8_WIDE_ROWS % 8 == 0):
+    raise ValueError(
+        f"MUSESPARK_OPEN_LOWDENSE_FC_TP8_ROWS is 0 or 136..512 (multiple of 8), got {FC_TP8_WIDE_ROWS}"
+    )
+
 
 def configure(
     *,
@@ -178,6 +189,8 @@ def configure(
             f"spec_worker: fc_shard_wide_rows {rows} is outside 8..{FC_SHARD_WIDE_MAX_ROWS}"
         )
     FC_SHARD_MAX_ROWS = rows if fc_shard_wide else 8
+    if fc_shard_wide and FC_TP8_WIDE_ROWS:
+        FC_SHARD_MAX_ROWS = FC_TP8_WIDE_ROWS
     TEP8_FC_GATHER_PROGRAMS = int(fc_gather_programs or 0)
     FC_SHARD_PREWARM = bool(fc_shard_prewarm)
 
@@ -287,7 +300,8 @@ class WideProjectionGather:
         from tensorrt_llm._torch.distributed.communicator import Distributed
         from tensorrt_llm._torch.models import musespark_open_projection_gather as _pg
 
-        if mapping.tp_size != 4 or mapping.enable_attention_dp or mapping.cp_size != 1:
+        worlds = (4, 8) if FC_TP8_WIDE_ROWS else (4,)
+        if mapping.tp_size not in worlds or mapping.enable_attention_dp or mapping.cp_size != 1:
             raise ValueError("WideProjectionGather serves TP4 without attention DP or CP")
         if not all(Distributed.get(mapping).tp_allgather(MnnvlMemory.supports_mnnvl())):
             raise ValueError("WideProjectionGather requires NVLink on every TP rank")
@@ -483,6 +497,18 @@ def install_sharded_fc(
         state.enable_pdl = enable_pdl
         return None
     world = mapping.tp_size
+    if gather is None and world == 8 and FC_TP8_WIDE_ROWS and FC_SHARD_MAX_ROWS > 128:
+        try:
+            gather = WideProjectionGather(
+                mapping, FC_SHARD_MAX_ROWS, TEP8_FC_GATHER_PROGRAMS or 128
+            )
+        except ValueError as exc:  # raised alike on every rank (it all-gathers the check)
+            return f"wide TP8 projection gather unavailable: {exc}"
+        logger.info(
+            f"[musespark_open] LOWDENSE FCW512: TP8 sharded fc up to {FC_SHARD_MAX_ROWS} rows, "
+            f"gather WideProjectionGather({FC_SHARD_MAX_ROWS} rows, {gather.programs} programs) "
+            f"rank {mapping.tp_rank}"
+        )
     if gather is None and world == 8:
         from tensorrt_llm._torch.models.musespark_open_projection_gather import (
             ProjectionGatherWorkspace,

@@ -37,16 +37,22 @@ kernel.
 from __future__ import annotations
 
 import ctypes
+
+#: Descriptor rows and 32-bit payload words one parameter block holds; a launch with
+#: more falls back to the stock kernel.
+#: ``MUSESPARK_OPEN_TSS_INLINE_ROWS`` / ``_WORDS`` widen the block (default 40 / 520,
+#: the shipped 4 KB). A decode step's commits can carry up to ~93 rows, so
+#: the shipped block takes only the prepare launch at <= 2 requests. CUDA >= 12.1 accepts 32764 bytes of kernel
+#: parameters: 128 rows / 1024 words is a 10,248-byte block. Same words written (bitwise).
+import os as _os
 import threading
 from typing import Optional
 
 import numpy as np
 import torch
 
-#: Descriptor rows and 32-bit payload words one parameter block holds; a launch with
-#: more falls back to the stock kernel.
-MAX_ROWS = 40
-MAX_WORDS = 520
+MAX_ROWS = int(_os.environ.get("MUSESPARK_OPEN_TSS_INLINE_ROWS", "40") or 40)
+MAX_WORDS = int(_os.environ.get("MUSESPARK_OPEN_TSS_INLINE_WORDS", "520") or 520)
 #: Threads per program, and elements one program covers (as the stock kernel's ``_BLOCK``).
 _THREADS = 256
 _BLOCK = 1024
@@ -118,9 +124,10 @@ class _Table(ctypes.Structure):
     ]
 
 
-#: Bytes of the parameter block (must stay within the classic 4 KB kernel-parameter limit).
+#: Bytes of the parameter block (the classic 4 KB kernel-parameter limit at the shipped size; CUDA >= 12.1
+#: takes up to 32764 bytes, used only when MUSESPARK_OPEN_TSS_INLINE_ROWS / _WORDS widen it).
 PARAM_BYTES = ctypes.sizeof(_Table)
-assert PARAM_BYTES <= 4096, PARAM_BYTES
+assert PARAM_BYTES <= (4096 if (MAX_ROWS, MAX_WORDS) == (40, 520) else 32764), PARAM_BYTES
 
 _ROW_DTYPE = np.dtype(
     [

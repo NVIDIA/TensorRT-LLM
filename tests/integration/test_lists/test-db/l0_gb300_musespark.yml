@@ -59,6 +59,9 @@ l0_gb300_musespark:
   - unittest/_torch/speculative/hw_agnostic/test_block_verification.py
   - unittest/_torch/speculative/hw_agnostic/test_block_verification_fused.py
   - unittest/_torch/executor/kv_cache/test_kv_cache_v2_attention_op_tables.py
+  # The breakable CUDA-graph runner (generic torch CUDA graphs, any GPU), including the largest bucket's
+  # output held across later captures.
+  - unittest/_torch/executor/test_breakable_cuda_graph.py
   - unittest/disaggregated/test_kv_transfer.py
   - unittest/disaggregated/test_bounce.py
   # The GPU tests of the KV round trip (TRTLLM_KV_ROUND_TRIP): the return path engine (these skip only
@@ -70,6 +73,10 @@ l0_gb300_musespark:
   - unittest/disaggregated/kv_round_trip/test_return_path_exit_gpu.py
   - unittest/disaggregated/kv_round_trip/test_kv_round_trip_windows_gpu.py
   - unittest/disaggregated/kv_round_trip/test_kv_round_trip_soak_gpu.py
+  # Cross-instance prefix pull (TLLM_KV_PREFIX_PULL=1) over the real transceiver: two context instances in one
+  # process on real NIXL and KVCacheManagerV2 (tp2 / pp2 layouts), pages compared per layer; the same harness as
+  # the KV round trip GPU tests above. Its wire-level tests need no GPU and run here too.
+  - unittest/disaggregated/test_prefix_pull_transfer.py
   # The hand-off on Qwen3-0.6B (one context and one generation GPU), KV round trip against a control arm.
   - disaggregated/test_disaggregated.py::test_disaggregated_kv_round_trip[ctxtp1_gentp1]
   - unittest/disaggregated/test_openai_server_keep_alive.py

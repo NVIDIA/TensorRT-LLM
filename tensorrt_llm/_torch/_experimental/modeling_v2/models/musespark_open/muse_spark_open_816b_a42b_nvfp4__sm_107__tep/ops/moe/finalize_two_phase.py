@@ -69,6 +69,7 @@ NMAX = (MAX_TOKENS + CMAX - 1) // CMAX
 GRID_SHIFT = max(7, (MAX_TOKENS * CLUSTER - 1).bit_length())
 GRID_STEP = 1 << GRID_SHIFT
 assert GRID_STEP >= MAX_TOKENS * CLUSTER
+assert 16 + NMAX * (TOP_K * 4 + CLUSTER * WARPS * TOP_K * 4 + 8) <= 4096 - 64
 CONTROL_WORDS = 4
 
 
