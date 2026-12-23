@@ -13,8 +13,9 @@ node never share cores, and the plan is reused when the executor loop is entered
 other processes (e.g. a frontend).
 
 At loop entry the executor thread records whether it runs on cores of its own, for its own result host waits
-(``host_completion.set_current_thread_pinned``): yes where this module pins it; where it does not,
-:func:`executor_thread_has_own_cores` checks once whether a pin by the model's hooks before the loop gives it some.
+(``host_completion.set_current_thread_pinned``): yes where this module pins it and sysfs lists its CPUs' SMT siblings;
+where it does not pin it, :func:`executor_thread_has_own_cores` checks once whether a pin by the model's hooks before
+the loop gives it some.
 """
 
 import os
@@ -413,23 +414,28 @@ def _model_pin_opted_out() -> bool:
     return not os.environ.get(PIN_CORES_ENV, "").strip() and not worker_affinity_managed()
 
 
-def _smt_siblings(cpu: int) -> Set[int]:
-    """``cpu`` and its SMT siblings (just ``cpu`` when sysfs does not say)."""
-    try:
-        return parse_cpulist(
-            _read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
-        ) | {cpu}
-    except (OSError, ValueError):
-        return {cpu}
+def _smt_cores(cpus) -> Optional[Set[int]]:
+    """``cpus`` with all their SMT siblings, or None when sysfs does not list some CPU's: the topology is then
+    unknown, not one CPU per core."""
+    cores = set()
+    for cpu in cpus:
+        try:
+            siblings = parse_cpulist(
+                _read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            )
+        except (OSError, ValueError):
+            return None
+        cores |= siblings | {cpu}
+    return cores
 
 
 def executor_thread_has_own_cores() -> bool:
     """Whether the calling (executor) thread runs on cores of its own: no other thread of this process may run on
     its CPUs or on their SMT siblings, and at least one other thread is seen to keep off them. Whoever pinned it does
     not matter (this module, or the model's hooks before the loop). Each thread's mask is read once, so a thread
-    created later is not seen; one that has exited by then is skipped. If its own mask or the thread list cannot be
-    read, the answer is no. An unpinned thread usually shares a CPU with the first other thread read, so the check
-    stops there."""
+    created later is not seen; one that has exited by then is skipped. If its own mask, the thread list or its CPUs'
+    SMT siblings cannot be read, the answer is no. An unpinned thread usually shares a CPU with the first other
+    thread read, so the check stops there."""
     if not hasattr(os, "sched_getaffinity"):
         return False  # no CPU masks on this platform
     try:
@@ -451,7 +457,9 @@ def executor_thread_has_own_cores() -> bool:
         if mask & own:
             return False
         others.append(mask)
-    cores = set().union(*(_smt_siblings(cpu) for cpu in own))
+    cores = _smt_cores(own)
+    if cores is None:
+        return False  # without the topology, a sibling of its CPUs may be another thread's
     return bool(others) and not any(mask & cores for mask in others)
 
 
@@ -459,21 +467,26 @@ def arm_executor_thread(executor) -> None:
     """Called once on the executor thread at loop entry: pins it to ``pin_cores`` cores (the model's
     ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set). Then records, for
     this thread alone (host_completion.set_current_thread_pinned), whether it runs on cores of its own, so its result
-    waits spin only there: yes where this pin happens; where it does not (none is asked for, or it fails or pins
-    nothing), whether a pin by the model's hooks before the loop gives it some (:func:`executor_thread_has_own_cores`,
-    checked once)."""
+    waits spin only there: yes where this pin happens and sysfs lists its CPUs' SMT siblings; where it does not happen
+    (none is asked for, or it fails or pins nothing), whether a pin by the model's hooks before the loop gives it some
+    (:func:`executor_thread_has_own_cores`, checked once)."""
     _record_cores_of_its_own(_pin_at_loop_entry(executor))
 
 
 def _record_cores_of_its_own(pinned: bool) -> None:
-    """Record whether the calling executor thread runs on cores of its own: ``pinned`` where
-    :func:`arm_executor_thread` pinned it, else :func:`executor_thread_has_own_cores`. The check runs only where
-    result waits would sleep (TLLM_HOST_COMPLETION_EVENTS=auto); with 0 they spin anyway, and nothing is read."""
+    """Record whether the calling executor thread runs on cores of its own. Where :func:`arm_executor_thread` pinned
+    it, yes if sysfs lists its CPUs' SMT siblings: the pin keeps other threads off the siblings its plan read, so with
+    a list unread a sibling may be another thread's. Else :func:`executor_thread_has_own_cores`. The check runs only
+    where result waits would sleep (TLLM_HOST_COMPLETION_EVENTS=auto); with 0 they spin anyway, and nothing is read."""
     from ..host_completion import host_completion_policy, set_current_thread_pinned
 
-    set_current_thread_pinned(
-        host_completion_policy()["result"] and (pinned or executor_thread_has_own_cores())
-    )
+    if not host_completion_policy()["result"]:
+        own = False
+    elif pinned:
+        own = hasattr(os, "sched_getaffinity") and _smt_cores(os.sched_getaffinity(0)) is not None
+    else:
+        own = executor_thread_has_own_cores()
+    set_current_thread_pinned(own)
 
 
 def _pin_at_loop_entry(executor) -> bool:
