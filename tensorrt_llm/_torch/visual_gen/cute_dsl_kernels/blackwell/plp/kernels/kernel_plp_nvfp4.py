@@ -880,7 +880,6 @@ class BlackwellPlpAttentionForward:
                 qk_sf_inplace_1_barrier_ptr: cute.struct.MemRange[Int64, 2]
                 tmem_holding_buf: Int32
                 key_rank: cute.struct.MemRange[Int32, b * h_k]
-                key_priority: cute.struct.MemRange[Int32, b * h_k * self.priority_tiles]
                 sVec: cute.struct.MemRange[Int32, 2 * TILE * self.vec_cols]
                 sVScale: cute.struct.Align[cute.struct.MemRange[Float32, scale_count], 16]
                 # Per correction warp, its 32 output rows x 64 channels on the way to global memory.
@@ -1208,16 +1207,13 @@ class BlackwellPlpAttentionForward:
         tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
         cute.arch.inline_ptx("griddepcontrol.wait;")
         heads_k = self.problem_size[4]
-        # Per (batch, KV head): the largest key scale and the tiles to take first; the warps
-        # share the KV heads.
+        # Per (batch, KV head): the largest bound word of its key tiles; the warps share the KV
+        # heads.
         all_heads = self.problem_size[0] * heads_k
         head_bounds = storage.key_rank.get_tensor(cute.make_layout(all_heads))
-        key_priority = storage.key_priority.get_tensor(
-            cute.make_layout((self.priority_tiles, all_heads))
-        )
         for ranked in cutlass.range(warp_idx, all_heads, self.threads_per_cta // 32, unroll=1):
             if cutlass.const_expr(self.priority_tiles == 4):
-                self.select_priority_tiles(ksf_bounds, head_bounds, key_priority, ranked)
+                self.select_priority_tiles(ksf_bounds, head_bounds, ranked)
             else:
                 rank = Int32(0)
                 for tile in cutlass.range(cute.arch.lane_idx(), all_kv_tiles, 32):
@@ -1264,12 +1260,7 @@ class BlackwellPlpAttentionForward:
                 )
                 tQgQSF = tQgQSF_all[None, None, 0, sf_l_q]
                 packed_head = packed_kv.iterator + Int64(sf_l_k) * all_kv_tiles * PACKED_KV_SLOT
-                if cutlass.const_expr(self.priority_tiles == 4):
-                    prime = [key_priority[i, sf_l_k] for i in range(self.priority_tiles)]
-                else:
-                    best = Int32(0xFFFFFF) - (head_bounds[sf_l_k] & Int32(0xFFFFFF))
-                    prime = (select_ternary(best < seqlen_k // TILE, best, 0, Int32),)
-                first_slot = self.key_tile_slot(first_kv, prime)
+                first_slot = self.key_tile_slot(first_kv)
 
                 q0_coord = 2 * curr_block_coord[0]
                 q0_handle = load_q_producer.acquire_and_advance()
@@ -1299,7 +1290,7 @@ class BlackwellPlpAttentionForward:
                         cute.arch.inline_ptx(f"nanosleep.u32 {LOAD_POLL_NS};")
                         slot_free = load_kv_producer.try_acquire()
                     k_handle = load_kv_producer.acquire_and_advance(slot_free)
-                    src_slot = self.key_tile_slot(first_kv + kv_coord, prime)
+                    src_slot = self.key_tile_slot(first_kv + kv_coord)
                     self.load_packed_slot(
                         kv_base,
                         packed_head + Int64(src_slot) * PACKED_KV_SLOT,
@@ -1611,51 +1602,25 @@ class BlackwellPlpAttentionForward:
         return first, end - first
 
     @cute.jit
-    def select_priority_tiles(self, ksf_bounds, head_bounds, priority, head):
-        """Select four distinct complete tiles by the sum of their scale bytes."""
+    def select_priority_tiles(self, ksf_bounds, head_bounds, head):
+        """Store the largest bound word of the key tiles of one KV head in ``head_bounds``."""
         length = self.problem_size[2]
         tiles = (length + TILE - 1) // TILE
         rank = Int32(0)
         lane = cute.arch.lane_idx()
         groups = (tiles + 31) // 32
-        candidates = [Int32(0) for _ in range(groups)]
         for group in cutlass.range_constexpr(groups):
             index = lane + 32 * group
             local = Int32(0)
             if index < tiles:
                 local = ksf_bounds[head * tiles + index]
             rank = max(rank, local)
-            candidates[group] = select_ternary(
-                index < length // TILE, local & Int32(0xFFFFFF), 0, Int32
-            )
         rank = cute.arch.warp_redux_sync(rank, "max")
         if lane == 0:
             head_bounds[head] = rank
 
-        positions = []
-        for selected in cutlass.range_constexpr(self.priority_tiles):
-            best = Int32(0)
-            for group in cutlass.range_constexpr(groups):
-                best = max(best, candidates[group])
-            best = cute.arch.warp_redux_sync(best, "max")
-            position = Int32(255) - (best & Int32(255))
-            for prior in cutlass.range_constexpr(selected):
-                position = self.swap_key_tile(position, prior, positions[prior])
-            positions.append(position)
-            if lane == 0:
-                priority[selected, head] = position
-            for group in cutlass.range_constexpr(groups):
-                candidates[group] = select_ternary(
-                    candidates[group] == best, 0, candidates[group], Int32
-                )
-
     @cute.jit
-    def swap_key_tile(self, logical, first, second):
-        moved = select_ternary(logical == second, first, logical, Int32)
-        return select_ternary(logical == first, second, moved, Int32)
-
-    @cute.jit
-    def key_tile_slot(self, logical_tile, prime):
+    def key_tile_slot(self, logical_tile):
         # The key tiles are taken in slot order: the slots hold the keys of a KV head in groups
         # of decreasing weight factor, which the row references that only move up rely on.
         return logical_tile
