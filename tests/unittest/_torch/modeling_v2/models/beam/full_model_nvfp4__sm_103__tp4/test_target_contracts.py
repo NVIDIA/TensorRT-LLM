@@ -51,6 +51,19 @@ def test_guided_decoder_installation() -> None:
     assert worker.guided_decoder is decoder
 
 
+@pytest.mark.parametrize("max_num_tokens", [512, 8192])
+def test_grouped_expert_token_budget(monkeypatch, max_num_tokens):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import modeling
+
+    component = Mock()
+    monkeypatch.setattr(modeling, "_checkpoint_config", lambda _: ("checkpoint", {}))
+    monkeypatch.setattr(modeling, "BeamFullModelNvfp4Sm103Tp4", component)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    Target(ModelConfig(max_num_tokens=max_num_tokens))
+    assert component.call_args.kwargs["max_tokens"] == max_num_tokens
+
+
 def test_draft_position_capacity():
     from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
         _draft_position_capacity,

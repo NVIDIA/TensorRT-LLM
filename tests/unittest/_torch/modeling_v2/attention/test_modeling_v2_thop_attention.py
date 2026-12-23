@@ -8723,6 +8723,33 @@ def _capture_beam_steps(env: _PagedAttnEnv, rows_list) -> Dict[int, _CapturedBea
     return steps
 
 
+@pytest.mark.parametrize("kv_scale", [0.5, 2.0])
+def test_beam_fp8_competing_keys_preserve_qk_scale(kv_scale):
+    """Compare the first key's softmax weight with FP32 attention in prefill and decode."""
+    env = _beam_env(BEAM_WINDOW, kv_scale)
+    qkv = torch.zeros(3, BEAM_HQ + 2 * BEAM_HKV, BEAM_D, dtype=torch.bfloat16, device="cuda")
+    # The first key leads by 12 / sqrt(128). Only its value is one, so the output
+    # exposes its probability. All inputs are exactly representable at both scales.
+    qkv[:, :BEAM_HQ, :12] = 1
+    qkv[0, BEAM_HQ : BEAM_HQ + BEAM_HKV, :12] = 1
+    qkv[0, BEAM_HQ + BEAM_HKV :] = 1
+    packed = qkv.flatten(1)
+
+    context = _beam_prefill(env, 2, packed[:2])
+    _compare(context, env.reference(packed[:2], [2], [0], [0], MASK_CAUSAL))
+    decode = env.call_op(
+        packed[2:],
+        [1],
+        0,
+        [0],
+        MASK_CAUSAL,
+        ctx_lens_override=[2],
+        use_paged_context_fmha=True,
+        op_overrides=_beam_overrides(env, 1),
+    )
+    _compare(decode, env.reference(packed[2:], [1], [0], [2], MASK_CAUSAL))
+
+
 def _beam_peaked_qkv(env: _PagedAttnEnv, rows: int, hot=(), seed: int = 0) -> torch.Tensor:
     """Packed rows of a peaked read-out: Q = 6.0, K = 6.0 on the rows in ``hot`` and 0 elsewhere,
     V random of magnitude about s."""

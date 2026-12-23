@@ -299,7 +299,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             checkpoint_config,
             mapping,
             torch.device("cuda", torch.cuda.current_device()),
-            max_tokens=MAX_NUM_TOKENS,
+            max_tokens=min(model_config.max_num_tokens, MAX_NUM_TOKENS),
         )
         self.model.require_grouped_experts = model_config.use_cuda_graph
         self._prefill = PrefillTarget(self.model)
@@ -318,7 +318,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             self._build_dflash(model_config, checkpoint_config)
         logger.info(
             f"[modeling_v2] {type(self).__name__}: {NUM_LAYERS} layers, rank {mapping.rank} of "
-            f"{mapping.world_size}, max {MAX_NUM_TOKENS} tokens per call, speculative decoding "
+            f"{mapping.world_size}, max {self.model.max_tokens} tokens per call, speculative decoding "
             f"{'DFlash' if self.spec_worker is not None else 'off'}, KV cache "
             f"{'FP8' if self.kv_cache_quant_algo == QuantAlgo.FP8 else 'BF16'}"
         )
