@@ -25,6 +25,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import copy
 from dataclasses import fields, is_dataclass
+from typing import cast
 
 from google.protobuf.message import DecodeError
 
@@ -2481,6 +2482,8 @@ def finalize_step_responses(
                     lp_res = LogProbsResult(prompt=prompt_entries)
                 base_s = 0.0
                 if isinstance(res.request_perf_metrics, dict):
+                    # Only the full result carries mutable timing data.
+                    res = cast(ZmqStepResult, res)
                     timing_dict = res.request_perf_metrics
                     base_s = float(timing_dict.get("host_accept_ns", 0)) * 1e-9
                     want_perf = return_perf_metrics_default or (
@@ -2528,6 +2531,7 @@ def finalize_step_responses(
                         else:
                             res.request_perf_metrics = None
                 if isinstance(res.time_breakdown_metrics, dict):
+                    res = cast(ZmqStepResult, res)
                     res.time_breakdown_metrics = _build_native_time_breakdown(
                         res.time_breakdown_metrics, base_s=base_s
                     )

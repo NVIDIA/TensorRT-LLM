@@ -17,7 +17,7 @@ import asyncio
 import atexit
 import os
 import threading
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import nvtx_range_debug
@@ -31,8 +31,13 @@ from ..utils import AsyncQueue, _SyncQueue
 from .postproc_worker import PostprocWorker
 from .result import GenerationResult
 
+if TYPE_CHECKING:
+    from .executor import GenerationExecutor as _ExecutorBase
+else:
+    _ExecutorBase = object
 
-class RpcExecutorMixin:
+
+class RpcExecutorMixin(_ExecutorBase):
     """Mixin for executors that use RPC client for hot path communication.
 
     Provides:

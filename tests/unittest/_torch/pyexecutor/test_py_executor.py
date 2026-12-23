@@ -8126,7 +8126,8 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
+@pytest.mark.parametrize("stage", [False, True])
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.bindings import executor as native
 
@@ -8148,6 +8149,8 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     request.add_new_tokens([4])
     request.py_decoding_iter = 1
     executor.active_requests = [request]
+    executor._stage_responses_enabled = stage
+    executor._start_response_staging_iteration()
     batch = types.SimpleNamespace(all_requests=lambda: [request])
 
     executor._emit_first_token_responses(batch)
@@ -8161,6 +8164,9 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._emit_first_token_responses(batch)
     assert len(executor._response_channel.responses[42]) == 1
     executor._handle_responses(emit_first_iter=False)
+    if stage:
+        assert len(executor._response_channel.responses[42]) == 1
+        executor._flush_staged_responses()
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._response_channel.responses[42][-1].result.is_final
     executor._terminate_request.assert_called_once_with(request)

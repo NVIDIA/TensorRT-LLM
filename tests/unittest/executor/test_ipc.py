@@ -1312,12 +1312,15 @@ class TestIpcInvalidFrameHandling:
                     "warning",
                     lambda msg, *a, **k: warnings.append(str(msg)),
                 )
+                gate = Mock()
+                mp.setattr(server, "authenticated_parse_gate", gate)
                 raw_push.send(forged_frame)
                 raw_push.send(b"short")
                 raw_push.send_multipart([server._prepare_data({"malformed": 1}), b"part2"])
                 raw_push.send_multipart([b"junk", server._prepare_data({"smuggled": 1})])
                 raw_push.send(server._prepare_data({"step": 1}))
                 assert server.get() == {"step": 1}
+                gate.assert_called_once_with()
             assert any("Dropping unauthenticated" in msg for msg in warnings)
             assert any("Dropping malformed multipart" in msg for msg in warnings)
 
@@ -1647,7 +1650,10 @@ class TestIpcInvalidFrameHandling:
                     server._prepare_data({"part": 2}),
                 ]
             )
+            gate = Mock()
+            valid_client.authenticated_parse_gate = gate
             assert valid_client.get(timeout=2.0) == {"part": 1}
+            gate.assert_called_once_with()
             assert valid_client.get(timeout=2.0) == {"part": 2}
         finally:
             valid_client.socket.setsockopt(zmq.LINGER, 0)
@@ -1671,9 +1677,12 @@ class TestIpcInvalidFrameHandling:
             server.put({"from": "server"})
             from tensorrt_llm.executor.ipc import HmacVerificationError
 
+            gate = Mock()
+            client.authenticated_parse_gate = gate
             assert client.poll(2.0) is True
             with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
                 client.get(timeout=2.0)
+            gate.assert_not_called()
         finally:
             client.socket.setsockopt(zmq.LINGER, 0)
             server.socket.setsockopt(zmq.LINGER, 0)

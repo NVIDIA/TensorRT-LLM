@@ -428,6 +428,9 @@ class InforwardSnapshotHost:
     """
 
     _inforward_snapshots: InforwardSnapshots
+    mamba_layer_offsets: dict[int, int]
+    _request_id_to_state_index: dict[int, int]
+    local_num_mamba_layers: int
     # Whether the model's recurrent layers implement the split; a manager may
     # decide per instance.
     _supports_inforward_snapshot = True

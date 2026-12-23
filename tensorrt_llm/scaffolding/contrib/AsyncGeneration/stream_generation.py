@@ -1,13 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import asyncio
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from tensorrt_llm.scaffolding.task import GenerationTask, TaskStatus
 
 
 @dataclass
 class StreamGenerationTask(GenerationTask):
+    if TYPE_CHECKING:
+        cumulative_logprob: float | None = field(init=False)
+
     # input field
     # if the flag is set to True, the worker will cancel the generation work
     cancel_flag: Optional[bool] = field(default=False)

@@ -955,11 +955,12 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
         tile is the whole batch; plans whose schedule finalizes in a split-KV reduction keep
         BF16.
         """
-        raw = forward_args.sparse_backend_args
+        raw: CSA2BackendForwardArgs | None = forward_args.sparse_backend_args
         state = getattr(raw, "state", None)
         mxfp8 = None if state is None else state.output_mxfp8
         if (
-            mxfp8 is None
+            raw is None
+            or mxfp8 is None
             or forward_args.attention_input_type
             not in (AttentionInputType.context_only, AttentionInputType.generation_only)
             or raw.query_start != 0
