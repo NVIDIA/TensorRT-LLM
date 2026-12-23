@@ -1409,8 +1409,6 @@ def test_moe_replica_mapping(mode):
                    disable_mm_encoder=True,
                    gpus_per_node=4)
     assert TorchLlmArgs(**options).parallel_config.world_size == 8
-    with pytest.raises(ValueError, match="moe_replica_size"):
-        TorchLlmArgs(**dict(options, modeling_v2="auto"), moe_replica_size=3)
     args = TorchLlmArgs(**options, moe_replica_size=3)
     assert args.parallel_config.world_size == 24
     assert args.parallel_config.world_size_per_node == 4
@@ -1418,8 +1416,44 @@ def test_moe_replica_mapping(mode):
         mapping = args.parallel_config.to_mapping()
     assert mapping.moe_replica_rank == 2
     assert mapping.tp_group == list(range(16, 24))
-    with pytest.raises(ValueError, match="moe_replica_size"):
-        TorchLlmArgs(**options, moe_replica_size=3, enable_attention_dp=True)
+    from tensorrt_llm._torch.pyexecutor.config_utils import \
+        validate_moe_replica_layout
+    validate_moe_replica_layout(args)
+    for change in (dict(modeling_v2="auto"), dict(enable_attention_dp=True),
+                   dict(tensor_parallel_size=4),
+                   dict(moe_expert_parallel_size=2)):
+        unsupported = TorchLlmArgs(**{**options, **change}, moe_replica_size=3)
+        with pytest.raises(ValueError, match="moe_replica_size"):
+            validate_moe_replica_layout(unsupported)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("count", [0, -1, True, 1.5])
+def test_moe_replica_count_must_be_positive_integer(count):
+    with pytest.raises(ValidationError, match="moe_replica_size"):
+        TorchLlmArgs(model="/tmp/dummy_model",
+                     moe_replica_size=count,
+                     gpus_per_node=4)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("count", [2, 4, 6])
+def test_moe_replica_count_checked_before_launch(count):
+    options = dict(model="/tmp/dummy_model",
+                   tensor_parallel_size=8,
+                   moe_replica_size=count,
+                   moe_expert_parallel_size=1,
+                   gpus_per_node=4,
+                   modeling_v2="require",
+                   skip_tokenizer_init=True)
+    args = TorchLlmArgs(**options)
+    assert args.parallel_config.world_size == 8 * count
+    with patch("tensorrt_llm.llmapi.llm.check_visible_gpus",
+               side_effect=AssertionError) as check_gpus:
+        with pytest.raises(ValueError,
+                           match=f"moe_replica_size={count} is unsupported"):
+            TorchLLM(**options)
+        check_gpus.assert_not_called()
 
 
 @pytest.mark.cpu_only

@@ -36,6 +36,31 @@ class _NamedLayerType(Protocol):
 _LayerType = Union[str, _NamedLayerType]
 
 
+def validate_moe_replica_layout(llm_args: "TorchLlmArgs") -> None:
+    """Check the PyTorch backend's replica support before allocating workers."""
+    replicas = llm_args.moe_replica_size
+    if replicas == 1:
+        return
+    if replicas != 3:
+        raise ValueError(
+            f"moe_replica_size={replicas} is unsupported by the PyTorch backend. "
+            "Use 1 for a single group or 3 for DeepSeek-V4.1 Flash on SM103.")
+    if (llm_args.tensor_parallel_size != 8
+            or llm_args.pipeline_parallel_size != 1
+            or llm_args.context_parallel_size != 1
+            or llm_args.enable_attention_dp
+            or llm_args.orchestrator_type is not None
+            or llm_args.moe_expert_parallel_size != 1
+            or llm_args.moe_tensor_parallel_size not in (-1, 8)):
+        raise ValueError(
+            "moe_replica_size=3 requires MPI, TP8, MoE EP1, PP1, CP1 and attention TP"
+        )
+    if llm_args.modeling_v2 not in ("off", "require") or (
+            llm_args.modeling_v2 == "off" and not llm_args.disable_mm_encoder):
+        raise ValueError("moe_replica_size=3 requires modeling_v2='require' or "
+                         "modeling_v2='off' with disable_mm_encoder=True")
+
+
 def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:
     """Resolve an explicit worker role from argument overrides before the environment."""
     overrides = getattr(llm_args, "env_overrides", None)

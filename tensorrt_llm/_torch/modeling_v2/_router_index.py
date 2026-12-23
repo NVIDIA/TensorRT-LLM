@@ -588,13 +588,19 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     when an unserved advanced feature has ``warning_if_not_support=True``.
     """
     mode = ModelingV2Mode.of(llm_args)
-    if mode is ModelingV2Mode.OFF and getattr(llm_args, "moe_replica_size", 1) != 3:
+    replicas = getattr(llm_args, "moe_replica_size", 1)
+    if replicas != 1:
+        # A worker can load a model directly without going through the LLM constructor.
+        from ..pyexecutor.config_utils import validate_moe_replica_layout
+
+        validate_moe_replica_layout(llm_args)
+    elif mode is ModelingV2Mode.OFF:
         return None
 
     pretrained_config = config.pretrained_config
     architectures = getattr(pretrained_config, "architectures", None)
     arch = architectures[0] if architectures else None
-    if getattr(llm_args, "moe_replica_size", 1) == 3 and arch not in (
+    if replicas != 1 and arch not in (
         "DeepseekV41ForCausalLM",
         "DeepseekV41ForConditionalGeneration",
     ):
@@ -674,7 +680,7 @@ def modeling_v2_resolve_on_all_ranks(
     """
     if (
         ModelingV2Mode.of(llm_args) is ModelingV2Mode.OFF
-        and getattr(llm_args, "moe_replica_size", 1) != 3
+        and getattr(llm_args, "moe_replica_size", 1) == 1
     ):
         return None
 

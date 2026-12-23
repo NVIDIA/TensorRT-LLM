@@ -3873,11 +3873,8 @@
         },
         "moe_replica_size": {
           "default": 1,
-          "description": "Number of MoE replicas for DeepSeek-V4.1 Flash on SM103. Three replicas share one request across three MPI TP8 groups.",
-          "enum": [
-            1,
-            3
-          ],
+          "description": "Number of tensor-parallel groups that share MoE work for the same requests. Supported counts depend on the model and backend.",
+          "minimum": 1,
           "status": "prototype",
           "title": "Moe Replica Size",
           "type": "integer"
@@ -14109,11 +14106,8 @@
     },
     "moe_replica_size": {
       "default": 1,
-      "description": "Number of MoE replicas for DeepSeek-V4.1 Flash on SM103. Three replicas share one request across three MPI TP8 groups.",
-      "enum": [
-        1,
-        3
-      ],
+      "description": "Number of tensor-parallel groups that share MoE work for the same requests. Supported counts depend on the model and backend.",
+      "minimum": 1,
       "status": "prototype",
       "title": "Moe Replica Size",
       "type": "integer"

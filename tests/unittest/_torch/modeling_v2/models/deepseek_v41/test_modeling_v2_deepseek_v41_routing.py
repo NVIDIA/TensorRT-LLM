@@ -548,6 +548,22 @@ def test_routing(case, monkeypatch):
             assert got is not None and _qualified(got) == want, mode
 
 
+@pytest.mark.parametrize("mode", ["off", "auto", "require"])
+def test_unsupported_replica_count_cannot_fall_back(mode):
+    args = TorchLlmArgs(
+        model=_DUMMY_MODEL,
+        modeling_v2=mode,
+        moe_replica_size=2,
+        tensor_parallel_size=8,
+        moe_expert_parallel_size=1,
+        disable_mm_encoder=True,
+        gpus_per_node=4,
+    )
+    config = ModelConfig(pretrained_config=_config(), mapping=args.parallel_config.to_mapping())
+    with pytest.raises(ValueError, match="moe_replica_size=2 is unsupported"):
+        modeling_v2_resolve(config, args)
+
+
 def test_cep2_is_opt_in(monkeypatch):
     """A deployment that leaves ``modeling_v2`` at its default keeps the built-in model at the cep2 layout."""
     case = _case("cep2-unset", "cep2").values[0]
