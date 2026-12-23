@@ -2117,6 +2117,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         self._share_spec = ""
         # The owner of a node-shared table serves it while this module lives.
         self._share: Optional[NodeShare] = None
+        # Keep the group decision available while the per-rank share serves local rows.
+        self._export_fallback: NodeShare | None = None
         # Keep the original share geometry in case this peer must take over publication.
         self._share_source: tuple[Dict, FabricShard | None] | None = None
         if os.environ.get("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", "0") == "1":
@@ -2309,6 +2311,7 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         device = torch.cuda.current_device()
         # The driver API maps memory in the context current on this thread.
         CUASSERT(cudart.cudaSetDevice(device))
+        allocating_export = False
         try:
             own = host_numa_node(device)
             if export is not None and own is None:
@@ -2320,16 +2323,22 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             received = _join_off_home(share) if home != own else share.join(0.0)
             if received is None:
                 if export is not None and own is not None:
+                    allocating_export = True
                     host = host_numa_mem(nbytes, device, own, fabric=True)
                 else:
                     host = _shareable_host_mem(nbytes, device)
                 registered = isinstance(host, HostRegisteredMem)
                 place = "in registered memory" if registered else f"on NUMA node {host.numa_node}"
                 # A memfd has no VMM granularity; importers map it instead.
+                fd = host.export_fd()
+                allocating_export = False
                 share.publish(
-                    [host.export_fd()],
+                    [fd],
                     {"size": host.size, "granularity": None if registered else host.granularity},
                 )
+            elif export is not None and received == ([], {"fallback": True}):
+                share.close()
+                return False
             else:
                 host = _import_host_mem(*received, nbytes, device)
             table = self._split_table(_host_bytes(host, nbytes), rows)
@@ -2344,7 +2353,13 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             ValueError,
             HostNumaOutOfMemoryError,
         ) as error:
-            share.close()
+            if allocating_export:
+                # Tell late joiners to load locally. An unexpected owner exit still permits election.
+                share.publish([], {"fallback": True})
+                share.mark_ready()
+                self._export_fallback = share
+            else:
+                share.close()
             if export is not None:
                 logger.warning(
                     f"Engram {self._share_spec}: fabric allocation failed ({error}), loading locally"
@@ -2441,6 +2456,9 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
 
     def _release_shared(self) -> None:
         """Drop this process's mapping of a node-shared table; the table is meta until reloaded."""
+        if self._export_fallback is not None:
+            self._export_fallback.close()
+            self._export_fallback = None
         self._fabric_views = None
         self._fabric_source = None
         self._share_source = None

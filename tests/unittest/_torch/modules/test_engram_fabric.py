@@ -36,7 +36,12 @@ from tensorrt_llm.llmapi.llm_args import EngramFabricConfig, EngramRuntimeConfig
 
 
 @pytest.mark.cpu_only
-def test_handle_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("without_path", [False, True])
+def test_handle_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_path: bool
+) -> None:
+    if without_path:
+        monkeypatch.delattr(os, "O_PATH", raising=False)
     shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
     host = Mock(size=4096, granularity=4096)
     host.export_fabric.return_value = bytes(range(64))
@@ -67,6 +72,27 @@ def test_handle_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     gc.collect()
     assert next(shard.candidates(4095, 1, 0))[0] == bytes(64)
     del replacement
+    gc.collect()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.cpu_only
+def test_fork_preserves_publisher(tmp_path: Path) -> None:
+    shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
+    host = Mock(size=4096, granularity=4096)
+    host.export_fabric.return_value = bytes(64)
+    shard.publish(host, 0)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            del host
+            gc.collect()
+        except BaseException:
+            os._exit(1)
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+    assert next(shard.candidates(4095, 1, 0))[0] == bytes(64)
+    del host
     gc.collect()
     assert not list(tmp_path.iterdir())
 
@@ -128,6 +154,7 @@ def test_refuse_unsafe_handles(tmp_path: Path) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Search-only ancestors require O_PATH")
 def test_search_only_parent(tmp_path: Path) -> None:
     parent = tmp_path / "parent"
     folder = parent / "private"
@@ -270,6 +297,43 @@ def test_restarted_publisher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert next(records)[0] == bytes(64)
     assert list(records) == [(bytes(range(64)), 4096, 4096)]
     clock.sleep.assert_called_once_with(0.1)
+
+
+@pytest.mark.cpu_only
+def test_export_group_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module, "prefer_pinned", lambda: True)
+    monkeypatch.delenv("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", raising=False)
+    monkeypatch.setattr(module, "node_gpu_numa_nodes", lambda: [0, 0, 1, 1])
+    monkeypatch.setattr(module, "_OFF_HOME_CLAIM_WAIT_S", 0)
+    monkeypatch.setattr(module, "_off_home_waited_s", 0.0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(module.cudart, "cudaSetDevice", lambda device: None)
+    monkeypatch.setattr(module, "CUASSERT", lambda result: None)
+    config = EngramFabricConfig.model_validate(dict(directory=str(tmp_path), role="gen_export"))
+    attempts = []
+
+    def allocate(size: int, device: int, node: int, *, fabric: bool) -> None:
+        attempts.append(node)
+        assert node == 0 and fabric
+        raise _host_memory.HostNumaOutOfMemoryError("group too large")
+
+    monkeypatch.setattr(module, "host_numa_mem", allocate)
+    with ExitStack() as cleanup:
+        for rank in range(4):
+            monkeypatch.setattr(module, "host_numa_node", lambda device: rank // 2)
+            table = module.ShardedFp8MultiHeadEmbedding(
+                [131] * 8,
+                128,
+                tp_size=8,
+                tp_rank=rank,
+                share_key=f"{tmp_path}/model:1:2:3:4:layer1",
+                fabric_config=config,
+            )
+            cleanup.callback(table._release_shared)
+            with patch.object(table, "_load_local") as local:
+                table.load_weights([{}])
+                local.assert_called_once_with({})
+        assert attempts == [0]
 
 
 @pytest.mark.cpu_only
@@ -416,12 +480,14 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                     raise _host_memory.HostNumaOutOfMemoryError("group too large")
                 return allocate(size, device, node, shareable=shareable)
 
-            fallback = table("gen_export")
+            failed_group = tmp_path / "failed"
+            failed_group.mkdir(mode=0o700)
+            fallback = table("gen_export", directory=failed_group)
             with monkeypatch.context() as patch:
                 patch.setattr(module, "host_numa_mem", reject_group)
                 fallback.load_weights([weights])
                 fallback.post_load_weights()
-            assert not list(tmp_path.glob("*.fabric"))
+            assert not list(failed_group.glob("*.fabric"))
             for name in ("weight", "scale"):
                 assert torch.equal(
                     getattr(fallback, name).view(torch.uint8), weights[name][:131].view(torch.uint8)

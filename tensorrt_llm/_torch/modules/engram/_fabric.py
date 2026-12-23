@@ -42,11 +42,12 @@ def _open_directory(directory: str) -> Iterator[int]:
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("Engram requires an absolute directory without '..'")
     flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    ancestor_mode = getattr(os, "O_PATH", os.O_RDONLY)
     with contextlib.ExitStack() as stack:
-        fd = os.open("/", flags | os.O_PATH)
+        fd = os.open("/", flags | ancestor_mode)
         stack.callback(os.close, fd)
         for i, part in enumerate(path.parts[1:], 1):
-            mode = os.O_RDONLY if i == len(path.parts) - 1 else os.O_PATH
+            mode = os.O_RDONLY if i == len(path.parts) - 1 else ancestor_mode
             fd = os.open(part, flags | mode, dir_fd=fd)
             stack.callback(os.close, fd)
         info = os.fstat(fd)
@@ -65,7 +66,10 @@ def _check_file(info: os.stat_result) -> None:
         raise PermissionError("Unsafe Engram handle file")
 
 
-def _remove(directory: str, name: str) -> None:
+def _remove(directory: str, name: str, publisher_pid: int) -> None:
+    # A forked child inherits the finalizer, but the parent still serves this table.
+    if os.getpid() != publisher_pid:
+        return
     # Publishers never reuse names, even on the same node after a restart.
     with contextlib.suppress(OSError), _open_directory(directory) as fd:
         os.unlink(name, dir_fd=fd)
@@ -140,7 +144,7 @@ class FabricShard:
             finally:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(tmp, dir_fd=fd)
-        weakref.finalize(host, _remove, self.directory, name)
+        weakref.finalize(host, _remove, self.directory, name, os.getpid())
 
     @staticmethod
     def _read(fd: int, name: str, key: bytes, nbytes: int) -> tuple[bytes, int, int]:
