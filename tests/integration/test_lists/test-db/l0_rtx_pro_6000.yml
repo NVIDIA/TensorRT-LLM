@@ -34,6 +34,9 @@ l0_rtx_pro_6000:
   # DeepSeek-V4.1 on SM120: CSA2 FlashInfer helper, MXFP8 projections and model loading.
   - unittest/_torch/attention/sparse/csa2
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
+  - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_deco_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_unpadded_ignore_steps_cuda
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_padded_ignore_steps_cuda
   - unittest/_torch/visual_gen/test_attention_cudnn.py
   # FLUX 3 NVFP4 CuTe DSL kernels (SM120) and the blocks that dispatch to them.
   - unittest/_torch/visual_gen/test_flux3_sm120_nvfp4_kernel.py

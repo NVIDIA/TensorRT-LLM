@@ -94,6 +94,7 @@ class _watch_launches:
         (_qsa_kernels, "_qsa_paged_index_scores_kernel", "row_wise"),
         (_qsa_kernels, "_qsa_paged_index_scores_qtile_kernel", "query_tile"),
         (_entry, "_qsa_index_scores_group_kernel", "request_group"),
+        (_entry, "_qsa_index_scores_group_prefetch_kernel", "request_group_prefetch"),
         (_entry, "_qsa_index_scores_visible_split_kernel", "visible_split"),
         (_entry, "_qsa_index_scores_group_prefetch_kernel", "request_group_prefetch"),
     )
@@ -444,10 +445,44 @@ _QWEN4_CELLS = (
     ),
 )
 
+#: Prefetching request-group cells run by `qwen4_35b_a3b_fp8__sm_103__default` at 4 and 8 rows.
+_QWEN4_FP8_PREFETCH_CELLS = (
+    Cell(
+        why="Qwen4 FP8 tp4 MTP3 verify, prefetch: 1 request x 4 rows to 131071",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=_entry._decode_positions(1, 131071, rows_per_request=4),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=8,
+            pages=8200,
+            use_pdl=True,
+            prefetch=True,
+            branch="request_group_prefetch",
+        ),
+    ),
+    Cell(
+        why="Qwen4 FP8 tp4 MTP3 verify, prefetch: 2 requests x 4 rows to 262143",
+        spec=_qwen4_spec(
+            layout="decode",
+            gen_positions=_entry._decode_positions(
+                2, _entry._AGENTX_LAST_POSITION, rows_per_request=4
+            ),
+            rows_per_request=4,
+            call_rows_per_request=4,
+            slots=8,
+            pages=8200,
+            use_pdl=True,
+            prefetch=True,
+            branch="request_group_prefetch",
+        ),
+    ),
+)
+
 #: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
 #: directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
-    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": (*_QWEN4_CELLS, *_QWEN4_FP8_PREFETCH_CELLS),
     "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
 }
 

@@ -2347,6 +2347,8 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
         {"replicate_embedding", "mnnvl_allreduce_fp8_payload"})
     # The GDN layers' Mamba metadata, whichever cache manager serves the model.
     mamba_metadata_cls = GDNMambaMetadata
+    # The context path resets the GDN state for a fresh request.
+    resets_recurrent_state_in_context = True
     # The fast paths' TP key exchange: temperature rows take the four-draws Gumbel kernel; argmax splits rows.
     spec_decode_fast_gumbel = True
     spec_decode_argmax_row_split = True
