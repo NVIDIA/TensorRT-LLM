@@ -62,8 +62,9 @@ class KvHostHelper:
         self._name = name
         self._forward_start_fraction = forward_start_fraction
         self._cond = threading.Condition()
-        # Held while one item runs; begin_forward and drain take it to wait for that item.
-        self._item_lock = threading.Lock()
+        # Claim and retire work under the queue condition. A caller draining
+        # releases must not wait for an unrelated, potentially slow remote read.
+        self._running: int | None = None
         self._queues: tuple[deque, deque] = (deque(), deque())
         self._in_forward = False
         self._in_wait = False
@@ -117,19 +118,17 @@ class KvHostHelper:
     def num_pending(self, kind: int) -> int:
         return len(self._queues[kind])
 
-    def begin_forward(self, may_capture: bool) -> None:
-        """The executor enters a forward call. With ``may_capture``, wait for a running item and
-        start none until :meth:`end_forward`; otherwise open the ``forward`` window."""
+    def begin_forward(self, may_capture: bool, *, generation: bool = False) -> None:
+        """Ordinary decode closes the window. Only capture needs a quiescent helper."""
         with self._cond:
             self._in_wait = False
-            self._in_forward = not may_capture
-            self._forward_started = time.monotonic()
-            self._cond.notify()
-        if may_capture:
-            if not self._item_lock.acquire(blocking=False):
+            self._in_forward = not (may_capture or generation)
+            if self._in_forward:
+                self._forward_started = time.monotonic()
+                self._cond.notify()
+            elif may_capture and self._running is not None:
                 self.num_forward_waits += 1
-                self._item_lock.acquire()
-            self._item_lock.release()
+                self._cond.wait_for(lambda: self._running is None)
         self.raise_pending_error()
 
     def end_forward(self) -> None:
@@ -157,12 +156,12 @@ class KvHostHelper:
             return self._allowed(kind)
 
     def drain(self, kind: int, run_inline: Callable[[], None]) -> None:
-        """Wait for a running item, drop the queued items of ``kind`` and call ``run_inline``
-        on this thread; the caller's ``run_inline`` does what those items would have done."""
-        with self._item_lock:
-            with self._cond:
-                self._queues[kind].clear()
-            run_inline()
+        """Finish work of one kind. Only the executor can enqueue more work."""
+        with self._cond:
+            self._queues[kind].clear()
+            if self._running == kind:
+                self._cond.wait_for(lambda: self._running != kind)
+        run_inline()
         self.raise_pending_error()
 
     def raise_pending_error(self) -> None:
@@ -205,20 +204,26 @@ class KvHostHelper:
     def run_one(self) -> bool:
         """Run one allowed item on the calling thread; False when there was none. The helper's
         loop step, also called by tests to drive the helper without a thread."""
-        with self._item_lock:
-            with self._cond:
-                picked = self._next()
+        with self._cond:
+            if self._running is not None:
+                return False
+            picked = self._next()
             if picked is None:
                 return False
             kind, item = picked
-            try:
-                item()
-            except BaseException as error:  # noqa: BLE001 - handed to the executor thread
-                logger.warning(f"{self._name}: a {_KIND_NAMES[kind]} item failed: {error!r}")
-                with self._cond:
-                    if self._error is None:
-                        self._error = error
-            self.num_run[kind] += 1
+            self._running = kind
+        try:
+            item()
+        except BaseException as error:  # noqa: BLE001 - handed to the executor thread
+            with self._cond:
+                if self._error is None:
+                    self._error = error
+            logger.warning(f"{self._name}: a {_KIND_NAMES[kind]} item failed: {error!r}")
+        finally:
+            with self._cond:
+                self.num_run[kind] += 1
+                self._running = None
+                self._cond.notify_all()
         return True
 
     def _run(self, started: Optional[threading.Event] = None) -> None:

@@ -1508,16 +1508,18 @@ class KVCacheV2Scheduler(RequestScheduler):
     # ---- Main scheduling loop ----
 
     def _retry_blocked_decode(self, req, inflight_request_ids) -> bool:
-        if (
-            not req.is_generation_in_progress_state
-            or req.is_generation_to_complete_state
-            or req.request_id in inflight_request_ids
-            or self._has_pending_connector_load(req)
+        # Only the blocked cohort has a retry deadline. Avoid crossing into
+        # the bindings for every other request in the sort key.
+        pool = self._kv_retries.get(getattr(req, "py_scheduler_lifetime", None))
+        if pool is None or (
+            pool is not self.kv_cache_manager and pool is not self.draft_kv_cache_manager
         ):
             return False
-        pool = self._kv_retries.get(request_lifetime(req))
-        return pool is self.kv_cache_manager or (
-            pool is not None and pool is self.draft_kv_cache_manager
+        return (
+            req.is_generation_in_progress_state
+            and not req.is_generation_to_complete_state
+            and req.request_id not in inflight_request_ids
+            and not self._has_pending_connector_load(req)
         )
 
     def _schedule_loop(
@@ -4438,6 +4440,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._short_manager is self.kv_cache_manager
             and self.kv_cache_manager.flush_deferred_closes()
         ):
+            self._reclaimed_pages = True
             # Finished requests whose close is deferred
             # (kv_cache_config.defer_generation_only_release) still hold pages.
             # Closing them now is never earlier than the immediate close they

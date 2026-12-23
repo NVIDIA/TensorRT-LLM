@@ -76,7 +76,7 @@ def test_a_context_only_forward_opens_the_window_and_prefetches_ahead() -> None:
 
     assert ex._forward_step(batch) == {"logits": None}
 
-    ex._kv_host_helper.begin_forward.assert_called_once_with(False)
+    ex._kv_host_helper.begin_forward.assert_called_once_with(False, generation=False)
     ex._kv_host_helper.end_forward.assert_called_once_with()
     (candidates,), _ = ex.kv_cache_manager.offer_context_prefetch.call_args
     assert [req.py_request_id for req in candidates] == [2, 5]
@@ -98,7 +98,7 @@ def test_the_scheduler_s_picks_replace_the_arrival_order() -> None:
 
 
 @pytest.mark.parametrize("reason", ["generation", "warmup", "torch_compile"])
-def test_a_forward_that_may_capture_keeps_the_window_shut(reason) -> None:
+def test_only_context_forwards_outside_capture_open_the_window(reason) -> None:
     ex = _executor([_request(2)])
     batch = _batch(context=[_request(1)])
     if reason == "generation":
@@ -110,7 +110,9 @@ def test_a_forward_that_may_capture_keeps_the_window_shut(reason) -> None:
 
     ex._forward_step(batch)
 
-    ex._kv_host_helper.begin_forward.assert_called_once_with(True)
+    ex._kv_host_helper.begin_forward.assert_called_once_with(
+        reason != "generation", generation=reason == "generation"
+    )
     ex.kv_cache_manager.offer_context_prefetch.assert_not_called()
     ex._kv_host_helper.end_forward.assert_called_once_with()
 

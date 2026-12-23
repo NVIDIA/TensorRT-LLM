@@ -15197,14 +15197,13 @@ class PyExecutor:
             return self._forward_step_impl(scheduled_requests,
                                            new_tensors_device,
                                            microbatch_id=microbatch_id)
-        # A CUDA graph is captured only for a batch with generation requests, in
-        # warmup, or by torch.compile: the helper starts nothing in such a
-        # forward and has finished its running item when it begins.
-        may_capture = (bool(scheduled_requests.generation_requests)
-                       or self.is_warmup or self._uses_torch_compile)
+        # Decode replays existing graphs. It does not enable graph capture,
+        # so an outstanding prefetch can finish alongside it.
+        generation = bool(scheduled_requests.generation_requests)
+        may_capture = self.is_warmup or self._uses_torch_compile
         try:
-            helper.begin_forward(may_capture)
-            if not may_capture:
+            helper.begin_forward(may_capture, generation=generation)
+            if not (may_capture or generation):
                 self.kv_cache_manager.offer_context_prefetch(
                     self._context_prefetch_candidates(scheduled_requests))
             return self._forward_step_impl(scheduled_requests,

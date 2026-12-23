@@ -8714,9 +8714,9 @@ class KVCacheManagerV2(BaseResourceManager):
         if not KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
             return False
         deferred_closes = getattr(self, "_deferred_closes", None)
-        if isinstance(deferred_closes, deque) and deferred_closes:
-            self.flush_deferred_closes()
-            if op():
+        # A worker can have popped the last close without returning its pages.
+        if isinstance(deferred_closes, deque) and (deferred_closes or self._helper_releases):
+            if self.flush_deferred_closes() and op():
                 return True
         attempted: set[int] = set()
         while KVCacheManagerV2._reclaim_one_disagg_prealloc(

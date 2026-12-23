@@ -18,7 +18,7 @@ context prefetches), on mock KvCaches. No GPU required."""
 import threading
 from collections import deque
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -39,39 +39,16 @@ def _helper() -> KvHostHelper:
 _TIMEOUT_S = 30
 
 
-class _ObservedLock:
-    """The helper's item lock, signalling when a thread other than the helper's starts a blocking
-    acquire: a test releases the running item only once the executor-side call waits for it."""
+def _release_when_waiting(helper: KvHostHelper, release: threading.Event):
+    """Let the item finish only once the executor starts waiting under the condition."""
+    wait_for = helper._cond.wait_for
 
-    def __init__(self, helper_thread_name: str) -> None:
-        self._lock = threading.Lock()
-        self._helper = helper_thread_name
-        self.waiting = threading.Event()
-
-    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
-        if blocking and threading.current_thread().name != self._helper:
-            self.waiting.set()
-        return self._lock.acquire(blocking, timeout)
-
-    def release(self) -> None:
-        self._lock.release()
-
-    def __enter__(self):
-        self.acquire()
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.release()
-
-
-def _release_when_waiting(lock: _ObservedLock, release: threading.Event) -> threading.Thread:
-    def run():
-        lock.waiting.wait(_TIMEOUT_S)
+    def unblock(predicate):
+        assert not predicate()
         release.set()
+        return wait_for(predicate, timeout=_TIMEOUT_S)
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    return thread
+    return patch.object(helper._cond, "wait_for", side_effect=unblock)
 
 
 class _Clock:
@@ -159,7 +136,6 @@ def test_prefetches_start_only_early_in_a_forward(monkeypatch) -> None:
 
 def test_a_forward_that_may_capture_waits_for_the_running_item() -> None:
     helper = KvHostHelper(None, name="kv-host-helper-test")
-    helper._item_lock = lock = _ObservedLock("kv-host-helper-test")
     started, release = threading.Event(), threading.Event()
     done = []
 
@@ -173,9 +149,8 @@ def test_a_forward_that_may_capture_waits_for_the_running_item() -> None:
         helper.begin_wait()
         assert started.wait(_TIMEOUT_S)
         helper.end_wait()
-        _release_when_waiting(lock, release)
-
-        helper.begin_forward(may_capture=True)
+        with _release_when_waiting(helper, release):
+            helper.begin_forward(may_capture=True)
 
         assert done == [True]
         assert helper.num_forward_waits == 1
@@ -292,7 +267,6 @@ def test_a_flush_reports_the_close_the_helper_was_running() -> None:
     manager, caches = _manager([7])
     manager.enable_deferred_close(True)
     helper = manager.enable_host_helper(None, releases=True)
-    helper._item_lock = lock = _ObservedLock(helper._name)
     started, release = threading.Event(), threading.Event()
 
     def close():
@@ -305,10 +279,13 @@ def test_a_flush_reports_the_close_the_helper_was_running() -> None:
         helper.begin_wait()
         assert started.wait(_TIMEOUT_S)
         helper.end_wait()
-        _release_when_waiting(lock, release)
-
-        # The close finished while the flush waited, so its pages are new to the caller.
-        assert manager.flush_deferred_closes() is True
+        # A popped close still has pages to give back. Retry the allocation
+        # before stripping another request's preallocated credit.
+        assert not manager._deferred_closes
+        manager._disagg_prealloc_credit = {9: 3}
+        with _release_when_waiting(helper, release):
+            assert manager._retry_after_reclaiming_disagg_prealloc(lambda: True)
+        assert manager._disagg_prealloc_credit == {9: 3}
         assert manager.flush_deferred_closes() is False
     finally:
         manager.stop_host_helper()
@@ -900,30 +877,22 @@ def test_drain_waits_for_running_prefetch_without_release_thread(hot_reload: boo
         assert started.wait(timeout=5.0)
         helper.end_forward()
 
-        drain_done = threading.Event()
-        drain_error: list[BaseException] = []
+        # Neither a replay-only decode nor a release flush requires the remote data.
+        helper.begin_forward(may_capture=False, generation=True)
+        helper.end_forward()
+        manager._helper_releases = True
+        assert not manager.flush_deferred_closes()
+        manager._helper_releases = False
+        assert not finished.is_set()
 
-        def run_drain() -> None:
-            try:
-                if hot_reload:
-                    manager.forward_hot_reload_keep_cache_support = lambda: None
-                    manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
-                    manager.begin_forward_hot_reload_keep_cache()
-                else:
-                    manager.drain_host_helper_work()
-            except BaseException as err:  # noqa: BLE001
-                drain_error.append(err)
-            finally:
-                drain_done.set()
-
-        t = threading.Thread(target=run_drain)
-        t.start()
-        assert not drain_done.wait(timeout=0.05)
-        release.set()
-        worker.join(timeout=5.0)
-        t.join(timeout=5.0)
-        assert drain_done.is_set()
-        assert not drain_error
+        with _release_when_waiting(helper, release) as wait:
+            if hot_reload:
+                manager.forward_hot_reload_keep_cache_support = lambda: None
+                manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
+                manager.begin_forward_hot_reload_keep_cache()
+            else:
+                manager.drain_host_helper_work()
+        wait.assert_called_once()
         assert finished.is_set()
         assert manager._prefetches == {}
         assert manager._prefetch_blocks == 0
