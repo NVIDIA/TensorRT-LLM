@@ -857,6 +857,11 @@ def default_refused(
         or mapping.enable_attention_dp
     ):
         refused.append("MoE replicas require three attention TP8 groups with MoE EP1")
+    if replicas > 1:
+        # DSpark synchronizes token decisions across replicas. Five drafts give each group two rows.
+        spec = getattr(model_config, "spec_config", None)
+        if spec is None or not spec.spec_dec_mode.is_dspark() or spec.max_draft_len != 5:
+            refused.append("MoE replicas require DSpark with five draft tokens")
     layout = (
         mapping.world_size // replicas,
         bool(mapping.enable_attention_dp),
