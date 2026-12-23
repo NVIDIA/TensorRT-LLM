@@ -3323,6 +3323,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                     response = client.call(ControlMethod.GET_ITERATION_STATS,
                                            request,
                                            timeout=call_timeout)
+                except RequestError:
+                    if use_pagination:
+                        self._inflight_stats_page = None
+                    raise
                 except Exception:
                     if use_pagination and first_token is not None:
                         self._inflight_stats_page = (first_token, first_count)

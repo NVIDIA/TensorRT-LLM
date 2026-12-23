@@ -3994,15 +3994,32 @@ def test_disagg_prompt_embeds_context_handoff_and_generation_roundtrip() -> None
     assert gen_res_wire_only.disaggregated_params.prompt_embeds is not None
     assert gen_res_wire_only.disaggregated_params.prompt_embeds.digest == identity.digest
 
-    # GenerationResult with conflicting local request prompt_embeds rejects mismatch.
+    # GenerationResult with matching local request prompt_embeds succeeds via result().
+    gen_res_match = GenerationResult(
+        GenerationRequest(token_ids, SamplingParams(max_tokens=1), prompt_embeds=identity).set_id(
+            1201
+        ),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+    )
+    gen_res_match.queue.put(dec_ctx)
+    matched = gen_res_match.result(timeout=1.0)
+    assert matched.disaggregated_params is not None
+    assert matched.disaggregated_params.prompt_embeds is not None
+    assert matched.disaggregated_params.prompt_embeds.digest == identity.digest
+
+    # GenerationResult with conflicting local request prompt_embeds records a sticky terminal error
+    # so repeated result() calls also fail after is_final sets _done=True.
     gen_res_conflict = GenerationResult(
         GenerationRequest(
             token_ids, SamplingParams(max_tokens=1), prompt_embeds=other_identity
         ).set_id(1201),
         disaggregated_params=DisaggregatedParams(request_type="context_only"),
     )
+    gen_res_conflict.queue.put(dec_ctx)
     with pytest.raises(ValueError, match="does not match"):
-        gen_res_conflict._handle_response(dec_ctx)
+        gen_res_conflict.result(timeout=1.0)
+    with pytest.raises(ValueError, match="does not match"):
+        gen_res_conflict.result(timeout=1.0)
 
     # 3. Context-first generation_only with both req.prompt_embeds and dp.prompt_embeds sends
     #    identity ONCE in KvHandoff.prompt_embeds (omitting Request.prompt_embeds).
@@ -4234,23 +4251,22 @@ def test_disagg_prompt_embeds_context_handoff_and_generation_roundtrip() -> None
         token_ids, SamplingParams(max_tokens=4), disaggregated_params=dp_sub
     ).set_id(1209)
     fb_proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
-    fb_proxy.request_queue = _FallbackQueue(key)
+    fb_queue = _FallbackQueue(key)
+    fb_proxy.request_queue = fb_queue  # type: ignore[assignment]
     fb_proxy._request_sender = None
     fb_proxy._frontend_id = 0
     fb_proxy._wire_session_key = key
     fb_proxy.peer_protocol_minor = 4
-    fb_proxy._request_shm_token = None
-    fb_proxy._is_supervised = False
     fb_proxy._frontend_postproc_pool = None
     fb_proxy._serve_engine_wire_mode = "strict"
     with pytest.raises(StrictProtoWireError, match="v1.5"):
         fb_proxy._send_request(req_fallback)
-    assert fb_proxy.request_queue.put_items == []
+    assert fb_queue.put_items == []
 
     fb_proxy._serve_engine_wire_mode = "auto"
     assert fb_proxy._send_request(req_fallback) is True
-    assert len(fb_proxy.request_queue.put_items) == 1
-    sent_legacy = fb_proxy.request_queue.put_items[0]
+    assert len(fb_queue.put_items) == 1
+    sent_legacy = fb_queue.put_items[0]
     assert sent_legacy.prompt_embeds is not None
     assert sent_legacy.prompt_embeds.digest == identity.digest
     assert sent_legacy.disaggregated_params.prompt_embeds is not None
@@ -4274,11 +4290,11 @@ def test_disagg_prompt_embeds_context_handoff_and_generation_roundtrip() -> None
     fb_proxy._serve_engine_wire_mode = "strict"
     with pytest.raises(StrictProtoWireError, match="v1.5"):
         fb_proxy._send_request(req_dp_only_fb)
-    assert len(fb_proxy.request_queue.put_items) == 1
+    assert len(fb_queue.put_items) == 1
     fb_proxy._serve_engine_wire_mode = "auto"
     assert fb_proxy._send_request(req_dp_only_fb) is True
-    assert len(fb_proxy.request_queue.put_items) == 2
-    sent_dp_legacy = fb_proxy.request_queue.put_items[1]
+    assert len(fb_queue.put_items) == 2
+    sent_dp_legacy = fb_queue.put_items[1]
     assert sent_dp_legacy.prompt_embeds is not None
     assert sent_dp_legacy.prompt_embeds.digest == identity.digest
     assert req_dp_only_fb.prompt_embeds is None
@@ -4308,6 +4324,10 @@ def test_disagg_prompt_embeds_context_handoff_and_generation_roundtrip() -> None
     assert decoded_attached["prompt_embeds"] is not None
     assert decoded_attached["prompt_embeds"].digest == identity.digest
     assert decoded_attached["opaque_state"] == b"opaque-1207"
+    attached_kv = pb.disagg_pb2.KvHandoff()
+    attached_kv.ParseFromString(attached.handoff_bytes)
+    attached_kv.ClearField("prompt_embeds")
+    assert attached_kv == base_kv
 
     # Matching existing identity is preserved without error.
     same_attached = disagg_codec.encode_result_handoff(
