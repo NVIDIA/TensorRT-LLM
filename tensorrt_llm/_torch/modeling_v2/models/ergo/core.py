@@ -55,7 +55,8 @@ output (`ergo_qk_norm`), the activation in place on its input (`ergo_relu2`), th
 one kernel from the logits (`ergo_router`), and the experts' entry normalizes and sums a
 token's routes into the collective's message (`ergo_mxfp4_experts`). For CUDA graphs with
 at most 16 rows, `ergo_mm` uses a small-batch GEMM. TP16 decode uses a CTA cluster for
-nine router rows. Other router projections use dot products for up to 15 rows and cuBLAS
+nine router rows. TEP8 can project the shared expert and router together.
+Other router projections use dot products for up to 15 rows and cuBLAS
 for larger inputs.
 
 Under attention DP each rank owns its requests, including all their KV heads. The dense
@@ -156,6 +157,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, TorchLlmArgs
 
     from .kernels.collective_residual_plan import CollectiveResidualPlan
+    from .kernels.small_projection import SharedProjectionPlan
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
 
@@ -726,6 +728,7 @@ class LayerTarget:
         self._shared_stream = None
         self._router_stream = None
         self._projections: DecodeProjectionPlan | None = None
+        self._shared_projection: SharedProjectionPlan | None = None
         self._collective = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
@@ -1178,7 +1181,10 @@ class LayerTarget:
         pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
         # Both branches read the normalized rows. Under attention DP the shared
         # expert runs on local rows while the main stream gathers the routed rows.
-        side = self._shared_stream
+        joint = self._shared_projection if captured and pdl else None
+        if joint is not None and num_tokens not in joint.rows:
+            joint = None
+        side = self._shared_stream if joint is None else None
         if side is not None and not self._overlap_shared(
             num_tokens, dp_sizes, captured, collective
         ):
@@ -1195,15 +1201,30 @@ class LayerTarget:
         routes = None
         fused_prefill = self._tp16_prefill and num_tokens > 0
         with torch.cuda.stream(side) if side is not None else nullcontext():
-            up = self._project(x, L.shared_up, "shared_up", captured, pdl)
-            if fused_prefill:
+            up = (
+                L.shared_up
+                if joint is not None
+                else self._project(x, L.shared_up, "shared_up", captured, pdl)
+            )
+            if fused_prefill or joint is not None:
                 ids, weights, up = ergo_prefill_router(
-                    x, L.router, L.router_bias, cfg.moe_routed_scaling_factor, up, enable_pdl=pdl
+                    x,
+                    L.router,
+                    L.router_bias,
+                    cfg.moe_routed_scaling_factor,
+                    up,
+                    enable_pdl=pdl,
+                    plan=joint,
                 )
                 routes = (ids, weights)
             else:
                 up = self._activate(up, pdl)
-            shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
+            if joint is not None:
+                shared = ergo_decode_projection(
+                    up, L.shared_down, "shared_down", joint, captured, pdl
+                )
+            else:
+                shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
         # The DP exchange routes local rows and sends each row to its expert owners.
         # Other DP steps route the gathered rows on every rank.
         exchange = context_chunks is not None or (

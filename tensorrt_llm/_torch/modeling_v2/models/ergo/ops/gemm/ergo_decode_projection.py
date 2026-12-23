@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Projection kernels and weight prefetch for one TP16 verification block on SM103."""
+"""Projection kernels and weight prefetch for verification blocks on SM103."""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -10,6 +12,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.paged_verify_launch import QUERY_ROWS
 from .ergo_mm import SMALL_ROWS, ergo_mm
+
+if TYPE_CHECKING:
+    from ...kernels.small_projection import SharedProjectionPlan
 
 
 class DecodeProjectionPlan:
@@ -99,6 +104,10 @@ class ErgoDecodeProjection(OpWrapper):
             why="shared expert up projection with four K partitions",
             spec=dict(projection="shared_up", k=8192, n=512),
         ),
+        Cell(
+            why="TEP8 shared expert output for eight verification blocks",
+            spec=dict(projection="shared_down", k=1024, n=8192, tokens=72),
+        ),
     )
 
     def __call__(
@@ -106,11 +115,13 @@ class ErgoDecodeProjection(OpWrapper):
         x: torch.Tensor,
         weight: torch.Tensor,
         projection: str,
-        plan: DecodeProjectionPlan | None,
+        plan: DecodeProjectionPlan | SharedProjectionPlan | None,
         captured: bool,
         enable_pdl: bool,
     ) -> torch.Tensor:
-        if plan is not None and captured and x.shape[0] == QUERY_ROWS:
+        if isinstance(plan, DecodeProjectionPlan):
+            if not captured or x.shape[0] != QUERY_ROWS:
+                return ergo_mm(x, weight, SMALL_ROWS, captured, enable_pdl)
             if projection in ("o", "shared_down") and plan.output.supports(x, weight):
                 return plan.output(x, weight)
             if (
@@ -125,6 +136,10 @@ class ErgoDecodeProjection(OpWrapper):
                 and weight.data_ptr() % 128 == 0
             ):
                 return plan.shared_up(x, weight)
+        elif plan is not None and captured and enable_pdl and projection == "shared_down":
+            shared = plan.down(x, weight)
+            if shared is not None:
+                return shared
         return ergo_mm(x, weight, SMALL_ROWS, captured, enable_pdl)
 
     def reference(
@@ -132,7 +147,7 @@ class ErgoDecodeProjection(OpWrapper):
         x: torch.Tensor,
         weight: torch.Tensor,
         projection: str,
-        plan: DecodeProjectionPlan | None,
+        plan: DecodeProjectionPlan | SharedProjectionPlan | None,
         captured: bool,
         enable_pdl: bool,
     ) -> torch.Tensor:
@@ -144,7 +159,7 @@ class ErgoDecodeProjection(OpWrapper):
         x: torch.Tensor,
         weight: torch.Tensor,
         projection: str,
-        plan: DecodeProjectionPlan | None,
+        plan: DecodeProjectionPlan | SharedProjectionPlan | None,
         captured: bool,
         enable_pdl: bool,
     ) -> None:
