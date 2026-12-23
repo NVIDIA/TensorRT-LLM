@@ -297,6 +297,7 @@ l0_gb300_multi_gpus:
   # graph passes and breakable prefill graphs against eager prefill.
   - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_megamoe_placement[mid]
+  - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_megamoe_placement[hi]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[trtllm-world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[prims_ts-world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_encoder_pass_graph[world2]

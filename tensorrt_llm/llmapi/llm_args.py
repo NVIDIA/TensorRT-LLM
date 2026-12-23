@@ -2256,8 +2256,24 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
     planner: Literal["lpt", "cost"] = Field(
         default="lpt",
         description=
-        "Weigh each expert by its counted routes (lpt), or by its modelled MegaMoE cost "
-        "(active experts and routed rows per rank; better at EP16 / EP32).",
+        "LPT uses route counts. Cost estimates MegaMoE work from active experts and routed picks. "
+        "On SM103, cost automatically uses a 256-row model tile from 512 planning rows per rank "
+        "in each pass, even without a target.",
+        status="prototype")
+    cost_min_batch_size_per_rank: Optional[PositiveInt] = Field(
+        default=None,
+        strict=True,
+        le=2**31 - 1,  # Match the executor batch size type (SizeType32).
+        description=
+        "Requires planner='cost'. Specify a positive integer for the minimum planning batch per EP rank. "
+        "This lower bound applies only to round max_migrations of the initial adaptation. "
+        "Higher measured loads take precedence. None uses measured rows. "
+        "An earlier deadline can freeze placement before this round. "
+        "A deadline without fresh rows skips planning. The lower bound never applies during re-adaptation. "
+        "Main uses one plus the draft length of rank zero's last counted forward. "
+        "Other passes use their registered rows per request. "
+        "Leave this field unset if draft length varies or steady load is unknown. "
+        "A high minimum can increase migration work. Route counters and migration thresholds stay unchanged.",
         status="prototype")
     min_pos: int = Field(
         default=0,
@@ -2321,6 +2337,13 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "
         "normalized routing distribution delta; 0 disables extrapolation.",
         status="prototype")
+
+    @model_validator(mode="after")
+    def _validate_cost_min_batch_size(self) -> "MoeWarmupPlacementConfig":
+        if self.cost_min_batch_size_per_rank is not None and self.planner != "cost":
+            raise ValueError(
+                "cost_min_batch_size_per_rank requires planner='cost'")
+        return self
 
 
 class _MoeLoadBalancerConfigBase(StrictBaseModel):
