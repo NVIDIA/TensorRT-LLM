@@ -420,6 +420,30 @@ def test_encoder_runner_rejects_model_inputs_owned_by_the_runner(reserved_name: 
         runner._prepare_inputs(PackedInputs([11, 12], [2], model_inputs={reserved_name: object()}))
 
 
+def test_forward_packed_uses_encoder_device_until_execution_finishes() -> None:
+    runner = _graph_enabled_runner()
+    runner._model.extra_attrs = {}
+    device = torch.device("cuda:0")
+    runner._buffers = SimpleNamespace(input_ids_cuda=SimpleNamespace(device=device))
+    steps = []
+
+    @contextmanager
+    def guard(selected: torch.device) -> Iterator[None]:
+        assert selected == device
+        steps.append("enter")
+        yield
+        steps.append("exit")
+
+    runner._prepare_inputs = Mock(side_effect=lambda batch: steps.append("prepare"))
+    staged = Mock()
+    staged.record.side_effect = lambda: steps.append("record")
+    runner._execute_prepared = Mock(side_effect=lambda *args, **kwargs: steps.append("execute"))
+    with patch("torch.cuda.device", guard):
+        runner.forward_packed(PackedInputs([11], [1]), inputs_staged=staged)
+
+    assert steps == ["enter", "prepare", "record", "execute", "exit"]
+
+
 def test_encoder_runner_forwards_model_inputs_to_eager_preparation() -> None:
     expected = EncoderPreparedInputs({}, sequence_lengths=[2])
     runner = object.__new__(EncoderRunner)

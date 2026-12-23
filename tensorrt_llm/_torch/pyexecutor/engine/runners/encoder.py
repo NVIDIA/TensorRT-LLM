@@ -1353,14 +1353,15 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             inputs_staged: Recorded on the current stream once the host staging memory
                 this runner reuses across calls has been consumed.
         """
-        prepared = self._prepare_inputs(inputs)
-        if inputs_staged is not None:
-            inputs_staged.record()
-        return self._execute_prepared(
-            prepared,
-            gather_context_logits=inputs.gather_context_logits,
-            host_logits_inference_mode=inputs.host_logits_inference_mode,
-        )
+        with torch.cuda.device(self._buffers.input_ids_cuda.device):
+            prepared = self._prepare_inputs(inputs)
+            if inputs_staged is not None:
+                inputs_staged.record()
+            return self._execute_prepared(
+                prepared,
+                gather_context_logits=inputs.gather_context_logits,
+                host_logits_inference_mode=inputs.host_logits_inference_mode,
+            )
 
     def forward(
         self,
