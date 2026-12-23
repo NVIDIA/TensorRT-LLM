@@ -4940,8 +4940,8 @@ class TestGenHandoffSeat:
         assert ids(out.generation_requests) == [0] and not out.kv_blocked_ids
         assert sched._stalled_schedules == 0
 
-    @pytest.mark.parametrize("fits", [True, False])
-    def test_retry_paused_holder_before_failing_blocked_decode(self, fits):
+    @pytest.mark.parametrize("fits, pending_init", [(True, False), (True, True), (False, False)])
+    def test_retry_paused_holder_before_failing_blocked_decode(self, fits, pending_init):
         from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
             GenPreemption,
             GenPreemptionConfig,
@@ -4966,14 +4966,24 @@ class TestGenHandoffSeat:
         policy.observe(requests, 0.0)
         policy._pause(requests[1])
 
-        # Cancelling INIT frees an admission slot, but the sole forward slot
-        # still appears occupied until the active decode fails to grow.
-        assert policy.step(requests, 0.01, 2, 2, None) == 1
+        # INIT can still occupy its admission slot, or have been cancelled.
+        # In either case the active decode appears to fill the forward.
+        if pending_init:
+            init = make_disagg_request(2)
+            init.state = LlmRequestState.DISAGG_GENERATION_INIT
+            init.get_num_tokens.return_value = init.prompt_len
+            requests.append(init)
+        count = len(requests)
+        assert policy.step(requests, 0.01, 2, count, None) == count - 1
         sched.set_gen_paused_ids(policy.paused_ids)
         out = sched.schedule_request(requests, set())
         assert not out.failed_requests and out.kv_blocked_ids == {0}
+        mgr.prepare_disagg_gen_init.assert_not_called()
 
-        assert policy.step(requests, 0.02, 2, 2, None, retry_paused=sched.retry_paused_decode) == 2
+        assert (
+            policy.step(requests, 0.02, 2, count, None, retry_paused=sched.retry_paused_decode)
+            == count
+        )
         assert policy.resumed_ids == {1} and not policy.forced_resumed_ids
         sched.set_gen_paused_ids(policy.paused_ids, policy.resumed_ids)
         out = sched.schedule_request(requests, set())

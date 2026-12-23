@@ -191,8 +191,6 @@ class GenPreemption:
         self.observe(active_requests, now, gen_queue and waiting_queue.target_s is not None)
         num_active -= len(self._paused)
         # Handoff and prefetch slots can admit transfers but cannot run a decode.
-        # An empty KV-blocked pass leaves a forward slot unused. Retry a
-        # holder in that slot before admitting another transfer.
         free_slots = capacity - num_active
         if self._paused and free_slots > 0 and capacity > self._forward_capacity:
             receiving = sum(
@@ -203,10 +201,11 @@ class GenPreemption:
                 )
                 for req in active_requests
             )
-            forward_slots = self._forward_capacity - (num_active - receiving)
-            if retry_paused:
-                forward_slots = max(1, forward_slots)
-            free_slots = min(free_slots, forward_slots)
+            free_slots = min(free_slots, self._forward_capacity - (num_active - receiving))
+        if retry_paused and self._paused:
+            # An empty KV-blocked pass left a forward slot unused. A resident
+            # holder can try it even if a pending INIT fills admission.
+            free_slots = max(1, free_slots)
         num_active += self._resume(free_slots)
         if num_active >= capacity and gen_queue and not retry_paused:
             victim = self._victim(active_requests, waiting_queue.num_at_risk(self.slack_s))
