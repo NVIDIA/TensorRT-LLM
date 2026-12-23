@@ -2662,4 +2662,5 @@ def cvt_sf_M32x4xrm_K4xrk_L_to_MKL(
         mkl_coord = sf_ref_tensor.layout.get_hier_coord(i)
         sf_ref_tensor[mkl_coord] = sf_mma_tensor[mkl_coord]
 
+
 Sm100BlockScaledPersistentDenseGemmKernel = Sm100MoeDenseFc1Kernel

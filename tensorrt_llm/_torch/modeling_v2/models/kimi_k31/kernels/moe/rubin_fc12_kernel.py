@@ -4755,4 +4755,5 @@ def fc12_counter_layout(num_tiles: int, die_sched: bool = False) -> Tuple[int, i
     fc2_at = fc1_at + lines_per_phase * ints_per_line
     return fc1_at, fc2_at, fc2_at + lines_per_phase * ints_per_line
 
+
 Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel = Sm107KimiK31FusedFc12Kernel

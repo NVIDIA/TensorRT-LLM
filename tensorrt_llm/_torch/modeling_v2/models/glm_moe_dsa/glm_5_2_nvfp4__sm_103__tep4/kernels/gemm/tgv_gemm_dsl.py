@@ -1202,7 +1202,6 @@ class TgvGemmKernel:
             # avoids the L1 invalidation that an acquire-qualified try_wait incurs.
             mbarrier_wait_acquire_cluster(dsmem_mailbox_mbar, 0)
 
-
             # reduce: accumulate received shards with our own partial
             my_shard_start = split_rank * shard_ept
             for s in range(self.split_k - 1):
