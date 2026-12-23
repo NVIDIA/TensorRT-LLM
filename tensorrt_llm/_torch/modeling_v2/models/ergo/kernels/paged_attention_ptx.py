@@ -583,3 +583,88 @@ def div_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def ldsm_x2_trans_b8(addr: Int32, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    st = llvm.StructType.get_literal([T.i32()] * 4)
+    v = _asm(
+        st,
+        _ir((Int32(addr),), loc, ip),
+        "ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple((Uint32(llvm.extractvalue(T.i32(), v, [i], loc=loc, ip=ip)) for i in range(4)))
+
+
+@dsl_user_op
+def fmax3(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        _asm(
+            T.f32(),
+            _ir((Float32(a), Float32(b), Float32(c)), loc, ip),
+            "max.f32 $0, $1, $2, $3;",
+            "=f,f,f,f",
+            side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def make_sdesc_sw32(lbo: int, sbo: int) -> Uint64:
+    return Uint64(lbo >> 4 << 16 | sbo >> 4 << 32 | 1 << 46 | 6 << 61)
+
+
+@dsl_user_op
+def ld_s_v4b32(addr: Int32, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    st = llvm.StructType.get_literal([T.i32()] * 4)
+    v = _asm(
+        st,
+        _ir((Int32(addr),), loc, ip),
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+    return tuple((Uint32(llvm.extractvalue(T.i32(), v, [i], loc=loc, ip=ip)) for i in range(4)))
+
+
+@dsl_user_op
+def st_s_v4b32(
+    addr: Int32, a: Uint32, b: Uint32, c: Uint32, d: Uint32, *, loc=None, ip=None
+) -> None:
+    _asm(
+        None,
+        _ir((Int32(addr), Uint32(a), Uint32(b), Uint32(c), Uint32(d)), loc, ip),
+        "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_s_s32(addr: Int32, a: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        _ir((Int32(addr), Int32(a)), loc, ip),
+        "st.shared.s32 [$0], $1;",
+        "r,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def bar_sync_dyn(bar_id: Int32, nthreads: int, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        _ir((Int32(bar_id),), loc, ip),
+        f"bar.sync $0, {int(nthreads)};",
+        "r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )

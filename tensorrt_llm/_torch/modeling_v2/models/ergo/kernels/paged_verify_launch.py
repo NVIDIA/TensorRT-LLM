@@ -129,9 +129,16 @@ def compile_paged_read(
         i(8),
         stream,
     )
-    kernel = PagedGlobalAttentionKernel(
-        width, kv_heads, ctas, pdl=pdl, heads_per_kv=heads_per_kv, compensate_pv=compensate_pv
-    )
+    if width == QUERY_ROWS and kv_heads in (1, 8) and heads_per_kv == HEADS:
+        from .transposed_verify import TransposedVerifyKernel
+
+        if compensate_pv:
+            raise ValueError("Transposed verification requires a single BF16 probability pass")
+        kernel = TransposedVerifyKernel(kv_heads, ctas, pdl=pdl)
+    else:
+        kernel = PagedGlobalAttentionKernel(
+            width, kv_heads, ctas, pdl=pdl, heads_per_kv=heads_per_kv, compensate_pv=compensate_pv
+        )
     return cute.compile(kernel, *args)
 
 

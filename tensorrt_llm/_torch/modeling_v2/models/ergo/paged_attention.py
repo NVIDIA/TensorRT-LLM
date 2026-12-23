@@ -33,6 +33,7 @@ from tensorrt_llm.quantization import QuantMode
 
 from .context_plan import HEAD_SHARE_MIN_ROWS, Limits, plan_context, shared_head_owners
 from .kernels.paged_verify import PagedVerifyPlan
+from .kernels.paged_verify_launch import MAX_UNITS, QUERY_ROWS
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
 from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
 from .ops.attention.ergo_paged_verify import ergo_paged_verify
@@ -414,16 +415,23 @@ class PagedGlobalAttention:
         )
         self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=device)
         self.counter = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
-        single_tep16 = self.query_heads == 4 and config.max_batch_size == 1 and get_env_enable_pdl()
+        enable_pdl = get_env_enable_pdl()
+        single_tep16 = self.query_heads == 4 and config.max_batch_size == 1 and enable_pdl
+        # The transposed kernel schedules one unit per request and KV head.
+        use_transposed = (
+            generation_only and kv_heads == 8 and config.max_batch_size * kv_heads <= MAX_UNITS
+        )
         self.verify_plans = {
-            r: PagedVerifyPlan.build(
+            r: PagedVerifyPlan.for_dp_generation(device, enable_pdl=enable_pdl)
+            if use_transposed and r == QUERY_ROWS
+            else PagedVerifyPlan.build(
                 device,
                 r,
                 kv_heads,
                 self.query_heads // kv_heads,
-                single_tep16=single_tep16 and r == 9,
+                single_tep16=single_tep16 and r == QUERY_ROWS,
             )
-            for r in (1, 9)
+            for r in (1, QUERY_ROWS)
         }
         empty = torch.zeros(1, dtype=torch.int32, device=device)
         self.decode_context = Context(empty, empty[:0], empty[:0], 0, 0, ())

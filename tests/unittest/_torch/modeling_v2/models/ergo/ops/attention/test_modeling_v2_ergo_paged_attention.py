@@ -260,6 +260,11 @@ def _verify(cell: Cell, rng: torch.Generator) -> None:
             lengths.fill_(length)
         out.fill_(torch.nan)
         _check_attention(ergo_paged_verify, q, pool, table, lengths, out, plan)
+    if (h, r) == (8, 9):
+        generation = PagedVerifyPlan.for_dp_generation(q.device, enable_pdl=get_env_enable_pdl())
+        for live in (lengths.repeat_interleave(2)[::2], torch.zeros_like(lengths)):
+            out.fill_(torch.nan)
+            _check_attention(ergo_paged_verify, q, pool, table, live, out, generation)
     assert torch.equal(original, pool.view(torch.uint8))
 
 

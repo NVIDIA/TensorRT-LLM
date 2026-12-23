@@ -31,10 +31,14 @@ from . import paged_attention_ptx as P
 from .paged_verify_launch import (
     HEAD_DIM,
     HEADS,
+    MAX_UNITS,
     PAGE,
     PARTIAL_WORDS,
     QUERY_ROWS,
+    compile_paged_read,
     compile_single_tep16,
+    paged_read_args,
+    workspace_shape,
 )
 from .small_projection_ptx import tma_load_2d
 
@@ -852,6 +856,48 @@ class PagedVerifyPlan:
     workspace: torch.Tensor
     single: Callable[..., None]
     batched: Callable[..., None]
+
+    @classmethod
+    def for_dp_generation(cls, device: torch.device, *, enable_pdl: bool) -> "PagedVerifyPlan":
+        """Share one fixed-width program and its partials across all generation batch sizes."""
+        kv_heads = 8
+        if device.type != "cuda":
+            raise ValueError("Attention-DP generation requires a CUDA device")
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(
+                device
+            ) != (10, 3):
+                raise RuntimeError("Prepare transposed verification on SM103 before capture")
+            ctas = torch.cuda.get_device_properties(device).multi_processor_count
+            stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+            read = compile_paged_read(QUERY_ROWS, ctas, stream, kv_heads=kv_heads, pdl=enable_pdl)
+            partials = torch.empty(
+                workspace_shape(ctas, MAX_UNITS), dtype=torch.float32, device=device
+            )
+            counters = torch.zeros(2 * MAX_UNITS, dtype=torch.int32, device=device)
+
+        def launch(
+            q: torch.Tensor,
+            pages: torch.Tensor,
+            table: torch.Tensor,
+            lengths: torch.Tensor,
+            out: torch.Tensor,
+            workspace: torch.Tensor,
+            scale_log2: float,
+        ) -> None:
+            if not 0 < lengths.numel() * kv_heads <= MAX_UNITS or pages.size(1) != kv_heads:
+                raise ValueError("Invalid number of paged verification units")
+            if (
+                max(pages.size(0) * kv_heads * PAGE, q.stride(0), out.stride(0), *table.stride())
+                >= 2**31
+            ):
+                raise ValueError("Paged verification requires int32 extents and strides")
+            # The scheduler indexes consecutive int32 lengths. Serving already supplies this layout.
+            lengths = lengths.contiguous()
+            args = paged_read_args(q, pages, out, table, lengths, workspace, counters, scale_log2)
+            read(*args, cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream))
+
+        return cls(QUERY_ROWS, kv_heads, HEADS, partials, launch, launch)
 
     @classmethod
     def build(
