@@ -103,10 +103,13 @@ Under attention TP the dense block and the shared expert are split over the TP g
 their intermediate dimension and every rank holds every token. Attention DP keeps the
 dense block on each rank. On DEP16 generation workers with CUDA graphs and NVLink,
 adjacent ranks can split the shared expert's intermediate channels. Each pair gathers its
-input rows and reduces its partial results in FP32 before returning each rank's rows.
+input rows. The shared expert and the four-way draft MLP send BF16 partial results
+to the request owner, which sums them in FP32 before rounding to BF16.
 The same weights serve graph replay, eager execution and mixed batches. Other layouts
 retain a full shared expert on each attention-DP rank. Routed experts normally gather
 tokens across ranks, compute local contributions and return their sums with reduce-scatter.
+MPI workers exchange BF16 rows and sum them locally in FP32. Workers using a c10d process
+group widen the input to FP32 before the collective.
 
 * Routed experts use MXFP8 activations and squared ReLU. Each expert normalizes its
   output before the weighted sum over routes. Gathered batches run in chunks of
@@ -244,8 +247,8 @@ verification. Batch sizes count requests per rank after graph padding.
   each rank can send MXFP8 rows directly to the expert owners.
   The owners return BF16 partial sums for an FP32 reduction.
   Local routing can change the order of nearly tied experts.
-  Other batches use the gathered path. For 7–12 requests, the residual
-  kernel can prepare the MXFP8 inputs for this exchange.
+  Other batches use the gathered path. The residual kernel can prepare the
+  MXFP8 inputs from seven requests, or six with paired shared experts.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 5–10 requests per rank and DP16 for 2–9. Other batch sizes keep the

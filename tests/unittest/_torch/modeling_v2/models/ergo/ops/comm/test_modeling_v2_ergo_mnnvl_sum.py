@@ -16,6 +16,9 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_collective_join i
     ergo_collective_join,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum as op
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_reduce_scatter import (
+    ergo_reduce_scatter,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -49,6 +52,30 @@ def test_reference_is_the_fp32_sum_rounded_once(rows) -> None:
     for part in parts[1:]:
         stepwise = (stepwise.float() + part.float()).to(BF16)
     assert not torch.equal(ref, stepwise)
+
+
+@pytest.mark.parametrize("cell", ergo_reduce_scatter.CELLS, ids=lambda c: c.why)
+def test_reduce_scatter_accumulates_bf16_parts_in_fp32(cell, monkeypatch):
+    world, rows = cell.spec["world"], cell.spec["rows"]
+    group = list(range(world, 2 * world))
+    counts = [rows] * world if rows else [0, 3, 1, 8, 2, 7, 6, 4]
+    sizes = None if rows else counts
+    x = torch.empty(sum(counts), 32, dtype=BF16)
+    # Rounding a running sum to BF16 would lose the unit term between opposite contributions.
+    parts = torch.ones(world, sum(counts), 32, dtype=BF16)
+    parts[0] = 512
+    parts[-1] = -512
+
+    def exchange(data, splits, peers, rank):
+        assert data is x and splits == counts and peers == group
+        return parts.narrow(1, sum(splits[:rank]), splits[rank]).contiguous()
+
+    monkeypatch.setattr(torch.ops.trtllm, "alltoallv_tokens", exchange, raising=False)
+    for rank, block in enumerate(parts.split(counts, dim=1)):
+        ergo_reduce_scatter.is_valid(x, sizes, group, rank)
+        result = ergo_reduce_scatter(x, sizes, group, rank)
+        expected = ergo_reduce_scatter.reference(block.unbind())
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_reference_leaves_its_inputs_untouched() -> None:

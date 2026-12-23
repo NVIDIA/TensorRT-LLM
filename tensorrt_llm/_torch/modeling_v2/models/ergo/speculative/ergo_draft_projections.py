@@ -188,11 +188,12 @@ def prepare_draft_mlp(
     """Split five replicated draft MLPs across four ranks sharing a local NVLink group."""
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
     from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
-    from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
     from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
     from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod
     from tensorrt_llm._torch.modules.swiglu import swiglu_2in
     from tensorrt_llm._utils import mpi_disabled
+
+    from ..ops.comm.ergo_reduce_scatter import ergo_reduce_scatter
 
     def supported(mlp: GatedMLP) -> bool:
         if not isinstance(mlp, GatedMLP) or mlp.activation is not F.silu or mlp.split_gate_up:
@@ -243,8 +244,8 @@ def prepare_draft_mlp(
             swiglu_beta=mlp.swiglu_beta,
         )
         down = mlp.down_proj.weight[:, part * 4096 : (part + 1) * 4096]
-        partial = torch.mm(mid, down.t(), out_dtype=torch.float32)
-        return reducescatter(partial, None, group).to(x.dtype)
+        partial = F.linear(mid, down)
+        return ergo_reduce_scatter(partial, None, group, part)
 
     # Initialize the subgroup communicator before CUDA graph capture.
     project(layers[0].mlp, layers[0].mlp.down_proj.weight.new_zeros((_BLOCK, _HIDDEN)))
