@@ -265,7 +265,9 @@ class MultistepDecode:
         width = first.runtime_draft_len + 1
         unused = 0
         for state in batch.multistep_prefix:
-            executor._update_requests(state)
+            executor._update_requests(state, defer_disk_poison_check=True)
+            if getattr(executor, "_deferred_multistep_corrupted_error", None) is not None:
+                return
             # Only the final sample reaches the overlap failure handler.
             if state.nonfinite_requests:
                 assert batch.sample_state is not None

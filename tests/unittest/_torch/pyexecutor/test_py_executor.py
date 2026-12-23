@@ -2001,19 +2001,14 @@ def test_update_requests_raises_corrupted_error_when_disk_kv_cache_poisoned(
     tp_cp_allgather_mock.assert_called_once_with([2], prefer_cpu=True)
     assert executor._last_peer_forward_failed_ranks == [1]
 
-    # ADP + CP>1 _can_queue sends sentinel -2 when poisoned or holding an abort-only
-    # BatchState so healthy CP peers do not defer previous_batch indefinitely.
+    # ADP + CP>1 _can_queue sends sentinel -2 when this rank is poisoned so
+    # healthy CP peers do not defer previous_batch indefinitely.
     executor.enable_attention_dp = True
     executor._sync_kv_cache_disk_poison_tp = False
     executor._sync_kv_cache_disk_poison_cp = True
     executor.model_engine = types.SimpleNamespace(cuda_graph_runner=None)
     executor.active_requests = []
-    executor.previous_batch = BatchState(
-        scheduled_requests=ScheduledRequests(),
-        sample_state=None,
-        disk_poison_abort_only=True,
-        disk_poison_forward_failed=True,
-    )
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: "disk read failed")
     sent_votes = []
 
     def _fake_tp_cp_vote(vals):
@@ -2059,22 +2054,30 @@ def test_communicator_tp_cp_allgather_preserves_one_arg_cp_mock() -> None:
     assert [c[0] for c in calls] == ["cp", "tp"]
 
 
-def test_overlap_prev_batch_forward_fail_does_not_drop_healthy_next_batch(
-    monkeypatch,
-) -> None:
-    """Step-0 single-rank forward failure settled during healthy Step 1 keeps Step 1 paired."""
+def test_overlap_multistep_harvest_votes_once_and_aligns_peer_abort(monkeypatch) -> None:
+    """MultistepDecode.harvest + _commit_overlap_samples issues exactly one stage vote per batch."""
     from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
     from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError
 
     monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
 
-    # Rank 1 carries Step 0's abort-only placeholder (prev_failed=True, current_failed=False).
-    # Rank 0 settles Step 0 normally during healthy Step 1.
-    step0_req = types.SimpleNamespace(py_request_id=10)
-    step1_req = types.SimpleNamespace(py_request_id=20)
-    step0_sample = SampleState(requests=[step0_req])
+    req = types.SimpleNamespace(py_request_id=10)
+    prefix0 = types.SimpleNamespace(
+        requests=[req],
+        runtime_draft_len=1,
+        nonfinite_requests=[],
+        host=types.SimpleNamespace(new_tokens_lens=[2]),
+    )
+    prefix1 = types.SimpleNamespace(
+        requests=[req],
+        runtime_draft_len=1,
+        nonfinite_requests=[],
+        host=types.SimpleNamespace(new_tokens_lens=[1]),
+    )
+    final_sample = SampleState(requests=[req])
 
-    def _make_rank(vote_rows):
+    def _make_rank(vote_rows, sampler_side_effect=None):
         ex = object.__new__(PyExecutor)
         ex._check_kv_cache_disk_poison = True
         ex._sync_kv_cache_disk_poison_tp = True
@@ -2082,43 +2085,127 @@ def test_overlap_prev_batch_forward_fail_does_not_drop_healthy_next_batch(
         ex.dist = types.SimpleNamespace(
             tp_allgather_int64=Mock(return_value=np.asarray(vote_rows, dtype=np.int64))
         )
-        ex.sampler = Mock(update_requests=Mock())
+        ex.sampler = Mock(update_requests=Mock(side_effect=sampler_side_effect))
         ex._handle_errors = Mock()
         ex._accumulate_spec_dec_stats = Mock()
         ex._nonfinite_failing_ids = lambda _s: set()
+        ex._wait_for_model_engine_input_copy = Mock()
+        ex.kv_cache_manager = Mock(release_generation_tokens=Mock())
         return ex
 
-    # Bit 2 only (settled batch failed on rank 1; current Step 1 is healthy on both ranks).
+    # Peer rank 1 failed current forward (bit 2): 2 prefix + 1 final sample must
+    # issue exactly ONE stage vote, and handle_peer_forward_failure=False leaves
+    # _handle_errors to the overlap loop's single unified abort.
     ex0 = _make_rank([[0], [2]])
-    ex1 = _make_rank([[0], [2]])
-    ex1.previous_batch = BatchState(
+    batch = BatchState(
         scheduled_requests=ScheduledRequests(),
-        sample_state=None,
-        iter_id=0,
-        disk_poison_abort_only=True,
-        disk_poison_forward_failed=True,
+        sample_state=final_sample,
+        multistep_prefix=(prefix0, prefix1),
     )
-
-    assert ex1._consume_aborted_previous_batch(current_forward_failed=False) is True
-    assert ex1.previous_batch is None
-    assert ex1._last_peer_current_forward_failed_ranks == []
-    ex1.dist.tp_allgather_int64.assert_called_once_with([2], prefer_cpu=True)
-
-    ex0._update_requests(step0_sample)
+    ex0._commit_overlap_samples(batch, handle_peer_forward_failure=False)
     ex0.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
-    # Rank 0 scopes _handle_errors to Step 0's requests only and does NOT mark Step 1 failed.
-    ex0._handle_errors.assert_called_once()
-    assert ex0._handle_errors.call_args.kwargs["requests"] == [step0_req]
-    assert step1_req not in ex0._handle_errors.call_args.kwargs["requests"]
-    assert ex0._last_peer_current_forward_failed_ranks == []
+    assert ex0._last_peer_forward_failed_ranks == [1]
+    ex0._handle_errors.assert_not_called()
+    assert ex0.sampler.update_requests.call_count == 3
 
-    # Contrast: when bit 4 is set (current overlapped forward failed on peer rank 1),
-    # _update_requests defers _handle_errors to the single unified overlap-loop abort
-    # so error budget and terminations are never applied twice.
-    ex0_cur = _make_rank([[0], [4]])
-    ex0_cur._update_requests(step0_sample)
-    ex0_cur._handle_errors.assert_not_called()
-    assert ex0_cur._last_peer_current_forward_failed_ranks == [1]
+    # CorruptedError during a prefix sample still reaches the single stage vote
+    # with bit 1 and raises CorruptedError instead of hanging peers.
+    ex_err = _make_rank(
+        [[1], [0]],
+        sampler_side_effect=[CorruptedError("prefix disk poison")],
+    )
+    batch2 = BatchState(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=final_sample,
+        multistep_prefix=(prefix0, prefix1),
+    )
+    with pytest.raises(CorruptedError, match="prefix disk poison"):
+        ex_err._commit_overlap_samples(batch2, handle_peer_forward_failure=False)
+    ex_err.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
+    assert ex_err.sampler.update_requests.call_count == 1
+
+    # Default handle_peer_forward_failure=True preserves 1-arg _update_requests(sample_state)
+    # calls expected by control/rebalance retire stand-ins.
+    ex_default = object.__new__(PyExecutor)
+    seen_calls = []
+
+    def _one_arg_update(sample_state):
+        seen_calls.append(sample_state)
+
+    ex_default._update_requests = _one_arg_update
+    ex_default._commit_overlap_samples(
+        BatchState(scheduled_requests=ScheduledRequests(), sample_state=final_sample)
+    )
+    assert seen_calls == [final_sample]
+
+
+def test_pre_forward_stage_disk_error_sync_aligns_schedule_and_carried_errors(
+    monkeypatch,
+) -> None:
+    """_sync_stage_disk_error_before_forward aligns DiskPageFailedError and carried CorruptedError."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError, DiskPageFailedError
+
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+
+    def _make_exec(vote_rows):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = True
+        ex._sync_kv_cache_disk_poison_cp = False
+        ex._is_kv_manager_v2 = True
+        ex._pending_disk_error = None
+        ex._revert_unexecuted_alloc = Mock()
+        ex.dist = types.SimpleNamespace(
+            tp_allgather_int64=Mock(return_value=np.asarray(vote_rows, dtype=np.int64))
+        )
+        return ex
+
+    batch = types.SimpleNamespace(batch_size=1)
+
+    # Peer rank 1 hit DiskPageFailedError in schedule: healthy rank 0 reverts
+    # its unexecuted V2 KV allocation and raises DiskPageFailedError before forward.
+    ex_healthy = _make_exec([[0], [2]])
+    with pytest.raises(DiskPageFailedError, match="peer rank\\(s\\) \\[1\\]"):
+        ex_healthy._sync_stage_disk_error_before_forward(batch)
+    ex_healthy.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
+    ex_healthy._revert_unexecuted_alloc.assert_called_once_with(batch)
+
+    # Failing rank 1 carries DiskPageFailedError, votes [2], and re-raises it.
+    ex_failed = _make_exec([[0], [2]])
+    ex_failed._pending_disk_error = DiskPageFailedError("prior disk write failed")
+    with pytest.raises(DiskPageFailedError, match="prior disk write failed"):
+        ex_failed._sync_stage_disk_error_before_forward(None)
+    ex_failed.dist.tp_allgather_int64.assert_called_once_with([2], prefer_cpu=True)
+    assert ex_failed._pending_disk_error is None
+
+    # Carried CorruptedError (e.g. from previous iteration's sample/commit) wins
+    # over a peer's DiskPageFailedError so all ranks raise CorruptedError together.
+    ex_corrupt_peer = _make_exec([[2], [1]])
+    ex_corrupt_peer._pending_disk_error = DiskPageFailedError("local preflight")
+    with pytest.raises(CorruptedError, match="peer rank\\(s\\) \\[1\\]"):
+        ex_corrupt_peer._sync_stage_disk_error_before_forward(batch)
+    ex_corrupt_peer.dist.tp_allgather_int64.assert_called_once_with([2], prefer_cpu=True)
+    ex_corrupt_peer._revert_unexecuted_alloc.assert_called_once_with(batch)
+
+    # Control request and KV pool rebalance slow paths also settle carried disk
+    # errors before retiring/consuming an asymmetric previous_batch.
+    ex_ctrl = _make_exec([[0], [1]])
+    ex_ctrl.control_requests = [types.SimpleNamespace(control_requires_drain=False, control_id=1)]
+    ex_ctrl._retire_inflight_batch_for_control = Mock()
+    with pytest.raises(CorruptedError, match="peer rank\\(s\\) \\[1\\]"):
+        ex_ctrl._handle_control_request()
+    ex_ctrl.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
+    ex_ctrl._retire_inflight_batch_for_control.assert_not_called()
+
+    ex_rebal = _make_exec([[0], [1]])
+    ex_rebal._agreed_need_adjustment = Mock(return_value=True)
+    ex_rebal._consume_previous_batch_for_rebalance = Mock()
+    with pytest.raises(CorruptedError, match="peer rank\\(s\\) \\[1\\]"):
+        ex_rebal._maybe_rebalance_kv_pools()
+    ex_rebal.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
+    ex_rebal._consume_previous_batch_for_rebalance.assert_not_called()
 
 
 def test_pp_disk_poison_settles_across_all_stages_before_publish(monkeypatch) -> None:
@@ -8198,11 +8285,9 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     guided_batch_id=None,
                     guided_failures=None,
                     multistep_prefix=(),
-                    disk_poison_error=None,
-                    disk_poison_abort_only=False,
-                    disk_poison_forward_failed=False,
                     microbatch_id=-1,
                     relay_error=None,
+                    disk_poison_error=None,
                     disk_poison_settled=False,
                     guided_decoder_failures=[],
                 ),
