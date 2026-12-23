@@ -617,8 +617,6 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
     monkeypatch.setattr(transport, "_LIVE_STAGING", reenter_ledger)
 
     def _run_gc_reentrancy():
-        was_enabled = gc.isenabled()
-        gc.disable()
         try:
             cyc = transport._CudaStagingBuffer(2 * MB, torch.device("cuda:0"))
             # Use a list cycle instead of dynamic attributes on _CudaStagingBuffer.
@@ -628,14 +626,17 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
             assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
         except BaseException as exc:
             gc_error.append(exc)
-        finally:
-            if was_enabled:
-                gc.enable()
 
-    worker = threading.Thread(target=_run_gc_reentrancy, daemon=True)
-    worker.start()
-    worker.join(timeout=5.0)
-    assert not worker.is_alive(), "GC finalizer deadlocked inside live_staging_allocations"
-    assert not gc_error, gc_error
-    assert finalized_during_snapshot == [True]
-    assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        worker = threading.Thread(target=_run_gc_reentrancy, daemon=True)
+        worker.start()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive(), "GC finalizer deadlocked inside live_staging_allocations"
+        assert not gc_error, gc_error
+        assert finalized_during_snapshot == [True]
+        assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
+    finally:
+        if was_enabled:
+            gc.enable()
