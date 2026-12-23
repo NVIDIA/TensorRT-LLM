@@ -1465,6 +1465,7 @@ def _check_disk_write_behind_host_budget(
         + device_charge
         + donor_charge
     )
+    entries: list = []
     if mapping.world_size > 1:
         host_id = _local_host_identity()
         entries = Distributed.get(mapping).allgather((host_id, required_this_rank, wb_requested))

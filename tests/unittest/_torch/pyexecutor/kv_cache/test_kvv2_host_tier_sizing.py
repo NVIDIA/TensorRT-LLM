@@ -495,3 +495,156 @@ class TestDiskWriteBehindHostBudget:
         # Unstarted local donor bytes are charged.
         _run_case([("a", 4, 2)], {"a": 6}, True, donor=1)
         _run_case([("a", 4, 2)], {"a": 7}, False, donor=1)
+
+    def test_expand_sparse_and_shutdown_host_quota_accounting(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+        from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+        # 1. _plan_host_history_budget and _grow_host_tier_into_unpinned_history
+        #    reserve uncommitted write-behind staging bytes before sizing.
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _m: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(10 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        monkeypatch.setattr(kv2, "sparse_history_floor_bytes", lambda *a, **kw: 0)
+        monkeypatch.setattr(kv2, "sparse_history_bytes_per_block", lambda _layers: 1)
+
+        single_rank_mapping = SimpleNamespace(world_size=1, rank=0, local_rank=0)
+
+        sparse_mgr = object.__new__(kv2.KVCacheManagerV2)
+        sparse_mgr.mapping = single_rank_mapping
+        sparse_mgr._sparse_kv_offload = SimpleNamespace(host_history_size=None)
+        sparse_mgr._sparse_batch_staging_bytes = 0
+        sparse_mgr._get_offload_sizing_config = lambda *a, **kw: SimpleNamespace(
+            layers=[], constraints=[], tokens_per_block=32, max_util_for_resume=1.0
+        )
+        sparse_mgr._get_host_tier_reserve_bytes = lambda *a, **kw: 0
+        wb_cfg = KvCacheConfig(
+            use_kv_cache_manager_v2=True,
+            disk_cache_size=16 * GiB,
+            disk_cache_path="/tmp",
+            disk_io_threads=2,
+            host_cache_size=0,
+            disk_write_behind_mib=4096,
+        )
+        sparse_mgr._plan_host_history_budget(wb_cfg, tokens_per_block=32)
+        # 10 GiB available - 4 GiB uncommitted write-behind = 6 GiB -> 50% = 3 GiB.
+        assert sparse_mgr._host_pinnable_bytes == 3 * GiB
+        assert sparse_mgr._host_history_budget == 3 * GiB
+
+        # During sparse host-tier growth, uncommitted write-behind caps live room.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        quotas = {kv2.GPU_LEVEL: 8 * GiB, kv2.CACHE_LEVEL1: 1 * GiB}
+        sparse_mgr.impl = SimpleNamespace(
+            get_quota=lambda lvl: quotas[lvl],
+            committed_bytes=lambda lvl: 1 * GiB if lvl == kv2.CACHE_LEVEL1 else 0,
+            resize=lambda lvl, q: (quotas.__setitem__(lvl, q) or True),
+        )
+        sparse_mgr._get_host_backed_pool_bytes = lambda: 0
+        sparse_mgr._host_pinnable_bytes = 8 * GiB
+        try:
+            sparse_mgr._grow_host_tier_into_unpinned_history()
+            # live_mem_available = 10 + 1 - 4 = 7 GiB -> 50% = 3.5 GiB.
+            assert quotas[kv2.CACHE_LEVEL1] == int(3.5 * GiB)
+        finally:
+            kv2._unregister_live_host_tier_quota(sparse_mgr)
+
+        # 2. shutdown() retains live host quota if impl.shutdown() fails and
+        #    unregisters only once impl.shutdown() succeeds.
+        mgr_sd = object.__new__(kv2.KVCacheManagerV2)
+        mgr_sd._guarding_construction = True
+        mgr_sd.event_manager = None
+        mgr_sd.enable_deferred_close = MagicMock()
+        mgr_sd._sharing = None
+        mgr_sd.kv_cache_map = {}
+        mgr_sd._reserves_disagg_completion = False
+        mgr_sd._retained_generation_allocations = {}
+        mgr_sd._reserves_completion = False
+        mgr_sd._logical_cap = {}
+        mgr_sd._cpp_cap = {}
+        mgr_sd._prealloc_floor_cpp = {}
+        mgr_sd._next_swa_sync_hist = {}
+        mgr_sd._deferred_hist_len = {}
+        mgr_sd._disagg_prealloc_credit = {}
+        mgr_sd._disagg_prealloc_inflight_used = {}
+        mgr_sd._disagg_receive_ready = set()
+        mgr_sd._on_allocation_stream = set()
+        mgr_sd._allocation_ready = set()
+        mgr_sd._request_stats_enabled_ids = set()
+        mgr_sd._fresh_pages_filled = set()
+        mgr_sd.conversation_manager = None
+        mgr_sd._waiter_snapshot_points = None
+        mgr_sd.mapping = single_rank_mapping
+        kv2._register_live_host_tier_quota(mgr_sd, 4 * GiB)
+        try:
+            mgr_sd.impl = SimpleNamespace(
+                shutdown=MagicMock(side_effect=RuntimeError("open cache busy")),
+                committed_bytes=lambda _lvl: 0,
+            )
+            with pytest.raises(RuntimeError, match="open cache busy"):
+                mgr_sd.shutdown()
+            assert kv2._uncommitted_live_host_tier_bytes() == 4 * GiB
+
+            mgr_sd.impl = SimpleNamespace(shutdown=MagicMock(), committed_bytes=lambda _lvl: 0)
+            mgr_sd.shutdown()
+            assert kv2._uncommitted_live_host_tier_bytes() == 0
+        finally:
+            kv2._unregister_live_host_tier_quota(mgr_sd)
+
+        # 3. expand_from_estimation deducts uncommitted write-behind bytes when
+        #    sizing the expanded host tier in place.
+        monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
+        monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 2 << 20)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
+        exp_mgr = object.__new__(kv2.KVCacheManagerV2)
+        exp_mgr.mapping = single_rank_mapping
+        exp_mgr.is_estimating_kv_cache = True
+        exp_mgr.pool_generation = 0
+        exp_mgr._gpu_max_tokens = None
+        exp_mgr.kv_cache_map = {}
+        exp_mgr._kv_alloc_extra_tokens = 0
+        exp_mgr._reserves_disagg_completion = False
+        exp_mgr._index_mapper_capacity = 4
+        exp_mgr.max_seq_len = 512
+        exp_mgr.max_blocks_per_seq = 16
+        exp_mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
+            tokens_per_block=32,
+            cache_tiers=[
+                kv2.GpuCacheTierConfig(quota=1 * GiB),
+                kv2.HostCacheTierConfig(quota=1 * GiB),
+            ],
+            layers=[],
+        )
+        exp_quotas = {kv2.GPU_LEVEL: 1 * GiB, kv2.CACHE_LEVEL1: 1 * GiB}
+        exp_mgr.impl = SimpleNamespace(
+            get_quota=lambda lvl: exp_quotas[lvl],
+            committed_bytes=lambda lvl: 1 * GiB if lvl == kv2.CACHE_LEVEL1 else 0,
+            resize=lambda lvl, q: (exp_quotas.__setitem__(lvl, q) or True),
+        )
+        exp_mgr.enable_deferred_close = MagicMock()
+        exp_mgr.release_guard_page_for_sleep = lambda: False
+        exp_mgr._resolve_gpu_quota_from_config = lambda _cfg: 8 * GiB
+        exp_mgr.reset_reuse_state = MagicMock()
+        exp_mgr.check_invalid_values_in_kv_cache = MagicMock()
+        exp_mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
+        exp_mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
+        exp_mgr._prepare_page_table_tensor = MagicMock()
+        try:
+            exp_cfg = KvCacheConfig(
+                use_kv_cache_manager_v2=True,
+                max_gpu_total_bytes=8 * GiB,
+                host_cache_size=None,
+            )
+            assert exp_mgr.expand_from_estimation(exp_cfg, max_seq_len=2048) is True
+            # effective_mem_available = 10 + 1 - 4 = 7 GiB -> 50% = 3.5 GiB.
+            assert exp_quotas[kv2.CACHE_LEVEL1] == int(3.5 * GiB)
+            assert kv2._uncommitted_live_host_tier_bytes() == int(2.5 * GiB)
+        finally:
+            kv2._unregister_live_host_tier_quota(exp_mgr)

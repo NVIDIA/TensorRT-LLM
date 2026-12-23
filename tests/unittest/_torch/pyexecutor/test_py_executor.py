@@ -2207,6 +2207,20 @@ def test_pre_forward_stage_disk_error_sync_aligns_schedule_and_carried_errors(
     ex_rebal.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
     ex_rebal._consume_previous_batch_for_rebalance.assert_not_called()
 
+    # Bare instances and Mock(spec=PyExecutor) keep stage sync strictly off,
+    # and _publish_responses_and_terminate records that responses were already
+    # enqueued before deferring a termination CorruptedError.
+    assert (object.__new__(PyExecutor)._has_stage_disk_poison_sync is True) is False
+    assert (Mock(spec=PyExecutor)._has_stage_disk_poison_sync is True) is False
+    ex_pub = _make_exec([[0], [0]])
+    ex_pub._responses_enqueued_this_step = False
+    ex_pub._enqueue_responses = Mock()
+    ex_pub._terminate_requests = Mock(side_effect=CorruptedError("poisoned on close"))
+    ex_pub._publish_responses_and_terminate([], [])
+    ex_pub._enqueue_responses.assert_called_once_with([])
+    assert ex_pub._responses_enqueued_this_step is True
+    assert isinstance(ex_pub._pending_disk_error, CorruptedError)
+
 
 def test_pp_disk_poison_settles_across_all_stages_before_publish(monkeypatch) -> None:
     """PP>1 aggregates disk KV poison 0 -> ... -> L-1 and returns it before pp_rank 0 publishes."""

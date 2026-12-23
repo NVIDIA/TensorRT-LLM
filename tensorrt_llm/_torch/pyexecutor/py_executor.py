@@ -2924,11 +2924,11 @@ class PyExecutor:
             requests: Iterable[LlmRequest]) -> None:
         """Publish at the caller's collective boundary before removing routing."""
         self._enqueue_responses(responses)
+        self._responses_enqueued_this_step = True
         try:
             self._terminate_requests(requests)
         except CorruptedError as e:
-            if not (getattr(self, "_check_kv_cache_disk_poison", False) is True
-                    and self._has_stage_disk_poison_sync):
+            if self._has_stage_disk_poison_sync is not True:
                 raise
             if getattr(self, "_pending_disk_error", None) is None:
                 self._pending_disk_error = e
@@ -8070,8 +8070,7 @@ class PyExecutor:
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
         if self.should_stop_processing:
-            if (getattr(self, "_check_kv_cache_disk_poison", False) is True
-                    and self._has_stage_disk_poison_sync):
+            if self._has_stage_disk_poison_sync is True:
                 self._sync_stage_disk_error_before_forward(None)
             self._kv_connector_drain_shutdown()
             return None, None
@@ -8101,8 +8100,7 @@ class PyExecutor:
 
         self._pad_attention_dp_dummy_request()
 
-        stage_disk_sync = (getattr(self, "_check_kv_cache_disk_poison", False)
-                           is True and self._has_stage_disk_poison_sync)
+        stage_disk_sync = self._has_stage_disk_poison_sync is True
         if not (stage_disk_sync
                 and getattr(self, "_pending_disk_error", None) is not None):
             try:
@@ -9595,10 +9593,7 @@ class PyExecutor:
                                 batch_outputs = self._forward_step(
                                     scheduled_batch)
                             except CorruptedError as e:
-                                if not (getattr(self,
-                                                "_check_kv_cache_disk_poison",
-                                                False) is True
-                                        and self._has_stage_disk_poison_sync
+                                if not (self._has_stage_disk_poison_sync is True
                                         and getattr(
                                             self,
                                             "_last_forward_step_completed_gpu_forward",
@@ -9627,10 +9622,7 @@ class PyExecutor:
                                     sample_state = self._sample_async(
                                         scheduled_batch, batch_outputs)
                                 except CorruptedError as e:
-                                    if not (getattr(
-                                            self, "_check_kv_cache_disk_poison",
-                                            False) is True and
-                                            self._has_stage_disk_poison_sync):
+                                    if self._has_stage_disk_poison_sync is not True:
                                         raise
                                     deferred_poison_error = (poison_reason()
                                                              or str(e))
@@ -9679,6 +9671,7 @@ class PyExecutor:
                                     sample_state,
                                     iteration_id=self.iter_counter)
 
+                            self._responses_enqueued_this_step = False
                             try:
                                 if self._is_kv_manager_v2:
                                     # Finalize V2 KV before transfer/response handling can
@@ -9698,6 +9691,7 @@ class PyExecutor:
                                 self._merge_pending_transfer_responses()
                                 self._handle_canceled_requests()
                                 finished_requests = self._handle_responses()
+                                self._responses_enqueued_this_step = True
                                 # Complete ctx send sessions AFTER responses are created so
                                 # _handle_responses sees the request before it is terminated.
                                 self.disagg.reap_context_sends(0)
@@ -9715,13 +9709,13 @@ class PyExecutor:
                                     skip_kv_cache_manager=self._is_kv_manager_v2
                                 )
                             except CorruptedError as e:
-                                if not (getattr(self,
-                                                "_check_kv_cache_disk_poison",
-                                                False) is True
-                                        and self._has_stage_disk_poison_sync):
+                                if self._has_stage_disk_poison_sync is not True:
                                     raise
-                                self._pending_disk_error = e
-                                self._enqueue_responses([])
+                                if getattr(self, "_pending_disk_error",
+                                           None) is None:
+                                    self._pending_disk_error = e
+                                if not self._responses_enqueued_this_step:
+                                    self._enqueue_responses([])
                     else:
                         # Healthy TP/CP peers still enter _update_requests's
                         # disk-poison collective for this step, so pair the
@@ -9955,8 +9949,7 @@ class PyExecutor:
         if not getattr(self, "control_requests", None):
             return
 
-        if (getattr(self, "_check_kv_cache_disk_poison", False) is True
-                and self._has_stage_disk_poison_sync):
+        if self._has_stage_disk_poison_sync is True:
             self._sync_stage_disk_error_before_forward(None)
 
         assert len(self.control_requests) == 1, (
@@ -10353,8 +10346,7 @@ class PyExecutor:
         if not self._agreed_need_adjustment():
             return
 
-        if (getattr(self, "_check_kv_cache_disk_poison", False) is True
-                and self._has_stage_disk_poison_sync):
+        if self._has_stage_disk_poison_sync is True:
             self._sync_stage_disk_error_before_forward(None)
 
         torch.cuda.current_stream().synchronize()
@@ -10916,10 +10908,7 @@ class PyExecutor:
                                 batch_outputs = self._forward_step(
                                     scheduled_batch, previous_tensors_device)
                             except CorruptedError as e:
-                                if not (getattr(self,
-                                                "_check_kv_cache_disk_poison",
-                                                False) is True
-                                        and self._has_stage_disk_poison_sync
+                                if not (self._has_stage_disk_poison_sync is True
                                         and getattr(
                                             self,
                                             "_last_forward_step_completed_gpu_forward",
@@ -10952,8 +10941,7 @@ class PyExecutor:
                                 prev.gpu_forward_start_event,
                                 prev.gpu_forward_end_event)
                         self.previous_batch = None
-                        if (getattr(self, "_check_kv_cache_disk_poison", False)
-                                is True and self._has_stage_disk_poison_sync
+                        if (self._has_stage_disk_poison_sync is True
                                 and prev is not None):
                             # Pair healthy peers' previous-batch vote in THIS
                             # same iteration so no abort placeholder persists
@@ -10972,8 +10960,7 @@ class PyExecutor:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
 
-                    if (getattr(self, "_check_kv_cache_disk_poison", False)
-                            is True and self._has_stage_disk_poison_sync
+                    if (self._has_stage_disk_poison_sync is True
                             and self.previous_batch is None
                             and not aborted_previous_batch):
                         # First batch after idle (no previous_batch to piggyback
@@ -11179,9 +11166,7 @@ class PyExecutor:
                     except CorruptedError as e:
                         if io_gate_deferred:
                             io_gate.resume()
-                        if not (getattr(self, "_check_kv_cache_disk_poison",
-                                        False) is True
-                                and self._has_stage_disk_poison_sync):
+                        if self._has_stage_disk_poison_sync is not True:
                             raise
                         self._pending_disk_error = e
                         sample_state = None
@@ -11204,6 +11189,7 @@ class PyExecutor:
                         batch_outputs = None
 
                 if self.previous_batch is not None and should_process_previous_batch:
+                    self._responses_enqueued_this_step = False
                     try:
                         self._commit_kv_cache_stats(
                             self.previous_batch.scheduled_requests)
@@ -11219,13 +11205,12 @@ class PyExecutor:
                             self.previous_batch.scheduled_requests.all_requests(
                             ))
                     except CorruptedError as e:
-                        if not (getattr(self, "_check_kv_cache_disk_poison",
-                                        False) is True
-                                and self._has_stage_disk_poison_sync):
+                        if self._has_stage_disk_poison_sync is not True:
                             raise
                         if getattr(self, "_pending_disk_error", None) is None:
                             self._pending_disk_error = e
-                        self._enqueue_responses([])
+                        if not self._responses_enqueued_this_step:
+                            self._enqueue_responses([])
                 else:
                     self._enqueue_responses([])
 
@@ -11402,6 +11387,7 @@ class PyExecutor:
         # handled it.
         finished_requests = self._handle_responses(
             emit_first_iter=not self.enable_early_first_token_response)
+        self._responses_enqueued_this_step = True
         attn_metadata = self.model_engine.attn_metadata
         kv_cache_dtype_byte_size = self.model_engine.kv_cache_dtype_byte_size
         self.resource_manager.update_resources(
@@ -15879,8 +15865,10 @@ class PyExecutor:
 
     @property
     def _has_stage_disk_poison_sync(self) -> bool:
-        return (getattr(self, "_sync_kv_cache_disk_poison_tp", False) is True or
-                getattr(self, "_sync_kv_cache_disk_poison_cp", False) is True)
+        return (
+            getattr(self, "_check_kv_cache_disk_poison", False) is True and
+            (getattr(self, "_sync_kv_cache_disk_poison_tp", False) is True
+             or getattr(self, "_sync_kv_cache_disk_poison_cp", False) is True))
 
     def _sync_stage_disk_error_before_forward(
             self, scheduled_batch: Optional[ScheduledRequests]) -> None:
