@@ -259,6 +259,88 @@ void mhcFusedHcOp(torch::Tensor x_prev, torch::Tensor residual_prev, torch::Tens
         norm_weight_ptr, static_cast<float>(norm_eps), stream, pre_ext_ptr, pre_out_ptr);
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> mhcDkgObarSm103Op(torch::Tensor const& latent,
+    torch::Tensor const& weight, torch::Tensor const& scales, torch::Tensor const& residual, torch::Tensor const& post,
+    torch::Tensor const& comb, torch::Tensor const& pre, torch::Tensor const& norm, torch::Tensor const& globalScale,
+    torch::Tensor const& table, double eps, int64_t rank)
+{
+    TORCH_CHECK(latent.is_cuda() && rank >= 0 && rank < 8, "mhc_dkg_obar_sm103 requires CUDA and a TP8 rank");
+    c10::cuda::CUDAGuard const guard(latent.device());
+    TORCH_CHECK(sm103::isSupported(), "mhc_dkg_obar_sm103 requires SM103");
+    auto const check = [&](torch::Tensor const& input, at::ScalarType type, at::IntArrayRef shape, uintptr_t alignment)
+    {
+        TORCH_CHECK(input.device() == latent.device() && input.is_contiguous() && input.scalar_type() == type
+                && input.sizes() == shape && reinterpret_cast<uintptr_t>(input.data_ptr()) % alignment == 0,
+            "mhc_dkg_obar_sm103 expected a contiguous ", type, " tensor of shape ", shape, " with ", alignment,
+            "-byte alignment on ", latent.device(), ", got ", input.sizes());
+    };
+    check(latent, at::kBFloat16, {6, 1024}, 32);
+    check(weight, at::kFloat8_e4m3fn, {5120, 1024}, 16);
+    check(scales, at::kByte, {5120, 32}, 16);
+    check(residual, at::kBFloat16, {6, 4, 5120}, 16);
+    check(post, at::kFloat, {6, 4}, 16);
+    check(comb, at::kFloat, {6, 4, 4}, 16);
+    check(pre, at::kFloat, {6, 4}, 16);
+    check(norm, at::kBFloat16, {5120}, 16);
+    check(globalScale, at::kFloat, {1}, 4);
+    check(table, at::kLong, {3}, 8);
+    auto residualOut = torch::empty_like(residual);
+    auto out = torch::empty({6, 5120}, latent.options());
+    auto quant = torch::empty({6, 2560}, latent.options().dtype(at::kByte));
+    auto sf = torch::empty({6 * 320}, quant.options());
+    sm103::launchDkgObarSm103(static_cast<uint8_t const*>(latent.data_ptr()),
+        static_cast<uint8_t const*>(weight.data_ptr()), scales.data_ptr<uint8_t>(),
+        static_cast<uint8_t const*>(residual.data_ptr()), post.data_ptr<float>(), comb.data_ptr<float>(),
+        pre.data_ptr<float>(), static_cast<uint8_t const*>(norm.data_ptr()),
+        static_cast<uint8_t*>(residualOut.data_ptr()), static_cast<uint8_t*>(out.data_ptr()), quant.data_ptr<uint8_t>(),
+        sf.data_ptr<uint8_t>(), globalScale.data_ptr<float>(), table.data_ptr<int64_t>(), static_cast<float>(eps),
+        static_cast<int>(rank), at::cuda::getCurrentCUDAStream());
+    return {residualOut, out, quant, sf};
+}
+
+void checkLowMInput(torch::Tensor const& x, torch::Tensor const& weight, at::ScalarType dtype, int channels)
+{
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) > 0 && x.size(0) <= 8 && x.size(1) == 5120
+            && x.scalar_type() == at::kBFloat16 && x.is_contiguous()
+            && reinterpret_cast<uintptr_t>(x.data_ptr()) % 32 == 0,
+        "SM103 low-M requires 32-byte aligned contiguous CUDA BF16 [1..8,5120]");
+    TORCH_CHECK(weight.device() == x.device() && weight.is_contiguous() && weight.scalar_type() == dtype
+            && weight.sizes() == at::IntArrayRef({channels, 5120})
+            && reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+        "Invalid SM103 low-M weight");
+}
+
+torch::Tensor lowMRouterOp(torch::Tensor const& x, torch::Tensor const& weight)
+{
+    checkLowMInput(x, weight, at::kBFloat16, 384);
+    c10::cuda::CUDAGuard const guard(x.device());
+    TORCH_CHECK(sm103::isSupported(), "The low-M router requires SM103");
+    auto out = torch::empty({x.size(0), 384}, x.options().dtype(at::kFloat));
+    sm103::launchRouterSm103(static_cast<__nv_bfloat16 const*>(x.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(weight.data_ptr()), out.data_ptr<float>(), static_cast<int>(x.size(0)),
+        at::cuda::getCurrentCUDAStream());
+    return out;
+}
+
+torch::Tensor lowMGateUpOp(
+    torch::Tensor const& x, torch::Tensor const& weight, torch::Tensor const& scales, double limit)
+{
+    checkLowMInput(x, weight, at::kFloat8_e4m3fn, 768);
+    c10::cuda::CUDAGuard const guard(x.device());
+    TORCH_CHECK(sm103::isSupported(), "The low-M gate-up projection requires SM103");
+    TORCH_CHECK(scales.device() == x.device() && scales.is_contiguous() && scales.scalar_type() == at::kByte
+            && scales.sizes() == at::IntArrayRef({768, 160}),
+        "Expected linear UE8M0 scales [768,160]");
+    TORCH_CHECK(limit > 0 && static_cast<float>(at::BFloat16(static_cast<float>(limit))) == limit,
+        "Expected a positive BF16 SwiGLU limit");
+    auto out = torch::empty({x.size(0), 384}, x.options());
+    sm103::launchGateUpSm103(static_cast<__nv_bfloat16 const*>(x.data_ptr()),
+        static_cast<uint8_t const*>(weight.data_ptr()), scales.data_ptr<uint8_t>(),
+        static_cast<__nv_bfloat16*>(out.data_ptr()), static_cast<int>(x.size(0)), static_cast<float>(limit),
+        at::cuda::getCurrentCUDAStream());
+    return out;
+}
+
 bool mhcSm103SupportedOp()
 {
     return sm103::isSupported();
@@ -586,7 +668,13 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "int tile_m=1, Tensor? norm_weight=None, float norm_eps=0.0, "
         "Tensor? pre_mix_ext=None, Tensor(h!)? pre_mix_out=None) -> ()");
 
+    m.def("low_m_router_sm103(Tensor x, Tensor weight) -> Tensor");
+    m.def("low_m_gate_up_sm103(Tensor x, Tensor weight, Tensor scales, float limit) -> Tensor");
     m.def("mhc_sm103_supported() -> bool");
+    m.def(
+        "mhc_dkg_obar_sm103(Tensor latent, Tensor weight, Tensor scales, Tensor residual, Tensor post, "
+        "Tensor comb, Tensor pre, Tensor norm, Tensor global_scale, Tensor table, float eps, int rank) "
+        "-> (Tensor, Tensor, Tensor, Tensor)");
     m.def(
         "mhc_coef_sm103("
         "Tensor residual, Tensor weight, Tensor scale, Tensor base, "
@@ -625,6 +713,9 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
     m.impl("mhc_hc_head_apply", &mhcHcHeadApplyOp);
     m.impl("mhc_post_mapping", &mhcPostMappingOp);
     m.impl("mhc_fused_hc", &mhcFusedHcOp);
+    m.impl("mhc_dkg_obar_sm103", &mhcDkgObarSm103Op);
+    m.impl("low_m_router_sm103", &lowMRouterOp);
+    m.impl("low_m_gate_up_sm103", &lowMGateUpOp);
     m.impl("mhc_coef_sm103", &mhcCoefSm103Op);
     m.impl("mhc_post_collapse_norm_sm103", &mhcPostCollapseNormSm103Op);
     m.impl("mhc_rms_norm_mxfp8_1280_sm103", &mhcRmsNormMxfp81280Sm103Op);

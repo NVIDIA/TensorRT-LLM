@@ -79,6 +79,7 @@ class _FakeMapping:
         self.pp_rank = 0
         self.cp_size = 1
         self.cp_rank = 0
+        self.tp_group_index = 0
         self.local_rank = 3
         self.tp_group_pg = tp_group_pg
         self.multi_node = False

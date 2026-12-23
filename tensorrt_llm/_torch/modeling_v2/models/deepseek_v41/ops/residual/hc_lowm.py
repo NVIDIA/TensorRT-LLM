@@ -149,6 +149,13 @@ class HcLamportWorkspace(OpWrapper):
         return "ipc" if strategy in (AllReduceStrategy.AUTO, AllReduceStrategy.ONESHOT) else None
 
 
+def replica_lamport_workspace(mapping):
+    """Build the row-split workspace once for the target's split boundaries."""
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import ReplicaLamportWorkspace
+
+    return ReplicaLamportWorkspace(mapping) if mapping.moe_replica_size == 3 else None
+
+
 def moe_unfinalized(
     shared: torch.Tensor, fc2: torch.Tensor, scales: torch.Tensor, perm: torch.Tensor
 ):

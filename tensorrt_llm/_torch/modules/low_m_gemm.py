@@ -1601,6 +1601,21 @@ def mxfp8_lowm_index_query(
     return data.view(torch.int8), scales
 
 
+def sm103_dense_supported(x: torch.Tensor, weight: torch.Tensor, channels: int) -> bool:
+    """Six-row TP8 verification and the two local rows of a three-replica verification."""
+    return (
+        x.shape[0] in (2, 6)
+        and x.shape[1] == 5120
+        and weight.shape == (channels, 5120)
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 32 == 0
+        and weight.data_ptr() % 16 == 0
+        and get_env_enable_pdl()
+        and torch.ops.trtllm.mhc_sm103_supported()
+    )
+
+
 def bf16_lowm_linear(
     x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype = torch.float32
 ) -> torch.Tensor:

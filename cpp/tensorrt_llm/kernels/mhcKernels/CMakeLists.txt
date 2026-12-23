@@ -40,7 +40,8 @@ endif()
 # SM103-only 256-bit and Hardware-Cluster mHC / Norm / Quant / TopkReduce stack.
 # Built solely for sm_103a when 103 is requested; compiles fail-closed stubs
 # (PLACEHOLDER_KERNELS) when sm_103 is not in the build target list.
-set(SRC_SM103_CU sm103MhcKernels.cu sm103NormQuantKernels.cu)
+set(SRC_SM103_CU sm103MhcKernels.cu sm103NormQuantKernels.cu sm103DkgObar.cu
+                 sm103LowMDense.cu)
 add_library(mhcSm103Kernels_src OBJECT ${SRC_SM103_CU})
 set_cuda_architectures(mhcSm103Kernels_src 103)
 set_property(TARGET mhcSm103Kernels_src PROPERTY POSITION_INDEPENDENT_CODE ON)

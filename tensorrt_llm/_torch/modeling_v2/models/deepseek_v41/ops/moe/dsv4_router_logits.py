@@ -91,8 +91,12 @@ class Dsv4RouterLogits(OpWrapper):
             ):  # DeepSeek-V4.1's opt-in (`moe_router_partials_small_m`)
                 return rlp.router_logit_partials(x, weight)
         from tensorrt_llm._torch.custom_ops.torch_custom_ops import router_gemm_autotuned
+        from tensorrt_llm._torch.modules.low_m_gemm import sm103_dense_supported
 
-        return router_gemm_autotuned(x if x.is_contiguous() else x.contiguous(), weight)
+        x = x.contiguous()
+        return router_gemm_autotuned(
+            x, weight, use_sm103_low_m=sm103_dense_supported(x, weight, 384)
+        )
 
     def reference(
         self, x: torch.Tensor, weight: torch.Tensor, partials: bool = False

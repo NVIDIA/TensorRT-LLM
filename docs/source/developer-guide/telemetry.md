@@ -253,6 +253,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `moe_config.megamoe_fuse_shared_expert` | `bool` | `value` |  |
 | `moe_config.use_low_precision_moe_combine` | `bool` | `value` |  |
 | `moe_expert_parallel_size` | `int\|none` | `value` |  |
+| `moe_replica_size` | `literal` | `categorical` | `1`, `3` |
 | `moe_tensor_parallel_size` | `int\|none` | `value` |  |
 | `multimodal_config.encoder_cache_max_bytes` | `int` | `value` |  |
 | `multimodal_config.encoder_scheduling_policy` | `enum[MultimodalEncoderSchedulingPolicy]` | `categorical` | `DISABLED`, `DEFAULT`, `EAGER` |

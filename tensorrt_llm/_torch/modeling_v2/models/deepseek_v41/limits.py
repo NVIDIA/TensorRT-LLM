@@ -849,15 +849,23 @@ def default_refused(
     """What the default fallback target (`flash_nvfp4__sm_103__default`) does not run."""
     refused = _common_refused(model_config, llm_args) + _spec_refused(model_config, "default")
     mapping = model_config.mapping
+    replicas = getattr(mapping, "moe_replica_size", 1)
+    if replicas > 1 and (
+        replicas != 3
+        or mapping.tp_size != 8
+        or mapping.moe_ep_size != 1
+        or mapping.enable_attention_dp
+    ):
+        refused.append("MoE replicas require three attention TP8 groups with MoE EP1")
     layout = (
-        mapping.world_size,
+        mapping.world_size // replicas,
         bool(mapping.enable_attention_dp),
         mapping.moe_tp_size,
         mapping.moe_ep_size,
     )
     if getattr(mapping, "enable_lm_head_tp_in_adp", False) and not mapping.enable_attention_dp:
         refused.append("enable_lm_head_tp_in_adp without attention DP")
-    if mapping.tp_size != mapping.world_size:
+    if mapping.tp_size * replicas != mapping.world_size:
         refused.append(f"tp_size {mapping.tp_size} != world_size {mapping.world_size}")
     if not mapping.enable_attention_dp and mapping.tp_size not in _ATTENTION_TP:
         refused.append(

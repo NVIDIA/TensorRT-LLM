@@ -42,6 +42,27 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 
+@pytest.mark.cpu_only
+def test_replica_decisions_use_the_same_draft_and_accepted_length(monkeypatch):
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSv4DSparkWorker.__new__(DSv4DSparkWorker)
+    worker.mapping = Mapping(world_size=24, tp_size=8, rank=19, moe_replica_size=3)
+
+    def gather(values, sizes, ranks):
+        assert sizes is None and ranks == [3, 11, 19]
+        return [torch.cat((value + 2, value + 1, value)) for value in values]
+
+    monkeypatch.setattr(torch.ops.trtllm, "allgather_list", gather)
+    tokens = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
+    lengths = torch.tensor([1, 1], dtype=torch.int32)
+    accepted, counts = worker._replica_decisions(tokens, lengths)
+    (draft,) = worker._replica_decisions(tokens[:, 1:])
+    assert torch.equal(accepted, tokens + 2)
+    assert torch.equal(counts, lengths + 2)
+    assert torch.equal(draft, accepted[:, 1:])
+
+
 @pytest.mark.parametrize("layer_ids", [None, []])
 def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
     spec = SimpleNamespace(

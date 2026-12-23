@@ -281,6 +281,17 @@ _COLD_PAGE_FORMAT_CASES = [
             {"multimodal_config": {"encoder_data_parallel_size": 0}},
             False,
         ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "moe_replica_size": 3,
+                "tensor_parallel_size": 8,
+                "moe_expert_parallel_size": 1,
+                "modeling_v2": "require",
+            },
+            True,
+        ),
+        (generator.SERVE_SCHEMA, {"moe_replica_size": 2}, False),
         (generator.SERVE_SCHEMA, {"num_serve_frontends": 0}, False),
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {}}, True),
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {"batch_sizes": [1, 2, 4]}}, True),

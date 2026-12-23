@@ -262,6 +262,8 @@ CASES = [
     _case("cep2", "cep2"),
     _case("tep8-dspark", "tep8", modes=("unset", "auto", "require")),
     _case("tep8", "tep8", spec=None),
+    _case("tp8-three-replicas", "tep8", target=_DEFAULT_TARGET, modes=("require",),
+          mapping=dict(world_size=24, moe_replica_size=3, moe_ep_size=1, moe_tp_size=8, gpus_per_node=4)),
     _case("dep8-dspark", "dep8", modes=("unset", "auto", "require")),
     _case("dep8", "dep8", spec=None),
     _case("dep8-lm-head-tp", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True)),

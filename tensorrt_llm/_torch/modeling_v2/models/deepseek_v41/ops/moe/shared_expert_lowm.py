@@ -70,7 +70,18 @@ class SharedExpertLowm(OpWrapper):
         if lim is not None and swiglu_out_supported(x.shape[0], x.shape[1], w13, lim):
             # as the built-in shared expert (#22359): gate | up stores the clamped SwiGLU itself and releases the
             # down GEMM right after its own dependency wait (two launches, the three launches' bits)
-            hidden = mxfp8_lowm_linear(x, w13, s13, swiglu_out_limit=lim, release_after_wait=True)
+            from tensorrt_llm._torch.modules.low_m_gemm import sm103_dense_supported
+
+            if (
+                sm103_dense_supported(x, w13, 768)
+                and s13.is_contiguous()
+                and s13.shape == (768, 160)
+            ):
+                hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, w13, s13, lim)
+            else:
+                hidden = mxfp8_lowm_linear(
+                    x, w13, s13, swiglu_out_limit=lim, release_after_wait=True
+                )
             return mxfp8_lowm_linear(hidden, w2, s2)
         gate_up = mxfp8_lowm_linear(x, w13, s13)
         return mxfp8_lowm_linear(swiglu(gate_up, swiglu_limit=lim), w2, s2)

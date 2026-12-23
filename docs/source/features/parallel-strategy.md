@@ -199,6 +199,28 @@ Then set `--config parallel_config.yaml` in `trtllm-serve` or `trtllm-bench`.
 The product of `moe_tensor_parallel_size` and `moe_expert_parallel_size` must equal `tensor_parallel_size`.
 ```
 
+#### MoE replicas for DeepSeek-V4.1 Flash
+
+The SM103 NVFP4 text target can use three MPI groups of eight GPUs in one NVLink domain.
+All groups process the same requests. Each group stores a full set of expert shards.
+The default `moe_replica_size` is 1. To select three groups, launch 24 ranks with this configuration.
+
+```yaml
+modeling_v2: require
+tensor_parallel_size: 8
+moe_expert_parallel_size: 1
+moe_replica_size: 3
+enable_attention_dp: false
+disable_mm_encoder: true
+```
+
+Use one pipeline stage and one context-parallel rank. In a six-row decode step for a single request,
+each group computes two FFN rows and shares them with all three groups before the next layer.
+The last FFN and steps with other row counts use full rows. For DSpark, corresponding TP ranks
+share the first replica's accepted tokens, lengths and draft tokens before advancing to the next step.
+Warm up before graph capture. A missing publication in the row exchange causes a CUDA error after
+five seconds. Restart the affected workers together.
+
 ## Wide Expert Parallelism (Wide-EP)
 
 Wide Expert Parallelism (Wide-EP) is TensorRT LLM's advanced solution for large-scale MoE model inference. It addresses the challenges of traditional expert parallelism through intelligent load balancing and expert replication strategies.
