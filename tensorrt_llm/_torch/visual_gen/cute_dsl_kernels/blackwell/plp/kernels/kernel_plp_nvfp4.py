@@ -2474,6 +2474,16 @@ class BlackwellPlpAttentionForward:
                 query_coordinate
             )
             kv_head = cute.make_layout(heads, stride=((0, 1), heads[0][1]))(curr_block_coord[2])
+            loop_args = (
+                stage,
+                kv_tiles,
+                last_valid_keys,
+                stats_args,
+                pipeline_args_,
+                value_args_,
+                atom_args,
+                tensor_args_,
+            )
             # The two branches run the same softmax loop. `scores_bounded` is a compile-time option,
             # thus each branch has its own copy of the loop, and the warp selects one copy here.
             #
@@ -2488,27 +2498,11 @@ class BlackwellPlpAttentionForward:
                 q_sf_tensor, ksf_bounds, query_head, kv_head, row, seqlen_q, row_mult
             ):
                 stats_args, pipeline_args_ = self.prepared_softmax_loop(
-                    stage,
-                    kv_tiles,
-                    last_valid_keys,
-                    stats_args,
-                    pipeline_args_,
-                    value_args_,
-                    atom_args,
-                    tensor_args_,
-                    scores_bounded=True,
+                    *loop_args, scores_bounded=True
                 )
             else:
                 stats_args, pipeline_args_ = self.prepared_softmax_loop(
-                    stage,
-                    kv_tiles,
-                    last_valid_keys,
-                    stats_args,
-                    pipeline_args_,
-                    value_args_,
-                    atom_args,
-                    tensor_args_,
-                    scores_bounded=False,
+                    *loop_args, scores_bounded=False
                 )
             (
                 _,
