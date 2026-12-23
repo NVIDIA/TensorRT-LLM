@@ -16,11 +16,11 @@ os.environ["TLLM_DISABLE_MPI"] = "1"
 
 from types import SimpleNamespace
 from typing import Callable
-from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
+from test_common.visual_gen import record_token_tags
 
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
@@ -139,27 +139,6 @@ def _stabilize_model_weights(model):
                 p.data.uniform_(-0.01, 0.01)
 
 
-def _record_token_tags(tags: list[list[int]]) -> object:
-    """Patch VANILLA to record the token tags of each call."""
-    from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
-
-    forward = VanillaAttention.forward
-
-    def record(
-        self: VanillaAttention,
-        q: torch.Tensor,
-        k: torch.Tensor | None = None,
-        v: torch.Tensor | None = None,
-        **kwargs: object,
-    ) -> torch.Tensor:
-        token_tags = kwargs["token_tags"]
-        assert isinstance(token_tags, torch.Tensor)
-        tags.append(token_tags.tolist())
-        return forward(self, q, k, v, **kwargs)
-
-    return patch.object(VanillaAttention, "forward", record)
-
-
 def _rank_major_tags(txt_seq: int, img_seq: int, world_size: int) -> list:
     """Tags after the all-to-all: the [text | image] shards of each rank in rank order."""
     return ([1] * (txt_seq // world_size) + [0] * (img_seq // world_size)) * world_size
@@ -202,7 +181,7 @@ def _logic_flux1_ulysses_forward(rank, world_size):
     txt_ids = torch.randn(txt_seq, 3, device=device)
 
     tags = []
-    with torch.no_grad(), _record_token_tags(tags):
+    with torch.no_grad(), record_token_tags(tags):
         output = model(
             hidden_states=hidden_states,
             encoder_hidden_states=encoder_hidden_states,
@@ -325,7 +304,7 @@ def _logic_flux2_ulysses_forward(rank, world_size):
     txt_ids = torch.randn(txt_seq, 4, device=device)
 
     tags = []
-    with torch.no_grad(), _record_token_tags(tags):
+    with torch.no_grad(), record_token_tags(tags):
         output = model(
             hidden_states=hidden_states,
             encoder_hidden_states=encoder_hidden_states,

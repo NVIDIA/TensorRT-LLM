@@ -19,6 +19,7 @@ from unittest import mock
 import pytest
 import torch
 import torch.nn.functional as F
+from test_common.visual_gen import record_token_tags
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
@@ -583,27 +584,6 @@ def test_flux2_mlp_fp4_guard_requires_static_output_quant(monkeypatch):
     assert not attn._can_project_mlp_out_from_fp4()
 
 
-def _record_token_tags(tags: list[list[int]]) -> mock._patch:
-    """Patch VANILLA to record the token tags of each call."""
-    from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
-
-    forward = VanillaAttention.forward
-
-    def record(
-        self: VanillaAttention,
-        q: torch.Tensor,
-        k: torch.Tensor | None = None,
-        v: torch.Tensor | None = None,
-        **kwargs: object,
-    ) -> torch.Tensor:
-        token_tags = kwargs["token_tags"]
-        assert isinstance(token_tags, torch.Tensor)
-        tags.append(token_tags.tolist())
-        return forward(self, q, k, v, **kwargs)
-
-    return mock.patch.object(VanillaAttention, "forward", record)
-
-
 class TestFluxTransformer(unittest.TestCase):
     """Unit tests for FLUX transformer models."""
 
@@ -825,7 +805,7 @@ class TestFluxTransformer(unittest.TestCase):
         txt_ids = torch.zeros(batch_size, text_seq_len, 3, device=self.DEVICE)
 
         tags = []
-        with torch.no_grad(), _record_token_tags(tags):
+        with torch.no_grad(), record_token_tags(tags):
             output = model(
                 hidden_states=hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
@@ -882,7 +862,7 @@ class TestFluxTransformer(unittest.TestCase):
         txt_ids = torch.zeros(text_seq_len, 4, device=self.DEVICE)
 
         tags = []
-        with torch.no_grad(), _record_token_tags(tags):
+        with torch.no_grad(), record_token_tags(tags):
             output = model(
                 hidden_states=hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
