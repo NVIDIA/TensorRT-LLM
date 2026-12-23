@@ -8322,7 +8322,9 @@ def _beam_attention_module():
     return _attention
 
 
-def _beam_env(window: Optional[int], kv_scale: Optional[float] = None) -> _PagedAttnEnv:
+def _beam_env(
+    window: Optional[int], kv_scale: Optional[float] = None, *, max_batch: int = 1
+) -> _PagedAttnEnv:
     """The Beam rank geometry over a BF16 pool or, with ``kv_scale``, over an e4m3 pool
     written with that scale."""
     fp8 = {}
@@ -8338,7 +8340,7 @@ def _beam_env(window: Optional[int], kv_scale: Optional[float] = None) -> _Paged
         head_dim=BEAM_D,
         tokens_per_block=32,
         num_blocks=64,
-        max_batch=1,
+        max_batch=max_batch,
         max_blocks_per_seq=24,
         attention_window_size=window,
         **fp8,
@@ -8724,30 +8726,45 @@ def _capture_beam_steps(env: _PagedAttnEnv, rows_list) -> Dict[int, _CapturedBea
 
 
 @pytest.mark.parametrize("kv_scale", [0.5, 2.0])
-def test_beam_fp8_competing_keys_preserve_qk_scale(kv_scale):
-    """Compare the first key's softmax weight with FP32 attention in prefill and decode."""
-    env = _beam_env(BEAM_WINDOW, kv_scale)
-    qkv = torch.zeros(3, BEAM_HQ + 2 * BEAM_HKV, BEAM_D, dtype=torch.bfloat16, device="cuda")
-    # The first key leads by 12 / sqrt(128). Only its value is one, so the output
-    # exposes its probability. All inputs are exactly representable at both scales.
-    qkv[:, :BEAM_HQ, :12] = 1
-    qkv[0, BEAM_HQ : BEAM_HQ + BEAM_HKV, :12] = 1
-    qkv[0, BEAM_HQ + BEAM_HKV :] = 1
-    packed = qkv.flatten(1)
+@pytest.mark.parametrize(
+    "paged,rows", [(False, 1), (True, 1), (True, BEAM_P)], ids=["unpaged", "paged", "verify"]
+)
+def test_beam_fp8_competing_keys_preserve_qk_scale(kv_scale, paged, rows):
+    """Expose the first key's softmax weight in prefill, decode and mixed verification."""
+    env = _beam_env(BEAM_WINDOW, kv_scale, max_batch=2)
 
-    context = _beam_prefill(env, 2, packed[:2])
-    _compare(context, env.reference(packed[:2], [2], [0], [0], MASK_CAUSAL))
-    decode = env.call_op(
-        packed[2:],
-        [1],
-        0,
-        [0],
-        MASK_CAUSAL,
-        ctx_lens_override=[2],
-        use_paged_context_fmha=True,
-        op_overrides=_beam_overrides(env, 1),
-    )
-    _compare(decode, env.reference(packed[2:], [1], [0], [2], MASK_CAUSAL))
+    def check(lengths, num_contexts, request_ids):
+        cached = [env.cached_len(rid) for rid in request_ids]
+        qkv = torch.zeros(
+            sum(lengths), BEAM_HQ + 2 * BEAM_HKV, BEAM_D, dtype=torch.bfloat16, device="cuda"
+        )
+        qkv[:, :BEAM_HQ, :12] = 1
+        if num_contexts:
+            # The fresh prompt's first key leads by 12 / sqrt(128). Only its value
+            # is nonzero, with opposite signs to distinguish the two requests.
+            qkv[0, BEAM_HQ : BEAM_HQ + BEAM_HKV, :12] = 1
+            qkv[0, BEAM_HQ + BEAM_HKV :] = 1 if request_ids[0] == 0 else -1
+        packed = qkv.flatten(1)
+        out = env.call_op(
+            packed,
+            lengths,
+            num_contexts,
+            request_ids,
+            MASK_CAUSAL,
+            use_paged_context_fmha=paged,
+            predicted_tokens_per_seq=rows,
+            op_overrides=_beam_overrides(env, rows),
+        )
+        # All K/V entries round-trip exactly at both scales.
+        _compare(out, env.reference(packed, lengths, request_ids, cached, MASK_CAUSAL))
+
+    env.add_request(0, 2)
+    check([2], 1, [0])
+    if rows == BEAM_P:
+        env.add_request(1, 2)
+        check([2, BEAM_P], 1, [1, 0])
+    else:
+        check([1], 0, [0])
 
 
 def _beam_peaked_qkv(env: _PagedAttnEnv, rows: int, hot=(), seed: int = 0) -> torch.Tensor:
