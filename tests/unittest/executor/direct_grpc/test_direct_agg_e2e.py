@@ -1634,3 +1634,49 @@ def test_make_direct_leader_runner_forwards_stop_grace_ms(
     )
     runner(cast(BaseWorker, SimpleNamespace()))
     assert recorded_grace == [4500]
+
+
+def test_one_model_spec_dec_restrictions_preserve_tighter_caller_caps() -> None:
+    """apply_one_model_spec_dec_restrictions must clamp caps instead of loosening smaller ones."""
+    from tensorrt_llm._torch.speculative import logit_edits
+    from tensorrt_llm.executor.worker_capabilities import apply_one_model_spec_dec_restrictions
+
+    sampler_caps = SimpleNamespace(
+        min_p=True,
+        logit_edits=True,
+        penalties=True,
+        raw_logprobs=True,
+    )
+    worker = SimpleNamespace(
+        llm_args=SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True),
+            ),
+        ),
+        engine=SimpleNamespace(
+            sampler=SimpleNamespace(sampling_capabilities=lambda: sampler_caps),
+        ),
+    )
+    caps = build_default_capabilities(vocab_size=128)
+    caps.sampling.logit_bias.max_entries = 16
+    caps.stop.max_bad_sequences = 64
+    caps.stop.max_bad_sequence_len = 64
+
+    assert apply_one_model_spec_dec_restrictions(worker, caps) is True
+    assert caps.sampling.logit_bias.max_entries == min(16, logit_edits.MAX_BIAS_TOKENS)
+    assert caps.stop.max_bad_sequences == min(64, logit_edits.MAX_BAD_WORDS)
+    assert caps.stop.max_bad_sequence_len == min(64, logit_edits.MAX_BAD_WORD_LEN)
+
+    inherited_caps = pb.capabilities_pb2.Capabilities()
+    inherited_caps.stop.max_sequences = 12
+    inherited_caps.stop.max_sequence_len = 8
+    assert apply_one_model_spec_dec_restrictions(worker, inherited_caps) is True
+    assert inherited_caps.sampling.logit_bias.max_entries == logit_edits.MAX_BIAS_TOKENS
+    assert inherited_caps.stop.max_bad_sequences == min(12, logit_edits.MAX_BAD_WORDS)
+    assert inherited_caps.stop.max_bad_sequence_len == min(8, logit_edits.MAX_BAD_WORD_LEN)
+
+    unset_caps = pb.capabilities_pb2.Capabilities()
+    assert apply_one_model_spec_dec_restrictions(worker, unset_caps) is True
+    assert unset_caps.sampling.logit_bias.max_entries == logit_edits.MAX_BIAS_TOKENS
+    assert unset_caps.stop.max_bad_sequences == logit_edits.MAX_BAD_WORDS
+    assert unset_caps.stop.max_bad_sequence_len == logit_edits.MAX_BAD_WORD_LEN

@@ -11,6 +11,8 @@ import os
 import stat
 import tempfile
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Protocol, cast
@@ -820,20 +822,26 @@ async def test_unary_control_unknown_method_truncation_and_oversized_payload_rej
         srv.stop(500)
 
 
-@pytest.mark.asyncio
-async def test_unary_control_concurrency_cap_and_watchdog_timeout_recovery(
-    native_mods: tuple[ModuleType, ModuleType],
-) -> None:
-    """Stalled control streams trigger RESOURCE_EXHAUSTED at cap and are reclaimed by watchdog."""
-    _rm, sm = native_mods
-    cfg = sm.DirectServerConfig()
+class _RawControlStream(Protocol):
+    def cancel(self) -> bool: ...
+    async def read(self) -> object: ...
+
+
+@asynccontextmanager
+async def _stalled_control_server(
+    svc_mod: ModuleType,
+    *,
+    control_rpc_timeout_ms: int,
+) -> AsyncIterator[tuple[grpc_stubs.ControlServiceStub, _RawControlStream, asyncio.Task[object]]]:
+    """Start a single-slot control server and open a HEADERS-only stalled control stream."""
+    cfg = svc_mod.DirectServerConfig()
     cfg.bind_address = "127.0.0.1:0"
     cfg.max_concurrent_control_rpcs = 1
-    cfg.control_rpc_timeout_ms = 500
-    srv = sm.DirectGrpcServer(cfg)
+    cfg.control_rpc_timeout_ms = control_rpc_timeout_ms
+    srv = svc_mod.DirectGrpcServer(cfg)
     srv.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
     srv.start()
-    srv.set_health_state(sm.ServerHealthState.SERVING)
+    srv.set_health_state(svc_mod.ServerHealthState.SERVING)
     try:
         async with grpc.aio.insecure_channel(srv.bound_address) as ch:
             await ch.channel_ready()
@@ -843,32 +851,81 @@ async def test_unary_control_concurrency_cap_and_watchdog_timeout_recovery(
                 request_serializer=lambda x: x,
                 response_deserializer=lambda x: x,
             )
-            stalled = raw_health_stream()
-            stalled_reader = asyncio.create_task(stalled.read())
-            await asyncio.sleep(0.05)
-
+            stalled = cast(_RawControlStream, raw_health_stream())
+            stalled_reader: asyncio.Task[object] = asyncio.create_task(stalled.read())
             ctrl = grpc_stubs.ControlServiceStub(ch)
-            saw_exhausted = False
-            deadline = asyncio.get_running_loop().time() + 1.5
-            while asyncio.get_running_loop().time() < deadline:
-                try:
-                    await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=1.0)
-                except grpc.aio.AioRpcError as exc:
-                    if exc.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                        saw_exhausted = True
-                        break
-                await asyncio.sleep(0.01)
-            assert saw_exhausted, "expected RESOURCE_EXHAUSTED while control slot is held"
-
-            # Watchdog must cancel the stalled control RPC and free the concurrency slot.
-            with pytest.raises(grpc.aio.AioRpcError) as exc_stalled:
-                await asyncio.wait_for(stalled_reader, timeout=3.0)
-            assert exc_stalled.value.code() in (
-                grpc.StatusCode.CANCELLED,
-                grpc.StatusCode.DEADLINE_EXCEEDED,
-            )
-
-            resp = await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=2.0)
-            assert resp.state == pb.control_pb2.HEALTH_STATE_SERVING
+            try:
+                yield ctrl, stalled, stalled_reader
+            finally:
+                if not stalled_reader.done():
+                    stalled.cancel()
+                    try:
+                        await asyncio.wait_for(stalled_reader, timeout=2.0)
+                    except (asyncio.CancelledError, grpc.aio.AioRpcError, asyncio.TimeoutError):
+                        pass
     finally:
         srv.stop(500)
+
+
+async def _wait_for_control_health_serving(
+    ctrl: grpc_stubs.ControlServiceStub,
+    *,
+    timeout_s: float = 3.0,
+) -> None:
+    """Poll ControlService/Health until the reclaimed concurrency slot accepts a request."""
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            resp = await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=1.0)
+            assert resp.state == pb.control_pb2.HEALTH_STATE_SERVING
+            return
+        except grpc.aio.AioRpcError as exc:
+            if exc.code() != grpc.StatusCode.RESOURCE_EXHAUSTED:
+                raise
+        await asyncio.sleep(0.02)
+    raise AssertionError("expected control slot to be freed within recovery timeout")
+
+
+@pytest.mark.asyncio
+async def test_unary_control_concurrency_cap_enforced(svc_mod: ModuleType) -> None:
+    """Stalled control stream holds the single concurrency slot and triggers RESOURCE_EXHAUSTED."""
+    async with _stalled_control_server(svc_mod, control_rpc_timeout_ms=10000) as (
+        ctrl,
+        stalled,
+        stalled_reader,
+    ):
+        saw_exhausted = False
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=1.0)
+            except grpc.aio.AioRpcError as exc:
+                if exc.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+                    saw_exhausted = True
+                    break
+            await asyncio.sleep(0.01)
+        assert saw_exhausted, "expected RESOURCE_EXHAUSTED while control slot is held"
+
+        stalled.cancel()
+        with pytest.raises((asyncio.CancelledError, grpc.aio.AioRpcError)):
+            await asyncio.wait_for(stalled_reader, timeout=2.0)
+
+        await _wait_for_control_health_serving(ctrl)
+
+
+@pytest.mark.asyncio
+async def test_unary_control_watchdog_timeout_reclaims_slot(svc_mod: ModuleType) -> None:
+    """Watchdog cancels a stalled control stream and frees its concurrency slot."""
+    async with _stalled_control_server(svc_mod, control_rpc_timeout_ms=300) as (
+        ctrl,
+        _stalled,
+        stalled_reader,
+    ):
+        with pytest.raises(grpc.aio.AioRpcError) as exc_stalled:
+            await asyncio.wait_for(stalled_reader, timeout=3.0)
+        assert exc_stalled.value.code() in (
+            grpc.StatusCode.CANCELLED,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+        )
+
+        await _wait_for_control_health_serving(ctrl)

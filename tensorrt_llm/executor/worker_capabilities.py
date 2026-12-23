@@ -28,6 +28,10 @@ def _positive_int(value: object) -> int:
     return 0
 
 
+def _tighten_cap(existing: int, limit: int) -> int:
+    return min(existing, limit) if existing > 0 else limit
+
+
 def resolve_worker_vocab_size(worker: object) -> int | None:
     """Resolve the model vocabulary size from a worker, engine, or model object."""
     if worker is None:
@@ -252,9 +256,16 @@ def apply_one_model_spec_dec_restrictions(
     if edits:
         from .._torch.speculative import logit_edits
 
-        sampling.logit_bias.max_entries = logit_edits.MAX_BIAS_TOKENS
-        stop.max_bad_sequences = logit_edits.MAX_BAD_WORDS
-        stop.max_bad_sequence_len = logit_edits.MAX_BAD_WORD_LEN
+        sampling.logit_bias.max_entries = _tighten_cap(
+            int(sampling.logit_bias.max_entries), logit_edits.MAX_BIAS_TOKENS
+        )
+        stop.max_bad_sequences = _tighten_cap(
+            int(stop.max_bad_sequences) or int(stop.max_sequences), logit_edits.MAX_BAD_WORDS
+        )
+        stop.max_bad_sequence_len = _tighten_cap(
+            int(stop.max_bad_sequence_len) or int(stop.max_sequence_len),
+            logit_edits.MAX_BAD_WORD_LEN,
+        )
     else:
         sampling.logit_bias.max_entries = 0
         stop.max_bad_sequences = 0
