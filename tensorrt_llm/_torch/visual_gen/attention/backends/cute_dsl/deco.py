@@ -24,7 +24,8 @@ Q head in place.
 forward_with_lse also returns the FP32 log-sum-exp [B, H, SQ] in natural log for Ring and
 Attention2D merges. The kernels write log2 units in [B, SQ, H] order. With Q/K smoothing,
 that LSE reflects centered K, so the backend adds q k_mean^T / sqrt(D). A delegated call
-computes LSE from FP32 scores.
+computes LSE from FP32 scores. Ring and Attention2D reject key_padding_mask on sharded
+self-attention, so remote K/V blocks never receive a rank-local padding mask.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
 and those of all valid text/audio rows by the remaining weight. A single valid group gets
@@ -55,8 +56,9 @@ except (ImportError, OSError) as e:
 # Performance thresholds, including preparation. Short text refiners stay on VANILLA.
 MIN_SEQ_LEN = _deco_eligibility.SELF_ATTENTION_MIN_SEQ_LEN
 MIN_CROSS_SEQ_LEN = _deco_eligibility.CROSS_ATTENTION_MIN_SEQ_LEN
-# Query rows per chunk of the FP32 scores of a delegated LSE
+# Query rows and FP32 score budget (256 MiB) per chunk of a delegated LSE.
 LSE_CHUNK_ROWS = 1024
+LSE_CHUNK_SCORES = 1 << 26
 
 
 def supported_v_dtypes() -> tuple[str, ...]:
@@ -284,8 +286,10 @@ class DeCoAttention(AttentionBackend):
         scale = 1.0 / math.sqrt(q.shape[3])
         lse = torch.empty(q.shape[0], q.shape[2], q.shape[1], dtype=torch.float32, device=q.device)
         keys = torch.arange(k.shape[1], device=q.device)
-        for r0 in range(0, q.shape[1], LSE_CHUNK_ROWS):
-            r1 = min(r0 + LSE_CHUNK_ROWS, q.shape[1])
+        scores_per_row = q.shape[0] * q.shape[2] * k.shape[1]
+        chunk_rows = max(1, min(LSE_CHUNK_ROWS, LSE_CHUNK_SCORES // max(1, scores_per_row)))
+        for r0 in range(0, q.shape[1], chunk_rows):
+            r1 = min(r0 + chunk_rows, q.shape[1])
             scores = q[:, r0:r1].transpose(1, 2).float() @ kf.transpose(2, 3) * scale
             if valid is not None:
                 scores.masked_fill_(~valid[:, None, None, :], -math.inf)
