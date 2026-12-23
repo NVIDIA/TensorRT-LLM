@@ -1916,7 +1916,7 @@ def _eig_body(
     docstring). When DIRECTIONS == 0 with smoothing, only the record of the (batch, head) is written.
 
     * The launch is a programmatic dependent of the clear launch and releases its own dependent at once: the V pass
-      launched beside it touches only the original V, the hot tile, its own outputs and its words of gmax.
+      launched beside it touches only the original V, the key order, its own outputs and its words of gmax.
     * The body is the schedule of the CTA: each step runs on the threads its docstring names; each sync_threads is the
       CTA barrier that publishes what the steps since the barrier before it wrote to shared memory (_gram and
       _cluster_repair have barriers of their own, the last of which publishes their result).

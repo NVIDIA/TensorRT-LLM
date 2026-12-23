@@ -86,7 +86,7 @@ from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN
 from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
 from .constants import BASES, DEFAULT_QK, RESCALE_THRESHOLDS, Lens
-from .inputs import Compensation, rank_pair, sample_rows
+from .inputs import Compensation, key_order, rank_pair, sample_rows
 from .runtime import Basis
 
 
@@ -331,6 +331,7 @@ def prepare(
     k_mean: torch.Tensor | None = None,
     valid_kv_lens: torch.Tensor | None = None,
     valid_q_lens: torch.Tensor | None = None,
+    key_tags: torch.Tensor | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -496,7 +497,17 @@ def prepare(
     comp = Compensation(
         rank, bases, q_weight, rows_q, rows_k, map_rows, basis, grams, qk_smoothing, k_mean
     )
-    buffers = family.prepare(q, k, v, workspace, pv, lens, comp, qk)
+    if key_tags is not None and (not torch.is_tensor(key_tags) or key_tags.numel() != kv_shape[1]):
+        raise ValueError(
+            f"key_tags must be a tensor of {kv_shape[1]} tags, got {type(key_tags).__name__}"
+        )
+    perm = key_order(
+        kv_shape[1],
+        device,
+        key_tags=key_tags,
+        valid_kv_lens=None if lens is None else lens.keys,
+    )
+    buffers = family.prepare(q, k, v, workspace, pv, lens, comp, perm, qk)
     if compensated and basis is None:
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:

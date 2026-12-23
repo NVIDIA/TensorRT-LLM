@@ -115,6 +115,7 @@ def prepare(
     pv: str,
     lens: Lens | None,
     comp: Compensation,
+    perm: torch.Tensor,
     qk: str = DEFAULT_QK,
 ) -> dict[str, torch.Tensor]:
     """Carve the buffers of a call from the workspace and fill the operands from raw q, k, v, on the current stream."""
@@ -126,7 +127,7 @@ def prepare(
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, kernel.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, lens, comp, qk)
+    kernel.prepare(q, k, v, buffers, lens, comp, perm, qk)
     return buffers
 
 

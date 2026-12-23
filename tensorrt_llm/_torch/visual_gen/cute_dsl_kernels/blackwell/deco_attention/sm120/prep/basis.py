@@ -56,7 +56,6 @@ from ...common.expmath import (
     warp_max,
     warp_sum,
 )
-from ...common.hot_tile import perm_pitch
 from ...common.mem import (
     cp_async16,
     gptr,
@@ -1488,18 +1487,16 @@ def tile_live(tl, SK, H, T, lens_p):
 
 
 class VTile(NamedTuple):
-    """A key tile of V: batch element bb, K/V head hv, the address of its first perm entry, whether it has moved
-    keys (nonzero) and its last key below SK."""
+    """A key tile of V: batch element bb, K/V head hv, the address of its first perm entry and its last key below SK."""
 
     bb: object
     hv: object
     perm: object
-    moved: object
     last: object
 
 
 class VRows(NamedTuple):
-    """V as the V readers read it. With a hot tile, a key tile with moved keys reads its rows through perm."""
+    """V as the V readers read it: every key tile reads its rows through the key permutation ``perm``."""
 
     v_p: object
     SK: object
@@ -1508,19 +1505,15 @@ class VRows(NamedTuple):
     head_groups: object
     TK: object
     perm: object = None
-    moved: object = None
+    per_batch: bool = False
 
     def tile(self, bb, hv, tt):
         """Return the VTile of key tile tt of batch element bb and K/V head hv."""
         if self.perm is None:
-            return VTile(bb, hv, None, None, None)
-        bg = Int64(bb) * Int64(self.H // self.head_groups) + Int64(hv)
-        w = ld_global_nc_b32_hint_pred(
-            self.moved + (bg * Int64(self.TK) + Int64(tt)) * 16, Int32(1), "evict_last", 4
-        )
-        moved = Int32((w[0] | w[1] | w[2] | w[3]) != Uint32(0))
-        perm = self.perm + (bg * Int64(perm_pitch(self.SK)) + Int64(tt) * 128) * 4
-        return VTile(bb, hv, perm, moved, cutlass.min(self.SK - tt * 128, 128) - 1)
+            return VTile(bb, hv, None, None)
+        b_off = Int64(bb) * Int64(self.SK) if self.per_batch else Int64(0)
+        perm = self.perm + (b_off + Int64(tt) * 128) * 4
+        return VTile(bb, hv, perm, cutlass.min(self.SK - tt * 128, 128) - 1)
 
     def row(self, t, key, row):
         """Return the row of V that position key of tile t reads. row is the row in key order."""
@@ -1531,24 +1524,22 @@ class VRows(NamedTuple):
         return tok_addr(self.v_p, t.bb, row, t.hv, self.SK, self.VP) + Int64(cc * 16)
 
     def group(self, t, cc, grp, k0):
-        """Return the row addresses of group16 for chunk cc of 16-key group grp of tile t, or None without a hot
-        tile."""
+        """Return the row addresses of group16 for chunk cc of 16-key group grp of tile t."""
         if self.perm is None:
             return None
         return lambda kk: self.addr(t, self.row(t, 16 * grp + kk, k0 + kk), cc)
 
 
-def v_rows(v_p, SK, VP, H, head_groups, TK, hot=None):
-    """Return the VRows of a V reader. hot is None or the addresses (perm, moved) of the hot tile."""
-    return VRows(v_p, SK, VP, H, head_groups, TK, *(hot or (None, None)))
+def v_rows(v_p, SK, VP, H, head_groups, TK, perm=None, per_batch=False):
+    """Return the VRows of a V reader. perm is the global address of the key permutation."""
+    return VRows(v_p, SK, VP, H, head_groups, TK, perm, per_batch)
 
 
 @cute.jit
 def _perm_row(t, key, row):
-    """Return the row that position key of tile t reads: its perm entry if the tile has moved keys, else row."""
+    """Return the row that position key of tile t reads through perm."""
     if cutlass.const_expr(t.perm is not None):
-        if t.moved != 0:
-            row = load_invariant(Int32, t.perm + Int64(cutlass.min(key, t.last)) * 4)
+        return load_invariant(Int32, t.perm + Int64(cutlass.min(key, t.last)) * 4)
     return row
 
 

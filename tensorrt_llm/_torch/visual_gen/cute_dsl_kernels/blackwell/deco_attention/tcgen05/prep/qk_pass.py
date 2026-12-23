@@ -120,7 +120,8 @@ from .basis import (
 from .encode import sfv_tile_bytes
 from .quant import absmax, quant16, quant16_dq_knownmax, quant32_mxf8, quant32_mxf8_dq_knownmax
 
-QK_THREADS = 22 * 32  # 16 math warps, load warp 16, MMA warp 17, compensation warps 18-21
+QK_THREADS = 30 * 32  # 16 math, load 16, MMA 17, comp 18-21, K-load 22-29
+K_LOAD_WARPS = 8
 # Basis rows of a block that the load warp stages through registers (_stage_basis), the rest by cp.async: all 16
 # rows, and 8 with lengths for NVFP4 codes or fused smoothing, where the load warp holds more state.
 U_REG_ROWS = 16
@@ -239,7 +240,7 @@ def _init_barriers(bars, ring):
     """Thread 0: every mbarrier of the CTA, with the arrivals of one phase (16 on AFULL, 4 on each DEMPTY, else one);
     ring: those of the projection ring too."""
     for i in range(X_STAGES):
-        cute.arch.mbarrier_init(sptr(Int64, bars + 8 * (B_XFULL + i)), 1)
+        cute.arch.mbarrier_init(sptr(Int64, bars + 8 * (B_XFULL + i)), 1 + K_LOAD_WARPS)
         cute.arch.mbarrier_init(sptr(Int64, bars + 8 * (B_XEMPTY + i)), 1)
     for i in range(2):
         cute.arch.mbarrier_init(sptr(Int64, bars + 8 * (B_XRFULL + i)), 1)
@@ -539,19 +540,60 @@ def _stage_basis(st, ut_addrs, bh, ucount):
 
 
 @cute.jit
+def _k_load_warps(st):
+    """K-load warps (22..25): gather K rows through perm into X ring stages in parallel across all 4 sub-partitions."""
+    kw = st.warp - Int32(22)
+    cc = st.lane & 15
+    hw = st.lane >> 4
+    rows_per_warp = 128 // K_LOAD_WARPS
+    r_start = kw * Int32(rows_per_warp)
+    kind, sblk, bh, h, b, nbk = _first_tile(st)
+    for i in cutlass.range(st.n):
+        xs = i % X_STAGES
+        mbar_wait_bounded(st.bars + 8 * (B_XEMPTY + xs), ((i // X_STAGES) + 1) & 1)
+        if kind == 1:
+            k_base = (
+                st.k_ptr
+                + Int64(b) * Int64(st.SK) * Int64(st.KP)
+                + Int64(h // st.HEAD_GROUPS) * Int64(256)
+                + Int64(cc) * Int64(16)
+            )
+            p_base = st.perm_ptr + (
+                (
+                    Int64(b) * Int64(st.SK)
+                    if cutlass.const_expr(st.lens is not None or st.k_lens is not None)
+                    else Int64(0)
+                )
+                + Int64(sblk * 128)
+            ) * Int64(4)
+            xa = st.x_base + xs * 32768 + (cc >> 3) * 16384
+            rem = st.SK - sblk * 128
+            last = cutlass.max(rem - Int32(1), Int32(0))
+            for step in cutlass.range(rows_per_warp // 2, unroll=4):
+                r = r_start + step * 2 + hw
+                tok = load_invariant(Int32, p_base + Int64(cutlass.min(r, last)) * Int64(4))
+                dst = xa + r * 128 + (((cc & 7) ^ (r & 7)) << 4)
+                nb = cutlass.select_(r < rem, Int32(16), Int32(0))
+                cp_async16(dst, k_base + Int64(tok) * Int64(st.KP), nb)
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.fence_proxy("async.shared", space="cta")
+        _warp_arrive(st, B_XFULL + xs)
+        kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
+
+
+@cute.jit
 def _load_warp(st, ut_addrs, scales):
-    """Load warp (16): stage the U operand of each (batch, head) from the basis at ut_addrs; copy tiles to the X ring.
+    """Load warp (16): stage the U operand of each (batch, head) from the basis at ut_addrs; copy Q tiles to the X ring.
 
     * _stage_basis waits UEMPTY and arrives on UFULL at the first tile of a (batch, head): with two U stages before
       the copy of that tile, with one stage after it. The one stage is released by the projections of the tile
       before, and the MMA warp rotates the first tile ahead of them: its copy must be on the way.
-    * A tile waits XEMPTY of its ring stage (the rotation that read the stage is done); its TMA copy completes XFULL.
-    * The k tile of head h is copied from head h // st.HEAD_GROUPS of k (st.HEAD_GROUPS: the Q heads per head of k).
+    * A tile waits XEMPTY of its ring stage (the rotation that read the stage is done); Q copies via TMA and K is
+      gathered by _k_load_warps, completing XFULL.
     """
     gQ = cute.local_tile(st.tma_q.tma_tensor, (128, 128), (None, 0, None))
-    gK = cute.local_tile(st.tma_k.tma_tensor, (128, 128), (None, 0, None))
     tQs, tQg = _x_views(st, st.tma_q, gQ)
-    tKs, tKg = _x_views(st, st.tma_k, gK)
     bh_prev = Int32(-1)
     ucount = Int32(-1)
     kind, sblk, bh, h, b, nbk = _first_tile(st)
@@ -576,12 +618,12 @@ def _load_warp(st, ut_addrs, scales):
                 cute.arch.store(sptr(Int32, st.slot_base + (i & 7) * 4), slot)
         xs = i % X_STAGES
         mbar_wait_bounded(st.bars + 8 * (B_XEMPTY + xs), ((i // X_STAGES) + 1) & 1)
-        if st.lane == 0:
-            cute.arch.mbarrier_arrive_and_expect_tx(
-                sptr(Int64, st.bars + 8 * (B_XFULL + xs)), 32768
-            )
-        cute.arch.sync_warp()
         if kind == 0:
+            if st.lane == 0:
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    sptr(Int64, st.bars + 8 * (B_XFULL + xs)), 32768
+                )
+            cute.arch.sync_warp()
             cute.copy(
                 st.tma_q.atom,
                 tQg[(None, sblk, (h, b))],
@@ -589,12 +631,7 @@ def _load_warp(st, ut_addrs, scales):
                 tma_bar_ptr=st.bars_p + (B_XFULL + xs),
             )
         else:
-            cute.copy(
-                st.tma_k.atom,
-                tKg[(None, sblk, (h // st.HEAD_GROUPS, b))],
-                tKs[(None, xs)],
-                tma_bar_ptr=st.bars_p + (B_XFULL + xs),
-            )
+            _warp_arrive(st, B_XFULL + xs)
         if cutlass.const_expr(st.urows > 0 and st.u_stages == 1):
             if bh != bh_prev:
                 ucount = ucount + 1
@@ -1275,7 +1312,9 @@ def _math_warps(st, codes, scales, gmax):
 def _qk_body(
     tiled_mma,
     tma_q,
-    tma_k,
+    k_ptr,
+    KP,
+    perm_ptr,
     hadamard,
     ut_addrs,
     q4,
@@ -1446,9 +1485,11 @@ def _qk_body(
         u_stages=u_stages,
         d_layout=d_layout,
         sfv_tile=sfv_tile,
-        # the TMA of q and k and the MMA slice that partitions their tiles
+        # the TMA of q, permuted gather state for k, and the MMA slice that partitions their tiles
         tma_q=tma_q,
-        tma_k=tma_k,
+        k_ptr=k_ptr,
+        KP=KP,
+        perm_ptr=perm_ptr,
         thr_mma=thr_mma,
     )
     # One role per warp; the global addresses a role reads or writes are read from the tensors in its branch.
@@ -1460,6 +1501,8 @@ def _qk_body(
         )
     elif warp == 17:
         _mma_warp(st)
+    elif warp >= 22:
+        _k_load_warps(st)
     elif warp >= 18:
         if cutlass.const_expr(QK_DTYPE == "mxfp8"):
             _compensation_warps_mxf8(
@@ -1551,7 +1594,9 @@ def _live_k_tiles(k_lens, SK, NB, H, batch, bidx, gdim):
 def qk_kernel(
     tiled_mma: cute.TiledMma,
     tma_q: cpasync.TmaInfo,
-    tma_k: cpasync.TmaInfo,
+    k_ptr: Int64,
+    KP: Int32,
+    perm_ptr: Int64,
     hadamard: cute.Tensor,
     ut_q: cute.Tensor,
     ut_k: Int64,
@@ -1578,7 +1623,9 @@ def qk_kernel(
     _qk_body(
         tiled_mma,
         tma_q,
-        tma_k,
+        k_ptr,
+        KP,
+        perm_ptr,
         hadamard,
         (Int64(ut_q.iterator.toint()), ut_k) if SEPARATE else (Int64(ut_q.iterator.toint()),),
         q4,
@@ -1603,7 +1650,9 @@ def qk_kernel(
 def qk_smooth_kernel(
     tiled_mma: cute.TiledMma,
     tma_q: cpasync.TmaInfo,
-    tma_k: cpasync.TmaInfo,
+    k_ptr: Int64,
+    KP: Int32,
+    perm_ptr: Int64,
     hadamard: cute.Tensor,
     ut_q: cute.Tensor,
     ut_k: Int64,
@@ -1631,7 +1680,9 @@ def qk_smooth_kernel(
     _qk_body(
         tiled_mma,
         tma_q,
-        tma_k,
+        k_ptr,
+        KP,
+        perm_ptr,
         hadamard,
         (Int64(ut_q.iterator.toint()), ut_k) if SEPARATE else (Int64(ut_q.iterator.toint()),),
         q4,

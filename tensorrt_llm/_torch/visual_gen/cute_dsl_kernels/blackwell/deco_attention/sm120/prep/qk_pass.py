@@ -39,8 +39,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import bf16x2, f2u, quad_max, round_m3, u2f, warp_max
-from ...common.hot_tile import SCORE_PARTS
+from ...common.expmath import bf16x2, f2u, quad_max, round_m3, warp_max
 from ...common.mem import gptr, load_invariant, load_vector, row_addr, sptr, store_vector, tok_addr
 from ...constants import (
     COMP_CHANNELS,
@@ -64,8 +63,6 @@ from ..valid_len import valid_len
 from .basis import of_side
 
 QK_THREADS = 256
-# most Q heads per K/V head for which the Q'/K' pass scores the keys (register limit)
-SCORE_GROUPS = 2
 # block scales of a key tile of Q' or K': one per token and 16 channels, in the atom layout of the QK MMA
 TILE_SCALES = QK_SCALE_ATOMS * 512
 K_CHUNKS = QK_CHANNELS // 32
@@ -247,11 +244,22 @@ def _item_coords(item, T, TK, BH, H):
     return side * BH + bh, tile, side, bh, bb, bh - bb * H
 
 
-def _rows_base(qk, pitches, head_groups, side, bb, hh, rg, S, t):
-    """The address of rows rg, rg + 8 of the side's tensor: qk, pitches = (those of q, those of k)."""
+def _row_addrs(qk, pitches, head_groups, side, bb, hh, rg, seqs, t, perm_p, per_batch):
+    """Return the global addresses of rows rg and rg + 8 of the side's tensor (K gathered through perm)."""
     head = of_side(Int32, (hh, hh // head_groups), side)
+    S = of_side(Int32, seqs, side)
+    pitch = of_side(Int64, pitches, side)
+    base_ptr = of_side(Int64, qk, side)
+    if side == 0:
+        a = tok_addr(base_ptr, bb, rg, head, S, pitch) + t * 8
+        return a, a + pitch * 8
+    SK = seqs[1]
+    pbase = perm_p + (Int64(bb) * Int64(SK) if cutlass.const_expr(per_batch) else Int64(0)) * 4
+    tok_a = load_invariant(Int32, pbase + Int64(cutlass.min(rg, SK - 1)) * 4)
+    tok_b = load_invariant(Int32, pbase + Int64(cutlass.min(rg + 8, SK - 1)) * 4)
     return (
-        tok_addr(of_side(Int64, qk, side), bb, rg, head, S, of_side(Int64, pitches, side)) + t * 8
+        tok_addr(base_ptr, bb, tok_a, head, SK, pitch) + t * 8,
+        tok_addr(base_ptr, bb, tok_b, head, SK, pitch) + t * 8,
     )
 
 
@@ -274,58 +282,19 @@ def _item_len(item, T, TK, BH, H, B, lens, seqs):
     return _side_len(lens, cutlass.min(bb, B - 1), side, seqs)
 
 
-def _load_rows(afn, base, rstride, rg, nv, live=None):
-    """A fragments of rows rg, rg + 8 into afn[4a + 0/1], afn[4a + 2/3] (channels 16a + 4t + 0..3); zero from row nv."""
+def _load_rows(afn, base_a, base_b, rg, nv, live=None):
+    """A fragments of rows at base_a, base_b into afn[4a + 0/1], afn[4a + 2/3] (channels 16a + 4t + 0..3); zero from row nv."""
 
     def ok(row):
         return Int32(row < nv) if live is None else live & Int32(row < nv)
 
     for a in range(8):
-        wa = ld_global_nc_b32_hint_pred(base + a * 32, ok(rg), "evict_first", 2)
-        wb = ld_global_nc_b32_hint_pred(base + rstride * 8 + a * 32, ok(rg + 8), "evict_first", 2)
+        wa = ld_global_nc_b32_hint_pred(base_a + a * 32, ok(rg), "evict_first", 2)
+        wb = ld_global_nc_b32_hint_pred(base_b + a * 32, ok(rg + 8), "evict_first", 2)
         afn[4 * a] = wa[0]
         afn[4 * a + 1] = wa[1]
         afn[4 * a + 2] = wb[0]
         afn[4 * a + 3] = wb[1]
-
-
-def _score_words(af, t):
-    """Return the words of the K row that thread t scores (row g on an even t, g + 8 on an odd one), in the channel
-    order of k_score_kernel."""
-    odd = (t & 1) != 0
-    kv = []
-    for a in range(8):
-        own = [Uint32(cutlass.select_(odd, af[4 * a + 2 + i], af[4 * a + i])) for i in range(2)]
-        send = [Uint32(cutlass.select_(odd, af[4 * a + i], af[4 * a + 2 + i])) for i in range(2)]
-        recv = [cute.arch.shuffle_sync_bfly(send[i], offset=Int32(1)) for i in range(2)]
-        kv += [Uint32(cutlass.select_(odd, recv[i], own[i])) for i in range(2)]
-        kv += [Uint32(cutlass.select_(odd, own[i], recv[i])) for i in range(2)]
-    return kv
-
-
-def _head_score(kv, t, bb, head, H, sums_p):
-    """Return the score of the row kv for Q head `head`. It adds the products in the order of k_score_kernel, so both
-    give the same bits."""
-    means = (
-        sums_p
-        + ((Int64(bb) * Int64(SCORE_PARTS) * Int64(H) + Int64(head)) * 128 + Int64((t >> 1) * 8))
-        * 4
-    )
-    parts = []
-    for a in range(8):
-        m0 = load_invariant(Float32, means + a * 64, 4)
-        m1 = load_invariant(Float32, means + a * 64 + 16, 4)
-        m = [m0[e] for e in range(4)] + [m1[e] for e in range(4)]
-        part = Float32(0.0)
-        for e in range(8):
-            w = kv[4 * a + e // 2]
-            x = u2f(w << Uint32(16)) if e % 2 == 0 else u2f(w & Uint32(0xFFFF0000))
-            part = part + x * m[e]
-        parts.append(part)
-    s1 = [parts[a] + parts[a + 4] for a in range(4)]
-    s2 = [s1[a] + s1[a + 2] for a in range(2)]
-    s3 = s2[0] + s2[1]
-    return s3 + cute.arch.shuffle_sync_bfly(s3, offset=Int32(2))
 
 
 @cute.jit
@@ -380,6 +349,7 @@ def qk_kernel(
     nitems: Int32,
     ncta: Int32,
     lens,
+    perm_p: Int64,
     *,
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
@@ -387,14 +357,12 @@ def qk_kernel(
     head_groups: cutlass.Constexpr,
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
-    hot_score=None,
 ):
     """Run the Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile).
 
     * SQ, T and SK, TK: the tokens and the 128-token tiles of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): the k tile of head h reads head h // head_groups.
-    * hot_score: None, or the addresses of the hot tile's Q mean rows and key scores. The pass then writes the key
-      scores in place of k_score_kernel.
+    * perm_p: global address of the key permutation (``[1, SK]`` or ``[B, SK]`` when key lengths are given).
     * lens: None, or the valid lengths (constants.Lens).
     """
     tid, _, _ = cute.arch.thread_idx()
@@ -467,6 +435,7 @@ def qk_kernel(
     held = Int32(0)
     nlen = Int32(0)
 
+    per_batch = lens is not None and (lens.seq is not None or lens.kv is not None)
     if item_lo < item_hi:
         _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, TK, BH, H)
         rg0 = tile0 * 128 + warp * 16 + g
@@ -474,23 +443,10 @@ def qk_kernel(
         if cutlass.const_expr(lens is not None):
             held = nv0
             nlen = _item_len(item_lo + 1, T, TK, BH, H, B, lens, seqs)
-        _load_rows(
-            afn,
-            _rows_base(
-                (q_p, k_p),
-                pitches,
-                head_groups,
-                side0,
-                bb0,
-                hh0,
-                rg0,
-                of_side(Int32, seqs, side0),
-                t,
-            ),
-            of_side(Int64, pitches, side0),
-            rg0,
-            nv0,
+        base_a0, base_b0 = _row_addrs(
+            (q_p, k_p), pitches, head_groups, side0, bb0, hh0, rg0, seqs, t, perm_p, per_batch
         )
+        _load_rows(afn, base_a0, base_b0, rg0, nv0)
     for item in cutlass.range(item_lo, item_hi, unroll=1):
         for i in cutlass.range_constexpr(32):
             af[i] = afn[i]
@@ -506,36 +462,20 @@ def qk_kernel(
         else:
             nvn = nlen
             nlen = _item_len(item + 2, T, TK, BH, H, B, lens, seqs)
-        _load_rows(
-            afn,
-            _rows_base(
-                (q_p, k_p),
-                pitches,
-                head_groups,
-                nside,
-                nbb,
-                nhh,
-                nrg,
-                of_side(Int32, seqs, nside),
-                t,
-            ),
-            of_side(Int64, pitches, nside),
+        base_an, base_bn = _row_addrs(
+            (q_p, k_p),
+            pitches,
+            head_groups,
+            nside,
+            cutlass.min(nbb, B - 1),
+            nhh,
             nrg,
-            nvn,
-            nok,
+            seqs,
+            t,
+            perm_p,
+            per_batch,
         )
-        if cutlass.const_expr(hot_score is not None):
-            if (side != 0) & (hh % head_groups == 0):
-                # the maximum over the Q heads of the group; the words are rebuilt per head to save registers
-                best = _head_score(_score_words(af, t), t, bb, hh, H, hot_score[0])
-                for i in cutlass.range_constexpr(1, head_groups):
-                    best = cute.arch.fmax(
-                        best, _head_score(_score_words(af, t), t, bb, hh + i, H, hot_score[0])
-                    )
-                key = tile * 128 + warp * 16 + g + 8 * (t & 1)
-                if (t < 2) & (key < SK):
-                    row = Int64(bb * (H // head_groups) + hh // head_groups) * Int64(SK)
-                    cute.arch.store(gptr(Float32, hot_score[1] + (row + Int64(key)) * 4), best)
+        _load_rows(afn, base_an, base_bn, nrg, nvn, nok)
         live = cutlass.const_expr(lens is None) or tile * 128 < held
         if live:
             if bhs != cur:

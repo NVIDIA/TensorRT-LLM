@@ -39,9 +39,11 @@ from .constants import MIN_SAMPLE_ROWS, SAMPLE_FRAC
 from .inputs import (
     basis_inputs,
     capture_graph,
+    key_order,
     modality_grams,
     modality_grams_and_k_mean,
     modality_k_mean,
+    prefix_lengths,
     rank_pair,
     sample_count,
     sample_rows,
@@ -129,9 +131,7 @@ def run_attention(
         kv_token_tags = torch.zeros(seq_len_kv, dtype=torch.int32, device=q.device)
     valid_lengths = None
     if key_padding_mask is not None:
-        valid_lengths = key_padding_mask.to(device=q.device, dtype=torch.bool).sum(
-            dim=1, dtype=torch.int32
-        )
+        valid_lengths = prefix_lengths(key_padding_mask, q.device)
 
     # The kernels take grouped K/V heads as they are: Q head i attends K/V head
     # i // (num_heads // num_kv_heads).
@@ -179,6 +179,7 @@ def run_attention(
             qk_smoothing=qk_smoothing,
             k_mean=k_mean,
             valid_kv_lens=None if shared_sequence else valid_lengths,
+            key_tags=kv_token_tags if kv_token_tags is not None else token_tags,
         )
         if not with_lse:
             return attention(operands, torch.empty_like(q))
@@ -246,6 +247,7 @@ __all__ = [
     "capture_graph",
     "default_rank",
     "ineligible_reason",
+    "key_order",
     "max_comp_channels",
     "min_seq_len",
     "modality_grams",
