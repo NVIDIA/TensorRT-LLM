@@ -3818,6 +3818,12 @@ def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict
     )
 
 
+def test_host_helper_schema_covers_all_runtime_gates() -> None:
+    from tensorrt_llm.llmapi.llm_args import _KV_CACHE_HOST_HELPER_FIELDS
+
+    assert set(generator._HOST_HELPER_FIELDS_ON) == set(_KV_CACHE_HOST_HELPER_FIELDS)
+
+
 @pytest.mark.parametrize(
     ("kv_cache_config", "loop", "valid"),
     [

@@ -7255,7 +7255,6 @@ class TestPendingTransferResponseFlush:
         executor._adp_clear_packed_sync_state = Mock()
         executor._process_close_out_iter_stats = Mock()
         executor._report_unprocessed_context = Mock()
-        executor._kv_connector_terminate_requests = Mock()
         executor._maybe_emit_quiescent_stats = Mock()
         executor._start_response_staging_iteration = Mock()
         executor._stage_begin = Mock()
@@ -7275,6 +7274,12 @@ class TestPendingTransferResponseFlush:
         helper.num_pending = Mock(side_effect=lambda kind: pending_closes[0])
         executor._start_kv_host_helper = Mock(return_value=helper)
 
+        def _terminate_late_request() -> None:
+            # The previous close must have drained before any late terminations.
+            assert pending_closes[0] == 0
+            pending_closes[0] = 1
+
+        executor._kv_connector_terminate_requests = Mock(side_effect=_terminate_late_request)
         kv_mgr = Mock()
         kv_mgr._helper_releases = True
 
@@ -7296,7 +7301,7 @@ class TestPendingTransferResponseFlush:
         PyExecutor._executor_loop_overlap(executor)
 
         assert pending_closes[0] == 0
-        assert kv_mgr.flush_deferred_closes.call_count >= 1
+        executor._kv_connector_terminate_requests.assert_called_once_with()
 
 
 class TestOneModelMTPDraftTokenScheduling:

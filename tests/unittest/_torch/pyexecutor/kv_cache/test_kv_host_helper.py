@@ -732,6 +732,25 @@ def test_cancelled_prefetches_leave_the_helper_queue() -> None:
     manager.impl._prefetch_reuse_to_gpu.assert_called_once()
 
 
+def test_failed_helper_close_aborts_reuse_reset_before_publication() -> None:
+    manager, caches = _manager([7])
+    manager.enable_deferred_close(True)
+    helper = manager.enable_host_helper(None, releases=True, start_thread=False)
+    caches[7].close.side_effect = RuntimeError("release failed")
+    manager.free_resources(_finished(7, generation_only=True))
+    helper.begin_wait()
+    assert helper.run_one()
+    helper.end_wait()
+
+    on_cleared = Mock()
+    with pytest.raises(RuntimeError, match="release failed"):
+        manager.reset_reuse_state(on_cleared=on_cleared)
+
+    manager.impl.clear_reusable_blocks.assert_not_called()
+    on_cleared.assert_not_called()
+    assert list(manager._failed_deferred_closes) == [caches[7]]
+
+
 def test_a_reuse_reset_withdraws_queued_prefetches_first() -> None:
     manager, helper = _prefetch_manager(limit=8)
     manager._sharing = None
