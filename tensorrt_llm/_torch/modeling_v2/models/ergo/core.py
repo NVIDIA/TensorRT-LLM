@@ -1707,6 +1707,11 @@ class PagedModel(ErgoModel):
 
         if self.spec_worker is not None:
             self.spec_worker.enable_paged_verification()
+            mapping = model_config.mapping
+            if (mapping.tp_size == 8 and not mapping.enable_attention_dp) or (
+                mapping.tp_size == 16 and mapping.enable_attention_dp
+            ):
+                self.spec_worker.enable_ergo_kv(self.draft_model)
 
     @staticmethod
     def requires_kv_cache_manager_v2(pretrained_config: PretrainedConfig | None = None) -> bool:

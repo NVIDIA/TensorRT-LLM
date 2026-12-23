@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Single-request Ergo draft positions, embeddings and paged attention indices."""
+"""Ergo draft positions, embeddings and paged attention indices."""
 
 from __future__ import annotations
 
@@ -169,34 +169,37 @@ def _advance_kernel(
     dummy,
     capacity,
     num_rows,
+    batch,
     GUARD: tl.constexpr,
-    S: tl.constexpr,
 ):
-    slot = tl.load(slots)
-    row = tl.load(rows)
+    request = tl.program_id(0)
+    slot = tl.load(slots + request)
+    row = tl.load(rows + request)
     _check((slot >= 0) & (slot < capacity) & (row >= 0) & (row < num_rows))
-    n = tl.load(accepted).to(tl.int64)
-    i = tl.arange(0, S)
-    old = tl.load(lengths + i, mask=i < capacity, other=0)
-    new = tl.minimum(old + tl.where(i == slot, n, 0), max_ctx)
-    new = tl.where(i == dummy, 0, new)
-    length = tl.sum(tl.where(i == slot, new, 0), 0)
+    n = tl.load(accepted + request).to(tl.int64)
+    # Live slots are unique and bounded on assignment.
+    # All padded requests can share the dummy slot. Only one program clears it.
+    old = tl.load(lengths + slot, mask=slot != dummy, other=0)
+    length = tl.where(slot == dummy, 0, tl.minimum(old + n, max_ctx))
     allocated = tl.maximum(tl.load(counts + row) * 32 - 8, 0)
     if GUARD:
         _check(length <= allocated)
-    tl.store(lengths + i, new, mask=i < capacity)
+    tl.store(lengths + slot, length, mask=slot != dummy)
+    if request == 0:
+        tl.store(lengths + dummy, 0)
     # A partial first page remains the append destination until the base is reached.
     bounded = tl.minimum(length, allocated)
     base = tl.load(bases + slot)
-    tl.store(out, tl.maximum(bounded - base * 32, 0))
-    tl.store(out + 1, tl.minimum(base, bounded // 32))
+    tl.store(out + request, tl.maximum(bounded - base * 32, 0))
+    tl.store(out + batch + request, tl.minimum(base, bounded // 32))
     tl.store(seq_lens + row, 9)
 
 
 @triton.jit
-def _rebase_kernel(rows, out, tables, read, width, TILE: tl.constexpr):
-    row = tl.load(rows).to(tl.int64)
-    shift = tl.load(out + 1)
+def _rebase_kernel(rows, out, tables, read, width, batch, TILE: tl.constexpr):
+    request = tl.program_id(1)
+    row = tl.load(rows + request).to(tl.int64)
+    shift = tl.load(out + batch + request)
     j = tl.program_id(0) * TILE + tl.arange(0, TILE)
     src = tl.minimum(j + shift, width - 1)
     page = tl.load(tables + row * width + src, mask=j < width, other=0)
@@ -221,13 +224,15 @@ def gen_prepare_b(
     seq_lens: torch.Tensor | None,
     step_width: int,
 ) -> torch.Tensor | None:
-    """Advance one slot and write its read view. Leave the absolute write table intact."""
+    """Advance slots and write rebased views. Leave the absolute write table intact."""
+    batch = slots.numel()
     if (
         (page_size, block_size, step_width) != (32, 8, 9)
         or not lengths.is_cuda
-        or slots.shape != (1,)
-        or rows.shape != (1,)
-        or accepted.shape != (1,)
+        or not batch
+        or slots.shape != (batch,)
+        or rows.shape != (batch,)
+        or accepted.shape != (batch,)
         or accepted.dtype not in (torch.int32, torch.int64)
         or tables.ndim != 2
         or tables.shape != read.shape
@@ -235,7 +240,7 @@ def gen_prepare_b(
         or not tables.shape[1]
         or tables.dtype != torch.int32
         or read.dtype != torch.int32
-        or not 0 <= dummy < lengths.numel() <= 32
+        or not 0 <= dummy < lengths.numel()
         or bases.shape != lengths.shape
         or seq_lens is None
         or seq_lens.ndim != 1
@@ -247,8 +252,8 @@ def gen_prepare_b(
         )
     ):
         return None
-    out = lengths.new_empty(2)
-    _advance_kernel[(1,)](
+    out = lengths.new_empty(2 * batch)
+    _advance_kernel[(batch,)](
         slots,
         rows,
         accepted,
@@ -261,13 +266,15 @@ def gen_prepare_b(
         dummy,
         lengths.numel(),
         min(tables.shape[0], counts.numel(), seq_lens.numel()),
+        batch,
         GUARD=unified,
-        S=triton.next_power_of_2(lengths.numel()),
         num_warps=1,
     )
     width = tables.shape[1]
-    _rebase_kernel[(triton.cdiv(width, 2048),)](rows, out, tables, read, width, TILE=2048)
-    return out[:1]
+    _rebase_kernel[(triton.cdiv(width, 2048), batch)](
+        rows, out, tables, read, width, batch, TILE=2048
+    )
+    return out[:batch]
 
 
 @triton.jit
