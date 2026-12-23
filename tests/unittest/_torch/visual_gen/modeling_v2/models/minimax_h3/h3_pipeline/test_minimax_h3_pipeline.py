@@ -2891,8 +2891,12 @@ def _recipe(deco_attention: bool) -> BaseQuantAttentionConfig:
 
 @pytest.mark.parametrize(
     ("backend", "recipe"),
-    [("CUTEDSL", None), ("CUDNN", None), ("FLASHINFER", _recipe(False))],
-    ids=["CUTEDSL", "CUDNN", "quantized-FLASHINFER"],
+    [
+        ("CUTEDSL", QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")),
+        ("CUDNN", None),
+        ("FLASHINFER", _recipe(False)),
+    ],
+    ids=["quantized-CUTEDSL", "CUDNN", "quantized-FLASHINFER"],
 )
 def test_pipeline_rejects_unvalidated_ulysses_attention(
     backend: str, recipe: BaseQuantAttentionConfig | None

@@ -2237,14 +2237,14 @@ files = [
 
 [[package]]
 name = "smart-open"
-version = "10.0.5"
+version = "10.0.6"
 description = "Utils for streaming large files (S3, HDFS, GCS, SFTP, Azure Blob Storage, gzip, bz2, zst...)"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "smart_open-10.0.5-py3-none-any.whl", hash = "sha256:50b74ad007def98e23bc6b3a7d622b042ed7f02f6475aef300fb9b605ea7aaf3"},
-    {file = "smart_open-10.0.5.tar.gz", hash = "sha256:143b31bea04eb0e7459edace4ee34b5512c431270836d6b70cfd73e69b7b3afd"},
+    {file = "smart_open-10.0.6-py3-none-any.whl", hash = "sha256:e8b3ec55711f11d7ddcaf551a82ad8cdd0a34180920e0e0b3fad7c4b16f92138"},
+    {file = "smart_open-10.0.6.tar.gz", hash = "sha256:9c80dde96594f2c7ca23d0ccca041f7e488598b723b48e4e20678a58ddc736ee"},
 ]
 
 [package.dependencies]

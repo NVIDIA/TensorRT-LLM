@@ -207,6 +207,14 @@ class DisaggregatedParams(OpenAIBaseModel):
     # Orchestrator -> generation worker: seconds since arrival at the orchestrator.
     orig_elapsed_s: Optional[float] = None
 
+    @field_validator("request_type")
+    @classmethod
+    def _lower_request_type(cls, value: str) -> str:
+        # The engine reads request_type in any letter case. Lower-cased once
+        # here, where a request is parsed, it reads the same in every route,
+        # router and check, which compare it to lower-case names.
+        return value.lower()
+
     @model_validator(mode="after")
     def validate_multimodal_spans(self) -> "DisaggregatedParams":
         if (self.multimodal_positions is None) != (self.multimodal_lengths
