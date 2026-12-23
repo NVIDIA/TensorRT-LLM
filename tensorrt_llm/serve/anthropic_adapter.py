@@ -36,6 +36,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
 
 from fastapi.responses import JSONResponse
 
+from tensorrt_llm._http_body_limit import RELAYED_REFUSAL_MESSAGE, is_relayed_refusal
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_counts
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.anthropic_protocol import (
@@ -117,18 +118,28 @@ def prompt_too_long_message(message: str) -> Optional[str]:
     return f"prompt is too long: {num_prompt_tokens} tokens > {max_context_length - 1} maximum"
 
 
+def anthropic_error_type(status_code: int) -> AnthropicErrorType:
+    """The Anthropic error type for an HTTP status another server answered with.
+
+    A 413 is ``request_too_large``, any other 4xx the client's
+    ``invalid_request_error`` and anything else an ``api_error``.
+    """
+    if status_code == 413:
+        return "request_too_large"
+    return "invalid_request_error" if 400 <= status_code < 500 else "api_error"
+
+
 def anthropic_chat_error_response(message: str, status_code: int) -> JSONResponse:
     """The Anthropic error for a failure the chat pipeline reported.
 
-    A 4xx is the client's ``invalid_request_error`` and anything else an
-    ``api_error``. A prompt longer than the context is answered as Anthropic
-    answers it: a 400 ``invalid_request_error`` in Anthropic's wording.
+    The type follows the status (anthropic_error_type). A prompt longer than
+    the context is answered as Anthropic answers it: a 400
+    ``invalid_request_error`` in Anthropic's wording.
     """
     too_long = prompt_too_long_message(message)
     if too_long is not None:
         return anthropic_error_response(too_long, "invalid_request_error", 400)
-    error_type = "invalid_request_error" if 400 <= status_code < 500 else "api_error"
-    return anthropic_error_response(message, error_type, status_code)
+    return anthropic_error_response(message, anthropic_error_type(status_code), status_code)
 
 
 # Seconds a streamed request is held before its response starts, for the
@@ -1254,12 +1265,12 @@ class AnthropicStreamReframer:
         frames.append(anthropic_sse(AnthropicMessageStopEvent()))
         return frames
 
-    def error(self, message: str) -> List[str]:
+    def error(self, message: str, error_type: AnthropicErrorType = "api_error") -> List[str]:
         """Close any open block, then surface an error event."""
         frames = self._close_block()
         frames.append(
             anthropic_sse(
-                AnthropicErrorEvent(error=AnthropicError(type="api_error", message=message))
+                AnthropicErrorEvent(error=AnthropicError(type=error_type, message=message))
             )
         )
         return frames
@@ -1512,7 +1523,13 @@ async def _reframe_openai_stream(
             for frame in closing_frames:
                 yield frame
             return
-        for frame in reframer.error("Internal server error"):
+        if is_relayed_refusal(e):
+            # A disaggregated generation server refused its request, which is larger than the
+            # context server's: it also carries the prompt token IDs and the context handoff.
+            frames = reframer.error(RELAYED_REFUSAL_MESSAGE, "request_too_large")
+        else:
+            frames = reframer.error("Internal server error")
+        for frame in frames:
             yield frame
     finally:
         # Stops the task reading the upstream when this stream ends early.

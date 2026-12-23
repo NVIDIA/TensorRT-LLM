@@ -114,6 +114,15 @@ Inference Endpoints
 
 After you start the server, you can send inference requests through completions API, Chat API and Responses API, which are compatible with corresponding OpenAI APIs. We use `TinyLlama-1.1B-Chat-v1.0 <https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0>`_ for examples in the following sections.
 
+Request Body Limit
+~~~~~~~~~~~~~~~~~~
+
+The HTTP servers of ``trtllm-serve`` apply a request body limit. The limit covers the inference servers of every role, VisualGen, multimodal encoder and embedding servers included, and the disaggregated frontend. A body whose ``Content-Length`` is over the limit gets HTTP 413 before the server passes any of it on. A body sent in chunks is counted as the server reads it. Once the count passes the limit, the server answers 413 and discards the rest of the body. Middleware given with ``--middleware`` runs before the limit, so one that reads the body reads all of it. A route that does not use its body, such as ``/health``, never reads it, so the body is not counted. The refusal is an OpenAI error with type ``RequestTooLargeError``, or an Anthropic ``request_too_large`` error under ``/v1/messages``. The disaggregated frontend relays a server's refusal in the same form. A refusal after a streamed response has started ends the stream instead. The stream then ends with an Anthropic ``request_too_large`` error event, or a Responses ``error`` event with code ``request_too_large``. A streamed Responses request also gets HTTP 200 when the refusal comes while the frontend reads the relayed stream. That error event can then be the first event. A refusal that comes before the relayed stream starts, such as the context server's, is an HTTP 413. ``/v1/decisions`` and ``/v1/systemone`` keep their own 32 MiB limit and error formats.
+
+The request body limit follows the per-request embeddings limits: ``TRTLLM_MM_EMBEDS_MAX_BYTES`` for image and video embeddings, and ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES`` when the server accepts prompt embeddings. It is 3/2 of these limits, which covers their base64 encoding, plus 64 MiB for the rest of the request. With the default limits, the request body limit is 448 MiB, or 472 MiB with ``--enable_prompt_embeds``. Raising an embeddings limit raises the request body limit with it, and lowering one lowers it. A VisualGen server's limit is a fixed 448 MiB, which admits its largest image edit request. Text, inline media, media uploads and JSON escapes (such as ``\/`` in base64) can take more than these allowances. Such a request can be refused even within the embeddings and media limits. The disaggregated frontend refuses prompt embeddings, so it counts only ``TRTLLM_MM_EMBEDS_MAX_BYTES``, read from its own environment. Set the same limits on the frontend and on every context and generation server. Generation servers also receive the prompt token IDs and the context handoff. These additions can take a request close to the limit over it after the context phase. The disaggregated coordinator limits bodies to 16 MiB and refuses with a MessagePack error body.
+
+The request body limit bounds one request, not the memory of many concurrent large requests. Deployments that take requests from untrusted clients should limit concurrent connections, for example in a reverse proxy in front of the server.
+
 Chat API
 ~~~~~~~~
 
@@ -375,9 +384,12 @@ the video's grid and timing.
 .. note::
    The embedding parts of one request share a byte limit,
    ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB). Every server built on
-   ``OpenAIServer`` reads it at startup, VisualGen and embedding servers
-   included, so a bad value stops the launch. The ``trtllm-serve
-   disaggregated`` frontend and the ``--grpc`` servers do not read it. Like ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES``, it counts
+   ``OpenAIServer`` reads it at startup, embedding servers included, so a
+   bad value stops the launch. The standalone VisualGen server ignores it and
+   keeps its 448 MiB request body limit. The ``trtllm-serve
+   disaggregated`` frontend reads it at startup to set its HTTP request body
+   limit. The ``--grpc`` servers do not read it. Like
+   ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES``, it counts
    decoded bytes. The server checks the base64 length, less an allowance for
    line breaks, before it decodes anything. Then it counts each decoded
    payload again. The limit applies to ``image_embeds`` and ``video_embeds``
@@ -410,6 +422,10 @@ the video's grid and timing.
    untrusted clients, drop them at a gateway, or set
    ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every server of the deployment, which
    refuses every embeddings part with a 400.
+   It also lowers the request body limit (`Request Body Limit`_) to 64 MiB,
+   or 88 MiB with ``--enable_prompt_embeds``. Without prompt embeddings, a
+   request with more than about 48 MiB of inline media then gets a 413.
+   VisualGen servers keep 448 MiB.
 
 **Audio**
 

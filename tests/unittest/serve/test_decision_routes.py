@@ -6,14 +6,17 @@ import asyncio
 import gzip
 import json
 import sys
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from starlette.requests import Request
 from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput
 from test_common.serve.routes import effective_routes
 
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.decision import routes
@@ -220,6 +223,16 @@ def test_embedding_server_with_decision_head_mounts_endpoints(serve_env, monkeyp
     server = serve_env.build_openai_server(AggConfig(role=ServerRole.EMBEDDING))
     paths = {path for path, _ in effective_routes(server.app)}
     assert {"/v1/systemone", "/v1/decisions"} <= paths
+    # Both routes bound their own body and refuse it in their protocol's envelope.
+    limiters = [m for m in server.app.user_middleware if m.cls is RequestBodyLimitMiddleware]
+    exempt = {("POST", "/v1/systemone"), ("POST", "/v1/decisions")}
+    assert [m.kwargs["exempt_routes"] for m in limiters] == [exempt]
+    client = serve_env.client(server.app, lifespan=False)
+    headers = {"content-type": "application/json", "content-length": str((32 << 20) + 1)}
+    for route, envelope in [("systemone", "detail"), ("decisions", "error")]:
+        response = client.post(f"/v1/{route}", content=b"{}", headers=headers)
+        assert response.status_code == 413
+        assert envelope in response.json()
 
 
 def test_openai_returns_all_400_answers_in_order(serve_env, scoring):
@@ -434,7 +447,57 @@ def _nested(depth):
     return value
 
 
-def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
+def _chunks(mib: int) -> Iterator[bytes]:
+    """``mib`` MiB of spaces in 1 MiB chunks, sent without a declared length."""
+    for _ in range(mib):
+        yield b" " * (1 << 20)
+
+
+@pytest.mark.parametrize(
+    "declared, chunks, refused",
+    [
+        (b"9", [], True),
+        (b"0" * 4500 + b"9", [], True),
+        (b"8", [b"abcdefgh"], False),
+        (b"0" * 4500 + b"8", [b"abcdefgh"], False),
+        (None, [b"abcd", b"efgh"], False),
+        (None, [b"abcd", b"efghi"], True),
+    ],
+    ids=[
+        "declared_over_unread",
+        "zero_padded_over_unread",
+        "declared_at_limit",
+        "zero_padded_at_limit",
+        "chunked_at_limit",
+        "chunked_one_over",
+    ],
+)
+def test_bounded_body_reader_refuses_over_its_limit(
+    declared: bytes | None, chunks: list[bytes], refused: bool
+) -> None:
+    """The decision routes' own reader: a declared length is refused before any read."""
+    messages = [
+        {"type": "http.request", "body": chunk, "more_body": i < len(chunks) - 1}
+        for i, chunk in enumerate(chunks)
+    ]
+
+    async def receive() -> dict:
+        assert declared is None or not refused, "a body declared over the limit was read"
+        return messages.pop(0)
+
+    headers = [(b"content-length", declared)] if declared is not None else []
+    request = Request({"type": "http", "method": "POST", "headers": headers}, receive)
+    if refused:
+        with pytest.raises(routes._DecisionBodyError) as error:
+            asyncio.run(routes._read_bounded_body(request, 8))
+        assert error.value.status == 413
+    else:
+        assert asyncio.run(routes._read_bounded_body(request, 8)) == b"abcdefgh"
+
+
+def test_systemone_applies_typesafe_request_rules(serve_env, scoring, monkeypatch):
+    # A server-wide body limit of 64 MiB + 1 B, so one rejected body below is over it too.
+    monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
     server = serve_env.build_openai_server(AggConfig())
     client = serve_env.client(server.app)
     scoring.return_value = [ReadResult([0.75, 0.25], 1)]
@@ -483,6 +546,7 @@ def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
         (zstd.compress(spaces, options={zstd.CompressionParameter.window_log: 24}), "zstd", 400),
         (gzip.compress(spaces * 4 + wire), "gzip", 413),
         (b" " * ((32 << 20) + 1), None, 413),
+        (b" " * ((64 << 20) + 2), None, 413),
         (b"\xef\xbb\xbf" + wire, None, 400),
         (wire.replace(b'"x"', b"NaN"), None, 400),
         (wire.replace(b'"x"', b"1e400"), None, 400),
@@ -494,6 +558,15 @@ def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
         res = post(content, encoding)
         assert res.status_code == status, (encoding, content[:32], res.text)
         assert isinstance(res.json()["detail"], str)
+    # A declared length over 32 MiB is refused unread: the valid body sent is never parsed.
+    headers = {"content-type": "application/json", "content-length": str((32 << 20) + 1)}
+    res = client.post("/v1/systemone", content=wire, headers=headers)
+    assert res.status_code == 413 and "32 MiB" in res.json()["detail"]
+    # A body over 32 MiB sent in chunks, without a declared length, is counted.
+    res = client.post(
+        "/v1/systemone", content=_chunks(33), headers={"content-type": "application/json"}
+    )
+    assert res.status_code == 413 and "32 MiB" in res.json()["detail"]
     assert scoring.await_count == len(accepted)
 
 
@@ -782,19 +855,37 @@ def test_openai_enforces_body_cap_and_validates_off_event_loop(serve_env, monkey
 
     from tensorrt_llm.serve.decision import openai as openai_decision
 
+    # A server-wide body limit of 64 MiB + 1 B, so the second oversized body is over it too.
+    monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
     server = serve_env.build_openai_server(AggConfig())
     client = serve_env.client(server.app)
 
     # Oversized body (> 32 MiB) returns 413 in OpenAI error envelope with x-request-id.
-    oversized = client.post(
+    for size in ((32 << 20) + 1, (64 << 20) + 2):
+        oversized = client.post(
+            "/v1/decisions",
+            content=b" " * size,
+            headers={"content-type": "application/json"},
+        )
+        assert oversized.status_code == 413
+        assert oversized.headers["x-request-id"]
+        err = oversized.json()["error"]
+        assert err["type"] == "invalid_request_error" and "32 MiB" in err["message"]
+
+    # A declared length over 32 MiB is refused unread: the short body sent is never parsed.
+    declared = client.post(
         "/v1/decisions",
-        content=b" " * ((32 << 20) + 1),
-        headers={"content-type": "application/json"},
+        content=b"{}",
+        headers={"content-type": "application/json", "content-length": str((32 << 20) + 1)},
     )
-    assert oversized.status_code == 413
-    assert oversized.headers["x-request-id"]
-    err = oversized.json()["error"]
-    assert err["type"] == "invalid_request_error" and "32 MiB" in err["message"]
+    assert declared.status_code == 413
+    assert "32 MiB" in declared.json()["error"]["message"]
+    # A body over 32 MiB sent in chunks, without a declared length, is counted.
+    chunked = client.post(
+        "/v1/decisions", content=_chunks(33), headers={"content-type": "application/json"}
+    )
+    assert chunked.status_code == 413
+    assert "32 MiB" in chunked.json()["error"]["message"]
 
     # Unsupported encoding with oversized body is rejected with 415 before streaming.
     bad_encoding = client.post(

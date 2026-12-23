@@ -106,6 +106,7 @@ latency/throughput budget.
 | An input item yields zero tokens, such as an empty token-ID list or whitespace-only text that tokenizes to nothing with `add_special_tokens=false` | 400 |
 | Request queue full (`--max_queue_size` reached) | 429 |
 | Invalid request body | 400 |
+| Request body over the size limit (Request Body Limit in the trtllm-serve reference) | 413 |
 
 Embedding responses are unary (non-streaming).
 

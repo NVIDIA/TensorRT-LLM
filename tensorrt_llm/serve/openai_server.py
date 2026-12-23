@@ -36,6 +36,7 @@ from pydantic import ValidationError
 from starlette.routing import Mount
 from transformers import AutoProcessor
 
+from tensorrt_llm._http_body_limit import request_body_limit
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
@@ -110,7 +111,8 @@ from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
-from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
+from tensorrt_llm.serve.decision.routes import (mount_decision_endpoints,
+                                                self_limited_routes)
 from tensorrt_llm.serve.disagg_auth import (
     is_context_only_disagg_params, redact_response_opaque_state,
     redact_validation_error, request_requires_internal_disagg_auth,
@@ -954,6 +956,10 @@ class OpenAIServer:
             "Per-request embeddings limits: image/video embeddings "
             f"{self.multimodal_server_config.embeds_max_bytes} bytes, "
             f"prompt_embeds {self._prompt_embeds_max_bytes or 'disabled'}.")
+        # The body limit allows for base64 embeddings within the embeddings limits.
+        self._max_request_body_bytes = request_body_limit(
+            self.multimodal_server_config.embeds_max_bytes +
+            (self._prompt_embeds_max_bytes or 0))
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
@@ -1265,18 +1271,24 @@ class OpenAIServer:
                 mount_decision_endpoints(self.app, self)
 
         if self._collect_perf_metrics:
-            register_middlewares(self.app,
-                                 collect_perf_metrics=True,
-                                 expose_perf_metrics=self._expose_perf_metrics,
-                                 perf_metrics_writer=self._perf_metrics_writer,
-                                 adjusted_clock=self._adjusted_steady_clock,
-                                 input_processing_observer=(
-                                     self.metrics_collector.log_input_processing
-                                     if self.metrics_collector else None))
+            register_middlewares(
+                self.app,
+                max_request_body_bytes=self._max_request_body_bytes,
+                body_limit_exempt_routes=self_limited_routes(self.app),
+                collect_perf_metrics=True,
+                expose_perf_metrics=self._expose_perf_metrics,
+                perf_metrics_writer=self._perf_metrics_writer,
+                adjusted_clock=self._adjusted_steady_clock,
+                input_processing_observer=(
+                    self.metrics_collector.log_input_processing
+                    if self.metrics_collector else None))
         else:
-            register_middlewares(self.app,
-                                 collect_perf_metrics=False,
-                                 adjusted_clock=self._adjusted_steady_clock)
+            register_middlewares(
+                self.app,
+                max_request_body_bytes=self._max_request_body_bytes,
+                body_limit_exempt_routes=self_limited_routes(self.app),
+                collect_perf_metrics=False,
+                adjusted_clock=self._adjusted_steady_clock)
 
     @property
     def _media_processor(self) -> Any:

@@ -40,6 +40,7 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import tensorrt_llm.usage as usage
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware, request_body_limit
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.inputs.media_io import BaseMediaIO, log_allowed_local_media_path
 from tensorrt_llm.logger import logger
@@ -53,7 +54,10 @@ from tensorrt_llm.serve.api.visual_gen.errors import (
     create_visual_gen_error_response,
     render_visual_gen_validation_error,
 )
-from tensorrt_llm.serve.api.visual_gen.utils import check_path_response_policy
+from tensorrt_llm.serve.api.visual_gen.utils import (
+    IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES,
+    check_path_response_policy,
+)
 from tensorrt_llm.version import __version__ as VERSION
 
 if TYPE_CHECKING:
@@ -269,6 +273,11 @@ class VisualGenServer:
             logger.info(f"VisualGen media storage path: {self.media_storage_path}")
 
             self._register_routes()
+            # Room for the largest image edit request, base64-encoded.
+            self.app.add_middleware(
+                RequestBodyLimitMiddleware,
+                max_bytes=request_body_limit(IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES),
+            )
             self.app.add_middleware(
                 _VisualGenArrivalTimeMiddleware,
                 adjusted_clock=self._adjusted_steady_clock,

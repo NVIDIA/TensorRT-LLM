@@ -51,6 +51,8 @@ from openai_harmony import (Author, Conversation, DeveloperContent,
                             ToolDescription, load_harmony_encoding)
 from transformers import AutoProcessor, PretrainedConfig
 
+from tensorrt_llm._http_body_limit import (RELAYED_REFUSAL_MESSAGE,
+                                           is_relayed_refusal)
 from tensorrt_llm._utils import \
     get_steady_clock_now_in_seconds  # noqa: F401  (re-export)
 from tensorrt_llm.executor import (EngineDeadError, GenerationResult,
@@ -3413,6 +3415,8 @@ class ResponsesStreamingProcessor:
 STREAM_TERMINATION_ENGINE_ERROR = "engine_error"
 STREAM_TERMINATION_UPSTREAM_ERROR = "upstream_error"
 STREAM_TERMINATION_INTERNAL_ERROR = "internal_error"
+# A relayed server refused the request body as too large (HTTP 413).
+STREAM_TERMINATION_REQUEST_TOO_LARGE = "request_too_large"
 
 _SSE_EVENT_DELIMITER = "\n\n"
 # A terminal event frame always follows another frame, and JSON payloads
@@ -3437,6 +3441,8 @@ def classify_stream_termination(exc: Exception) -> str:
         return STREAM_TERMINATION_ENGINE_ERROR
     # By module, to keep the HTTP client library out of this layer.
     if type(exc).__module__.split(".")[0] in ("aiohttp", "httpx", "httpcore"):
+        if is_relayed_refusal(exc):
+            return STREAM_TERMINATION_REQUEST_TOO_LARGE
         return STREAM_TERMINATION_UPSTREAM_ERROR
     return STREAM_TERMINATION_INTERNAL_ERROR
 
@@ -3449,6 +3455,8 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     """
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
         return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
+    if cause == STREAM_TERMINATION_REQUEST_TOO_LARGE:
+        return RELAYED_REFUSAL_MESSAGE
     return type(exc).__name__
 
 

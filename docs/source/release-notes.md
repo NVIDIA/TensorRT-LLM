@@ -65,12 +65,30 @@ All published functionality in the Release Notes has been fully tested and verif
   A VisualGen reference sent over HTTP with `format="path"` is now read only when the server is
   started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>`, and only if it is a regular file inside
   that directory, of at most 200 MiB, with at most 512 MiB across the `path` references of one
-  request; send a larger file as a multipart upload. Chat requests follow the same variable.
+  request; send a larger file as a multipart upload. Chat requests follow `TRTLLM_MEDIA_ALLOWED_INPUT_DIR` too.
   `TRTLLM_MEDIA_ALLOWED_LOCAL_PATH` is renamed to `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`; the former
   name is no longer read, so local paths are refused until the new one is set.
   `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is renamed to `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE`, which
   accepts only `1`, `0` or empty. A VisualGen server refuses to start while `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH`
   is set to anything other than `0` or empty; set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` instead.
+- <span style="color: red">**[BREAKING CHANGE] `trtllm-serve` limits the size of a request body.**</span>
+  The HTTP servers of `trtllm-serve` and the `trtllm-serve disaggregated` frontend refuse a request whose body is over the
+  request body limit. The limit is 448 MiB by default, or 472 MiB with `--enable_prompt_embeds`. It is 3/2 of the sum of
+  `TRTLLM_MM_EMBEDS_MAX_BYTES` and, when the server accepts prompt embeddings, `TRTLLM_PROMPT_EMBEDS_MAX_BYTES`, plus 64 MiB.
+  Raising either variable raises the limit. A VisualGen server's limit is a fixed 448 MiB.
+  Requests that were accepted before can now be refused. These include bodies over 448 MiB that carry inline media data URLs,
+  VisualGen base64 references or multipart uploads. With `TRTLLM_MM_EMBEDS_MAX_BYTES=1`, which refuses every embeddings part,
+  the limit of a server other than VisualGen is 64 MiB, or 88 MiB with `--enable_prompt_embeds`.
+  The disaggregated frontend now reads `TRTLLM_MM_EMBEDS_MAX_BYTES` and does not start when it is set to anything other than
+  a positive integer.
+  A refused request gets HTTP 413 with an OpenAI error of type `RequestTooLargeError`, or an Anthropic `request_too_large`
+  error under `/v1/messages`. A refusal after a streamed response has started ends the stream instead. The stream then
+  ends with an Anthropic `request_too_large` error event, or a Responses `error` event with code `request_too_large`.
+  A streamed Responses request also gets HTTP 200 when the refusal comes while the frontend reads the relayed stream.
+  That error event can then be the first event.
+  `/v1/decisions` and `/v1/systemone` keep their own 32 MiB limit and error formats. The disaggregated
+  coordinator limits bodies to 16 MiB and refuses with a MessagePack error body.
+  See [Request Body Limit](commands/trtllm-serve/trtllm-serve.rst#request-body-limit).
 - <span style="color: red">**[BREAKING CHANGE] Removed the compatibility forwarding at pre-reorganization import paths.**</span> Importing any of the following modules now raises `ImportError`; import from the module in parentheses instead:
   - `tensorrt_llm._common` (internal; no public replacement)
   - `tensorrt_llm.serialization` (`tensorrt_llm.llmapi.serialization`)
