@@ -12,6 +12,11 @@ import torch
 
 PAGE_TOKENS = 32
 QUERY_TILE = 256
+# Minimum causal query/key pairs per exchanged key token.
+HEAD_SHARE_MIN_ROWS = 1024
+# Express the cost of moving one BF16 K/V token across the two trays
+# in equivalent query rows on SM103. Charge for the entire last page.
+_HEAD_TRANSFER_ROWS = 768
 INT32_MAX = 2**31 - 1
 
 
@@ -27,6 +32,7 @@ class Limits:
     max_sequence: int
     max_requests: int
     max_query_tokens: int
+    paged_only: bool = False
 
     def __post_init__(self) -> None:
         values = (
@@ -50,13 +56,50 @@ class Limits:
     @property
     def split_capacity(self) -> int:
         # This split schedule is qualified for eight query heads on a full SM103 device.
-        if self.query_heads != 8 or self.sms != 152:
+        if self.paged_only or self.query_heads != 8 or self.sms != 152:
             return 0
         return min(16384, self.max_query_tokens * 16)
 
     @property
     def rows_per_piece(self) -> int:
         return (self.sms // self.query_heads) * QUERY_TILE
+
+
+def shared_head_owners(
+    batches: Sequence[tuple[list[int], list[int]]], scratch_pages: int
+) -> tuple[int, ...]:
+    """Split the heaviest complete context batches if it shortens the critical path.
+
+    Compare the slowest remaining rank plus one KV head of each shared batch
+    against the unsplit cost. All ranks see the same request lengths in rank order.
+    """
+    loads = [
+        sum(n * (2 * length - n + 1) // 2 for n, length in zip(q, kv, strict=True))
+        for q, kv in batches
+    ]
+    order = sorted(range(len(batches)), key=loads.__getitem__, reverse=True)
+    peak = loads[order[0]]
+    best = peak
+    shared = 0
+    count = 0
+    for i, rank in enumerate(order[:-1], 1):
+        _, kv = batches[rank]
+        pages = sum(ceildiv(k, PAGE_TOKENS) for k in kv)
+        # Short queries do too little computation per exchanged page. A shared
+        # history must fit in one stage until all readers have consumed it.
+        if (
+            loads[rank] < 64 * 1024**2
+            or loads[rank] < HEAD_SHARE_MIN_ROWS * sum(kv)
+            or pages > scratch_pages
+        ):
+            break
+        shared += loads[rank] + pages * PAGE_TOKENS * _HEAD_TRANSFER_ROWS
+        cost = loads[order[i]] + ceildiv(shared, len(batches))
+        if cost < best:
+            count = i
+            best = cost
+    # Leave headroom for the two synchronization points per layer.
+    return tuple(order[:count]) if 4 * best < 3 * peak else ()
 
 
 @dataclass(frozen=True)

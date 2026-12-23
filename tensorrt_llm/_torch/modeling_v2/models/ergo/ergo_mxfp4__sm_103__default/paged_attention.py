@@ -2,20 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16-query attention for global target layers; K/V alone use unit-scale E4M3 storage."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 from typing import NamedTuple
 from weakref import WeakKeyDictionary
 
 import torch
 
+from tensorrt_llm._torch.distributed.ops import (
+    MNNVLAllReduce,
+    _get_mnnvl_workspace_comm,
+    _make_mnnvl_mcast_buffer,
+    _mnnvl_workspace_all_succeeded,
+    use_mnnvl_fabric_handle,
+)
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheManagerV2,
 )
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import mpi_disabled, prefer_pinned
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.quantization import QuantMode
@@ -30,11 +38,17 @@ from ..ops.attention.ergo_split_context import (
     SplitContextBatch,
     ergo_split_context,
 )
-from .context_plan import Limits, plan_context
+from .context_plan import HEAD_SHARE_MIN_ROWS, Limits, plan_context, shared_head_owners
 
 
 class _CopySite(device_copy.CopySiteEnum):
     CONTEXT_PLAN = ("ergo.global_context_plan", device_copy.Direction.H2D)
+    SHARE_QUERY = ("ergo.share_query", device_copy.Direction.D2D)
+    READ_QUERY = ("ergo.read_query_head", device_copy.Direction.D2D)
+    READ_KEY = ("ergo.read_key_head", device_copy.Direction.D2D)
+    READ_VALUE = ("ergo.read_value_head", device_copy.Direction.D2D)
+    RETURN_HEAD = ("ergo.return_head", device_copy.Direction.D2D)
+    JOIN_HEADS = ("ergo.join_heads", device_copy.Direction.D2D)
 
 
 class ContextCall(NamedTuple):
@@ -156,6 +170,167 @@ class _Pool(NamedTuple):
     table_index: int
 
 
+def _attend_paged(
+    calls: tuple[ContextCall, ...],
+    q: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    o: torch.Tensor,
+    workspace: torch.Tensor,
+    counter: torch.Tensor,
+) -> None:
+    for c in calls:
+        ergo_paged_prefill(
+            q[c.rows],
+            key,
+            value,
+            c.table,
+            c.lengths,
+            c.cu_q,
+            c.cu_kv,
+            o[c.rows],
+            workspace,
+            counter,
+            max_q=c.max_q,
+            max_kv=c.max_kv,
+            enable_pdl=False,
+        )
+
+
+class _HeadWork(NamedTuple):
+    rank: int
+    rows: int
+    pages: int
+    calls: tuple[ContextCall, ...]
+
+
+class _Peer(NamedTuple):
+    key: torch.Tensor
+    value: torch.Tensor
+    query: torch.Tensor
+    output: torch.Tensor
+
+
+class _HeadExchange:
+    """Share staged global pages across the eight attention ranks of a prefill worker."""
+
+    @classmethod
+    def build(cls, mapping, limits: Limits, device) -> "_HeadExchange | None":
+        if mpi_disabled():
+            return None
+        comm = _get_mnnvl_workspace_comm(mapping)
+        # The peers must agree on the buffer offsets and on every collective.
+        supported = (
+            comm.Get_size() == mapping.tp_size == 8
+            and mapping.local_rank == torch.cuda.current_device()
+            and limits.query_heads == 64
+            and limits.max_query_tokens <= 8192
+            and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16)
+        )
+        if not _mnnvl_workspace_all_succeeded(comm, supported):
+            return None
+        if len(set(comm.allgather(limits))) != 1:
+            raise ValueError("Prefill ranks disagree on their attention limits")
+        failure = None
+        exchange = None
+        try:
+            exchange = cls(comm, mapping, limits, device)
+        except (RuntimeError, MemoryError, ValueError) as exc:
+            failure = exc
+        if not _mnnvl_workspace_all_succeeded(comm, failure is None):
+            raise RuntimeError(
+                "Could not prepare shared global attention on all ranks"
+            ) from failure
+        return exchange
+
+    def __init__(self, comm, mapping, limits: Limits, device):
+        self.comm = comm
+        self.rank = mapping.tp_rank
+        self.group = list(range(8))
+        self.limits = replace(limits, query_heads=8, paged_only=True)
+        pages, rows = limits.scratch_pages, limits.max_query_tokens
+        # The ordinary BF16 staging buffers also serve the seven peer readers.
+        history = pages * 8 * 32 * 128
+        features = rows * 64 * 128
+        words = 2 * (history + features)
+        self.buffer = _make_mnnvl_mcast_buffer(
+            comm, words * 2, mapping, use_mnnvl_fabric_handle(mapping)
+        )
+
+        def peer(rank: int) -> _Peer:
+            get = self.buffer.get_uc_buffer
+            kv_shape = (pages, 8, 32, 128)
+            q_shape = (8, rows, 8, 128)
+            return _Peer(
+                get(rank, kv_shape, torch.bfloat16, 0),
+                get(rank, kv_shape, torch.bfloat16, history),
+                get(rank, q_shape, torch.bfloat16, 2 * history),
+                get(rank, q_shape, torch.bfloat16, 2 * history + features),
+            )
+
+        self.peers = tuple(peer(i) for i in self.group)
+        self.local = self.peers[self.rank]
+        self.key = torch.empty((pages, 1, 32, 128), device=device, dtype=torch.bfloat16)
+        self.value = torch.empty_like(self.key)
+        self.query = torch.empty((rows, 8, 128), device=device, dtype=torch.bfloat16)
+        self.output = torch.empty_like(self.query)
+        self.sync = torch.zeros(1, device=device, dtype=torch.int32)
+
+    def plan(self, q: list[int], kv: list[int], ordinals: torch.Tensor) -> tuple[_HeadWork, ...]:
+        batches = self.comm.allgather((q, kv))
+        work = []
+        for rank in shared_head_owners(batches, self.limits.scratch_pages):
+            queries, lengths = batches[rank]
+            ctx = _prepare_context(self.limits, queries, lengths, self.key.device, ordinals)
+            pages = sum((length + 31) // 32 for length in lengths)
+            work.append(_HeadWork(rank, ctx.rows, pages, ctx.groups[0].calls))
+        return tuple(work)
+
+    def run(
+        self,
+        work: tuple[_HeadWork, ...],
+        owns: bool,
+        q: torch.Tensor,
+        out: torch.Tensor,
+        workspace: torch.Tensor,
+        counter: torch.Tensor,
+    ) -> None:
+        head = self.rank
+        if owns:
+            device_copy.copy(
+                _CopySite.SHARE_QUERY,
+                self.local.query[:, : len(q)],
+                q.view(-1, 8, 8, 128).transpose(0, 1),
+            )
+        # Peer reads follow the owner's staging. All writes to the owner's
+        # output must in turn precede its projection and reuse of the pages.
+        allgather(self.sync, None, self.group)
+        for item in work:
+            peer = self.peers[item.rank]
+            device_copy.copy(
+                _CopySite.READ_QUERY, self.query[: item.rows], peer.query[head, : item.rows]
+            )
+            device_copy.copy(
+                _CopySite.READ_KEY, self.key[: item.pages, 0], peer.key[: item.pages, head]
+            )
+            device_copy.copy(
+                _CopySite.READ_VALUE, self.value[: item.pages, 0], peer.value[: item.pages, head]
+            )
+            _attend_paged(
+                item.calls, self.query, self.key, self.value, self.output, workspace, counter
+            )
+            device_copy.copy(
+                _CopySite.RETURN_HEAD, peer.output[head, : item.rows], self.output[: item.rows]
+            )
+        allgather(self.sync, None, self.group)
+        if owns:
+            device_copy.copy(
+                _CopySite.JOIN_HEADS,
+                out.view(-1, 8, 8, 128),
+                self.local.output[:, : len(q)].transpose(0, 1),
+            )
+
+
 @dataclass(frozen=True)
 class PageStep:
     # The native pool view does not own its storage. Keep its exact manager alive for the step.
@@ -164,10 +339,13 @@ class PageStep:
     tables: torch.Tensor
     lengths: torch.Tensor
     context: Context
+    shared: tuple[_HeadWork, ...] = ()
 
 
 class GlobalAttention:
-    def __init__(self, config, layers, device, kv_heads: int):
+    exchange: _HeadExchange | None = None
+
+    def __init__(self, config, layers, device, kv_heads: int, *, share_heads: bool = False):
         self.kv_heads = kv_heads
         self.query_heads = config.pretrained_config.num_attention_heads // (
             1 if config.mapping.enable_attention_dp else config.mapping.attn_tp_size
@@ -188,8 +366,13 @@ class GlobalAttention:
             config.max_num_tokens,
         )
         self.ordinals = torch.arange(pages, dtype=torch.int32, device="cpu")
-        self.key = torch.zeros((pages, kv_heads, 32, 128), dtype=torch.bfloat16, device=device)
-        self.value = torch.zeros_like(self.key)
+        if share_heads and kv_heads == 8:
+            self.exchange = _HeadExchange.build(config.mapping, self.limits, device)
+        if self.exchange is None:
+            self.key = torch.zeros((pages, kv_heads, 32, 128), dtype=torch.bfloat16, device=device)
+            self.value = torch.zeros_like(self.key)
+        else:
+            self.key, self.value = self.exchange.local.key, self.exchange.local.value
         self.split_workspace = (
             ContextWorkspace.build(self.key, self.value, self.limits.split_capacity)
             if self.limits.split_capacity
@@ -273,6 +456,7 @@ class GlobalAttention:
         manager = md.kv_cache_manager
         pools = self.bind(manager, tables)
         ctx = self.decode_context
+        q, kv = [], []
         if md.num_contexts:
             n = md.num_contexts
             q = md.seq_lens[:n].tolist()
@@ -280,7 +464,16 @@ class GlobalAttention:
             if sum(q) != md.num_ctx_tokens:
                 raise ValueError("live context lengths do not cover the packed query rows")
             ctx = _prepare_context(self.limits, q, kv, self.key.device, self.ordinals)
-        return PageStep(manager, pools, tables, md.kv_lens_cuda_runtime[: md.num_seqs], ctx)
+        shared = ()
+        # Use the same group-wide bound even on ranks with no context rows.
+        # The causal work per key cannot exceed the number of local queries.
+        if (
+            self.exchange is not None
+            and not md.is_cuda_graph
+            and max(md.all_rank_num_tokens) > HEAD_SHARE_MIN_ROWS
+        ):
+            shared = self.exchange.plan(q, kv, self.ordinals)
+        return PageStep(manager, pools, tables, md.kv_lens_cuda_runtime[: md.num_seqs], ctx, shared)
 
     def attend(
         self,
@@ -322,6 +515,8 @@ class GlobalAttention:
             )
         q = qkv[:, : self.query_heads * 128].unflatten(1, (self.query_heads, 128))
         o = out.view(-1, self.query_heads, 128)
+        exchange = self.exchange
+        owns = exchange is not None and any(w.rank == exchange.rank for w in step.shared)
         for group in ctx.groups:
             ergo_stage_kv(
                 pages,
@@ -334,6 +529,8 @@ class GlobalAttention:
                 max_pages=group.max_pages,
                 compact=group.compact,
             )
+            if owns:
+                continue
             if self.split_workspace is not None:
                 for batch in group.split:
                     ergo_split_context(q[: ctx.rows], self.split_workspace, batch, o[: ctx.rows])
@@ -347,22 +544,11 @@ class GlobalAttention:
                         self.ragged_workspace,
                         o[run.rows],
                     )
-            for c in group.calls:
-                ergo_paged_prefill(
-                    q[c.rows],
-                    self.key,
-                    self.value,
-                    c.table,
-                    c.lengths,
-                    c.cu_q,
-                    c.cu_kv,
-                    o[c.rows],
-                    self.workspace,
-                    self.counter,
-                    max_q=c.max_q,
-                    max_kv=c.max_kv,
-                    enable_pdl=False,
-                )
+            _attend_paged(group.calls, q, self.key, self.value, o, self.workspace, self.counter)
+        if exchange is not None and step.shared:
+            exchange.run(
+                step.shared, owns, q[: ctx.rows], o[: ctx.rows], self.workspace, self.counter
+            )
         if n < lengths.numel():
             ergo_paged_verify(
                 q[ctx.rows :],
