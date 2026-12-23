@@ -49,20 +49,25 @@ def parse_xml_classname_name_file_from_testname(
     node_path, bracket, parameters = testname.partition("[")
     parts = node_path.split("::")
 
+    # "unittest/<path>::..." is a sub-test of the inner pytest and takes the generic path, so
+    # its classname and name follow the nodeid. A bare "unittest/<case>" keeps the wrapper
+    # naming; the test_unittests_v2 wrapper itself never starts with "unittest/".
+    is_unittest_case = testname.startswith("unittest/") and len(parts) == 1
+
     # Get file name
-    if testname.startswith("unittest/"):
+    if is_unittest_case:
         file = "test_unittests.py"
     else:
         file = parts[0]
 
     # Get test name
-    if testname.startswith("unittest/"):
+    if is_unittest_case:
         name = "test_unittests_v2[" + testname + "]"
     else:
         name = parts[-1] + bracket + parameters
 
     # Get class name
-    if testname.startswith("unittest/"):
+    if is_unittest_case:
         classname = stage_name + ".test_unittests"
     elif len(parts) == 3:
         classname = (

@@ -3515,9 +3515,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // Written only when the final copy of the result XMLs succeeds.
                 def finalXmlMarker = "${stageName}/.final-xml-copied"
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
+                // Unfinished sub-tests of the non-MoE unittest cases, for the final timeout snapshot.
+                def scpSubUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished-sub-unittests-*.txt", "${stageName}/")
+                // Active step phase from run_tests.py, so the final timeout snapshot attributes a killed step accurately.
+                def scpCurrentPhaseCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/current_phase.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
                 def scpPhaseTimelineCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/phase_timeline.jsonl", "${stageName}/")
+                // Per-step timeout snapshots from run_tests.py, for the timeout XML generated below.
+                def scpTimeoutSnapshotsCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/timeout_*.xml", "${stageName}/")
+                def scpSnapshotFailedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/timeout_snapshot_failed.txt", "${stageName}/")
                 def scpCollectionCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/collection", "${stageName}/") : ":"
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
                 def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' -o -name 'model_express*' \\) -print 2>/dev/null || true\"")
@@ -3583,8 +3590,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 watcher_ended=1
                             fi
                             mkdir -p '${WORKSPACE}/${stageName}'
-                            # Discard isolation XMLs already merged by run_tests.py; fetch any unmerged ones below.
-                            rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml
+                            # Discard isolation XMLs already merged by run_tests.py and stale timeout snapshot inputs from earlier attempts.
+                            rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml \
+                                '${WORKSPACE}/${stageName}'/results-timeout.xml \
+                                '${WORKSPACE}/${stageName}'/snapshot-*-results-sub-unittests-*.xml \
+                                '${WORKSPACE}/${stageName}'/timeout_*.xml \
+                                '${WORKSPACE}/${stageName}'/timeout_snapshot_failed.txt \
+                                '${WORKSPACE}/${stageName}'/unfinished_test.txt \
+                                '${WORKSPACE}/${stageName}'/unfinished-sub-unittests-*.txt \
+                                '${WORKSPACE}/${stageName}'/current_phase.txt
                             ${scpCollectionCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no collection logs to fetch"
                             ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
                             ${scpPhaseTimelineCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no phase_timeline.jsonl to fetch"
@@ -3594,6 +3608,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 ${scpXmlCmd} && { touch '${finalXmlMarker}'; break; }
                                 [ \$_attempt -lt 3 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp xml failed, retry \$_attempt/3" && sleep 10
                             done || true
+                            # Fetch in reverse order of end_step (snapshot -> clear -> remove phase)
+                            # so a still-running job cannot hide a record between clear and snapshot.
+                            ${scpCurrentPhaseCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no current phase marker to fetch"
                             _unfinished_ok=0
                             for _attempt in 1 2 3; do
                                 ${scpUnfinishedCmd} && { _unfinished_ok=1; break; }
@@ -3601,6 +3618,18 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 [ \$_attempt -lt 3 ] && sleep 10
                             done
                             [ "\$_unfinished_ok" -eq 0 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp unfinished not available, skipping"
+                            ${scpSubUnfinishedCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no sub-test unfinished lists to fetch"
+                            _snapshots_ok=0
+                            ${scpTimeoutSnapshotsCmd} && _snapshots_ok=1
+                            if [ "\$_snapshots_ok" -eq 0 ] && [ -f '${WORKSPACE}/${stageName}/results-timeout.xml' ]; then
+                                for _attempt in 2 3; do
+                                    echo "[PROGRESS-UPLOAD] ${stageName}: results-timeout.xml exists but scp timeout snapshots failed, retry \$_attempt/3"
+                                    sleep 10
+                                    ${scpTimeoutSnapshotsCmd} && { _snapshots_ok=1; break; }
+                                done
+                            fi
+                            [ "\$_snapshots_ok" -eq 0 ] && echo "[PROGRESS-UPLOAD] ${stageName}: no timeout snapshots to fetch"
+                            ${scpSnapshotFailedCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no snapshot failure log to fetch"
                             SCP_PERF_TMPL='${scpPerfTemplate}'
                             while IFS= read -r perf_folder; do
                                 [ -z "\$perf_folder" ] && continue
@@ -5289,7 +5318,20 @@ def runLLMAgentFlowTest(pipeline, stageName)
     """
 }
 
+// Writes ${stageName}/results-timeout.xml and returns whether it exists. When timeout_snapshot.py
+// is available, it snapshots any remaining unfinished tests (under current_phase.txt when a step
+// was killed mid-run, or 'final' otherwise) and keeps only the tests that never got a real result.
+// Falls back to generate_timeout_xml.py when running against an older checkout without it.
 def generateTimeoutTestResultXml(pipeline, stageName) {
+    def snapshotScript = sh(
+        script: "find -L . -name timeout_snapshot.py | head -n 1 | xargs --no-run-if-empty realpath",
+        returnStdout: true
+    ).trim()
+    if (snapshotScript) {
+        def stageDir = sh(script: "realpath '${stageName}'", returnStdout: true).trim()
+        sh """python3 '${snapshotScript}' finalize --stage-dir '${stageDir}' --stage-name '${stageName}' --timeout-evidence-file '${timeoutEvidenceFile(stageName)}'"""
+        return fileExists("${stageName}/results-timeout.xml")
+    }
     def scriptPath = sh(
         script: "find -L . -name generate_timeout_xml.py | head -n 1 | xargs --no-run-if-empty realpath",
         returnStdout: true
