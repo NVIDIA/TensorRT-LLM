@@ -4436,15 +4436,27 @@ void StorageManager::excludePrefetchSources(CacheLevel level, std::vector<Shared
 void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level,
     std::vector<SharedPtr<Page>> const& pages, std::optional<LocalityDomainId> domain)
 {
-    // Leave staging space for demand restores. A busy staging ring is a miss.
     if (mRemotePrefetch || !mPageStagingManager)
+    {
+        return;
+    }
+    // Immediate migrations have already claimed their slots. Size this one
+    // merged read to the remaining room and leave other slices for demand.
+    auto const lifeCycle = pages.front()->lifeCycle;
+    auto const srcGroup = getPoolGroupIndex(level, lifeCycle);
+    auto const dstGroup = getPoolGroupIndex(kHotLevel, lifeCycle);
+    auto const freeSlots = poolGroup(kHotLevel, dstGroup).numFreeSlots(resolveLocalityDomain(kHotLevel, domain));
+    size_t const bytes = slotSize(level, srcGroup).at(PoolIndex{0});
+    size_t const limit
+        = std::min({pages.size(), slotCountToSizeT(freeSlots), pageStagingBytes() / kPageStagingDepth / bytes});
+    if (!limit)
     {
         return;
     }
     auto read = std::make_shared<RemotePrefetchRead>();
     read->level = level;
     read->domain = domain;
-    read->group = getPoolGroupIndex(level, pages.front()->lifeCycle);
+    read->group = srcGroup;
     auto& range = remoteLevel(level)->remoteRange(read->group, PoolIndex{0});
     for (auto const& client : *mRemoteClients)
     {
@@ -4456,18 +4468,11 @@ void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLeve
     }
     TLLM_CHECK(read->client != nullptr);
     read->client->checkUsable();
-    size_t const bytes = slotSize(level, read->group).at(PoolIndex{0});
-    size_t const limit = remotePrefetchPageLimit(bytes);
-    if (!limit)
-    {
-        return;
-    }
     if (!progress.completion)
     {
         progress.completion.emplace();
     }
-    read->staging = mPageStagingManager->tryAcquire(
-        bytes, std::min(limit, pages.size()) * bytes, bytes, 16, progress.completion->handle());
+    read->staging = mPageStagingManager->tryAcquire(bytes, limit * bytes, bytes, 16, progress.completion->handle());
     if (!read->staging)
     {
         return;
@@ -4951,15 +4956,12 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
                 {
                     continue;
                 }
-                // A host-side remote prefetch reads at most one staging slice.
-                size_t pagesToMove = batch.size();
+                // Host-concluded remote reads claim GPU slots only at publication.
                 if (needsHostStaging(src))
                 {
-                    auto const srcGroup = getPoolGroupIndex(src, lc);
-                    size_t const bytes = slotSize(src, srcGroup).at(PoolIndex{0});
-                    pagesToMove = std::min(pagesToMove, remotePrefetchPageLimit(bytes));
+                    continue;
                 }
-                SlotCount const count = slotCountValueFromSize(pagesToMove);
+                SlotCount const count = slotCountValueFromSize(batch.size());
                 if (count > storage.numFreeSlots(pg, domain) - numSlotsToMigrate.at(pg))
                 {
                     return 0;
@@ -5023,6 +5025,7 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         prepareFreeSlots(dstLevel, numSlotsToMigrate, {}, {}, dstLocalityDomainId);
     }
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> migrationGroups;
+    decltype(migrationGroups) stagedReads;
     for (LifeCycleId lifeCycle{0}; lifeCycle < pages.size(); ++lifeCycle)
     {
         auto const& lifeCyclePages = pages.at(lifeCycle);
@@ -5033,18 +5036,14 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
             {
                 continue;
             }
-            auto& group = migrationGroups[{level, getMigrationBatchingLayerGroupId(dstLevel, level, lifeCycle)}];
+            auto& groups = background && needsHostStaging(level) ? stagedReads : migrationGroups;
+            auto& group = groups[{level, getMigrationBatchingLayerGroupId(dstLevel, level, lifeCycle)}];
             group.insert(group.end(), levelPages.begin(), levelPages.end());
         }
     }
     for (auto& [migrationPath, migrationPages] : migrationGroups)
     {
         CacheLevel const srcLevel = migrationPath.first;
-        if (background && needsHostStaging(srcLevel))
-        {
-            stageRemotePrefetch(*background, srcLevel, migrationPages, dstLocalityDomainId);
-            continue;
-        }
         _batchedMigrate(
             dstLevel, srcLevel, migrationPages, /*updateSrc=*/true, {}, /*defrag=*/false, dstLocalityDomainId);
         if (background)
@@ -5063,6 +5062,16 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         {
             diskBlocksMigrated += static_cast<int64_t>(migrationPages.size());
         }
+    }
+    // One manager can hold one read. A busy ring or full pool group may
+    // still leave room for a smaller read from another group.
+    for (auto const& [path, batch] : stagedReads)
+    {
+        if (mRemotePrefetch)
+        {
+            break;
+        }
+        stageRemotePrefetch(*background, path.first, batch, dstLocalityDomainId);
     }
     reschedulePagesGuard.run();
     return diskBlocksMigrated;
