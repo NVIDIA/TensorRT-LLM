@@ -115,6 +115,11 @@ class OpenEngineFacts:
     tokens_per_block: int | None
     guided_modes: frozenset[str]
     supports_cache_salt: bool
+    disagg_supported: bool = False
+    disagg_transfer_backend: str = ""
+    supports_subagent_affinity: bool = False
+    supports_kv_events: bool = False
+    kv_hash_algo: str = ""
 
     @property
     def supports_dp_targeting(self) -> bool:
@@ -125,6 +130,30 @@ class OpenEngineFacts:
     def routable_dp_size(self) -> int | None:
         """Expose one worker when the engine owns placement across known ranks."""
         return 1 if self.dp_size is not None and not self.supports_dp_targeting else self.dp_size
+
+    def supports_disagg_request_type(self, request_type: str) -> bool:
+        """Return whether the engine accepts a disaggregated ``request_type``."""
+        if self.remote is None:
+            return True
+        return self.remote.supports_disagg_request_type(request_type)
+
+
+def _kv_transfer_backend_for(args: object, remote: CapabilityCache | None) -> str:
+    if remote is not None:
+        return remote.disagg_transfer_backend if remote.supports_disagg else ""
+    cache_config = getattr(args, "cache_transceiver_config", None)
+    if cache_config is None:
+        return ""
+    backend = getattr(cache_config, "backend", None)
+    return str(backend) if backend else "DEFAULT"
+
+
+def resolve_kv_transfer_backend(llm: object, facts: OpenEngineFacts | None = None) -> str:
+    """Resolve the active KV transfer backend name, or ``""`` when disagg is off."""
+    if facts is not None:
+        return facts.disagg_transfer_backend
+    remote = remote_engine_capabilities(llm)
+    return _kv_transfer_backend_for(getattr(llm, "args", None), remote)
 
 
 def resolve_engine_facts(llm: object) -> OpenEngineFacts:
@@ -139,6 +168,7 @@ def resolve_engine_facts(llm: object) -> OpenEngineFacts:
     topology = remote.parallelism if remote is not None else None
     model = remote.model if remote is not None else args
     kv = remote.capabilities.kv if remote is not None else getattr(args, "kv_cache_config", None)
+    transfer_backend = _kv_transfer_backend_for(args, remote)
     return OpenEngineFacts(
         remote=remote,
         tp=topology.tp if topology else getattr(args, "tensor_parallel_size", None),
@@ -153,6 +183,15 @@ def resolve_engine_facts(llm: object) -> OpenEngineFacts:
         tokens_per_block=getattr(kv, "tokens_per_block", None),
         guided_modes=_guides(llm, remote),
         supports_cache_salt=remote is None or remote.supports_cache_salt,
+        disagg_supported=(remote.supports_disagg if remote is not None else bool(transfer_backend)),
+        disagg_transfer_backend=transfer_backend,
+        supports_subagent_affinity=(
+            remote.supports_subagent_affinity and remote.supports_conversation_id
+            if remote is not None
+            else False
+        ),
+        supports_kv_events=remote.supports_kv_events if remote is not None else False,
+        kv_hash_algo=(str(getattr(kv, "hash_algo", "") or "") if remote is not None else ""),
     )
 
 
@@ -231,6 +270,7 @@ __all__ = [
     "openengine_guides",
     "remote_engine_capabilities",
     "resolve_engine_facts",
+    "resolve_kv_transfer_backend",
     "resolve_media_capabilities",
     "supported_guides",
     "supports_image_routing",

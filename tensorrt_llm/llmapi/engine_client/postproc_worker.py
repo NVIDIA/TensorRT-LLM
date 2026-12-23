@@ -50,16 +50,19 @@ class PostprocProcessor:
         post_processor_hook: Optional[str] = None,
         *,
         allow_logits: bool = False,
+        tokenizer: Optional[TransformersTokenizer] = None,
     ) -> None:
         self._records: dict[int, DetokenizedGenerationResultBase] = {}
         self._record_creator = record_creator
         self._allow_logits = allow_logits
-        # Load the tokenizer and share in all records.
-        # Guard against a None tokenizer_dir: transformers'
-        # PreTrainedConfig._get_config_dict coerces it via str(None) → "None",
-        # which then becomes a HEAD request to huggingface.co/None/...
-        self._tokenizer = load_hf_tokenizer(
-            tokenizer_dir) if tokenizer_dir is not None else None
+        # Prefer an explicitly supplied in-memory tokenizer (preserves
+        # --custom_tokenizer and trust_remote_code settings); otherwise load
+        # from tokenizer_dir. Guard against None tokenizer_dir because
+        # transformers' PreTrainedConfig._get_config_dict coerces it via
+        # str(None) -> "None" and issues a HEAD request to huggingface.co.
+        self._tokenizer = (tokenizer if tokenizer is not None else
+                           (load_hf_tokenizer(tokenizer_dir)
+                            if tokenizer_dir is not None else None))
 
         # Build the user post-processing hook once, like the
         # tokenizer above; threaded onto each record in ``_handle_record``.
@@ -178,6 +181,10 @@ class PostprocProcessor:
             if record is not None and record._done:
                 is_final = True
             should_abort = record._aborted if record else False
+            str_stopped = (record.__dict__.get("_str_stopped_outputs")
+                           if record is not None else None)
+            stop_string_matched = isinstance(str_stopped,
+                                             dict) and bool(str_stopped)
             outputs = []
             if record is not None:
                 outputs = record.outputs if record.postproc_params else record._outputs
@@ -210,6 +217,7 @@ class PostprocProcessor:
                 ctx_first_begin=getattr(response_result, "ctx_first_begin", -1),
                 ctx_num_chunks=getattr(response_result, "ctx_num_chunks", 0),
                 context_logits=context_logits,
+                stop_string_matched=stop_string_matched,
             )
             if is_final:
                 self._records.pop(client_id, None)
@@ -297,6 +305,7 @@ class PostprocWorker(PostprocProcessor):
         ctx_num_chunks: int = 0
         abort_sent: bool = False
         context_logits: Any = None
+        stop_string_matched: bool = False
 
     _MAX_LOCALLY_FINISHED_CLIENT_IDS = 1024
 
