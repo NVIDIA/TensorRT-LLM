@@ -507,6 +507,9 @@ def scan_kv_buffer_for_invalid_values(buffer: torch.Tensor,
 
 
 class KVCacheManager(BaseResourceManager):
+    # The creator sets this limit after it estimates the cache capacity.
+    fp8_ctx_mla_kv_len_cap: Optional[int]
+
     # Declared on the class so it is present even when an instance is built
     # without running __init__ (which overwrites it from the spec config);
     # prepare_resources reads it on such test-built instances. Zero disables
@@ -715,8 +718,9 @@ class KVCacheManager(BaseResourceManager):
         self._kv_reserve_draft_tokens = self.max_total_draft_tokens
         if (self.is_draft and spec_config is not None
                 and getattr(spec_config, 'use_dynamic_tree', False)
-                and getattr(spec_config, 'dynamic_tree_max_topK', 0) > 0):
-            draft_loop_tokens = spec_config.dynamic_tree_max_topK * spec_config.max_draft_len
+                and (draft_top_k := getattr(spec_config,
+                                            'dynamic_tree_max_topK', 0)) > 0):
+            draft_loop_tokens = draft_top_k * spec_config.max_draft_len
             self._kv_reserve_draft_tokens = max(self.max_total_draft_tokens,
                                                 draft_loop_tokens)
 

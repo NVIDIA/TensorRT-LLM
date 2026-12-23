@@ -595,8 +595,9 @@ class FinishReasonsHandler:
             A tensor where each element is True if the corresponding token is the end id, False otherwise
             Shape: [max_tokens, len(requests), max_beam_width]
         """
-        return tokens_cuda == end_ids_cuda.view(1, -1, 1).expand(
-            self._max_tokens, -1, self._max_beam_width
+        end_ids = end_ids_cuda.view(1, -1, 1)
+        return (end_ids >= 0) & (
+            tokens_cuda == end_ids.expand(self._max_tokens, -1, self._max_beam_width)
         )
 
     def _are_max_length(

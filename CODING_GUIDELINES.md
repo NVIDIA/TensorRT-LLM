@@ -925,3 +925,9 @@ This repository includes configuration files for AI coding agents (Claude Code, 
  * limitations under the License.
  */
 ```
+
+2. When moving, copying, or extracting existing code into a new file, carry over all copyright notices and license headers that apply to the transferred code, including those from multiple source files. Preserve the original copyright holders and years. Extend the ending year when required by meaningful modifications. For example, code extracted from a file bearing `2020-2026 NVIDIA CORPORATION` retains that notice in the new file.
+
+   A carried-over NVIDIA header satisfies item 1 when it reflects the latest meaningful modification. For third-party code, preserve the original license header and place any applicable NVIDIA copyright notice alongside the original notices.
+
+   For Apache-2.0 headers checked under `cpp/include` and `cpp/tensorrt_llm`, group the copyright lines in one paragraph before the license text. If a required source header uses a format the checker rejects, such as a separate MIT license block, preserve the header and add the new file path and a reason to the `skip` map in [`jenkins/license_cpp.json`](jenkins/license_cpp.json). See [C++ license checks](docs/source/developer-guide/ci-overview.md#c-license-checks).

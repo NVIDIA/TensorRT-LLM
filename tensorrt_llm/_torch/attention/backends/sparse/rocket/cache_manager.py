@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Iterable, List, Optional, Union
 import torch
 from triton import next_power_of_2
 
-import tensorrt_llm
-import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -32,13 +30,12 @@ from .params import RocketKVParams
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, SparseAttentionConfig
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig as LlmKvCacheConfig
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
     from tensorrt_llm.sampling_params import SamplingParams
-
-ModelConfig = tensorrt_llm.bindings.ModelConfig
 
 ROCKET_KT_ROLE = DataRole("rocket_kt")
 """KVCacheManagerV2 buffer role of the per-layer RocketKV KT (key landmark) cache."""

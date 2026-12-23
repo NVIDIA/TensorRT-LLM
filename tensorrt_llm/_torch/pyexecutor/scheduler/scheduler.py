@@ -13,10 +13,9 @@ from enum import Enum
 from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
-from strenum import StrEnum
 
 from tensorrt_llm.bindings import internal as tb_internal
-from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
 from tensorrt_llm.logger import logger
 
 from ...tensor_lru_cache import CacheAcquireResult, TensorLRUCache
@@ -486,6 +485,12 @@ class RequestScheduler(ABC):
         decoder-tail hold passes, and requests whose final window was held."""
         return (0, 0, 0, 0)
 
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        """Hold Phase 2 context admission for the current scheduling pass."""
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        """Cap Phase 2 context token budget for the current scheduling pass."""
+
 
 @dataclass
 class SerializableSchedulerOutput:
@@ -652,6 +657,8 @@ class BindCapacityScheduler(CapacityScheduler):
 class MicroBatchScheduler(ABC):
     max_num_tokens: Optional[int] = None
     chunk_unit_size: Optional[int] = None
+    no_schedule_until_state: LlmRequestState
+    no_schedule_after_state: LlmRequestState
 
     @abstractmethod
     def schedule(
@@ -672,7 +679,7 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         self,
         max_batch_size: int,
         max_num_tokens: int = None,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         no_schedule_until_state: LlmRequestState = LlmRequestState.CONTEXT_INIT,
         no_schedule_after_state: LlmRequestState = LlmRequestState.GENERATION_TO_COMPLETE,
     ) -> None:
@@ -938,6 +945,12 @@ class MultimodalScheduler(RequestScheduler):
 
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         return self.scheduler.take_decision_counters()
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        self.scheduler.set_adp_prefill_hold(hold)
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        self.scheduler.set_adp_prefill_cap(max_tokens)
 
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(
@@ -3043,7 +3056,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
         kv_cache_manager: object | None,
         peft_cache_manager: object | None,
         scheduler_policy: CapacitySchedulerPolicy,
-        ctx_chunk_config: Optional[tuple[StrEnum, int]] = None,
+        ctx_chunk_config: Optional[tuple[ContextChunkingPolicy, int]] = None,
         cross_kv_cache_manager: object | None = None,
         two_step_lookahead: bool = False,
         scheduler_capacity: Optional[int] = None,
