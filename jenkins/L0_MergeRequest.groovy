@@ -384,7 +384,7 @@ def globalVars = [
     (TRTLLM_VERSION_OVERRIDE): null,
     (RUN_MODE): runMode,
     (CHANGED_FILE_LIST_FETCH_FAILED): false,
-    (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
+    (MAINTENANCE_ENTRIES): [rules: []],
     (RELEASE_TARGET): runMode == "nightly_release" ?
         normalizeReleaseTargets(gitlabParamsFromBot.get(RELEASE_TARGET, null)) : [],
     (BOLT_PROFILE_REF): "",
@@ -674,15 +674,18 @@ def checkoutTargetBranchFile(String targetBranch, String targetCommit, String so
     return ""
 }
 
-def mergeWaiveList(pipeline, globalVars)
-{
-    // Get current waive list
-    sh "git config --global --add safe.directory \"*\""
-    sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
-    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
+def getMaintenancePipeline(Map testFilter, Map globalVars) {
+    if (testFilter[INFRA_DRY_RUN]) {
+        return "dryrun"
+    }
+    if (globalVars[RUN_MODE] == "nightly_release") {
+        return "nightly_release"
+    }
+    return testFilter[IS_POST_MERGE] ? "post_merge" : "pre_merge"
+}
 
-    // Get TOT waive list
-    def LLM_TOT_ROOT = "llm-tot"
+
+def getTargetBranchInfo(globalVars) {
     // Post-merge runs set only gitlabBranch; GitHub PR runs leave it unset and use the bot's target_branch.
     def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
     echo "Target branch: ${targetBranch}"
@@ -705,6 +708,19 @@ def mergeWaiveList(pipeline, globalVars)
         echo "Failed to resolve the target branch TOT commit from public GitHub. Error: ${e.toString()}"
     }
 
+    return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
+}
+
+
+def mergeWaiveList(pipeline, globalVars, Map targetBranchInfo)
+{
+    // Get current waive list
+    sh "git config --global --add safe.directory \"*\""
+    sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
+    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
+
+    def targetBranch = targetBranchInfo.targetBranch
+    def targetBranchTOTCommit = targetBranchInfo.targetCommit
     def waiveTot = checkoutTargetBranchFile(
         targetBranch, targetBranchTOTCommit, "tests/integration/test_lists/waives.txt", "waives_TOT")
     if (!waiveTot) {
@@ -752,8 +768,9 @@ def mergeWaiveList(pipeline, globalVars)
     return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
 }
 
-def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
+def getMaintenanceStageList(pipeline, testFilter, globalVars, Map targetBranchInfo)
 {
+    sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
     def maintenanceConfigPath = "jenkins/config/maintenance_stages.txt"
     def targetBranch = targetBranchInfo.targetBranch
     def targetBranchTOTCommit = targetBranchInfo.targetCommit
@@ -766,7 +783,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
             stageResult: 'UNSTABLE') {
             error "Failed to get target maintenance config. No maintenance stages will be skipped."
         }
-        globalVars[MAINTENANCE_ENTRIES] = [reason: "", patterns: []]
+        globalVars[MAINTENANCE_ENTRIES] = [rules: []]
     } else {
         if (!fileExists(maintenanceSource)) {
             def changedFileList = getMRChangedFile(pipeline, globalVars, "getChangedFileList")
@@ -777,7 +794,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
         def maintenanceDiff = ""
         try {
             def fetchedMaintenanceDiff = getMergeRequestOneFileChanges(
-                pipeline, globalVars, maintenanceConfigPath)
+                pipeline, globalVars, maintenanceConfigPath, true)
             if (fetchedMaintenanceDiff == null) {
                 echo "WARNING: Maintenance config diff is unavailable. Using target TOT entries."
             } else {
@@ -801,7 +818,12 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
         globalVars[MAINTENANCE_ENTRIES] = readJSON(
             file: 'maintenance_entries.json', returnPojo: true)
     }
-    echo "Effective maintenance entries: ${globalVars[MAINTENANCE_ENTRIES]}"
+    def maintenancePipeline = getMaintenancePipeline(testFilter, globalVars)
+    def config = globalVars[MAINTENANCE_ENTRIES]
+    config.rules = (config.rules ?: []).findAll { rule ->
+        !rule.pipelines || maintenancePipeline in rule.pipelines
+    }
+    echo "Maintenance pipeline: ${maintenancePipeline}. Effective entries: ${config}"
 }
 
 def preparation(pipeline, testFilter, globalVars)
@@ -853,19 +875,18 @@ def preparation(pipeline, testFilter, globalVars)
                 pipeline.echo "Upload Build Info failed: ${e.toString()}"
             }
         }
+        stage("Get Target Branch Snapshot") {
+            targetBranchInfo = getTargetBranchInfo(globalVars)
+        }
         stage("Merge Test Waive List") {
             if (testFilter[INFRA_DRY_RUN]) {
                 echo "Skipping Merge Test Waive List for the infrastructure dry run."
             } else {
-                targetBranchInfo = mergeWaiveList(pipeline, globalVars)
+                mergeWaiveList(pipeline, globalVars, targetBranchInfo)
             }
         }
         stage("Get Maintenance Stage List") {
-            if (testFilter[INFRA_DRY_RUN]) {
-                echo "Skipping Get Maintenance Stage List for the infrastructure dry run."
-            } else {
-                getMaintenanceStageList(pipeline, globalVars, targetBranchInfo)
-            }
+            getMaintenanceStageList(pipeline, testFilter, globalVars, targetBranchInfo)
         }
     })
 }
@@ -1331,11 +1352,11 @@ def getMergeRequestChangedFileList(pipeline, globalVars) {
     }
 }
 
-def getMergeRequestOneFileChanges(pipeline, globalVars, filePath) {
+def getMergeRequestOneFileChanges(pipeline, globalVars, filePath, boolean includeDryRun = false) {
     // Note: This function intentionally propagates exceptions to the caller.
     // If there is an error to get the changed file diff, skip merging the waive list.
     def isOfficialPostMergeJob = (env.JOB_NAME ==~ /.*PostMerge.*/)
-    if ((params.InfraDryRun?.toString()?.toBoolean() ?: false) ||
+    if ((!includeDryRun && (params.InfraDryRun?.toString()?.toBoolean() ?: false)) ||
         isOfficialPostMergeJob ||
         runMode == "nightly_release") {
         pipeline.echo("Force set changed file diff to empty string.")

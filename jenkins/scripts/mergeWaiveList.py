@@ -14,6 +14,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 
 # Generate the merged waive list:
@@ -65,85 +66,176 @@ def merge_waive_list(cur_list, main_list, remove_lines, output_file):
     write_waive_list(merged, output_file)
 
 
-def parse_maintenance_config(content):
-    lines = [line.strip() for line in content.splitlines()]
-    lines = [line for line in lines if line and not line.startswith('#')]
-    if not lines:
-        return {'reason': '', 'patterns': []}
-    if not lines[0].startswith(
-            'Reason:') or not lines[0][len('Reason:'):].strip():
-        raise ValueError(
-            "The first non-empty, non-comment line must be 'Reason: <reason>'.")
-    return {
-        'reason': lines[0][len('Reason:'):].strip(),
-        'patterns': [line + '\n' for line in dict.fromkeys(lines[1:])],
-    }
+MAINTENANCE_PIPELINES = {'pre_merge', 'post_merge', 'nightly_release', 'dryrun'}
 
 
-def write_maintenance_entries(reason, patterns, output_file):
-    if not patterns:
-        reason = ''
-    with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(
-            {
-                'reason': reason,
-                'patterns': [pattern.strip() for pattern in patterns],
-            },
-            f,
-            indent=2)
-        f.write('\n')
+def parse_maintenance_config(content, source='<maintenance>'):
+    """Parse stage rules and their inherited reasons."""
+    reason = ''
+    rules = []
+    for number, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.strip()
+        location = f'{source}:{number}'
+        if line.startswith(('# Reason:', 'Reason:')):
+            reason = line.split(':', 1)[1].strip()
+            if not reason:
+                raise ValueError(f'{location}: Maintenance reason is empty.')
+            continue
+        if not line or line.startswith('#'):
+            continue
+        if not reason:
+            raise ValueError(f'{location}: Stage requires a preceding reason.')
+        pipelines = []
+        if line.startswith('['):
+            scope, separator, line = line[1:].partition(']')
+            pipelines = [value.strip() for value in scope.split(',')]
+            if (not separator or not all(pipelines)
+                    or not set(pipelines) <= MAINTENANCE_PIPELINES
+                    or len(set(pipelines)) != len(pipelines)):
+                raise ValueError(f'{location}: Invalid pipeline scope.')
+            pipelines.sort()
+            line = line.strip()
+        if not line or any(char in line for char in '[]?'):
+            raise ValueError(f'{location}: Invalid stage pattern: {line!r}.')
+        rule = dict(pipelines=pipelines, pattern=line, reason=reason)
+        if rule in rules:
+            raise ValueError(f'{location}: Duplicate maintenance rule.')
+        rules.append(rule)
+    return rules
+
+
+def write_maintenance_entries(rules, output_file):
+    with open(output_file, 'w', encoding='utf-8') as output:
+        json.dump({'rules': rules}, output, indent=2)
+        output.write('\n')
+
+
+def maintenance_base_content(content, diff):
+    """Replace each changed PR block with its original lines."""
+    headers = list(
+        re.finditer(
+            r'^@@ -\d+(?:,(?P<old_count>\d+))? '
+            r'\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@[^\n]*\n?', diff,
+            re.MULTILINE))
+    if not headers:
+        raise ValueError('Maintenance diff has no unified diff hunks.')
+
+    current_lines = content.splitlines()
+    base_lines = []
+    cursor = 0
+    for index, header in enumerate(headers):
+        end = len(diff)
+        if index + 1 < len(headers):
+            end = headers[index + 1].start()
+        changed_lines = diff[header.end():end].splitlines()
+        old_lines = [
+            line[1:] for line in changed_lines if line.startswith((' ', '-'))
+        ]
+        new_lines = [
+            line[1:] for line in changed_lines if line.startswith((' ', '+'))
+        ]
+        old_count = int(header['old_count'] or 1)
+        new_count = int(header['new_count'] or 1)
+        if len(old_lines) != old_count or len(new_lines) != new_count:
+            raise ValueError('Maintenance diff has an incomplete hunk.')
+
+        start = int(header['new_start']) - (1 if new_count else 0)
+        if start < cursor or start > len(current_lines):
+            raise ValueError('Maintenance diff has an invalid hunk position.')
+        if current_lines[start:start + new_count] != new_lines:
+            raise ValueError('Maintenance diff does not match the PR file.')
+        base_lines.extend(current_lines[cursor:start])
+        base_lines.extend(old_lines)
+        cursor = start + new_count
+
+    base_lines.extend(current_lines[cursor:])
+    return '\n'.join(base_lines)
+
+
+def _maintenance_key(rule):
+    return tuple(rule['pipelines']), rule['pattern']
+
+
+def _reasons_by_key(rules):
+    reasons = {}
+    for rule in rules:
+        reasons.setdefault(_maintenance_key(rule), set()).add(rule['reason'])
+    return reasons
+
+
+def _merge_maintenance_rules(base_rules, pr_rules, target_rules):
+    """Apply PR changes without restoring rules that the target removed."""
+    base = _reasons_by_key(base_rules)
+    pr = _reasons_by_key(pr_rules)
+    merged = _reasons_by_key(target_rules)
+
+    for key in base.keys() - pr.keys():
+        merged.pop(key, None)
+    for key, reasons in pr.items():
+        if key not in base:
+            merged[key] = reasons
+        elif key in merged and reasons != base[key]:
+            merged[key] = reasons
+
+    # Keep PR order for matching entries, then append target-only entries.
+    ordered = []
+    for rule in pr_rules + target_rules:
+        reasons = merged.get(_maintenance_key(rule), ())
+        if rule['reason'] in reasons and rule not in ordered:
+            ordered.append(rule)
+    return ordered
 
 
 def merge_maintenance_config(cur_config, main_config, diff_file, output_file):
-    """Apply only the PR's maintenance additions and deletions to target TOT."""
-    addition_lines, deletion_lines = get_add_and_remove_lines_from_diff_file(
-        diff_file)
-
-    if not os.path.isfile(cur_config) and (addition_lines or deletion_lines):
+    """Apply the PR's semantic rule changes to the latest target snapshot."""
+    with open(main_config, encoding='utf-8') as source:
+        target_rules = parse_maintenance_config(source.read(), main_config)
+    with open(diff_file, encoding='utf-8') as source:
+        diff = source.read()
+    if not diff.strip():
+        write_maintenance_entries(target_rules, output_file)
+        return
+    if not os.path.isfile(cur_config):
         raise ValueError(
             'Deleting or renaming the maintenance config is not allowed.')
-
-    with open(main_config, 'r', encoding='utf-8') as f:
-        main = parse_maintenance_config(f.read())
-    if not addition_lines and not deletion_lines:
-        write_maintenance_entries(main['reason'], main['patterns'], output_file)
-        return
-
-    if os.path.isfile(cur_config):
-        with open(cur_config, 'r', encoding='utf-8') as f:
-            current = parse_maintenance_config(f.read())
-
-    addition_lines = [line.strip() for line in addition_lines]
-    deletion_lines = [line.strip() for line in deletion_lines]
-    added_patterns = [
-        pattern for pattern in current['patterns']
-        if pattern.strip() in addition_lines
-    ]
-    removed_patterns = [
-        pattern for pattern in main['patterns']
-        if pattern.strip() in deletion_lines
-        and pattern.strip() not in addition_lines
-    ]
-    patterns = merge_lists(added_patterns, main['patterns'], removed_patterns)
-    reason_changed = any(line.startswith('Reason:') for line in addition_lines)
-    reason = current['reason'] if reason_changed else main['reason']
-    write_maintenance_entries(reason, patterns, output_file)
+    with open(cur_config, encoding='utf-8') as source:
+        content = source.read()
+    pr_rules = parse_maintenance_config(content, cur_config)
+    base_rules = parse_maintenance_config(
+        maintenance_base_content(content, diff), f'{cur_config} (PR base)')
+    merged = _merge_maintenance_rules(base_rules, pr_rules, target_rules)
+    write_maintenance_entries(merged, output_file)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--maintenance-config', action='store_true')
+    parser.add_argument('--check-maintenance', metavar='PATH')
     parser.add_argument('--cur-waive-list',
-                        required=True,
+                        required=False,
                         help='Current waive list')
     parser.add_argument('--latest-waive-list',
-                        required=True,
+                        required=False,
                         help='Latest waive list')
     parser.add_argument('--diff-file',
-                        required=True,
+                        required=False,
                         help='File containing diff of the waive list')
-    parser.add_argument('--output-file', required=True, help='Output file')
+    parser.add_argument('--output-file', required=False, help='Output file')
     args = parser.parse_args(sys.argv[1:])
+
+    if args.check_maintenance:
+        try:
+            with open(args.check_maintenance, encoding='utf-8') as source:
+                rules = parse_maintenance_config(source.read(),
+                                                 args.check_maintenance)
+        except ValueError as error:
+            parser.error(str(error))
+        print(f'Valid maintenance configuration: {len(rules)} rules.')
+        sys.exit(0)
+    if not all((args.cur_waive_list, args.latest_waive_list, args.diff_file,
+                args.output_file)):
+        parser.error(
+            'Merge mode requires current, latest, diff, and output files.')
 
     if args.maintenance_config:
         try:

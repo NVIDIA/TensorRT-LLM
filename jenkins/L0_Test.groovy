@@ -4058,10 +4058,18 @@ String getTestReuseStagePattern(String stageName) {
     return "${stageNamePrefix}-[0-9]+(_of_[0-9]+)?(-cbts)?"
 }
 
-def failMaintenanceStage(String stageName, String reason) {
-    GlobalState.maintenanceSkips.add(stageName)
+List maintenanceReasons(String stageName, List rules) {
+    return rules.findAll { rule ->
+        stageMatchesAnyPattern(stageName, [rule.pattern])
+    }.collect { it.reason }.unique()
+}
+
+def failMaintenanceStage(String stageName, List reasons) {
+    reasons.each { reason ->
+        GlobalState.maintenanceSkips.add([stage: stageName, reason: reason])
+    }
     echo "Skip - Resource maintenance is in progress. No test agent was launched."
-    echo "Skip reason: ${reason}"
+    echo "Skip reason: ${reasons.join('; ')}"
     catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
         error "Stage '${stageName}' was not executed because of resource maintenance."
     }
@@ -4101,13 +4109,16 @@ def appendMaintenanceSummary(Map globalVars) {
         def parentJob = parents[-2]
         def buildLabel = "${escapeMaintenanceHtml(env.JOB_NAME)} #${escapeMaintenanceHtml(env.BUILD_NUMBER)}"
         def buildUrl = escapeMaintenanceHtml(env.BUILD_URL)
-        def stages = GlobalState.maintenanceSkips.collect { stageName ->
-            "<b>${escapeMaintenanceHtml(stageName)}</b>"
-        }.unique().join('<br/>')
-        def reason = escapeMaintenanceHtml(globalVars[MAINTENANCE_ENTRIES].reason)
+        def skipsByReason = GlobalState.maintenanceSkips.groupBy { it.reason }
+        def groups = skipsByReason.collect { reason, entries ->
+            def stages = entries.collect { entry ->
+                "&bull; ${escapeMaintenanceHtml(entry.stage)}"
+            }.unique().join('<br/>')
+            "<b>Reason:</b> ${escapeMaintenanceHtml(reason)}<br/>${stages}"
+        }.join('<br/><br/>')
         def summary = "<span data-maintenance-warning='true'>" +
-            "<b>Resource maintenance in <a href='${buildUrl}'>${buildLabel}</a>:</b> ${reason}<br/>" +
-            "<b>Affected stages:</b><br/>${stages}</span><br/>"
+            "<b>Resource maintenance in <a href='${buildUrl}'>${buildLabel}</a>:</b><br/>" +
+            "${groups}</span><br/>"
         trtllm_utils.appendBuildDescription(
             this, parentJob['name'], parentJob['build_number'], summary)
         echo "Appended maintenance summary to parent build ${parentJob['name']} #${parentJob['build_number']}."
@@ -4248,7 +4259,7 @@ def globalVars = [
     (IMAGE_KEY_TO_TAG): [:],
     (TRTLLM_VERSION_OVERRIDE): null,
     (RUN_MODE): null,
-    (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
+    (MAINTENANCE_ENTRIES): [rules: []],
     (BOLT_CONSUME_BUILD): false,
     (BOLT_CONSUME_TRIPLES): "",
     // Pre-declared so updateMapWithJson() populates it from the parent: that
@@ -8485,8 +8496,9 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     echo "Check the passed GitLab bot testFilter parameters."
     def keysStr = parallelJobsFiltered.keySet().join(",\n")
     pipeline.echo "Now we will run stages: [\n${keysStr}\n]"
-    def maintenanceConfig = globalVars[MAINTENANCE_ENTRIES] ?: [reason: "", patterns: []]
-    def maintenancePatterns = maintenanceConfig.patterns ?: []
+    def maintenanceConfig = globalVars[MAINTENANCE_ENTRIES] ?: [rules: []]
+    def maintenanceRules = maintenanceConfig.rules ?: []
+    def maintenancePatterns = maintenanceRules.collect { it.pattern }.unique()
     warnUnmatchedMaintenancePatterns(
         parallelJobsFiltered.keySet(), maintenancePatterns)
 
@@ -8507,7 +8519,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                 }
             } else if (stageMatchesAnyPattern(key, maintenancePatterns)) {
                 stage("Skip - Maintenance") {
-                    failMaintenanceStage(key, maintenanceConfig.reason)
+                    failMaintenanceStage(key, maintenanceReasons(key, maintenanceRules))
                 }
             } else if (values instanceof List) {
                 // parallelJobs entries are either [podSpec, runner] or
@@ -8588,8 +8600,9 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
     testConfigs = testConfigs.findAll { key, config ->
         return config.image != null
     }
-    def maintenanceConfig = globalVars[MAINTENANCE_ENTRIES] ?: [reason: "", patterns: []]
-    def maintenancePatterns = maintenanceConfig.patterns ?: []
+    def maintenanceConfig = globalVars[MAINTENANCE_ENTRIES] ?: [rules: []]
+    def maintenanceRules = maintenanceConfig.rules ?: []
+    def maintenancePatterns = maintenanceRules.collect { it.pattern }.unique()
     warnUnmatchedMaintenancePatterns(
         testConfigs.values()*.name, maintenancePatterns)
 
@@ -8600,7 +8613,7 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
         if (stageMatchesAnyPattern(values.name, maintenancePatterns)) {
             stage(values.name) {
                 stage("Skip - Maintenance") {
-                    failMaintenanceStage(values.name, maintenanceConfig.reason)
+                    failMaintenanceStage(values.name, maintenanceReasons(values.name, maintenanceRules))
                 }
             }
         } else if (values.wheelInstalled) {

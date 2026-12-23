@@ -45,15 +45,41 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
 
 ## Stage maintenance
 
-- Edit `jenkins/config/maintenance_stages.txt`. Blank lines and `#` comments
-  are ignored. The first active line must use the exact prefix `Reason:` with
-  a non-empty explanation on one physical line. This reason applies to all
-  subsequent entries; each entry is one exact runtime stage name or `*` wildcard
-  pattern, matched case-sensitively against the whole name. For example:
+- Edit `jenkins/config/maintenance_stages.txt`. Keep the plain `Reason:` header
+  as the first non-comment line. Older PRs read the latest target file with
+  their own parser. They require this header and use it for all unscoped stages.
+  They treat scope prefixes as part of the stage name, so scoped rules do not
+  match those stages. Update the PR branch to use scoped rules.
+- Stages use the shared reason by default. To give a group a different reason,
+  add a non-empty `# Reason:` line above it. The reason applies until the next group.
+  Blank lines and ordinary comments do not change the reason. Each stage entry
+  contains one exact runtime name or `*` wildcard pattern. Matching is
+  case-sensitive and covers the whole name. For example:
 
   ```text
-  Reason: The affected H100 resource is temporarily unavailable.
-  DGX_H100-PyTorch-1
+  Reason: Limited GPU capacity.
+  DGX_B200-PyTorch-*
+
+  # Reason: The H100 resource is temporarily unavailable.
+  [pre_merge] DGX_H100-PyTorch-1
+  [pre_merge,post_merge] DGX_H100-PyTorch-2
+
+  # Reason: The B200 resource is temporarily unavailable.
+  [dryrun] DGX_B200-Image-Sanity
+  ```
+
+- Supported scopes are `pre_merge`, `post_merge`, `nightly_release`, and `dryrun`.
+  Omit the scope to apply the rule to all four pipelines.
+  InfraDryRun always uses `dryrun`. Nightly release uses `nightly_release`.
+  Post-merge uses `post_merge`. Other runs use `pre_merge`.
+- Every stage requires a preceding reason, but one reason can cover multiple stages.
+  Empty reasons, invalid scopes, empty patterns, and duplicate rules are errors.
+  Scope order does not affect duplicate detection. Overlapping patterns are allowed.
+  A matching stage displays all applicable reasons, without duplicates.
+- Validate the file locally without Jenkins or GPUs:
+
+  ```bash
+  python3 jenkins/scripts/mergeWaiveList.py --check-maintenance jenkins/config/maintenance_stages.txt
   ```
 
 - The following DGX B200 names and patterns are illustrative examples, not
@@ -70,14 +96,16 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
   `DGX_B200-PyTorch-1` eligible to run. List each name on its own line; do not
   write a range. Ensure no other pattern matches stages you intend to retain;
   `DGX_B200-*` would disable them too. Explain the capacity constraint in the
-  shared reason and remove these entries when capacity recovers.
-- Matching stages show `Skip - Maintenance` and the reason, without launching
+  shared or group reason and remove these entries when capacity recovers.
+- Matching stages show `Skip - Maintenance` and their reasons, without launching
   a test agent. The nested stage is red to show missing coverage, but the skip
   alone does not fail the overall build. Previously successful stages may show
   `Skip - Reused` instead. Explicit stage selection does not override maintenance.
-- Preparation merges the PR's config additions/deletions into the target branch's
-  latest snapshot. After merge, older PRs with maintenance support pick it up
-  without rebasing; builds that already took their snapshot are unaffected.
+- Preparation applies the PR's rule changes to the latest target branch snapshot.
+  The pipeline scope and stage pattern identify a rule. Changing only the reason
+  cannot restore a rule that the target branch removed. Changing the scope or
+  pattern removes the old rule and adds a new one.
+  Builds that already took their snapshot are unaffected.
 - To restore execution, remove the relevant entries in a recovery PR; dates in
   the reason do not expire them. Keep the file and header when no entries remain.
   Before merging, run `/bot run --stage-list "<affected-stage-names-or-patterns>"`
