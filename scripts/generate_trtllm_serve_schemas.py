@@ -286,8 +286,49 @@ def _encoder_parallel_launch_rules() -> list[dict]:
     ]
 
 
+def _fp8_k_nvfp4_v_rule() -> dict:
+    """Mirror TorchLlmArgs.validate_fp8_k_nvfp4_v for explicit YAML values."""
+
+    def keyword(token: str) -> dict:
+        return {"pattern": "^" + _any_case(token) + r"$(?![\s\S])"}
+
+    packed = keyword("fp8_k_nvfp4_v")
+    unset = {"type": "null"}
+    return {
+        "if": {
+            "anyOf": [
+                _is_set_to("kv_cache_config", {"type": "object", **_is_set_to("dtype", packed)}),
+                _is_set_to("kv_cache_dtype", packed),  # Flat disaggregated worker alias.
+            ]
+        },
+        "then": {
+            "properties": {
+                "attn_backend": keyword("flashinfer"),
+                "kv_cache_config": {
+                    "properties": {
+                        "use_kv_cache_manager_v2": {"const": True},
+                        "tokens_per_block": {"const": 32},
+                        "max_attention_window": unset,
+                        "remote_cache_config": unset,
+                        "enable_kv_pool_rebalance": {"not": {"const": True}},
+                    }
+                },
+                "dtype": {"enum": ["auto", "bfloat16"]},
+                "max_beam_width": {"const": 1},
+                "context_parallel_size": {"const": 1},
+                "cache_transceiver_config": unset,
+                "sparse_attention_config": unset,
+                "kv_cache_compression_config": unset,
+                "kv_connector_config": unset,
+                "speculative_config": unset,
+                "sleep_config": unset,
+            }
+        },
+    }
+
+
 def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+    """Top-level ``if``/``then`` rules for serve configs and disaggregated workers.
 
     ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
     ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
@@ -297,6 +338,7 @@ def _launch_rules() -> list[dict]:
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
+        {"$ref": "#/$defs/Fp8KNvfp4V"},
         {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
@@ -783,6 +825,7 @@ def _serve_schema() -> dict:
     ]
     encoder_backend["pattern"] = "^(?:" + "|".join(alternatives) + r")$(?![\s\S])"
     schema["$defs"][_DYNAMIC_EPLB_PREFILL_SCHEMA] = _dynamic_eplb_prefill_schema(inline_dynamic)
+    schema["$defs"]["Fp8KNvfp4V"] = _fp8_k_nvfp4_v_rule()
 
     # Mirror ColdPageQuantizationCompressionConfig._validate_format_options(): the options of the
     # format not selected stay unset (quant defaults to nvfp4).

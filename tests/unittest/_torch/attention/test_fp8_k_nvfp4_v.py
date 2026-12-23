@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width, split_kv_pages
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import common
@@ -156,6 +157,67 @@ def _check_cached_prefill_and_decode(manager: KVCacheManagerV2) -> None:
     torch.testing.assert_close(out, expected[:, None].expand_as(out), atol=0.01, rtol=0.01)
 
 
+def test_packed_shared_prefix_graph_replay() -> None:
+    if not torch.cuda.is_available() or not is_blackwell_datacenter():
+        pytest.skip("Requires SM100 or SM103")
+    from tensorrt_llm._torch.attention.backends.flashinfer import (
+        FlashInferAttention,
+        FlashInferAttentionMetadata,
+    )
+
+    # Four logical references to three pages: shared zero prefix, private tails.
+    cache = torch.zeros((3, 1, 2, 32, 200), dtype=torch.float8_e4m3fn, device="cuda")
+    _, values, scales = split_kv_pages(cache, 128)
+    values[1:].fill_(0x22)
+    scales[1].fill_(0.5)
+    scales[2].fill_(1.5)
+    manager = SimpleNamespace(
+        is_fp8_k_nvfp4_v=True,
+        keeps_recurrent_state=False,
+        enable_block_reuse=True,
+        blocks_in_primary_pool=3,
+        max_blocks_per_seq=2,
+        tokens_per_block=32,
+        get_buffers=lambda *a, **kw: cache,
+        get_batch_cache_indices_flat=lambda ids, *a, **kw: torch.tensor(
+            [[0, i] for i in ids], dtype=torch.int32
+        ).flatten(),
+    )
+    base = FlashInferAttentionMetadata(
+        max_num_requests=2,
+        max_num_tokens=2,
+        kv_cache_manager=manager,
+        workspace_buffer=torch.empty(64 << 20, dtype=torch.uint8, device="cuda"),
+    )
+    buffers = Buffers()
+
+    def prepare(ids: list[int]) -> FlashInferAttentionMetadata:
+        md = base.create_cuda_graph_metadata(len(ids), buffers=buffers)
+        md.request_ids = ids
+        md.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[63] * len(ids)
+        )
+        md.prepare()
+        return md
+
+    md = prepare([1, 2])
+    layer = FlashInferAttention(layer_idx=0, num_heads=8, num_kv_heads=2, head_dim=128)
+    q = torch.zeros((2, 8 * 128), dtype=torch.bfloat16, device="cuda")
+    k = q.new_zeros((2, 2 * 128))
+    expected = q.new_tensor([0.5, 1.5])[:, None] * (31 / 64)
+    torch.testing.assert_close(layer.forward(q, k, k, md), expected.expand_as(q))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = layer.forward(q, k, k, md)
+
+    smaller = prepare([1])
+    assert smaller._xqa_block_index.data_ptr() == md._xqa_block_index.data_ptr()
+    md.request_ids = [2, 1]
+    md.prepare()
+    graph.replay()
+    torch.testing.assert_close(out, expected.flip(0).expand_as(out))
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dim, width", [(128, 200), (256, 400)])
 def test_packed_pages(dim: int, width: int) -> None:
@@ -281,6 +343,12 @@ def test_mixed_long_decode_reuses_workspace() -> None:
 
         with pytest.raises(RuntimeError, match="workspace"):
             run(workspace[:256])
+        for index in (0, 1, 6):  # Q, pages and output, respectively.
+            args = [q, pages[:, 0], table, cu_kv[1:], cu_q, cu_kv, out]
+            tensor = args[index]
+            args[index] = tensor.new_empty(tensor.numel() + 1)[1:].view_as(tensor)
+            with pytest.raises(RuntimeError, match="16-byte aligned"):
+                torch.ops.trtllm.fmha_paged_fp8_k_nvfp4_v(*args, 1, 128**-0.5, workspace)
         run(workspace)
         torch.testing.assert_close(out, torch.full_like(out, 0.25))
         graph = torch.cuda.CUDAGraph()

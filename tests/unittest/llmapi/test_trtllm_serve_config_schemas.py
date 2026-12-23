@@ -2313,6 +2313,30 @@ def test_deferred_release_launch_rule_matches_runtime(
                 assert validator.is_valid({section: config}) == valid, section
 
 
+@pytest.mark.parametrize(
+    "backend, v2, page, valid",
+    [
+        ("FLASHINFER", True, 32, True),
+        ("flashinfer", True, 32, True),
+        ("TRTLLM", True, 32, False),
+        ("FLASHINFER", False, 32, False),
+        ("FLASHINFER", True, 64, False),
+    ],
+)
+def test_packed_kv_launch_rules(
+    schemas: dict[str, dict], backend: str, v2: bool, page: int, valid: bool
+) -> None:
+    cache = {"use_kv_cache_manager_v2": v2, "tokens_per_block": page}
+    config = {"attn_backend": backend, "kv_cache_config": {**cache, "dtype": "fp8_k_nvfp4_v"}}
+    serve = Draft202012Validator(schemas[generator.SERVE_SCHEMA])
+    worker = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert serve.is_valid(config) == valid
+    assert worker.is_valid({"context_servers": config}) == valid
+    flat = {"attn_backend": backend, "kv_cache_config": cache, "kv_cache_dtype": "FP8_K_NVFP4_V"}
+    assert worker.is_valid({"generation_servers": flat}) == valid
+    assert serve.is_valid({"attn_backend": backend, "kv_cache_config": {**cache, "dtype": "fp8"}})
+
+
 _COMPARES_TWO_SIZES = "runtime-only: the rule compares two sizes"
 
 

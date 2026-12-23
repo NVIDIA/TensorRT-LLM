@@ -3877,6 +3877,98 @@
       "title": "ExecutorRuntimeConfig",
       "type": "object"
     },
+    "Fp8KNvfp4V": {
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "kv_cache_config": {
+                "properties": {
+                  "dtype": {
+                    "pattern": "^[fF][pP]8_[kK]_[nN][vV][fF][pP]4_[vV]$(?![\\s\\S])"
+                  }
+                },
+                "required": [
+                  "dtype"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kv_cache_config"
+            ]
+          },
+          {
+            "properties": {
+              "kv_cache_dtype": {
+                "pattern": "^[fF][pP]8_[kK]_[nN][vV][fF][pP]4_[vV]$(?![\\s\\S])"
+              }
+            },
+            "required": [
+              "kv_cache_dtype"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "attn_backend": {
+            "pattern": "^[fF][lL][aA][sS][hH][iI][nN][fF][eE][rR]$(?![\\s\\S])"
+          },
+          "cache_transceiver_config": {
+            "type": "null"
+          },
+          "context_parallel_size": {
+            "const": 1
+          },
+          "dtype": {
+            "enum": [
+              "auto",
+              "bfloat16"
+            ]
+          },
+          "kv_cache_compression_config": {
+            "type": "null"
+          },
+          "kv_cache_config": {
+            "properties": {
+              "enable_kv_pool_rebalance": {
+                "not": {
+                  "const": true
+                }
+              },
+              "max_attention_window": {
+                "type": "null"
+              },
+              "remote_cache_config": {
+                "type": "null"
+              },
+              "tokens_per_block": {
+                "const": 32
+              },
+              "use_kv_cache_manager_v2": {
+                "const": true
+              }
+            }
+          },
+          "kv_connector_config": {
+            "type": "null"
+          },
+          "max_beam_width": {
+            "const": 1
+          },
+          "sleep_config": {
+            "type": "null"
+          },
+          "sparse_attention_config": {
+            "type": "null"
+          },
+          "speculative_config": {
+            "type": "null"
+          }
+        }
+      }
+    },
     "GenPreemptionConfig": {
       "additionalProperties": false,
       "anyOf": [
@@ -10419,6 +10511,9 @@
           }
         }
       }
+    },
+    {
+      "$ref": "#/$defs/Fp8KNvfp4V"
     },
     {
       "if": {
