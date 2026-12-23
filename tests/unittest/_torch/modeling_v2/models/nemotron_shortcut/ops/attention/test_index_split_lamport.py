@@ -105,29 +105,24 @@ def test_selection_lamport_is_valid_rejections() -> None:
     src = torch.arange(rows * width, dtype=torch.int32).view(rows, width)
     out = torch.empty((world * rows, width), dtype=torch.int32)
 
-    # Duplicate gather destination must fail.
     with pytest.raises(AssertionError, match="duplicate destinations"):
         selection_lamport_allgather_op.is_valid(
             src, lam, dst_rows=torch.tensor([0, 0, 2, 3], dtype=torch.int32), out=out
         )
-    # Out-of-range destinations must fail.
     for bad_dst in ([-1, 1, 2, 3], [0, 1, 2, 4]):
         with pytest.raises(AssertionError, match=r"\[0, world \* rows\)"):
             selection_lamport_allgather_op.is_valid(
                 src, lam, dst_rows=torch.tensor(bad_dst, dtype=torch.int32), out=out
             )
-    # Non-unit stride dst_rows must fail.
     strided_dst = torch.tensor([0, 9, 1, 9, 2, 9, 3, 9], dtype=torch.int32)[::2]
     with pytest.raises(AssertionError):
         selection_lamport_allgather_op.is_valid(src, lam, dst_rows=strided_dst, out=out)
-    # Non-contiguous src and out must fail.
     with pytest.raises(AssertionError):
         selection_lamport_allgather_op.is_valid(src.t(), lam, out=out)
     with pytest.raises(AssertionError):
         selection_lamport_allgather_op.is_valid(
             src, lam, out=torch.empty((world * rows, width * 2), dtype=torch.int32)[:, ::2]
         )
-    # SENTINEL payload must fail.
     bad_src = src.clone()
     bad_src[0, 0] = SENTINEL
     with pytest.raises(AssertionError, match="SENTINEL"):
@@ -249,26 +244,39 @@ def _rank_run_lamport(spec: dict) -> str:
     return ""
 
 
-@pytest.mark.threadleak(enabled=False)
-@pytest.mark.parametrize(
-    ("mpi_pool_executor", "cell"),
-    [
-        pytest.param(
-            cell.spec["world"],
-            cell,
-            id=cell.why,
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available() or torch.cuda.device_count() < cell.spec["world"],
-                reason=f"requires {cell.spec['world']} CUDA GPUs",
-            ),
-        )
-        for cell in selection_lamport_allgather_op.CELLS
-    ],
-    indirect=["mpi_pool_executor"],
-)
-def test_selection_lamport_allgather_multirank_slot_reuse(mpi_pool_executor, cell) -> None:
+def _run_multirank_slot_reuse(mpi_pool_executor, cell) -> None:
     """Verify real peer-to-peer all-gather and scatter across 2*SLOTS consecutive calls."""
     world = mpi_pool_executor.num_workers
     reports = list(mpi_pool_executor.map(_rank_run_lamport, [cell.spec] * world))
     failed = [f"rank {r}: {msg}" for r, msg in enumerate(reports) if msg]
     assert not failed, "\n".join(failed)
+
+
+@pytest.mark.gpu2
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    ("mpi_pool_executor", "cell"),
+    [
+        pytest.param(cell.spec["world"], cell, id=cell.why)
+        for cell in selection_lamport_allgather_op.CELLS
+        if cell.spec["world"] == 2
+    ],
+    indirect=["mpi_pool_executor"],
+)
+def test_selection_lamport_allgather_multirank_slot_reuse_gpu2(mpi_pool_executor, cell) -> None:
+    _run_multirank_slot_reuse(mpi_pool_executor, cell)
+
+
+@pytest.mark.gpu4
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    ("mpi_pool_executor", "cell"),
+    [
+        pytest.param(cell.spec["world"], cell, id=cell.why)
+        for cell in selection_lamport_allgather_op.CELLS
+        if cell.spec["world"] == 4
+    ],
+    indirect=["mpi_pool_executor"],
+)
+def test_selection_lamport_allgather_multirank_slot_reuse_gpu4(mpi_pool_executor, cell) -> None:
+    _run_multirank_slot_reuse(mpi_pool_executor, cell)

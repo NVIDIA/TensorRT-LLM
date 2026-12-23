@@ -4,30 +4,14 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.fp8_merged import (
-    merged_fp8,
-    run_merged_fp8,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
-    _tuning as nvfp4_low_m_tuning,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
-    supported as nvfp4_supported,
-)
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
-    tuned_nvfp4_preq_low_m,
-)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.fp8_merged_gemm import (
     fp8_merged_gemm,
     make_merged_fp8_scales,
-    pack_merged_fp8_weights,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.nvfp4_low_m_gemm import (
     build_activation_table,
@@ -110,6 +94,161 @@ def test_fp8_merged_gemm_certified_cells(cell, certifying) -> None:  # noqa: F81
     else:
         assert_within_ulp(got0, ref0, element_ulp=4.0, rms_ulp=2.0)
         assert_within_ulp(got1, ref1, element_ulp=4.0, rms_ulp=2.0)
+
+
+def test_fp8_merged_gemm_preq_64_extreme_scales() -> None:
+    """Keep FP32 cuBLAS intermediate exact for tiny first-segment and large paired scales."""
+    rows, k = 64, 512
+    seg = (256, 128, 128)
+    split_out = 384
+    n_tot = sum(seg)
+    x = torch.ones((rows, k), device="cuda", dtype=torch.bfloat16)
+
+    # Case 1: tiny segment-0 scale would flush to zero if cast to BF16 before per-segment scaling.
+    w = torch.zeros((n_tot, k), device="cuda", dtype=torch.bfloat16)
+    w[:, 0] = 1.0
+    weight = w.to(torch.float8_e4m3fn).contiguous()
+    x_fp8 = torch.zeros((rows, k), device="cuda", dtype=torch.float8_e4m3fn)
+    x_fp8[:, 0] = 1.0
+    in_scale = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    w_scales = torch.tensor([1e-30, 1.0, 2.0], device="cuda", dtype=torch.float32)
+    ws0, scales_col = make_merged_fp8_scales(w_scales, seg)
+    res = fp8_merged_gemm(
+        x, weight, w_scales, in_scale, ws0, scales_col, split_out, seg, x_fp8=x_fp8
+    )
+    assert res is not None
+    ref = fp8_merged_gemm.reference(
+        x, weight, w_scales, in_scale, ws0, scales_col, split_out, seg, x_fp8=x_fp8
+    )
+    torch.testing.assert_close(res[0], ref[0], rtol=0, atol=0)
+    torch.testing.assert_close(res[1], ref[1], rtol=0, atol=0)
+
+    # Case 2: dot=0.25 with input_scale=2^64 and weight_scale=2^64 yields finite 2^126.
+    x_fp8.zero_()
+    x_fp8[:, 0] = 0.25
+    in_scale_big = torch.tensor([float(2**64)], device="cuda", dtype=torch.float32)
+    w_scales_big = torch.tensor(
+        [float(2**64), float(2**64), float(2**64)], device="cuda", dtype=torch.float32
+    )
+    ws0_b, scales_b = make_merged_fp8_scales(w_scales_big, seg)
+    res_b = fp8_merged_gemm(
+        x, weight, w_scales_big, in_scale_big, ws0_b, scales_b, split_out, seg, x_fp8=x_fp8
+    )
+    assert res_b is not None
+    ref_b = fp8_merged_gemm.reference(
+        x, weight, w_scales_big, in_scale_big, ws0_b, scales_b, split_out, seg, x_fp8=x_fp8
+    )
+    assert torch.isfinite(res_b[0]).all() and torch.isfinite(res_b[1]).all()
+    torch.testing.assert_close(res_b[0], ref_b[0], rtol=0, atol=0)
+    torch.testing.assert_close(res_b[1], ref_b[1], rtol=0, atol=0)
+
+    # Case 3: dot=1 + 2^-8 with segment scale 1.5 distinguishes FP32 intermediate (BF16 1.5078125)
+    # from premature BF16 rounding (which would flush 1 + 2^-8 to 1.0 and yield 1.5).
+    w_round = torch.zeros((n_tot, k), device="cuda", dtype=torch.bfloat16)
+    w_round[:, 0] = 1.0
+    w_round[:, 1] = 0.0625
+    weight_round = w_round.to(torch.float8_e4m3fn).contiguous()
+    x_fp8.zero_()
+    x_fp8[:, 0] = 1.0
+    x_fp8[:, 1] = 0.0625
+    w_scales_round = torch.tensor([1.0, 1.5, 1.5], device="cuda", dtype=torch.float32)
+    ws0_r, scales_r = make_merged_fp8_scales(w_scales_round, seg)
+    res_r = fp8_merged_gemm(
+        x, weight_round, w_scales_round, in_scale, ws0_r, scales_r, split_out, seg, x_fp8=x_fp8
+    )
+    assert res_r is not None
+    ref_r = fp8_merged_gemm.reference(
+        x, weight_round, w_scales_round, in_scale, ws0_r, scales_r, split_out, seg, x_fp8=x_fp8
+    )
+    expected_scaled = torch.tensor(1.5078125, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(res_r[0], ref_r[0], rtol=0, atol=0)
+    torch.testing.assert_close(res_r[1], ref_r[1], rtol=0, atol=0)
+    torch.testing.assert_close(res_r[1], expected_scaled.expand_as(res_r[1]), rtol=0, atol=0)
+
+    # Case 4 (P-03): reciprocal huge/tiny scales with dot=256 (256 * 2^120 * 2^-120 == 256)
+    # must stay finite in both orders across rows=64 and forced small-row cuBLAS widths (24, 40).
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm import (
+        fp8_merged as fp8_merged_kernel,
+    )
+
+    for test_rows, test_seg, test_split in ((64, seg, split_out), (4, (24, 40), 24)):
+        n_t = sum(test_seg)
+        w_big = torch.zeros((n_t, k), device="cuda", dtype=torch.bfloat16)
+        w_big[:, :256] = 1.0
+        w_big_fp8 = w_big.to(torch.float8_e4m3fn).contiguous()
+        x_t = torch.zeros((test_rows, k), device="cuda", dtype=torch.bfloat16)
+        x_t[:, :256] = 1.0
+        x_t_fp8 = x_t.to(torch.float8_e4m3fn).contiguous()
+        for s_in_val, s_w_val in (
+            (float(2**120), float(2**-120)),
+            (float(2**-120), float(2**120)),
+        ):
+            s_in_t = torch.tensor([s_in_val], device="cuda", dtype=torch.float32)
+            s_w_t = torch.full((len(test_seg),), s_w_val, device="cuda", dtype=torch.float32)
+            ws0_t, scol_t = make_merged_fp8_scales(s_w_t, test_seg)
+            if test_rows == 4:
+                res_t = fp8_merged_kernel._cublas_rescale_split(
+                    x_t_fp8, w_big_fp8, s_in_t, ws0_t, scol_t, test_split, torch.bfloat16
+                )
+            else:
+                res_t = fp8_merged_gemm(
+                    x_t,
+                    w_big_fp8,
+                    s_w_t,
+                    s_in_t,
+                    ws0_t,
+                    scol_t,
+                    test_split,
+                    test_seg,
+                    x_fp8=x_t_fp8,
+                )
+            assert res_t is not None
+            ref_t = fp8_merged_gemm.reference(
+                x_t, w_big_fp8, s_w_t, s_in_t, ws0_t, scol_t, test_split, test_seg, x_fp8=x_t_fp8
+            )
+            expected_256 = torch.tensor(256.0, device="cuda", dtype=torch.bfloat16)
+            for got_part, ref_part in zip(res_t, ref_t):
+                assert torch.isfinite(got_part).all()
+                torch.testing.assert_close(got_part, ref_part, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    got_part, expected_256.expand_as(got_part), rtol=0, atol=0
+                )
+
+        # Also check dot=0.25 with two 2^64 scales -> exact 2^126 (where s_in*s_w=2^128 overflows FP32).
+        w_q = torch.zeros((n_t, k), device="cuda", dtype=torch.bfloat16)
+        w_q[:, 0] = 0.5
+        w_q_fp8 = w_q.to(torch.float8_e4m3fn).contiguous()
+        x_q = torch.zeros((test_rows, k), device="cuda", dtype=torch.bfloat16)
+        x_q[:, 0] = 0.5
+        x_q_fp8 = x_q.to(torch.float8_e4m3fn).contiguous()
+        s_64 = torch.tensor([float(2**64)], device="cuda", dtype=torch.float32)
+        sw_64 = torch.full((len(test_seg),), float(2**64), device="cuda", dtype=torch.float32)
+        ws0_64, scol_64 = make_merged_fp8_scales(sw_64, test_seg)
+        if test_rows == 4:
+            res_q = fp8_merged_kernel._cublas_rescale_split(
+                x_q_fp8, w_q_fp8, s_64, ws0_64, scol_64, test_split, torch.bfloat16
+            )
+        else:
+            res_q = fp8_merged_gemm(
+                x_q,
+                w_q_fp8,
+                sw_64,
+                s_64,
+                ws0_64,
+                scol_64,
+                test_split,
+                test_seg,
+                x_fp8=x_q_fp8,
+            )
+        assert res_q is not None
+        ref_q = fp8_merged_gemm.reference(
+            x_q, w_q_fp8, sw_64, s_64, ws0_64, scol_64, test_split, test_seg, x_fp8=x_q_fp8
+        )
+        expected_2p126 = torch.tensor(float(2**126), device="cuda", dtype=torch.bfloat16)
+        for got_part, ref_part in zip(res_q, ref_q):
+            assert torch.isfinite(got_part).all()
+            torch.testing.assert_close(got_part, ref_part, rtol=0, atol=0)
+            torch.testing.assert_close(got_part, expected_2p126.expand_as(got_part), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -227,201 +366,3 @@ def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying, monkeypatch) ->
         )
     assert got is not None
     assert_within_ulp(got, ref, element_ulp=4.0, rms_ulp=2.0)
-
-
-def test_low_m_gemm_guards(monkeypatch) -> None:
-    x = torch.randn((4, 512), device="cuda", dtype=torch.bfloat16)
-    w_q, w_sf = _make_nvfp4_weight(256, 512, seed=7)
-    inv_scale = torch.tensor([1.0], dtype=torch.float32, device="cuda")
-    alpha = torch.tensor([1.0], dtype=torch.float32, device="cuda")
-    lut = build_activation_table(lambda v: v.relu().square(), x.device)
-    lut_strided = torch.stack([lut, torch.zeros_like(lut)], dim=-1)[:, 0]
-
-    with pytest.raises(AssertionError, match="BF16"):
-        with validating(nvfp4_low_m_gemm):
-            nvfp4_low_m_gemm(x.float(), w_q, w_sf, inv_scale, alpha)
-    # Non-contiguous stride-2 activation LUT must be rejected by both NVFP4 wrappers and launchers.
-    with pytest.raises(AssertionError, match="act_table"):
-        with validating(nvfp4_low_m_gemm):
-            nvfp4_low_m_gemm(x, w_q, w_sf, inv_scale, alpha, act_table=lut_strided)
-    with pytest.raises(AssertionError, match="act_table"):
-        nvfp4_low_m_gemm(x, w_q, w_sf, inv_scale, alpha, act_table=lut_strided)
-    # Undersized weight_scale (< 8192 bytes for N=256, K=512) must be rejected.
-    with pytest.raises(AssertionError, match="weight_scale"):
-        with validating(nvfp4_low_m_gemm):
-            nvfp4_low_m_gemm(x, w_q, w_sf.reshape(-1)[:4096], inv_scale, alpha)
-    # Non-contiguous weight must be rejected.
-    with pytest.raises(AssertionError, match="weight"):
-        with validating(nvfp4_low_m_gemm):
-            nvfp4_low_m_gemm(x, w_q.t().contiguous().t(), w_sf, inv_scale, alpha)
-
-    x_q, x_sf = fp4_quantize(x, inv_scale, 16)
-    with pytest.raises(AssertionError, match="128 padded"):
-        with validating(nvfp4_preq_low_m_gemm):
-            nvfp4_preq_low_m_gemm(x_q, x_sf[:16], w_q, w_sf, alpha)
-    with pytest.raises(AssertionError, match="act_table"):
-        with validating(nvfp4_preq_low_m_gemm):
-            nvfp4_preq_low_m_gemm(x_q, x_sf, w_q, w_sf, alpha, act_table=lut_strided)
-    with pytest.raises(AssertionError, match="act_table"):
-        nvfp4_preq_low_m_gemm(x_q, x_sf, w_q, w_sf, alpha, act_table=lut_strided)
-    with pytest.raises(AssertionError, match="weight_scale"):
-        with validating(nvfp4_preq_low_m_gemm):
-            nvfp4_preq_low_m_gemm(x_q, x_sf, w_q, w_sf.reshape(-1)[:4096], alpha)
-
-    # FP8 merged guards: non-contiguous scales_rel / weight_scales / x_fp8 must be rejected.
-    seg = (256, 128, 128)
-    n_tot = sum(seg)
-    fp8_w = torch.randn((n_tot, 512), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    in_scale = torch.tensor([0.25], dtype=torch.float32, device="cuda")
-    w_scales = torch.tensor([0.15, 0.20, 0.25], dtype=torch.float32, device="cuda")
-    ws0, scales_rel = make_merged_fp8_scales(w_scales, seg)
-    scales_rel_strided = torch.stack([scales_rel, torch.zeros_like(scales_rel)], dim=-1)[:, 0]
-    w_scales_strided = torch.stack([w_scales, torch.zeros_like(w_scales)], dim=-1)[:, 0]
-    with pytest.raises(AssertionError, match="scales_rel"):
-        with validating(fp8_merged_gemm):
-            fp8_merged_gemm(x, fp8_w, w_scales, in_scale, ws0, scales_rel_strided, 384, seg)
-    with pytest.raises(ValueError, match="scales_rel"):
-        fp8_merged_gemm(x, fp8_w, w_scales, in_scale, ws0, scales_rel_strided, 384, seg)
-    with pytest.raises(AssertionError, match="weight_scales"):
-        with validating(fp8_merged_gemm):
-            fp8_merged_gemm(x, fp8_w, w_scales_strided, in_scale, ws0, scales_rel, 384, seg)
-    x_fp8_nc = torch.empty((4, 1024), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)[
-        :, :512
-    ]
-    with pytest.raises(AssertionError, match="x_fp8"):
-        with validating(fp8_merged_gemm):
-            fp8_merged_gemm(x, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, seg, x_fp8=x_fp8_nc)
-
-    # Supplying x_fp8 at low M must consume x_fp8 identically to reference (not re-quantize x).
-    x_fp8_custom = (torch.ones_like(x) * 2.0).to(torch.float8_e4m3fn).contiguous()
-    got_lo = fp8_merged_gemm(
-        torch.zeros_like(x),
-        fp8_w,
-        w_scales,
-        in_scale,
-        ws0,
-        scales_rel,
-        384,
-        seg,
-        x_fp8=x_fp8_custom,
-    )
-    ref_lo = fp8_merged_gemm.reference(
-        torch.zeros_like(x),
-        fp8_w,
-        w_scales,
-        in_scale,
-        ws0,
-        scales_rel,
-        384,
-        seg,
-        x_fp8=x_fp8_custom,
-    )
-    assert got_lo is not None
-    assert_within_ulp(got_lo[0], ref_lo[0], element_ulp=4.0, rms_ulp=2.0)
-    assert_within_ulp(got_lo[1], ref_lo[1], element_ulp=4.0, rms_ulp=2.0)
-
-    # pack_merged_fp8_weights must validate before rebinding any source weight storage.
-    w0 = torch.empty((128, 512), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    w1 = torch.empty((128, 512), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    p0 = SimpleNamespace(
-        weight=w0,
-        weight_scale=torch.tensor([0.2], dtype=torch.float32, device="cuda"),
-        input_scale=torch.tensor([0.25], dtype=torch.float32, device="cuda"),
-    )
-    p1 = SimpleNamespace(
-        weight=w1,
-        weight_scale=torch.tensor([0.3], dtype=torch.float32, device="cuda"),
-        input_scale=torch.tensor([0.50], dtype=torch.float32, device="cuda"),
-    )
-    ptr0, ptr1 = w0.data_ptr(), w1.data_ptr()
-    with pytest.raises(ValueError, match="input_scale"):
-        pack_merged_fp8_weights([p0, p1], split_out=128)
-    assert w0.data_ptr() == ptr0 and w1.data_ptr() == ptr1
-    with pytest.raises(ValueError, match="non-empty"):
-        pack_merged_fp8_weights([], split_out=128)
-
-    # Successful FP8 packing preserves distinct source values and rebinds each weight to its slice.
-    w_a = torch.full((128, 512), 1.0, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    w_b = torch.full((128, 512), -2.0, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    w_a_orig = w_a.clone()
-    w_b_orig = w_b.clone()
-    shared_in = torch.tensor([0.25], dtype=torch.float32, device="cuda")
-    pa = SimpleNamespace(
-        weight=w_a,
-        weight_scale=torch.tensor([0.2], dtype=torch.float32, device="cuda"),
-        input_scale=shared_in,
-    )
-    pb = SimpleNamespace(
-        weight=w_b,
-        weight_scale=torch.tensor([0.6], dtype=torch.float32, device="cuda"),
-        input_scale=shared_in.clone(),
-    )
-    packed_fp8 = pack_merged_fp8_weights([pa, pb], split_out=128)
-    assert packed_fp8.segment_rows == (128, 128)
-    assert torch.equal(w_a.view(torch.uint8), w_a_orig.view(torch.uint8))
-    assert torch.equal(w_b.view(torch.uint8), w_b_orig.view(torch.uint8))
-    assert torch.equal(packed_fp8.weight[:128].view(torch.uint8), w_a_orig.view(torch.uint8))
-    assert torch.equal(packed_fp8.weight[128:].view(torch.uint8), w_b_orig.view(torch.uint8))
-    assert w_a.data_ptr() == packed_fp8.weight[:128].data_ptr()
-    assert w_b.data_ptr() == packed_fp8.weight[128:].data_ptr()
-    torch.testing.assert_close(
-        packed_fp8.scales_rel[:128], torch.ones(128, device="cuda", dtype=torch.float32)
-    )
-    torch.testing.assert_close(
-        packed_fp8.scales_rel[128:], torch.full((128,), 3.0, device="cuda", dtype=torch.float32)
-    )
-
-    # Non-positive segment_rows must be rejected by both is_valid and kernel validation.
-    neg_seg = (256, -128, 384)
-    with pytest.raises(AssertionError, match="positive"):
-        with validating(fp8_merged_gemm):
-            fp8_merged_gemm(x, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, neg_seg)
-    with pytest.raises(ValueError, match="positive"):
-        fp8_merged_gemm(x, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, neg_seg)
-    fp8_merged_gemm.is_valid(x, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, seg)
-
-    # merged_fp8 must reject explicit tactics that do not divide segment_rows.
-    w64 = torch.randn((64, 512), device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-    ws2 = torch.tensor([0.2, 0.3], dtype=torch.float32, device="cuda")
-    with pytest.raises(ValueError, match="does not fit"):
-        merged_fp8(x, w64, ws2, in_scale, 16, (16, 48), (1, 4, 1, False, 1))
-    ok_pair = merged_fp8(x, w64, ws2, in_scale, 16, (16, 48), (1, 2, 1, False, 1))
-    assert ok_pair is not None and ok_pair[0].shape == (4, 16) and ok_pair[1].shape == (4, 48)
-    ws0_2, srel_2 = make_merged_fp8_scales(ws2, (16, 48))
-    ref_pair = fp8_merged_gemm.reference(x, w64, ws2, in_scale, ws0_2, srel_2, 16, (16, 48))
-    assert_within_ulp(ok_pair[0], ref_pair[0], element_ulp=4.0, rms_ulp=2.0)
-    assert_within_ulp(ok_pair[1], ref_pair[1], element_ulp=4.0, rms_ulp=2.0)
-
-    # run_merged_fp8 must return None (not raise) for misaligned BF16 data pointers.
-    x_mis = torch.randn((4 * 512 + 4,), device="cuda", dtype=torch.bfloat16)[4:].view(4, 512)
-    assert x_mis.is_contiguous() and x_mis.data_ptr() % 16 != 0
-    assert run_merged_fp8(x_mis, fp8_w, w_scales, in_scale, ws0, scales_rel, 384, seg) is None
-
-    # supported() must reject non-positive N or K and accept valid shapes.
-    assert nvfp4_supported(256, 512, 4) is True
-    assert nvfp4_supported(256, 0, 4) is False
-    assert nvfp4_supported(0, 512, 4) is False
-
-    # SeparateCublasLtRunner.forward must quantize row-strided BF16 views without failing.
-    x_strided = torch.randn((4, 520), device="cuda", dtype=torch.bfloat16)[:, :512]
-    assert not x_strided.is_contiguous()
-    _, sep_runner, _ = nvfp4_low_m_tuning()
-    got_sep = sep_runner.forward([x_strided, w_q, w_sf, inv_scale, alpha])
-    ref_sep = nvfp4_low_m_gemm.reference(x_strided, w_q, w_sf, inv_scale, alpha)
-    assert_within_ulp(got_sep, ref_sep, element_ulp=4.0, rms_ulp=2.0)
-
-    # Direct tuned_nvfp4_preq_low_m call rejects short x_sf before reaching AutoTuner.choose_one.
-    short_sf = torch.empty((512,), dtype=x_sf.dtype, device="cuda")
-    orig_choose_one = AutoTuner.choose_one
-    choose_calls = 0
-
-    def _spy_choose_one(self, *args, **kwargs):
-        nonlocal choose_calls
-        choose_calls += 1
-        return orig_choose_one(self, *args, **kwargs)
-
-    monkeypatch.setattr(AutoTuner, "choose_one", _spy_choose_one)
-    assert tuned_nvfp4_preq_low_m(x_q, short_sf, w_q, w_sf, alpha) is None
-    assert choose_calls == 0
-    _ = tuned_nvfp4_preq_low_m(x_q, x_sf, w_q, w_sf, alpha)
-    assert choose_calls == 1

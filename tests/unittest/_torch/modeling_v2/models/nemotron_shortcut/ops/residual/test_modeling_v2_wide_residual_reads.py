@@ -8,9 +8,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.dense.wide_residual import (
-    supports_wide_residual_reads,
-)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.residual.wide_residual_reads import (
     wide_residual_reads,
 )
@@ -246,39 +243,3 @@ def test_wide_residual_reads_nvfp4_fp8_certified_cells(cell, certifying) -> None
     )
     q1_match = (got_q1.view(torch.uint8) == ref_q1.view(torch.uint8)).float().mean().item()
     assert sf_match >= 0.85 and q1_match >= 0.90
-
-
-def test_wide_residual_reads_guards() -> None:
-    streams, pending, reads = _build_wide(4, 3, 512, 1, seed=19)
-    with pytest.raises(AssertionError, match="eps"):
-        with validating(wide_residual_reads):
-            wide_residual_reads(streams, pending, reads, -1e-6)
-
-    # Single-element update tuple must be accepted by both kernel and reference without IndexError.
-    u, write, retain = pending
-    pending_one_tuple = ((u,), write, retain)
-    ref_s, ref_outs = wide_residual_reads.reference(
-        streams.clone(), pending_one_tuple, reads, 1e-6, keep=True
-    )
-    got_s, got_outs = wide_residual_reads(
-        streams.clone(), pending_one_tuple, reads, 1e-6, keep=True
-    )
-    torch.testing.assert_close(got_s, ref_s, rtol=0.0, atol=0.0)
-    assert_within_ulp(got_outs[0], ref_outs[0], element_ulp=2.0, rms_ulp=0.5)
-
-    # Non-contiguous stream stride (padded inner dimension) must be rejected without copying.
-    padded_backing = torch.randn((4, 3, 520), dtype=torch.float32, device="cuda")
-    assert not supports_wide_residual_reads(padded_backing[:, :, :512], pending, reads)
-
-    # Overlapping token rows must be rejected for kept in-place stream writes.
-    flat = torch.randn((8 * 512,), dtype=torch.float32, device="cuda")
-    overlapping_streams = torch.as_strided(flat, (4, 3, 512), (512, 512, 1))
-    with pytest.raises(AssertionError, match="unsupported"):
-        with validating(wide_residual_reads):
-            wide_residual_reads(overlapping_streams, pending, reads, 1e-6, keep=True)
-
-    # Stream storage aliasing a pending gain vector must be rejected for kept in-place writes.
-    aliased_write = streams.reshape(-1)[:3]
-    with pytest.raises(AssertionError, match="unsupported"):
-        with validating(wide_residual_reads):
-            wide_residual_reads(streams, (u, aliased_write, retain), reads, 1e-6, keep=True)

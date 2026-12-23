@@ -284,9 +284,11 @@ def _max_admissible_sequences(
     is_disagg: bool,
     disable_overlap_scheduler: bool,
     gen_preemption_headroom: int = 0,
-    prefetch_headroom: int = 0,
+    prefetch_headroom: int | None = None,
 ) -> int:
     """Return how many sequences can hold KV at once; see _compute_index_mapper_capacity."""
+    if prefetch_headroom is None:
+        prefetch_headroom = disagg_gen_prefetch_leases(is_disagg=is_disagg, mapping=mapping)
     needs_extra_slots = is_disagg or (not disable_overlap_scheduler and not mapping.has_pp())
     return max_batch_size * mapping.pp_size * (2 if needs_extra_slots else 1) + (
         gen_preemption_headroom + prefetch_headroom
@@ -302,7 +304,7 @@ def _compute_index_mapper_capacity(
     num_reserved_index_slots: int,
     has_guard_page: bool,
     gen_preemption_headroom: int = 0,
-    prefetch_headroom: int = 0,
+    prefetch_headroom: int | None = None,
 ) -> tuple[int, int]:
     """Return ``(max_admissible_sequences, IndexMapper capacity)``.
 
@@ -1703,6 +1705,159 @@ def _derive_request_windows_from_layer_types(
 def _gpu_alloc_granularity(quota: int) -> int:
     """Return the native GPU pool allocation unit for ``quota`` bytes."""
     return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
+
+
+def _lower_gpu_granularity_boundary(quota: int) -> Optional[int]:
+    """Return the largest byte quota below ``quota`` with a smaller GPU allocation unit."""
+    if quota <= 1:
+        return None
+    granularity = _gpu_alloc_granularity(quota)
+    if _gpu_alloc_granularity(1) >= granularity:
+        return None
+    lo, hi = 1, quota - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _gpu_alloc_granularity(mid) < granularity:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _min_native_gpu_bytes(
+    config: KVCacheManagerConfigPy, granularity: int, *, num_locality_domains: int = 1
+) -> int:
+    """Return the rounded native minimum GPU bytes that ``StorageManager`` requires."""
+    tokens_per_block = config.tokens_per_block
+    lc_groups: dict[tuple[Any, ...], dict[tuple[int, int, bool], int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
+    lc_objs: dict[tuple[Any, ...], AttnLifeCycle] = {}
+
+    for layer in config.layers:
+        if isinstance(layer, AttentionLayerConfig):
+            for buf in layer.buffers:
+                policy = (
+                    buf.reuse_policy
+                    if getattr(buf, "reuse_policy", None) is not None
+                    else layer.reuse_policy
+                )
+                lc = AttnLifeCycle.make(
+                    layer.sliding_window_size, layer.num_sink_tokens, tokens_per_block, policy
+                )
+                lc_key = ("attn", lc.window_size, lc.num_sink_blocks, lc.reuse_policy)
+                lc_objs[lc_key] = lc
+                tpbo = buf.tokens_per_block_override or tokens_per_block
+                expanded_size = buf.size * (tokens_per_block // tpbo)
+                is_sparse = bool(getattr(buf, "is_sparse", False))
+                lc_groups[lc_key][(buf.coalescing_group, expanded_size, is_sparse)] += 1
+        else:
+            for buf in layer.buffers:
+                policy = (
+                    buf.reuse_policy
+                    if getattr(buf, "reuse_policy", None) is not None
+                    else layer.reuse_policy
+                )
+                lc_key = ("ssm", policy, None)
+                is_sparse = bool(getattr(buf, "is_sparse", False))
+                lc_groups[lc_key][(buf.coalescing_group, buf.size, is_sparse)] += 1
+
+    for region_idx, region in enumerate(config.regions):
+        lc_key = ("ssm", region.reuse_policy, region_idx)
+        for rb in region.buffers:
+            buf = rb.buffer
+            lc_groups[lc_key][(buf.coalescing_group, buf.size, False)] += 1
+
+    pool_groups: dict[
+        tuple[ReusePolicy, tuple[int, ...], tuple[bool, ...], Optional[int]],
+        list[tuple[Any, ...]],
+    ] = defaultdict(list)
+    for lc_key, groups in lc_groups.items():
+        pools = sorted(
+            (
+                (exp_size * count, is_sparse)
+                for (_, exp_size, is_sparse), count in sorted(groups.items())
+            ),
+            key=lambda p: p[0],
+            reverse=True,
+        )
+        policy = lc_key[3] if lc_key[0] == "attn" else lc_key[1]
+        eff_policy = ReusePolicy.REQUIRED if policy == ReusePolicy.SINK_REQUIRED_ONLY else policy
+        fixed_region_idx = (
+            lc_key[2]
+            if lc_key[0] == "ssm"
+            and lc_key[2] is not None
+            and config.regions[lc_key[2]].fixed_slot_count is not None
+            else None
+        )
+        pg_key = (
+            eff_policy,
+            tuple(size for size, _ in pools),
+            tuple(is_sparse for _, is_sparse in pools),
+            fixed_region_idx,
+        )
+        pool_groups[pg_key].append(lc_key)
+
+    swa_floors = []
+    lc_floor: dict[tuple[Any, ...], int] = {}
+    for lc_key in lc_groups:
+        if lc_key[0] == "attn" and lc_key[1] is not None:
+            window, num_sink_blocks = lc_key[1], lc_key[2]
+            floor = num_sink_blocks + (window + tokens_per_block - 2) // tokens_per_block + 1
+            swa_floors.append(floor)
+            lc_floor[lc_key] = floor
+    full_attn_floor = max(swa_floors, default=1)
+    for lc_key in lc_groups:
+        if lc_key[0] == "attn" and lc_key[1] is None:
+            lc_floor[lc_key] = full_attn_floor
+        elif lc_key[0] == "ssm":
+            lc_floor[lc_key] = 1
+
+    resume_util = float(np.float32(config.max_util_for_resume))
+    total = 0
+    for pg_key, lc_keys in pool_groups.items():
+        fixed_region_idx = pg_key[3]
+        if fixed_region_idx is not None:
+            pg_min_slots = int(config.regions[fixed_region_idx].fixed_slot_count)
+        else:
+            pg_min_slots = sum(lc_floor[lc_key] for lc_key in lc_keys)
+            for batch in config.constraints:
+                batch_slots = 0
+                for lc_key in lc_keys:
+                    if lc_key[0] == "ssm":
+                        batch_slots += sum(max(1, kv.beam_width) for kv in batch.kv_caches)
+                        continue
+                    lc = lc_objs[lc_key]
+                    sys_blocks = batch.system_prompt_length // tokens_per_block
+                    if sys_blocks > 0 and batch.kv_caches:
+                        inter_start, inter_end = 0, sys_blocks
+                        for kv in batch.kv_caches:
+                            stale = lc.get_stale_range(kv.history_length, tokens_per_block)
+                            inter_start = max(inter_start, stale.beg)
+                            inter_end = min(inter_end, stale.end)
+                        batch_slots += sys_blocks - max(0, inter_end - inter_start)
+                    for kv in batch.kv_caches:
+                        total_blocks = ceil_div(kv.capacity, tokens_per_block)
+                        stale = lc.get_stale_range(kv.history_length, tokens_per_block)
+                        stale_len = max(0, stale.end - stale.beg)
+                        non_stale = total_blocks - stale_len
+                        stale_sys = max(0, min(stale.end, sys_blocks) - max(stale.beg, 0))
+                        non_stale_sys = sys_blocks - stale_sys
+                        unique_non_stale = max(0, non_stale - non_stale_sys)
+                        beam_width = max(1, kv.beam_width)
+                        shared_end = min(kv.prompt_length // tokens_per_block, total_blocks)
+                        stale_shared = max(0, min(stale.end, shared_end) - max(stale.beg, 0))
+                        non_stale_shared = shared_end - stale_shared
+                        unique_shared = min(
+                            max(0, non_stale_shared - non_stale_sys), unique_non_stale
+                        )
+                        unique_beam = unique_non_stale - unique_shared
+                        batch_slots += unique_shared + beam_width * unique_beam
+                pg_min_slots = max(pg_min_slots, math.ceil(batch_slots / resume_util))
+        for pool_size, is_sparse in zip(pg_key[1], pg_key[2]):
+            if not is_sparse:
+                total += pad_up(pg_min_slots * pool_size, granularity)
+    return total * max(1, num_locality_domains)
 
 
 def _get_static_cache_size_layer_components(
@@ -3825,7 +3980,6 @@ class KVCacheManagerV2(BaseResourceManager):
             num_reserved_index_slots=num_reserved_index_slots,
             has_guard_page=self._guard_page_value is not None,
             gen_preemption_headroom=self.gen_preemption_headroom,
-            prefetch_headroom=disagg_gen_prefetch_leases(is_disagg=is_disagg, mapping=mapping),
         )
         index_mapper_capacity = self._index_mapper_capacity
         # Costing the memory budget below already reads the declared regions.
@@ -3895,7 +4049,10 @@ class KVCacheManagerV2(BaseResourceManager):
         # Each rank checks its own budget, so the check can fail on some ranks only. Every
         # rank of a manager class that reserves such buffers raises together; the class is
         # the same on every rank.
-        if type(self)._get_reserved_device_bytes is not KVCacheManagerV2._get_reserved_device_bytes:
+        has_model_reserved = (
+            type(self)._get_reserved_device_bytes is not KVCacheManagerV2._get_reserved_device_bytes
+        )
+        if has_model_reserved:
             _raise_on_every_rank(
                 model_reserved_error, mapping, "Reserving the buffers beside the KV cache pools"
             )
@@ -3940,6 +4097,9 @@ class KVCacheManagerV2(BaseResourceManager):
         elif offload_error is not None:
             raise offload_error
 
+        quota = self._align_reserved_gpu_quota(
+            quota, gpu_byte_limit, enable_locality_domains=enable_locality_domains
+        )
         # Sync resumable token capacity across ranks so the scheduler produces
         # identical batches. Normalize to tokens because cache costs vary
         # across PP ranks, including fixed per-rank costs.
@@ -4128,11 +4288,30 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self.vocab_size = vocab_size
 
-        config = self._build_manager_config(
-            kv_cache_config,
-            tokens_per_block=tokens_per_block,
-            cache_tiers=cache_tiers,
-        )
+        if has_model_reserved:
+            build_error: Optional[ValueError] = None
+            built_config: Optional[KVCacheManagerConfigPy] = None
+            try:
+                built_config = self._build_manager_config(
+                    kv_cache_config,
+                    tokens_per_block=tokens_per_block,
+                    cache_tiers=cache_tiers,
+                )
+            except ValueError as error:
+                build_error = error
+            _raise_on_every_rank(
+                build_error,
+                mapping,
+                "Building the KV cache configuration beside model-reserved device buffers",
+            )
+            assert built_config is not None
+            config = built_config
+        else:
+            config = self._build_manager_config(
+                kv_cache_config,
+                tokens_per_block=tokens_per_block,
+                cache_tiers=cache_tiers,
+            )
         if host_tier_numa_node is not None:
             config = replace(
                 config,
@@ -4142,6 +4321,16 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         config = self._add_mixed_precision_layers(config)
         config = self._lay_out_regions(config)
+        # Check the remaining cap against the rounded native minimum before any rank allocates.
+        if has_model_reserved:
+            config, quota = self._enforce_model_reserved_gpu_budget(
+                config,
+                quota,
+                gpu_byte_limit=gpu_byte_limit,
+                max_util_for_resume=max_util_for_resume,
+                enable_locality_domains=enable_locality_domains,
+                mapping=mapping,
+            )
         # A model can append draft layers after virtual target layers during region registration.
         independent_draft = self._independent_draft_layers()
         self.independent_draft_layer_ids = frozenset(independent_draft)
@@ -4196,11 +4385,13 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         # All pipeline stages must enter the same collective. Only some stages
         # may have independent draft layers to validate.
+        pool_byte_limit = gpu_byte_limit if gpu_byte_limit < sys.maxsize else None
         sync_init_status = (
             has_host_cache_tier
             or kv_cache_config.remote_cache_config is not None
             or self.dkv is not None
             or self._has_cp_helix
+            or has_model_reserved
         )
         if not sync_init_status:
             try:
@@ -4208,7 +4399,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     config,
                     event_manager=event_sink,
                     cold_page_codec=create_cold_page_codec(config),
-                    max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
+                    max_gpu_total_bytes=pool_byte_limit,
                 )
             except KVCacheDiskOOMError as error:
                 raise _disk_tier_init_error(config.cache_tiers, error) from error
@@ -4237,7 +4428,7 @@ class KVCacheManagerV2(BaseResourceManager):
                         config,
                         event_manager=event_sink,
                         cold_page_codec=create_cold_page_codec(config),
-                        max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
+                        max_gpu_total_bytes=pool_byte_limit,
                     )
                     if self.dkv is not None or independent_draft:
                         self._configure_sharded_groups(config, candidate, independent_draft)
@@ -4261,11 +4452,18 @@ class KVCacheManagerV2(BaseResourceManager):
         assert candidate is not None
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
-        if self._get_external_cache_bytes(candidate):
+        if self._get_external_cache_bytes(candidate) or self._model_reserved_bytes:
+            first_tier = config.cache_tiers[0]
+            gpu_locality = (
+                isinstance(first_tier, GpuCacheTierConfig) and first_tier.enable_locality_domains
+            )
             config = replace(
                 config,
                 cache_tiers=[
-                    GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL)),
+                    GpuCacheTierConfig(
+                        quota=candidate.get_quota(GPU_LEVEL),
+                        enable_locality_domains=gpu_locality,
+                    ),
                     *config.cache_tiers[1:],
                 ],
             )
@@ -6224,6 +6422,105 @@ class KVCacheManagerV2(BaseResourceManager):
             ),
         )
 
+    def _align_reserved_gpu_quota(
+        self, quota: int, gpu_byte_limit: int, *, enable_locality_domains: bool
+    ) -> int:
+        """Floor a byte-capped GPU quota to allocation granularity before rank sync."""
+        if (
+            self._model_reserved_bytes > 0
+            and gpu_byte_limit < sys.maxsize
+            and not enable_locality_domains
+        ):
+            granularity = _gpu_alloc_granularity(quota)
+            if pad_up(quota, granularity) > gpu_byte_limit:
+                aligned_limit = (gpu_byte_limit // granularity) * granularity
+                if aligned_limit > 0:
+                    return aligned_limit
+        return quota
+
+    def _enforce_model_reserved_gpu_budget(
+        self,
+        config: KVCacheManagerConfigPy,
+        quota: int,
+        *,
+        gpu_byte_limit: int,
+        max_util_for_resume: float,
+        enable_locality_domains: bool,
+        mapping: Mapping,
+    ) -> tuple[KVCacheManagerConfigPy, int]:
+        """Validate and sync the GPU pool quota against the model-reserved byte cap."""
+        reserved_budget_error: Optional[ValueError] = None
+        gpu_tier = config.cache_tiers[0]
+        target_quota = gpu_tier.quota
+        clamped = False
+        if (
+            self._model_reserved_bytes > 0
+            and gpu_byte_limit < sys.maxsize
+            and not enable_locality_domains
+        ):
+            granularity = _gpu_alloc_granularity(target_quota)
+            if config.swa_scratch_reuse is None:
+                min_native_bytes = _min_native_gpu_bytes(
+                    config, granularity, num_locality_domains=1
+                )
+                if min_native_bytes > gpu_byte_limit:
+                    stepped_down = False
+                    if mapping.world_size == 1 and not self._independent_draft_layers():
+                        candidate = _lower_gpu_granularity_boundary(target_quota)
+                        if candidate is not None:
+                            cand_gran = _gpu_alloc_granularity(candidate)
+                            rounded_cand = pad_up(candidate, cand_gran)
+                            cand_min_native = _min_native_gpu_bytes(
+                                config, cand_gran, num_locality_domains=1
+                            )
+                            min_live_fn = getattr(self, "_minimum_live_gpu_quota", None)
+                            min_live = min_live_fn() if callable(min_live_fn) else 0
+                            if (
+                                candidate >= min_live
+                                and rounded_cand <= gpu_byte_limit
+                                and cand_min_native <= rounded_cand
+                            ):
+                                target_quota = candidate
+                                granularity = cand_gran
+                                clamped = True
+                                stepped_down = True
+                    if not stepped_down:
+                        reserved_budget_error = ValueError(
+                            f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
+                            f"{self._model_reserved_bytes} bytes beside the pools) is below the "
+                            f"native pool minimum ({min_native_bytes} bytes)."
+                        )
+            if reserved_budget_error is None and pad_up(target_quota, granularity) > gpu_byte_limit:
+                aligned_limit = (gpu_byte_limit // granularity) * granularity
+                if aligned_limit > 0:
+                    target_quota = aligned_limit
+                    clamped = True
+        _raise_on_every_rank(
+            reserved_budget_error,
+            mapping,
+            "Sizing the KV cache pools beside model-reserved device buffers",
+        )
+        if mapping.world_size > 1 and Distributed.get(mapping).allreduce(
+            int(clamped), op=ReduceOp.MAX
+        ):
+            target_quota = self._sync_gpu_quota_across_ranks(target_quota, max_util_for_resume)
+        if target_quota < gpu_tier.quota:
+            gpu_locality = (
+                isinstance(gpu_tier, GpuCacheTierConfig) and gpu_tier.enable_locality_domains
+            )
+            config = replace(
+                config,
+                cache_tiers=[
+                    GpuCacheTierConfig(
+                        quota=target_quota,
+                        enable_locality_domains=gpu_locality,
+                    ),
+                    *config.cache_tiers[1:],
+                ],
+            )
+            quota = min(quota, target_quota)
+        return config, quota
+
     def _sync_gpu_quota_across_ranks(self, quota: int, max_util_for_resume: float) -> int:
         """Normalize and min-sync GPU quota across ranks in tokens."""
         if self.mapping.world_size > 1:
@@ -6581,11 +6878,19 @@ class KVCacheManagerV2(BaseResourceManager):
         # A token limit sizes the native pools; their minimum slots and allocation
         # granularity can exceed that logical size. Only a byte limit caps the
         # combined physical allocation, including model-owned scratch.
-        if not external_bytes or not max_gpu_total_bytes:
+        model_reserved_bytes = getattr(self, "_model_reserved_bytes", 0)
+        if (not external_bytes and not model_reserved_bytes) or not max_gpu_total_bytes:
             return cache
         native_bytes = cache.get_quota(GPU_LEVEL)
         if native_bytes + external_bytes <= max_gpu_total_bytes:
             return cache
+        if not external_bytes:
+            cache.shutdown()
+            raise ValueError(
+                f"The GPU cache quota ({max_gpu_total_bytes} bytes after reserving "
+                f"{model_reserved_bytes} bytes beside the pools) is below the "
+                f"native pool allocation ({native_bytes} bytes)."
+            )
 
         lower_quota = 0
         upper_quota = config.cache_tiers[0].quota
@@ -6685,9 +6990,6 @@ class KVCacheManagerV2(BaseResourceManager):
             is_disagg=self.is_disagg,
             disable_overlap_scheduler=self._disable_overlap_scheduler,
             gen_preemption_headroom=self.gen_preemption_headroom,
-            prefetch_headroom=disagg_gen_prefetch_leases(
-                is_disagg=self.is_disagg, mapping=self.mapping
-            ),
         )
         draft_bytes = (
             window_bytes_per_sequence * num_sequences + sum(draft_sizes) * self.max_num_tokens

@@ -45,19 +45,48 @@ def online_placement(
     )
 
 
+_PASSKEY = "74926"
+_PASSKEY_FILLER = (
+    "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.\n"
+)
+
+
+def passkey_prompt(tokenizer: Any, min_tokens: int = 4096) -> str:
+    prefix = (
+        "There is an important info hidden inside a lot of irrelevant text. "
+        "Find it and memorize it. I will quiz you about the important information there.\n\n"
+    )
+    needle = f"The pass key is {_PASSKEY}. Remember it. {_PASSKEY} is the pass key.\n"
+    suffix = "\nWhat is the pass key? The pass key is"
+    body = prefix + (_PASSKEY_FILLER * 8) + needle
+    while len(tokenizer.encode(body + suffix, add_special_tokens=False)) < min_tokens:
+        body += _PASSKEY_FILLER * 16
+    return body + suffix
+
+
+def assert_long_context_passkey(llm: Any, *, min_tokens: int = 4096) -> None:
+    """Verify sparse top-k attention retrieves an early passkey beyond index_topk=2048."""
+    prompt = passkey_prompt(llm.tokenizer, min_tokens=min_tokens)
+    assert len(llm.tokenizer.encode(prompt, add_special_tokens=False)) > 2048
+    output = llm.generate(prompt, SamplingParams(temperature=0, top_k=1, max_tokens=16))
+    assert _PASSKEY in output.outputs[0].text
+
+
 class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
     def evaluate_gsm8k(
         self,
         *,
         tp: int | None = None,
         acceptance_key: str | None = None,
+        check_long_context: bool = False,
         **engine_options: Any,
     ) -> None:
+        max_seq_len = engine_options.pop("max_seq_len", 5120 if check_long_context else 4352)
         with shortcut_text_engine(
             Path(llm_models_root()) / self.MODEL_NAME,
             tp=tp,
             enable_chunked_prefill=False,
-            max_seq_len=4352,
+            max_seq_len=max_seq_len,
             max_num_tokens=8192,
             max_batch_size=64,
             cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=64),
@@ -73,6 +102,8 @@ class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
             )
             if acceptance_key is not None:
                 assert_acceptance_length_for_llm(acceptance_key, llm)
+            if check_long_context:
+                assert_long_context_passkey(llm)
 
     def evaluate_gsm8k_online_eplb(
         self,

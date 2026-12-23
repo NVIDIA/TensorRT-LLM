@@ -674,6 +674,7 @@ class DecoderRunner(ScheduledModelRunner):
             prioritize_decode_graphs=self.runtime_hooks.prioritize_decode_graphs,
             stage_decode_inputs=self.runtime_hooks.stage_decode_inputs,
             skip_adp_count_gather=self.runtime_hooks.skip_adp_count_gather,
+            agree_adp_capture_keys=self._config.agree_adp_capture_keys,
             enable_in_graph_sampling=self._config.enable_in_graph_sampling,
             sampling_variants=None if sampling_variants is None else frozenset(sampling_variants),
             # Speculative steps rewrite every input token and position, so

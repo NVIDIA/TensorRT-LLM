@@ -61,9 +61,11 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "gpu2 or gpu4"
-  # Nemotron Shortcut multi-rank DEP Lamport tests (gpu2 / gpu4, an MPI pool each);
-  # single-GPU tests of this directory run pre-merge on l0_gb300.
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/comm/test_dep_lamport.py -m "gpu2 or gpu4"
+  # Nemotron Shortcut multi-rank Lamport collective tests (gpu2 / gpu4, an MPI pool each)
+  # and consolidated post-merge NVFP4 DEP4 + MTP2 + breakable prefill + GSM8K + AL + long-context gate;
+  # single-GPU unit tests run pre-merge on l0_gb300, and remaining ModelCores/features run in QA.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops -m "gpu2 or gpu4"
+  - accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k_dep4_mtp2_long_context TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
   # DeepSeek-V4.1-Flash's engine collectives (ops/comm: 4 ranks, skipped below 4 GPUs).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)

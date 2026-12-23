@@ -358,8 +358,8 @@ def _get_num_cuda_graph_padding_dummy_slots(
         runtime_draft_lengths = {static_draft_len or 0}
 
     if (getattr(spec_config, "acceptance_rate_window_size", 0) or 0) > 0 and (
-        getattr(spec_config, "acceptance_rate_threshold", 0) or 0
-    ) > 0:
+        getattr(spec_config, "acceptance_rate_threshold", None) is not None
+    ):
         runtime_draft_lengths.add(0)
     # The second dummy of a ragged graph verifies a window one token longer.
     variants = 2 if getattr(spec_config, "enable_confidence_scheduling", False) else 1

@@ -1,0 +1,1788 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU contract tests for Nemotron Shortcut integration wiring."""
+
+from __future__ import annotations
+
+import contextlib
+import sys
+from functools import partial
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as shortcut_decoder
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp as shortcut_gdp
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as shortcut_indexer
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+    DepDraftHead,
+    DepShardedLmHead,
+    ShortcutDecoder,
+    ShortcutForCausalLM,
+    bind_projection,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import (
+    _recurrent_rows,
+    prepare_gdp_step,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import (
+    modeling as nvfp4_modeling,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default import (
+    ops as nvfp4_ops,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
+    Fp8Projection,
+    Nvfp4Projection,
+    fused_nvfp4_experts,
+    grouped_quantized_experts,
+    make_merged_fp8_outputs,
+    quant_plan,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_fp16 import (
+    index_topk_rows_fp16,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_unsorted import (
+    index_topk_rows_unsorted,
+)
+
+pytestmark = pytest.mark.cpu_only
+
+
+def test_quant_plan_produces_single_format_plan_without_tensor_mutation() -> None:
+    scale_a = torch.tensor([0.25], dtype=torch.float32)
+    scale_b = torch.tensor([0.25], dtype=torch.float32)
+    scale_c = torch.tensor([0.5], dtype=torch.float32)
+    p1 = bind_projection(
+        Fp8Projection(torch.empty((16, 16), dtype=torch.float8_e4m3fn), scale_a, scale_a)
+    )
+    p2 = bind_projection(
+        Fp8Projection(torch.empty((16, 16), dtype=torch.float8_e4m3fn), scale_b, scale_b)
+    )
+    p3 = bind_projection(
+        Fp8Projection(torch.empty((16, 16), dtype=torch.float8_e4m3fn), scale_c, scale_c)
+    )
+    plan = quant_plan((p1, p2))
+    assert plan is not None and plan.kind == "fp8"
+    assert plan.wants(1)
+    assert quant_plan((p1, p3)) is None
+
+    m1, m2 = make_merged_fp8_outputs(
+        [Fp8Projection(torch.empty((16, 16), dtype=torch.float8_e4m3fn), scale_a, scale_a)],
+        [Fp8Projection(torch.empty((16, 16), dtype=torch.float8_e4m3fn), scale_b, scale_b)],
+    )
+    merged_plan = quant_plan((bind_projection(m1), bind_projection(m2)))
+    assert merged_plan is not None and merged_plan.kind == "fp8"
+    assert not merged_plan.wants(32)
+    assert merged_plan.wants(33)
+
+    nv = bind_projection(
+        Nvfp4Projection(
+            torch.empty((128, 32), dtype=torch.uint8),
+            torch.empty((128 * 4,), dtype=torch.uint8),
+            scale_a,
+            scale_a,
+            128,
+            low_m=True,
+        )
+    )
+    nv_plan = quant_plan((nv,))
+    assert nv_plan is not None and nv_plan.kind == "nvfp4"
+    assert not nv_plan.wants(8)
+    assert nv_plan.wants(32)
+    assert quant_plan((p1, nv)) is None
+
+
+def test_dep_draft_head_requires_group_greedy_and_graph_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    head = SimpleNamespace(
+        weight=torch.empty((16, 16), dtype=torch.float8_e4m3fn),
+        input_scale=torch.tensor([1.0]),
+        weight_scale=torch.tensor([1.0]),
+        dtype=torch.bfloat16,
+    )
+    lam = SimpleNamespace(fits_rows=lambda rows, elem_b: rows <= 64)
+    lm_head = SimpleNamespace(_lam=lam, _head=head)
+    draft_head = DepDraftHead(lm_head)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert draft_head.supports(8) is False
+
+    draft_head.set_group_greedy_allowed(True)
+    assert draft_head.supports(8) is True
+    assert draft_head.supports(128) is False
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert draft_head.supports(8) is False
+
+    dummy_model = SimpleNamespace(_dep_draft_head=None)
+    assert ShortcutForCausalLM.samples_from_vocab_shards.fget(dummy_model) is False
+    assert ShortcutForCausalLM.samples_greedy_from_vocab_shards.fget(dummy_model) is False
+    dummy_model._dep_draft_head = draft_head
+    assert ShortcutForCausalLM.samples_from_vocab_shards.fget(dummy_model) is False
+    assert ShortcutForCausalLM.samples_greedy_from_vocab_shards.fget(dummy_model) is True
+
+
+def test_prepare_gdp_step_allows_none_intermediate_state_indices_under_replay() -> None:
+    meta = SimpleNamespace(
+        state_indices=torch.tensor([3, 7], dtype=torch.int32),
+        has_initial_states=torch.tensor([False, False]),
+        query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32),
+        query_start_loc_long=torch.tensor([0, 3, 6], dtype=torch.int64),
+    )
+    md = SimpleNamespace(
+        num_contexts=0,
+        num_ctx_tokens=0,
+        seq_lens=torch.tensor([3, 3], dtype=torch.int32),
+        mamba_metadata=meta,
+        kv_cache_manager=SimpleNamespace(intermediate_state_indices=None),
+    )
+    step = prepare_gdp_step(md, n_rows=6)
+    assert step.decodes == 2
+    assert step.width == 3
+    assert step.intermediate_rows is None
+
+    md.kv_cache_manager.intermediate_state_indices = torch.tensor([10, 11, 12], dtype=torch.int32)
+    step_non_replay = prepare_gdp_step(md, n_rows=6)
+    assert torch.equal(step_non_replay.intermediate_rows, torch.tensor([10, 11], dtype=torch.int32))
+
+
+def test_call_experts_and_fused_nvfp4_small_m_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, tuple[object, ...]]] = []
+    out_sentinel = torch.zeros((4, 256), dtype=torch.float32)
+
+    monkeypatch.setattr(nvfp4_ops, "small_m_supported", lambda *a: True)
+    monkeypatch.setattr(
+        nvfp4_ops,
+        "small_m_nvfp4_preq_moe",
+        lambda *a: (seen.append(("small_m_preq", a)), out_sentinel)[1],
+    )
+    monkeypatch.setattr(
+        nvfp4_ops,
+        "small_m_nvfp4_moe",
+        lambda *a: (seen.append(("small_m", a)), out_sentinel)[1],
+    )
+    monkeypatch.setattr(
+        nvfp4_ops,
+        "nvfp4_fused_preq_moe",
+        lambda *a: (seen.append(("fused_preq", a)), out_sentinel)[1],
+    )
+
+    up = Nvfp4Projection(
+        torch.empty((4, 256, 128), dtype=torch.uint8),
+        torch.empty((4, 256, 16), dtype=torch.uint8),
+        torch.ones(4),
+        torch.ones(4),
+        256,
+        uniform_input_scale=True,
+    )
+    down = Nvfp4Projection(
+        torch.empty((4, 256, 128), dtype=torch.uint8),
+        torch.empty((4, 256, 16), dtype=torch.uint8),
+        torch.ones(4),
+        torch.ones(4),
+        256,
+        uniform_input_scale=True,
+    )
+    dec = ShortcutDecoder.__new__(ShortcutDecoder)
+    dec.moe_ep_rank = 0
+    dec.clamp = 16.0
+    p = {
+        "placement": None,
+        "experts_up": up,
+        "experts_down": down,
+        "expert_op": partial(fused_nvfp4_experts, num_slots=16, batch_invariant=False),
+    }
+    x = torch.zeros((4, 256), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.ones((4, 2), dtype=torch.float32)
+    x_fp4 = (torch.zeros((4, 128), dtype=torch.uint8), torch.zeros((4, 16), dtype=torch.uint8))
+
+    assert dec._call_experts(p, x, ids, weights, x_fp4=x_fp4) is out_sentinel
+    assert seen[-1][0] == "small_m_preq"
+
+    assert dec._call_experts(p, x, ids, weights) is out_sentinel
+    assert seen[-1][0] == "small_m"
+
+    p["expert_op"] = partial(fused_nvfp4_experts, num_slots=16, batch_invariant=True)
+    assert dec._call_experts(p, x, ids, weights, x_fp4=x_fp4) is out_sentinel
+    assert seen[-1][0] == "fused_preq"
+
+    monkeypatch.setattr(nvfp4_modeling, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(nvfp4_modeling, "is_blackwell_datacenter", lambda: True)
+    nv_dec = nvfp4_modeling.Nvfp4Decoder.__new__(nvfp4_modeling.Nvfp4Decoder)
+    torch.nn.Module.__init__(nv_dec)
+    nv_dec.moe_ep_size = 2
+    nv_dec.batch_invariant = False
+    nv_dec.model_config = SimpleNamespace(moe_disable_finalize_fusion=False)
+    nv_dec.topk = 2
+    nv_dec.clamp = 16.0
+    online_views = {
+        "experts_up": up,
+        "experts_down": down,
+        "expert_op": grouped_quantized_experts,
+        "placement": SimpleNamespace(online=True),
+        "use_nvfp4_ag": True,
+    }
+    monkeypatch.setattr(ShortcutDecoder, "_moe_views", lambda self, prefix: online_views.copy())
+    resolved = nv_dec._moe_views("l0_")
+    assert resolved["expert_op"] is grouped_quantized_experts
+    assert resolved["use_nvfp4_ag"] is False
+
+
+@pytest.mark.parametrize(
+    ("enable_penalty", "watermark_ready", "group_greedy", "capturing", "expect_fast"),
+    [
+        (False, False, True, False, True),
+        (False, False, None, True, False),
+        (True, False, True, False, False),
+        (False, True, True, False, False),
+    ],
+)
+def test_dep_verify_argmax_gates_penalty_and_watermark(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_penalty: bool,
+    watermark_ready: bool,
+    group_greedy: bool | None,
+    capturing: bool,
+    expect_fast: bool,
+) -> None:
+    calls: list[str] = []
+    precomputed = torch.tensor([11, 22], dtype=torch.int32)
+    full_logits = torch.ones((2, 16), dtype=torch.bfloat16)
+
+    class _FakeDraftHead:
+        def set_group_greedy_allowed(self, allowed: bool) -> None:
+            self.allowed = allowed
+
+        def supports(self, rows: int) -> bool:
+            return rows > 0
+
+        def sample(self, x: torch.Tensor) -> torch.Tensor:
+            calls.append("dep_sample")
+            return precomputed
+
+    class _FakeSpecWorker:
+        guided_decoder = None
+        _dep_precomputed_tokens = None
+
+        def _verifies_target_by_argmax(self) -> bool:
+            return True
+
+        def __call__(self, **kw: object) -> dict[str, object]:
+            return {"logits": kw["logits"], "pre": self._dep_precomputed_tokens}
+
+    class _FakeModel:
+        is_last_pp = True
+        mtp_enabled = True
+        _bcg_state = None
+        eplb = SimpleNamespace(forward_scope=contextlib.nullcontext)
+
+        def __call__(self, *a: object, **kw: object) -> torch.Tensor:
+            return torch.zeros((2, 8), dtype=torch.bfloat16)
+
+    lm = ShortcutForCausalLM.__new__(ShortcutForCausalLM)
+    torch.nn.Module.__init__(lm)
+    lm.model = _FakeModel()
+    lm.lm_head = object()
+    lm.draft_model = object()
+    lm.spec_worker = _FakeSpecWorker()
+    lm._dep_draft_head = _FakeDraftHead()
+    lm.logits_processor = lambda *a, **kw: (calls.append("logits_processor"), full_logits)[1]
+    monkeypatch.setattr(shortcut_decoder, "is_in_breakable_cuda_graph", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+
+    attn_md = SimpleNamespace(num_contexts=0, request_ids=[0, 1], padded_num_tokens=None)
+    spec_md = SimpleNamespace(
+        gather_ids=torch.tensor([0, 1]),
+        is_all_greedy_sample=True,
+        group_all_greedy_sample=group_greedy,
+        return_generation_logits=False,
+        enable_penalty=enable_penalty,
+        watermark_ready=watermark_ready,
+        runtime_draft_len=2,
+    )
+    out = lm.forward(
+        attn_metadata=attn_md,
+        input_ids=torch.tensor([1, 2]),
+        position_ids=torch.tensor([0, 1]),
+        spec_metadata=spec_md,
+    )
+    if expect_fast:
+        assert calls == ["dep_sample"]
+        assert out["pre"] is precomputed
+        assert tuple(out["logits"].shape) == (0, 0)
+    else:
+        assert calls == ["logits_processor"]
+        assert out["pre"] is None
+        assert out["logits"] is full_logits
+
+
+def test_bind_cache_layout_mnnvl_consensus_and_eager_dep_lmhead_lamport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.catalog.comm import mnnvl_allreduce
+
+    votes = [True, False]
+    seen_ok: list[bool] = []
+    monkeypatch.setattr(shortcut_decoder.archs, "is_sm100_or_sm103", lambda dev=None: True)
+    monkeypatch.setattr(
+        mnnvl_allreduce,
+        "mnnvl_workspace_args",
+        lambda mapping, **kw: {
+            "comm_buffer": torch.zeros((3, 1024), dtype=torch.bfloat16),
+            "buffer_flags": torch.zeros((4,), dtype=torch.int32),
+            "world": 2,
+        },
+    )
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        classmethod(
+            lambda cls, mapping: SimpleNamespace(
+                tp_allgather=lambda ok: (seen_ok.append(ok), list(votes))[1]
+            )
+        ),
+    )
+    lam_calls: list[tuple[torch.device, int | None]] = []
+    head_stub = SimpleNamespace(
+        weight=torch.empty((8, 16), dtype=torch.float8_e4m3fn),
+        dtype=torch.bfloat16,
+    )
+    dep_head = DepShardedLmHead(
+        head_stub, dp_size=2, tp_group=[0, 1], process_group=None, vocab_size=16, mapping=object()
+    )
+    assert dep_head.vocab_size_padded == 16
+    monkeypatch.setattr(
+        dep_head,
+        "init_lamport",
+        lambda dev, max_rows=None: lam_calls.append((dev, max_rows)),
+    )
+
+    dec = ShortcutDecoder.__new__(ShortcutDecoder)
+    torch.nn.Module.__init__(dec)
+    dec.local_layer_ids = ()
+    dec.kinds = ()
+    dec.w = {"embed": torch.zeros((2, 16))}
+    dec.index = None
+    dec.attn_dp = True
+    dec.batch_invariant = False
+    dec.deterministic_allreduce = False
+    dec.tp_size = 2
+    dec.hidden = 16
+    dec._mapping = object()
+    dec._dep_lam = object()
+    dec._on_bind_cache_layout = dep_head.init_lamport
+    dec._moe_stream = None
+    dec._mnnvl_ar = None
+    dec._cache_bound = False
+
+    md = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets={}),
+        host_kv_cache_pool_mapping=torch.zeros((0, 1), dtype=torch.int32),
+    )
+    assert list(dec.named_modules()) == [("", dec)]
+    dec._bind_cache_layout(md)
+    assert lam_calls == [(torch.device("cpu"), shortcut_decoder._DEP_LMHEAD_MAX_ROWS)]
+    assert dec._mnnvl_ar is None
+    assert seen_ok == [True]
+
+    votes[:] = [True, True]
+    dec._bind_cache_layout(md)
+    assert dec._mnnvl_ar is not None
+    assert seen_ok == [True, True]
+
+    # Local MNNVL workspace failure must still participate in tp_allgather(False) and leave _mnnvl_ar None.
+    dec._mnnvl_ar = None
+    votes[:] = [False, True]
+
+    def _raise_mnnvl(mapping, **kw):
+        raise RuntimeError("multicast unavailable")
+
+    monkeypatch.setattr(mnnvl_allreduce, "mnnvl_workspace_args", _raise_mnnvl)
+    dec._bind_cache_layout(md)
+    assert dec._mnnvl_ar is None
+    assert seen_ok == [True, True, False]
+
+
+def test_index_state_fp16_logits_requires_nvfp4_index_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer.archs.is_sm100_or_sm103",
+        lambda dev=None: True,
+    )
+    mapping = SimpleNamespace(enable_attention_dp=True, tp_size=4)
+    state = IndexState(
+        topk=64,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        batch_invariant=False,
+        nvfp4_kv=True,
+        mapping=mapping,
+    )
+    assert state.union is True
+    assert state._use_fp16_logits(4096) is False
+    assert state._use_fp16_logits(4096, nvfp4_index=False) is False
+    assert state._use_fp16_logits(4096, nvfp4_index=True) is True
+    assert state._use_fp16_logits(2048, nvfp4_index=True) is False
+
+    # 16-bit self-sampling prefill requires index_topk >= 8; topk=4 stays in FP32.
+    state_topk4 = IndexState(
+        topk=4,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        batch_invariant=False,
+        nvfp4_kv=True,
+        mapping=mapping,
+    )
+    assert state_topk4._use_fp16_logits(4096, nvfp4_index=True) is False
+    state_topk8 = IndexState(
+        topk=8,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        batch_invariant=False,
+        nvfp4_kv=True,
+        mapping=mapping,
+    )
+    assert state_topk8._use_fp16_logits(4096, nvfp4_index=True) is True
+    with pytest.raises(AssertionError):
+        index_topk_rows_fp16.is_valid(
+            torch.zeros((1, 16), dtype=torch.float16),
+            torch.tensor([16], dtype=torch.int32),
+            torch.zeros((1, 4), dtype=torch.int32),
+        )
+
+    # bind() propagates kv_cache_manager.nvfp4_index_key onto IndexState.
+    md = SimpleNamespace(
+        max_total_draft_tokens=0,
+        max_num_sequences=2,
+        max_seq_len=64,
+        kv_cache_manager=SimpleNamespace(mixed_precision_max_seq_len=64, nvfp4_index_key=False),
+    )
+    state.bind(md, torch.device("cpu"))
+    assert state._use_fp16_logits(4096) is False
+    md.kv_cache_manager.nvfp4_index_key = True
+    state.bind(md, torch.device("cpu"))
+    assert state._use_fp16_logits(4096) is True
+
+
+def test_index_state_decode_plan_splits_wide_requests_within_block_m(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decode requests wider than _DECODE_ROWS split into tiles capped at work.block_m."""
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host",
+        SimpleNamespace(warmup_prefill=lambda *a, **kw: None),
+    )
+
+    class _KvMgr(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    state = IndexState(topk=8, layers=[0], num_sms=1, index_dim=64, nvfp4_kv=False)
+    kv_mgr = _KvMgr(mixed_precision_max_seq_len=32, nvfp4_index_key=False)
+    md = SimpleNamespace(
+        max_total_draft_tokens=19,
+        max_num_sequences=2,
+        max_seq_len=32,
+        num_seqs=2,
+        kv_lens_cuda_runtime=torch.tensor([24, 30], dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 2, 2, 1), dtype=torch.int32),
+        kv_cache_manager=kv_mgr,
+    )
+    state.bind(md, torch.device("cpu"))
+    state._layouts[kv_mgr] = SimpleNamespace(pool=0, nvfp4_planes=None, bf16_planes=None)
+    plan = state.decode_plan(md, n_rows=40)
+    assert len(plan.passes) == 1
+    work = plan.passes[0]
+    assert work.block_m == 16
+    assert work.tile_starts.tolist() == [0, 16, 20, 36]
+    assert work.tile_sizes.tolist() == [16, 4, 16, 4]
+    assert int(work.tile_sizes.max()) <= work.block_m
+
+
+def test_index_topk_rows_references_use_local_frame_with_row_starts() -> None:
+    """References match selfsampling_topk_run_prefill by returning local indices in [0, len - start)."""
+    logits_f32 = torch.zeros((2, 16), dtype=torch.float32)
+    # Row 0: window [4, 14) has 10 elements > topk=8; highest scores at cols 13, 12, ..., 6 -> local 9..2.
+    logits_f32[0, 4:14] = torch.arange(10, dtype=torch.float32)
+    # Row 1: window [5, 8) has 3 elements <= topk=8 -> local identity [0, 1, 2] padded with -1.
+    logits_f32[1, 5:8] = torch.tensor([1.0, 2.0, 3.0])
+    starts = torch.tensor([4, 5], dtype=torch.int32)
+    lengths = torch.tensor([14, 8], dtype=torch.int32)
+    out = torch.full((2, 8), -2, dtype=torch.int32)
+
+    ref_fp16 = index_topk_rows_fp16.reference(
+        logits_f32.to(torch.float16), lengths, out, row_starts=starts, sorting="ascending"
+    )
+    assert ref_fp16[0].tolist() == [2, 3, 4, 5, 6, 7, 8, 9]
+    assert ref_fp16[1].tolist() == [0, 1, 2, -1, -1, -1, -1, -1]
+
+    ref_unsorted = index_topk_rows_unsorted.reference(logits_f32, lengths, out, row_starts=starts)
+    assert set(ref_unsorted[0].tolist()) == {2, 3, 4, 5, 6, 7, 8, 9}
+    assert ref_unsorted[1].tolist() == [0, 1, 2, -1, -1, -1, -1, -1]
+
+
+def test_gdp_prefill_reused_metadata_updates_length_distribution_and_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reusing one AttentionMetadata across steps with equal (contexts, ctx_tokens) refreshes boundaries."""
+    seen_conv: list[int] = []
+    seen_chunked: list[tuple[list[int], int, list[int]]] = []
+
+    def _fake_conv(raw, w, st, off, slots, resumed, out, longest, conv_ring=None):
+        seen_conv.append(longest)
+        out.zero_()
+        return True
+
+    def _fake_chunked(
+        qc,
+        kc,
+        vc,
+        log_decay,
+        beta,
+        pool,
+        pool_slots,
+        resumed,
+        offsets,
+        use_initial_states,
+        *,
+        cu_seqlens_cpu,
+        longest,
+        skip_zero,
+        slots_cpu,
+        g_lin=None,
+    ):
+        seen_chunked.append((cu_seqlens_cpu.tolist(), longest, list(slots_cpu)))
+        return torch.zeros((qc.shape[0], qc.shape[1], vc.shape[-1]), dtype=qc.dtype)
+
+    monkeypatch.setattr(shortcut_gdp, "fast_causal_conv1d_fwd", _fake_conv)
+    monkeypatch.setattr(shortcut_gdp, "supports_chunked_prefill", lambda *a: True)
+    monkeypatch.setattr(shortcut_gdp, "gdp_chunked_prefill", _fake_chunked)
+    monkeypatch.setattr(shortcut_gdp, "supports_gated_rmsnorm", lambda *a: False)
+
+    core = SimpleNamespace(
+        batch_invariant=False,
+        gdp_v=4,
+        gdp_conv=12,
+        m=1,
+        gdp_heads=2,
+        gdp_dv=2,
+        gdp_dk=2,
+        gdp_g_clamp_value=20.0,
+        gdp_eps=1e-6,
+    )
+    layer = {
+        "gdp_conv": torch.zeros((12, 4)),
+        "gdp_a_log": torch.zeros(2),
+        "gdp_dt_bias": torch.zeros(2),
+        "gdp_norm": torch.ones(4),
+    }
+    cache = SimpleNamespace(
+        conv=torch.zeros((4, 12, 3)),
+        temporal=torch.zeros((4, 2, 2, 2), dtype=torch.float32),
+    )
+    meta = SimpleNamespace(
+        state_indices=torch.tensor([0, 1], dtype=torch.int32),
+        has_initial_states=torch.tensor([False, False]),
+        query_start_loc=torch.tensor([0, 64, 128], dtype=torch.int32),
+        query_start_loc_long=torch.tensor([0, 64, 128], dtype=torch.int64),
+        use_initial_states=False,
+    )
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_ctx_tokens=128,
+        seq_lens=torch.tensor([64, 64], dtype=torch.int32),
+        mamba_metadata=meta,
+        kv_cache_manager=SimpleNamespace(intermediate_state_indices=None),
+    )
+    proj = torch.zeros((128, 4 + 12 + 2 + 2), dtype=torch.float32)
+
+    step1 = prepare_gdp_step(md, n_rows=128)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=step1)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=None)
+
+    # Mutate the same metadata object to keep (contexts=2, ctx_tokens=128) but change lengths & slots.
+    md.seq_lens = torch.tensor([32, 96], dtype=torch.int32)
+    meta.state_indices = torch.tensor([2, -1], dtype=torch.int32)
+    meta.query_start_loc = torch.tensor([0, 32, 128], dtype=torch.int32)
+    meta.query_start_loc_long = torch.tensor([0, 32, 128], dtype=torch.int64)
+
+    step2 = prepare_gdp_step(md, n_rows=128)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=step2)
+    _recurrent_rows(core, layer, proj, md, cache, 2, step=None)
+
+    assert seen_conv == [64, 64, 96, 96]
+    assert seen_chunked == [
+        ([0, 64, 128], 64, [0, 1]),
+        ([0, 64, 128], 64, [0, 1]),
+        ([0, 32, 128], 96, [2, -1]),
+        ([0, 32, 128], 96, [2, -1]),
+    ]
+
+
+def test_nvfp4_projection_deterministic_and_relu2_table_capture_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    out_tensor = torch.zeros((4, 16), dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        nvfp4_ops,
+        "fp4_quantize",
+        lambda x, s, bs: (
+            torch.zeros((x.shape[0], 8), dtype=torch.uint8),
+            torch.zeros((16,), dtype=torch.uint8),
+        ),
+    )
+    monkeypatch.setattr(
+        nvfp4_ops, "nvfp4_fi_gemm", lambda *a, **kw: (seen.append("fi"), out_tensor)[1]
+    )
+    monkeypatch.setattr(
+        nvfp4_ops, "nvfp4_gemm", lambda *a, **kw: (seen.append("det"), out_tensor)[1]
+    )
+
+    x = torch.zeros((4, 16), dtype=torch.bfloat16)
+    proj_fast = Nvfp4Projection(
+        torch.empty((16, 8), dtype=torch.uint8),
+        torch.empty((16,), dtype=torch.uint8),
+        torch.ones(1),
+        torch.ones(1),
+        16,
+        deterministic=False,
+    )
+    proj_det = Nvfp4Projection(
+        proj_fast.weight,
+        proj_fast.block_scales,
+        proj_fast.inverse_input_scale,
+        proj_fast.alpha,
+        16,
+        deterministic=True,
+    )
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    proj_fast.apply(x)
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    proj_det.apply(x)
+    assert seen == ["fi", "det"]
+
+    # Uncached table lookup during CUDA graph capture returns None instead of synchronizing.
+    fake_cuda_dev = torch.device("cuda", 0)
+    clamp = 123.456
+    nvfp4_ops._NVFP4_ACT_TABLES.pop((clamp, fake_cuda_dev), None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert nvfp4_ops._cached_nvfp4_relu2_table(clamp, fake_cuda_dev) is None
+
+
+def test_index_state_union_splits_capped_and_warmup_buffers_sized_for_long_tiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cap union attention splits at MAX_SPLITS and size warmup buffers for n > 32."""
+    monkeypatch.setattr(shortcut_indexer.archs, "is_sm100_or_sm103", lambda *a, **kw: True)
+    state = IndexState(
+        topk=8192,
+        layers=[0],
+        num_sms=148,
+        index_dim=64,
+        nvfp4_kv=True,
+        heads_per_kv=16,
+        kv_heads=1,
+        head_dim=128,
+    )
+    row0 = torch.tensor([0], dtype=torch.int32)
+    rows = torch.tensor([16], dtype=torch.int32)
+    req = torch.tensor([0], dtype=torch.int32)
+    tiles = state._union_tiles(row0, rows, req, max_rows=16)
+    assert tiles.splits <= shortcut_indexer.MAX_SPLITS
+
+    union_shapes: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+
+    def _fake_union(indices, lengths, t0, tr, bits, scratch, union, count, **kw):
+        del indices, lengths, t0, tr, count, kw
+        union_shapes.append((tuple(bits.shape), tuple(scratch.shape), tuple(union.shape)))
+
+    monkeypatch.setattr(shortcut_indexer, "index_union", _fake_union)
+    monkeypatch.setattr(shortcut_indexer, "union_sparse_attention_nvfp4", lambda *a, **kw: None)
+    monkeypatch.setattr(shortcut_indexer, "decode_kv_nvfp4", lambda *a, **kw: torch.zeros(1))
+
+    q = torch.zeros((48, 16, 128), dtype=torch.bfloat16)
+    planes = (torch.zeros(1),) * 6
+    shortcut_indexer._warm_union_kernels(q, planes, page_size=64, topk=16, height=40)
+    assert union_shapes
+    for bits_shape, scratch_shape, union_shape in union_shapes:
+        assert bits_shape == (40, 2)
+        assert scratch_shape == (1, 4)
+        assert union_shape == (1, 64)
+
+
+def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bound decode passes by score_rows and derive TP split maps without retaining per-batch tables."""
+    monkeypatch.setattr(shortcut_indexer.archs, "is_sm100_or_sm103", lambda *a, **kw: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host",
+        SimpleNamespace(warmup_prefill=lambda *a, **kw: None),
+    )
+
+    class _KvMgr(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    # Exercise unit-row fallback across bounded passes when w > score_rows.
+    monkeypatch.setattr(shortcut_indexer, "_DECODE_SCORE_BYTES", 4 * 8 * 32)
+    state = IndexState(
+        topk=8,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        nvfp4_kv=True,
+        heads_per_kv=16,
+        kv_heads=1,
+        head_dim=128,
+    )
+    kv_mgr = _KvMgr(mixed_precision_max_seq_len=32, nvfp4_index_key=False)
+    md = SimpleNamespace(
+        max_total_draft_tokens=16,
+        max_num_sequences=2,
+        max_seq_len=32,
+        num_seqs=2,
+        kv_lens_cuda_runtime=torch.tensor([24, 30], dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 2, 2, 1), dtype=torch.int32),
+        kv_cache_manager=kv_mgr,
+    )
+    state.bind(md, torch.device("cpu"))
+    assert state._buffers is not None and state._buffers.logits.shape[0] == 8
+    dummy_planes = (
+        torch.empty((1, 1, 1, 2), dtype=torch.uint8),
+        torch.empty((1, 1, 1, 2), dtype=torch.uint8),
+        torch.empty((1,), dtype=torch.uint8),
+        torch.empty((1,), dtype=torch.uint8),
+        torch.empty((1,), dtype=torch.float32),
+        torch.zeros((2, 1), dtype=torch.int32),
+    )
+    state._layouts[kv_mgr] = SimpleNamespace(
+        pool=0, slot_scale=1, nvfp4_planes={0: dummy_planes[:4]}, bf16_planes=None
+    )
+    plan = state.decode_plan(md, n_rows=34)
+    assert [(p.start, p.end) for p in plan.passes] == [
+        (0, 8),
+        (8, 16),
+        (16, 24),
+        (24, 32),
+        (32, 34),
+    ]
+    assert all(p.attn is shortcut_indexer._PER_ROW_TILES for p in plan.passes)
+    assert all(p.tile_sizes.tolist() == [1] * (p.end - p.start) for p in plan.passes)
+
+    # Exercise both bounded-pass consumers (select and _attend_union) with row-distinct outputs.
+    def _stub_score_pass(
+        layer, iq, reqs, lengths, tile_starts, tile_sizes, logits, splits, block_m, is_decode=False
+    ):
+        del layer, reqs, lengths, tile_starts, tile_sizes, splits, block_m, is_decode
+        row_ids = iq[:, 0, 0].to(torch.int32)
+        logits.zero_()
+        for local_idx, rid in enumerate(row_ids.tolist()):
+            logits[local_idx, rid % logits.shape[1]] = 100.0 + float(rid)
+
+    def _stub_topk(logits, lengths, indices, row_starts=None):
+        del lengths, row_starts
+        top = logits.topk(8, dim=-1).indices.to(torch.int32)
+        indices[: logits.shape[0]].copy_(top)
+
+    monkeypatch.setattr(plan, "_score_pass", _stub_score_pass)
+    monkeypatch.setattr(shortcut_indexer, "_run_sorted_topk", _stub_topk)
+    monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", _stub_topk)
+    index_q = torch.arange(34, dtype=torch.float32).view(34, 1, 1).expand(34, 1, 64).contiguous()
+    selected_all = plan.select(0, index_q)
+    assert selected_all.shape == (34, 8)
+    assert selected_all[:, 0].tolist() == [rid % 32 for rid in range(34)]
+
+    monkeypatch.setattr(
+        plan,
+        "nvfp4_sparse_gqa",
+        lambda q_slice, *args, **kwargs: torch.cat(
+            [q_slice[..., :2], args[6][:, :2].unsqueeze(1).to(q_slice.dtype)], dim=-1
+        ),
+    )
+    q_union = torch.arange(34, dtype=torch.bfloat16).view(34, 1, 1).expand(34, 1, 4).contiguous()
+    union_out, fp8_out = plan._attend_union(0, q_union, index_q, dummy_planes, 16, 4)
+    assert fp8_out is None
+    assert union_out.shape == (34, 4)
+    assert union_out[:, 0].tolist() == [float(rid) for rid in range(34)]
+    assert union_out[:, 2].tolist() == [float(rid % 32) for rid in range(34)]
+
+    # Verify derived TP2 split maps at widths 1 and 4 with two requests per rank.
+    monkeypatch.setattr(shortcut_indexer, "_DECODE_SCORE_BYTES", 1400 * (1 << 20))
+    monkeypatch.setattr(shortcut_indexer, "_INDEX_SPLIT_MIN_SEQ", 32)
+    monkeypatch.setattr(shortcut_indexer, "selection_lamport_allgather", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: None)
+
+    for rank, expected_w1, expected_w4 in (
+        (0, [0, 2], [0, 1, 2, 3, 8, 9, 10, 11]),
+        (1, [1, 3], [4, 5, 6, 7, 12, 13, 14, 15]),
+    ):
+        mapping = SimpleNamespace(tp_size=2, tp_rank=rank, enable_attention_dp=False)
+        monkeypatch.setattr(
+            shortcut_indexer,
+            "build_selection_lamport",
+            lambda _m, _n, r=rank: SimpleNamespace(world=2, rank=r),
+        )
+        split_state = IndexState(
+            topk=8,
+            layers=[0],
+            num_sms=1,
+            index_dim=64,
+            nvfp4_kv=True,
+            heads_per_kv=16,
+            kv_heads=1,
+            head_dim=128,
+            mapping=mapping,
+        )
+        assert not hasattr(split_state, "_split_maps")
+        kv_mgr_tp = _KvMgr(mixed_precision_max_seq_len=64, nvfp4_index_key=False)
+        # Do not warm or allocate Lamport state when fewer than tp_size sequences fit.
+        md_small = SimpleNamespace(
+            max_total_draft_tokens=3,
+            max_num_sequences=1,
+            max_seq_len=64,
+            kv_cache_manager=kv_mgr_tp,
+        )
+        split_state.bind(md_small, torch.device("cpu"))
+        assert split_state._lam is None
+
+        md_tp = SimpleNamespace(
+            max_total_draft_tokens=3,
+            max_num_sequences=4,
+            max_seq_len=64,
+            num_seqs=4,
+            kv_lens_cuda_runtime=torch.tensor([40, 44, 48, 52], dtype=torch.int32),
+            kv_cache_block_offsets=torch.zeros((1, 4, 2, 1), dtype=torch.int32),
+            kv_cache_manager=kv_mgr_tp,
+        )
+        split_state.bind(md_tp, torch.device("cpu"))
+        assert split_state._lam is not None
+        split_state._layouts[kv_mgr_tp] = SimpleNamespace(pool=0)
+
+        plan_w1 = split_state.decode_plan(md_tp, n_rows=4)
+        assert plan_w1.decode_split is not None
+        assert plan_w1.decode_split.own_rows.tolist() == expected_w1
+        assert plan_w1.decode_split.dst_rows.tolist() == [0, 2, 1, 3]
+
+        plan_w4 = split_state.decode_plan(md_tp, n_rows=16)
+        assert plan_w4.decode_split is not None
+        assert plan_w4.decode_split.own_rows.tolist() == expected_w4
+        assert plan_w4.decode_split.dst_rows.tolist() == [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9,
+            10,
+            11,
+            4,
+            5,
+            6,
+            7,
+            12,
+            13,
+            14,
+            15,
+        ]
+
+
+def test_index_state_pdl_forwarding_and_dense_kv_crossover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Propagate resolved enable_pdl to context and per-row attention and skip wasteful dense KV."""
+    warmed_pdl: list[bool] = []
+    monkeypatch.setattr(shortcut_indexer.archs, "is_sm100_or_sm103", lambda *a, **kw: True)
+    monkeypatch.setattr(shortcut_indexer, "_WARMED", {})
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        shortcut_indexer._context_kernel,
+        "warm",
+        lambda *a, use_pdl=True, **kw: warmed_pdl.append(use_pdl),
+    )
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    state_off = IndexState(
+        topk=2048,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        nvfp4_kv=True,
+        heads_per_kv=16,
+        kv_heads=1,
+        head_dim=128,
+    )
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    state_on = IndexState(
+        topk=2048,
+        layers=[0],
+        num_sms=1,
+        index_dim=64,
+        nvfp4_kv=True,
+        heads_per_kv=16,
+        kv_heads=1,
+        head_dim=128,
+    )
+    assert state_off._context_kernel_ready(torch.device("cpu")) is True
+    assert state_on._context_kernel_ready(torch.device("cpu")) is True
+    assert warmed_pdl == [False, True]
+
+    # Single context row over 131072 cached tokens skips dense_kv unpack and keeps per-row marker.
+    class _KvMgr(SimpleNamespace):
+        __hash__ = object.__hash__
+
+    kv_mgr = _KvMgr(mixed_precision_max_seq_len=131072, nvfp4_index_key=False)
+    state_off._layouts[kv_mgr] = SimpleNamespace(
+        pool=0, nvfp4_index=False, nvfp4_planes={0: ()}, bf16_planes=None, slot_scale=1
+    )
+    md_one_ctx = SimpleNamespace(
+        num_contexts=1,
+        num_ctx_tokens=1,
+        num_seqs=1,
+        seq_lens=torch.tensor([1], dtype=torch.int32),
+        seq_lens_cuda=torch.tensor([1], dtype=torch.int32),
+        kv_lens_cuda_runtime=torch.tensor([131072], dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([131072], dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 1, 2, 1), dtype=torch.int32),
+        kv_cache_manager=kv_mgr,
+    )
+    plan_one_ctx = state_off.prefill_plan(md_one_ctx, n_rows=1)
+    assert plan_one_ctx.dense_kv is None
+    assert len(plan_one_ctx.passes) == 1
+    assert plan_one_ctx.passes[0].attn is shortcut_indexer._PER_ROW_TILES
+
+    # Mixed batch (1 ctx @ 131073 + 32 verify x 8 rows @ 8192) keeps dense_kv (393217 <= 526336).
+    seq_mixed = [1] + [8] * 32
+    kv_mixed = [131073] + [8192] * 32
+    md_mixed = SimpleNamespace(
+        num_contexts=1,
+        num_ctx_tokens=1,
+        num_seqs=33,
+        seq_lens=torch.tensor(seq_mixed, dtype=torch.int32),
+        seq_lens_cuda=torch.tensor(seq_mixed, dtype=torch.int32),
+        kv_lens_cuda_runtime=torch.tensor(kv_mixed, dtype=torch.int32),
+        kv_lens_runtime=torch.tensor(kv_mixed, dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 33, 2, 1), dtype=torch.int32),
+        kv_cache_manager=kv_mgr,
+    )
+    plan_mixed = state_off.prefill_plan(md_mixed, n_rows=sum(seq_mixed))
+    assert plan_mixed.dense_kv is not None
+    assert plan_mixed.dense_kv.total == sum(kv_mixed)
+
+    # Per-row NVFP4 attention call receives plan.enable_pdl (False) and skips unused out buffer.
+    seen_pdl: list[bool] = []
+    empty_shapes: list[tuple[int, ...]] = []
+    orig_empty = torch.empty
+
+    def _track_empty(*size, **kw):
+        shape = size[0] if len(size) == 1 and isinstance(size[0], (tuple, list)) else size
+        empty_shapes.append(tuple(shape))
+        return orig_empty(*size, **kw)
+
+    plan_one_ctx.nvfp4_sparse_gqa = lambda *a, enable_pdl=True, **kw: (
+        seen_pdl.append(enable_pdl),
+        torch.zeros((1, 16, 128), dtype=torch.bfloat16),
+    )[1]
+    monkeypatch.setattr(plan_one_ctx, "_score_pass", lambda *a, **kw: None)
+    monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", lambda *a, **kw: None)
+    monkeypatch.setattr(torch, "empty", _track_empty)
+    plan_one_ctx._attend_union(
+        0,
+        torch.zeros((1, 16, 128), dtype=torch.bfloat16),
+        torch.zeros((1, 64), dtype=torch.bfloat16),
+        (torch.zeros(1),) * 6,
+        page_size=64,
+        head_dim=128,
+    )
+    assert seen_pdl == [False]
+    assert (1, 16, 128) not in empty_shapes
+
+
+def test_dep_sharded_lm_head_exposes_full_vocab_size_padded() -> None:
+    inner = SimpleNamespace(
+        weight=torch.empty((32, 16), dtype=torch.float8_e4m3fn),
+        dtype=torch.bfloat16,
+        vocab_size_padded=32,
+    )
+    head = DepShardedLmHead(
+        inner, dp_size=4, tp_group=[0, 1, 2, 3], process_group=None, vocab_size=128
+    )
+    assert head.vocab_size_padded == 128
+    assert head.out_features == 128
+    assert head.num_embeddings == 128
+
+
+def test_bf16_add_rms_norm_and_pp_handoff_group_routed_plus_shared_first() -> None:
+    # In BF16, (-256 + 256) + 1 == 1.0 whereas -256 + (256 + 1) == 0.0 (ULP at 256 is 2).
+    x = torch.tensor([[-256.0]], dtype=torch.bfloat16)
+    routed = torch.tensor([[256.0]], dtype=torch.bfloat16)
+    shared = torch.tensor([[1.0]], dtype=torch.bfloat16)
+    weight = torch.ones((1,), dtype=torch.bfloat16)
+    summed, _ = shortcut_decoder.add_rms_norm(
+        x, (routed, shared), weight, 1e-6, keep_sum=True, fused=False
+    )
+    assert summed is not None
+    assert float(summed.item()) == 0.0
+
+    # Non-last PP stage handoff must also cast (routed + shared) in BF16 before FP32 accumulation.
+    core = ShortcutDecoder.__new__(ShortcutDecoder)
+    torch.nn.Module.__init__(core)
+    core.streams = 1
+    core.is_first_pp = True
+    core.is_last_pp = False
+    core.dtype = torch.bfloat16
+    core.num_layers = 1
+    core.local_layer_ids = [0]
+    core.kinds = [shortcut_decoder._ATTN_MOE]
+    core._layers = [
+        {
+            "layer_idx": 0,
+            "kind": shortcut_decoder._ATTN_MOE,
+            "shortcut_read": torch.ones((1,), dtype=torch.float32),
+            "shortcut_norm": weight,
+            "mix_read": torch.ones((1,), dtype=torch.float32),
+            "norm_in": weight,
+            "mix_write": torch.ones((1,), dtype=torch.float32),
+            "mix_retain": torch.ones((1,), dtype=torch.float32),
+            "moe_read": torch.ones((1,), dtype=torch.float32),
+            "pre_moe_norm": weight,
+            "moe_write": torch.ones((1,), dtype=torch.float32),
+            "moe_retain": torch.ones((1,), dtype=torch.float32),
+        }
+    ]
+    core.w = {"embed": torch.tensor([[-256.0], [0.0]], dtype=torch.bfloat16)}
+    core.eps = 1e-6
+    core.index = None
+    core.has_gdp = False
+    core._kv_layer = {0: 0}
+    core._moe_stream = None
+    core._fork_evs = []
+    core._join_evs = []
+    core._ar1_evs = []
+    core._ar2_evs = []
+    core._identity_reduce = lambda t: t
+    core._bind_cache_layout = lambda md: None
+    core._norm_reads_q = lambda streams, pending, reads, read_streams, plans=None, keep=True: (
+        streams,
+        tuple(torch.zeros((1, 1), dtype=torch.bfloat16) for _ in reads),
+        tuple(None for _ in reads),
+    )
+    core.attention = lambda *a, **kw: torch.zeros((1, 1), dtype=torch.bfloat16)
+    core.moe = lambda *a, **kw: (routed, shared)
+    sent: list[torch.Tensor] = []
+    orig_send = shortcut_decoder.pp_send_tensors
+    shortcut_decoder.pp_send_tensors = lambda tensors: sent.extend(tensors)
+    try:
+        md = SimpleNamespace(num_contexts=0, num_ctx_tokens=0)
+        target = shortcut_decoder._DecoderTarget(core)
+        target.decode = True
+        prepared = shortcut_decoder._PreparedStep(
+            md,
+            None,
+            None,
+            None,
+            lambda s, f, w: s[:, 0].to(torch.bfloat16),
+            lambda t: t,
+            False,
+            None,
+        )
+        target.forward(torch.zeros((1,), dtype=torch.int64), None, prepared, None)
+    finally:
+        shortcut_decoder.pp_send_tensors = orig_send
+    assert len(sent) == 1
+    assert float(sent[0].item()) == 0.0
+
+
+def test_agree_dep_nvfp4_ag_disables_on_cross_rank_scale_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    dec = ShortcutDecoder.__new__(ShortcutDecoder)
+    dec.attn_dp = True
+    dec.dp_size = 2
+    dec._mapping = object()
+
+    s2 = torch.tensor([2.0], dtype=torch.float32)
+    s4 = torch.tensor([4.0], dtype=torch.float32)
+    bits_s2 = int(s2.view(torch.int32).item())
+    bits_s4 = int(s4.view(torch.int32).item())
+
+    # All peers uniform with equal scale -> keep use_nvfp4_ag=True.
+    views_ok = [{"use_nvfp4_ag": True, "up_inv_scale_1": s2}]
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        classmethod(
+            lambda cls, mapping: SimpleNamespace(
+                tp_allgather=lambda meta: [meta, [(True, bits_s2)]]
+            )
+        ),
+    )
+    dec._agree_dep_nvfp4_ag(views_ok)
+    assert views_ok[0]["use_nvfp4_ag"] is True
+    assert views_ok[0]["up_inv_scale_1"] is s2
+
+    # Peer has different uniform scale -> disable use_nvfp4_ag.
+    views_diff = [{"use_nvfp4_ag": True, "up_inv_scale_1": s2}]
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        classmethod(
+            lambda cls, mapping: SimpleNamespace(
+                tp_allgather=lambda meta: [meta, [(True, bits_s4)]]
+            )
+        ),
+    )
+    dec._agree_dep_nvfp4_ag(views_diff)
+    assert views_diff[0]["use_nvfp4_ag"] is False
+    assert views_diff[0]["up_inv_scale_1"] is None
+
+    # Peer is non-uniform -> disable use_nvfp4_ag.
+    views_mixed = [{"use_nvfp4_ag": True, "up_inv_scale_1": s2}]
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        classmethod(
+            lambda cls, mapping: SimpleNamespace(tp_allgather=lambda meta: [meta, [(False, 0)]])
+        ),
+    )
+    dec._agree_dep_nvfp4_ag(views_mixed)
+    assert views_mixed[0]["use_nvfp4_ag"] is False
+    assert views_mixed[0]["up_inv_scale_1"] is None
+
+
+def test_bind_cache_layout_respects_allreduce_strategy_and_bounds_dep_lamport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.catalog.comm import mnnvl_allreduce
+    from tensorrt_llm.functional import AllReduceStrategy
+
+    mnnvl_calls: list[dict] = []
+    allgather_calls: list[bool] = []
+    uniform_rows_seen: list[int] = []
+    ragged_seen: list[tuple[int, int]] = []
+    head_rows_seen: list[int] = []
+
+    monkeypatch.setattr(shortcut_decoder.archs, "is_sm100_or_sm103", lambda dev=None: True)
+    monkeypatch.setattr(
+        mnnvl_allreduce,
+        "mnnvl_workspace_args",
+        lambda mapping, **kw: (
+            mnnvl_calls.append(kw),
+            {
+                "comm_buffer": torch.zeros((4, 16), dtype=torch.bfloat16),
+                "buffer_flags": torch.zeros((4,), dtype=torch.int32),
+                "world": 2,
+            },
+        )[1],
+    )
+    monkeypatch.setattr(
+        Distributed,
+        "get",
+        classmethod(
+            lambda cls, mapping: SimpleNamespace(
+                tp_allgather=lambda ok: (allgather_calls.append(ok), [ok, ok])[1]
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        shortcut_decoder,
+        "build_dep_lamport",
+        lambda mapping, latent, topk, *, max_rows, device: (
+            uniform_rows_seen.append(max_rows),
+            object(),
+        )[1],
+    )
+    monkeypatch.setattr(
+        shortcut_decoder,
+        "build_dep_lamport_ragged",
+        lambda mapping, latent, topk, *, max_rank_rows, max_total_rows, device: (
+            ragged_seen.append((max_rank_rows, max_total_rows)),
+            object(),
+        )[1],
+    )
+    monkeypatch.setattr(
+        shortcut_decoder,
+        "build_dep_lmhead_lamport",
+        lambda mapping, dim, shard, elem_b, *, max_rows, device: (
+            head_rows_seen.append(max_rows),
+            object(),
+        )[1],
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def _run_bind(
+        *, dp_size: int, max_tokens: int, max_batch: int, max_draft: int, strategy: int
+    ) -> ShortcutDecoder:
+        head_stub = SimpleNamespace(
+            weight=torch.empty((8, 16), dtype=torch.float8_e4m3fn),
+            dtype=torch.bfloat16,
+        )
+        dep_head = DepShardedLmHead(
+            head_stub,
+            dp_size=dp_size,
+            tp_group=list(range(dp_size)),
+            process_group=None,
+            vocab_size=8 * dp_size,
+            mapping=object(),
+            hidden_size=16,
+        )
+        # Allow init_lamport to reach build_dep_lmhead_lamport on CPU stub device.
+        monkeypatch.setattr(
+            dep_head,
+            "init_lamport",
+            lambda dev, hidden=None, *, max_rows=None: shortcut_decoder.build_dep_lmhead_lamport(
+                object(),
+                16,
+                8,
+                2,
+                max_rows=(
+                    dep_head._max_rows
+                    if max_rows is None
+                    else min(dep_head._max_rows, int(max_rows))
+                ),
+                device=dev,
+            ),
+        )
+        dec = ShortcutDecoder.__new__(ShortcutDecoder)
+        torch.nn.Module.__init__(dec)
+        dec.local_layer_ids = ()
+        dec.kinds = ()
+        dec.w = {"embed": torch.zeros((2, 16))}
+        dec.index = None
+        dec.attn_dp = True
+        dec.dp_size = dp_size
+        dec.tp_size = dp_size
+        dec.latent = 16
+        dec.topk = 8
+        dec.hidden = 16
+        dec.batch_invariant = False
+        dec.deterministic_allreduce = False
+        dec.allreduce_args = {"strategy": strategy}
+        dec._mapping = object()
+        dec._dep_lam = None
+        dec._dep_lam_rag = None
+        dec._on_bind_cache_layout = dep_head.init_lamport
+        dec._moe_stream = None
+        dec._mnnvl_ar = None
+        dec._max_num_tokens = max_tokens
+        dec._max_batch_size = max_batch
+        dec._max_draft_len = max_draft
+        md = SimpleNamespace(
+            kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets={}),
+            host_kv_cache_pool_mapping=torch.zeros((0, 1), dtype=torch.int32),
+            max_num_tokens=max_tokens,
+            max_num_requests=max_batch,
+        )
+        dec._bind_cache_layout(md)
+        return dec
+
+    # Explicit NCCL strategy skips MNNVL workspace and tp_allgather; 512-row DEP4 bounds all rings.
+    dec_nccl = _run_bind(
+        dp_size=4,
+        max_tokens=512,
+        max_batch=128,
+        max_draft=2,
+        strategy=int(AllReduceStrategy.NCCL),
+    )
+    assert dec_nccl._mnnvl_ar is None
+    assert mnnvl_calls == []
+    assert allgather_calls == []
+    assert uniform_rows_seen == [512]
+    assert ragged_seen == [(512, 2048)]
+    assert head_rows_seen == [512]
+
+    # 8192-row DEP2 keeps uniform <= 640, head <= 768, ragged total <= 16384; AUTO enables MNNVL.
+    dec_auto = _run_bind(
+        dp_size=2,
+        max_tokens=8192,
+        max_batch=128,
+        max_draft=2,
+        strategy=int(AllReduceStrategy.AUTO),
+    )
+    assert dec_auto._mnnvl_ar is not None
+    assert len(mnnvl_calls) == 1
+    assert allgather_calls == [True]
+    assert uniform_rows_seen[-1] == 640
+    assert ragged_seen[-1] == (8192, 16384)
+    assert head_rows_seen[-1] == 768
+
+    # Verification row cap (max_batch * (1 + draft_len) = 768 > max_tokens = 256) sizes rings cleanly.
+    _run_bind(
+        dp_size=4,
+        max_tokens=256,
+        max_batch=256,
+        max_draft=2,
+        strategy=int(AllReduceStrategy.NCCL),
+    )
+    assert uniform_rows_seen[-1] == 640
+    assert ragged_seen[-1] == (768, 3072)
+    assert head_rows_seen[-1] == 768
+
+
+def test_bcg_attn_break_suppresses_nvfp4_quantized_attention_output() -> None:
+    seen_plan_o: list[object] = []
+
+    class _FakePlan:
+        def store(self, layer: int, ik: torch.Tensor) -> None:
+            del layer, ik
+
+        def attend_nvfp4(
+            self,
+            layer: int,
+            qkv: torch.Tensor,
+            iq: torch.Tensor | None,
+            kv_scales: object,
+            inv_kv_scales: object,
+            *,
+            plan_o: object = None,
+            return_quantized: bool = False,
+        ) -> tuple[torch.Tensor, object]:
+            del layer, iq, kv_scales, inv_kv_scales, return_quantized
+            seen_plan_o.append(plan_o)
+            return torch.ones((qkv.shape[0], 4), dtype=qkv.dtype), ("q" if plan_o else None)
+
+    sentinel_plan_o = object()
+    p = {"kv_scales": None, "inv_kv_scales": None, "plan_o": sentinel_plan_o}
+    qkv = torch.zeros((2, 12), dtype=torch.bfloat16)
+    plan = _FakePlan()
+
+    out_q, q_tok = ShortcutDecoder._attention_nvfp4(
+        0, p, qkv, None, {}, None, plan, 0, return_quantized=True
+    )
+    assert seen_plan_o == [sentinel_plan_o]
+    assert q_tok == "q"
+    assert out_q.shape == (2, 4)
+
+    out_bf16, q_none = ShortcutDecoder._attention_nvfp4(
+        0, p, qkv, None, {}, None, plan, 0, return_quantized=False
+    )
+    assert seen_plan_o == [sentinel_plan_o, None]
+    assert q_none is None
+    assert out_bf16.shape == (2, 4)
+
+
+def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.multimodal import (
+        ShortcutMultimodalModel,
+    )
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
+        samples_from_adp_head_shards,
+        sync_group_all_greedy_sample,
+    )
+    from tensorrt_llm._torch.pyexecutor.model_engine import _samples_greedy_from_vocab_shards
+
+    # 1. Multimodal wrapper propagates samples_greedy_from_vocab_shards while keeping
+    #    samples_from_vocab_shards False (no wasted temperature_only CUDA graphs).
+    llm_stub = SimpleNamespace(
+        samples_from_vocab_shards=False, samples_greedy_from_vocab_shards=True
+    )
+    mm_stub = ShortcutMultimodalModel.__new__(ShortcutMultimodalModel)
+    torch.nn.Module.__init__(mm_stub)
+    mm_stub.llm = llm_stub
+    assert mm_stub.samples_from_vocab_shards is False
+    assert mm_stub.samples_greedy_from_vocab_shards is True
+    assert _samples_greedy_from_vocab_shards(mm_stub) is True
+
+    # 2. sync_group_all_greedy_sample runs for samples_greedy_from_vocab_shards=True
+    #    without activating temperature-only graph state, and skips allgather when disabled.
+    mapping_adp = SimpleNamespace(
+        enable_attention_dp=True, tp_size=4, enable_lm_head_tp_in_adp=False
+    )
+    meta_active = SimpleNamespace(
+        samples_from_vocab_shards=False,
+        samples_greedy_from_vocab_shards=True,
+        use_rejection_sampling=False,
+        is_all_greedy_sample=True,
+        local_all_temperature_only=False,
+        group_all_greedy_sample=None,
+        is_all_temperature_only=False,
+        group_all_temperature_only=False,
+        _group_all_greedy_override=None,
+    )
+    assert samples_from_adp_head_shards(meta_active, mapping_adp) is True
+    import numpy as np
+
+    # Single peer with logprobs=0 (mode=0) pulls group_all_greedy_sample to False on all ranks.
+    dist_mixed = SimpleNamespace(
+        tp_allgather_int64=lambda payload: np.array([[0], [3], [3], [3]], dtype=np.int64)
+    )
+    sync_group_all_greedy_sample(meta_active, mapping_adp, dist_mixed)
+    assert meta_active.group_all_greedy_sample is False
+    assert meta_active.is_all_greedy_sample is False
+    assert meta_active.group_all_temperature_only is False
+    assert meta_active.is_all_temperature_only is False
+
+    meta_off = SimpleNamespace(
+        samples_from_vocab_shards=False,
+        samples_greedy_from_vocab_shards=False,
+        use_rejection_sampling=False,
+        is_all_greedy_sample=True,
+        local_all_temperature_only=False,
+        group_all_greedy_sample=None,
+        _group_all_greedy_override=None,
+    )
+    assert samples_from_adp_head_shards(meta_off, mapping_adp) is False
+    called_off: list[object] = []
+    sync_group_all_greedy_sample(
+        meta_off,
+        mapping_adp,
+        SimpleNamespace(tp_allgather_int64=lambda payload: called_off.append(payload)),
+    )
+    assert called_off == []
+
+    # 3. Decode-only group-greedy step with return_context_logits=True (runner.py gather marker)
+    #    uses DepDraftHead.sample; real score/logprob requests still materialize dense logits.
+    sample_calls: list[int] = []
+    lm_head_calls: list[int] = []
+
+    class _FakeDepDraftHead:
+        def __init__(self) -> None:
+            self.allowed = False
+
+        def set_group_greedy_allowed(self, allowed: bool) -> None:
+            self.allowed = allowed
+
+        def supports(self, rows: int) -> bool:
+            return self.allowed and rows <= 64
+
+        def sample(self, x: torch.Tensor) -> torch.Tensor:
+            sample_calls.append(x.shape[0])
+            return torch.tensor([1, 0], dtype=torch.int32)
+
+    class _FakeSpecWorker:
+        guided_decoder = None
+        _dep_precomputed_tokens = None
+
+        @staticmethod
+        def _verifies_target_by_argmax() -> bool:
+            return True
+
+        def __call__(self, **kw):
+            return {
+                "logits": kw["logits"],
+                "pre": self._dep_precomputed_tokens,
+                "allowed": draft_head.allowed,
+            }
+
+    draft_head = _FakeDepDraftHead()
+    worker = _FakeSpecWorker()
+    model = ShortcutForCausalLM.__new__(ShortcutForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.model = lambda *a, **kw: torch.ones((2, 4), dtype=torch.bfloat16)
+    model.model.is_last_pp = True
+    model.model.mtp_enabled = True
+    model.model.decode_only_graph = False
+    model.model.batch_invariant = False
+    model.model.eplb = SimpleNamespace(forward_scope=contextlib.nullcontext)
+    model.lm_head = lambda x, **kw: (
+        lm_head_calls.append(x.shape[0]),
+        torch.tensor([[5.0, 5.0], [1.0, 3.0]], dtype=torch.bfloat16),
+    )[1]
+    model.logits_processor = lambda hidden, lm_head, *a, **kw: lm_head(hidden)
+    model.spec_worker = worker
+    model.draft_model = None
+    model._dep_draft_head = draft_head
+
+    attn_md = SimpleNamespace(num_contexts=0, padded_num_tokens=None)
+    spec_md = SimpleNamespace(
+        gather_ids=torch.tensor([0, 1], dtype=torch.int64),
+        is_all_greedy_sample=True,
+        group_all_greedy_sample=True,
+        use_rejection_sampling=False,
+        return_generation_logits=False,
+        enable_penalty=False,
+        watermark_ready=False,
+        runtime_draft_len=2,
+        _logprob_state=None,
+    )
+    res_verify = ShortcutForCausalLM.forward(
+        model,
+        attn_metadata=attn_md,
+        input_ids=torch.zeros((2,), dtype=torch.int64),
+        position_ids=None,
+        inputs_embeds=None,
+        spec_metadata=spec_md,
+        return_context_logits=True,
+    )
+    assert sample_calls == [2]
+    assert lm_head_calls == []
+    assert res_verify["logits"].numel() == 0
+    assert res_verify["pre"].tolist() == [1, 0]
+
+    # Real logprob request disables sharded verify argmax and materializes dense logits.
+    spec_md._logprob_state = (None, (1.0,))
+    worker._dep_precomputed_tokens = None
+    ShortcutForCausalLM.forward(
+        model,
+        attn_metadata=attn_md,
+        input_ids=torch.zeros((2,), dtype=torch.int64),
+        position_ids=None,
+        inputs_embeds=None,
+        spec_metadata=spec_md,
+        return_context_logits=True,
+    )
+    assert sample_calls == [2]
+    assert lm_head_calls == [2]
+
+    # Non-greedy group without rejection sampling keeps draft collectives enabled on advanced graph.
+    spec_md._logprob_state = None
+    spec_md.is_all_greedy_sample = False
+    spec_md.group_all_greedy_sample = False
+    res_adv = ShortcutForCausalLM.forward(
+        model,
+        attn_metadata=attn_md,
+        input_ids=torch.zeros((2,), dtype=torch.int64),
+        position_ids=None,
+        inputs_embeds=None,
+        spec_metadata=spec_md,
+        return_context_logits=False,
+    )
+    assert res_adv["allowed"] is True
+    assert draft_head.allowed is False
+    assert lm_head_calls == [2, 2]
+
+    # 4. DepDraftHead installs only under fused FULL sampling; non-fused modes keep stock
+    #    target/draft sampling (preserving e.g. positive-temperature draws on tied logits) while
+    #    still requiring ADP capture-key agreement for DepShardedLmHead.
+    from tensorrt_llm._torch.pyexecutor.model_engine import _requires_adp_capture_key_agreement
+
+    assert ShortcutForCausalLM.requires_adp_capture_key_agreement.fget(model) is False
+    mm_agree = object.__new__(ShortcutMultimodalModel)
+    mm_agree.llm = SimpleNamespace(
+        samples_from_vocab_shards=False,
+        samples_greedy_from_vocab_shards=False,
+        requires_adp_capture_key_agreement=True,
+    )
+    assert mm_agree.requires_adp_capture_key_agreement is True
+    assert _requires_adp_capture_key_agreement(mm_agree) is True
+
+    # Stock sample hook preserves sampled token IDs untouched when precomputed tokens are absent.
+    tied_logits = torch.tensor([[5.0, 5.0]], dtype=torch.bfloat16)
+    drawn = torch.tensor([1], dtype=torch.int32)
+    worker_non_fused = SimpleNamespace(_dep_precomputed_tokens=None)
+
+    def _stock_sample(logits, _sm, _nc, _bs):
+        assert logits is tied_logits
+        return drawn
+
+    worker_non_fused._sample_tokens_for_batch = _stock_sample
+    assert worker_non_fused._sample_tokens_for_batch(tied_logits, spec_md, 0, 1).tolist() == [1]
+
+    # Non-fused advanced_sampling_mode must not install DepDraftHead or enable sharded greedy.
+    class _FakeDepLmHead(shortcut_decoder.DepShardedLmHead):
+        def __init__(self) -> None:
+            pass
+
+    for adv_mode, expect_installed in (
+        (SimpleNamespace(is_fused=True), True),
+        (SimpleNamespace(is_fused=False), False),
+    ):
+        spec_adv_mode = adv_mode
+        use_fused = spec_adv_mode is None or bool(getattr(spec_adv_mode, "is_fused", False))
+        fake_lm = _FakeDepLmHead()
+        stub = SimpleNamespace(
+            lm_head=fake_lm,
+            _dep_draft_head=object() if use_fused else None,
+        )
+        assert ShortcutForCausalLM.samples_greedy_from_vocab_shards.fget(stub) is expect_installed
+        assert ShortcutForCausalLM.requires_adp_capture_key_agreement.fget(stub) is True
+
+
+def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> None:
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+        CUDAGraphRunner,
+        KeyType,
+        SampleType,
+    )
+
+    k_b8 = KeyType(batch_size=4, draft_len=2, is_all_greedy_sample=True, ragged_verify_bucket=8)
+    k_b1024 = KeyType(
+        batch_size=4, draft_len=2, is_all_greedy_sample=True, ragged_verify_bucket=1024
+    )
+    tag_b8 = CUDAGraphRunner._adp_collective_key_tag(k_b8)
+    tag_b1024 = CUDAGraphRunner._adp_collective_key_tag(k_b1024)
+    assert tag_b8 != tag_b1024 and tag_b8 >= 0 and tag_b1024 >= 0
+
+    def _make_runner(
+        gathered_rows: list[list[int]],
+        captured_keys: set[KeyType],
+        *,
+        agree_keys: bool = False,
+        sample_type: SampleType = SampleType.FULL,
+    ) -> CUDAGraphRunner:
+        runner = CUDAGraphRunner.__new__(CUDAGraphRunner)
+        runner.enabled = True
+        runner._capture_allowed = False
+        runner._agreement_carries_replay_key = False
+        runner._adp_replay_key = None
+        runner.graph_variants = ()
+        runner.enable_encoder_decoder_mixed_cuda_graph = False
+        runner.graph_metadata = {
+            k: {"attn_metadata": object(), "spec_metadata": object()} for k in captured_keys
+        }
+        runner.config = SimpleNamespace(
+            enable_attention_dp=True,
+            skip_adp_count_gather=False,
+            agree_adp_capture_keys=agree_keys,
+            sampling_variants=None,
+            use_mrope=False,
+            mapping=SimpleNamespace(tp_size=len(gathered_rows)),
+            dist=SimpleNamespace(
+                tp_allgather_int64=lambda payload: np.array(gathered_rows, dtype=np.int64)
+            ),
+        )
+        runner._can_run_cuda_graph_batch = lambda batch: True
+        runner._is_mixed_encoder_decoder_batch = lambda batch: False
+        runner._resolve_sample_type = lambda batch, promoted: sample_type
+        runner._graph_variants_for_batch = lambda *a, **kw: ()
+        runner.get_graph_key = lambda *a, **kw: k_b8
+        runner.clear = lambda **kw: None
+        return runner
+
+    batch = SimpleNamespace(
+        batch_size=4,
+        generation_requests=[SimpleNamespace(py_draft_tokens=[0, 1])],
+    )
+    spec_md = SimpleNamespace(samples_greedy_from_vocab_shards=True)
+
+    # Disagreement in ragged_verify_bucket across ranks falls back to eager on all ranks.
+    r_mismatch = _make_runner(
+        [[1, 4, SampleType.FULL.value, tag_b8], [1, 4, SampleType.FULL.value, tag_b1024]],
+        {k_b8},
+    )
+    assert r_mismatch.maybe_get_cuda_graph(batch, True, None, spec_metadata=spec_md) == (
+        None,
+        None,
+        None,
+    )
+
+    # Missing captured key on one rank sends can_graph=False / tag=-1 so all ranks run eager,
+    # including when agree_adp_capture_keys=True is active without spec_metadata.
+    r_missing = _make_runner(
+        [[0, 4, SampleType.FAST.value, -1], [1, 4, SampleType.FAST.value, tag_b8]],
+        set(),
+        agree_keys=True,
+        sample_type=SampleType.FAST,
+    )
+    assert r_missing.maybe_get_cuda_graph(batch, True, None, spec_metadata=None) == (
+        None,
+        None,
+        None,
+    )
+
+    # Empty attention-DP rank skips get_graph_key, sends key_tag=-1, and falls back with its peer
+    # even when sampling mode disables samples_greedy_from_vocab_shards.
+    empty_payloads: list[list[int]] = []
+    r_empty = _make_runner(
+        [[0, 0, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
+        {k_b8},
+        agree_keys=True,
+    )
+
+    def _fail_on_empty_key(*_a, **_kw):
+        raise ValueError("get_graph_key must not run on an empty generation batch")
+
+    r_empty.get_graph_key = _fail_on_empty_key
+    r_empty.config.dist = SimpleNamespace(
+        tp_allgather_int64=lambda payload: (
+            empty_payloads.append(list(payload)),
+            np.array(
+                [[0, 0, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
+                dtype=np.int64,
+            ),
+        )[1]
+    )
+    batch_empty = SimpleNamespace(batch_size=0, generation_requests=[])
+    spec_non_fused = SimpleNamespace(samples_greedy_from_vocab_shards=False)
+    assert r_empty.maybe_get_cuda_graph(batch_empty, True, None, spec_metadata=spec_non_fused) == (
+        None,
+        None,
+        None,
+    )
+    assert empty_payloads == [[False, 0, SampleType.FULL.value, -1]]
+
+    # All ranks agree on captured key -> replay proceeds and reuses local_key without rebuilding.
+    key_calls = 0
+    r_ok = _make_runner(
+        [[1, 4, SampleType.FULL.value, tag_b8], [1, 4, SampleType.FULL.value, tag_b8]],
+        {k_b8},
+    )
+
+    def _counted_key(*_a, **_kw):
+        nonlocal key_calls
+        key_calls += 1
+        return k_b8
+
+    r_ok.get_graph_key = _counted_key
+    attn_out, spec_out, key_out = r_ok.maybe_get_cuda_graph(
+        batch, True, None, spec_metadata=spec_md
+    )
+    assert attn_out is r_ok.graph_metadata[k_b8]["attn_metadata"]
+    assert spec_out is r_ok.graph_metadata[k_b8]["spec_metadata"]
+    assert key_out == k_b8
+    assert key_calls == 1
+
+
+def test_lamport_decode_split_row_map_and_batch_invariant_gdp_step() -> None:
+    """Verify P-08 transpose-based scatter map and P-10 batch_invariant prepare_gdp_step."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp as shortcut_gdp
+
+    # P-08: 6 TP2 requests at width 1 map to destinations [0, 2, 4, 1, 3, 5] without _requests.
+    rows = torch.arange(12, dtype=torch.int32)
+    b_total, tp, w = 6, 2, 1
+    b_local = b_total // tp
+    n_rows = b_total * w
+    dst_rows = rows[:n_rows].view(b_local, tp, w).transpose(0, 1).reshape(-1)
+    assert dst_rows.tolist() == [0, 2, 4, 1, 3, 5]
+    assert dst_rows[0 : b_local * w].tolist() == [0, 2, 4]
+    assert dst_rows[b_local * w : 2 * b_local * w].tolist() == [1, 3, 5]
+
+    state = shortcut_indexer.IndexState(
+        topk=8,
+        layers=[0],
+        num_sms=16,
+        index_dim=64,
+        batch_invariant=False,
+        heads_per_kv=16,
+        kv_heads=1,
+        head_dim=128,
+        mapping=None,
+    )
+    assert not hasattr(state, "_requests")
+
+    # P-10: batch_invariant=True skips host ctx_cu_cpu allocation while keeping longest and slots.
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_ctx_tokens=10,
+        seq_lens=torch.tensor([4, 6], dtype=torch.int32),
+        mamba_metadata=SimpleNamespace(
+            state_indices=torch.tensor([0, 1], dtype=torch.int32),
+            state_indices_cpu=[0, 1],
+            has_initial_states=torch.tensor([False, True], dtype=torch.bool),
+            query_start_loc=torch.tensor([0, 4, 10], dtype=torch.int32),
+            query_start_loc_long=torch.tensor([0, 4, 10], dtype=torch.int64),
+        ),
+        kv_cache_manager=SimpleNamespace(intermediate_state_indices=None),
+    )
+    step_det = shortcut_gdp.prepare_gdp_step(md, 10, batch_invariant=True)
+    assert step_det.ctx_cu_cpu is None
+    assert step_det.ctx_longest == 6
+    assert list(step_det.ctx_slots_cpu) == [0, 1]
+    step_std = shortcut_gdp.prepare_gdp_step(md, 10, batch_invariant=False)
+    assert step_std.ctx_cu_cpu is not None and step_std.ctx_cu_cpu.tolist() == [0, 4, 10]

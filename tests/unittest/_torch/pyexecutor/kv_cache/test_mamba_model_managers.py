@@ -1529,6 +1529,7 @@ def test_kda_pool_allocation_includes_replay_in_native_quota(
     manager.kv_cache_config = KvCacheConfig(enable_block_reuse=False)
     manager.max_beam_width = 1
     manager._index_mapper_capacity = 2 * layout.max_batch_size + 1
+    manager._model_reserved_bytes = 0
     manager._declare_regions()
     assert (REPLAY_STATE_REGION in manager.region_layout) == replay
     if replay:

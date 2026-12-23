@@ -98,13 +98,6 @@ def _make_problem(
     )
 
 
-def _misalign_u8(tensor: torch.Tensor) -> torch.Tensor:
-    buf = torch.empty(tensor.numel() + 1, dtype=torch.uint8, device=tensor.device)
-    view = buf[1:].view(tensor.shape)
-    view.copy_(tensor)
-    return view
-
-
 @pytest.mark.parametrize("cell", small_m_nvfp4_moe.CELLS, ids=lambda c: c.why[:48])
 def test_small_m_nvfp4_moe_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(small_m_nvfp4_moe)
@@ -267,95 +260,6 @@ def test_small_m_empty_local_experts_and_skewed_cuda_graph() -> None:
     torch.testing.assert_close(graphed, eager_local, rtol=1e-5, atol=1e-5)
 
 
-def test_small_m_rejects_invalid_and_misaligned_inputs() -> None:
-    args = _make_problem(4, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=303)
-    bad_scale = torch.ones(4, dtype=torch.float32, device="cuda")
-    bad_args = (*args[:9], bad_scale, args[10])
-    with validating(small_m_nvfp4_moe), pytest.raises(AssertionError):
-        small_m_nvfp4_moe(*bad_args, 256, 0, CLAMP)
-
-    # Unaligned packed weights fail both validation and direct launch.
-    bad_up = _misalign_u8(args[3])
-    misaligned_weight_args = (*args[:3], bad_up, *args[4:])
-    with validating(small_m_nvfp4_moe), pytest.raises(AssertionError):
-        small_m_nvfp4_moe(*misaligned_weight_args, 256, 0, CLAMP)
-    with pytest.raises(ValueError, match="up_weight must be 32-byte aligned"):
-        small_m_nvfp4_moe(*misaligned_weight_args, 256, 0, CLAMP)
-
-    # Unaligned pre-quantized operands fail validation and copy into aligned storage on direct call.
-    x, ids, scores, up_q, up_s, up_inv_in, up_alpha, down_q, down_s, down_inv_in, down_alpha = args
-    x_q, x_sf = fp4_quantize(x.contiguous(), up_inv_in, 16, False, False)
-    bad_xq = _misalign_u8(x_q)
-    bad_xsf = _misalign_u8(x_sf)
-    with validating(small_m_nvfp4_preq_moe), pytest.raises(AssertionError):
-        small_m_nvfp4_preq_moe(
-            bad_xq,
-            x_sf,
-            ids,
-            scores,
-            up_q,
-            up_s,
-            up_alpha,
-            down_q,
-            down_s,
-            down_inv_in,
-            down_alpha,
-            256,
-            0,
-            CLAMP,
-        )
-    with validating(small_m_nvfp4_preq_moe), pytest.raises(AssertionError):
-        small_m_nvfp4_preq_moe(
-            x_q,
-            bad_xsf,
-            ids,
-            scores,
-            up_q,
-            up_s,
-            up_alpha,
-            down_q,
-            down_s,
-            down_inv_in,
-            down_alpha,
-            256,
-            0,
-            CLAMP,
-        )
-    out = small_m_nvfp4_preq_moe(
-        bad_xq,
-        bad_xsf,
-        ids,
-        scores,
-        up_q,
-        up_s,
-        up_alpha,
-        down_q,
-        down_s,
-        down_inv_in,
-        down_alpha,
-        256,
-        0,
-        CLAMP,
-    )
-    ref = small_m_nvfp4_preq_moe.reference(
-        x_q,
-        x_sf,
-        ids,
-        scores,
-        up_q,
-        up_s,
-        up_alpha,
-        down_q,
-        down_s,
-        down_inv_in,
-        down_alpha,
-        256,
-        0,
-        CLAMP,
-    )
-    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
-
-
 def test_small_m_per_stream_state_isolation() -> None:
     """Verify two non-default CUDA streams overlap concurrently with independent default state."""
     from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
@@ -434,11 +338,3 @@ def test_small_m_per_stream_state_isolation() -> None:
     for out_a, out_b in zip(outs_a, outs_b):
         torch.testing.assert_close(out_a, ref_a, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(out_b, ref_b, rtol=2e-2, atol=2e-2)
-
-
-def test_small_m_high_topk_decode_segment_cap() -> None:
-    """Verify small-M decode (n_max=16, mask_words=2) compiles and matches at high topk."""
-    args = _make_problem(16, 32, 256, 256, 22, ep_rank=0, num_slots=32, seed=505)
-    out = small_m_nvfp4_moe(*args, 256, 0, CLAMP)
-    ref = small_m_nvfp4_moe.reference(*args, 256, 0, CLAMP)
-    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)

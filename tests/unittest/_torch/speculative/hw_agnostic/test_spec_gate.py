@@ -244,5 +244,16 @@ def test_rolling_window_and_disable_on_drop():
     assert gate.disabled is True
 
 
+@pytest.mark.cpu_only
+def test_zero_threshold_is_noop_despite_floating_point_drift():
+    gate = SpeculationGate(window=1, threshold=0.0)
+
+    for rate in (6 / 6, 2 / 6, 0 / 6):
+        disabled, avg = gate.record_acceptance_rate(rate)
+        assert disabled is False
+        assert avg is None
+        assert gate.disabled is False
+
+
 if __name__ == "__main__":
     unittest.main()

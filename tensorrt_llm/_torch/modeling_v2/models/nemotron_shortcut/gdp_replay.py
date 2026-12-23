@@ -92,18 +92,17 @@ def warmup_replay_decode(
     replay = cache.replay
     if replay.compiled_rows:
         return
-    capacity = replay.slots.numel()
-    tokens = replay.spec.tokens
-    counts = _warmup_row_counts(capacity, batch_sizes)
+    counts = _warmup_row_counts(replay.slots.numel(), batch_sizes)
     max_count = max(counts, default=0)
     if max_count == 0:
         replay.compiled_rows = True
         return
-    rows = projection.new_zeros((max_count * tokens, projection.stride(0)))
-    rows = rows[:, : projection.shape[1]]
     idle = (replay.idle_slots,) + (replay.idle_words,) * 4
-    for count in counts:
-        _replay(core, layer, rows[: count * tokens], cache, count, idle)
+    for width in replay.spec.allowed_tokens:
+        rows = projection.new_zeros((max_count * width, projection.stride(0)))
+        rows = rows[:, : projection.shape[1]]
+        for count in counts:
+            _replay(core, layer, rows[: count * width], cache, count, idle)
     replay.compiled_rows = True
 
 
@@ -115,15 +114,20 @@ def gdp_replay_decode(core, layer, projection, cache, decodes, out_buf=None):
     """
     replay = cache.replay
     spec = replay.spec
-    tokens = projection.shape[0] // decodes
-    if tokens != spec.tokens or decodes > replay.slots.numel():
+    if decodes <= 0 or projection.shape[0] % decodes != 0:
         raise RuntimeError(
-            f"GDP replay was set up for {spec.tokens} tokens and {replay.slots.numel()} rows "
-            f"per step, not {tokens} and {decodes}"
+            f"GDP replay decode rows {projection.shape[0]} are not divisible by {decodes} decodes"
+        )
+    tokens = projection.shape[0] // decodes
+    if tokens not in spec.allowed_tokens or decodes > replay.slots.numel():
+        raise RuntimeError(
+            f"GDP replay supports {spec.allowed_tokens} tokens and up to {replay.slots.numel()} "
+            f"rows per step, not {tokens} and {decodes}"
         )
     if not replay.compiled_rows and not torch.cuda.is_current_stream_capturing():
         warmup_replay_decode(core, layer, projection, cache)
-    metadata = (replay.slots, replay.base, replay.hist_len, replay.ring_bank, replay.valid_len)
+    valid_len = replay.idle_words if tokens == 1 else replay.valid_len
+    metadata = (replay.slots, replay.base, replay.hist_len, replay.ring_bank, valid_len)
     return _replay(core, layer, projection, cache, decodes, metadata, out_buf=out_buf)
 
 

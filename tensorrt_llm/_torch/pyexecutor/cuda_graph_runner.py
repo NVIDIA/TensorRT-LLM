@@ -370,6 +370,8 @@ class CUDAGraphRunnerConfig:
     # Agree on a captured graph to replay in the attention-DP shape exchange
     # (RuntimeHooks.skip_adp_count_gather).
     skip_adp_count_gather: bool = False
+    # Require attention-DP ranks to agree on exact CUDA graph capture keys before replay.
+    agree_adp_capture_keys: bool = False
     enable_encoder_decoder_mixed_cuda_graph: bool = False
     enable_in_graph_sampling: bool = False
     # One-engine sampling variants that have graphs (cuda_graph_config.sampling_variants); None for all.
@@ -599,7 +601,8 @@ class CUDAGraphRunner:
             sample_type: SampleType,
             sampling_mode: Optional[int] = None,
             variants: Optional[Sequence[Optional[int]]] = None,
-            replay_tokens: Optional[int] = None):
+            replay_tokens: Optional[int] = None,
+            key_tag: Optional[int] = None):
         """Return ``[(can_run_cuda_graph, batch_size, sample_type, variants)]``
         per TP rank.
 
@@ -610,8 +613,8 @@ class CUDAGraphRunner:
         by (-1 from a caller that does not agree them); ``variants`` of a rank
         holds one entry per variant, None for a value the rank did not send.
         A ``sampling_mode`` (every rank passes one or none) rides along too, for
-        ``take_sampling_modes``. So does ``replay_tokens`` (every rank passes
-        one or none), appended to each rank's tuple.
+        ``take_sampling_modes``. So do ``replay_tokens`` and ``key_tag`` (every
+        rank passes each or none), appended to each rank's tuple in that order.
         """
         payload = [
             bool(can_run_cuda_graph), batch.batch_size, sample_type.value
@@ -624,6 +627,8 @@ class CUDAGraphRunner:
             payload.append(sampling_mode)
         if replay_tokens is not None:
             payload.append(replay_tokens)
+        if key_tag is not None:
+            payload.append(key_tag)
         gathered = self.config.dist.tp_allgather_int64(payload)
         flags = gathered[:, 0].astype(bool).tolist()
         sizes = gathered[:, 1].tolist()
@@ -639,11 +644,16 @@ class CUDAGraphRunner:
             column += num_variants
         if sampling_mode is not None:
             self._sampling_modes = (batch, gathered[:, column].tolist())
+            column += 1
         info = list(zip(flags, sizes, tiers, rank_variants))
         if replay_tokens is not None:
-            return [(*rank_info, tokens)
-                    for rank_info, tokens in zip(info, gathered[:,
-                                                                -1].tolist())]
+            replay_col = gathered[:, column].tolist()
+            column += 1
+            info = [(*rank_info, tokens)
+                    for rank_info, tokens in zip(info, replay_col)]
+        if key_tag is not None:
+            tag_col = gathered[:, column].tolist()
+            info = [(*rank_info, tag) for rank_info, tag in zip(info, tag_col)]
         return info
 
     def _max_total_seq_len(
@@ -1021,6 +1031,32 @@ class CUDAGraphRunner:
         """Optional token bucket supplied by a specialized graph runner."""
         return None
 
+    @staticmethod
+    def _adp_collective_key_tag(key: KeyType) -> int:
+        """Pack collective-sensitive replay key fields into one non-negative int64."""
+        bucket = (0 if key.ragged_verify_bucket is None else
+                  (int(key.ragged_verify_bucket) + 1))
+        return ((int(key.draft_len) << 34)
+                | (int(key.is_all_greedy_sample) << 33)
+                | (int(key.temperature_only) << 32)
+                | (bucket & 0xFFFFFFFF))
+
+    def _resolve_captured_key(
+            self, key: Optional[KeyType],
+            is_mixed_encoder_decoder: bool) -> Optional[KeyType]:
+        """Return the captured graph key matching ``key``, or None if uncaptured."""
+        if key is None:
+            return None
+        if is_mixed_encoder_decoder:
+            key = self._get_compatible_mixed_encoder_decoder_key(key)
+        if key in self.graph_metadata:
+            return key
+        if key.variants:
+            compat = self._get_compatible_variant_key(key)
+            if compat in self.graph_metadata:
+                return compat
+        return None
+
     def _agree_graph_shape(
         self,
         batch: ScheduledRequests,
@@ -1030,6 +1066,7 @@ class CUDAGraphRunner:
         replay_key: Optional[KeyType] = None,
         local_graph_shape: Optional[Tuple[SampleType, Tuple[Optional[int],
                                                             ...]]] = None,
+        key_tag: Optional[int] = None,
     ) -> Tuple[bool, Optional[SampleType], Optional[Tuple[Optional[int], ...]]]:
         """Agree on graph eligibility, rows, sampling tier and graph variants
         across ADP ranks.
@@ -1054,17 +1091,21 @@ class CUDAGraphRunner:
         if self.config.skip_adp_count_gather:
             replay_tokens = (0 if replay_key is None else
                              self._get_num_tokens_for_key(replay_key))
+        gather_kwargs: Dict[str, Any] = dict(variants=local_variants,
+                                             replay_tokens=replay_tokens)
+        if key_tag is not None:
+            gather_kwargs["key_tag"] = key_tag
         graph_batch_info = self._gather_adp_graph_batch_info(
-            batch,
-            can_run_cuda_graph,
-            local_sample_type,
-            variants=local_variants,
-            replay_tokens=replay_tokens)
+            batch, can_run_cuda_graph, local_sample_type, **gather_kwargs)
         all_can_graph = all(rank_info[0] for rank_info in graph_batch_info)
         all_batch_sizes_equal = all(rank_info[1] == graph_batch_info[0][1]
                                     for rank_info in graph_batch_info)
         if not all_can_graph or not all_batch_sizes_equal:
             return False, None, None
+        if key_tag is not None:
+            rank_tags = [rank_info[-1] for rank_info in graph_batch_info]
+            if not all(tag == rank_tags[0] and tag >= 0 for tag in rank_tags):
+                return False, None, None
         same_tier = all(rank_info[2] == graph_batch_info[0][2]
                         for rank_info in graph_batch_info)
         forced_sample_type = local_sample_type if same_tier else SampleType.FULL
@@ -1207,6 +1248,33 @@ class CUDAGraphRunner:
                 self._graph_variants_for_batch(batch, new_tensors_device,
                                                promoted_context_request_ids),
             )
+        key_tag = None
+        local_key = None
+        needs_adp_key_tag = (
+            getattr(self.config, "agree_adp_capture_keys", False)
+            or (spec_metadata is not None and getattr(
+                spec_metadata, "samples_greedy_from_vocab_shards", False)))
+        if (self.enabled and self.config.enable_attention_dp
+                and self.config.mapping.tp_size > 1 and needs_adp_key_tag
+                and not getattr(self, "_capture_allowed", False)):
+            assert local_graph_shape is not None
+            local_key = (self.get_graph_key(
+                batch,
+                new_tensors_device,
+                spec_resource_manager,
+                spec_metadata,
+                promoted_context_request_ids,
+                peft_cache_data_type,
+                use_lora_graph,
+                resolved_graph_shape=local_graph_shape) if can_run_cuda_graph
+                         and batch.generation_requests else None)
+            if (local_key is None
+                    or (not self.graph_variants and self._resolve_captured_key(
+                        local_key, is_mixed_encoder_decoder) is None)):
+                can_run_cuda_graph = False
+                local_key = None
+            key_tag = (-1 if local_key is None else
+                       self._adp_collective_key_tag(local_key))
         replay_key = None
         if (self._agreement_carries_replay_key and self.enabled
                 and self.config.enable_attention_dp
@@ -1218,9 +1286,21 @@ class CUDAGraphRunner:
                 new_tensors_device, spec_resource_manager, spec_metadata,
                 promoted_context_request_ids, peft_cache_data_type,
                 use_lora_graph, local_graph_shape)
-        shapes_agree, forced_sample_type, forced_variants = self._agree_graph_shape(
-            batch, can_run_cuda_graph, promoted_context_request_ids,
-            new_tensors_device, replay_key, local_graph_shape)
+        if key_tag is not None:
+            shapes_agree, forced_sample_type, forced_variants = (
+                self._agree_graph_shape(batch,
+                                        can_run_cuda_graph,
+                                        promoted_context_request_ids,
+                                        new_tensors_device,
+                                        replay_key,
+                                        local_graph_shape,
+                                        key_tag=key_tag))
+        else:
+            shapes_agree, forced_sample_type, forced_variants = (
+                self._agree_graph_shape(batch, can_run_cuda_graph,
+                                        promoted_context_request_ids,
+                                        new_tensors_device, replay_key,
+                                        local_graph_shape))
         if not shapes_agree:
             return None, None, None
         if self._adp_replay_key is not None:
@@ -1250,14 +1330,17 @@ class CUDAGraphRunner:
                 local if forced is None else forced
                 for forced, local in zip(forced_variants, local_variants)),
         )
-        key = self.get_graph_key(batch,
-                                 new_tensors_device,
-                                 spec_resource_manager,
-                                 spec_metadata,
-                                 promoted_context_request_ids,
-                                 peft_cache_data_type,
-                                 use_lora_graph,
-                                 resolved_graph_shape=agreed_graph_shape)
+        if local_key is not None and agreed_graph_shape == local_graph_shape:
+            key = local_key
+        else:
+            key = self.get_graph_key(batch,
+                                     new_tensors_device,
+                                     spec_resource_manager,
+                                     spec_metadata,
+                                     promoted_context_request_ids,
+                                     peft_cache_data_type,
+                                     use_lora_graph,
+                                     resolved_graph_shape=agreed_graph_shape)
         if key is None:
             return None, None, None
         if is_mixed_encoder_decoder:
@@ -2629,6 +2712,7 @@ class DSparkCUDAGraphRunner(CUDAGraphRunner):
         replay_key: Optional[KeyType] = None,
         local_graph_shape: Optional[Tuple[SampleType, Tuple[Optional[int],
                                                             ...]]] = None,
+        key_tag: Optional[int] = None,
     ) -> Tuple[bool, Optional[SampleType], Optional[Tuple[Optional[int], ...]]]:
         """Agree shape, tier and graph variants like the base runner, reusing
         the policy's shape agreement when it holds.

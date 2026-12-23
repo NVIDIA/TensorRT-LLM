@@ -133,3 +133,15 @@ class ShortcutMultimodalModel(MultimodalModelForCausalLM):
 
     def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.llm.set_guided_decoder(guided_decoder)
+
+    @property
+    def samples_from_vocab_shards(self) -> bool:
+        return self.llm.samples_from_vocab_shards
+
+    @property
+    def samples_greedy_from_vocab_shards(self) -> bool:
+        return self.llm.samples_greedy_from_vocab_shards
+
+    @property
+    def requires_adp_capture_key_agreement(self) -> bool:
+        return self.llm.requires_adp_capture_key_agreement
