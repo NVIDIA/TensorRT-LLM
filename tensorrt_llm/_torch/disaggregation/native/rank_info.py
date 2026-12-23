@@ -14,16 +14,25 @@
 # limitations under the License.
 
 from dataclasses import asdict, dataclass, fields
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import msgpack
 
+from tensorrt_llm._torch.disaggregation.base import CacheKind
+from tensorrt_llm._torch.disaggregation.base.role_layout import RankTopology
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
-from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable
+from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable, LayerGroup
+from tensorrt_llm._torch.disaggregation.resource.placement import (
+    EntryLayout,
+    Placement,
+    entry_layout,
+    implied_placement,
+)
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_size_in_bytes
+from tensorrt_llm.math_utils import ceil_div
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
@@ -33,6 +42,9 @@ from tensorrt_llm._utils import get_size_in_bytes
 # report-token frame to every AUX_AGENT_RESULT, and the optional first-token
 # logprobs frame to an auxiliary SUCCESS.
 NATIVE_TRANSFER_PROTOCOL_VERSION = 6
+# RankInfo key of the layer-group placements that differ from the implied ones. A release
+# without placements rejects the key as an unknown field, so it does not misroute the groups.
+_PLACEMENTS_KEY = "layer_group_placements"
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1
 
@@ -54,6 +66,25 @@ def _check_protocol_version(peer_version) -> None:
             f"(local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer={peer_version}). "
             "Context and generation servers must run the same TensorRT-LLM release."
         )
+
+
+def transferred_draft_layer_ids(kvm: KVCacheManager) -> tuple[int, ...]:
+    """Draft layers that ride this manager's pages and requests and transfer with them.
+
+    Explicit draft layers (layer specs) ride the target's pages; folded MTP/Eagle layers
+    travel as ordinary layers. Layers whose roles never move are left out.
+    """
+    get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
+    shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
+    draft_layer_ids = tuple(kvm.draft_layer_ids) if shares_draft_layers else ()
+    ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
+    if ignored_roles:
+        draft_layer_ids = tuple(
+            layer
+            for layer in draft_layer_ids
+            if not ignored_roles.issuperset(kvm.get_layer_buffer_roles(layer))
+        )
+    return draft_layer_ids
 
 
 @dataclass
@@ -103,6 +134,73 @@ class RankInfo:
             return self.tp_size
         return self.tp_size // self.dp_size if self.attention.enable_attention_dp else self.tp_size
 
+    def _implied_placement(self, kind: CacheKind) -> Placement:
+        return implied_placement(
+            kind,
+            attention_dp=bool(self.attention is not None and self.attention.enable_attention_dp),
+            tp_size=self.tp_size,
+        )
+
+    @property
+    def topology(self) -> RankTopology:
+        """This rank's place in the grid of the ranks that serve one request (``grid_place``)."""
+        return RankTopology.unchecked(
+            tp_size=self.tp_size,
+            tp_rank=self.tp_rank,
+            pp_size=self.pp_size,
+            pp_rank=self.pp_rank,
+            cp_size=self.cp_size,
+            cp_rank=self.cp_rank,
+            dp_size=self.dp_size,
+            dp_rank=self.dp_rank,
+            attention_dp=bool(self.attention is not None and self.attention.enable_attention_dp),
+        )
+
+    @property
+    def tokens_per_page(self) -> int:
+        """Tokens of one physical page of a paged layer group."""
+        return self.attention.tokens_per_block
+
+    def num_pages(self, num_tokens: int) -> int:
+        """Count the global pages that hold ``num_tokens`` tokens."""
+        return ceil_div(num_tokens, self.tokens_per_page)
+
+    def placement(self, layer_group: LayerGroup) -> Placement:
+        """The part of a layer group of this rank's page table that this rank holds.
+
+        A group that states no placement holds the placement that its kind implies.
+        """
+        if layer_group.placement is not None:
+            return layer_group.placement
+        return self._implied_placement(layer_group.kind)
+
+    def holds_implied_placement(self, layer_group: LayerGroup) -> bool:
+        """Whether ``layer_group`` holds the placement that its kind implies on this rank."""
+        return layer_group.placement is None or layer_group.placement.matches(
+            self._implied_placement(layer_group.kind), self.topology
+        )
+
+    def entry_layout(self, page_table: KVCachePageTable, layer_group_id: int) -> EntryLayout:
+        """How the block table entries of a paged layer group cover global pages.
+
+        ``page_table`` is this rank's page table or a copy of it.
+        """
+        return entry_layout(
+            self.placement(page_table.layer_groups[layer_group_id]),
+            self.topology,
+            ledger_tokens_per_block=page_table.tokens_per_block,
+            tokens_per_page=self.tokens_per_page,
+        )
+
+    def _stated_placements(self) -> Dict[int, dict]:
+        """The placements that differ from the implied ones, by layer group."""
+        groups = self.page_table.layer_groups if self.page_table is not None else []
+        return {
+            index: group.placement.to_dict()
+            for index, group in enumerate(groups)
+            if not self.holds_implied_placement(group)
+        }
+
     def to_bytes(self) -> bytes:
         data = asdict(self)
         if not self.context_first_ownership:
@@ -120,6 +218,9 @@ class RankInfo:
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
+        placements = self._stated_placements()
+        if placements:
+            data[_PLACEMENTS_KEY] = placements
         if self.fabric_export is None:
             data.pop("fabric_export", None)
         return msgpack.packb(data)
@@ -148,18 +249,7 @@ class RankInfo:
             if bytes_for_eight_elements % 8 == 0
             else bytes_for_eight_elements / 8
         )
-        # Explicit draft layers (layer specs) ride the target's pages and
-        # requests; folded MTP/Eagle layers travel as ordinary layers.
-        get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
-        shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
-        draft_layer_ids = kvm.draft_layer_ids if shares_draft_layers else ()
-        ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
-        if ignored_roles:
-            draft_layer_ids = tuple(
-                layer
-                for layer in draft_layer_ids
-                if not ignored_roles.issuperset(kvm.get_layer_buffer_roles(layer))
-            )
+        draft_layer_ids = transferred_draft_layer_ids(kvm)
         draft_kv_dtype = None
         if draft_layer_ids:
             dtype = kvm.get_layer_dtype(draft_layer_ids[0])
@@ -167,14 +257,15 @@ class RankInfo:
         return cls(
             instance_name=instance_name,
             instance_rank=m.rank,
-            tp_size=m.tp_size,
-            tp_rank=m.tp_rank,
+            # Ulysses CP folds into attention TP.
+            tp_size=m.attn_tp_size,
+            tp_rank=m.attn_tp_rank,
             pp_size=m.pp_size,
             pp_rank=m.pp_rank,
             dp_size=m.tp_size if enable_attention_dp else m.dp_size,
             dp_rank=m.tp_rank if enable_attention_dp else 0,
-            cp_size=m.cp_size,
-            cp_rank=m.cp_rank,
+            cp_size=m.attn_cp_size,
+            cp_rank=m.attn_cp_rank,
             device_id=device_id,
             layer_num_per_pp=[len(kvm.pp_layers)],
             sender_endpoints=[],
@@ -207,8 +298,17 @@ class RankInfo:
         _check_protocol_version(unpacked.get("protocol_version", _LEGACY_PROTOCOL_VERSION))
         if unpacked.get("attention") is not None:
             unpacked["attention"] = AttentionInfo.from_dict(unpacked["attention"])
+        placements = unpacked.pop(_PLACEMENTS_KEY, {})
         if unpacked.get("page_table") is not None:
-            unpacked["page_table"] = KVCachePageTable.from_dict(unpacked["page_table"])
+            page_table = KVCachePageTable.from_dict(unpacked["page_table"])
+            for index, placement in placements.items():
+                if not 0 <= index < len(page_table.layer_groups):
+                    raise ValueError(
+                        f"RankInfo from peer places layer group {index}, which its page table "
+                        "does not have"
+                    )
+                page_table.layer_groups[index].placement = Placement.from_dict(placement)
+            unpacked["page_table"] = page_table
         if unpacked.get("aux_meta") is not None:
             unpacked["aux_meta"] = AuxBufferMeta.from_dict(unpacked["aux_meta"])
         # A peer built with a newer RankInfo on the same protocol version can

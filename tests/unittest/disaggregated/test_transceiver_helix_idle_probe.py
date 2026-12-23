@@ -163,9 +163,15 @@ def test_pending_rank_info_admission_is_polled_while_no_rank_has_a_session() -> 
 def _policy(**mapping) -> bool:
     fields = dict(tp_size=1, cp_size=8, pp_size=1, world_size=8, enable_attention_dp=False)
     fields.update(mapping)
+    # Helix layouts: attention TP is the TP group; attention DP splits it into DP groups.
+    fields.update(
+        attn_tp_size=fields["tp_size"],
+        dp_size=fields["tp_size"] if fields["enable_attention_dp"] else 1,
+        has_cp_ulysses=lambda: False,
+    )
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._mapping = SimpleNamespace(**fields)
-    transceiver._dist = SimpleNamespace(allgather=lambda obj: [obj])
+    transceiver._dist = SimpleNamespace(allgather=lambda obj: [obj], tp_allgather=Mock())
     transceiver._init_sync_policy()
     return transceiver._gen_idle_probe
 

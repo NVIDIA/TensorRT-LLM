@@ -33,6 +33,8 @@ from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVRecvTask,
@@ -65,6 +67,36 @@ def _sole_piece(block_ids_per_layer_groups=None, *, tokens=0, is_last=True) -> C
         token_range=TokenRange(start=0, end=tokens),
         is_last=is_last,
     )
+
+
+def _rank_info(
+    page_table=None, *, name: str = "gen", instance_rank: int = 0, endpoint: str = ""
+) -> RankInfo:
+    """A RankInfo of one rank with one-token pages; without a page table it holds no KV."""
+    return RankInfo(
+        instance_name=name,
+        instance_rank=instance_rank,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint=endpoint,
+        transfer_engine_info=b"",
+        attention=AttentionInfo(1, 1, 1, 1, False, False),
+        page_table=page_table,
+    )
+
+
+class _NumpyWith:
+    """numpy with some names replaced, to stand in for one module's ``np``."""
+
+    def __init__(self, **overrides):
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, name):
+        return getattr(np, name)
 
 
 def _start_checked_thread(
@@ -1704,24 +1736,23 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
     sender._num_threads = 1
     sender._send_task_queues = [queue.Queue()]
     sender._thread_local = threading.local()
-    peer_info = SimpleNamespace(
-        instance_name="gen",
-        instance_rank=peer_rank,
-        self_endpoint="receiver",
-        cp_size=1,
-        dp_rank=0,
-        device_id=0,
-    )
     extractor = Mock()
     # The write descriptor groups its fragments by the memory type of each side's pool.
     extractor.page_table = SimpleNamespace(
         tokens_per_block=1,
         layer_groups=[
             SimpleNamespace(
-                kind=CacheKind.PAGED, pool_group_idx=0, pool_views=[SimpleNamespace(pool_idx=0)]
+                kind=CacheKind.PAGED,
+                pool_group_idx=0,
+                pool_views=[SimpleNamespace(pool_idx=0)],
+                placement=None,
             )
         ],
         pool_groups=[SimpleNamespace(pools=[SimpleNamespace(memory_type="VRAM")])],
+    )
+    self_info = _rank_info(extractor.page_table, name="ctx")
+    peer_info = _rank_info(
+        extractor.page_table, name="gen", instance_rank=peer_rank, endpoint="receiver"
     )
     regions = SimpleNamespace(
         src=SimpleNamespace(
@@ -1730,20 +1761,29 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         dst=SimpleNamespace(memory=SimpleNamespace(ptrs=np.array([0x3000, 0x4000]))),
     )
     sender._registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(instance_name="ctx", instance_rank=0, cp_size=1),
+        self_rank_info=self_info,
         get_peer_rank_info=Mock(return_value=peer_info),
         get_peer_overlap=Mock(return_value=SimpleNamespace(ranks=[peer_rank])),
         self_extractor=extractor,
         peer_extractor=Mock(return_value=extractor),
         get_pool_mapping=Mock(return_value={(0, 0): (0, 0)}),
         should_send_pool=Mock(return_value=True),
-        get_kv_map=Mock(return_value=SimpleNamespace(map=Mock(return_value=regions))),
+        get_kv_map=Mock(
+            return_value=SimpleNamespace(page_strides=(0, 0), map=Mock(return_value=regions))
+        ),
+        entry_layouts=lambda ri, self_lg, peer_lg: (
+            self_info.entry_layout(extractor.page_table, self_lg),
+            ri.entry_layout(ri.page_table, peer_lg),
+        ),
     )
     sizes = Mock(size=2)
     sizes.sum.return_value = 0x180
     next_sizes = Mock(size=2)
     next_sizes.sum.return_value = 0x300
-    monkeypatch.setattr(transfer_mod.np, "repeat", Mock(side_effect=[sizes, next_sizes]))
+    # Stub only the descriptor's size array; page pairing outside transfer.py keeps np.repeat.
+    monkeypatch.setattr(
+        transfer_mod, "np", _NumpyWith(repeat=Mock(side_effect=[sizes, next_sizes]))
+    )
     monkeypatch.setattr(transfer_mod.perf_log_manager, "_perf_enabled", perf_enabled)
     perf_log = Mock()
     monkeypatch.setattr(transfer_mod.perf_log_manager, "log_task_perf", perf_log)
@@ -2800,7 +2840,7 @@ def test_pre_cancelled_sender_does_not_publish_from_transceiver() -> None:
     transceiver._ctx_need_pp_sync = False
     transceiver._sender_future_timeout_ms = None
     transceiver.kv_transfer_timeout_ms = None
-    transceiver._dist = SimpleNamespace(tp_allgather=lambda values: [values])
+    transceiver._ctx_allgather = lambda values: [values]
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._validate_bridge_req = Mock(return_value=True)
@@ -3548,6 +3588,7 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
     gen._recv_sessions.clear()
     gen._recv_reqs.clear()
     gen._pending_rank_info_admissions = None
+    gen._rank_info = _rank_info()
     gen._page_table = None
     gen._create_cache_extent = Mock(return_value=SimpleNamespace(local=_sole_piece()))
     request.is_child = request.is_context_only_request = False
@@ -3769,6 +3810,7 @@ def _drive_sync_receive_of(
     transceiver._recv_sessions = {}
     transceiver._recv_reqs = {}
     transceiver._pending_rank_info_admissions = None
+    transceiver._rank_info = _rank_info()
     transceiver._page_table = None
     transceiver._validate_bridge_req = lambda req, synchronous=False: True
     transceiver._create_cache_extent = lambda req: SimpleNamespace(local=None)
@@ -3776,7 +3818,9 @@ def _drive_sync_receive_of(
         fetch=lambda extent, expected_write_bytes: None
     )
     transceiver._legacy_session = lambda fetches: session
-    monkeypatch.setattr(transceiver_mod, "_chunk_bytes_by_kind", lambda table, chunk: (0, 0))
+    monkeypatch.setattr(
+        transceiver_mod, "_chunk_bytes", lambda rank_info, chunk: transceiver_mod.ChunkBytes(0, 0)
+    )
 
     closes: list[bool] = []
     real_close = session.close
@@ -5078,9 +5122,8 @@ def test_fp4_mla_bridge_roots_send_and_receive_requests_before_admission() -> No
     receiver._fp4_mla_bridge_enabled = True
     receiver._recv_sessions = {}
     receiver._recv_reqs = {}
-    receiver._kv_size_rank_factor = 1
+    receiver._rank_info = _rank_info()
     receiver._page_table = None
-    receiver._mapping = SimpleNamespace(cp_size=1)
 
     recv_tasks = []
 
@@ -5542,10 +5585,8 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
             yield dealer.endpoint, dealer.receive()
 
     monkeypatch.setattr(transfer_mod, "receive_ready_replies", receive_replies)
+    # The registrar mock accepts the sender in validate_peer.
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
-    monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
-    monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
-    monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
 
     if recovery_at in ("poll", "cancel", "idle"):

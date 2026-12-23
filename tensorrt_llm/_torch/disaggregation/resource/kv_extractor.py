@@ -38,11 +38,19 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     PoolView,
     RoleLayout,
 )
+from tensorrt_llm._torch.disaggregation.resource.placement import (
+    ATTENTION_PLACEMENT,
+    DKV_PLACEMENT,
+    HEAD_SHARDED_PLACEMENT,
+    REPLICATED_PLACEMENT,
+    Placement,
+)
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     compute_layer_byte_ranges,
     get_layer_byte_ranges,
     get_physical_pool,
 )
+from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole, SsmLayerConfig
@@ -358,6 +366,25 @@ def _mapped_ranges_of(pool) -> Optional[Tuple[Tuple[int, int], ...]]:
     return tuple((int(start), int(end)) for start, end in ranges)
 
 
+def _recurrent_placement(mapping) -> Placement:
+    """Shard recurrent state over the request group as the cache manager sizes it, or
+    replicate it."""
+    if mamba_effective_tp_size(mapping) == 1:
+        return REPLICATED_PLACEMENT
+    return HEAD_SHARDED_PLACEMENT
+
+
+def _attention_placement(manager, layer_group_id: int, layer_ids: List[int]) -> Placement:
+    """Place a paged layer group as the cache manager stores it."""
+    if manager.dkv is not None and layer_group_id in manager.dkv.life_cycles:
+        # A DKV rank stores every head of the pages that it owns.
+        return DKV_PLACEMENT
+    if not manager.independent_draft_layer_ids.isdisjoint(layer_ids):
+        # A standalone draft head keeps every page of its window, also under DKV or Helix.
+        return HEAD_SHARDED_PLACEMENT
+    return ATTENTION_PLACEMENT
+
+
 def _build_page_table_v2(manager) -> KVCachePageTable:
     """Build a KVCachePageTable from a KVCacheManagerV2.
 
@@ -574,6 +601,7 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                     pool_group_idx=storage_pg_to_list_idx[storage_pg_idx],
                     local_layers=local_layers,
                     pool_views=pool_views,
+                    placement=_recurrent_placement(manager.mapping),
                 )
                 continue
 
@@ -591,6 +619,7 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 sliding_window_size=sliding_window_size,
                 local_layers=local_layers,
                 pool_views=pool_views,
+                placement=_attention_placement(manager, layer_group_id, all_internal_layer_ids),
             )
 
     # Layer groups are indexed by layer_group_id (== life cycle id).
@@ -611,20 +640,4 @@ def build_page_table_from_manager(manager: KVCacheManagerV2) -> KVCachePageTable
     """Build a KVCachePageTable from a V2 cache manager."""
     if not isinstance(manager, KVCacheManagerV2):
         raise ValueError("Python KV cache transfer requires KVCacheManagerV2; V1 is unsupported.")
-    table = _build_page_table_v2(manager)
-    # A DKV transfer addresses individual physical pages, even for a TP-only group.
-    if manager.dkv is not None and table.tokens_per_block != manager.dkv.tokens_per_block:
-        raise ValueError("DKV transfer requires a page table with the physical page width")
-    draft = manager.independent_draft_layer_ids
-    if draft:
-        head_sharded = {
-            layer.local_layer_id
-            for group in table.layer_groups
-            if getattr(group, "cp_as_tp", False)
-            for layer in group.local_layers
-        }
-        if head_sharded != draft:
-            raise ValueError(
-                "KV transfer requires a head-sharded view for each independent draft layer"
-            )
-    return table
+    return _build_page_table_v2(manager)

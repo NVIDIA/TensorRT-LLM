@@ -36,6 +36,7 @@ from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm import peer
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+from tensorrt_llm._torch.disaggregation.resource.placement import Shard
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.modules.fla.cache_manager import Qwen35HybridCacheManager
 from tensorrt_llm._torch.modules.mamba.cache_manager import NemotronHybridCacheManager
@@ -452,6 +453,8 @@ def test_mamba_policy_rejects_incompatible_replicated_side_state():
         dst_layer_off=0,
         self_lg=state_lg,
         peer_lg=state_lg,
+        self_head_shard=Shard(),
+        peer_head_shard=Shard(),
     )
     with pytest.raises(ValueError, match="Replicated state size differs"):
         peer.MambaPolicy(rank_info).build_mapper(

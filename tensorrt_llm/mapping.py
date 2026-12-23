@@ -287,7 +287,7 @@ class MappingBase:
         ranks: there it is the TP-major, CP-minor flat rank.
         """
         if self.has_cp_ulysses():
-            return self.tp_rank * self.cp_size + self.cp_rank
+            return self.tp_cp_rank
         return self.tp_rank
 
     @property
@@ -367,6 +367,39 @@ class MappingBase:
 
     def has_cp_helix(self) -> bool:
         return self.cp_size > 1 and self._cp_type == CpType.HELIX
+
+    @property
+    def tp_cp_rank(self) -> int:
+        """This rank's TP-major, CP-minor index among the tp_size x cp_size ranks of its stage."""
+        return self.tp_rank * self.cp_size + self.cp_rank
+
+    @property
+    def attn_tp_rank(self) -> int:
+        """This rank's index among the ``attn_tp_size`` ranks that split attention heads.
+
+        Ulysses CP folds into attention TP in TP-major, CP-minor order. An
+        explicitly overridden attention split has no defined rank layout.
+        """
+        if self.has_cp_ulysses():
+            return self.tp_cp_rank
+        self._require_derived_attention_split()
+        return self.tp_rank
+
+    @property
+    def attn_cp_rank(self) -> int:
+        """This rank's index among the ``attn_cp_size`` ranks that split the attention sequence."""
+        if self.has_cp_ulysses():
+            return 0
+        self._require_derived_attention_split()
+        return self.cp_rank
+
+    def _require_derived_attention_split(self) -> None:
+        if (self.attn_tp_size, self.attn_cp_size) != (self.tp_size,
+                                                      self.cp_size):
+            raise ValueError(
+                f"attn_tp_size={self.attn_tp_size} and attn_cp_size={self.attn_cp_size} "
+                f"override the split of tp_size={self.tp_size} x cp_size={self.cp_size}; "
+                "the attention rank layout of an overridden split is undefined")
 
     def get_node_rank(self, rank: int):
         return rank // self.gpus_per_node
@@ -531,8 +564,8 @@ class Mapping(MappingBase):
     """Map process ranks to parallel groups.
 
     With Helix and attention DP, set ``helix_adp_local_tp`` to shard recurrent
-    state across the local CP group. Cache transfer does not support this
-    layout when TP exceeds one.
+    state across the local CP group. When TP exceeds one, only the Python
+    transceiver transfers this layout.
 
     A node with 8 GPUs, tp_size = 4, cp_size = 1, pp_size = 2
 
@@ -805,7 +838,7 @@ class MpiTopology(Mapping):
 
     @property
     def pp_group(self) -> List[int]:
-        return self.pp_groups[self.tp_rank * self.cp_size + self.cp_rank]
+        return self.pp_groups[self.tp_cp_rank]
 
     @property
     def cp_group(self) -> List[int]:

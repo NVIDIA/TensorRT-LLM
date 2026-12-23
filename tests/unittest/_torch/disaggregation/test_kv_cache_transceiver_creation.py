@@ -62,19 +62,12 @@ def test_python_runtime_rejects_non_nixl_backend_at_creation(backend: str) -> No
         transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
 
 
-@pytest.mark.parametrize("runtime,manager", [("PYTHON", KVCacheManagerV2), ("CPP", KVCacheManager)])
-def test_transceiver_rejects_ulysses_at_creation(runtime: str, manager: type) -> None:
-    """Neither transfer runtime can route KV heads across CP ranks."""
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)
-    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
-    with pytest.raises(ValueError, match="only cp_size == 1 or helix CP"):
-        transceiver_module.create_kv_cache_transceiver(
-            mapping, Mock(), Mock(spec=manager), Mock(), config
-        )
+def _ulysses_mapping() -> Mapping:
+    return Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
 
 
-def test_transceiver_rejects_helix_local_tp_state_at_creation() -> None:
-    mapping = Mapping(
+def _helix_local_tp_mapping() -> Mapping:
+    return Mapping(
         world_size=8,
         tp_size=2,
         cp_size=4,
@@ -82,12 +75,70 @@ def test_transceiver_rejects_helix_local_tp_state_at_creation() -> None:
         enable_attention_dp=True,
         helix_adp_local_tp=True,
     )
+
+
+def _python_creation_passes_check(
+    monkeypatch: pytest.MonkeyPatch, mapping: Mapping, manager, mamba_cache_manager=None
+) -> None:
+    """Create a Python transceiver up to its compatibility check, which must accept ``mapping``."""
+    check = KvCacheTransceiverV2._check_compatible
+
+    def check_then_stop(transceiver: KvCacheTransceiverV2) -> None:
+        check(transceiver)
+        raise _CreationReached
+
+    monkeypatch.setattr(KvCacheTransceiverV2, "_check_compatible", check_then_stop)
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-    manager = Mock(spec=MambaHybridCacheManagerV2)
+    with pytest.raises(_CreationReached):
+        transceiver_module.create_kv_cache_transceiver(
+            mapping, Mock(), manager, Mock(), config, mamba_cache_manager=mamba_cache_manager
+        )
+
+
+def test_cpp_transceiver_rejects_ulysses_at_creation() -> None:
+    """The C++ transceiver reads CP ranks as Helix page owners, so it cannot route Ulysses heads."""
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
+    with pytest.raises(ValueError, match="only cp_size == 1 or helix CP"):
+        transceiver_module.create_kv_cache_transceiver(
+            _ulysses_mapping(), Mock(), Mock(spec=KVCacheManager), Mock(), config
+        )
+
+
+def test_python_transceiver_accepts_ulysses_at_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ulysses CP ranks fold into attention TP, so the Python transceiver routes their heads."""
+    _python_creation_passes_check(monkeypatch, _ulysses_mapping(), Mock(spec=KVCacheManagerV2))
+
+
+def test_python_transceiver_rejects_ring_cp_at_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only Helix CP ranks deal pages and only Ulysses CP ranks fold into attention TP."""
+    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "RING"})
+    with pytest.raises(ValueError, match="supports only cp_size == 1, Helix or Ulysses CP"):
+        _python_creation_passes_check(monkeypatch, mapping, Mock(spec=KVCacheManagerV2))
+
+
+def test_cpp_transceiver_rejects_helix_local_tp_state_at_creation() -> None:
+    """The C++ transceiver reads recurrent state as replicated under attention DP with TP > 1."""
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
+    manager = Mock(spec=CppMambaHybridCacheManager)
     with pytest.raises(ValueError, match="helix_adp_local_tp=True"):
         transceiver_module.create_kv_cache_transceiver(
-            mapping, Mock(), manager, Mock(), config, mamba_cache_manager=manager
+            _helix_local_tp_mapping(),
+            Mock(),
+            manager,
+            Mock(),
+            config,
+            mamba_cache_manager=manager,
         )
+
+
+def test_python_transceiver_accepts_helix_local_tp_state_at_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recurrent-state placements name the shard of each CP rank, which the Python peer reads."""
+    manager = Mock(spec=MambaHybridCacheManagerV2)
+    _python_creation_passes_check(
+        monkeypatch, _helix_local_tp_mapping(), manager, mamba_cache_manager=manager
+    )
 
 
 @pytest.mark.parametrize(

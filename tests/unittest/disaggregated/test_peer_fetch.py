@@ -27,6 +27,7 @@ from tensorrt_llm._torch.disaggregation.native.extent import (
     Failed,
 )
 from tensorrt_llm._torch.disaggregation.native.fetch import PeerFetch
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     KVRecvTask,
     SessionStatus,
@@ -305,9 +306,20 @@ def _transceiver_over(worker):
     transceiver._transfer_worker = worker
     transceiver._recv_sessions = {}
     transceiver._recv_reqs = {}
-    transceiver._kv_size_rank_factor = 1
+    # A rank without a page table: its extents count no KV bytes.
+    transceiver._rank_info = RankInfo(
+        instance_name="gen",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+    )
     transceiver._page_table = None
-    transceiver._mapping = SimpleNamespace(cp_size=1)
     transceiver._validate_bridge_req = lambda req, synchronous=False: True
     # Named after the request, the way the real builder does it: the adapter refuses an extent
     # built for anyone else.
