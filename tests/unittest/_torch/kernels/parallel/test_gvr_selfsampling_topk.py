@@ -6236,20 +6236,41 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
         _check_varlen_rows_exact(logits, out_graph, row_lens, check_rows, deterministic=True)
 
 
-def test_selfsampling_topk_par_tie_large_k_bypass() -> None:
-    """When K exceeds par_tie staging capacity (e.g. K=18432 > 16384), bypass staging and emit
-    all strict winners plus tie-plateau elements via exact full-row selection."""
-    rows, n_valid, top_k = 2, 24576, 18432
-    logits = torch.full((rows, n_valid), -1.0, dtype=torch.float32, device=_DEV)
-    # 17000 strict winners (> 16384 staging cap, < K=18432), rest on tie plateau at 0.0.
-    logits[:, :17000] = torch.linspace(1.0, 2.0, 17000, dtype=torch.float32, device=_DEV)
-    logits[:, 17000:22000] = 0.0
+@pytest.mark.parametrize(
+    "rows,dtype,deterministic",
+    [
+        # FP32 uses unsplit, split and index-only staging, respectively.
+        (40, torch.float32, False),
+        (40, torch.float32, True),
+        (2, torch.float32, False),
+        (2, torch.float32, True),
+        (300, torch.float32, False),
+        (300, torch.float32, True),
+        (24, torch.bfloat16, False),
+        (24, torch.float16, False),
+    ],
+)
+def test_selfsampling_topk_par_tie_large_k_bypass(
+    rows: int, dtype: torch.dtype, deterministic: bool
+) -> None:
+    """Check whole-row selection when the tie flag is set and K exceeds staging capacity."""
+    n_valid, top_k = 65536, 18432
+    # Distribute 17000 strict winners so at most 68 of the 256 samples beat zero.
+    # The target rank is 72, so refinement hits the zero plateau for every jitter.
+    row = torch.zeros(n_valid, dtype=dtype, device=_DEV)
+    row[1::4] = torch.linspace(1.0, 2.0, 16384, dtype=torch.float32, device=_DEV)
+    row[63075::4] = torch.linspace(2.0, 2.5, 616, dtype=torch.float32, device=_DEV)
+    if dtype != torch.float32:
+        # Make the 16-bit candidate probe miss the plateau. Multiple writers in
+        # the split fallback can then produce duplicate or missing indices.
+        row[0] = -1.0
+        row[n_valid // 4] = -2.0
+
+    logits = row.expand(rows, -1).contiguous()
     kv_lens = torch.full((rows,), n_valid, dtype=torch.int32, device=_DEV)
-    for det in (False, True):
-        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
-        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=det)
-        torch.cuda.synchronize()
-        _check_varlen_rows_exact(logits, out, [n_valid] * rows, [0, 1], deterministic=det)
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
+    _check_varlen_rows_exact(logits, out, [n_valid] * rows, [0, rows - 1], deterministic)
 
 
 def test_selfsampling_topk_fused_page_table_remap() -> None:
@@ -6611,3 +6632,24 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
                 "layer_id": 0,
             },
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_selfsampling_topk_empty_remap(dtype: torch.dtype) -> None:
+    """Reject conflicting outputs before the empty-batch return and reset a reused descriptor."""
+    logits = torch.empty((0, 64), dtype=dtype, device=_DEV)
+    kv_lens = torch.empty(0, dtype=torch.int32, device=_DEV)
+    indices = torch.empty((0, 16), dtype=torch.int32, device=_DEV)
+    values = torch.empty_like(indices, dtype=torch.float32)
+    remap = {
+        "req_id": kv_lens,
+        "block_table": torch.empty((0, 1), dtype=torch.int32, device=_DEV),
+        "block_size": 64,
+        "stride_factor": 64,
+        "layer_id": 0,
+    }
+    ss_host.run_varlen(logits, kv_lens, indices, max_seq_len=64, remap=remap)
+    assert remap["done"] is True
+    with pytest.raises(RuntimeError, match="values cannot be combined with remap"):
+        ss_host.run_varlen(logits, kv_lens, indices, values=values, max_seq_len=64, remap=remap)
+    assert remap["done"] is False

@@ -4583,14 +4583,14 @@ def run_varlen(
     """
     if remap is not None:
         remap["done"] = False
+        if values is not None:
+            raise RuntimeError("values cannot be combined with remap")
     if adaptive_split and workspace is None:
         raise RuntimeError("adaptive_split requires a caller-provided private workspace")
     if logits.dtype is not torch.float32:
         if logits.dtype in _DTYPES_16BIT:
             if deterministic or sorting is not None:
                 raise RuntimeError("deterministic mode requires float32 logits")
-            if remap is not None and values is not None:
-                raise RuntimeError("values cannot be combined with remap")
             remap_parsed = (
                 _parse_remap(remap, logits.shape[0], logits.device)
                 if remap is not None and logits.shape[0] > 0
@@ -4723,8 +4723,6 @@ def run_varlen(
         n_env = 1 << max(n_env - 1, 1).bit_length()
     n_env = min(max(n_env, 1), npad)
     det = _check_det_args(deterministic, sorting)
-    if remap is not None and values is not None:
-        raise RuntimeError("values cannot be combined with remap")
     remap_parsed = _parse_remap(remap, num_rows, logits.device) if remap is not None else None
     fuse_remap = remap_parsed is not None
     remap_bs_shift = remap_parsed[7] if remap_parsed is not None else 0

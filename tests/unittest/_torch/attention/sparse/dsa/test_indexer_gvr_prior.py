@@ -75,7 +75,9 @@ def test_indexer_forward_uses_prior_only_for_temporal_gvr(
         layer_offsets={7: 1},
         get_indexer_k_cache_buffers=Mock(return_value=torch.empty(0)),
     )
+    workspace = torch.zeros(4, dtype=torch.int32) if self_sampling and next_n == 4 else None
     metadata = SimpleNamespace(
+        gvr_workspace=workspace,
         kv_cache_manager=cache_manager,
         num_contexts=num_contexts,
         num_generations=num_generations,
@@ -98,7 +100,7 @@ def test_indexer_forward_uses_prior_only_for_temporal_gvr(
         indexer_k_cache_block_offsets=torch.empty((num_contexts + num_generations, 1)),
         scheduler_metadata_buffer=None,
         scheduler_metadata_buffer_full_next_n=None,
-        get_indexer_max_seq_len=lambda: 16,
+        get_indexer_max_seq_len=lambda: 524288 if workspace is not None else 16,
         kv_lens_cuda_runtime=torch.full((num_contexts + num_generations,), 16),
         gen_indexer_kv_lens_cuda_runtime=torch.full((num_generations,), 16),
         kv_lens_row_reorder=None,
@@ -134,19 +136,24 @@ def test_indexer_forward_uses_prior_only_for_temporal_gvr(
         output: torch.Tensor,
         n: int,
         max_seq_len: int,
-        extra: dict[str, torch.Tensor | None] | None,
+        extra: dict[str, torch.Tensor | bool | None] | None,
         radix_aux_indices: torch.Tensor | None,
         radix_aux_logits: torch.Tensor | None,
     ) -> torch.Tensor:
-        # Without a prior the indexer hands TopK no GVR kwargs at all, so the
-        # dict itself is absent rather than carrying a ``None`` entry.
-        prior = extra["gvr_prior_indices"] if extra is not None else None
         if top_k.needs_gvr_prior:
+            assert extra is not None
+            prior = extra["gvr_prior_indices"]
+            assert isinstance(prior, torch.Tensor)
             assert prior.shape == (num_generations, topk)
             assert prior.data_ptr() == metadata.gvr_prior_indices[1].data_ptr()
             assert torch.all(prior == -99)
+        elif workspace is not None:
+            assert extra is not None
+            assert extra["gvr_workspace"] is workspace
+            assert extra["gvr_adaptive_split"] is True
+            assert "gvr_prior_indices" not in extra
         else:
-            assert prior is None
+            assert extra is None
         assert row_kv_lens is None
         assert n == next_n
         output.copy_(selections(num_gen_tokens))
@@ -166,6 +173,7 @@ def test_indexer_forward_uses_prior_only_for_temporal_gvr(
         index_topk=topk,
         layer_idx=7,
         _enable_heuristic_topk=True,
+        _use_self_sampling_topk=self_sampling,
         # The GVR emission closed loop has its own coverage; this test only
         # pins prior ownership, so keep emission off.
         use_gvr_emission=False,
@@ -597,8 +605,7 @@ def test_indexer_forward_from_projected_csa2_and_dsa_fused_remap() -> None:
             use_cute_dsl_paged_mqa_logits=True, enable_kv_cache_offload=False
         ),
         use_cute_dsl_paged_mqa_logits=True,
-        gvr_workspace=None,
-        ensure_gvr_workspace=Mock(),
+        gvr_workspace=torch.zeros(4, dtype=torch.int32),
     )
     backend = SimpleNamespace(
         indexer=_RealWrapperIndexer(),
@@ -619,7 +626,7 @@ def test_indexer_forward_from_projected_csa2_and_dsa_fused_remap() -> None:
     assert seen_desc[0]["done"] is True
     backend._remap_topk_to_global.assert_not_called()
 
-    # >256K warmup allocates per-executor workspace and passes explicit adaptive_split=True.
+    # >256K warmup passes explicit adaptive_split=True.
     ss_host = "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host"
     with (
         patch(
@@ -630,11 +637,9 @@ def test_indexer_forward_from_projected_csa2_and_dsa_fused_remap() -> None:
             "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.get_sm_version",
             return_value=100,
         ),
-        patch("torch.cuda.current_device", return_value=0),
         patch(f"{ss_host}.warmup_prefill"),
         patch(f"{ss_host}.warmup_varlen") as warmup_varlen,
     ):
         DSAtrtllmAttentionMetadata.warmup_selfsampling_topk(metadata, next_n=8, batch_sizes=[12])
-    metadata.ensure_gvr_workspace.assert_called_once()
     assert len(warmup_varlen.call_args_list) == 2
     assert all(c.kwargs.get("adaptive_split") is True for c in warmup_varlen.call_args_list)

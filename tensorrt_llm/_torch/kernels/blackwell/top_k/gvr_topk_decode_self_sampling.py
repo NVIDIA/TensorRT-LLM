@@ -9528,6 +9528,12 @@ class GvrMainKernel:
                                 else (min(pt_ti_cap, GCAP__main) if self.split else pt_ti_cap)
                             )
                         )
+                        if cutlass.const_expr(self.split):
+                            # A flagged row above capacity skips the slab and its last-arriver
+                            # election. Only part zero can write the whole-row result.
+                            if k > cutlass.Int32(pt_cap) and s_res[6] != cutlass.Int32(0):
+                                if part != cutlass.Int32(0):
+                                    alive = cutlass.Int32(0)
                         if s_res[6] != cutlass.Int32(0) and k <= cutlass.Int32(pt_cap):
                             pt_multi = cutlass.Int32(0)
                             if cutlass.const_expr(self.split):

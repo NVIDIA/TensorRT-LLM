@@ -325,6 +325,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             and not self.use_self_sampling_topk
         )
 
+        if self.use_self_sampling_topk and not capture_graph and self.gvr_workspace is None:
+            from tensorrt_llm._torch.kernels.blackwell.top_k import (
+                gvr_topk_decode_self_sampling_host as ss_host,
+            )
+
+            # Graph metadata inherits this tensor by shallow copy. Other executors
+            # need separate split counters, even on the same device.
+            if self.get_indexer_max_seq_len() > ss_host._ADAPTIVE_SPLIT_MIN_N:
+                self.gvr_workspace = torch.zeros(
+                    ss_host.WS_BYTES // 4, dtype=torch.int32, device="cuda"
+                )
+
         self.create_buffers_for_mla_rope_append(capture_graph=capture_graph)
         self.create_buffers_for_indexer(capture_graph=capture_graph)
         self._create_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
@@ -585,17 +597,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             num_sms=self.num_sms,
         )
 
-    def ensure_gvr_workspace(self, device: torch.device) -> torch.Tensor:
-        """Allocate and keep one zeroed GVR workspace per executor."""
-        if self.gvr_workspace is not None and self.gvr_workspace.device == device:
-            return self.gvr_workspace
-        from tensorrt_llm._torch.kernels.blackwell.top_k import (
-            gvr_topk_decode_self_sampling_host as _ss_host,
-        )
-
-        self.gvr_workspace = torch.zeros(_ss_host.WS_BYTES, dtype=torch.uint8, device=device)
-        return self.gvr_workspace
-
     def warmup_selfsampling_topk(
         self, next_n: int, batch_sizes: Optional[List[int]] = None
     ) -> None:
@@ -670,13 +671,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # The helper takes max_seq_len in KV-token space;
         # get_indexer_max_seq_len is compressed, so multiply it back as at
         # the dispatch seam.
-        use_adaptive = msl_c > _ss_host._ADAPTIVE_SPLIT_MIN_N
-        adaptive_kw = {"adaptive_split": True} if use_adaptive else {}
+        adaptive_kw = {"adaptive_split": True} if self.gvr_workspace is not None else {}
         try:
-            if use_adaptive:
-                ensure_ws = getattr(self, "ensure_gvr_workspace", None)
-                if callable(ensure_ws):
-                    ensure_ws(torch.device("cuda", torch.cuda.current_device()))
             _ss_host.warmup_varlen(
                 int(top_k),
                 msl_c * cr,

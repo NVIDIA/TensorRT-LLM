@@ -965,6 +965,7 @@ def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_samp
     metadata.sparse_metadata_params = sparse_metadata_params
     metadata.kv_cache_manager = SimpleNamespace(
         tokens_per_block=256,
+        max_seq_len=1048576,
         compressed_block_sizes={},
         get_cache_indices=Mock(),
     )
@@ -993,9 +994,11 @@ def test_metadata_cache_geometry_comes_from_sparse_metadata_params(use_self_samp
     assert metadata.compress_ratios == [1, 4, 128]
     assert metadata._indexer_compress_ratio == 4
     assert metadata._tokens_per_block == 64
+    assert metadata.get_indexer_max_seq_len() == 262144
     # The metadata mirror of the two-level dispatch drives prior allocation.
     assert metadata.use_self_sampling_topk == use_self_sampling
     assert metadata.needs_gvr_prior == (not use_self_sampling)
+    assert metadata.gvr_workspace is None
 
 
 @pytest.mark.cpu_only
@@ -1245,6 +1248,7 @@ def test_metadata_warmup_selfsampling_prefill_leg(
         _indexer_compress_ratio=4,
         kv_cache_manager=SimpleNamespace(),
         get_indexer_max_seq_len=Mock(return_value=msl_c),
+        gvr_workspace=None,
         sparse_metadata_params=SimpleNamespace(use_cute_dsl_paged_mqa_logits=True),
         use_cute_dsl_paged_mqa_logits=True,
         num_sms=148,

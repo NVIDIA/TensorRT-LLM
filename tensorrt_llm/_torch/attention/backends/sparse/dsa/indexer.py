@@ -2561,23 +2561,14 @@ class Indexer(nn.Module):
                     and not (self.mtp_index_share and metadata.in_mtp_draft_loop)
                 ):
                     ext["gvr_remap"] = gvr_remap
+                gvr_workspace = getattr(metadata, "gvr_workspace", None)
                 if (
-                    getattr(self, "_use_self_sampling_topk", False)
-                    and indexer_max_seq_len > 262144
+                    gvr_workspace is not None
+                    and self._use_self_sampling_topk
                     and not metadata.is_ragged_verify
                 ):
-                    gvr_ws = getattr(metadata, "gvr_workspace", None)
-                    if (
-                        gvr_ws is None
-                        and logits_decode.is_cuda
-                        and not torch.cuda.is_current_stream_capturing()
-                    ):
-                        ensure_ws = getattr(metadata, "ensure_gvr_workspace", None)
-                        if callable(ensure_ws):
-                            gvr_ws = ensure_ws(logits_decode.device)
-                    if gvr_ws is not None:
-                        ext["gvr_workspace"] = gvr_ws
-                        ext["gvr_adaptive_split"] = True
+                    ext["gvr_workspace"] = gvr_workspace
+                    ext["gvr_adaptive_split"] = True
                 if ext:
                     gvr_ext_kwargs = ext
             assert metadata.radix_aux_indices is not None
