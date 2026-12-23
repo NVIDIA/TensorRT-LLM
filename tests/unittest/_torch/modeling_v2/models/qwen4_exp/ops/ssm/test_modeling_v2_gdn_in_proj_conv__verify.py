@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU reference test for `gdn_in_proj_conv__verify`, the Gated-DeltaNet verify entry owned by
-`qwen3_8_flash_next_fp8__sm_10x__default`."""
+"""GPU reference test for `gdn_in_proj_conv__verify` across Qwen3.8 and Qwen4 geometries."""
 
 from __future__ import annotations
 
@@ -16,12 +15,12 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm__de
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_token_major__verify import (  # noqa: E501
     causal_conv1d_token_major,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.gdn_in_proj_conv__verify import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_in_proj_conv__verify import (
     fused_tactic,
     gdn_in_proj_conv,
 )
 
-__extra_import_path__ = ["../../.."]
+__extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "the Gated-DeltaNet verify entry requires a CUDA device"
@@ -29,16 +28,17 @@ assert torch.cuda.is_available(), "the Gated-DeltaNet verify entry requires a CU
 DEV = torch.device("cuda")
 
 
-def _ipc_operands(n: int, p: int, seed: int):
-    """A tep4 verify step's rows, input projection, conv taps, strided conv pool and snapshots."""
+def _ipc_operands(n: int, p: int, seed: int, geom: tuple[int, int, int] = (2560, 4128, 2560)):
+    """A verify step's rows, input projection, conv taps, strided conv pool and snapshots."""
+    conv_dim, n_out, k_in = geom
     g = torch.Generator(device=DEV).manual_seed(seed)
     rows = n * p
-    x = (0.5 * torch.randn(rows, 2560, device=DEV, generator=g)).to(torch.bfloat16)
-    w = (0.03 * torch.randn(4128, 2560, device=DEV, generator=g)).to(torch.bfloat16)
-    cw = (0.4 * torch.randn(2560, 4, device=DEV, generator=g)).to(torch.bfloat16)
-    page = torch.randn(9, 3, 2560, 3, device=DEV, generator=g).to(torch.bfloat16)
+    x = (0.5 * torch.randn(rows, k_in, device=DEV, generator=g)).to(torch.bfloat16)
+    w = (0.03 * torch.randn(n_out, k_in, device=DEV, generator=g)).to(torch.bfloat16)
+    cw = (0.4 * torch.randn(conv_dim, 4, device=DEV, generator=g)).to(torch.bfloat16)
+    page = torch.randn(9, 3, conv_dim, 3, device=DEV, generator=g).to(torch.bfloat16)
     slots = torch.tensor([7 - 2 * i for i in range(n)], dtype=torch.int32, device=DEV)
-    win = torch.randn(8, p, 2560, 3, device=DEV, generator=g).to(torch.bfloat16)
+    win = torch.randn(8, p, conv_dim, 3, device=DEV, generator=g).to(torch.bfloat16)
     wrows = torch.tensor([i + 1 for i in range(n)], dtype=torch.int32, device=DEV)
     return x, w, cw, page, slots, win, wrows
 
@@ -52,14 +52,16 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     """Every certified cell of `gdn_in_proj_conv` matches the two-launch chain and fp32 reference."""
     certifying(gdn_in_proj_conv)
     n, p = cell.spec["requests"], cell.spec["p"]
-    x, w, cw, page, slots, win, wrows = _ipc_operands(n, p, zlib.crc32(cell.why.encode()))
-    tac = fused_tactic(n * p)
+    geom = cell.spec.get("geom", (2560, 4128, 2560))
+    conv_dim, n_out, k_in = geom
+    x, w, cw, page, slots, win, wrows = _ipc_operands(n, p, zlib.crc32(cell.why.encode()), geom)
+    tac = fused_tactic(n * p, n_out, k_in)
     assert tac is not None
 
     def two_launch(x_in, page_in, win_in):
         proj_out = low_m_bf16_mm(x_in, w.t(), True)
         conv_out = causal_conv1d_token_major(
-            proj_out[:, :2560], n, page_in[:, 1], cw, slots, win_in, wrows, -1, True, True
+            proj_out[:, :conv_dim], n, page_in[:, 1], cw, slots, win_in, wrows, -1, True, True
         )
         return proj_out, conv_out
 

@@ -804,3 +804,55 @@ CASES = [(entry, check, cell) for entry, cells, check in _CELL_CHECKS for cell i
 def test_certified_cells(entry, check, cell, certifying):  # noqa: F811 — fixture by name
     certifying(entry)
     check(cell)
+
+
+@pytest.mark.parametrize(
+    "geometry, experts, rows",
+    [((2048, 512, 8), 256, 3072), ((2560, 640, 10), 512, 3072)],
+)
+def test_prefill_grouped_hc_inject_rstd_bitwise(geometry, experts, rows):
+    """`moe_prefill_grouped_hc_inject_rstd` is bitwise identical to `moe_prefill_grouped` +
+    `qwen4_exp_hc_inject_rstd` for both out-of-place and in-place calls."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_rstd import (
+        qwen4_exp_hc_inject_rstd,
+    )
+
+    hidden, inter, topk = geometry
+    hc_count, eps = 4, 1e-6
+    g = torch.Generator(device=DEV).manual_seed(_seed(f"k5-{hidden}-{rows}"))
+    args = _args(rows, hidden, inter, experts, topk, 0, experts, seed=_seed(f"k5a-{hidden}-{rows}"))
+    args["topk_ids"][::19] = -1
+    hc = torch.randn(rows, hc_count * hidden, device=DEV, generator=g).to(torch.bfloat16)
+    inj = (torch.randn(rows, hc_count, device=DEV, generator=g) * 0.02).to(torch.bfloat16)
+    sh = torch.randn(rows, hidden, device=DEV, generator=g).to(torch.bfloat16)
+    gate = torch.randn(rows, 2 * inter + 8, device=DEV, generator=g).to(torch.bfloat16)[
+        :, 2 * inter : 2 * inter + 1
+    ]
+
+    hc_ref, rstd_ref = qwen4_exp_hc_inject_rstd(
+        hc, _grouped_call(args), inj, eps, hc_count, sh, gate
+    )
+    keys = (
+        "hidden_states",
+        "hidden_states_scale",
+        "topk_ids",
+        "topk_weights",
+        "gemm1_weights",
+        "gemm1_weights_scale",
+        "gemm2_weights",
+        "gemm2_weights_scale",
+        "local_expert_offset",
+    )
+    base_args = tuple(args[k] for k in keys)
+    for inplace in (False, True):
+        hc_buf = hc.clone()
+        hc_out, rstd_out = _grouped.moe_prefill_grouped_hc_inject_rstd(
+            *base_args, hc_buf, inj, eps, hc_count, sh, gate, inplace=inplace
+        )
+        if inplace:
+            assert hc_out.data_ptr() == hc_buf.data_ptr()
+        else:
+            assert hc_out.data_ptr() != hc_buf.data_ptr()
+            assert torch.equal(hc_buf, hc)
+        assert torch.equal(hc_out.view(torch.int16), hc_ref.view(torch.int16))
+        assert torch.equal(rstd_out.view(torch.int32), rstd_ref.view(torch.int32))
