@@ -47,6 +47,7 @@ from tensorrt_llm._torch.pyexecutor.sampler import SampleStateTensors
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RemoteTailPhase
+from tensorrt_llm._torch.pyexecutor.steady_graph import SteadyStage
 from tensorrt_llm._torch.speculative import (
     SpecMetadata,
     prepare_attn_metadata_for_draft_replay,
@@ -904,7 +905,7 @@ class DecoderCudaGraphs:
         position_id_offsets: torch.Tensor | None,
         is_dummy: bool = False,
         static_inputs_staged: int = 0,
-        pre_replay_staged: bool = False,
+        pre_replay_staged: bool | SteadyStage = False,
     ) -> Any:
         """Run the model by replaying the graph for ``key``, capturing it first if needed.
 
@@ -947,9 +948,13 @@ class DecoderCudaGraphs:
         position_id_offsets: torch.Tensor | None,
         is_dummy: bool = False,
         static_inputs_staged: int = 0,
-        pre_replay_staged: bool = False,
+        pre_replay_staged: bool | SteadyStage = False,
     ) -> Any:
         breakable_runner = self.breakable_cuda_graph_runner
+        needs_capture = key is not None and self.cuda_graph_runner.needs_capture(key)
+        if (key is None or needs_capture) and isinstance(pre_replay_staged, SteadyStage):
+            # The previously selected capture is no longer available.
+            pre_replay_staged.eager()
         if key is None:
             num_tokens = inputs["input_ids"].shape[0]
             can_run_breakable_graph = (
@@ -966,7 +971,6 @@ class DecoderCudaGraphs:
                 outputs = run_model(inputs)
         else:
             capture_outputs = None
-            needs_capture = self.cuda_graph_runner.needs_capture(key)
             if needs_capture:
 
                 def capture_model(model_inputs: dict[str, Any]) -> Any:

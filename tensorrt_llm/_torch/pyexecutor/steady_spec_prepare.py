@@ -46,7 +46,9 @@ from tensorrt_llm.logger import logger
 from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec, StepOutputRows
+from . import device_copy
 from .llm_request import get_draft_token_length
+from .steady_graph import SteadyStage
 
 if TYPE_CHECKING:
     from ..modules.engram.engram import DecodeRefreshPlan, EngramHashProvider
@@ -131,6 +133,10 @@ _DECODE_STAGE_PTR_ARGS = [
     "moduli",
     "hashes",
 ]
+
+
+class _SteadyCopySite(device_copy.CopySiteEnum):
+    ENGRAM_ROWS = ("steady.engram_rows", device_copy.Direction.D2D)
 
 
 def steady_glue_enabled(enable_attention_dp: bool) -> bool:
@@ -519,6 +525,7 @@ def stage_steady_inputs(
     num_rows: int | None = None,
     hook_positions: torch.Tensor | None = None,
     engram: "DecodeRefreshPlan | None" = None,
+    graph_rows: torch.Tensor | None = None,
     from_host: bool = False,
     num_new: int | None = None,
     prompt_lens_cuda: torch.Tensor | None = None,
@@ -555,6 +562,7 @@ def stage_steady_inputs(
             load before its stores. The arguments below need it.
         num_rows: ``b`` plus the CUDA graph padding rows after them (default ``b``), which take
             input token 0, their slab positions and KV lengths, and zero acceptance offsets.
+        graph_rows: Stable per-slab copy of the Engram row map for graph replay.
         hook_positions, engram: The hooks' position buffer and a ``DecodeRefreshPlan``. With both
             (and the static inputs, ``num_rows == b``) the launch also writes the hooks' positions,
             static positions plus ``prev_pos_offsets``, and runs the plan on the static ids.
@@ -656,7 +664,7 @@ def stage_steady_inputs(
         history = engram.history
         glue_args = (
             hook_positions,
-            engram.rows,
+            engram.rows if graph_rows is None else graph_rows,
             engram.lookup,
             history,
             history.shape[1],
@@ -864,6 +872,9 @@ class SteadyMtpPrepare:
         # With pinned memory the kernel reads the host slab through its device mapping (no H2D copy); otherwise
         # the slab goes through a device copy.
         self.zero_copy = prefer_pinned()
+        # Only retain raw graphs if this engine can run the fused Engram refresh.
+        if self.glue_runner is not None and self.zero_copy:
+            self.glue_runner.keep_steady_graphs = torch.cuda.get_device_capability() == (10, 3)
         if numa_local_pinned_buffers:
             from .numa_pinned import numa_pinned_zeros
 
@@ -882,6 +893,8 @@ class SteadyMtpPrepare:
             else torch.zeros(self.slab_capacity, dtype=torch.int32, device="cuda")
         )
         self.ring_pos = 0
+        self._graph_rows: list[torch.Tensor | None] = [None] * _RING
+        self._row_sources: list[torch.Tensor | None] = [None] * _RING
         # With stage_rng the step's Philox state rides in a second pinned ring (int64, fenced by the same
         # events). Zero-copy only: the device-copy fallback has no mirror for this ring.
         if stage_rng and self.zero_copy and max_tokens_per_step >= 2:
@@ -1390,7 +1403,7 @@ class SteadyMtpPrepare:
         from_host: bool = False,
         copy_host_positions: bool = False,
         dynamic: DynamicBatch | None = None,
-    ) -> tuple[list[int], list[int], int, np.ndarray | None, bool]:
+    ) -> tuple[list[int], list[int], int, np.ndarray | None, bool | SteadyStage]:
         """Write this step's device inputs (one slab write, one kernel launch).
 
         Args:
@@ -1411,7 +1424,7 @@ class SteadyMtpPrepare:
             The per-row cached-token counts (``KVCacheParams.num_cached_tokens_per_seq``) and KV
             lengths (without the extra spec tokens), the number of tokens staged in the CUDA graph's
             static inputs (0: none), the host positions when requested, and whether the launch did
-            the hooks' work.
+            the hooks' work. A SteadyStage queues that work with the decode graph.
         """
         rec = self.record
         b = len(rec.slots)
@@ -1495,7 +1508,12 @@ class SteadyMtpPrepare:
         if stores_ready is not None and rows is None and not from_host:
             # The kernel reads the stores, which the sampler's side stream updates.
             current_cuda_stream().wait_event(stores_ready)
-        stage_steady_inputs(
+        event = self.slab_events[k]
+        if event is None:
+            event = self.slab_events[k] = torch.cuda.Event()
+        stage = None
+        launch = partial(
+            stage_steady_inputs,
             slab,
             b,
             t,
@@ -1524,25 +1542,79 @@ class SteadyMtpPrepare:
             num_seeds=num_seeds,
             rows=rows,
         )
+        if (
+            rows is not None
+            and plan is not None
+            and self.zero_copy
+            and self.glue_runner is not None
+            and rec.attn_steady
+            and id(attn_metadata) in self.glue_runner.steady_graphs.captures
+            and getattr(attn_metadata, "_csa2_defer_decode_outputs", False)
+        ):
+            # Fence the side stream before returning deferred work. Even if metadata
+            # preparation fails and skips replay, recovery can reuse the sampler outputs.
+            if stores_ready is not None:
+                current_cuda_stream().wait_event(stores_ready)
+            # Engram publishes a new immutable row map on admission. Keep the captured
+            # address stable across batches. _next_slab waited for the previous reader
+            # of this slot, and the copy precedes replay on the same stream.
+            graph_rows = self._graph_rows[k]
+            if graph_rows is None:
+                assert self.block is not None
+                graph_rows = self._graph_rows[k] = plan.rows.new_empty(self.block)
+            if self._row_sources[k] is not plan.rows:
+                device_copy.copy(_SteadyCopySite.ENGRAM_ROWS, graph_rows[:n], plan.rows)
+                self._row_sources[k] = plan.rows
+            launch.keywords["graph_rows"] = graph_rows
+            # Only the captured preprocessing may consume the staged KV lengths.
+            # All outputs have fixed layouts. The previous sampler rows can be strided views.
+            signature = (
+                b,
+                t,
+                num_rows,
+                self.block,
+                slab.data_ptr(),
+                rows.next_new_tokens.data_ptr(),
+                rows.next_new_tokens.stride(),
+                rows.next_draft_tokens.data_ptr(),
+                rows.next_draft_tokens.stride(),
+                rows.new_tokens_lens.data_ptr(),
+                plan.lookup.data_ptr(),
+                plan.lookup.shape[0],
+                plan.history.data_ptr(),
+                plan.history.shape[1],
+                plan.hashes.data_ptr(),
+                plan.hashes.shape[1],
+                plan.moduli.data_ptr(),
+                plan.multipliers.data_ptr(),
+                plan.multipliers.shape[0],
+                plan.pad_id,
+                plan.dead,
+                plan.n_head,
+                plan.max_ngram,
+                tuple(
+                    v.data_ptr() for v in launch.keywords.values() if isinstance(v, torch.Tensor)
+                ),
+                tuple(x.data_ptr() for x in rng_buffers) if rng_kwargs else (),
+                self.rng_span,
+            )
+            stage = SteadyStage(signature, launch, event)
+        else:
+            launch()
+            event.record(current_cuda_stream())
+            if stores_ready is not None and (rows is not None or from_host):
+                # Decode overwrites the sampler side stream's source rows.
+                current_cuda_stream().wait_event(stores_ready)
         if plan is not None:
             self.glue_provider.adopt_decode_refresh(plan)
             rec.glue_plan = plan
-        # The host slots (and the Philox slot) may be rewritten once their reader (the copy, or the kernel
-        # itself) has run.
-        event = self.slab_events[k]
-        if event is None:
-            event = self.slab_events[k] = torch.cuda.Event()
-        event.record(current_cuda_stream())
-        if stores_ready is not None and (rows is not None or from_host):
-            # The replay overwrites the outputs the side stream's store update reads.
-            current_cuda_stream().wait_event(stores_ready)
         num_cached = num_cached_real.tolist()
         kv_lens = kv_lens_real.tolist()
         if rec.num_padding:
             num_cached += rec.padding_num_cached
             kv_lens += rec.padding_kv_lens.tolist()
         staged = n if rec.static_ids is not None else 0
-        return num_cached, kv_lens, staged, host_positions, plan is not None
+        return num_cached, kv_lens, staged, host_positions, stage or plan is not None
 
     @staticmethod
     def _previous_rows(
