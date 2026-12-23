@@ -2767,6 +2767,103 @@
           }
         },
         {
+          "if": {
+            "properties": {
+              "kv_cache_config": {
+                "properties": {
+                  "defer_context_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_context_only_release"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kv_cache_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "disable_overlap_scheduler": {
+                "not": {
+                  "const": true
+                }
+              },
+              "pipeline_parallel_size": {
+                "maximum": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kv_cache_config": {
+                "properties": {
+                  "deferred_release_thread": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "deferred_release_thread"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kv_cache_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "disable_overlap_scheduler": {
+                "not": {
+                  "const": true
+                }
+              },
+              "pipeline_parallel_size": {
+                "maximum": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kv_cache_config": {
+                "properties": {
+                  "context_prefetch_blocks": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "context_prefetch_blocks"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kv_cache_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "disable_overlap_scheduler": {
+                "not": {
+                  "const": true
+                }
+              },
+              "pipeline_parallel_size": {
+                "maximum": 1
+              }
+            }
+          }
+        },
+        {
           "$ref": "#/$defs/DynamicEplbPrefill"
         }
       ],
@@ -6230,6 +6327,59 @@
       "title": "GmsConfig",
       "type": "object"
     },
+    "HostHelperEnabled": {
+      "properties": {
+        "kv_cache_config": {
+          "anyOf": [
+            {
+              "properties": {
+                "defer_generation_only_release": {
+                  "const": true
+                }
+              },
+              "required": [
+                "defer_generation_only_release"
+              ]
+            },
+            {
+              "properties": {
+                "defer_context_only_release": {
+                  "const": true
+                }
+              },
+              "required": [
+                "defer_context_only_release"
+              ]
+            },
+            {
+              "properties": {
+                "deferred_release_thread": {
+                  "const": true
+                }
+              },
+              "required": [
+                "deferred_release_thread"
+              ]
+            },
+            {
+              "properties": {
+                "context_prefetch_blocks": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "context_prefetch_blocks"
+              ]
+            }
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "kv_cache_config"
+      ]
+    },
     "KVEventsConfig": {
       "additionalProperties": false,
       "description": "Configuration for streaming (push-based) KV cache event publishing.",
@@ -6347,6 +6497,128 @@
           "then": {
             "properties": {
               "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "defer_context_only_release": {
+                "const": true
+              }
+            },
+            "required": [
+              "defer_context_only_release"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "deferred_release_thread": {
+                "const": true
+              }
+            },
+            "required": [
+              "deferred_release_thread"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context_prefetch_blocks": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "context_prefetch_blocks"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "deferred_release_thread": {
+                "const": true
+              }
+            },
+            "required": [
+              "deferred_release_thread"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "properties": {
+                  "defer_generation_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_generation_only_release"
+                ]
+              },
+              {
+                "properties": {
+                  "defer_context_only_release": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "defer_context_only_release"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context_prefetch_blocks": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "context_prefetch_blocks"
+            ]
+          },
+          "then": {
+            "properties": {
+              "enable_block_reuse": {
                 "not": {
                   "const": false
                 }
@@ -6484,6 +6756,15 @@
           "description": "Minimum priority for offloading unreferenced blocks from the hot tier to cold tiers. Blocks with priority at or above this value can be offloaded. Defaults to 30 when unset.",
           "title": "Cold Tier Offload Min Priority"
         },
+        "context_prefetch_blocks": {
+          "default": 0,
+          "description": "Bring the reusable prefix of waiting first context chunks to the GPU tier on a background thread, inside the forward call of a context-only batch, while at most this many prefetched blocks wait for their request's KV cache. Prefetched pages stay droppable at the tail of the GPU eviction queue, so running requests can always reclaim them without blocking. 0 disables it. Requires KV cache manager v2 with block reuse, a lower tier and the overlap scheduler without pipeline parallelism. torch.compile and ranks scheduling in lock step disable prefetch and context_prefetch_hold.",
+          "maximum": 2147483647,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Context Prefetch Blocks",
+          "type": "integer"
+        },
         "copy_on_partial_reuse": {
           "default": true,
           "description": "Whether partially matched blocks that are in use can be reused after copying them.",
@@ -6503,11 +6784,25 @@
           "description": "The fraction of the KV Cache memory should be reserved for cross attention. If set to p, self attention will use 1-p of KV Cache memory and cross attention will use p of KV Cache memory. Defaults to None (unset); must be set when using an encoder-decoder model and must not be set otherwise.",
           "title": "Cross Kv Cache Fraction"
         },
+        "defer_context_only_release": {
+          "default": false,
+          "description": "Release the KV cache of a finished context-only request (disaggregated context server) late, as defer_generation_only_release does for generation-only requests. Its blocks were committed for reuse while it ran, so later requests can match them before the release. Requires KV cache manager v2 and the overlap scheduler without pipeline parallelism.",
+          "status": "prototype",
+          "title": "Defer Context Only Release",
+          "type": "boolean"
+        },
         "defer_generation_only_release": {
           "default": false,
           "description": "Release the KV cache of a finished generation-only request (disaggregated generation server) after the next forward is enqueued, so that the host-side release overlaps GPU work. The pages return one iteration later, or as soon as the scheduler runs out of pages, before it suspends or recompute-pauses a running request. Their KV cache events are published one iteration later too, or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler without pipeline parallelism.",
           "status": "prototype",
           "title": "Defer Generation Only Release",
+          "type": "boolean"
+        },
+        "deferred_release_thread": {
+          "default": false,
+          "description": "Run the deferred releases of defer_generation_only_release and defer_context_only_release on a background thread instead of the executor thread: a release starts only while the executor waits for the previous step's GPU work, or inside the forward call of a context-only batch, which captures no CUDA graph. The scheduler and the idle path still release on the executor thread when they need the pages. Requires one of the two options.",
+          "status": "prototype",
+          "title": "Deferred Release Thread",
           "type": "boolean"
         },
         "disagg_gen_prealloc_tokens": {
@@ -11159,6 +11454,20 @@
           "default": null,
           "description": "The context chunking policy to use"
         },
+        "context_demote_no_walk": {
+          "default": false,
+          "description": "Skip the demotion probe when a previous conversation prompt proves the remaining prefill short. V2 checks the remainder at preparation. Requires FCFS, chunked prefill, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0 and independently scheduled disaggregated context ranks without attention DP. Only dense full attention with zero reuse backoff is eligible. Sliding windows, recurrent snapshots, sparse offload, shared draft blocks and draft lookahead use live probes.",
+          "status": "prototype",
+          "title": "Context Demote No Walk",
+          "type": "boolean"
+        },
+        "context_prefetch_hold": {
+          "default": false,
+          "description": "On context servers, select waiting first context chunks that the next pass is expected to admit as GPU-tier prefetch candidates without reordering arrivals. Requires effective context_prefetch_blocks > 0, V2, FCFS, chunked prefill and TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0. torch.compile disables prefetch and candidate selection.",
+          "status": "prototype",
+          "title": "Context Prefetch Hold",
+          "type": "boolean"
+        },
         "context_scheduling_policy": {
           "$ref": "#/$defs/ContextSchedulingPolicy",
           "default": "fcfs",
@@ -11196,6 +11505,20 @@
           "default": true,
           "description": "Use KV prefix-reuse estimates for scheduler admission, duplicate-request deferral, and token-budget decisions. This is orthogonal to kv_cache_config.enable_block_reuse.",
           "title": "Enable Prefix Aware Scheduling",
+          "type": "boolean"
+        },
+        "gen_handoff_seat": {
+          "default": false,
+          "description": "On a disaggregated generation server (KV cache manager V2, no pipeline parallelism, no attention DP, max_batch_size >= 2): a forward runs at most max_batch_size - 1 requests, so the last seat only takes the next request's KV transfer, which then runs beside the decoding requests instead of holding one of their places. Decoding requests are scheduled ahead of received ones. Set it on generation servers only: a context server would lose a forward place. Changes batch composition only.",
+          "status": "prototype",
+          "title": "Gen Handoff Seat",
+          "type": "boolean"
+        },
+        "gen_init_pause_after_release": {
+          "default": false,
+          "description": "On a disaggregated generation server, skip new generation admissions for one pass after terminal cleanup detaches a primary KV cache. Requires V2 and independently scheduled ranks (no PP, CP, or TP without attention DP). Consecutive releases skip at most one pass in a row. The admission limit does not cap releases.",
+          "status": "prototype",
+          "title": "Gen Init Pause After Release",
           "type": "boolean"
         },
         "gen_preemption": {
@@ -12674,6 +12997,103 @@
       }
     },
     {
+      "if": {
+        "properties": {
+          "kv_cache_config": {
+            "properties": {
+              "defer_context_only_release": {
+                "const": true
+              }
+            },
+            "required": [
+              "defer_context_only_release"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "kv_cache_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "disable_overlap_scheduler": {
+            "not": {
+              "const": true
+            }
+          },
+          "pipeline_parallel_size": {
+            "maximum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kv_cache_config": {
+            "properties": {
+              "deferred_release_thread": {
+                "const": true
+              }
+            },
+            "required": [
+              "deferred_release_thread"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "kv_cache_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "disable_overlap_scheduler": {
+            "not": {
+              "const": true
+            }
+          },
+          "pipeline_parallel_size": {
+            "maximum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kv_cache_config": {
+            "properties": {
+              "context_prefetch_blocks": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "context_prefetch_blocks"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "kv_cache_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "disable_overlap_scheduler": {
+            "not": {
+              "const": true
+            }
+          },
+          "pipeline_parallel_size": {
+            "maximum": 1
+          }
+        }
+      }
+    },
+    {
       "$ref": "#/$defs/DynamicEplbPrefill"
     },
     {
@@ -12692,6 +13112,114 @@
           "schedule_style": {
             "not": {
               "const": "generation_first"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "$ref": "#/$defs/HostHelperEnabled"
+      },
+      "then": {
+        "properties": {
+          "context_servers": {
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "pipeline_parallel_size": {
+                      "minimum": 2,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "pipeline_parallel_size"
+                  ]
+                },
+                {
+                  "properties": {
+                    "disable_overlap_scheduler": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "disable_overlap_scheduler"
+                  ]
+                }
+              ],
+              "type": "object"
+            }
+          },
+          "generation_servers": {
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "pipeline_parallel_size": {
+                      "minimum": 2,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "pipeline_parallel_size"
+                  ]
+                },
+                {
+                  "properties": {
+                    "disable_overlap_scheduler": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "disable_overlap_scheduler"
+                  ]
+                }
+              ],
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "pipeline_parallel_size": {
+                "minimum": 2,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pipeline_parallel_size"
+            ]
+          },
+          {
+            "properties": {
+              "disable_overlap_scheduler": {
+                "const": true
+              }
+            },
+            "required": [
+              "disable_overlap_scheduler"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_servers": {
+            "not": {
+              "$ref": "#/$defs/HostHelperEnabled",
+              "type": "object"
+            }
+          },
+          "generation_servers": {
+            "not": {
+              "$ref": "#/$defs/HostHelperEnabled",
+              "type": "object"
             }
           }
         }
