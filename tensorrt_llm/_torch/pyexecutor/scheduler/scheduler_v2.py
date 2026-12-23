@@ -270,7 +270,8 @@ class _ContextDemotionPass:
     """Keep competing long first chunks from stranding a partly computed prompt."""
 
     def __init__(self) -> None:
-        self.holders: dict[int, int | None] = {}
+        self.holders: dict[int, LlmRequest] = {}
+        self.unverified_short: set[int] = set()
         self.busy: Counter[int | None] = Counter()
         self.starters: set[int] = set()
         self.priority: set[int] = set()
@@ -313,36 +314,23 @@ class _ContextDemotionPass:
             if rid in self.starters:
                 # Either aging policy can mature before the demotion limit.
                 self.priority.add(rid)
-            if rid in self.priority or rid in released:
+            if rid in self.priority or rid in released or rid in self.holders:
                 self.draining.add(self.domain(req))
         if not self.draining:
             return pending, starved
 
         holders, remaining = [], []
         for req in aged + fresh:
-            if req.py_request_id in self.holders and self.domain(req) in self.draining:
+            if req.py_request_id in self.holders:
                 holders.append(req)
             else:
                 remaining.append(req)
-        # Aging orders the waiters. Among their dependencies, finish the
-        # shortest remaining prefill first so it can give its pages back.
-        # An older, longer holder could otherwise consume those last pages.
+        # Domains have separate pages but share seats and tokens. Removing
+        # the shares affects every holder, including those outside the
+        # waiting domain. Finish the shortest dependencies first.
         if len(holders) > 1:
             holders.sort(key=lambda req: req.context_remaining_length)
         return holders + remaining, []
-
-    def needs_final_chunk(self, req: LlmRequest) -> bool:
-        """A short arrival may backfill but must not become another holder.
-
-        Long starters already passed the full prompt headroom check. Check
-        short prompts after sizing because reuse and alignment can change
-        whether the chunk completes the prompt.
-        """
-        rid = req.py_request_id
-        if rid in self.holders or rid in self.starters:
-            return False
-        domain = self.domain(req)
-        return domain in self.draining and self.busy[domain] > 0
 
     def waits(self, req: LlmRequest) -> bool:
         return req.py_request_id in self.starters and self.busy[self.domain(req)] > 0
@@ -355,9 +343,9 @@ class _ContextDemotionPass:
             # Even a short request can leave a continuation after a chunk cap.
             domain = self.domain(req)
             self.busy[domain] += 1
-            self.holders[rid] = domain
+            self.holders[rid] = req
         elif not chunked and rid in self.holders:
-            self.busy[self.holders.pop(rid)] -= 1
+            self.busy[self.domain(self.holders.pop(rid))] -= 1
 
 
 class KVCacheV2Scheduler(RequestScheduler):
@@ -827,7 +815,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         self._ctx_demote_skips: dict[int, int] = {}
         self._ctx_demote_owners: dict[int, object] = {}
-        self._ctx_demote_pass = _ContextDemotionPass()
         self._demote_epoch = object()
         # Requests let through; they keep their estimate for plan_context_pass
         # and the router's least_prefill load.
@@ -845,7 +832,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         # the demoted requests in arrival order.
         self._ctx_demote_exact = self._ctx_demote_uncached_tokens > 0 and exact_context_demotion
         # First-chunk requests ordered as short on the estimate alone this iteration.
-        self._ctx_unverified_short: set[int] = set()
         # Probe (context_demotion_probe): a request without a router estimate is
         # measured once while waiting. Only exact demotion refreshes the probe
         # after a prefix wait. A started prefill
@@ -1991,10 +1977,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted_ids: set[int] = set()
         demotion = None
         if self._ctx_demote_uncached_tokens and not self._adp_prefill_hold:
-            pending_ctx, demoted_ids = self._defer_long_context(
+            pending_ctx, demoted_ids, demotion = self._defer_long_context(
                 pending_ctx, defer_remote_tail_context, exclusive_remote_mode
             )
-            demotion = self._ctx_demote_pass
 
         def preempt_for_pages(req: LlmRequest) -> bool:
             """Free pages for `req` by giving up one started request.
@@ -2122,8 +2107,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._adp_cap_held_tokens = held_cap
         if demotion and demotion.holders:
             demotion.busy.update(
-                domain
-                for rid, domain in demotion.holders.items()
+                demotion.domain(holder)
+                for rid, holder in demotion.holders.items()
                 if prefix_waits.get(rid, rid) is not None
             )
         # Starved requests are scheduled after the others, but their first shares
@@ -2201,9 +2186,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     uncount(req)
                     continue
                 if demotion and (not starved_pass or self.kv_cache_manager.can_evict):
-                    if self._should_defer_prefill(
-                        demotion, req, requests_list, pending_ctx_index, demoted_ids
-                    ):
+                    if self._should_defer_prefill(demotion, req, demoted_ids):
                         uncount(req)
                         continue
                 if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
@@ -2275,7 +2258,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 else:
                     try:
                         action, tokens, chunking_flag = self._try_schedule_context(
-                            req, budget, preempt_for_pages, token_cap
+                            req, budget, preempt_for_pages, token_cap, demotion
                         )
                     except RemoteMemError as error:
                         # Raised by its cache's resume, before anything was taken for it.
@@ -2396,7 +2379,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # requests demoted in it, so it cannot leak.
                 # The holder can consume the entire budget before an expired
                 # starter is visited. Preserve that starter's place for next time.
-                demoted_ids.update(self._ctx_demote_pass.priority - self._ctx_demote_released)
+                assert demotion is not None
+                demoted_ids.update(demotion.priority - self._ctx_demote_released)
                 self._ctx_demote_skips = {
                     rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
                 }
@@ -2563,8 +2547,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self,
         demotion: _ContextDemotionPass,
         req: LlmRequest,
-        requests: RequestList,
-        positions: dict[int, int],
         demoted_ids: set[int],
     ) -> bool:
         """Protect existing holders until their domain can admit a new first chunk."""
@@ -2579,7 +2561,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             and demotion.domain(req) in demotion.draining
         ):
             return True
-        if not demotion.waits(req) or self._can_share_prefill(demotion, req, requests, positions):
+        if not demotion.waits(req) or self._can_share_prefill(demotion, req):
             return False
         rid = req.py_request_id
         if rid in demotion.priority:
@@ -2587,14 +2569,33 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted_ids.add(rid)
         return True
 
+    def _partial_prefill_waits(self, demotion: _ContextDemotionPass, req: LlmRequest) -> bool:
+        """A short estimate does not guarantee a one-chunk prefill.
+
+        Check after reuse, chunk caps and alignment. A new holder competes
+        for the same pages as a long starter, even before a waiter ages.
+        """
+        rid = req.py_request_id
+        if rid in demotion.holders or rid in demotion.starters:
+            # Continuations already own pages. Long starters passed admission.
+            return False
+        domain = demotion.domain(req)
+        if not demotion.busy[domain]:
+            return False
+        if domain in demotion.draining:
+            return True
+        return (
+            self._ctx_shortest_first
+            and self.kv_cache_manager.can_evict
+            and not self._can_share_prefill(demotion, req)
+        )
+
     def _can_share_prefill(
         self,
         demotion: _ContextDemotionPass,
         req: LlmRequest,
-        requests: RequestList,
-        positions: dict[int, int],
     ) -> bool:
-        """Try the first competing long CTX once per pass, in queue order."""
+        """Check headroom for at most one competing prefill per pass."""
         # A local capacity sample cannot decide admission for lockstep ranks.
         if (
             demotion.checked_headroom
@@ -2605,8 +2606,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             return False
         demotion.checked_headroom = True
-        growing = [requests[positions[rid]] for rid in demotion.holders]
-        growing.append(req)
+        growing = [*demotion.holders.values(), req]
         if not all(r.is_context_only_request for r in growing):
             return False
         if not self.kv_cache_manager.can_fit_context_prompts(growing):
@@ -2620,7 +2620,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _defer_long_context(
         self, pending_ctx: RequestList, defer_remote_tail_context=False, exclusive_remote_mode=None
-    ) -> tuple[RequestList, set[int]]:
+    ) -> tuple[RequestList, set[int], _ContextDemotionPass]:
         """Move long requests to the tail of this iteration's context order,
         and hold requests without an estimate behind started demoted prefills.
 
@@ -2631,8 +2631,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         protected: RequestList = []
         keep: RequestList = []
         deferred: RequestList = []
-        self._ctx_unverified_short = set()
-        demotion = self._ctx_demote_pass = _ContextDemotionPass()
+        demotion = _ContextDemotionPass()
         waiting_domains: set[int | None] = set()
         continuations: list[LlmRequest] = []
         first_waiter = 0
@@ -2653,7 +2652,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 and self._ctx_demote_max_iters
                 and self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
             ):
-                demotion.holders[rid] = demotion.domain(req)
+                demotion.holders[rid] = req
             if self._ctx_demote_before_start_only and started:
                 protected.append(req)
                 continue
@@ -2680,11 +2679,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     or (self._ctx_demote_probe and req.py_uncached_prefill_from_probe)
                 )
             ):
-                self._ctx_unverified_short.add(req.py_request_id)
+                demotion.unverified_short.add(req.py_request_id)
             # A stream of short, two-chunk requests can otherwise replace the
             # holder every pass. Finish its continuation before the expired
             # waiter so that the waiter can use the budget it leaves.
-            if rid in demotion.holders and demotion.holders[rid] in waiting_domains:
+            if rid in demotion.holders and demotion.domain(req) in waiting_domains:
                 continuations.append(req)
             else:
                 keep.append(req)
@@ -2692,7 +2691,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             keep[first_waiter:first_waiter] = continuations
         demoted = {req.py_request_id for req in deferred}
         if self._ctx_demote_before_start_only:
-            return protected + keep + deferred, demoted
+            return protected + keep + deferred, demoted, demotion
         # A request without an estimate is of unknown length. Ahead of a
         # demoted prefill that has started, it could start a prefill of any
         # size; once the started one aged out and took the budget back, it
@@ -2719,8 +2718,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             if held:
                 held_ids = {req.py_request_id for req in held}
                 keep = [req for req in keep if req.py_request_id not in held_ids]
-                return keep + deferred[: last + 1] + held + deferred[last + 1 :], demoted
-        return keep + deferred, demoted
+                return keep + deferred[: last + 1] + held + deferred[last + 1 :], demoted, demotion
+        return keep + deferred, demoted, demotion
 
     def _started_context(self, req: LlmRequest) -> bool:
         """Whether *req* has begun its prefill, so that parking it would hold its pages."""
@@ -3541,6 +3540,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         budget: BudgetTracker,
         preempt_for_pages: Callable[[LlmRequest], bool],
         token_cap: Optional[int] = None,
+        demotion: _ContextDemotionPass | None = None,
     ) -> tuple[ScheduleAction, int, bool]:
         """Try to schedule a context request (chunked or non-chunked).
 
@@ -3576,7 +3576,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if gated is not None:
                     return gated, 0, False
                 self._oop_gate_fail_kind = None
-            result = self._try_schedule_context_chunked(req, budget, preempt_for_pages, token_cap)
+            result = self._try_schedule_context_chunked(
+                req, budget, preempt_for_pages, token_cap, demotion
+            )
         else:
             result = self._try_schedule_context_full(req, budget, preempt_for_pages)
 
@@ -3816,6 +3818,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         budget: BudgetTracker,
         preempt_for_pages: Callable[[LlmRequest], bool],
         token_cap: Optional[int] = None,
+        demotion: _ContextDemotionPass | None = None,
     ) -> tuple[ScheduleAction, int, bool]:
         """FCFS interleaved chunking for a single context request.
 
@@ -3850,17 +3853,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._oop_gate_fail_chunk = 0
             return ScheduleAction.SKIP, 0, False
 
-        if req.py_request_id in self._ctx_unverified_short:
+        if demotion is not None and req.py_request_id in demotion.unverified_short:
             # Ordered as short on an estimate or cached probe. The reuse claimed
             # just now makes the remainder exact. Once per request per iteration.
             # A first chunk that is not scheduled releases its admission, so the
             # retry matches its prefix again. A starved request (token_cap set)
             # runs on the share it holds instead: deferring it would not move it,
             # and the next iteration would order it as short and defer it again.
-            self._ctx_unverified_short.discard(req.py_request_id)
+            demotion.unverified_short.discard(req.py_request_id)
             if self._is_long_context(req):
                 rid = req.py_request_id
-                demotion = self._ctx_demote_pass
                 if self._ctx_demote_max_iters:
                     demotion.starters.add(rid)
                     if self._demote_expired(rid) or token_cap is not None:
@@ -3995,9 +3997,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         if chunk_size <= 0:
             return ScheduleAction.SKIP, 0, False
         if (
-            self._ctx_demote_pass.draining
+            demotion is not None
+            and demotion.holders
             and (chunk_size < context_remaining or self._ctx_decoder_hold_window)
-            and self._ctx_demote_pass.needs_final_chunk(req)
+            and self._partial_prefill_waits(demotion, req)
         ):
             return ScheduleAction.SKIP, 0, False
         # Defer before the decoder hold: a held chunk is marked as held once and

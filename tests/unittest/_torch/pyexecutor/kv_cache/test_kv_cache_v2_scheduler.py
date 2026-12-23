@@ -7620,6 +7620,7 @@ class TestLongContextDemotionExact:
 
         mgr.resize_context.side_effect = resize
         mgr.free_resources.side_effect = free
+        return held
 
     @staticmethod
     def _advance(sched, active):
@@ -7709,10 +7710,15 @@ class TestLongContextDemotionExact:
         assert out.context_requests and out.context_requests[0] is holder
         assert holder.context_chunk_size >= 512 and not out.failed_requests
 
-    def test_aged_starter_does_not_reverse_shortest_first_among_holders(self):
-        # With nine pages left, giving the older holder eight strands both.
-        # The shorter holder can finish on four and release twelve.
+    @pytest.mark.parametrize("room_then_pressure", [False, True])
+    def test_short_partial_prefill_must_fit_and_finish_before_a_longer_holder(
+        self, room_then_pressure
+    ):
+        # Two partial prefills can coexist only with sufficient headroom.
+        # If pressure later leaves just nine pages, giving the older holder
+        # eight strands both. The shorter can finish on four and release twelve.
         mgr = make_kv_cache_manager(can_evict=True, has_cache_tier_below_gpu=True)
+        mgr.max_beam_width = 1
         mgr.probe_context_reuse.return_value = 0
         mgr.can_fit_context_prompts.return_value = False
 
@@ -7737,12 +7743,19 @@ class TestLongContextDemotionExact:
         short = self._req(2, 768, None)
         for req in [*active, short]:
             req.is_context_only_request = True
-        self._limit_pool(mgr, capacity=25 * 64)
+        held = self._limit_pool(mgr, capacity=(64 if room_then_pressure else 25) * 64)
         assert self._advance(sched, active) == [0]
         active.append(short)
-        assert self._advance(sched, active) == [2]
-        assert 2 in self._advance(sched, active)
-        assert short.context_chunk_size == 256 and short not in active
+        if room_then_pressure:
+            mgr.can_fit_context_prompts.return_value = True
+            assert self._advance(sched, active) == [2]
+            held[-1] = 39 * 64  # unrelated pages become unavailable
+            mgr.can_fit_context_prompts.return_value = False
+            assert 2 in self._advance(sched, active)
+            assert short.context_chunk_size == 256 and short not in active
+        else:
+            assert self._advance(sched, active) == [0]
+            assert short.context_current_position == 0 and 2 not in mgr.kv_cache_map
         for _ in range(7):
             if not active:
                 break
@@ -8028,7 +8041,7 @@ class TestLongContextDemotionExact:
         started.context_current_position = 1024
         no_estimate = self._req(2, 4_000, None)
         short = self._req(3, 512, 512)
-        order, demoted = sched._defer_long_context([unstarted, started, no_estimate, short])
+        order, demoted, _ = sched._defer_long_context([unstarted, started, no_estimate, short])
         assert ids(order) == [3, 0, 1, 2]
         assert demoted == {0, 1}  # the held request is not demoted: it does not age
 
