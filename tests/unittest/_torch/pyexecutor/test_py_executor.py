@@ -2208,18 +2208,33 @@ def test_pre_forward_stage_disk_error_sync_aligns_schedule_and_carried_errors(
     ex_rebal._consume_previous_batch_for_rebalance.assert_not_called()
 
     # Bare instances and Mock(spec=PyExecutor) keep stage sync strictly off,
-    # and _publish_responses_and_terminate records that responses were already
-    # enqueued before deferring a termination CorruptedError.
+    # and _publish_responses_and_terminate / merged transfer flush record that
+    # the gather completed before deferring termination CorruptedError.
     assert (object.__new__(PyExecutor)._has_stage_disk_poison_sync is True) is False
     assert (Mock(spec=PyExecutor)._has_stage_disk_poison_sync is True) is False
     ex_pub = _make_exec([[0], [0]])
     ex_pub._responses_enqueued_this_step = False
-    ex_pub._enqueue_responses = Mock()
-    ex_pub._terminate_requests = Mock(side_effect=CorruptedError("poisoned on close"))
-    ex_pub._publish_responses_and_terminate([], [])
-    ex_pub._enqueue_responses.assert_called_once_with([])
+    ex_pub._merged_transfer_flush = ([(1, "transfer")], ["merged_req"])
+    ex_pub._gather_and_publish_responses = Mock()
+    ex_pub._terminate_request = Mock(side_effect=CorruptedError("poisoned on merged close"))
+    ex_pub._publish_responses_and_terminate([(2, "batch")], ["batch_req"])
+    ex_pub._gather_and_publish_responses.assert_called_once_with([(1, "transfer"), (2, "batch")])
     assert ex_pub._responses_enqueued_this_step is True
     assert isinstance(ex_pub._pending_disk_error, CorruptedError)
+    assert "merged close" in str(ex_pub._pending_disk_error)
+
+    # Pre-response CorruptedError pairing via _enqueue_responses([]) also
+    # defers a CorruptedError raised by merged transfer request termination.
+    ex_pre = _make_exec([[0], [0]])
+    ex_pre._pending_disk_error = CorruptedError("pre-response")
+    ex_pre._responses_enqueued_this_step = False
+    ex_pre._merged_transfer_flush = ([(3, "transfer")], ["merged_req"])
+    ex_pre._gather_and_publish_responses = Mock()
+    ex_pre._terminate_request = Mock(side_effect=CorruptedError("poisoned during pair"))
+    ex_pre._enqueue_responses([])
+    ex_pre._gather_and_publish_responses.assert_called_once_with([(3, "transfer")])
+    assert ex_pre._responses_enqueued_this_step is True
+    assert "pre-response" in str(ex_pre._pending_disk_error)
 
 
 def test_pp_disk_poison_settles_across_all_stages_before_publish(monkeypatch) -> None:

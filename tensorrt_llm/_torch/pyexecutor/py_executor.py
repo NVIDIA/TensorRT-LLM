@@ -2917,14 +2917,12 @@ class PyExecutor:
             self._publish_responses_and_terminate(responses,
                                                   requests_to_terminate)
         else:
-            self._terminate_requests(requests_to_terminate)
+            self._terminate_requests_deferring_disk_poison(
+                requests_to_terminate)
 
-    def _publish_responses_and_terminate(
-            self, responses: list[tuple[int, LlmResponse]],
-            requests: Iterable[LlmRequest]) -> None:
-        """Publish at the caller's collective boundary before removing routing."""
-        self._enqueue_responses(responses)
-        self._responses_enqueued_this_step = True
+    def _terminate_requests_deferring_disk_poison(
+            self, requests: Iterable[LlmRequest]) -> None:
+        """Terminate requests, deferring CorruptedError to the next stage vote."""
         try:
             self._terminate_requests(requests)
         except CorruptedError as e:
@@ -2932,6 +2930,13 @@ class PyExecutor:
                 raise
             if getattr(self, "_pending_disk_error", None) is None:
                 self._pending_disk_error = e
+
+    def _publish_responses_and_terminate(
+            self, responses: list[tuple[int, LlmResponse]],
+            requests: Iterable[LlmRequest]) -> None:
+        """Publish at the caller's collective boundary before removing routing."""
+        self._enqueue_responses(responses)
+        self._terminate_requests_deferring_disk_poison(requests)
 
     def _merge_pending_transfer_responses(self) -> bool:
         """Defer the buffered responses to the next _enqueue_responses call.
@@ -9671,7 +9676,8 @@ class PyExecutor:
                                     sample_state,
                                     iteration_id=self.iter_counter)
 
-                            self._responses_enqueued_this_step = False
+                            if self._has_stage_disk_poison_sync is True:
+                                self._responses_enqueued_this_step = False
                             try:
                                 if self._is_kv_manager_v2:
                                     # Finalize V2 KV before transfer/response handling can
@@ -9691,7 +9697,6 @@ class PyExecutor:
                                 self._merge_pending_transfer_responses()
                                 self._handle_canceled_requests()
                                 finished_requests = self._handle_responses()
-                                self._responses_enqueued_this_step = True
                                 # Complete ctx send sessions AFTER responses are created so
                                 # _handle_responses sees the request before it is terminated.
                                 self.disagg.reap_context_sends(0)
@@ -9714,7 +9719,9 @@ class PyExecutor:
                                 if getattr(self, "_pending_disk_error",
                                            None) is None:
                                     self._pending_disk_error = e
-                                if not self._responses_enqueued_this_step:
+                                if not getattr(self,
+                                               "_responses_enqueued_this_step",
+                                               False):
                                     self._enqueue_responses([])
                     else:
                         # Healthy TP/CP peers still enter _update_requests's
@@ -11189,7 +11196,8 @@ class PyExecutor:
                         batch_outputs = None
 
                 if self.previous_batch is not None and should_process_previous_batch:
-                    self._responses_enqueued_this_step = False
+                    if self._has_stage_disk_poison_sync is True:
+                        self._responses_enqueued_this_step = False
                     try:
                         self._commit_kv_cache_stats(
                             self.previous_batch.scheduled_requests)
@@ -11209,7 +11217,8 @@ class PyExecutor:
                             raise
                         if getattr(self, "_pending_disk_error", None) is None:
                             self._pending_disk_error = e
-                        if not self._responses_enqueued_this_step:
+                        if not getattr(self, "_responses_enqueued_this_step",
+                                       False):
                             self._enqueue_responses([])
                 else:
                     self._enqueue_responses([])
@@ -11387,7 +11396,6 @@ class PyExecutor:
         # handled it.
         finished_requests = self._handle_responses(
             emit_first_iter=not self.enable_early_first_token_response)
-        self._responses_enqueued_this_step = True
         attn_metadata = self.model_engine.attn_metadata
         kv_cache_dtype_byte_size = self.model_engine.kv_cache_dtype_byte_size
         self.resource_manager.update_resources(
@@ -17240,12 +17248,15 @@ class PyExecutor:
         merged, self._merged_transfer_flush = self._merged_transfer_flush, None
         if merged is None:
             self._gather_and_publish_responses(responses)
+            if self._has_stage_disk_poison_sync is True:
+                self._responses_enqueued_this_step = True
             return
         # A merged transfer flush: its responses go first in the gather and its
         # requests terminate after the gather has published them.
         self._gather_and_publish_responses(merged[0] + list(responses))
-        for request in merged[1]:
-            self._terminate_request(request)
+        if self._has_stage_disk_poison_sync is True:
+            self._responses_enqueued_this_step = True
+        self._terminate_requests_deferring_disk_poison(merged[1])
 
     def _gather_and_publish_responses(self,
                                       responses: Iterable[Tuple[int,
