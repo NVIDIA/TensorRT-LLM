@@ -3252,43 +3252,67 @@ class Sender(SenderBase):
         if first_error is not None:
             raise first_error
 
-    def _refuse_prompt_embeds_mismatch(
-        self, task: KVSendTask | AuxSendTask, info: RecvReqInfo
+    def _refuse_mismatched_publication(
+        self,
+        task: KVSendTask | AuxSendTask,
+        info: RecvReqInfo,
+        session: Optional["TxSession"] = None,
     ) -> bool:
-        """Refuse a publication to a generation_first sender whose prompt_embeds differ.
+        """Refuse a publication whose schedule style or prompt_embeds differ from the sender's.
 
-        The first refusal of a peer reports a terminal failure to it and fails
-        the session. Absent prompt_embeds on one side only is a mismatch, so a
-        context_first publication, which carries no digest, cannot take KV
-        derived from prompt_embeds.
+        The two phases of a request must share a schedule style, so the sender
+        refuses a publication of the other style. A context_first sender never
+        writes the auxiliary first token a generation_first receiver waits for.
+        A generation_first sender could write its first token into an auxiliary
+        slot that a context_first receiver has already freed. A
+        generation_first sender also refuses a peer whose prompt_embeds differ.
+        Absent prompt_embeds on one side only is a mismatch. The first refusal
+        of a peer reports a terminal failure to it and fails the session.
+
+        Args:
+            task: The task about to be written to ``info``.
+            info: The receiver's publication.
+            session: The task's session, which the caller passes when it may
+                already be retired; otherwise it is looked up.
 
         Returns:
             Whether ``info`` was refused, in which case nothing may be written to it.
         """
-        if task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST:
+        sender_context_first = task._params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
+        if sender_context_first and info.context_first:
+            # A matching context_first pair has no digests to compare.
             return False
-        with self._sessions_lock:
-            session = self._get_session(task._unique_rid)
-        if not isinstance(session, TxSession) or (
-            info.prompt_embeds_digest == session._prompt_embeds_digest
-        ):
+        schedule_mismatch = sender_context_first != info.context_first
+        if session is None:
+            with self._sessions_lock:
+                session = self._get_session(task._unique_rid)
+        if not isinstance(session, TxSession):
+            return False
+        if not schedule_mismatch and info.prompt_embeds_digest == session._prompt_embeds_digest:
             return False
         include_aux: Optional[bool] = None
         with session.lock:
-            first = info.instance_rank not in session._prompt_embeds_refused_peer_ranks
+            first = info.instance_rank not in session._refused_peer_ranks
             if first:
-                session._prompt_embeds_refused_peer_ranks.add(info.instance_rank)
-                include_aux = session._claim_unwritten_peer_failure_locked(info)
+                session._refused_peer_ranks.add(info.instance_rank)
+                include_aux = session._claim_mismatched_aux_locked(
+                    info, session._claim_unwritten_peer_failure_locked(info)
+                )
         if not first:
             return True
-        if session._prompt_embeds_digest is None:
+        if schedule_mismatch and sender_context_first:
+            detail = "context_first context request, generation_first generation request"
+        elif schedule_mismatch:
+            detail = "generation_first context request, context_first generation request"
+        elif session._prompt_embeds_digest is None:
             detail = "only the generation request carries prompt_embeds"
         elif info.prompt_embeds_digest is None:
             detail = "only the context request carries prompt_embeds"
         else:
             detail = "the two requests carry different prompt_embeds"
         reason = (
-            f"prompt_embeds mismatch for disagg_request_id={session.disagg_request_id}: {detail} "
+            f"{'schedule_style' if schedule_mismatch else 'prompt_embeds'} mismatch for "
+            f"disagg_request_id={session.disagg_request_id}: {detail} "
             f"(generation peer {info.instance_name} rank {info.instance_rank})"
         )
         logger.error(reason)
@@ -3299,8 +3323,13 @@ class Sender(SenderBase):
         session.set_exception(reason)
         return True
 
-    def _dispatch_task_to_peer(self, task: KVSendTask | AuxSendTask, info: RecvReqInfo) -> None:
-        if self._refuse_prompt_embeds_mismatch(task, info):
+    def _dispatch_task_to_peer(
+        self,
+        task: KVSendTask | AuxSendTask,
+        info: RecvReqInfo,
+        session: Optional["TxSession"] = None,
+    ) -> None:
+        if self._refuse_mismatched_publication(task, info, session):
             return
         owned = False
         if self._owns_task(task):
@@ -3827,14 +3856,15 @@ class Sender(SenderBase):
                         include_aux = bool(settled)
                     elif terminal:
                         include_aux = bool(session._claim_unsubmitted_aux_failures_locked((info,)))
-            if tasks is None:
-                self._send_failed_result_to_receiver(info, include_aux=include_aux)
+            if tasks is None or terminal:
+                self._send_failed_result_to_receiver(
+                    info, include_aux=session._claim_mismatched_aux_locked(info, include_aux)
+                )
                 return
-            if terminal:
-                self._send_failed_result_to_receiver(info, include_aux=include_aux)
-                return
+        # The executor may retire the session before these dispatches, so the
+        # refusal uses the session captured with the tasks.
         for task in tasks:
-            self._dispatch_task_to_peer(task, info)
+            self._dispatch_task_to_peer(task, info, session)
 
     def _send_failed_result_to_receiver(
         self,
@@ -4172,7 +4202,7 @@ class TxSession(TxSessionBase):
         self._overall_timeout_s = overall_timeout_s
         # Compared with every generation_first REQUEST_DATA before any write to it.
         self._prompt_embeds_digest = prompt_embeds_digest
-        self._prompt_embeds_refused_peer_ranks: set[int] = set()
+        self._refused_peer_ranks: set[int] = set()
         # Packed first-token logprobs that every auxiliary SUCCESS carries.
         self._first_gen_log_probs: Optional[bytes] = None
         self._deadline_monotonic_s: Optional[float] = None
@@ -4464,6 +4494,22 @@ class TxSession(TxSessionBase):
     def _claim_unsubmitted_aux_failure(self, info: RecvReqInfo) -> bool:
         with self.lock:
             return bool(self._claim_unsubmitted_aux_failures_locked((info,)))
+
+    def _claim_mismatched_aux_locked(
+        self, info: RecvReqInfo, include_aux: Optional[bool]
+    ) -> Optional[bool]:
+        """Add the auxiliary failure a refused generation_first receiver of this sender waits for.
+
+        A context_first sender writes no auxiliary result, so its claims never
+        include one. The caller holds ``lock`` and passes the claim it made for
+        ``info``. The function keeps None, which means an in-flight write reports instead.
+
+        Returns:
+            Whether the failure report must carry an auxiliary failure.
+        """
+        if include_aux is False and not self._need_aux and not info.context_first:
+            return self._claim_aux_terminal_result_locked(info.instance_rank)
+        return include_aux
 
     def _claim_unwritten_peer_failure_locked(self, info: RecvReqInfo) -> Optional[bool]:
         """Claim the terminal failure report for a publication no write was dispatched to.
@@ -7072,7 +7118,7 @@ class RxSession(RxSessionBase):
                 sent = self._receiver.send_cancel_to_senders(
                     self.disagg_request_id, sender_endpoints
                 )
-            if self._enforce_physical_ownership and sent:
+            if sent:
                 self._cancelled_sender_endpoints.update(sent)
         finally:
             self._publication_lock.release()
