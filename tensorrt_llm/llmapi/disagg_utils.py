@@ -710,7 +710,7 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
     return cfgs
 
 
-_BUILTIN_ROUTER_TYPES = frozenset(
+BUILTIN_ROUTER_TYPES: frozenset[str] = frozenset(
     {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
 
 
@@ -724,7 +724,7 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
     router_type_lower = raw_router_type.strip().lower() if isinstance(
         raw_router_type, str) else raw_router_type
     router_type = (router_type_lower if router_type_lower
-                   in _BUILTIN_ROUTER_TYPES else raw_router_type)
+                   in BUILTIN_ROUTER_TYPES else raw_router_type)
 
     if router_type_lower == "kv_cache_aware":
         # The cache-aware router loads the servers' tokenizer and prompt renderer
@@ -740,7 +740,7 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
             if value is not None:
                 args.setdefault(key, value)
 
-    if router_type_lower in _BUILTIN_ROUTER_TYPES:
+    if router_type_lower in BUILTIN_ROUTER_TYPES:
         # Built-in routers consume server-level batching / tokenization defaults.
         # ConversationRouter only uses enable_tokenization_cache (batching knobs
         # are no-ops there). Custom routers receive only explicit router args.

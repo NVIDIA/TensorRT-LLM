@@ -1363,8 +1363,8 @@ def test_thinking_budget_rollback_clears_postproc_pool_and_hook_state(
         if rollback_stage == "after_hook":
             orig_put = pool._put_output
 
-            def _notify_put(result: object, output: object) -> None:
-                orig_put(cast(Any, result), cast(Any, output))
+            def _notify_put(result: object, output: object, *, front: bool = False) -> None:
+                orig_put(cast(Any, result), cast(Any, output), front=front)
                 post_chunk_delivered.set()
 
             monkeypatch.setattr(pool, "_put_output", _notify_put)
@@ -1883,7 +1883,7 @@ def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
             events.append(("retire", _lock_free(), True))
             orig_retire(req_id, cast(Any, res_obj))
 
-        def _observed_put(res_obj: Any, output: object) -> None:
+        def _observed_put(res_obj: Any, output: object, *, front: bool = False) -> None:
             ids_to_check = tuple(tracked_wire_ids) if tracked_wire_ids else (res_obj.request_id,)
             mapped_clean = (
                 all(wid not in proxy._results for wid in ids_to_check)
@@ -1891,7 +1891,7 @@ def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
                 and all(wid not in proxy._thinking_requests for wid in ids_to_check)
             )
             events.append(("put", _lock_free(), mapped_clean))
-            orig_put(res_obj, output)
+            orig_put(res_obj, output, front=front)
 
         monkeypatch.setattr(proxy, "_retire_postprocessed_result", _observed_retire)
         monkeypatch.setattr(pool, "_put_output", _observed_put)
@@ -1978,13 +1978,13 @@ def test_postproc_pool_retires_proxy_mappings_before_publishing_terminal_output(
         events.clear()
         orig_put2 = pool2._put_output
 
-        def _observed_put2(res_obj: Any, output: object) -> None:
+        def _observed_put2(res_obj: Any, output: object, *, front: bool = False) -> None:
             mapped_clean = (
                 res_obj.request_id not in proxy._results
                 and res_obj.request_id not in proxy._thinking_requests
             )
             events.append(("put", _lock_free(), mapped_clean))
-            orig_put2(res_obj, output)
+            orig_put2(res_obj, output, front=front)
 
         monkeypatch.setattr(pool2, "_put_output", _observed_put2)
         request5 = GenerationRequest([1, 28], SamplingParams(end_id=2), streaming=True)
@@ -2202,9 +2202,9 @@ def test_wait_first_completed_waits_for_terminal_output_after_retire(
         orig_retire(req_id, res_obj)
         retire_done.set()
 
-    def _paused_put(res_obj: Any, output: object) -> None:
+    def _paused_put(res_obj: Any, output: object, *, front: bool = False) -> None:
         assert allow_put.wait(timeout=5)
-        orig_put(res_obj, output)
+        orig_put(res_obj, output, front=front)
         put_done.set()
 
     monkeypatch.setattr(proxy, "_retire_postprocessed_result", _paused_retire)

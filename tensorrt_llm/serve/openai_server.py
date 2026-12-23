@@ -2474,7 +2474,10 @@ class OpenAIServer:
                 executor = getattr(self.generator, "_executor", None)
                 cal_getter = getattr(executor, "clock_calibration_info", None)
                 if callable(cal_getter):
-                    engine_clock_cal = cal_getter()
+                    try:
+                        engine_clock_cal = cal_getter(res)
+                    except TypeError:
+                        engine_clock_cal = cal_getter()
             record = build_request_metrics_record(
                 res,
                 raw_request,
