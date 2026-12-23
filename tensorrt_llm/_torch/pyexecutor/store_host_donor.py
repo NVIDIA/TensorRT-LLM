@@ -92,7 +92,6 @@ import errno
 import functools
 import hashlib
 import json
-import math
 import os
 import platform
 import re
@@ -971,8 +970,6 @@ class _Registration:
     own_client: bool = True
     #: The address the segment registers under; None takes the donor's.
     hostname: Optional[str] = None
-    #: An EGM segment whose job-cgroup charge could not be read.
-    charge_unchecked: bool = False
 
 
 def node_lock_path(environ: Optional[Mapping[str, str]] = None) -> Tuple[str, bool]:
@@ -1731,7 +1728,10 @@ class StoreHostDonor:
         limited = (
             job_before_info.get("limit") is not None or job_after_info.get("limit") is not None
         )
-        reg.charge_unchecked = cgroup_delta is None and limited
+        if cgroup_delta is None and limited and self._egm_stop is None:
+            # Its charge could not be read under a cgroup limit: lend no more
+            # on memory that cannot be measured.
+            self._egm_stop = "egm_unmeasured"
         # Judged against the segment's own size, so a small change in usage
         # elsewhere cannot trip it.
         threshold = EGM_CHARGED_FRACTION * reg.bytes
@@ -2124,11 +2124,12 @@ class StoreHostDonor:
             logger.info(line)
 
     def check_bindable(self) -> None:
-        """Bind a short-lived thread to every NUMA node this rank may register on.
+        """Bind a short-lived thread to every NUMA node this rank owns a share on.
 
         Runs before model load, so a container without the capability fails
         there rather than after warmup. Every AUTO share owner is probed: its
-        late size is known only after warmup.
+        late size is known only after warmup. An EGM late share that spills
+        onto another NUMA node skips a node it cannot bind to.
         """
         for share in self.shares:
             if share.startup_bytes > 0 or share.late_bytes > 0 or self.late_auto is not None:
@@ -2261,11 +2262,13 @@ class StoreHostDonor:
         or more segments. Call with the node lock held.
 
         Each setup asks for what is left of the plan, clamped to the room the
-        node's checks accept; a node without room passes the rest to the
-        other NUMA nodes. A failed setup ends this share's late lending for
-        the run: the share stays short, and nothing is retried. Memory the
-        failed setup took stays charged to the job, at most that setup's size,
-        so the job still grows by at most ``planned``.
+        node's checks accept; a node without room, or one this rank cannot
+        bind to, passes the rest to the other NUMA nodes. A failed setup, or
+        an error after a segment registered, ends all EGM lending on this
+        rank for the run (``egm_setup_failed``): its other shares stay unlent,
+        and nothing is retried. Memory the failed setup took, at most its
+        size, stays with the process and is not lent, so the job still grows
+        by at most ``planned``.
 
         Returns the summary that is also logged.
         """
@@ -2292,13 +2295,9 @@ class StoreHostDonor:
                 room = self._egm_room(node, auto)
                 if room is not None:
                     size = min(size, room)
-                # An AUTO share is lent in multiples of its granularity too.
-                unit = (
-                    math.lcm(align, self.late_auto.granularity)
-                    if auto and self.late_auto is not None
-                    else align
-                )
-                size = max(0, size) // unit * unit
+                # `_resolve_late_auto` already split an AUTO share in whole
+                # granules; each segment is whole EGM segments only.
+                size = max(0, size) // align * align
                 if size < align:
                     break
                 reg = _Registration(phase, DonorShare(node, 0, size), size)
@@ -2306,18 +2305,23 @@ class StoreHostDonor:
                     self._open_egm_client_locked(reg, auto=auto)
                 except EgmSetupError as error:
                     failed = {"numa_node": node, "bytes": size, "error": str(error)}
+                    if self._egm_stop is None:
+                        self._egm_stop = "egm_setup_failed"
                     break
-                except RuntimeError as error:
+                except (RuntimeError, OSError) as error:
                     if reg in self._registrations:
                         # Raised after the segment registered: it is lent, and
-                        # the error ends the share like a failure.
+                        # the error ends the rank's lending like a failure.
                         lent += reg.bytes
                         segments.append(
                             {"numa_node": node, "bytes": reg.bytes, "segment": reg.segment_name}
                         )
                         failed = {"numa_node": node, "bytes": size, "error": str(error)}
+                        if self._egm_stop is None:
+                            self._egm_stop = "egm_setup_failed"
                         break
-                    # Headroom, cgroup or client-cap refusals: this node takes no more now.
+                    # Headroom, cgroup or client-cap refusals, or a node this
+                    # rank cannot bind to: this node takes no more now.
                     refused.append({"numa_node": node, "bytes": size, "error": str(error)})
                     break
                 if reg not in self._registrations:
@@ -2326,11 +2330,6 @@ class StoreHostDonor:
                 segments.append(
                     {"numa_node": node, "bytes": reg.bytes, "segment": reg.segment_name}
                 )
-                if reg.charge_unchecked:
-                    # Its charge could not be read under a cgroup limit: end the
-                    # share rather than lend on unmeasured memory.
-                    failed = {"numa_node": node, "bytes": size, "error": "charge unchecked"}
-                    break
             if failed is not None or self._egm_stop is not None or planned - lent < align:
                 break
         summary = {

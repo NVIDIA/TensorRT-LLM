@@ -1221,10 +1221,12 @@ does not wait for the forward pass in flight.
 The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses to start
 when `TLLM_MOONCAKE_STORE_EGM=1` is set. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
 `MC_*` variables EGM needs for the whole process before its first client. A late share that does not
-fit in one piece is lent as smaller segments, also on the node's other NUMA nodes. A late setup that
-fails ends that share's late lending for the run: the share stays short and is not retried. A
-segment the job's memory cgroup does not account for, or a segment set up without a node reading or
-while its binding cgroup appeared or changed, stops further lending on that rank. The server keeps the
+fit in one piece is lent as smaller segments, also on the node's other NUMA nodes that the rank can
+bind to. A late setup that fails ends all EGM lending on that rank for the run: its shares stay short
+and nothing is retried. The memory that the failed setup took, at most its size, stays charged to the
+job and is not lent. A segment the job's memory cgroup does not account for, or a segment set up
+without a node reading or a cgroup reading, or while its binding cgroup appeared or changed, also
+stops further lending on that rank. The server keeps the
 capacity it already lent. An uncharged segment also stops the server's other ranks on the node. The
 ranks share a stop found at startup after startup. A stop found later leaves a marker file beside
 the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks

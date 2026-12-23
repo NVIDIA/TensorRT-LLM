@@ -283,15 +283,16 @@ def test_auto_lend_shrinks_to_the_job_bound(logs):
     assert node.usage + donor.local_buffer_size <= 250 * GIB
 
 
-def test_auto_lend_keeps_whole_granules_and_segments(logs):
-    # A 1.5 GiB AUTO granularity and 1 GiB EGM segments: sizes are multiples
-    # of both (3 GiB), so 4 GiB of room lends one 3 GiB segment.
+@pytest.mark.parametrize("granularity", [3 * GIB // 2, 10**9], ids=["1.5GiB", "1e9"])
+def test_auto_lend_segments_are_whole_gib_whatever_the_granularity(logs, granularity):
+    # The AUTO split already keeps whole granules; each segment only rounds
+    # down to whole 1 GiB, so 4 GiB of room lends one 4 GiB segment.
     node = Node(numa_free=5 * GIB)
-    auto = dataclasses.replace(_late_auto(job_memory_limit=10**15), granularity=3 * GIB // 2)
+    auto = dataclasses.replace(_late_auto(job_memory_limit=10**15), granularity=granularity)
     node.job_memory = lambda: {"limit": None, "nonfile": node.usage, "host_used": node.usage}
     donor = make_donor([], node, late_auto=auto)
     summary = donor._lend_egm_locked("late", 0, 6 * GIB, auto=True)
-    assert [segment["bytes"] for segment in summary["segments"]] == [3 * GIB]
+    assert [segment["bytes"] for segment in summary["segments"]] == [4 * GIB]
 
 
 def test_auto_lend_keeps_the_socket_margin(logs):
@@ -305,13 +306,15 @@ def test_auto_lend_keeps_the_socket_margin(logs):
     assert node.numa_free >= shd.NODE_HEADROOM_BYTES + donor._socket_margin()
 
 
-def test_a_failed_late_setup_ends_the_share_within_its_plan(logs):
-    # The node backs only 3 GiB of the 8 GiB share: the setup fails, the
-    # share's late lending ends for the run, and nothing is retried. The job
-    # grows by what the failure took, within the plan.
+def test_a_failed_late_setup_ends_the_ranks_lending(logs):
+    # The node backs only 3 GiB of the 8 GiB share: the setup fails, and all
+    # EGM lending of the rank ends for the run. Its other share is not set
+    # up, and nothing is retried. The job grows by what the failure took,
+    # within the plan.
     node = Node()
     driver = Driver(node, {0: 3 * GIB, 1: 300 * GIB})
-    donor = make_donor([shd.DonorShare(0, 0, 8 * GIB)], node, driver)
+    shares = [shd.DonorShare(0, 0, 8 * GIB), shd.DonorShare(1, 0, 8 * GIB)]
+    donor = make_donor(shares, node, driver)
     donor.register_late()
     # The late pass runs once: a second call says so instead of lending again.
     with pytest.raises(RuntimeError, match="already ran"):
@@ -322,9 +325,38 @@ def test_a_failed_late_setup_ends_the_share_within_its_plan(logs):
     assert driver.calls == [(0, 8 * GIB)]
     (summary,) = records(logs, f"{shd.EGM_TAG}_LATE_LEND")
     assert summary["lent"] == 0 and summary["failed"]["bytes"] == 8 * GIB
-    assert summary["egm_stop"] is None and donor._egm_stop is None
+    assert summary["egm_stop"] == donor._egm_stop == "egm_setup_failed"
     assert node.usage - 100 * GIB <= 8 * GIB
     assert donor.close() and donor._registrations == []
+
+
+def test_a_late_share_skips_a_node_it_cannot_bind_to(logs):
+    # The share spills past node 0's room, but node 1 is outside the rank's
+    # cpuset: that node is refused, and the lend keeps what node 0 took.
+    import errno
+
+    node = Node(numa_free=40 * GIB)
+    driver = Driver(node, {0: 300 * GIB, 1: 300 * GIB})
+    donor = make_donor([], node, driver)
+    donor._meminfo = (
+        lambda numa: node.numa(numa)
+        if numa == 0
+        else {
+            "MemFree": 100 * GIB,
+            "FilePages": 0,
+            "SReclaimable": 0,
+        }
+    )
+
+    def bind(numa):
+        if numa == 1:
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+    donor._bind_thread = bind
+    summary = donor._lend_egm_locked("late", 0, 50 * GIB)
+    assert summary["lent"] == 39 * GIB and summary["failed"] is None
+    assert [r["numa_node"] for r in summary["refused"]] == [1]
+    assert donor._egm_stop is None
 
 
 def test_a_late_share_lends_what_its_node_has_room_for(logs):
@@ -339,7 +371,7 @@ def test_a_late_share_lends_what_its_node_has_room_for(logs):
 
 def test_a_segment_that_raises_after_registering_counts_as_lent(logs, monkeypatch):
     # An error after the segment registered still counts it, so the share
-    # cannot lend the same bytes again; the error ends the share.
+    # cannot lend the same bytes again; the error ends the rank's lending.
     node = Node()
     driver = Driver(node, {0: 300 * GIB, 1: 300 * GIB})
     donor = make_donor([], node, driver)
@@ -351,6 +383,7 @@ def test_a_segment_that_raises_after_registering_counts_as_lent(logs, monkeypatc
     summary = donor._lend_egm_locked("late", 0, 8 * GIB)
     assert driver.calls == [(0, 8 * GIB)] and summary["lent"] == 8 * GIB
     assert summary["failed"]["error"] == "log sink gone"
+    assert donor._egm_stop == "egm_setup_failed"
 
 
 def test_uncharged_segment_stops_lending(logs):
