@@ -164,6 +164,7 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
             params.mPtrCtaIdxXyToBatchIdx[ctaOffset + cta] = tid;
             int32_t const mnLimit1 = mulLog2<int32_t>(ctaOffset + cta + 1, paddingLog2);
             params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta] = min(mnLimit1, mnLimit2);
+            fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
         }
         if (tid == 0)
         {

@@ -463,17 +463,22 @@ def run(
     if compensated:
         u = basis(buffers, bases) if eig else caller_basis
         ut_q, ut_k_addr = u[0], u[-1].data_ptr()
-    if not eig:
+    if not eig or not compensated:
         rows_q = rows_k = gmax
     elif grams is not None:
         rows_q = rows_k = grams
     # one row tensor on sequences of two lengths, or with lengths other than seq, is read once per operand: each
     # clamps or maps a row to its own sequence
-    two_row_sets = rows_k is not rows_q or (
-        eig and grams is None and (SK != SQ or (lens is not None and lens.seq is None))
+    two_row_sets = compensated and (
+        rows_k is not rows_q
+        or (eig and grams is None and (SK != SQ or (lens is not None and lens.seq is None)))
     )
     nk, rows_k_addr = (rows_k.shape[-1], rows_k.data_ptr()) if two_row_sets else (0, 0)
-    rows_mode = None if lens is None else (eig and rows_q.dim() == 2, eig and map_rows)
+    rows_mode = (
+        None
+        if lens is None
+        else (eig and compensated and rows_q.dim() == 2, eig and compensated and map_rows)
+    )
     # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
     # free SM is launched on the SMs that the eigensolver launch leaves free (at least V_SMALL_PASS_MIN_SMS, at most
     # the device's); a larger one on every SM.

@@ -3,7 +3,8 @@
 """Kimi K3.1 routed experts on the TRTLLM-Gen MXFP4 x MXFP8 runner with a pinned tactic.
 
 The catalog runner entry (``trtllm::mxe4m3_mxe2m1_block_scale_moe_runner``) picks its ``[tile_n, config]`` tactic
-with the autotuner, per process, on dummy routing, per power-of-two bucket of the rank's token count. Under attention
+with the autotuner, per process, on dummy routing, per half-octave bucket above 128 (powers of two up to 128) of the
+rank's token count. Under attention
 DP that bucket is the per-rank count while the runner sees every EP rank's rows (16 x rows/rank at DEP16). This entry
 runs the same runner class with a tactic from a per-layout table (:func:`pinned_tactic`), and with no tactic it falls
 back to the catalog entry. Every pinned tactic's output is bitwise-equal to the autotuned tactic's (the tactic changes

@@ -28,9 +28,13 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import ROW
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
+_PDL = bool(get_env_enable_pdl())
 
 #: Conv channels a program covers.
 _BLOCK_C = 256
@@ -65,9 +69,12 @@ def _stage_kernel(
     STATE_BLOCK: tl.constexpr,
     BLOCK_C: tl.constexpr,
     STAGE_CONV: tl.constexpr = True,
+    USE_PDL: tl.constexpr = False,
 ):
     i = tl.program_id(0)
     cb = tl.program_id(1)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     slot = tl.load(slots + i).to(tl.int64)
     if STAGE_CONV:
         c = cb * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -143,9 +150,12 @@ def _commit_kernel(
     PREV_IN_POOL: tl.constexpr = False,
     COMPACT: tl.constexpr = False,
     CR: tl.constexpr = 4,
+    USE_PDL: tl.constexpr = False,
 ):
     i = tl.program_id(0)
     cb = tl.program_id(1)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     a = tl.load(accepted + i).to(tl.int32)
     slot = tl.load(slots + i).to(tl.int64)
     i64 = i.to(tl.int64)
@@ -320,6 +330,7 @@ class SpecRollbackStage(OpWrapper):
             else None
         )
         if n:
+            pdl = _PDL
             _stage_kernel[(n, triton.cdiv(channels, _BLOCK_C) if conv else 1)](
                 ngram_pool,
                 ngram_pool.stride(0),
@@ -339,7 +350,9 @@ class SpecRollbackStage(OpWrapper):
                 STATE_BLOCK=_pow2(state),
                 BLOCK_C=_BLOCK_C,
                 STAGE_CONV=bool(conv),
+                USE_PDL=pdl,
                 num_warps=4,
+                launch_pdl=pdl,
             )
         return stream, conv_prev
 
@@ -469,6 +482,7 @@ class SpecRollbackCommit(OpWrapper):
             tk_s0 = tk_s1 = tk_s2 = tk_s3 = tp_s0 = tp_s1 = tp_s2 = vk_s0 = vk_s1 = vc_s0 = (
                 vc_s1
             ) = 0
+        pdl = _PDL
         _commit_kernel[(n, blocks)](
             accepted,
             slots,
@@ -525,7 +539,9 @@ class SpecRollbackCommit(OpWrapper):
             PREV_IN_POOL=prev_in_pool,
             COMPACT=is_compact,
             CR=4,
+            USE_PDL=pdl,
             num_warps=4,
+            launch_pdl=pdl,
         )
 
     def reference(

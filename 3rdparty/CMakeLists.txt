@@ -104,6 +104,7 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
   string(JSON DEP_GIT_SUBMODULES         ERROR_VARIABLE _git_submodules_error GET "${DEP_OBJECT}" "git_submodules")
   string(JSON DEP_GIT_SUBMODULES_RECURSE ERROR_VARIABLE _err GET "${DEP_OBJECT}" "git_submodules_recurse")
   string(JSON DEP_USE_URL                ERROR_VARIABLE _err GET "${DEP_OBJECT}" "use_url")
+  string(JSON DEP_URL_HASH               ERROR_VARIABLE _err GET "${DEP_OBJECT}" "url_hash")
   string(JSON DEP_PATCH_FILE            ERROR_VARIABLE _err GET "${DEP_OBJECT}" "patch_file")
   # cmake-format: on
 
@@ -144,7 +145,16 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
   # Handle URL vs GIT_REPOSITORY based on use_url flag
   if(DEP_USE_URL)
     list(APPEND FETCH_ARGS URL "${DEP_GIT_REPO}/archive/${DEP_GIT_TAG}.tar.gz")
+    if(DEP_URL_HASH AND NOT DEP_URL_HASH STREQUAL "")
+      list(APPEND FETCH_ARGS URL_HASH "${DEP_URL_HASH}")
+    endif()
   else()
+    if(DEP_URL_HASH AND NOT DEP_URL_HASH STREQUAL "")
+      message(
+        FATAL_ERROR
+          "Dependency '${DEP_NAME}' sets url_hash without use_url: true in fetch_content.json."
+      )
+    endif()
     list(APPEND FETCH_ARGS GIT_REPOSITORY "${DEP_GIT_REPO}" GIT_TAG
          "${DEP_GIT_TAG}")
     if(DEP_GIT_SHALLOW)
