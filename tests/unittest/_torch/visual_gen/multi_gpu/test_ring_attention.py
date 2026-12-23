@@ -45,13 +45,15 @@ from torch.distributed.device_mesh import init_device_mesh
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.visual_gen.attention.backends import RingAttention, UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import deco
 from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import FlashAttn4Attention
 from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
     _flash_attn_fwd as _fa4_fwd,
 )
 from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
+from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_attention
+from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig
 
-from ._deco_inner import deco_check
 from ._worker_pool import run_distributed
 
 __extra_import_path__ = [".."]
@@ -447,15 +449,70 @@ def _logic_ring_cudnn_vs_standard(rank, world_size):
     )
 
 
-def _logic_ring_deco_vs_standard(rank, world_size):
+def _logic_ring_deco_vs_standard(rank: int, world_size: int) -> None:
+    """Ring with the DeCo-Attention inner backend matches single-call DeCo error."""
+    batch, num_heads, head_dim, seq_per_rank = 1, 4, 128, 1024
+    seq_full = seq_per_rank * world_size
+    device = torch.device(f"cuda:{rank}")
     ring_pg, _ = _cp_ulysses_mesh_groups(world_size, 1)
-    deco_check(rank, world_size, lambda inner: RingAttention(inner, ring_pg))
+    assert deco._deco_import_error is None, deco._deco_import_error
+    recipe = DeCoQuantAttentionConfig(v_dtype="fp8", qk_smoothing=True)
+    inner = create_attention(
+        backend="CUTEDSL",
+        layer_idx=0,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        attention_config=AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe),
+    )
+
+    g = torch.Generator(device=device).manual_seed(42)
+    shape = (batch, seq_full, num_heads, head_dim)
+    q, k, v = (torch.randn(shape, device=device, generator=g) for _ in range(3))
+    offsets = torch.randn((world_size, num_heads, head_dim), device=device, generator=g)
+    k = k + 2.0 * offsets.repeat_interleave(seq_per_rank, dim=0).unsqueeze(0)
+    q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
+    rows = slice(rank * seq_per_rank, (rank + 1) * seq_per_rank)
+
+    saved = deco.MIN_SEQ_LEN, deco.MIN_CROSS_SEQ_LEN
+    orig_prepare = deco.deco_attention.prepare
+    prep_calls = 0
+
+    def counting_prepare(*args, **kwargs):
+        nonlocal prep_calls
+        prep_calls += 1
+        return orig_prepare(*args, **kwargs)
+
+    deco.MIN_SEQ_LEN = deco.MIN_CROSS_SEQ_LEN = 1
+    deco.deco_attention.prepare = counting_prepare
+    try:
+        attn = RingAttention(inner, ring_pg)
+        output = attn(
+            q[:, rows].contiguous(),
+            k[:, rows].contiguous(),
+            v[:, rows].contiguous(),
+            batch_size=batch,
+        )
+        assert prep_calls == world_size, (
+            f"Rank {rank}: expected {world_size} DeCo calls, got {prep_calls}"
+        )
+        whole = inner.forward(q, k, v)[:, rows]
+    finally:
+        deco.deco_attention.prepare = orig_prepare
+        deco.MIN_SEQ_LEN, deco.MIN_CROSS_SEQ_LEN = saved
+
+    ref = F.scaled_dot_product_attention(
+        q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float()
+    ).transpose(1, 2)[:, rows]
+    error = float((output.float() - ref).norm() / ref.norm())
+    whole_error = float((whole.float() - ref).norm() / ref.norm())
+    assert error < 1.5 * whole_error, f"Rank {rank}: error {error}, one call {whole_error}"
 
 
 class TestRingAttentionDeCo:
     """Ring with the DeCo-Attention inner backend."""
 
-    def test_ring_deco_vs_standard(self):
+    def test_ring_deco_vs_standard(self, require_deco_kernels) -> None:
+        require_deco_kernels("fp8")
         run_test_in_distributed(world_size=2, test_fn=_logic_ring_deco_vs_standard)
 
 
