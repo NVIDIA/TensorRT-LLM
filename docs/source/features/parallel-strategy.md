@@ -214,6 +214,9 @@ enable_attention_dp: false
 disable_mm_encoder: true
 ```
 
+For the built-in V1 model use `modeling_v2: "off"` with text-only DSpark and five draft tokens.
+Select the model explicitly. Automatic fallback is disabled for three replicas.
+
 Use one pipeline stage and one context-parallel rank. In a six-row decode step for a single request,
 each group computes two FFN rows and shares them with all three groups before the next layer.
 The last FFN and steps with other row counts use full rows. For DSpark, corresponding TP ranks

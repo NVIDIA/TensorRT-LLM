@@ -27,6 +27,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modules.mhc.mhc_lowm import hc_dkg_obar as hc_dkg_obar
 
 from .csa2_mxfp8_linear import SMALL_M_ROWS, _dequant, _lowm_fits, _quantized_gemm
 from .csa2_rope import csa2_rope_tail
@@ -104,28 +105,6 @@ def can_fuse_o_b(lamport, n, wo_a, wo_b):
         and get_env_enable_pdl()
         and torch.ops.trtllm.mhc_sm103_supported()
     )
-
-
-def hc_dkg_obar(
-    latent, weight, scales, residual, post, comb, pre, norm, eps, global_scale, lamport
-):
-    """Consume a six-row O-A latent, advancing the same TP8 Lamport state as the split boundary."""
-    table = lamport.prepare(8 * residual.shape[0] * residual.shape[-1] * residual.element_size())
-    res, h, quant, sf = torch.ops.trtllm.mhc_dkg_obar_sm103(
-        latent,
-        weight,
-        scales,
-        residual,
-        post.view(6, 4),
-        comb.view(6, 4, 4),
-        pre.view(6, 4),
-        norm,
-        global_scale.view(1),
-        table,
-        eps,
-        lamport.rank,
-    )
-    return res, h, (quant, sf)
 
 
 class Csa2OProjection(OpWrapper):

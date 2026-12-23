@@ -1400,13 +1400,17 @@ def test_ulysses_cache_estimation_policy(monkeypatch, backend, skip_estimation,
 
 
 @pytest.mark.cpu_only
-def test_moe_replica_mapping():
+@pytest.mark.parametrize("mode", ["off", "require"])
+def test_moe_replica_mapping(mode):
     options = dict(model="/tmp/dummy_model",
                    tensor_parallel_size=8,
                    moe_expert_parallel_size=1,
-                   modeling_v2="require",
+                   modeling_v2=mode,
+                   disable_mm_encoder=True,
                    gpus_per_node=4)
     assert TorchLlmArgs(**options).parallel_config.world_size == 8
+    with pytest.raises(ValueError, match="moe_replica_size"):
+        TorchLlmArgs(**dict(options, modeling_v2="auto"), moe_replica_size=3)
     args = TorchLlmArgs(**options, moe_replica_size=3)
     assert args.parallel_config.world_size == 24
     assert args.parallel_config.world_size_per_node == 4

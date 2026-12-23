@@ -194,6 +194,19 @@ def test_replica_boundary_graph():
     full, res, post, comb, pre, norm, eps = _operands(6, 47, mapping.tp_rank, True)
     args = (res, post, comb, pre, norm, eps)
     shard = MoeUnfinalized(full.shared[rows], full.fc2, full.scales[rows], full.perm[rows], replica)
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import mhc_allreduce_post_collapse_norm
+
+    def quantized(partial):
+        # V1 consumes MXFP8 at the next attention and prefetches O-B weights.
+        return mhc_allreduce_post_collapse_norm(
+            partial, *args, regular, mxfp8=True, l2_prefetch=(full.shared,)
+        )[2]
+
+    def check_quantized(actual):
+        for x, y in zip(actual, quantized(full)):
+            assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+    check_quantized(quantized(shard))
     op = hc_allreduce_post_collapse_norm
     op.is_valid(shard, *args, regular)
     expected = op(full, *args, regular)
@@ -204,6 +217,7 @@ def test_replica_boundary_graph():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         outputs = [op(shard, *args, regular) for _ in range(39)]
+        packed = quantized(shard)
     for step in range(4):
         # Keep the captured views alive and change the payload on each replay.
         new, *_ = _operands(6, 51 + step, mapping.tp_rank, True)
@@ -211,6 +225,7 @@ def test_replica_boundary_graph():
         full.shared.copy_(new.shared)
         expected = op(full, *args, regular)
         graph.replay()
+        check_quantized(packed)
         for actual in outputs:
             for x, y in zip(actual, expected):
                 assert torch.equal(x.view(torch.int16), y.view(torch.int16))
