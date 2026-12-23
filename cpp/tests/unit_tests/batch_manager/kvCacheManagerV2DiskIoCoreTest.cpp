@@ -1621,6 +1621,79 @@ TEST(DiskIoCoreTest, FlushRetryBackoffDoesNotBlockFreshFlushes)
     wb.unregisterInstance(std::move(inst));
 }
 
+TEST(DiskWriteBehindCoreTest, UntrackedZeroGenOverwriteClearsPriorFailure)
+{
+    TempFile file(kTestPageBytes * 4);
+    DiskWriteBehindCore wb;
+    auto inst = wb.registerInstance(0);
+    uint64_t const gen = wb.registerFile(file.fd(), inst);
+    ASSERT_NE(gen, 0u);
+
+    auto const data1 = makePattern(kTestPageBytes, 0x31);
+    auto const data2 = makePattern(kTestPageBytes, 0x62);
+    auto const data3 = makePattern(kTestPageBytes, 0x93);
+    std::vector<std::byte> readBuf(kTestPageBytes);
+
+    // 1. Sync zero-quota overwrite with pre-captured fileGeneration=0 clears a prior failed state.
+    wb.recordUntrackedWriteFailure(file.fd(), 0, 0);
+    EXPECT_EQ(wb.stats().failedPages, 1u);
+    EXPECT_FALSE(wb.preflightReadSource(file.fd(), 0));
+    EXPECT_EQ(wb.stats().rejectedFailedReads, 1u);
+    EXPECT_FALSE(wb.readPageSync(file.fd(), 0, readBuf.data(), kTestPageBytes));
+    EXPECT_EQ(wb.stats().rejectedFailedReads, 2u);
+
+    ASSERT_TRUE(wb.writePageSync(nullptr, file.fd(), /*fileGeneration=*/0, 0, data1.data(), kTestPageBytes));
+    EXPECT_EQ(wb.stats().failedPages, 0u);
+    EXPECT_TRUE(wb.preflightReadSource(file.fd(), 0));
+    ASSERT_TRUE(wb.readPageSync(file.fd(), 0, readBuf.data(), kTestPageBytes));
+    EXPECT_EQ(readBuf, data1);
+
+    // 2. Async multi-piece writes on a previously failed zero-quota page:
+    //    - a stale untracked write (slot == nullptr, fileGeneration == 0) must NOT clear a newer failure;
+    //    - a tracked overwrite (allocated via prepareWriteSlotResolved because hasTrackedState() is true):
+    //      * partial failure keeps kFailed intact;
+    //      * full success clears kFailed cleanly and restores readable data.
+    DiskIoPoolCore pool(kTestPageBytes / 2, &wb);
+    ASSERT_EQ(pool.start(2, 0, /*detached=*/false), 2u);
+
+    wb.recordUntrackedWriteFailure(file.fd(), 0, kTestPageBytes);
+    EXPECT_FALSE(wb.checkUntrackedReadAllowed(file.fd(), kTestPageBytes, 0));
+
+    auto staleUntrackedTx = makeWriteTransfer(file.fd(), kTestPageBytes, data2.data(), kTestPageBytes);
+    pool.submit(staleUntrackedTx);
+    staleUntrackedTx->wait();
+    EXPECT_TRUE(staleUntrackedTx->ok.load());
+    EXPECT_EQ(wb.stats().failedPages, 1u);
+    EXPECT_FALSE(wb.preflightReadSource(file.fd(), kTestPageBytes));
+
+    setInjectedDiskWriteFailures(1);
+    auto failTx = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes, data2.data(), kTestPageBytes,
+        /*requireSlot=*/false, /*tryStage=*/false);
+    ASSERT_NE(failTx->writes[0].slot, nullptr);
+    pool.submit(failTx);
+    failTx->wait();
+    setInjectedDiskWriteFailures(0);
+    EXPECT_FALSE(failTx->ok.load());
+    EXPECT_EQ(wb.stats().failedPages, 1u);
+    EXPECT_FALSE(wb.preflightReadSource(file.fd(), kTestPageBytes));
+
+    auto okTx = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes, data3.data(), kTestPageBytes,
+        /*requireSlot=*/false, /*tryStage=*/false);
+    ASSERT_NE(okTx->writes[0].slot, nullptr);
+    pool.submit(okTx);
+    okTx->wait();
+    EXPECT_TRUE(okTx->ok.load());
+    EXPECT_EQ(wb.stats().failedPages, 0u);
+    EXPECT_TRUE(wb.preflightReadSource(file.fd(), kTestPageBytes));
+    ASSERT_TRUE(wb.readPageSync(file.fd(), kTestPageBytes, readBuf.data(), kTestPageBytes));
+    EXPECT_EQ(readBuf, data3);
+
+    pool.stop();
+    wb.discardPages(file.fd(), 0, gen);
+    wb.unregisterFile(file.fd(), gen);
+    wb.unregisterInstance(std::move(inst));
+}
+
 TEST(DiskCacheTierConfigTest, ValidateWriteBehindBounds)
 {
     std::string const tmpDir = std::filesystem::temp_directory_path().string();

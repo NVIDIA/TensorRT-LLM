@@ -754,6 +754,22 @@ void setSlotStateCounters(DiskPageSlotState& slot, DiskPageState newState, std::
     }
 }
 
+void logRejectedDiskRead(
+    char const* op, int fd, uint64_t fileGen, ssize_t pos, char const* reason, uint64_t rejectedCount) noexcept
+{
+    try
+    {
+        TLLM_LOG_ERROR(
+            "[kvCacheManagerV2Utils] %s rejecting disk read fd=%d fileGen=%llu pos=%lld reason=%s "
+            "rejectedFailedReads=%llu\n",
+            op, fd, static_cast<unsigned long long>(fileGen), static_cast<long long>(pos), reason,
+            static_cast<unsigned long long>(rejectedCount));
+    }
+    catch (...)
+    {
+    }
+}
+
 } // namespace
 
 bool DiskWriteBehindCore::isEmergencyFailedLocked(DiskPageKey const& key) const noexcept
@@ -1004,58 +1020,67 @@ bool DiskWriteBehindCore::preflightReadSourceResolved(
         return true;
     }
     DiskPageKey const key{fd, fileGen, pos};
-    std::unique_lock<std::mutex> lock(mPageMutex);
-    for (;;)
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
     {
-        if (isEmergencyFailedLocked(key))
+        std::unique_lock<std::mutex> lock(mPageMutex);
+        for (;;)
         {
-            ++mRejectedFailedReads;
-            return false;
-        }
-        auto it = mPages.find(key);
-        if (it == mPages.end())
-        {
-            return true;
-        }
-        auto const& slot = it->second;
-        if (slot->retiring)
-        {
-            ++mRejectedFailedReads;
-            return false;
-        }
-        if (slot->enqueuedWrites == 0)
-        {
-            if (slot->state == DiskPageState::kStaged)
+            if (isEmergencyFailedLocked(key))
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "emergency_failed";
+                break;
+            }
+            auto it = mPages.find(key);
+            if (it == mPages.end())
             {
                 return true;
             }
-            if (slot->state == DiskPageState::kFailed)
+            auto const& slot = it->second;
+            if (slot->retiring)
             {
-                ++mRejectedFailedReads;
-                return false;
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "slot_retiring";
+                break;
             }
-            if (slot->state == DiskPageState::kOnDisk && slot->activePhysicalThreads == 0)
+            if (slot->enqueuedWrites == 0)
             {
-                return true;
+                if (slot->state == DiskPageState::kStaged)
+                {
+                    return true;
+                }
+                if (slot->state == DiskPageState::kFailed)
+                {
+                    rejectCount = ++mRejectedFailedReads;
+                    rejectReason = "page_failed";
+                    break;
+                }
+                if (slot->state == DiskPageState::kOnDisk && slot->activePhysicalThreads == 0)
+                {
+                    return true;
+                }
             }
+            auto waitSlot = slot;
+            waitSlot->urgentReaders.fetch_add(1, std::memory_order_acq_rel);
+            // Publish urgentReaders BEFORE promoting queued background writes outside mPageMutex so submit() and
+            // promoteSlot() linearize under DiskIoPoolCore::mMutex without nested locks or lost promotions.
+            lock.unlock();
+            notifyUrgentReader(fd, pos);
+            lock.lock();
+            auto it2 = mPages.find(key);
+            if (it2 != mPages.end() && it2->second.get() == waitSlot.get() && !waitSlot->retiring
+                && (waitSlot->enqueuedWrites > 0 || waitSlot->state == DiskPageState::kStaging
+                    || waitSlot->state == DiskPageState::kDirectWriting
+                    || (waitSlot->state == DiskPageState::kOnDisk && waitSlot->activePhysicalThreads > 0)))
+            {
+                mPageCv.wait(lock);
+            }
+            waitSlot->urgentReaders.fetch_sub(1, std::memory_order_acq_rel);
         }
-        auto waitSlot = slot;
-        waitSlot->urgentReaders.fetch_add(1, std::memory_order_acq_rel);
-        // Publish urgentReaders BEFORE promoting queued background writes outside mPageMutex so submit() and
-        // promoteSlot() linearize under DiskIoPoolCore::mMutex without nested locks or lost promotions.
-        lock.unlock();
-        notifyUrgentReader(fd, pos);
-        lock.lock();
-        auto it2 = mPages.find(key);
-        if (it2 != mPages.end() && it2->second.get() == waitSlot.get() && !waitSlot->retiring
-            && (waitSlot->enqueuedWrites > 0 || waitSlot->state == DiskPageState::kStaging
-                || waitSlot->state == DiskPageState::kDirectWriting
-                || (waitSlot->state == DiskPageState::kOnDisk && waitSlot->activePhysicalThreads > 0)))
-        {
-            mPageCv.wait(lock);
-        }
-        waitSlot->urgentReaders.fetch_sub(1, std::memory_order_acq_rel);
     }
+    logRejectedDiskRead("preflightReadSource", fd, fileGen, pos, rejectReason, rejectCount);
+    return false;
 }
 
 size_t DiskWriteBehindCore::processCapacityBytes() const noexcept
@@ -1359,61 +1384,75 @@ DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, D
         }
     }
     DiskPageKey const key{fd, fileGen, pos};
-
-    std::lock_guard<std::mutex> lock(mPageMutex);
-    switch (pin.kind)
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
     {
-    case DiskReadTaskPin::Kind::kDiskUntracked:
-    case DiskReadTaskPin::Kind::kDiskPinned: return DiskReadBeginStatus::kReadFromDisk;
-    case DiskReadTaskPin::Kind::kStaged: stagedOut = pin.stagedPage; return DiskReadBeginStatus::kServeFromStaged;
-    case DiskReadTaskPin::Kind::kFailed: return DiskReadBeginStatus::kFailed;
-    case DiskReadTaskPin::Kind::kUnpinned: break;
-    }
-
-    if (isEmergencyFailedLocked(key))
-    {
-        ++mRejectedFailedReads;
-        pin.kind = DiskReadTaskPin::Kind::kFailed;
-        return DiskReadBeginStatus::kFailed;
-    }
-    auto it = mPages.find(key);
-    if (it == mPages.end())
-    {
-        pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
-        return DiskReadBeginStatus::kReadFromDisk;
-    }
-    auto const& slot = it->second;
-    if (slot->retiring)
-    {
-        ++mRejectedFailedReads;
-        pin.kind = DiskReadTaskPin::Kind::kFailed;
-        return DiskReadBeginStatus::kFailed;
-    }
-    switch (slot->state)
-    {
-    case DiskPageState::kStaged:
-        pin.kind = DiskReadTaskPin::Kind::kStaged;
-        pin.stagedPage = slot->stagedPage;
-        stagedOut = pin.stagedPage;
-        return DiskReadBeginStatus::kServeFromStaged;
-    case DiskPageState::kFailed:
-        ++mRejectedFailedReads;
-        pin.kind = DiskReadTaskPin::Kind::kFailed;
-        return DiskReadBeginStatus::kFailed;
-    case DiskPageState::kStaging:
-    case DiskPageState::kDirectWriting:
-        observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
-        return DiskReadBeginStatus::kWaitOlder;
-    case DiskPageState::kOnDisk:
-        if (slot->activePhysicalThreads > 0)
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        switch (pin.kind)
         {
-            observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
-            return DiskReadBeginStatus::kWaitOlder;
+        case DiskReadTaskPin::Kind::kDiskUntracked:
+        case DiskReadTaskPin::Kind::kDiskPinned: return DiskReadBeginStatus::kReadFromDisk;
+        case DiskReadTaskPin::Kind::kStaged: stagedOut = pin.stagedPage; return DiskReadBeginStatus::kServeFromStaged;
+        case DiskReadTaskPin::Kind::kFailed: return DiskReadBeginStatus::kFailed;
+        case DiskReadTaskPin::Kind::kUnpinned: break;
         }
-        ++slot->activeReaders;
-        pin.kind = DiskReadTaskPin::Kind::kDiskPinned;
-        pin.pinnedSlot = slot;
-        return DiskReadBeginStatus::kReadFromDisk;
+
+        if (isEmergencyFailedLocked(key))
+        {
+            rejectCount = ++mRejectedFailedReads;
+            rejectReason = "emergency_failed";
+            pin.kind = DiskReadTaskPin::Kind::kFailed;
+        }
+        else
+        {
+            auto it = mPages.find(key);
+            if (it == mPages.end())
+            {
+                pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
+                return DiskReadBeginStatus::kReadFromDisk;
+            }
+            auto const& slot = it->second;
+            if (slot->retiring)
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "slot_retiring";
+                pin.kind = DiskReadTaskPin::Kind::kFailed;
+            }
+            else
+            {
+                switch (slot->state)
+                {
+                case DiskPageState::kStaged:
+                    pin.kind = DiskReadTaskPin::Kind::kStaged;
+                    pin.stagedPage = slot->stagedPage;
+                    stagedOut = pin.stagedPage;
+                    return DiskReadBeginStatus::kServeFromStaged;
+                case DiskPageState::kFailed:
+                    rejectCount = ++mRejectedFailedReads;
+                    rejectReason = "page_failed";
+                    pin.kind = DiskReadTaskPin::Kind::kFailed;
+                    break;
+                case DiskPageState::kStaging:
+                case DiskPageState::kDirectWriting:
+                    observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
+                    return DiskReadBeginStatus::kWaitOlder;
+                case DiskPageState::kOnDisk:
+                    if (slot->activePhysicalThreads > 0)
+                    {
+                        observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
+                        return DiskReadBeginStatus::kWaitOlder;
+                    }
+                    ++slot->activeReaders;
+                    pin.kind = DiskReadTaskPin::Kind::kDiskPinned;
+                    pin.pinnedSlot = slot;
+                    return DiskReadBeginStatus::kReadFromDisk;
+                }
+            }
+        }
+    }
+    if (rejectReason != nullptr)
+    {
+        logRejectedDiskRead("tryBeginReadTask", fd, fileGen, pos, rejectReason, rejectCount);
     }
     return DiskReadBeginStatus::kFailed;
 }
@@ -1486,6 +1525,7 @@ void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGener
                 return;
             }
             released = std::move(slot->stagedPage);
+            ++slot->latestSeq;
             slot->stagedSeq = 0;
             slot->flushPermanentlyFailed = false;
             setSlotStateCounters(*slot, DiskPageState::kFailed, mStagedPages, mFailedPages);
@@ -1511,9 +1551,15 @@ void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGener
             catch (...)
             {
                 recordEmergencyFailureLocked(key);
-                TLLM_LOG_ERROR(
-                    "[kvCacheManagerV2Utils] failed to allocate slot for failed disk write; recorded in fail-closed "
-                    "fallback\n");
+                try
+                {
+                    TLLM_LOG_ERROR(
+                        "[kvCacheManagerV2Utils] failed to allocate slot for failed disk write; recorded in "
+                        "fail-closed fallback\n");
+                }
+                catch (...)
+                {
+                }
             }
         }
         mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1538,16 +1584,28 @@ bool DiskWriteBehindCore::checkUntrackedReadAllowed(int fd, ssize_t pos, uint64_
         fileGeneration = resolvedGen;
     }
     DiskPageKey const key{fd, fileGeneration, pos};
-    std::lock_guard<std::mutex> lock(mPageMutex);
-    if (isEmergencyFailedLocked(key))
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
     {
-        ++mRejectedFailedReads;
-        return false;
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (isEmergencyFailedLocked(key))
+        {
+            rejectCount = ++mRejectedFailedReads;
+            rejectReason = "emergency_failed";
+        }
+        else
+        {
+            auto it = mPages.find(key);
+            if (it != mPages.end() && (it->second->retiring || it->second->state == DiskPageState::kFailed))
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = it->second->retiring ? "slot_retiring" : "page_failed";
+            }
+        }
     }
-    auto it = mPages.find(key);
-    if (it != mPages.end() && (it->second->retiring || it->second->state == DiskPageState::kFailed))
+    if (rejectReason != nullptr)
     {
-        ++mRejectedFailedReads;
+        logRejectedDiskRead("checkUntrackedReadAllowed", fd, fileGeneration, pos, rejectReason, rejectCount);
         return false;
     }
     return true;
@@ -1619,14 +1677,17 @@ bool DiskWriteBehindCore::readPageSync(int fd, ssize_t pos, void* dst, ssize_t n
 
     std::shared_ptr<StagedDiskPage> staged;
     std::shared_ptr<DiskPageSlotState> pinned;
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
     {
         std::unique_lock<std::mutex> lock(mPageMutex);
         for (;;)
         {
             if (isEmergencyFailedLocked(key))
             {
-                ++mRejectedFailedReads;
-                return false;
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "emergency_failed";
+                break;
             }
             auto it = mPages.find(key);
             if (it == mPages.end())
@@ -1636,8 +1697,9 @@ bool DiskWriteBehindCore::readPageSync(int fd, ssize_t pos, void* dst, ssize_t n
             auto const& slot = it->second;
             if (slot->retiring)
             {
-                ++mRejectedFailedReads;
-                return false;
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "slot_retiring";
+                break;
             }
             // Wait only for already-activated writes; never block on enqueuedWrites, which may belong to a later
             // write queued behind this read callback on the same CUDA stream.
@@ -1653,8 +1715,9 @@ bool DiskWriteBehindCore::readPageSync(int fd, ssize_t pos, void* dst, ssize_t n
             }
             if (slot->state == DiskPageState::kFailed)
             {
-                ++mRejectedFailedReads;
-                return false;
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "page_failed";
+                break;
             }
             if (slot->activePhysicalThreads > 0)
             {
@@ -1665,6 +1728,11 @@ bool DiskWriteBehindCore::readPageSync(int fd, ssize_t pos, void* dst, ssize_t n
             pinned = slot;
             break;
         }
+    }
+    if (rejectReason != nullptr)
+    {
+        logRejectedDiskRead("readPageSync", fd, fileGen, pos, rejectReason, rejectCount);
+        return false;
     }
 
     if (staged != nullptr)
@@ -1711,7 +1779,21 @@ bool DiskWriteBehindCore::writePageSync(std::shared_ptr<DiskPageSlotState> const
     std::shared_ptr<DiskPageSlotState> activeSlot = slot;
     if (activeSlot == nullptr)
     {
-        // Tracked state exists elsewhere; check whether this specific key has an entry.
+        std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+        if (fileGeneration == 0 || mHasEmergencyFailure.load(std::memory_order_acquire))
+        {
+            uint64_t resolvedGen = 0;
+            resolveFile(fd, resolvedGen, resolvedInst);
+            if (fileGeneration == 0)
+            {
+                fileGeneration = resolvedGen;
+            }
+            if (resolvedGen != fileGeneration)
+            {
+                resolvedInst.reset();
+            }
+        }
+        // Tracked state exists elsewhere; check whether this specific key has an entry or emergency failure.
         DiskPageKey const key{fd, fileGeneration, pos};
         std::lock_guard<std::mutex> lock(mPageMutex);
         auto it = mPages.find(key);
@@ -1719,6 +1801,27 @@ bool DiskWriteBehindCore::writePageSync(std::shared_ptr<DiskPageSlotState> const
         {
             activeSlot = it->second;
             ++activeSlot->enqueuedWrites;
+        }
+        else if (it == mPages.end() && !mEmergencyFailedOverflow && isEmergencyFailedLocked(key))
+        {
+            try
+            {
+                auto newSlot = std::make_shared<DiskPageSlotState>();
+                newSlot->key = key;
+                newSlot->ownerInstance = resolvedInst;
+                newSlot->enqueuedWrites = 1;
+                mPages.emplace(key, newSlot);
+                if (resolvedInst != nullptr)
+                {
+                    resolvedInst->trackedSlots.fetch_add(1, std::memory_order_release);
+                }
+                mTrackedPages.store(mPages.size(), std::memory_order_release);
+                activeSlot = std::move(newSlot);
+            }
+            catch (...)
+            {
+                // Stay fail-closed in mEmergencyFailed if slot allocation still fails under OOM.
+            }
         }
     }
     if (activeSlot == nullptr)

@@ -1417,6 +1417,10 @@ DiskCacheLevelStorage::DiskCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> 
 DiskCacheLevelStorage::~DiskCacheLevelStorage()
 {
     KVCM2_POISON_ON_EXCEPT([this]() { destroy(); });
+    if (mWriteBehindInstance != nullptr)
+    {
+        unregisterDiskWriteBehindInstance(std::move(mWriteBehindInstance));
+    }
 }
 
 void DiskCacheLevelStorage::destroy()
