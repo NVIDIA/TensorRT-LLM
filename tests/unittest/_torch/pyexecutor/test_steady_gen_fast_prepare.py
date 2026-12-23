@@ -25,6 +25,8 @@ from tensorrt_llm.llmapi import CudaGraphConfig
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 
+pytestmark = pytest.mark.post_merge
+
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 TOKENS_PER_BLOCK = 4

@@ -569,6 +569,7 @@ def test_python_runtime_rejects_cpp_mamba_manager():
         )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("runtime", [None, "CPP"])
 def test_cpp_runtime_keeps_cpp_mamba_manager(monkeypatch, runtime):
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)

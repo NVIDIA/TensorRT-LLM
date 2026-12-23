@@ -130,7 +130,9 @@ def test_v2_dsa_indexer_page_mapping(manager_type: type, has_mapping: bool) -> N
     assert is_k31_dsa_cache_manager(manager) is has_mapping
 
 
-@pytest.mark.parametrize("manager_type", [DSACacheManager, DSACacheManagerV2])
+@pytest.mark.parametrize(
+    "manager_type", [pytest.param(DSACacheManager, marks=pytest.mark.post_merge), DSACacheManagerV2]
+)
 def test_native_dsa_managers_keep_their_page_mapping(manager_type: type) -> None:
     assert is_dsa_cache_manager(object.__new__(manager_type))
 

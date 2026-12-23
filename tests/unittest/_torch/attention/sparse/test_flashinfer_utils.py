@@ -120,6 +120,7 @@ def test_split_extra_rejects_empty_compressed_output() -> None:
         )
 
 
+@pytest.mark.post_merge
 def test_dsa_cache_size_estimation_allows_missing_kv_cache_config() -> None:
     class FakeModelConfig:
         pretrained_config = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)

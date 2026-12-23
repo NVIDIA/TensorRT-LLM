@@ -545,23 +545,17 @@ def test_mla_helix_fp4_rejected_before_context_dispatch(cached_tokens) -> None:
     backend.append_fp4_mla_context_cache.assert_not_called()
 
 
-# Pre-merge cells cover both KV cache managers, both KV cache dtypes, single
-# and multi-layer caches, standard and MTP decode (q=1, 4), and short/long/
-# large-batch/random prompt shapes while marking the remaining cross-product
-# post_merge. Partial-dict cells let pre_merge_cells.py fail collection if a
-# referenced parameter value drifts.
-# (kv_cache_dtype, num_layers, generation_seq_len_q, context_sequence_lengths index, v2_kv_cache or None for both)
+# Pre-merge checks the V2 manager with both cache dtypes and both decode widths.
+# Each cell selects a dtype, layer count, query length and prompt batch index.
 _MLA_PRE_MERGE = [
-    (torch.bfloat16, 1, 1, 0, None),
-    (torch.bfloat16, 2, 4, 1, None),
-    (torch.bfloat16, 1, 1, 4, True),
-    (torch.bfloat16, 1, 4, 2, True),
-    (torch.bfloat16, 2, 1, 3, False),
-    (torch.bfloat16, 1, 1, 5, True),
-    (torch.float8_e4m3fn, 1, 1, 0, None),
-    (torch.float8_e4m3fn, 2, 4, 3, True),
-    (torch.float8_e4m3fn, 1, 4, 1, False),
-    (torch.float8_e4m3fn, 2, 1, 5, True),
+    (torch.bfloat16, 1, 1, 0),
+    (torch.bfloat16, 2, 4, 1),
+    (torch.bfloat16, 1, 1, 4),
+    (torch.bfloat16, 1, 4, 2),
+    (torch.bfloat16, 1, 1, 5),
+    (torch.float8_e4m3fn, 1, 1, 0),
+    (torch.float8_e4m3fn, 2, 4, 3),
+    (torch.float8_e4m3fn, 2, 1, 5),
 ]
 
 PRE_MERGE_CELLS = {
@@ -574,11 +568,16 @@ PRE_MERGE_CELLS = {
         context_sequence_lengths[lens_idx],
         "generation_seq_len_q":
         q_len,
-        **({} if v2 is None else {
-               "v2_kv_cache": v2
-           }),
-    } for dtype, layers, q_len, lens_idx, v2 in _MLA_PRE_MERGE
+        "v2_kv_cache":
+        True,
+    } for dtype, layers, q_len, lens_idx in _MLA_PRE_MERGE
                            if dtype in kv_cache_dtype_list],
+    "test_attention_mla_flashinfer": [{
+        "v2_kv_cache": True
+    }],
+    "test_attention_mla_cute_dsl_autotune": [{
+        "v2_kv_cache": True
+    }],
 }
 
 

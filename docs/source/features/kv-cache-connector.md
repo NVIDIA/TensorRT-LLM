@@ -1,8 +1,15 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # KV Cache Connector
 
 The KV Cache Connector is a flexible interface in TensorRT-LLM that enables remote or external access to the Key-Value (KV) cache. It allows developers to implement custom logic for loading, saving, and managing KV cache blocks, extending the capabilities of the standard KV cache manager.
 
-This document explains the KV Cache Connector architecture, common use cases, and provides a detailed walkthrough of the included example.
+Use the default KV cache manager V2. For existing V1 deployments, see
+[Migrating from V1](kvcache.md#migrating-from-v1). Connectors require
+`max_beam_width=1`, pipeline parallel size 1 and context parallel size 1.
+Models with recurrent state, such as Mamba hybrids, cannot use a connector.
+For multiple attention windows, see [Running under VSWA](#running-under-vswa).
 
 Connectors see only real requests: CUDA-graph warmup and padding dummy requests never reach a
 connector callback.
@@ -167,37 +174,37 @@ slot may hold several runs. For a model with uniform layer shapes the buffers co
 region spanning the whole slot, which is the whole-page transfer. A group with more than one region
 must be addressed region by region.
 
-The addresses are device addresses, and they stay valid because every cache tier below GPU is
-rejected at bring-up while a connector is attached. See [KV cache tiers](#kv-cache-tiers-are-gpu-only-under-a-connector).
+The connector registers GPU addresses. If the manager moves a page to
+another tier, it can assign that GPU slot to a different request.
 
-##### KV cache tiers are GPU-only under a connector
+<a id="kv-cache-tiers-are-gpu-only-under-a-connector"></a>
 
-A connector registers device addresses and holds them across iterations. Evicting a page to another
-tier reassigns its GPU slot underneath the connector, so with a connector attached:
+##### KV cache tiers with a connector
 
-* Setting `KvCacheConfig.host_cache_size` or `KvCacheConfig.disk_cache_size` above zero **fails at
-  bring-up**, with a message naming both settings.
-* Leaving `host_cache_size` unset **drops the host tier** rather than failing, with a log line. That
-  tier is provisioned automatically only to give the `MAX_UTILIZATION` scheduler somewhere to spill
-  to via suspend/resume, which a connector run does not use.
-* `enable_kv_pool_rebalance` is **ignored** — startup and inference continue, and the rebalance
-  simply never runs. Rebalance suspends every active request and runs a defragmenting migration that
-  reassigns the same page slots a tier eviction would.
+By default, V2 keeps the internal cache on the GPU when a connector moves KV.
+The connector can still store data externally. The following limits protect
+registered addresses.
 
-The practical consequence is that a KV-exhausted connector deployment has no secondary tier to
-fall back on. The remedies are `kv_cache_config.max_tokens`,
-`kv_cache_config.free_gpu_memory_fraction`, or lowering `max_num_tokens` to hand memory back to the
-KV pool; the scheduler's exhaustion error says so directly when a connector is attached.
+* V2 drops the automatic host tier. Explicit host or disk tiers cause a startup
+  error. Set `host_cache_size` and `disk_cache_size` to zero. Leave
+  `remote_cache_config.level` unset.
+* V2 skips pool rebalancing because migration can reassign registered slots.
+* If GPU memory runs out, adjust `kv_cache_config.max_tokens` or
+  `kv_cache_config.free_gpu_memory_fraction`. Reducing `max_num_tokens` can
+  also make more memory available to the KV pool.
+
+A capacity-only connector transfers no KV and can keep lower tiers.
+A worker that declares `accepts_cache_tiers_below_gpu` must load synchronously
+during the allocation iteration. It must never access those GPU pages later.
+Only such workers can keep lower tiers while transferring KV.
 
 ##### Block reuse alongside the connector
 
-* Specify `KvCacheConfig.enable_block_reuse=True` alongside a connector. Without it the connector's
-  prefix is never honoured: either the combination is rejected at start-up, or the lookup, the reads
-  and the device copies are performed and discarded, at no correctness cost but at full latency
-  cost.
-* The start-up check reads the value the cache resolved, not the one you passed: some quantization
-  algorithms, some SM versions and hybrid linear models turn block reuse off on their own, so this
-  error can appear without the flag being set anywhere in your configuration.
+A V2 connector that transfers KV requires `enable_block_reuse=True`.
+Startup checks the effective setting even when the worker accepts lower tiers.
+Some model, quantization and GPU combinations disable reuse automatically.
+In that case, startup fails to prevent the connector from returning incorrect
+prefix data. This check does not apply to capacity-only connectors.
 
 ##### A page slot must not be reassigned underneath the connector
 
@@ -208,19 +215,20 @@ following configuration limits at bring-up.
 
 | Configuration | Mechanism |
 |---|---|
-| Speculative decoding, outside the [speculative-prefill-only mode](#speculative-decoding-on-a-disaggregated-context-server) | Rejected draft tokens shrink a request's page list, and the freed slot goes to whichever request allocates next. The connector is never told the tail block moved. |
+| Speculative decoding with a KV transfer connector outside the [supported context server modes](#speculative-decoding-on-a-disaggregated-context-server) | Rejection of draft tokens shortens the page list. Another request can acquire a released slot without the connector's knowledge. |
 | A capacity scheduler policy other than `GUARANTEED_NO_EVICT` with KV cache manager V1 | V1 does not reset the connector block delta when a request is destroyed and replayed. V2 resets that state and permits replay; an active connector load retains its allocation until completion. |
-| A host or disk cache tier | Tier eviction reassigns the GPU slot. See [KV cache tiers are GPU-only under a connector](#kv-cache-tiers-are-gpu-only-under-a-connector). |
-
-The exact set the runtime refuses depends on your cache configuration; the bring-up error is
-authoritative. Outside the speculative-prefill-only mode below, speculative decoding is unsupported
-with a connector wherever it is not refused — the same page-list shrink happens there.
+| A lower tier with a connector that retains GPU addresses | Tier eviction reassigns the GPU slot. See [KV cache tiers with a connector](#kv-cache-tiers-with-a-connector). |
 
 ##### Speculative decoding on a disaggregated context server
 
-A context-only request never rejects a draft token, so on a disaggregated context server its page
-list only grows. There, one-model speculative decoding may run next to a connector
-(speculative-prefill-only mode) when all of the following hold:
+For DSpark with a KV transfer connector, set `kv_connector_config.context_only=True`
+on the V2 context server. The generation server verifies draft tokens.
+The context server rejects requests that require decoding. It accepts context-only
+requests and single-token requests with beam width one.
+
+For one-model MTP or EAGLE3, use speculative-prefill-only mode. A context-only
+request never rejects draft tokens, so its page list only grows. The following
+conditions apply.
 
 * The KV cache manager is `KVCacheManagerV2`, and `cache_transceiver_config.backend` is set.
 * Speculative decoding is one-model MTP or EAGLE3, and the draft layers share the target KV cache.
@@ -453,11 +461,9 @@ A disaggregated server with KV cache manager V2 can reserve logical GPU-page hea
 admitted request to finish; it does not allocate those pages early. The reservation is opt-in: a
 server qualifies only when no tier sits below GPU and either its connector's worker declares
 [`requires_completion_reservation`](#2-worker-interface-kvcacheconnectorworker) or its
-`kv_cache_config.enable_disagg_completion_reservation` (prototype, `False` by default) is set. A
-connector that transfers KV leaves no such tier, because the host tier is dropped automatically and
-the others are refused at bring-up (see
-[KV cache tiers](#kv-cache-tiers-are-gpu-only-under-a-connector)), so its declaration is enough. A
-server with neither keeps its existing admission, `host_cache_size=0` included, whether it has no
+`kv_cache_config.enable_disagg_completion_reservation` (prototype, `False` by default) is set.
+Check the [resolved cache tiers](#kv-cache-tiers-with-a-connector)
+if your connector allows lower tiers. A server with neither keeps its existing admission, `host_cache_size=0` included, whether it has no
 connector, a capacity-only one, or one that does not declare it. The Mooncake store connector
 declares it. The reservation covers
 full-attention models only, without beam search or pipeline
@@ -676,15 +682,14 @@ A failed load reported through `reports_failed_loads` restarts only that request
 other connector errors stay fail-stop. When peers skip an iteration, an owner waits for the loads
 it started and keeps the allocations it already reported to the connector for the retry.
 
-ADP requires `KVCacheManagerV2`; an explicit V1 selection is rejected before
-connector construction. A feature such as `SleepConfig` that selects V1 is incompatible with ADP connectors.
+ADP requires `KVCacheManagerV2`. Startup rejects explicit V1 selection before
+connector construction. `SleepConfig` keeps V2 selected. A connector that
+transfers KV prevents [KV release during sleep](sleep-wakeup.md#v2-compatibility).
 PP=1, CP=1 and beam width 1 are required. V2 layer-group layout and callbacks
 are used directly. A backend must implement both grouped callbacks for multiple
-layer groups; the existing layout validation remains in place. Internal host
-or disk tiers and Mamba/hybrid state remain unsupported. Speculative decoding
-is supported only in the
-[speculative-prefill-only mode](#speculative-decoding-on-a-disaggregated-context-server),
-for which both classes declare `supports_speculative_prefill` as well.
+layer groups. The [tier restrictions](#kv-cache-tiers-with-a-connector)
+also apply. For [one-model speculative prefill](#speculative-decoding-on-a-disaggregated-context-server),
+both classes must also declare `supports_speculative_prefill`.
 The [`mooncake-store`](#mooncake-store) connector declares `supports_attention_dp` and
 `supports_speculative_prefill`; see
 [its notes on attention data parallelism and speculative prefill](#attention-data-parallelism-and-speculative-prefill).
@@ -893,7 +898,7 @@ reused prefix, and prompt KV reaches decode over the cache transceiver rather th
 pool, so decode-side traffic would cost bandwidth for no hits. Because such a rank registers no
 page addresses with the pool, it is also exempt from everything that exists to protect them: it
 keeps its own host and disk cache tiers, including the host tier
-[`MAX_UTILIZATION` suspends pages into](#kv-cache-tiers-are-gpu-only-under-a-connector), and pays
+[`MAX_UTILIZATION` suspends pages into](#kv-cache-tiers-with-a-connector), and pays
 no per-request or per-layer connector cost.
 
 ### Pool eviction
@@ -1176,7 +1181,7 @@ debug log level (`TLLM_LOG_LEVEL=debug`) the same report is logged before regist
 
 The pools are registered once, at startup, and stay registered until shutdown. That is only valid
 while the memory behind them stays mapped, which is why `enable_kv_pool_rebalance` is
-[ignored under a connector](#kv-cache-tiers-are-gpu-only-under-a-connector): a rebalance remaps
+[ignored under a connector](#kv-cache-tiers-with-a-connector): a rebalance remaps
 pool memory, and every range would have to be unregistered before it is unmapped and registered
 again afterwards.
 

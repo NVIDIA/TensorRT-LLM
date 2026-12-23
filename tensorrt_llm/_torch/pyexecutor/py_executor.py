@@ -2603,8 +2603,8 @@ class PyExecutor:
             if speculative_prefill_only and not capacity_only and not is_kv_cache_manager_v2:
                 raise NotImplementedError(
                     "KV connector speculative-prefill-only mode requires "
-                    "KVCacheManagerV2; disable the incompatible SleepConfig "
-                    "that selects V1.")
+                    "KVCacheManagerV2. Set "
+                    "kv_cache_config.use_kv_cache_manager_v2=True.")
 
             if self.enable_attention_dp and not is_kv_cache_manager_v2:
                 raise NotImplementedError(

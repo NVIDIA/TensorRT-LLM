@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Sampling
 
 The PyTorch backend supports a wide variety of features, listed below:
@@ -492,8 +495,9 @@ The following are not supported:
 - **Pipelined KV transfer** (`cache_transceiver_config.enable_pipelined_transfer`). Admission
   rejects a context-only request whose beam width is greater than 1.
 - **The C++ transceiver** (`transceiver_runtime: CPP`), which transfers beam width 1 only.
-- **Hybrid Mamba and sparse-attention models.** Creating KV cache manager V2 fails at startup
-  when `max_beam_width > 1`.
+- **Recurrent hybrid models, dedicated sparse KV managers, and FP4 MLA KV caches.**
+  [Skip Softmax Attention](kvcache.md#beam-search) uses the dense manager.
+  With beam search, only its prefill threshold applies.
 - **KV cache connectors** (`kv_connector_config`). The executor fails at startup when
   `max_beam_width > 1`.
 

@@ -397,6 +397,7 @@ def test_SamplingConfig_is_executor_alias():
     assert unpickled.seed == 7
 
 
+@pytest.mark.post_merge
 def test_KvCache_events_binding():
     stream = torch.cuda.Stream()
     max_sequence_length = 10

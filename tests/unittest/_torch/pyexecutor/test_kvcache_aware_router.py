@@ -624,6 +624,7 @@ class TestKVCacheAwareADPRouterWarmup:
 # ---- Tests for V1 KVCacheManager.probe_prefix_match_length ----
 
 
+@pytest.mark.post_merge
 class TestProbeOnV1KVCacheManager:
     """Test probe_prefix_match_length on v1 (C++) KVCacheManager using mocks."""
 

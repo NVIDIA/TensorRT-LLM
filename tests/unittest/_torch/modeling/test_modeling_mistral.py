@@ -230,6 +230,7 @@ def test_mistral_3_vlm_disable_mm_encoder_skips_vision_modules(mistral_small_3_1
         model.encode_multimodal_inputs([multimodal_params])
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("quant_algo", [None, "FP8"])
 def test_mistral_3_vlm_sanity(mistral_small_3_1_24b_config, quant_algo):
     if quant_algo == "FP8" and getSMVersion() < 89:
@@ -343,6 +344,7 @@ def test_mistral_3_vlm_sanity(mistral_small_3_1_24b_config, quant_algo):
         assert input_ids.shape == logits.shape[:-1]
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     "backend, use_cuda_graph",
     [

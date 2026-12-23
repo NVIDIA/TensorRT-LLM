@@ -2284,7 +2284,12 @@ def test_remote_tail_source_with_empty_prefix_remains_schedulable(
 
 @pytest.mark.parametrize(
     ("manager_cls", "enable_spec_decode"),
-    [(None, False), (None, True), (KVCacheManager, True), (KVCacheManagerV2, True)],
+    [
+        (None, False),
+        (None, True),
+        pytest.param(KVCacheManager, True, marks=pytest.mark.post_merge),
+        (KVCacheManagerV2, True),
+    ],
 )
 @pytest.mark.parametrize("accepted", [False, True])
 def test_disagg_generation_model_state_is_prepared_after_first_token(
@@ -2433,7 +2438,7 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     assert not executor._prefetched_request_ids
 
 
-@pytest.mark.parametrize("is_v2", [False, True])
+@pytest.mark.parametrize("is_v2", [pytest.param(False, marks=pytest.mark.post_merge), True])
 @pytest.mark.parametrize("forward_fails", [False, True])
 def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fails: bool) -> None:
     batch = ScheduledRequests()
@@ -3004,15 +3009,18 @@ def _cancel_requests(executor, requests):
     executor._handle_canceled_requests()
 
 
-def _cross_kv_reservation(request):
-    """Return what V2 admission and the V1 cross manager reserve for a context step."""
-    v1_manager = object.__new__(KVCacheManager)
-    v1_manager._preprepared_dummy_request_ids = set()
-    v1_manager.kv_connector_manager = None
-    return (
-        KVCacheV2Scheduler._needs_cross_context_allocation(request),
-        v1_manager._context_seq_len(request, is_cross=True),
-    )
+def _assert_cross_kv_reservation(
+    request: LlmRequest, use_v2: bool, *, expected_length: int | None
+) -> None:
+    if use_v2:
+        assert KVCacheV2Scheduler._needs_cross_context_allocation(request) is (
+            expected_length is not None
+        )
+    else:
+        manager = object.__new__(KVCacheManager)
+        manager._preprepared_dummy_request_ids = set()
+        manager.kv_connector_manager = None
+        assert manager._context_seq_len(request, is_cross=True) == expected_length
 
 
 def _forward_context_step(executor, requests):
@@ -3037,7 +3045,8 @@ def recorded_streams():
 @pytest.mark.parametrize(
     "tp_size, sync", [(1, False), (2, False), (1, True)], ids=["tp1_async", "tp2_inline", "sync"]
 )
-def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorded_streams):
+@pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
+def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorded_streams, use_v2):
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor(tp_size)
 
@@ -3047,7 +3056,7 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert torch.equal(request.py_encoder_output, result.hidden_states)
     assert set(executor.inflight_req_ids) == set()
     assert executor.pending_encoder_steps == []
-    assert _cross_kv_reservation(request) == (True, 5)
+    _assert_cross_kv_reservation(request, use_v2, expected_length=5)
 
     output_ptr = request.py_encoder_output.data_ptr()
     _forward_context_step(executor, [request])
@@ -3055,12 +3064,12 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert recorded_streams == [(output_ptr, executor.execution_stream)]
     assert request.py_encoder_output is None
     assert request.py_encoder_output_ready_event is None
-    assert _cross_kv_reservation(request) == (False, None)
+    _assert_cross_kv_reservation(request, use_v2, expected_length=None)
 
     # Later chunks and decode steps neither project nor reserve cross-KV again.
     _forward_context_step(executor, [request])
     assert len(recorded_streams) == 1
-    assert _cross_kv_reservation(request) == (False, None)
+    _assert_cross_kv_reservation(request, use_v2, expected_length=None)
 
 
 def test_cancel_before_submission_leaves_the_encoder_window():
@@ -3141,19 +3150,22 @@ def test_encoder_failure_fails_only_unfinished_requests(tp_size, sync, failure):
 
 
 @pytest.mark.parametrize("encoder_input", ["token", "feature"])
-@pytest.mark.parametrize("pause", ["v1_pause", "v2_recompute"])
+@pytest.mark.parametrize(
+    "pause", [pytest.param("v1_pause", marks=pytest.mark.post_merge), "v2_recompute"]
+)
 def test_recompute_projects_cross_kv_once_per_cycle(encoder_input, pause, recorded_streams):
+    use_v2 = pause == "v2_recompute"
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor()
 
     for cycle in range(2):
         _run_encoder_step_and_poll(executor, [request])
         assert request.state == LlmRequestState.CONTEXT_INIT
-        assert _cross_kv_reservation(request) == (True, 5)
+        _assert_cross_kv_reservation(request, use_v2, expected_length=5)
 
         _forward_context_step(executor, [request])
         assert len(recorded_streams) == cycle + 1
-        assert _cross_kv_reservation(request) == (False, None)
+        _assert_cross_kv_reservation(request, use_v2, expected_length=None)
 
         request.context_chunk_size = request.context_remaining_length
         request.move_to_next_context_chunk()
@@ -3587,12 +3599,14 @@ class TestDisaggTerminationGuard:
         req = _make_request(complete_state=False, transmission_state=False)
         assert _classify_termination(req, False, False, False) == "terminate"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_terminates_non_complete(self):
         """With partial reuse, non-CONTEXT_COMPLETE requests are terminated."""
         for complete, transmission in [(False, True), (False, False)]:
             req = _make_request(complete, transmission)
             assert _classify_termination(req, True, False, False) == "terminate"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_early_terminate_is_pp1_only(self):
         """Early termination of an in-transmission ctx request is a PP=1-only
         optimization. Under PP>1 it is skipped here and terminated later via
@@ -3602,11 +3616,13 @@ class TestDisaggTerminationGuard:
         req = _make_request(complete_state=False, transmission_state=True)
         assert _classify_termination(req, True, False, False, pp_size=4) == "skip"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_skips_context_complete(self):
         """With partial reuse, CONTEXT_COMPLETE still goes to stats only."""
         req = _make_request(complete_state=True, transmission_state=False)
         assert _classify_termination(req, True, False, False) == "stats_only"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_disabled_by_vswa(self):
         """VSWA disables partial reuse path, falling back to normal logic."""
         req = _make_request(complete_state=False, transmission_state=True)
@@ -4009,7 +4025,9 @@ def _expected_schedule_calls(executor: PyExecutor, manager_kind: str) -> list[tu
     return prepare + [("schedule", executor.active_requests, executor.inflight_req_ids)]
 
 
-@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
+@pytest.mark.parametrize(
+    "manager_kind", ["hook", "none", pytest.param("v1", marks=pytest.mark.post_merge), "v2"]
+)
 def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     monkeypatch: pytest.MonkeyPatch,
     manager_kind: str,
@@ -4205,7 +4223,9 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor._revert_ctx_alloc.assert_called_once_with([local_only])
 
 
-@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
+@pytest.mark.parametrize(
+    "manager_kind", ["hook", "none", pytest.param("v1", marks=pytest.mark.post_merge), "v2"]
+)
 def test_schedule_prepares_snapshot_points_before_scheduling(manager_kind: str) -> None:
     class StopSchedule(RuntimeError):
         pass
@@ -7759,7 +7779,7 @@ def test_pp_relay_outcome_agrees_before_the_next_shared_schedule(
                 ] == expected_ids
 
 
-@pytest.mark.parametrize("kv_manager_v2", [False, True])
+@pytest.mark.parametrize("kv_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True])
 def test_pp_relay_error_preserves_nonfinal_prefill_progress(kv_manager_v2: bool) -> None:
     executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=False)
     executor._is_kv_manager_v2 = kv_manager_v2
@@ -8273,9 +8293,9 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(st
     [
         (True, None, None, None, False),
         (True, "v2", "v2", False, False),
-        (False, None, None, None, True),
-        (True, "v1", None, False, True),
-        (True, None, "v1", False, True),
+        pytest.param(False, None, None, None, True, marks=pytest.mark.post_merge),
+        pytest.param(True, "v1", None, False, True, marks=pytest.mark.post_merge),
+        pytest.param(True, None, "v1", False, True, marks=pytest.mark.post_merge),
         (True, None, None, True, True),
     ],
 )

@@ -293,7 +293,9 @@ def test_completed_load_does_not_release_a_pending_save() -> None:
     executor._do_terminate_request.assert_called_once_with(request)
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+)
 def test_polling_continues_for_save_after_load_completion(use_kv_cache_manager_v2: bool) -> None:
     executor = _executor()
     executor._is_kv_manager_v2 = use_kv_cache_manager_v2
@@ -344,6 +346,7 @@ def test_polling_continues_for_save_after_load_completion(use_kv_cache_manager_v
     assert executor.should_stop_processing
 
 
+@pytest.mark.post_merge
 def test_legacy_pinned_save_keeps_its_existing_early_teardown() -> None:
     executor = _executor()
     executor._is_kv_manager_v2 = False

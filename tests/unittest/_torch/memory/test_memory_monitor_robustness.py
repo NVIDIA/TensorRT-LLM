@@ -96,6 +96,7 @@ class _V1Manager:
         return types.SimpleNamespace(allocated_bytes=512 * MB)
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 def test_released_kv_cache_is_listed_not_counted():
     from tensorrt_llm._torch.memory.monitor.providers.kv_cache import KvCacheProviderV1

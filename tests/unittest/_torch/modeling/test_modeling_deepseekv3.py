@@ -381,6 +381,7 @@ def test_quant_config_dict_is_none_when_unquantized():
     assert ConfigurableMoE._get_quant_config_dict(moe, model_config) is None
 
 
+@pytest.mark.post_merge
 @torch.inference_mode()
 def test_glm_moe_dsa_context_forward():
     from contextlib import contextmanager

@@ -1407,6 +1407,7 @@ def test_mixed_page_table_serialization():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.post_merge
 @pytest.mark.cuda
 def test_get_memory_pool_block_indices_vswa():
     """VSWA / multi-window dispatch boundary check.
@@ -1501,6 +1502,7 @@ def test_get_memory_pool_block_indices_vswa():
         manager.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.cuda
 def test_get_memory_pool_block_indices_with_offload_onboard():
     """Offload -> onboard -> transfer cycle.

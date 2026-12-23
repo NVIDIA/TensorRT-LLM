@@ -226,10 +226,6 @@ def _stored_block_hashes_by_layer_group(events):
     }
 
 
-def _stored_event_payloads(events):
-    return [event["data"] for event in _stored_events(events)]
-
-
 def _commit_and_close(manager, stream, tokens, *, input_tokens=None, reuse_scope=None):
     kv_cache = manager.create_kv_cache(input_tokens=input_tokens, reuse_scope=reuse_scope)
     assert kv_cache.resume(stream)
@@ -1543,89 +1539,49 @@ def test_v2_kv_cache_event_manager_v1_hash_events_match_cpp_hasher(real_block_fa
 
 
 @pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
-def test_v1_and_v2_managers_emit_same_v1_hash_stored_events():
-    import tensorrt_llm
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager as KVCacheManagerV1
-    from tensorrt_llm.bindings.internal.testing import (
-        simulate_prefill_completion_only_use_for_testing,
-    )
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
-    from tensorrt_llm.mapping import Mapping
-    from tensorrt_llm.sampling_params import SamplingParams
-
+def test_v2_stored_events_preserve_block_key_payload() -> None:
     init_cuda_once()
     gc.collect()
     gc.disable()
 
-    tokens_per_block = 4
-    max_seq_len = 128
-    prompt_tokens = list(range(1, 2 * tokens_per_block + 2))
-    reusable_tokens = _token_ids(prompt_tokens[0], prompt_tokens[-1])
-    event_buffer_max_size = 16
-    manager_v1 = None
-    manager_v2 = None
+    event_manager = KVCacheEventManager(
+        max_kv_event_entries=16,
+        window_size=128,
+        hash_algo=KV_CACHE_HASH_ALGO_V1,
+    )
+    manager = None
     try:
-        kv_cache_config_v1 = KvCacheConfig(
-            event_buffer_max_size=event_buffer_max_size,
-            enable_block_reuse=True,
-            max_tokens=256,
-            use_kv_cache_manager_v2=False,
-        )
-        manager_v1 = KVCacheManagerV1(
-            kv_cache_config=kv_cache_config_v1,
-            kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-            num_layers=2,
-            num_kv_heads=2,
-            head_dim=128,
-            tokens_per_block=tokens_per_block,
-            max_seq_len=max_seq_len,
-            max_batch_size=1,
-            mapping=Mapping(),
-        )
-        manager_v1.flush_iteration_events()
-        manager_v1.get_latest_events(10)
-
-        sampling_params = SamplingParams()
-        req = LlmRequest(
-            request_id=0,
-            max_new_tokens=1,
-            input_tokens=prompt_tokens,
-            sampling_config=tensorrt_llm.bindings.SamplingConfig(
-                sampling_params._get_sampling_config()
-            ),
-            is_streaming=False,
-        )
-        manager_v1.impl.add_sequence_batch([(req.py_request_id, req.prompt_len, 1)], [req])
-        simulate_prefill_completion_only_use_for_testing(req)
-        manager_v1.free_resources(req)
-        manager_v1.flush_iteration_events()
-        v1_events = KVCacheEventSerializer.serialize(manager_v1.get_latest_events(10))
-
-        event_manager_v2 = KVCacheEventManager(
-            max_kv_event_entries=event_buffer_max_size,
-            window_size=max_seq_len,
-            hash_algo=KV_CACHE_HASH_ALGO_V1,
-        )
-        manager_v2 = _create_test_manager(
-            event_manager_v2,
-            tokens_per_block=tokens_per_block,
-        )
+        manager = _create_test_manager(event_manager, tokens_per_block=4)
         stream_holder = CachedCudaStream()
         stream = cast(CudaStream, stream_holder.handle)
-        _commit_and_close(manager_v2, stream, reusable_tokens)
-        v2_events = _flush_serialized_events(event_manager_v2)
+        _commit_and_close(manager, stream, _token_ids(1, 9))
 
-        assert all(
-            event["hash_algo"] == KV_CACHE_HASH_ALGO_V1 for event in _stored_events(v2_events)
-        )
-        assert _stored_event_payloads(v2_events) == _stored_event_payloads(v1_events)
+        stored = _stored_events(_flush_serialized_events(event_manager))
+        assert len(stored) == 1
+        assert stored[0]["hash_algo"] == KV_CACHE_HASH_ALGO_V1
+        assert stored[0]["data"]["parent_hash"] is None
+        blocks = stored[0]["data"]["blocks"]
+        assert len(blocks) == 2
+        parent_hash = 0
+        for block, token_ids in zip(blocks, ([1, 2, 3, 4], [5, 6, 7, 8]), strict=True):
+            block_hash = hash_v1_block_key(token_ids, parent_hash=parent_hash)
+            assert block == {
+                "type": "stored_block",
+                "block_hash": block_hash,
+                "tokens": [
+                    {"type": "unique_token", "token_id": token_id, "token_extra_id": 0}
+                    for token_id in token_ids
+                ],
+                "cache_salt": None,
+                "cache_level": 0,
+                "priority": 35,
+                "mm_keys": [],
+            }
+            parent_hash = block_hash
     finally:
         gc.enable()
-        if manager_v1 is not None:
-            manager_v1.shutdown()
-        if manager_v2 is not None:
-            manager_v2.shutdown()
+        if manager is not None:
+            manager.shutdown()
 
 
 def test_v2_kv_cache_event_manager_unknown_hash_algo_raises():

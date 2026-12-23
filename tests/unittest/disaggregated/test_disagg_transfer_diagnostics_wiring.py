@@ -416,7 +416,9 @@ def test_gen_admission_precedes_readiness_wait_and_receive_publication(
     ] == [1, 1, 0]
 
 
-@pytest.mark.parametrize("is_kv_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "is_kv_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+)
 @pytest.mark.parametrize("diagnostic_mode", ["disabled", "enabled", "failing"])
 def test_gen_admission_diagnostics_preserve_preparation_and_receive_behavior(
     monkeypatch: pytest.MonkeyPatch, is_kv_manager_v2: bool, diagnostic_mode: str

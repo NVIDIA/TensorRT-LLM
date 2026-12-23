@@ -201,7 +201,9 @@ def test_mpi_sleep_wakeup_tp2(process_gpu_memory_info_available):
 
 
 @pytest.mark.gpu2
-@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    "use_v2", [pytest.param(False, marks=pytest.mark.post_merge), True], ids=["v1", "v2"]
+)
 def test_mpi_sleep_wakeup_kv_cache_only_tp2(process_gpu_memory_info_available, use_v2):
     """Sleep/wakeup releasing only the KV cache on TP=2.
 

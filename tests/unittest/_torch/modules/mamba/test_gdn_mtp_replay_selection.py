@@ -51,30 +51,49 @@ def test_shared_replay_family_includes_rubin(
     assert type(cache_manager.create_gdn_state(manager, use_replay=True)) is expected
 
 
-@pytest.mark.parametrize(
-    "runtime_options",
-    [
+@pytest.fixture(
+    params=[
         {"draft_len_schedule": {4: 3, 8: 0}},
         {"acceptance_rate_window_size": 8, "acceptance_rate_threshold": 0.5},
     ],
     ids=["schedule", "acceptance-cutoff"],
 )
-def test_dynamic_gdn_width_excludes_fixed_width_replay(
-    monkeypatch: pytest.MonkeyPatch, runtime_options: dict[str, object]
-) -> None:
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-    )
-    from tensorrt_llm.mapping import Mapping
-
+def dynamic_spec(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> SimpleNamespace:
     monkeypatch.setattr(cache_manager, "get_sm_version", lambda: 100)
     monkeypatch.setattr(cache_manager, "is_gdn_replay_enabled", lambda: True)
     monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "1")
-    spec = SimpleNamespace(tokens_per_gen_step=4, **runtime_options)
+    return SimpleNamespace(tokens_per_gen_step=4, **request.param)
+
+
+@pytest.mark.post_merge
+def test_v1_rejects_dynamic_gdn_replay(dynamic_spec: SimpleNamespace) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        CppMambaHybridCacheManager,
+    )
+
     with pytest.raises(ValueError, match="use_kv_cache_manager_v2=True"):
         cache_manager.select_gdn_replay_state(
-            spec_config=spec, ssm_cache_dtype=torch.bfloat16, manager_cls=CppMambaHybridCacheManager
+            spec_config=dynamic_spec,
+            ssm_cache_dtype=torch.bfloat16,
+            manager_cls=CppMambaHybridCacheManager,
         )
+
+
+def test_dynamic_gdn_width_excludes_fixed_width_replay(
+    monkeypatch: pytest.MonkeyPatch, dynamic_spec: SimpleNamespace
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    spec = dynamic_spec
+    selected = cache_manager.select_gdn_replay_state(
+        spec_config=spec, ssm_cache_dtype=torch.bfloat16, manager_cls=MambaHybridCacheManagerV2
+    )
+    assert isinstance(selected, cache_manager.GDNCachedReplayState)
 
     layout = SimpleNamespace(mamba_pp_layers=[0], ssm_state_shape=(4, 128, 128))
     manager = SimpleNamespace(
@@ -113,14 +132,9 @@ def test_dynamic_gdn_width_excludes_fixed_width_replay(
         cache_manager.create_gdn_state(manager, use_replay=True, allow_flashinfer_ring=True)
 
 
-@pytest.mark.parametrize("window", [None, 0], ids=["unset-window", "zero-window"])
-def test_disabled_acceptance_cutoff_allows_fixed_width_replay(
-    monkeypatch: pytest.MonkeyPatch, window: int | None
-) -> None:
+@pytest.fixture(params=[None, 0], ids=["unset-window", "zero-window"])
+def fixed_spec(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     from tensorrt_llm._torch.modules.fla import flashinfer_cached_replay
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
-        CppMambaHybridCacheManager,
-    )
 
     monkeypatch.setattr(cache_manager, "get_sm_version", lambda: 100)
     monkeypatch.setattr(cache_manager, "is_gdn_replay_enabled", lambda: True)
@@ -129,14 +143,26 @@ def test_disabled_acceptance_cutoff_allows_fixed_width_replay(
     )
     monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "force")
     spec = SimpleNamespace(tokens_per_gen_step=4, acceptance_rate_threshold=0.5)
-    if window is not None:
-        spec.acceptance_rate_window_size = window
+    if request.param is not None:
+        spec.acceptance_rate_window_size = request.param
+    return spec
+
+
+@pytest.mark.post_merge
+def test_v1_allows_gdn_replay_without_acceptance_cutoff(fixed_spec: SimpleNamespace) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        CppMambaHybridCacheManager,
+    )
 
     state = cache_manager.select_gdn_replay_state(
-        spec_config=spec, ssm_cache_dtype=torch.bfloat16, manager_cls=CppMambaHybridCacheManager
+        spec_config=fixed_spec,
+        ssm_cache_dtype=torch.bfloat16,
+        manager_cls=CppMambaHybridCacheManager,
     )
     assert isinstance(state, cache_manager.GDNCachedReplayState)
 
+
+def test_disabled_acceptance_cutoff_allows_fixed_width_replay(fixed_spec: SimpleNamespace) -> None:
     layout = SimpleNamespace(
         mamba_pp_layers=[0],
         ssm_state_shape=(4, 128, 128),
@@ -144,7 +170,9 @@ def test_disabled_acceptance_cutoff_allows_fixed_width_replay(
         conv_state_dtype=torch.bfloat16,
         ssm_state_dtype=torch.bfloat16,
     )
-    assert cache_manager._flashinfer_ring_replay_reason(layout, spec, replay_enabled=True) == (
+    assert cache_manager._flashinfer_ring_replay_reason(
+        layout, fixed_spec, replay_enabled=True
+    ) == (
         True,
         None,
     )

@@ -739,6 +739,7 @@ def test_qwenvl_opted_in_decoder_captures_and_refreshes(family, num_levels):
     check_stand_in_body_replay(runner, body, inputs, [image_step, text_step], num_tokens=4)
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
 @torch.inference_mode()

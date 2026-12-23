@@ -1,6 +1,14 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Feature Combination Matrix
 
 The general combinations below are subject to each model's attention constraints.
+TensorRT LLM uses KV cache manager V2 by default. Check the
+[feature limits when migrating from V1](kvcache.md#migrating-from-v1).
+For example, [encoder-decoder models](../models/encoder-decoder.md#use-beam-search)
+support beam search with V2, but V2 disables block reuse across requests for both pools.
+
 For DeepSeek-V4.1 CSA2, use these additional limits:
 
 | Feature | CSA2 constraint |

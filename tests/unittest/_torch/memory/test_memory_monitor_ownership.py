@@ -182,6 +182,7 @@ def test_pool_check_runs_on_the_reading_it_came_from(monkeypatch):
     assert not hasattr(provider, "last_pool_group_rows"), "no reading kept on the provider"
 
 
+@pytest.mark.post_merge
 def test_released_kv_cache_stops_being_reported(monkeypatch):
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType

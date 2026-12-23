@@ -1,8 +1,17 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # KV Cache Manager
+
+```{warning}
+This page describes the legacy `KVCacheManager` (V1).
+TensorRT LLM deprecated V1 in version 1.4. Use `KVCacheManagerV2`, the
+default, for new deployments. See
+[Migrating from V1](../features/kvcache.md#migrating-from-v1).
+```
 
 In Transformer-based models, the KV (Key-Value) Cache is a mechanism used to optimize decoding efficiency, particularly during autoregressive generation tasks.
 Since KV Cache requires memory to store, it is also an important resource.
-In TensorRT LLM, KV Cache is managed by the `KVCacheManager`.
 
 For details of the TensorRT LLM `KVCacheManager` implementation see [KV Cache Management](../legacy/advanced/kv-cache-management.md).
 

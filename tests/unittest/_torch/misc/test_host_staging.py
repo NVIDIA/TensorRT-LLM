@@ -151,6 +151,7 @@ def _prepare(metadata: TrtllmAttentionMetadata, step: int, num_seqs: int) -> Non
     metadata.prepare()
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_trtllm_metadata_uploads_match_plain_copies():
     """Metadata prepared through a HostUploader while the host runs ahead of a busy

@@ -519,6 +519,7 @@ def _assert_scheduler_buffers(
     assert fmha_scheduler_counter.item() == 0
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_mixed_batch_skips_context() -> None:
     """A context sequence leading the batch: the op consumes only the
     generation tokens and indexes length and block tensors from num_contexts.
@@ -542,6 +543,7 @@ def test_fp8_kv_mixed_batch_skips_context() -> None:
         env.shutdown()
 
 
+@pytest.mark.post_merge
 def test_fp8_kv_mtp_page_straddles() -> None:
     """P = 2 at every alignment against a 32-token page: the two rows of one
     sequence either share a page or straddle into a fresh one."""
@@ -620,6 +622,7 @@ def test_is_valid_refuses_the_three_silent_configurations() -> None:
         )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell) -> None:
     """Drive every configuration the entry claims, through the entry's own

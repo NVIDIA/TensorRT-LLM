@@ -54,6 +54,7 @@ class _MinimalFmha(Fmha):
 _NEEDS_GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 @pytest.mark.parametrize(
     "overrides,expected",
@@ -71,6 +72,7 @@ def test_fallback_support_follows_native_input_requirements(overrides, expected)
         assert FallbackFmha(attn).is_supported(qkv, None, None, metadata, forward_args) is expected
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 @pytest.mark.parametrize("library", ["fallback", "fmha_v2"])
 def test_native_selection_admits_read_only_q_only_context(library: str) -> None:
@@ -111,6 +113,7 @@ def test_native_selection_admits_read_only_q_only_context(library: str) -> None:
         torch.testing.assert_close(pool.view(torch.uint8), before, rtol=0, atol=0)
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 @pytest.mark.parametrize(
     "invalid",
@@ -174,6 +177,7 @@ def test_native_selection_rejects_invalid_read_only_q_only_context(
         assert not fmha.is_phase_supported(params, is_gen=invalid == "generation")
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 @pytest.mark.parametrize("mode", ["separate", "cross", "sage"])
 def test_fallback_admits_separate_qkv_only_for_cross_and_sage(mode: str) -> None:
@@ -240,6 +244,7 @@ def test_only_primts_block_sparse_adds_back_the_sage_v_mean() -> None:
     ]
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 @pytest.mark.parametrize("fmha_cls", NATIVE_FMHA_LIBS, ids=lambda cls: cls.__name__)
 def test_native_libraries_decline_sage_v_smoothing(fmha_cls) -> None:
@@ -248,6 +253,7 @@ def test_native_libraries_decline_sage_v_smoothing(fmha_cls) -> None:
         assert not fmha_cls(attn).is_supported(qkv, None, None, metadata, forward_args)
 
 
+@pytest.mark.post_merge
 @_NEEDS_GPU
 def test_fallback_rejects_raw_fp8_input() -> None:
     with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):

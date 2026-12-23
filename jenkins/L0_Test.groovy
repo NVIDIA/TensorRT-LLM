@@ -7873,6 +7873,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "CPU-Generic-x86-2": ["cpu", "l0_cpu", 2, 4],
         "CPU-Generic-x86-3": ["cpu", "l0_cpu", 3, 4],
         "CPU-Generic-x86-4": ["cpu", "l0_cpu", 4, 4],
+        "CPU-Generic-x86-Post-Merge-1": ["cpu", "l0_cpu", 1, 1],
         "DGX_H100-4_GPUs-CPP-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "L40S-PyTorch-1": ["l40s", "l0_l40s", 1, 2],
         "L40S-PyTorch-2": ["l40s", "l0_l40s", 2, 2],
@@ -8048,6 +8049,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "CPU-Generic-arm-2": ["cpu", "l0_cpu", 2, 4],
         "CPU-Generic-arm-3": ["cpu", "l0_cpu", 3, 4],
         "CPU-Generic-arm-4": ["cpu", "l0_cpu", 4, 4],
+        "CPU-Generic-arm-Post-Merge-1": ["cpu", "l0_cpu", 1, 1],
         "GH200-PyTorch-Post-Merge-1": ["gh200", "l0_gh200", 1, 1],
         // DGX Spark is also named as GB10 Grace Blackwell Superchip.
         "GB10-PyTorch-1": ["gb10x", "l0_gb10", 1, 1],
@@ -8074,6 +8076,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-5": ["auto:gb300-x4", "l0_gb300", 5, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-6": ["auto:gb300-x4", "l0_gb300", 6, 6, 4, 1, true, false],
+        "GB300-4_GPUs-CPP-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 1, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 7, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 7, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 7, 4, 1, true, false],

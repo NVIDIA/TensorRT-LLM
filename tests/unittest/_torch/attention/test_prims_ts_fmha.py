@@ -160,6 +160,14 @@ def _make_v2_manager(
     return manager
 
 
+PRE_MERGE_CELLS = {
+    "test_supported_matrix": lambda params: params["case"].get("use_kv_cache_v2", False),
+    "test_unsupported_matrix_falls_through": lambda params: params["case"].get(
+        "use_kv_cache_v2", False
+    ),
+}
+
+
 def _support_result(
     *,
     attention_input_type: AttentionInputType,
@@ -360,6 +368,7 @@ def _support_result(
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize(
@@ -382,6 +391,7 @@ def test_supports_mla_context(num_heads: int, fp8: bool, head_dim: int, v_head_d
     assert supported, reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides,expected_reason",
@@ -410,6 +420,7 @@ def test_mla_context_rejects_unsupported_geometry(overrides: dict, expected_reas
     assert expected_reason in reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize(
@@ -461,6 +472,7 @@ def test_supports_linear_mla_context(
     assert supported, reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides,expected_reason",
@@ -534,6 +546,7 @@ def test_rejects_unsupported_linear_mla_context(overrides: dict, expected_reason
     assert expected_reason in reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "query_width,helix,page_size",
@@ -565,6 +578,7 @@ def test_supports_uniform_linear_fp8_mla(query_width: int, helix: bool, page_siz
     assert supported, reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 def test_mla_generation_rejects_ragged_query_lengths() -> None:
     with pytest.raises(ValueError, match="fixed-query PrimTS MLA.*uniform per-request"):
@@ -610,6 +624,7 @@ def test_generation_query_uniformity_uses_only_cpu_metadata(
     device_read.assert_not_called()
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides,expected_reason",
@@ -730,7 +745,7 @@ def test_supported_matrix(case: dict) -> None:
 
 @pytest.mark.parametrize("phase", list(AttentionInputType))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize("use_v2", [pytest.param(False, marks=pytest.mark.post_merge), True])
 def test_fp8_standard_supported(phase, dtype, use_v2) -> None:
     supported, reason = _support_result(
         attention_input_type=phase,
@@ -743,7 +758,9 @@ def test_fp8_standard_supported(phase, dtype, use_v2) -> None:
 
 
 @pytest.mark.parametrize("num_heads", [6, 12, 64, 96, 128])
-@pytest.mark.parametrize("use_kv_cache_v2", [False, True])
+@pytest.mark.parametrize(
+    "use_kv_cache_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+)
 @pytest.mark.parametrize("tokens_per_block", [16, 32, 64, 128])
 @pytest.mark.parametrize("max_seq_len", [64, 128], ids=["short-kv", "regular-kv"])
 def test_fp8_mla_supported(
@@ -763,6 +780,7 @@ def test_fp8_mla_supported(
     assert supported, reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     ("overrides", "expected_reason"),
     [
@@ -798,6 +816,7 @@ def test_fp8_mla_unsupported(overrides: dict, expected_reason: str) -> None:
     assert expected_reason in reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     ("name", "buffer"),
     [
@@ -827,6 +846,7 @@ def test_fp8_mla_requires_preprocessed_buffers(name: str, buffer: _TensorSpec | 
     assert name in reason
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("phase", [FmhaPhase.CONTEXT, FmhaPhase.GENERATION])
 def test_phase_support_check_preserves_whole_request_semantics(phase: FmhaPhase) -> None:
     supported, reason = _support_result(
@@ -1269,6 +1289,7 @@ def test_v2_total_page_bound_is_not_expanded() -> None:
     assert get_page_index_upper_bound.call_args.args[0] == 0
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("is_mla", [False, True], ids=["standard", "mla"])
 def test_v1_total_page_bound_excludes_slots_before_selected_layer(is_mla: bool) -> None:
     attn = _Attention(is_mla=is_mla)
@@ -1311,6 +1332,7 @@ def test_kv_page_offset_uses_v2_manager_displacement() -> None:
     )
 
 
+@pytest.mark.post_merge
 def test_kv_page_offset_is_inferred_from_v1_host_tables() -> None:
     attn = _Attention()
     fmha = PrimsTSFmha(attn)
@@ -1713,6 +1735,7 @@ def test_mla_context_rejects_unprepared_helix_execution(input_type: AttentionInp
         PrimsTSFmha(attn).run_mla_context(params)
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_context_wrapper_plans_once_and_reads_live_fixed_metadata(
     monkeypatch: pytest.MonkeyPatch,

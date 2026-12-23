@@ -890,6 +890,7 @@ def test_pipelined_transfer_rejects_context_parallelism():
         KvCacheTransceiverV2._resolve_pipelined_transfer(transceiver, cache_transceiver_config)
 
 
+@pytest.mark.post_merge
 def test_python_transceiver_rejects_cpp_mamba_cache_manager():
     """Python transceiver requires separate Python-managed Mamba state."""
     from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import create_kv_cache_transceiver

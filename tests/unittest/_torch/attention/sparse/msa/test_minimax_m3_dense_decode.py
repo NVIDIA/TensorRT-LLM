@@ -301,6 +301,7 @@ def _run_dense(q, pool, subpages_per_slot, block_table, seq_lens, decode_query_l
     return out
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not _is_sm100f(), reason="trtllm-gen decode kernels are SM100/SM103 only")
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("num_heads,num_kv_heads", [(8, 1), (16, 2)], ids=["gqa8x1", "gqa16x2"])
@@ -326,6 +327,7 @@ def test_matches_reference(kv_dtype, num_heads, num_kv_heads, decode_query_len, 
     torch.testing.assert_close(out.float(), ref, rtol=tol, atol=tol)
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not _is_sm100f(), reason="trtllm-gen decode kernels are SM100/SM103 only")
 def test_staged_subpage_table_is_used_only_when_the_factor_matches():
     """prepare() stages one expansion for every dense layer, so the kernel must
@@ -353,6 +355,7 @@ def test_staged_subpage_table_is_used_only_when_the_factor_matches():
     torch.testing.assert_close(ignored.float(), expanded_here.float(), rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not _is_sm100f(), reason="trtllm-gen decode kernels are SM100/SM103 only")
 def test_cuda_graph_replay_tracks_inputs():
     """Replay must recompute from the live buffers, not reuse captured values."""
