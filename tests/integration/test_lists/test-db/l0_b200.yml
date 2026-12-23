@@ -489,6 +489,8 @@ l0_b200:
   - unittest/_torch/modeling_v2/models/nemotron_h/ops/ssm/test_cake_ssd_fp32.py
   - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_cute_dsl_nvfp4_moe_relu2.py
   - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__dep4/test_ultra_breakable_prefill.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__tep4/test_prefill.py
+  - unittest/_torch/modeling_v2/models/nemotron_h/nemotron3_ultra_nvfp4__sm_100__tep4/test_tep4_mtp.py
   # ------------- Host perf module regression tests (6 representative scenarios) ---------------
   # These cases track performance in OpenSearch and perform comparison there:
   # each median is uploaded at session end, and the upload pipeline checks it

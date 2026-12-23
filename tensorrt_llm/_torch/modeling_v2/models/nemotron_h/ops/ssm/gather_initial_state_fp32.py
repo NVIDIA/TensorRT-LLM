@@ -30,6 +30,18 @@ class GatherInitialStateFp32(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(
+            why="tep4 carried and recycled FP16 slots in a layer-strided pool",
+            spec=dict(
+                shape=(64, 64, 128),
+                slots=3,
+                indices=(2, -1),
+                initial=(1, 0),
+                dtype=torch.float16,
+                layout="page",
+                index_dtype=torch.int32,
+            ),
+        ),
+        Cell(
             why="dep4 one carried prefix, last slot of a larger FP16 pool",
             spec=dict(
                 shape=DEP4_STATE_SHAPE,
@@ -120,7 +132,7 @@ class GatherInitialStateFp32(OpWrapper):
     )
 
     note = """
-    All seven cells match plain Torch bit for bit on SM100: FP16/BF16 conversion
+    The original seven cells match plain Torch bit for bit on SM100: FP16/BF16 conversion
     and FP32 copy, signed zero, strided metadata, permuted and page-strided pools,
     duplicate carried slots, and fresh rows with invalid padding indices. The
     graph probe stays bit-exact after changing the pool, slot indices and fresh

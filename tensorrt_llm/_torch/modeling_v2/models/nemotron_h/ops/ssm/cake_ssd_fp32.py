@@ -7,10 +7,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ._cake_ssd_fp32_adapter import (
-    GROUPS,
     HEAD_DIM,
-    HEADS,
     STATE_DIM,
+    TEP4_HEADS,
     CakeSsdRunners,
     launch_cake_ssd_fp32,
 )
@@ -19,9 +18,10 @@ from ._cake_ssd_fp32_adapter import (
 class CakeSsdFp32(OpWrapper):
     """BF16 Mamba2 scan output plus FP32 final states, using explicit Cake backend.
 
-    ``x [1,T,256,64]``, ``B/C [1,T,8,128]``, ``D [256]`` and ``out`` are
-    CUDA BF16. ``dt [1,T,256]`` and ``dt_bias [256]`` are BF16 or FP32;
-    ``A [256]`` is FP32. Optional ``initial_states [N,256,64,128]`` is
+    Local (H, G) is (64, 2) for TEP4 and (256, 8) for DEP4.
+    ``x [1,T,H,64]``, ``B/C [1,T,G,128]``, ``D [H]`` and ``out`` are
+    CUDA BF16. ``dt [1,T,H]`` and ``dt_bias [H]`` are BF16 or FP32.
+    ``A [H]`` is FP32. Optional ``initial_states [N,H,64,128]`` is
     contiguous FP32. INT32 ``cu_seqlens [N+1]`` describes positive packed
     sequences covering T tokens. T is in [1,16384]. ``out`` is contiguous and
     token-major, while x/B/C may retain conv-output physical row strides.
@@ -34,6 +34,16 @@ class CakeSsdFp32(OpWrapper):
 
     ARCHS: frozenset[Arch] = frozenset({Arch.SM_100})
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="tep4 fresh shard with strided convolution and projection inputs",
+            spec=dict(lengths=(17, 3), heads=TEP4_HEADS, strided=True, dt_strided=True),
+        ),
+        Cell(
+            why="tep4 carried and fresh sequences crossing a chunk boundary",
+            spec=dict(
+                lengths=(129, 7), heads=TEP4_HEADS, carried=True, strided=True, dt_strided=True
+            ),
+        ),
         Cell(why="fresh one-token context, less than a Cake tile", spec=dict(lengths=(1,))),
         Cell(
             why="fresh ragged sequences, each crossing a different partial-chunk boundary",
@@ -75,7 +85,7 @@ class CakeSsdFp32(OpWrapper):
     note = """
     Explicit public FlashInfer SSDCombined(..., backend='cake',
     io_dtype=BF16, state_dtype=FP32); no generic env-controlled SSD route.
-    Each engine owns separate runners per device, stream and initial state
+    Each engine owns separate runners per geometry, device, stream and initial state
     presence, matching Cake's constructor constraint. It forwards only
     cu_seqlens, not the incompatible chunk-index/offset triple. Inputs and
     states are passed explicitly; no request contents are cached by the entry.
@@ -91,7 +101,7 @@ class CakeSsdFp32(OpWrapper):
     row strides. A graph must eagerly warm its runner workspace and program
     before capture. Calls use the input device's current CUDA stream.
 
-    SM100 cells through 16384 tokens passed against an independent sequential FP32 reference
+    DEP4 SM100 cells through 16384 tokens passed against an independent sequential FP32 reference
     with the unchanged relative RMS and normalized-p99 budget 2*2^-8 and
     corresponding cosine gate. Strict near-identity FP32 state retention and
     a BF16-downgrade negative control separately test state I/O precision.
@@ -172,10 +182,11 @@ class CakeSsdFp32(OpWrapper):
         boundaries = cu_seqlens.cpu().tolist()
         output = torch.empty(out.shape, dtype=torch.float32, device=x.device)
         finals = []
-        group = torch.arange(HEADS, device=x.device) // (HEADS // GROUPS)
+        heads = x.shape[2]
+        group = torch.arange(heads, device=x.device) // (heads // B.shape[2])
         for sequence, (begin, end) in enumerate(zip(boundaries[:-1], boundaries[1:])):
             state = (
-                torch.zeros(HEADS, HEAD_DIM, STATE_DIM, dtype=torch.float32, device=x.device)
+                torch.zeros(heads, HEAD_DIM, STATE_DIM, dtype=torch.float32, device=x.device)
                 if initial_states is None
                 else initial_states[sequence].clone()
             )

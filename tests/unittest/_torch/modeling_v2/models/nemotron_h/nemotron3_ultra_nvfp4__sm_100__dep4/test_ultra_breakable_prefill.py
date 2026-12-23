@@ -15,6 +15,7 @@ import pytest
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.modeling_v2.models.nemotron_h import breakable as boundaries
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.cache import BoundCache
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.nemotron3_ultra_nvfp4__sm_100__dep4 import (
     breakable,
@@ -247,9 +248,9 @@ def test_shell_refreshes_attention_across_context_mixed_and_idle_steps(monkeypat
         assert torch.count_nonzero(output) == 0
         output.copy_(q + slot)
 
-    monkeypatch.setattr(breakable, "thop_attention", write_attention)
+    monkeypatch.setattr(boundaries, "thop_attention", write_attention)
     monkeypatch.setattr(
-        breakable, "attention_step_args", lambda md: {"slot": md.kv_cache_block_offsets[0]}
+        boundaries, "attention_step_args", lambda md: {"slot": md.kv_cache_block_offsets[0]}
     )
     for slot, (context, generation) in enumerate([(8, 0), (3, 0), (2, 2), (0, 1), (0, 0)]):
         md = SimpleNamespace(
@@ -306,7 +307,8 @@ def test_shared_down_input_obeys_projection_row_limit(monkeypatch, target_cls, r
     stream = SimpleNamespace(wait_stream=lambda _: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
-    monkeypatch.setattr(module, "attention_step_args", lambda _: {})
+    if module is modeling:
+        monkeypatch.setattr(module, "attention_step_args", lambda _: {})
     monkeypatch.setattr(module, "flashinfer_rmsnorm", lambda x, *_: x)
     monkeypatch.setattr(module, "cublas_mm", lambda x, _: x)
     monkeypatch.setattr(module, "static_quantize_e4m3_per_tensor", lambda x, _: x)

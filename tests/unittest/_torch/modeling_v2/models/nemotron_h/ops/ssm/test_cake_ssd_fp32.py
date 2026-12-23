@@ -36,7 +36,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _inputs(lengths, carried=False, strided=False, dt_fp32=False, dt_strided=False):
+def _inputs(lengths, carried=False, strided=False, dt_fp32=False, dt_strided=False, heads=HEADS):
+    groups = heads // (HEADS // GROUPS)
     tokens = sum(lengths)
     generator = torch.Generator(device="cuda").manual_seed(97000 + tokens)
 
@@ -44,21 +45,21 @@ def _inputs(lengths, carried=False, strided=False, dt_fp32=False, dt_strided=Fal
         return torch.randn(shape, device="cuda", dtype=dtype, generator=generator) * scale
 
     if strided:
-        width = HEADS * HEAD_DIM + 2 * GROUPS * STATE_DIM
+        width = heads * HEAD_DIM + 2 * groups * STATE_DIM
         conv = random((tokens, width))
-        x = conv[:, : HEADS * HEAD_DIM].reshape(1, tokens, HEADS, HEAD_DIM)
-        b = conv[:, HEADS * HEAD_DIM : HEADS * HEAD_DIM + GROUPS * STATE_DIM].reshape(
-            1, tokens, GROUPS, STATE_DIM
+        x = conv[:, : heads * HEAD_DIM].reshape(1, tokens, heads, HEAD_DIM)
+        b = conv[:, heads * HEAD_DIM : heads * HEAD_DIM + groups * STATE_DIM].reshape(
+            1, tokens, groups, STATE_DIM
         )
-        c = conv[:, -GROUPS * STATE_DIM :].reshape(1, tokens, GROUPS, STATE_DIM)
+        c = conv[:, -groups * STATE_DIM :].reshape(1, tokens, groups, STATE_DIM)
         assert not x.is_contiguous() and not b.is_contiguous() and not c.is_contiguous()
     else:
-        x = random((1, tokens, HEADS, HEAD_DIM))
-        b = random((1, tokens, GROUPS, STATE_DIM))
-        c = random((1, tokens, GROUPS, STATE_DIM))
+        x = random((1, tokens, heads, HEAD_DIM))
+        b = random((1, tokens, groups, STATE_DIM))
+        c = random((1, tokens, groups, STATE_DIM))
     initial = None
     if carried:
-        initial = random((len(lengths), HEADS, HEAD_DIM, STATE_DIM), torch.float32, 0.05)
+        initial = random((len(lengths), heads, HEAD_DIM, STATE_DIM), torch.float32, 0.05)
         if len(lengths) > 1:
             initial[1].zero_()
     boundaries = [0]
@@ -66,24 +67,25 @@ def _inputs(lengths, carried=False, strided=False, dt_fp32=False, dt_strided=Fal
         boundaries.append(boundaries[-1] + length)
     dt_dtype = torch.float32 if dt_fp32 else torch.bfloat16
     if dt_strided:
-        projection = torch.full((tokens, 35072), math.nan, device="cuda", dtype=dt_dtype)
-        dt = projection[:, -HEADS:].reshape(1, tokens, HEADS)
-        dt.copy_(random((1, tokens, HEADS), dt_dtype))
-        assert dt.stride(-2) == 35072 and not dt.is_contiguous()
+        stride = (2 * HEAD_DIM + 1) * heads + 2 * groups * STATE_DIM
+        projection = torch.full((tokens, stride), math.nan, device="cuda", dtype=dt_dtype)
+        dt = projection[:, -heads:].reshape(1, tokens, heads)
+        dt.copy_(random((1, tokens, heads), dt_dtype))
+        assert dt.stride(-2) == stride and not dt.is_contiguous()
     else:
-        dt = random((1, tokens, HEADS), dt_dtype)
+        dt = random((1, tokens, heads), dt_dtype)
     return dict(
         runners=CakeSsdRunners(),
         x=x,
         dt=dt,
-        A=-torch.linspace(0.25, 1.25, HEADS, device="cuda", dtype=torch.float32),
+        A=-torch.linspace(0.25, 1.25, heads, device="cuda", dtype=torch.float32),
         B=b,
         C=c,
-        D=torch.linspace(0.1, 0.3, HEADS, device="cuda", dtype=torch.bfloat16),
-        dt_bias=torch.linspace(-4.0, -3.0, HEADS, device="cuda", dtype=torch.float32),
+        D=torch.linspace(0.1, 0.3, heads, device="cuda", dtype=torch.bfloat16),
+        dt_bias=torch.linspace(-4.0, -3.0, heads, device="cuda", dtype=torch.float32),
         initial_states=initial,
         cu_seqlens=torch.tensor(boundaries, dtype=torch.int32, device="cuda"),
-        out=torch.empty((1, tokens, HEADS, HEAD_DIM), dtype=torch.bfloat16, device="cuda"),
+        out=torch.empty((1, tokens, heads, HEAD_DIM), dtype=torch.bfloat16, device="cuda"),
     )
 
 

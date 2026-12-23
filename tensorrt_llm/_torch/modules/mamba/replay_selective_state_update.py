@@ -798,7 +798,9 @@ def _rectangle_precompute_impl(
         )
     }
 )
-@triton.jit()
+# A mixed batch offsets the index array by its context count. Its scalar
+# loads need no extra specialization for a 16-byte aligned starting address.
+@triton.jit(do_not_specialize_on_alignment=["replay_batch_indices_ptr"])
 def _dynamic_precompute_kernel(
     # Input pointers
     dt_ptr,
@@ -1774,7 +1776,15 @@ def _persistent_rectangle_impl(
 @triton.heuristics(
     {"NUM_PID_M_BLOCKS": lambda args: triton.cdiv(args["dim"], args["BLOCK_SIZE_M"])}
 )
-@triton.jit()
+# Keep alignment specialization for the data tensors. Slot IDs and the
+# scalar seed can shift between mixed batches without changing the math.
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "state_batch_indices_ptr",
+        "replay_batch_indices_ptr",
+        "rand_seed_ptr",
+    ]
+)
 def _persistent_main_kernel(
     # Pointers
     state_ptr,

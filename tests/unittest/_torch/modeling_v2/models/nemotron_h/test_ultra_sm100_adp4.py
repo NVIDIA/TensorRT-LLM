@@ -225,10 +225,10 @@ def test_routed_expert_quantization(targets) -> None:
 
 @pytest.mark.parametrize(
     "attention_dp,backend,expected_target",
-    [(False, "TRTLLM", None), (True, "TRTLLM", "Dep4"), (True, "CUTEDSL", "Dep4CuteDsl")],
+    [(False, "TRTLLM", "Tep4"), (True, "TRTLLM", "Dep4"), (True, "CUTEDSL", "Dep4CuteDsl")],
 )
-def test_breakable_prefill_requires_attention_dp(
-    monkeypatch: pytest.MonkeyPatch, attention_dp: bool, backend: str, expected_target: str | None
+def test_breakable_prefill_selects_matching_target(
+    monkeypatch: pytest.MonkeyPatch, attention_dp: bool, backend: str, expected_target: str
 ) -> None:
     from tensorrt_llm._torch.modeling_v2 import _router_index
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
@@ -244,13 +244,9 @@ def test_breakable_prefill_requires_attention_dp(
     )
     config = _model_config(_mapping(enable_attention_dp=attention_dp))
     config.moe_backend_requested = backend
-    if expected_target is None:
-        with pytest.raises(ValueError, match="TEP4.*breakable"):
-            _router_index.modeling_v2_resolve(config, args)
-    else:
-        target = _router_index.modeling_v2_resolve(config, args)
-        assert target is not None
-        assert target.__name__ == f"ModelingV2Nemotron3UltraNvfp4Sm100{expected_target}"
+    target = _router_index.modeling_v2_resolve(config, args)
+    assert target is not None
+    assert target.__name__ == f"ModelingV2Nemotron3UltraNvfp4Sm100{expected_target}"
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
@@ -749,10 +745,8 @@ def test_trunk_and_draft_rms_epsilon(layout, epsilon):
         draft = import_module(f"{package}.mtp").UltraMtpLayer(config, layer_idx=1)
     expected = cfg.layer_norm_epsilon if epsilon is None else epsilon
     assert draft.eps == expected
-    for target in (module.PrefillTarget, module.DecodeTarget):
+    for target in (module.PrefillTarget, module.BreakablePrefillTarget, module.DecodeTarget):
         assert target(core)._eps == expected
-    if layout == "dep4":
-        assert module.BreakablePrefillTarget(core)._eps == expected
 
 
 @pytest.mark.parametrize("layout", ["dep4", "tep4"])

@@ -372,8 +372,6 @@ def route(
         raise NoTarget("Ultra NVFP4 TP4/EP4 requires beam width 1 and immutable weights")
     if llm_args.prefill_cuda_graph_backend.value == "piecewise":
         raise NoTarget("Ultra NVFP4 TP4/EP4 does not implement piecewise prefill graphs")
-    if llm_args.prefill_cuda_graph_backend.value == "breakable" and not mapping.enable_attention_dp:
-        raise NoTarget("Ultra TEP4 does not implement breakable prefill graphs")
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget("Ultra NVFP4 TP4/EP4 requires the TRTLLM attention backend")
     # The two removed experiments are rejected explicitly so a stale override

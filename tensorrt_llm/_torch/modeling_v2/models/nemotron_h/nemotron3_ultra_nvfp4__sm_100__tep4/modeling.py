@@ -19,11 +19,11 @@ tep4: every block's output is a per-rank partial sum (mamba and attention by
 head, the shared expert by its intermediate split, the routed experts by EP
 window) completed by one all-reduce over the 4 ranks.
 
-Each target is self-contained: it holds the per-layer weight views it reads,
-passes every argument to every op at the call site, and shares no code with the
-other targets.
+The breakable prefill graph captures fixed-size projections and collectives.
+The attention and Mamba boundaries read live sequence metadata on each replay.
 """
 
+import os
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
@@ -33,6 +33,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -40,6 +41,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import (
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_on_graph
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
     flashinfer_fused_add_rmsnorm,
@@ -66,7 +68,6 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.causal_conv1d_upd
     causal_conv1d_update,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.mamba_chunk_scan_combined import (  # noqa: E501
-    mamba_chunk_scan_combined,
     store_final_state,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.selective_state_update import (  # noqa: E501
@@ -77,15 +78,25 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_h.ops.ssm.stochastic_state_
 )
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.logger import logger
 
 from ..adp_moe_config import moe_token_cap
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
+from ..breakable import BreakableBoundaries
 from ..cache import BoundCache, bind_cache_manager
 from ..checkpoint import rms_norm_epsilon
 from ..dummy_weights import restore_dummy_weight_invariants
+from ..ops.ssm.cake_ssd_fp32 import CakeSsdRunners
+from ..ops.ssm.gather_initial_state_fp32 import (
+    gather_and_mask_initial_state,
+    gather_initial_state_fp32,
+)
+from ..ops.ssm.prefill import prefill_scan
 from ..ops.ssm.verify_mamba import rounding_seeds, verify_mamba
 from . import weights as _weights
+from .mtp import freeze_mtp_policy
 
 # GB200 and B200 expose this compute capability.
 _SM = (10, 0)
@@ -100,8 +111,6 @@ _PAD_SLOT_ID = -1
 # large prefill payloads (it falls back to NCCL past the workspace); every strategy it
 # can pick is certified at this target's row counts.
 _ALLREDUCE_STRATEGY = AllReduceStrategy.AUTO
-# The checkpoint's time_step_limit (0, inf): softplus(dt + dt_bias) is not clamped.
-_DT_LIMIT = (0.0, float("inf"))
 # The plain sum over the group (no fused residual or norm).
 _AR_SUM = int(AllReduceFusionOp.NONE)
 
@@ -117,6 +126,7 @@ class _Mamba(NamedTuple):
     A: torch.Tensor
     A_hd: torch.Tensor
     D: torch.Tensor
+    D_cake: torch.Tensor | None
     D_hd: torch.Tensor
     dt_bias: torch.Tensor
     dt_bias_hd: torch.Tensor
@@ -224,6 +234,7 @@ def _layer_views(core) -> list:
                 # dt_bias; broadcast views, no copies.
                 A_hd=A[:, None, None].expand(d.heads_r, hd, st),
                 D=D,
+                D_cake=core.cake_d.get(i),
                 D_hd=D[:, None].expand(d.heads_r, hd),
                 dt_bias=dtb,
                 dt_bias_hd=dtb[:, None].expand(d.heads_r, hd),
@@ -281,10 +292,22 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
         mapping = model_config.mapping
         self.tp_group = list(mapping.tp_group)
         self.moe_token_cap = moe_token_cap(model_config)
+        # Both switches default off. Enable the fused FP32 gather for cached prefixes.
+        # Enable Cake on GB200 to accelerate supported prefill chunks.
+        ssm_init_fusion = os.environ.get("TRTLLM_ULTRA_SSM_INIT_FUSION", "0") == "1"
+        self.initial_state = (
+            gather_initial_state_fp32 if ssm_init_fusion else gather_and_mask_initial_state
+        )
+        self.cake_runners = CakeSsdRunners()
+        self.cake_ssd = os.environ.get("TRTLLM_ULTRA_CAKE_SSD", "0") == "1"
+        self.cake_d: dict[int, torch.Tensor] = {}
+        logger.info(f"Ultra Modeling V2 TEP4 ssm_init_fusion={ssm_init_fusion}")
+        logger.info(f"Ultra Modeling V2 TEP4 cake_ssd={self.cake_ssd}")
         self.aux_stream_dict = {}
         self._bound: BoundCache | None = None
         self._prefill: "PrefillTarget | None" = None
         self._decode: "DecodeTarget | None" = None
+        self._breakable: "BreakablePrefillTarget | None" = None
 
     @property
     def mtp_layer_cls(self) -> type[nn.Module]:
@@ -304,8 +327,18 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
         self.kv_unit_scale = torch.ones(1, dtype=torch.float32, device=self.w["l0_norm"].device)
         # The shared expert runs on this stream beside the routed experts.
         self.side_stream = torch.cuda.Stream()
+        self.cake_d = {}
+        if self.cake_ssd and self.dims.mamba_layers:
+            # Keep D in FP32 for Triton and decode. Cake needs an exact BF16 copy.
+            d_fp32 = torch.stack([self.w[f"l{i}_D"] for i in self.dims.mamba_layers])
+            d_bf16 = d_fp32.to(torch.bfloat16)
+            if torch.equal(d_fp32, d_bf16.float()):
+                self.cake_d = dict(zip(self.dims.mamba_layers, d_bf16.unbind(0), strict=True))
+            else:
+                logger.warning("Ultra TEP4 Mamba D loses precision in BF16, using Triton SSD")
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+        self._breakable = BreakablePrefillTarget(self)
 
     # Read-only GMS loads map final weights and skip the full post-load walk.
     cache_derived_state = post_load_weights
@@ -322,9 +355,16 @@ class NemotronUltraTep4ModelingV2(DecoderModel):
         """Bind the step's cache manager if it changed, then route the step."""
         if self._bound is None or attn_metadata.kv_cache_manager is not self._bound.cm:
             self._bind_cache_manager(attn_metadata)
+        if is_in_breakable_cuda_graph():
+            return self._breakable.forward(attn_metadata, *args, **kwargs)
         return self._select_target(attn_metadata).forward(attn_metadata, *args, **kwargs)
 
 
+def _breakable_tp_prefill(feature: PrefillCudaGraph) -> bool:
+    return feature.backend.value == "breakable" and not feature.attention_dp
+
+
+@PrefillCudaGraph.supported(when=_breakable_tp_prefill)
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows after them."""
 
@@ -383,10 +423,6 @@ class PrefillTarget:
         qsl = mm.query_start_loc
         hi = mm.has_initial_states
         use_init = mm.use_initial_states
-        seq_idx = mm.seq_idx
-        chunk_indices = mm.chunk_indices
-        chunk_offsets = mm.chunk_offsets
-        chunk = mm.chunk_size
         si_ctx = si[:nc]
         si_gen = si[nc:ns]
         has_gen = ns > nc
@@ -440,30 +476,21 @@ class PrefillTarget:
                 # the scan cannot tell apart from a carried one: zero it here.
                 init = None
                 if use_init:
-                    # Keep scan computation in FP32 even when the persistent pool is FP16.
-                    init = ssm_state[si_ctx].to(torch.float32)
-                    init.masked_fill_(~hi[:nc].view(nc, 1, 1, 1), 0)
-                final = mamba_chunk_scan_combined(
+                    init = core.initial_state(ssm_state, si_ctx, hi[:nc])
+                final = prefill_scan(
                     xs,
                     dt[:nct].unsqueeze(0),
                     L.A,
                     Bm,
                     Cm,
-                    chunk,
                     L.D,
-                    None,
                     L.dt_bias,
                     init,
-                    seq_idx,
-                    chunk_indices,
-                    chunk_offsets,
                     qsl[: nc + 1],
-                    True,
-                    _DT_LIMIT,
                     y[:nct].view(1, nct, heads, hd),
-                    False,
-                    True,
-                    torch.float32,
+                    mm,
+                    cake_d=L.D_cake,
+                    runners=core.cake_runners,
                 )
                 if seeds is None:
                     store_final_state(ssm_state, si_ctx, final)
@@ -573,6 +600,102 @@ class PrefillTarget:
         return x
 
 
+@PrefillCudaGraph.supported(when=_breakable_tp_prefill)
+class BreakablePrefillTarget(BreakableBoundaries):
+    """Bucket-shaped arithmetic with metadata refreshed before every body replay."""
+
+    def __init__(self, core: NemotronUltraTep4ModelingV2) -> None:
+        super().__init__(core, _layer_views(core))
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.IntTensor | None = None,
+        position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        lora_params: dict | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        core, d = self.core, self.core.dims
+        h = (
+            nn.functional.embedding(input_ids, core.w["embed"])
+            if inputs_embeds is None
+            else inputs_embeds
+        )
+        num_tokens = h.shape[0]
+        if self._current_step().layout.active_tokens > num_tokens:
+            raise ValueError("Ultra breakable bucket is smaller than the active token rows")
+        logger.info_once(
+            "Ultra Modeling V2 TEP4 breakable prefill body executed",
+            key="ultra_tep4_breakable_prefill_body_executed",
+        )
+        seeds = rounding_seeds(core._bound, len(self._layers), 2, h.device)
+        attn_out = torch.empty([num_tokens, d.q_width_r], dtype=h.dtype, device=h.device)
+        eps = self._eps
+        x = flashinfer_rmsnorm(h, self._norm0, eps)
+        residual = h
+        for i, (L, norm_next) in enumerate(self._layers):
+            if isinstance(L, _Mamba):
+                xq = static_quantize_e4m3_per_tensor(x, L.in_is)
+                zxbcdt = cublas_scaled_mm(xq, L.in_w, L.in_is, L.in_ws, out_dtype=torch.bfloat16)
+                y = torch.empty(
+                    [num_tokens, d.heads_r, d.head_dim_ssm], dtype=h.dtype, device=h.device
+                )
+                seed = None if seeds is None else seeds[i]
+                eager_on_graph(zxbcdt, y, seed, i, inner=self._mamba_core)
+                yn = rms_norm_gated_grouped(
+                    y.reshape(num_tokens, d.d_inner_r),
+                    zxbcdt[:, : d.d_inner_r],
+                    L.gnorm,
+                    eps,
+                    d.norm_group,
+                )
+                yq = static_quantize_e4m3_per_tensor(yn, L.out_is)
+                out = cublas_scaled_mm(yq, L.out_w, L.out_is, L.out_ws, out_dtype=torch.bfloat16)
+            elif isinstance(L, _Attention):
+                qkv = cublas_mm(x, L.qkv)
+                # Each TP rank stores one KV head for its query head group.
+                eager_on_graph(qkv, attn_out, i, 1, inner=self._attention_core)
+                out = cublas_mm(attn_out, L.o)
+            else:
+                # The shared expert reads only x: run it on the side stream while the
+                # routed experts run on the main one, joined before the sum.
+                side = core.side_stream
+                main = torch.cuda.current_stream()
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    sq = static_quantize_e4m3_per_tensor(x, L.sh_up_is)
+                    u = cublas_scaled_mm(
+                        sq, L.sh_up, L.sh_up_is, L.sh_up_ws, out_dtype=torch.bfloat16
+                    )
+                    a = torch.square(torch.relu(u))
+                    aq = static_quantize_e4m3_per_tensor(a, L.sh_down_is)
+                    shared = cublas_scaled_mm(
+                        aq, L.sh_down, L.sh_down_is, L.sh_down_ws, out_dtype=torch.bfloat16
+                    )
+                # Router: fp32 logits over the full hidden state (the bf16 router weight
+                # is the fp32 one exactly), selection on sigmoid + correction bias,
+                # weights from the unbiased sigmoid, renormalized and scaled.
+                routed = _routed_experts(L, x, d, core.moe_token_cap)
+                out = cublas_mm(routed, L.fc2_lat)
+                main.wait_stream(side)
+                out = out + shared
+            out = allreduce(
+                out,
+                None,
+                None,
+                None,
+                None,
+                op=_AR_SUM,
+                eps=eps,
+                trigger_completion_at_end=True,
+                **core.ar_args,
+            )
+            x, residual = flashinfer_fused_add_rmsnorm(out, residual, norm_next, eps)
+        return x
+
+
+@PrefillCudaGraph.supported(when=_breakable_tp_prefill)
 class DecodeTarget:
     """The specialization: routed to only when there are no context rows."""
 
@@ -733,7 +856,8 @@ class DecodeTarget:
 class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
     SpecDecOneEngineForCausalLM[NemotronUltraTep4ModelingV2, PretrainedConfig]
 ):
-    step_targets = (PrefillTarget, DecodeTarget)
+    collective_policy = staticmethod(freeze_mtp_policy)
+    step_targets = (PrefillTarget, BreakablePrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
     # The family checks both sets of projections independently before routing.
     moe_expert_quant = "nvfp4"
@@ -765,3 +889,33 @@ class ModelingV2Nemotron3UltraNvfp4Sm100Tep4(
         if self.draft_model is not None:
             for layer in self.draft_model.mtp_layers:
                 layer.ar_args = args
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.IntTensor | None = None,
+        position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        return_context_logits: bool = False,
+        spec_metadata=None,
+        resource_manager=None,
+        **kwargs,
+    ):
+        """Refresh live metadata before the runtime enters a captured model body."""
+        if is_in_breakable_cuda_graph():
+            if (
+                self.model._bound is None
+                or attn_metadata.kv_cache_manager is not self.model._bound.cm
+            ):
+                self.model._bind_cache_manager(attn_metadata)
+            self.model._breakable.begin_step(attn_metadata, spec_metadata)
+        return super().forward(
+            attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            return_context_logits=return_context_logits,
+            spec_metadata=spec_metadata,
+            resource_manager=resource_manager,
+            **kwargs,
+        )

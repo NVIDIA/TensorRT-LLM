@@ -6,7 +6,7 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from ._cake_ssd_fp32_adapter import CHUNK_SIZE, MAX_TOKENS
+from ._cake_ssd_fp32_adapter import CHUNK_SIZE, MAX_TOKENS, TEP4_HEADS
 from .cake_ssd_fp32 import CakeSsdRunners, cake_ssd_fp32
 from .mamba_chunk_scan_combined import mamba_chunk_scan_combined
 
@@ -33,7 +33,10 @@ def prefill_scan(
         _, final = cake_ssd_fp32(
             x, dt, a, b, c, cake_d, dt_bias, initial, offsets, out, runners=runners
         )
-        logger.info_once("Ultra ADP4 Cake SSD prefill", key="ultra_cake_ssd_prefill_executed")
+        layout = "TEP4" if x.shape[2] == TEP4_HEADS else "ADP4"
+        logger.info_once(
+            f"Ultra {layout} Cake SSD prefill", key=f"ultra_{layout}_cake_ssd_prefill_executed"
+        )
         return final
     return mamba_chunk_scan_combined(
         x,

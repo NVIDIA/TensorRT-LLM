@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The embedded BF16 attention and latent-MoE next-token predictor."""
 
+import os
 from collections.abc import Callable, Mapping
-from typing import Any
+from functools import partial
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
@@ -18,8 +20,9 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.speculative.interface import SpecMetadata
+from tensorrt_llm._torch.speculative.interface import DISABLE_DRAFT_ROW_PICK_ENV_VAR, SpecMetadata
 from tensorrt_llm.functional import AllReduceFusionOp
+from tensorrt_llm.logger import logger
 
 from ..adp_moe_config import moe_token_cap
 from ..attention import ATTENTION_CONSTANTS, attention_step_args
@@ -27,6 +30,43 @@ from ..checkpoint import rms_norm_epsilon
 from ..ops.moe.bf16_moe_relu2 import bf16_moe_relu2
 
 _SUM = int(AllReduceFusionOp.NONE)
+_POLICY = "nemotron_h_tep4_mtp"
+
+
+class MtpPolicy(NamedTuple):
+    draft_width: int = 0
+    pick_rows: bool = False
+    input_fusion: bool = False
+
+
+def freeze_mtp_policy(config: ModelConfig) -> MtpPolicy:
+    """Agree on both TP reduction sizes and draft options before building the layer."""
+    policy = MtpPolicy()
+    if config.spec_config is not None:
+        # Off by default. Enable at load to reduce both all-reduces and the
+        # expert batch after draft attention. The worker override wins.
+        pick_rows = (
+            os.environ.get("TRTLLM_ULTRA_MTP_ROW_PICK", "0") == "1"
+            and os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+        )
+        # Off by default. Enable at load for aligned BF16 SM100 inputs. The
+        # op falls back to separate norms outside its 8192-row envelope.
+        input_fusion = os.environ.get("TRTLLM_ULTRA_MTP_INPUT_FUSION", "0") == "1"
+        policy = MtpPolicy(config.spec_config.max_draft_len, pick_rows, input_fusion)
+    config.extra_attrs[_POLICY] = policy
+    return policy
+
+
+def _separate_input_norms(
+    embedding: torch.Tensor,
+    hidden_states: torch.Tensor,
+    embedding_weight: torch.Tensor,
+    hidden_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    emb = flashinfer_rmsnorm(embedding, embedding_weight, eps)
+    hidden = flashinfer_rmsnorm(hidden_states, hidden_weight, eps)
+    return torch.cat((emb, hidden), dim=-1)
 
 
 class SharedHead(nn.Module):
@@ -50,13 +90,33 @@ class SharedHead(nn.Module):
 class UltraMtpLayer(nn.Module):
     """Run one prediction step; the runtime repeats this layer for a linear draft."""
 
+    # Worker-local environment changes must never alter TP reduction sizes.
+    row_pick_resolved_at_load = True
     ar_args: dict[str, Any]
+    input_norms: Callable[..., torch.Tensor]
 
     def __init__(
         self, model_config: ModelConfig, layer_idx: int, aux_stream_dict: dict | None = None
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
+        # One-engine draft MoE selection shares extra_attrs with the target.
+        # Standalone layers without rank agreement keep the original path.
+        policy = getattr(model_config, "extra_attrs", {}).get(_POLICY, MtpPolicy())
+        self.supports_pick_rows = policy.pick_rows
+        self.input_norms = _separate_input_norms
+        if policy.input_fusion:
+            from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+            from ..ops.norm.dual_rmsnorm_concat import dual_rmsnorm_concat
+
+            self.input_norms = partial(
+                dual_rmsnorm_concat, use_pdl=get_env_enable_pdl(), allow_fallback=True
+            )
+        logger.info(
+            f"Ultra Modeling V2 TEP4 MTP pick_rows={policy.pick_rows}, "
+            f"input_fusion={policy.input_fusion}"
+        )
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
         hidden = cfg.hidden_size
@@ -170,17 +230,29 @@ class UltraMtpLayer(nn.Module):
         embed_tokens: Callable[[torch.Tensor], torch.Tensor],
         attn_metadata: TrtllmAttentionMetadata,
         spec_metadata: SpecMetadata,
+        pick_rows: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        """Write all draft KV, then finish the worker's selected rows in request order."""
+        if pick_rows is not None:
+            if not self.supports_pick_rows:
+                raise ValueError("TEP4 MTP row selection requires rank agreement at load")
+            if (
+                pick_rows.ndim != 1
+                or pick_rows.dtype not in (torch.int32, torch.int64)
+                or pick_rows.device != hidden_states.device
+            ):
+                raise ValueError("pick_rows must be an index vector on the hidden-state device")
         w = self.w
         eps = self.eps
         if spec_metadata.wants_advanced_draft_sampling:
             # Rejection sampling pads the unused tail of each verify row with -1.
             # The runtime only keeps states through the last accepted position.
             input_ids = input_ids.clamp_min(0)
-        emb = flashinfer_rmsnorm(embed_tokens(input_ids), w["enorm"], eps)
-        hidden = flashinfer_rmsnorm(hidden_states, w["hnorm"], eps)
-        residual = cublas_mm(torch.cat((emb, hidden), dim=-1), w["eh_proj"].t())
+        eh_input = self.input_norms(
+            embed_tokens(input_ids), hidden_states, w["enorm"], w["hnorm"], eps
+        )
+        residual = cublas_mm(eh_input, w["eh_proj"].t())
 
         qkv = cublas_mm(flashinfer_rmsnorm(residual, w["attn_norm"], eps), w["qkv"].t())
         attn_out = torch.empty_like(qkv[:, : self.q_rows], memory_format=torch.contiguous_format)
@@ -197,6 +269,11 @@ class UltraMtpLayer(nn.Module):
             **attention_step_args(attn_metadata),
             **ATTENTION_CONSTANTS,
         )
+        # Every request needs all draft KV, including skipped prompt rows.
+        # Both TP reductions consume the same device indices on graph replay.
+        if pick_rows is not None:
+            attn_out = attn_out[pick_rows]
+            residual = residual[pick_rows]
         attn_out = cublas_mm(attn_out, w["o_proj"].t())
         attn_out = allreduce(
             attn_out,
