@@ -15,7 +15,6 @@ from tensorrt_llm._torch.kv_cache_compression.buffers import use_buffers
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
     DenseKVCompaction,
     build_dense_kv_layout,
-    update_cache_lengths,
 )
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
     EvictionCapabilities,
@@ -86,7 +85,7 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging):
         moves.prepare_inputs(batch, stream, destinations)
         cache.host_kv_cache_block_offsets.zero_()
         moves.compact(2)
-    update_cache_lengths(batch, destinations)
+    policy.commit_eviction(batch, destinations)
     for i, kept in enumerate(([4, 6, 8], [5, 7])):
         end, page = destinations[i].stop, i + 1
         expected = [0, 1, 2, 3, *kept, 10]
@@ -133,6 +132,46 @@ def test_triattention_local_eviction_skips_tp_check(mapping):
 
 
 @pytest.mark.cpu_only
+def test_no_tp_collective_before_eviction():
+    policy = make_triattention(mapping=Mapping(world_size=2, tp_size=2), budget=4, beta=4)
+    request = make_request(7, py_prompt_len=2, max_beam_num_tokens=10)
+    cache = SimpleNamespace(is_active=True, capacity=9, history_length=2)
+    policy.kv_cache_manager.kv_cache_map[7] = cache
+    with mock.patch.object(Distributed, "get", side_effect=AssertionError("unexpected collective")):
+        policy.on_generation_step_end(SimpleNamespace(generation_requests=[]))
+        policy.on_generation_step_end(SimpleNamespace(generation_requests=[request]))
+        cache.history_length = 10
+        with pytest.raises(RuntimeError, match="history"):
+            policy.evict([request])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reset", ["commit", "init"])
+def test_eviction_manager_clears_suspended_slots(reset):
+    manager = make_fake_v2()
+    manager.max_total_draft_tokens = 2
+    cache = SimpleNamespace(
+        is_active=False, capacity=12, history_length=2, resize=mock.Mock(return_value=True)
+    )
+    manager.kv_cache_map[7] = cache
+    policy = _Positions(SimpleNamespace(changes_physical_kv_length=True))
+    policy.bind_kv_cache_managers(manager)
+    request = make_request(7, py_prompt_len=2, max_beam_num_tokens=11)
+    assert not policy.collect_eviction_requests([request])
+    cache.is_active = True
+    if reset == "commit":
+        batch = policy.collect_eviction_requests([request])
+        assert batch[0].source_length == 10
+        policy.commit_eviction(batch, [range(2, 8)])
+        cache.resize.assert_called_once_with(8, None)
+    else:
+        policy.on_request_init(request)
+    cache.capacity = 9
+    (item,) = policy.collect_eviction_requests([request])
+    assert item.source_length == 9
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("case", ["empty", "collect", "upload", "score", "peer"])
 def test_triattention_first_tp_check(case):
     from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
@@ -140,21 +179,15 @@ def test_triattention_first_tp_check(case):
     from .conftest import mocked_eviction_internals
 
     policy = make_triattention(mapping=Mapping(world_size=2, tp_size=2), budget=4, beta=4)
-    cache = SimpleNamespace(is_active=True, capacity=6, history_length=2)
+    cache = SimpleNamespace(is_active=case != "empty", capacity=10, history_length=2)
     policy.kv_cache_manager.kv_cache_map[7] = cache
-    request = make_request(7, py_prompt_len=2)
+    request = make_request(7, py_prompt_len=2, max_beam_num_tokens=11)
     with (
         mock.patch.object(Distributed, "get") as group,
         mock.patch.object(triattention, "allgather") as gather,
         mocked_eviction_internals(policy) as upload,
     ):
         vote = group.return_value.tp_allgather_int64
-        vote.return_value = np.zeros((2, 5), dtype=np.int64)
-        policy.evict([request])
-        vote.assert_called_once()
-        np.testing.assert_array_equal(vote.call_args.args[0], [0] * 5)
-        vote.reset_mock()
-        cache.capacity = 6 if case == "empty" else 10
         vote.return_value = np.array([[1, 7, 2, 10, 0], [1, 8, 2, 10, 0]])
         if case == "collect":
             cache.history_length = 11
@@ -171,6 +204,43 @@ def test_triattention_first_tp_check(case):
         np.testing.assert_array_equal(vote.call_args.args[0], expected)
         gather.assert_not_called()
         policy.compaction.compact.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure", ["select", "compact", "resize", "last"])
+def test_tp_union_signals_failure_only_if_another_round_follows(failure):
+    from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+
+    from .conftest import mocked_eviction_internals
+
+    policy = make_triattention(mapping=Mapping(world_size=2, tp_size=2), budget=4, beta=4)
+    requests = [make_request(i, py_prompt_len=2, max_beam_num_tokens=11) for i in (7, 8)]
+    caches = policy.kv_cache_manager.kv_cache_map
+    for req in requests:
+        caches[req.py_request_id] = SimpleNamespace(
+            is_active=True, capacity=10, history_length=2, resize=mock.Mock(return_value=True)
+        )
+    with (
+        mock.patch.object(Distributed, "get") as group,
+        mock.patch.object(policy, "_selection_scores_rows", create=True),
+        mock.patch.object(triattention, "allgather"),
+        mock.patch.object(triattention, "fold_union_ranks"),
+        mocked_eviction_internals(policy),
+    ):
+        vote = group.return_value.tp_allgather_int64
+        vote.side_effect = lambda plan, **kw: np.stack([plan, plan])
+        error = RuntimeError("local failure")
+        if failure == "select":
+            policy._select_kept_ordinals.side_effect = error
+        elif failure == "resize":
+            caches[7].resize.side_effect = error
+        else:
+            policy.compaction.compact.side_effect = [None, error] if failure == "last" else error
+        with pytest.raises(RuntimeError, match="local failure"):
+            policy.evict(requests)
+        assert vote.call_count == 2
+        expected = [2, 8, 2, 10, 0] if failure == "last" else [-1] * 5
+        np.testing.assert_array_equal(vote.call_args.args[0], expected)
 
 
 @pytest.mark.cpu_only

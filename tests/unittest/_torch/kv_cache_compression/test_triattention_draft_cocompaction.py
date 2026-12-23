@@ -298,10 +298,6 @@ def test_batch_scores_reuse_allocator_and_report_oom():
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("failed", [None, "target", "draft"])
 def test_overlap_resizes_after_accounting_for_each_reservation(failed):
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-        update_cache_lengths,
-    )
-
     policy = _make_triattention(budget=4, beta=4)
     target = policy.kv_cache_manager
     draft = policy.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
@@ -331,7 +327,7 @@ def test_overlap_resizes_after_accounting_for_each_reservation(failed):
     with (
         pytest.raises(RuntimeError, match=f"{failed} KV for request 8") if failed else nullcontext()
     ):
-        update_cache_lengths(batch, [range(2, 6), range(2, 9)])
+        policy.commit_eviction(batch, [range(2, 6), range(2, 9)])
     target.resize_many.assert_called_once_with(
         list(target.kv_cache_map.values()), [10, 15], [None, None]
     )

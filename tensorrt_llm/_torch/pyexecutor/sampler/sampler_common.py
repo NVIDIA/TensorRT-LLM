@@ -52,6 +52,26 @@ DEFAULT_BEAM_IDX = 0
 # Step index to use when no speculative decoding is used but a step index is required
 DEFAULT_STEP_IDX = 0
 
+# Logit dtypes accepted at the TorchSampler boundary. In-place logit modifiers
+# (embedding bias, occurrence penalties, token bans) compute in float32 and
+# write back in the input dtype; all sampling math, probabilities, logprobs,
+# and beam-search state are computed and stored in float32.
+SUPPORTED_LOGIT_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float32,
+    torch.bfloat16,
+    torch.float16,
+)
+
+
+def validate_logits_dtype(logits: torch.Tensor) -> None:
+    """Validate that ``logits`` uses one of :data:`SUPPORTED_LOGIT_DTYPES`."""
+    if logits.dtype not in SUPPORTED_LOGIT_DTYPES:
+        supported = ", ".join(str(dtype) for dtype in SUPPORTED_LOGIT_DTYPES)
+        raise ValueError(
+            f"Unsupported logits dtype {logits.dtype}; TorchSampler supports ({supported})."
+        )
+
+
 FinishReasonsList: TypeAlias = list[list[list[int]]]
 
 

@@ -23,7 +23,7 @@ KV pools must be read with ``kv_layout="HND"``. Calibration comes from the
 official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
@@ -43,12 +43,7 @@ from ...modules.top_k import TopK, TopKImplementation
 from ...pyexecutor.config_utils import get_layer_attention_window
 from ...speculative.interface import SpeculativeDecodingMode
 from ..buffers import use_buffers
-from ..token_eviction.compaction import (
-    DenseKVCompaction,
-    KVLayout,
-    build_dense_kv_layout,
-    update_cache_lengths,
-)
+from ..token_eviction.compaction import DenseKVCompaction, KVLayout, build_dense_kv_layout
 from ..token_eviction.manager import EvictionCapabilities, EvictionRequest, TokenEvictionManager
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import (
@@ -384,7 +379,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def on_request_init(self, request: "LlmRequest", **kwargs) -> None:
         """Validate phase positions without allocating request-dependent storage."""
-        self._clear_eviction_state(request.py_request_id)
+        super().on_request_init(request, **kwargs)
         max_position = int(request.py_prompt_len) + min(
             int(request.py_max_new_tokens),
             max(int(self.kv_cache_manager.max_seq_len) - int(request.py_prompt_len), 0),
@@ -407,19 +402,23 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             if prepared is not None and prepared is not scheduled_batch
             else ()
         )
-        active = (
+        active = [
             req
             for req in scheduled_batch.generation_requests
             if req.state not in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT)
-        )
+        ]
         self.evict(active, reserved_ids=reserved_ids)
 
+    def _crossed_eviction_boundary(self, request: "LlmRequest", logical_length: int) -> bool:
+        # A resumed request can cross more than one interval.
+        previous = self.budget + request.py_num_compressed_tokens
+        return (logical_length - request.py_prompt_len) // self.beta > previous // self.beta
+
     def should_evict(self, request: "LlmRequest", source_length: int) -> bool:
-        # The last compact ended at budget + compressed_tokens. A suspended
-        # request catches up when it crosses that watermark.
         num_decode_tokens = source_length - int(request.py_prompt_len)
-        compressed = int(request.py_num_compressed_tokens)
-        if (self.budget + compressed) // self.beta >= (num_decode_tokens + compressed) // self.beta:
+        if not self._crossed_eviction_boundary(
+            request, source_length + request.py_num_compressed_tokens
+        ):
             return False
         if num_decode_tokens > self._selection_width_capacity:
             raise RuntimeError(
@@ -429,22 +428,27 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         return True
 
     def evict(
-        self, requests: Iterable["LlmRequest"], *, reserved_ids: Collection[int] = ()
+        self, requests: Sequence["LlmRequest"], *, reserved_ids: Collection[int] = ()
     ) -> None:
         """Keep the prompt and the selected decode tokens, then return unused pages."""
-        group = (
-            Distributed.get(self.kv_cache_manager.mapping)
-            if "scoring" in self.cross_rank_stages
-            else None
-        )
-        # A peer may already be preparing its first score row. Match its host
-        # collective even if this rank has no work or fails during collection.
+        # TP peers share token progress. Local pages can be suspended or reserved for a retry.
+        shared = "scoring" in self.cross_rank_stages
+        group = None
+        if shared and any(
+            not req.is_dummy and self._crossed_eviction_boundary(req, req.max_beam_num_tokens - 1)
+            for req in requests
+        ):
+            group = Distributed.get(self.kv_cache_manager.mapping)
+
+        # Collection also records reservations that a suspended request could not release.
         try:
             candidates = self.collect_eviction_requests(requests, reserved_ids=reserved_ids)
         except Exception:
             if group is not None:
                 group.tp_allgather_int64(_FAILED_TP_PLAN, prefer_cpu=True)
             raise
+        if shared and group is None:
+            return
         if not candidates:
             if (
                 group is not None
@@ -467,33 +471,39 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                     range(item.request.py_prompt_len, item.request.py_prompt_len + self.budget)
                     for item in batch
                 ]
+                gathered = None
                 if group is None:
                     compaction.prepare_inputs(batch, stream, destinations)
                     self._score_requests(len(batch), scores)
                 else:
-                    self._score_tp_union(group, batch, stream, destinations, count)
-                self._select_kept_ordinals(len(batch))
-                compaction.compact(len(batch))
-                # Later serial rounds can fail after this batch has already moved.
-                if self._unreclaimed_slots:
-                    for item in batch:
-                        self._clear_eviction_state(item.request.py_request_id)
-                if batch[-1] is candidates[-1]:
-                    break
-                if stream is not None and consumer != stream:
-                    compaction.last_use.record(stream)
-                    consumer.wait_event(compaction.last_use)
-                update_cache_lengths(batch, destinations)
-        update_cache_lengths(batch, destinations)
+                    gathered = self._gather_tp_scores(group, batch, stream, destinations, count)
+                last = batch[-1] is candidates[-1]
+                try:
+                    if gathered is not None:
+                        fold_union_ranks(gathered, self._selection_scores_rows, request_count=1)
+                    self._select_kept_ordinals(len(batch))
+                    compaction.compact(len(batch))
+                    if last:
+                        break
+                    if stream is not None and consumer != stream:
+                        compaction.last_use.record(stream)
+                        consumer.wait_event(compaction.last_use)
+                    self.commit_eviction(batch, destinations)
+                except Exception:
+                    # A peer can already be waiting for the next request's scores.
+                    if group is not None and not last:
+                        group.tp_allgather_int64(_FAILED_TP_PLAN, prefer_cpu=True)
+                    raise
+        self.commit_eviction(batch, destinations)
 
-    def _score_tp_union(
+    def _gather_tp_scores(
         self,
         group: Distributed,
         batch: list[EvictionRequest],
         stream: torch.cuda.Stream,
         destinations: list[range],
         request_count: int,
-    ) -> None:
+    ) -> torch.Tensor:
         """Agree on the current request before gathering its scores on the GPU."""
         (item,) = batch
         req = item.request
@@ -515,9 +525,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             raise
         if (group.tp_allgather_int64(local, prefer_cpu=True) != local).any():
             raise RuntimeError("TP ranks did not prepare the same eviction")
-        rows = self._selection_scores_rows
-        gathered = allgather(rows[:1], self.kv_cache_manager.mapping, dim=0)
-        fold_union_ranks(gathered, rows, request_count=1)
+        return allgather(self._selection_scores_rows[:1], self.kv_cache_manager.mapping, dim=0)
 
     def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
         """TP union uses the resident row so peers issue the same sequence of collectives."""

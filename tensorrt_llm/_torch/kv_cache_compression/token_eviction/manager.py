@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
@@ -103,7 +103,7 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
 
 
 class TokenEvictionManager(KVCacheCompressionManager):
-    """Validate cache support and expose the written range of each candidate."""
+    """Collect confirmed KV ranges and commit the positions that the policy retains."""
 
     capabilities = EvictionCapabilities()
     cross_rank_stages: tuple[EvictionStage, ...] = ()
@@ -142,6 +142,9 @@ class TokenEvictionManager(KVCacheCompressionManager):
     def unbind_kv_cache_managers(self) -> None:
         self._unreclaimed_slots = None
         super().unbind_kv_cache_managers()
+
+    def on_request_init(self, request: LlmRequest, **kwargs) -> None:
+        self._clear_eviction_state(request.py_request_id)
 
     def on_request_finish(self, request: LlmRequest, **kwargs) -> None:
         self._clear_eviction_state(request.py_request_id)
@@ -231,3 +234,50 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 EvictionRequest(request, target_cache, draft_cache, length, reserved, draft_tail)
             )
         return candidates
+
+    def commit_eviction(
+        self,
+        batch: Sequence[EvictionRequest],
+        destinations: Sequence[range],
+    ) -> None:
+        """Account for every successful move before a resize can fail."""
+        if len(destinations) != len(batch):
+            raise ValueError("Each compacted request needs one retained length")
+        targets, target_sizes = [], []
+        drafts, draft_sizes = [], []
+        for item, destination in zip(batch, destinations, strict=True):
+            kept = destination.stop
+            request = item.request
+            request.py_num_compressed_tokens += item.source_length - kept
+            self._clear_eviction_state(request.py_request_id)
+            targets.append(item.target_cache)
+            target_sizes.append(kept + item.target_tail_length)
+            if item.draft_cache is not None:
+                drafts.append(item.draft_cache)
+                draft_sizes.append(kept + item.draft_tail_length)
+
+        # One native call per manager. Never replay a partially failed resize.
+        for name, caches, sizes in (
+            ("target", targets, target_sizes),
+            ("draft", drafts, draft_sizes),
+        ):
+            if not caches:
+                continue
+            if len(caches) == 1:
+                if caches[0].resize(sizes[0], None):
+                    continue
+                row = 0
+            else:
+                resize_many = getattr(getattr(caches[0], "manager", None), "resize_many", None)
+                results = (
+                    resize_many(caches, sizes, [None] * len(caches))
+                    if resize_many is not None
+                    else [cache.resize(size, None) for cache, size in zip(caches, sizes)]
+                )
+                if all(results):
+                    continue
+                row = results.index(False)
+            rid = batch[row].request.py_request_id
+            raise RuntimeError(
+                f"Failed to resize {name} KV for request {rid} to {sizes[row]} tokens"
+            )
