@@ -227,6 +227,9 @@ _install_sanity_environment() {
             export PRTE_ALLOW_RUN_AS_ROOT=1
             export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
             export PMIX_HOSTNAME=mpi-node0
+            # Reuse the bare-Ubuntu NVRTC preload workaround during check_pip_install.py.
+            source "$1/jenkins/scripts/slurm_env_setup.sh"
+            slurm_preload_system_nvrtc
             cd "$1/tests/unittest"
             python3 check_pip_install.py --wheel_path "$2"
         ' _ "$llmSrcNode" "$sanityWheelFile"
