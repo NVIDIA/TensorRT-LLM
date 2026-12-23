@@ -106,6 +106,11 @@ class RegionMapperBase(ABC):
     Maps a batch of region descriptors to corresponding destination(s).
     """
 
+    # Bytes from one page to the next inside a (src, dst) slot whose entry holds several pages.
+    # A caller moves page k of an entry by adding k times the stride to the slot base. None for
+    # a mapper that copies whole entries.
+    page_strides: Optional[tuple[int, int]] = None
+
     @abstractmethod
     def map(self, src_regions: SpecRegion, dst_regions: SpecRegion) -> SpecRegionPair:
         """

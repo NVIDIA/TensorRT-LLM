@@ -60,8 +60,12 @@ from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.native.transfer import TransferWorker, TransferWorkerConfig
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
+from tensorrt_llm._torch.disaggregation.resource.page import AttentionLayerGroup, KVCachePageTable
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -273,6 +277,49 @@ def _valid(table) -> np.ndarray:
     return table[table >= 0]
 
 
+def _rank_info(
+    tokens_per_block: int, page_table, *, name: str = "ctx", cp_size: int = 1, cp_rank: int = 0
+) -> RankInfo:
+    """A RankInfo of one TP rank whose ledger blocks and pages hold ``tokens_per_block`` tokens.
+
+    The implied placement of an attention group deals its pages over the CP ranks.
+    """
+    return RankInfo(
+        instance_name=name,
+        instance_rank=cp_rank,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint=f"{name}-endpoint",
+        transfer_engine_info=b"",
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        attention=AttentionInfo(1, tokens_per_block, 1, 1, False, False),
+        page_table=page_table,
+    )
+
+
+def _attention_rank_info(tokens_per_block: int, windows) -> RankInfo:
+    """A one-rank RankInfo whose page table has one attention group per sliding window."""
+    page_table = KVCachePageTable(
+        tokens_per_block=tokens_per_block,
+        layer_groups=[
+            AttentionLayerGroup(pool_group_idx=0, sliding_window_size=window) for window in windows
+        ],
+        pool_groups=[],
+    )
+    return _rank_info(tokens_per_block, page_table)
+
+
+def _use_rank_info(transceiver, rank_info: RankInfo) -> None:
+    """Give a transceiver stub the RankInfo and page table that its transfer worker owns."""
+    transceiver._rank_info = rank_info
+    transceiver._page_table = rank_info.page_table
+
+
 def _send_prefill_chunks(
     all_block_ids,
     chunk_size_blocks,
@@ -298,9 +345,7 @@ def _send_prefill_chunks(
     transceiver._reuse_adapter.tokens_per_block = tokens_per_block
     transceiver._kv_cache_manager.tokens_per_block = tokens_per_block
     transceiver._kv_cache_manager.kv_cache_map = {}
-    transceiver._page_table.layer_groups = [
-        SimpleNamespace(sliding_window_size=None) for _ in all_block_ids
-    ]
+    _use_rank_info(transceiver, _attention_rank_info(tokens_per_block, [None] * len(all_block_ids)))
     transceiver._send_reqs = {}
 
     prompt_len = total_blocks * tokens_per_block
@@ -362,7 +407,7 @@ def test_build_prefill_chunk_slices_chunk_window_from_whole_prompt():
     transceiver._reuse_adapter.tokens_per_block = tokens_per_block
     transceiver._kv_cache_manager.tokens_per_block = tokens_per_block
     transceiver._kv_cache_manager.kv_cache_map = {}
-    transceiver._page_table.layer_groups = [SimpleNamespace(sliding_window_size=None)]
+    _use_rank_info(transceiver, _attention_rank_info(tokens_per_block, [None]))
     transceiver._send_reqs = {}
     # A full-attention group keeps the whole prompt resident from block 0, so
     # _describe_local describes every block regardless of prefill progress.
@@ -415,10 +460,6 @@ def test_build_prefill_chunk_defers_partial_swa_chunk(source_block_ids):
     prompt_blocks = 16
     window_blocks = 4
 
-    layer_group = SimpleNamespace(
-        kind=CacheKind.PAGED, sliding_window_size=window_blocks * tokens_per_block
-    )
-
     def _unexpected_get_block_ids(req, idx, lg):
         raise AssertionError("context-side transfer must use get_block_ordinals, not get_block_ids")
 
@@ -429,7 +470,9 @@ def test_build_prefill_chunk_defers_partial_swa_chunk(source_block_ids):
         get_block_ids=_unexpected_get_block_ids,
         get_block_ordinals=lambda req, idx, lg: source_block_ids,
     )
-    transceiver._page_table = SimpleNamespace(layer_groups=[layer_group])
+    _use_rank_info(
+        transceiver, _attention_rank_info(tokens_per_block, [window_blocks * tokens_per_block])
+    )
     transceiver._kv_cache_manager = SimpleNamespace(
         tokens_per_block=tokens_per_block,
         num_extra_kv_tokens=0,
@@ -2014,7 +2057,8 @@ def test_incompatible_peer_fails_only_affected_requests(
 
     try:
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", staticmethod(raiser))
+            # PeerRegistrar.validate_peer runs this recurrent-state check after the replay check.
+            mp.setattr(MambaPolicy, "validate_peer_compatible", staticmethod(raiser))
 
             # (a) First request to the incompatible peer: receive() must not
             # raise; the session fails with the diagnostic preserved.
@@ -2274,10 +2318,39 @@ def _single_vram_pool_page_table(tpb, kind):
         tokens_per_block=tpb,
         layer_groups={
             0: SimpleNamespace(
-                kind=kind, pool_group_idx=0, pool_views=[SimpleNamespace(pool_idx=0)]
+                kind=kind,
+                pool_group_idx=0,
+                pool_views=[SimpleNamespace(pool_idx=0)],
+                placement=None,
             )
         },
         pool_groups=[SimpleNamespace(pools=[SimpleNamespace(memory_type="VRAM")])],
+    )
+
+
+def _helix_registrar(self_extractor, peer_extractor, cp_rank, cp_size, tpb, mapper):
+    """A registrar stub that connects a cp=1 context rank to one Helix generation rank.
+
+    Each side's RankInfo owns its extractor's page table, so the entry layouts come from the
+    implied attention placement: the Helix rank holds the global pages ``cp_rank::cp_size``.
+    """
+    self_ri = _rank_info(tpb, self_extractor.page_table)
+    peer_ri = _rank_info(
+        tpb, peer_extractor.page_table, name="gen", cp_size=cp_size, cp_rank=cp_rank
+    )
+    return SimpleNamespace(
+        self_rank_info=self_ri,
+        self_extractor=self_extractor,
+        get_peer_rank_info=lambda name, rank: peer_ri,
+        get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
+        peer_extractor=lambda name, rank: peer_extractor,
+        get_pool_mapping=lambda ri: {(0, 0): (0, 0)},
+        should_send_pool=lambda targets, ri, lg, pi: True,
+        get_kv_map=lambda ri, src, dst: mapper,
+        entry_layouts=lambda ri, self_lg, peer_lg: (
+            self_ri.entry_layout(self_extractor.page_table, self_lg),
+            ri.entry_layout(ri.page_table, peer_lg),
+        ),
     )
 
 
@@ -2287,16 +2360,6 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
     Block ids stand in for region pointers, so each emitted fragment pair is the
     (sender block, receiver block) the real routing selected.
     """
-    peer_ri = SimpleNamespace(
-        cp_size=cp_size,
-        cp_rank=cp_rank,
-        dp_rank=0,
-        device_id=0,
-        instance_name="gen",
-        instance_rank=cp_rank,
-        self_endpoint="gen-endpoint",
-    )
-    self_ri = SimpleNamespace(cp_size=1, cp_rank=0)
 
     class _BlockExtractor:
         def __init__(self, kind):
@@ -2306,21 +2369,22 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
             return np.asarray(block_ids, dtype=np.int64)
 
     class _IdentityMapper:
+        # One page per entry on both sides, so no page offset moves a slot base.
+        page_strides = (0, 0)
+
         def map(self, src_region, dst_region):
             return SimpleNamespace(
                 src=SimpleNamespace(memory=SimpleNamespace(ptrs=src_region, bytes_per_region=1)),
                 dst=SimpleNamespace(memory=SimpleNamespace(ptrs=dst_region)),
             )
 
-    registrar = SimpleNamespace(
-        self_rank_info=self_ri,
-        self_extractor=_BlockExtractor(CacheKind.PAGED),
-        get_peer_rank_info=lambda name, rank: peer_ri,
-        get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
-        peer_extractor=lambda name, rank: _BlockExtractor(CacheKind.PAGED),
-        get_pool_mapping=lambda ri: {(0, 0): (0, 0)},
-        should_send_pool=lambda targets, ri, lg, pi: True,
-        get_kv_map=lambda ri, src, dst: _IdentityMapper(),
+    registrar = _helix_registrar(
+        _BlockExtractor(CacheKind.PAGED),
+        _BlockExtractor(CacheKind.PAGED),
+        cp_rank,
+        cp_size,
+        tpb,
+        _IdentityMapper(),
     )
     task = SimpleNamespace(
         _chunk=SimpleNamespace(
@@ -2389,15 +2453,6 @@ def _helix_ring_write_meta(
 
     Block ``b`` of each side lives at ``base + b * 1_000_000``.
     """
-    peer_ri = SimpleNamespace(
-        cp_size=cp_size,
-        cp_rank=cp_rank,
-        dp_rank=0,
-        device_id=0,
-        instance_name="gen",
-        instance_rank=cp_rank,
-        self_endpoint="gen-endpoint",
-    )
 
     class _PtrExtractor:
         def __init__(self, base):
@@ -2408,15 +2463,8 @@ def _helix_ring_write_meta(
             ptrs = self.base + np.asarray(block_ids, dtype=np.int64) * 1_000_000
             return SimpleNamespace(memory=SimpleNamespace(ptrs=ptrs))
 
-    registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0),
-        self_extractor=_PtrExtractor(src_base),
-        get_peer_rank_info=lambda name, rank: peer_ri,
-        get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
-        peer_extractor=lambda name, rank: _PtrExtractor(dst_base),
-        get_pool_mapping=lambda ri: {(0, 0): (0, 0)},
-        should_send_pool=lambda targets, ri, lg, pi: True,
-        get_kv_map=lambda ri, src, dst: mapper,
+    registrar = _helix_registrar(
+        _PtrExtractor(src_base), _PtrExtractor(dst_base), cp_rank, cp_size, tpb, mapper
     )
     task = SimpleNamespace(
         _chunk=SimpleNamespace(

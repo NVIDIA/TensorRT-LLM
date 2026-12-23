@@ -480,7 +480,7 @@ def test_terminal_sets_are_built_once_per_poll(side):
         _ctx_need_pp_sync=False,
         _recv_sessions=dict.fromkeys(range(count + 2)),
         _send_sessions=dict.fromkeys(range(count + 2)),
-        _dist=SimpleNamespace(tp_allgather=None),
+        _ctx_allgather=None,
         _gen_allgather=None,
         _failure_intents=lambda *_: intents,
         _cancel_failed_transfers=lambda *_: None,

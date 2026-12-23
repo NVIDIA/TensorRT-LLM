@@ -24,6 +24,11 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
+from tensorrt_llm._torch.disaggregation.resource.placement import (
+    ATTENTION_PLACEMENT,
+    DKV_PLACEMENT,
+    HEAD_SHARDED_PLACEMENT,
+)
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv, map_peer_regions
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -407,8 +412,11 @@ def test_dkv_disagg_maps_only_split_target_groups(peers: Mock, size: int) -> Non
             )
         with pytest.raises(ValueError, match="KV sharing"):
             manager.page_table_spec()
-        with pytest.raises(ValueError, match="physical page width|head-sharded view"):
-            build_page_table_from_manager(manager)
+        table = build_page_table_from_manager(manager)
+        draft = group(LayerId(2), Role.KEY)
+        for layer_group in targets:
+            assert table.layer_groups[layer_group].placement == DKV_PLACEMENT
+        assert table.layer_groups[draft].placement == HEAD_SHARDED_PLACEMENT
     finally:
         manager.shutdown()
 
@@ -425,9 +433,13 @@ def test_dkv_disagg_generation_keeps_windowed_draft_local(peers: Mock, cp: int) 
         assert manager.impl.get_buffer_group_id(
             LayerId(2), Role.KEY
         ) != manager.impl.get_buffer_group_id(LayerId(0), Role.KEY)
-        if cp > 1:
-            with pytest.raises(ValueError, match="head-sharded view"):
-                build_page_table_from_manager(manager)
+        table = build_page_table_from_manager(manager)
+        draft = manager.impl.get_buffer_group_id(LayerId(2), Role.KEY)
+        target = manager.impl.get_buffer_group_id(LayerId(0), Role.KEY)
+        assert table.layer_groups[target].placement == ATTENTION_PLACEMENT
+        # A Helix rank keeps every page of a standalone draft head's window.
+        expected = HEAD_SHARDED_PLACEMENT if cp > 1 else ATTENTION_PLACEMENT
+        assert table.layer_groups[draft].placement == expected
     finally:
         manager.shutdown()
 

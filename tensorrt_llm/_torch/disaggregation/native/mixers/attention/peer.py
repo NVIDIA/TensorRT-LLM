@@ -18,7 +18,6 @@ from typing import Optional
 
 import numpy as np
 
-from tensorrt_llm import logger
 from tensorrt_llm._torch.disaggregation.base.region import (
     MemRegionGroup,
     RegionMapperBase,
@@ -32,6 +31,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     MapperKind,
     PoolView,
 )
+from tensorrt_llm._torch.disaggregation.resource.placement import Shard, share_offsets
 from tensorrt_llm._torch.disaggregation.resource.utils import find_replicated_role_mismatch
 from tensorrt_llm._utils import nvtx_range
 
@@ -130,8 +130,8 @@ class ReplicatedMapper(IntactMapper):
 
     Every TP rank holds identical bytes per layer (MiniMax M3 index-key, DSA
     indexer K), so no head slicing applies. Layer selection under partial PP
-    overlap happens through the per-layer offsets, and fan-in routing (one
-    owning sender per destination) is decided upstream by
+    overlap happens through the per-layer offsets, and the replica election
+    (one sender per destination) happens upstream in
     ``PeerRegistrar.should_send_pool``.
     """
 
@@ -282,9 +282,9 @@ class HNDHeadMismatchMapper(RegionMapperBase):
     """
     ---- mapper_hnd_head_mismatch ----
 
-    Fine-grained mapping when head counts or TP/DP partitioning differ.
+    Fine-grained mapping when head counts or head shards differ.
     Split layers into per-head (or contiguous-heads) fragments and map them individually.
-    Handles kv_factor (e.g., key+value duplication) and TP/DP head offsets.
+    Handles kv_factor (e.g., key+value duplication) and head-shard offsets.
 
     Source (layers x heads):
     L0: [S00 S01] [S02 S03] ...
@@ -298,6 +298,10 @@ class HNDHeadMismatchMapper(RegionMapperBase):
     [S00 S01] -> [D00]
     [S02 S03] -> [D01]
     [S10 S11] -> [D02]
+
+    An entry can hold several pages, as a standalone draft head does for a whole ledger
+    block: each head row ``[pages_per_entry * tokens, head_dim]`` holds the pages in order.
+    The mapper then copies one page of each head row; ``page_strides`` locate the page.
     """
 
     def __init__(
@@ -305,23 +309,17 @@ class HNDHeadMismatchMapper(RegionMapperBase):
         *,
         src_layer_offsets: "Sequence[int] | np.ndarray",
         dst_layer_offsets: "Sequence[int] | np.ndarray",
-        self_ri: RankInfo,
-        peer_ri: RankInfo,
+        self_head_shard: Shard,
+        peer_head_shard: Shard,
         self_bytes_per_layer: int,
         peer_bytes_per_layer: int,
         self_buffers_per_layer: int,
         peer_buffers_per_layer: int,
         self_kv_heads: int,
         peer_kv_heads: int,
+        self_pages_per_entry: int = 1,
+        peer_pages_per_entry: int = 1,
     ):
-        self._ri = self_ri
-        self._peer_ri = peer_ri
-
-        self_tp_per_dp = self_ri.tp_size_per_dp_group
-        peer_tp_per_dp = peer_ri.tp_size_per_dp_group
-        self_tp_rank = self_ri.tp_rank
-        peer_tp_rank = peer_ri.tp_rank
-
         if self_buffers_per_layer != peer_buffers_per_layer:
             raise ValueError(
                 "HND buffer count per layer mismatch: "
@@ -348,25 +346,32 @@ class HNDHeadMismatchMapper(RegionMapperBase):
             buffers_per_layer=peer_buffers_per_layer,
             side="peer",
         )
-        bytes_per_head = self._bytes_per_head(src_buffer_bytes, self_kv_heads, side="local")
-        peer_bytes_per_head = self._bytes_per_head(dst_buffer_bytes, peer_kv_heads, side="peer")
-        if bytes_per_head != peer_bytes_per_head:
+        src_row_bytes = self._bytes_per_head(src_buffer_bytes, self_kv_heads, side="local")
+        dst_row_bytes = self._bytes_per_head(dst_buffer_bytes, peer_kv_heads, side="peer")
+        src_page_bytes = self._bytes_per_page(src_row_bytes, self_pages_per_entry, side="local")
+        dst_page_bytes = self._bytes_per_page(dst_row_bytes, peer_pages_per_entry, side="peer")
+        if src_page_bytes != dst_page_bytes:
             raise ValueError(
-                f"HND bytes per head mismatch: local={bytes_per_head}, peer={peer_bytes_per_head}"
+                "HND bytes per head and page mismatch: "
+                f"local={src_page_bytes}, peer={dst_page_bytes}"
             )
-        self._bytes_cont_heads = min(self_kv_heads, peer_kv_heads) * bytes_per_head
-
-        self._src_head_off, self._dst_head_off = self._compute_head_offsets(
-            self_tp_per_dp,
-            peer_tp_per_dp,
-            self_tp_rank,
-            peer_tp_rank,
-            self_kv_heads=self_kv_heads,
-            peer_kv_heads=peer_kv_heads,
-            bytes_per_head=bytes_per_head,
+        copied_heads = min(self_kv_heads, peer_kv_heads)
+        src_head_idx, dst_head_idx = share_offsets(
+            self_head_shard, peer_head_shard, local_units=self_kv_heads, peer_units=peer_kv_heads
         )
+        if self_pages_per_entry == peer_pages_per_entry == 1:
+            # The copied heads are contiguous in each buffer: one fragment per layer and buffer.
+            self._fragment_bytes = copied_heads * src_page_bytes
+            src_heads = np.array([src_head_idx], dtype=np.int64)
+            dst_heads = np.array([dst_head_idx], dtype=np.int64)
+        else:
+            # Head rows are longer than one page: one fragment per layer, buffer and head.
+            self._fragment_bytes = src_page_bytes
+            self.page_strides = (src_page_bytes, dst_page_bytes)
+            src_heads = src_head_idx + np.arange(copied_heads, dtype=np.int64)
+            dst_heads = dst_head_idx + np.arange(copied_heads, dtype=np.int64)
 
-        # Pre-compute flat 1D offset arrays: one fragment per (layer, buffer)
+        # Pre-compute flat 1D offset arrays: one fragment per (layer, buffer, head run)
         # where buffers are the layer's K/V (or scale) buffers laid out
         # back-to-back within the layer's region. Layer starts come from the
         # view's buffer entries, so interleaved role classes (non-uniform
@@ -377,13 +382,13 @@ class HNDHeadMismatchMapper(RegionMapperBase):
             layer_offsets=src_offsets,
             buffers_per_layer=self_buffers_per_layer,
             buffer_bytes=src_buffer_bytes,
-            head_offset=self._src_head_off,
+            head_offsets=src_heads * src_row_bytes,
         )
         self._dst_flat_offsets = self._build_flat_offsets(
             layer_offsets=dst_offsets,
             buffers_per_layer=peer_buffers_per_layer,
             buffer_bytes=dst_buffer_bytes,
-            head_offset=self._dst_head_off,
+            head_offsets=dst_heads * dst_row_bytes,
         )
 
     @staticmethod
@@ -392,11 +397,13 @@ class HNDHeadMismatchMapper(RegionMapperBase):
         layer_offsets: np.ndarray,
         buffers_per_layer: int,
         buffer_bytes: int,
-        head_offset: int,
+        head_offsets: np.ndarray,
     ) -> np.ndarray:
         buffer_indices = np.arange(buffers_per_layer, dtype=np.int64)
         return (
-            layer_offsets[:, None] + buffer_bytes * buffer_indices[None, :] + head_offset
+            layer_offsets[:, None, None]
+            + buffer_bytes * buffer_indices[None, :, None]
+            + head_offsets[None, None, :]
         ).ravel()
 
     @nvtx_range("HNDHeadMismatchMapper.map")
@@ -407,41 +414,18 @@ class HNDHeadMismatchMapper(RegionMapperBase):
             f"Number of regions of src({src_group.ptrs.size}) and dst({dst_group.ptrs.size}) must match"
         )
         # np.add.outer(ptrs, offsets) produces every (base + offset) combination:
-        #   shape (n_blocks, transfer_layers * kv_factor)
+        #   shape (n_blocks, transfer_layers * kv_factor * head_runs)
         # .ravel() flattens in C-order: for each block, emit all layer×kv fragments.
-        # This is equivalent to the original 3D broadcast + ravel, but the per-(layer,kv)
-        # offsets are pre-computed in __init__ so map() does a single vectorized add.
+        # The per-fragment offsets are pre-computed in __init__ so map() does a single
+        # vectorized add.
         all_src_ptrs = np.add.outer(src_group.ptrs, self._src_flat_offsets).ravel()
         all_dst_ptrs = np.add.outer(dst_group.ptrs, self._dst_flat_offsets).ravel()
-        new_src = MemRegionGroup(ptrs=all_src_ptrs, bytes_per_region=self._bytes_cont_heads)
-        new_dst = MemRegionGroup(ptrs=all_dst_ptrs, bytes_per_region=self._bytes_cont_heads)
+        new_src = MemRegionGroup(ptrs=all_src_ptrs, bytes_per_region=self._fragment_bytes)
+        new_dst = MemRegionGroup(ptrs=all_dst_ptrs, bytes_per_region=self._fragment_bytes)
         return SpecRegionPair(
             src=SpecRegion(memory=new_src, spec=src_regions.spec),
             dst=SpecRegion(memory=new_dst, spec=dst_regions.spec),
         )
-
-    @staticmethod
-    def _compute_head_offsets(
-        self_tp_per_dp: int,
-        peer_tp_per_dp: int,
-        self_tp_rank: int,
-        peer_tp_rank: int,
-        self_kv_heads: int,
-        peer_kv_heads: int,
-        bytes_per_head: int,
-    ) -> tuple[int, int]:
-        if self_tp_per_dp == peer_tp_per_dp:
-            return 0, 0
-        # total_unique = total KV heads in model; head_idx via integer division
-        # handles head duplication (total_kv_heads < tp_per_dp) correctly.
-        if self_tp_per_dp < peer_tp_per_dp:
-            total_unique = self_kv_heads * self_tp_per_dp
-            src_head_idx = (peer_tp_rank * total_unique) // peer_tp_per_dp % self_kv_heads
-            return src_head_idx * bytes_per_head, 0
-        else:
-            total_unique = peer_kv_heads * peer_tp_per_dp
-            dst_head_idx = (self_tp_rank * total_unique) // self_tp_per_dp % peer_kv_heads
-            return 0, dst_head_idx * bytes_per_head
 
     @staticmethod
     def _bytes_per_buffer(*, bytes_per_layer: int, buffers_per_layer: int, side: str) -> int:
@@ -469,6 +453,16 @@ class HNDHeadMismatchMapper(RegionMapperBase):
             )
         return layer_kv_bytes // heads
 
+    @staticmethod
+    def _bytes_per_page(row_bytes: int, pages_per_entry: int, *, side: str) -> int:
+        """Bytes of one page in a head row that holds ``pages_per_entry`` pages."""
+        if pages_per_entry <= 0 or row_bytes % pages_per_entry != 0:
+            raise ValueError(
+                f"HND head rows do not hold whole pages ({side}): "
+                f"row_bytes={row_bytes}, pages_per_entry={pages_per_entry}"
+            )
+        return row_bytes // pages_per_entry
+
 
 class NHDHeadMismatchMapper(HNDHeadMismatchMapper):
     """Map heterogeneous KV heads stored token-major as ``[N, H, D]``.
@@ -476,9 +470,10 @@ class NHDHeadMismatchMapper(HNDHeadMismatchMapper):
     ``HNDHeadMismatchMapper`` selects one contiguous head range per K/V buffer,
     which is correct for HND storage. In NHD storage, the selected head range
     is contiguous only within one token, so this mapper emits one fragment per
-    ``(layer, K/V, token)``. Only offset precomputation differs from the
+    ``(layer, K/V, token)`` of one page. Only offset precomputation differs from the
     parent; the inherited :meth:`map` consumes ``_src_flat_offsets``,
-    ``_dst_flat_offsets``, and ``_bytes_cont_heads``.
+    ``_dst_flat_offsets``, and ``_fragment_bytes``. An entry that holds several
+    pages keeps them in token order, so ``page_strides`` is the size of one page.
     """
 
     def __init__(
@@ -486,28 +481,21 @@ class NHDHeadMismatchMapper(HNDHeadMismatchMapper):
         *,
         src_layer_offsets: Sequence[int] | np.ndarray,
         dst_layer_offsets: Sequence[int] | np.ndarray,
-        self_ri: RankInfo,
-        peer_ri: RankInfo,
+        self_head_shard: Shard,
+        peer_head_shard: Shard,
+        tokens_per_page: int,
         self_bytes_per_layer: int,
         peer_bytes_per_layer: int,
         self_buffers_per_layer: int,
         peer_buffers_per_layer: int,
         self_kv_heads: int,
         peer_kv_heads: int,
+        self_pages_per_entry: int = 1,
+        peer_pages_per_entry: int = 1,
     ) -> None:
         # Deliberately do not call HNDHeadMismatchMapper.__init__: its offsets
         # assume HND-contiguous heads. Initialize the three attributes consumed
         # by the inherited map() with NHD token-granular geometry instead.
-        self_tpb = self_ri.attention.tokens_per_block
-        peer_tpb = peer_ri.attention.tokens_per_block
-        if self_tpb != peer_tpb:
-            raise ValueError(
-                "NHDHeadMismatchMapper requires equal tokens_per_block; "
-                f"local={self_tpb}, peer={peer_tpb}"
-            )
-
-        self_heads = self_kv_heads
-        peer_heads = peer_kv_heads
         if self_buffers_per_layer != peer_buffers_per_layer:
             raise ValueError(
                 "NHD buffer count per layer mismatch: "
@@ -520,51 +508,54 @@ class NHDHeadMismatchMapper(HNDHeadMismatchMapper):
                 "NHD layer offsets must be non-empty and equal-length: "
                 f"src={src_offsets.size}, dst={dst_offsets.size}"
             )
+        self_tokens_per_entry = tokens_per_page * self_pages_per_entry
+        peer_tokens_per_entry = tokens_per_page * peer_pages_per_entry
 
         self_bytes_per_token_head = self._bytes_per_token_head(
             bytes_per_layer=self_bytes_per_layer,
             buffers_per_layer=self_buffers_per_layer,
-            tokens_per_block=self_tpb,
-            heads=self_heads,
+            tokens_per_entry=self_tokens_per_entry,
+            heads=self_kv_heads,
         )
         peer_bytes_per_token_head = self._bytes_per_token_head(
             bytes_per_layer=peer_bytes_per_layer,
             buffers_per_layer=peer_buffers_per_layer,
-            tokens_per_block=peer_tpb,
-            heads=peer_heads,
+            tokens_per_entry=peer_tokens_per_entry,
+            heads=peer_kv_heads,
         )
         if self_bytes_per_token_head != peer_bytes_per_token_head:
             raise ValueError(
                 "NHD bytes per token/head mismatch: "
                 f"local={self_bytes_per_token_head}, peer={peer_bytes_per_token_head}"
             )
-        self._bytes_cont_heads = min(self_heads, peer_heads) * self_bytes_per_token_head
+        self._fragment_bytes = min(self_kv_heads, peer_kv_heads) * self_bytes_per_token_head
+        if self_pages_per_entry != 1 or peer_pages_per_entry != 1:
+            self.page_strides = (
+                tokens_per_page * self_kv_heads * self_bytes_per_token_head,
+                tokens_per_page * peer_kv_heads * peer_bytes_per_token_head,
+            )
 
-        src_head_off, dst_head_off = HNDHeadMismatchMapper._compute_head_offsets(
-            self_ri.tp_size_per_dp_group,
-            peer_ri.tp_size_per_dp_group,
-            self_ri.tp_rank,
-            peer_ri.tp_rank,
-            self_kv_heads=self_heads,
-            peer_kv_heads=peer_heads,
-            bytes_per_head=self_bytes_per_token_head,
+        src_head_idx, dst_head_idx = share_offsets(
+            self_head_shard, peer_head_shard, local_units=self_kv_heads, peer_units=peer_kv_heads
         )
 
         self._src_flat_offsets = self._build_flat_offsets(
             layer_offsets=src_offsets,
             buffers_per_layer=self_buffers_per_layer,
-            tokens_per_block=self_tpb,
-            heads=self_heads,
+            tokens_per_entry=self_tokens_per_entry,
+            tokens_per_page=tokens_per_page,
+            heads=self_kv_heads,
             bytes_per_token_head=self_bytes_per_token_head,
-            head_offset=src_head_off,
+            head_offset=src_head_idx * self_bytes_per_token_head,
         )
         self._dst_flat_offsets = self._build_flat_offsets(
             layer_offsets=dst_offsets,
             buffers_per_layer=peer_buffers_per_layer,
-            tokens_per_block=peer_tpb,
-            heads=peer_heads,
+            tokens_per_entry=peer_tokens_per_entry,
+            tokens_per_page=tokens_per_page,
+            heads=peer_kv_heads,
             bytes_per_token_head=peer_bytes_per_token_head,
-            head_offset=dst_head_off,
+            head_offset=dst_head_idx * peer_bytes_per_token_head,
         )
 
     @staticmethod
@@ -572,16 +563,16 @@ class NHDHeadMismatchMapper(HNDHeadMismatchMapper):
         *,
         bytes_per_layer: int,
         buffers_per_layer: int,
-        tokens_per_block: int,
+        tokens_per_entry: int,
         heads: int,
     ) -> int:
-        denominator = buffers_per_layer * tokens_per_block * heads
+        denominator = buffers_per_layer * tokens_per_entry * heads
         if denominator <= 0 or bytes_per_layer % denominator != 0:
             raise ValueError(
                 "NHD region geometry is not evenly divisible: "
                 f"bytes_per_layer={bytes_per_layer}, "
                 f"buffers_per_layer={buffers_per_layer}, "
-                f"tokens_per_block={tokens_per_block}, kv_heads={heads}, "
+                f"tokens_per_entry={tokens_per_entry}, kv_heads={heads}, "
                 f"denominator={denominator}"
             )
         return bytes_per_layer // denominator
@@ -591,15 +582,16 @@ class NHDHeadMismatchMapper(HNDHeadMismatchMapper):
         *,
         layer_offsets: np.ndarray,
         buffers_per_layer: int,
-        tokens_per_block: int,
+        tokens_per_entry: int,
+        tokens_per_page: int,
         heads: int,
         bytes_per_token_head: int,
         head_offset: int,
     ) -> np.ndarray:
         buffer_indices = np.arange(buffers_per_layer, dtype=np.int64)
-        token_indices = np.arange(tokens_per_block, dtype=np.int64)
+        token_indices = np.arange(tokens_per_page, dtype=np.int64)
         token_bytes = heads * bytes_per_token_head
-        buffer_bytes = tokens_per_block * token_bytes
+        buffer_bytes = tokens_per_entry * token_bytes
         return (
             layer_offsets[:, None, None]
             + buffer_bytes * buffer_indices[None, :, None]
@@ -612,90 +604,18 @@ class AttentionPolicy:
     def __init__(self, self_rank_info: RankInfo):
         self._ri = self_rank_info
 
-    def should_send(
-        self,
-        peer_overlap,
-        peer_rank_info,
-        *,
-        mapper_kind: Optional[MapperKind] = None,
-        duplicate_head_factor: Optional[int] = None,
-    ) -> "bool | None":
-        """Attention uses head-duplication routing.
-
-        ``duplicate_head_factor`` is the sending-side factor of the matched
-        view pair; the overlap's rank-wide factor is the default for callers
-        without a view pair. REPLICATED views (index-key side caches) hold
-        identical bytes on every TP rank, so they return None to defer to
-        fan-in election instead.
-        """
-        if mapper_kind == MapperKind.REPLICATED:
-            return None
-        dup = (
-            peer_overlap.duplicate_head_factor
-            if duplicate_head_factor is None
-            else duplicate_head_factor
-        )
-        if dup <= 1:
-            return True
-        tp_rank = self._ri.tp_rank % self._ri.tp_size_per_dp_group
-        return (peer_rank_info.dp_rank % dup) == (tp_rank % dup)
-
-    def _tp_per_dp(self, ri: RankInfo) -> int:
-        if getattr(ri.attention, "enable_attention_dp", False):
-            return ri.tp_size // ri.dp_size
-        return ri.tp_size
-
-    def _fail_if(self, cond: bool, reason: str, **kv) -> bool:
-        if not cond:
-            return False
-        details = ", ".join(f"{k}={v!r}" for k, v in kv.items())
-        msg = f"AttentionPolicy: incompatible: {reason}" + (f"; {details}" if details else "")
-        logger.warning("%s", msg)
-        return True
-
-    def _mismatch(self, field: str, local, peer) -> bool:
-        return self._fail_if(
-            local != peer, f"{field} mismatch", field=field, local=local, peer=peer
-        )
-
     @staticmethod
-    def _uses_exact_tpb_mapper(ri: RankInfo) -> bool:
-        """NHD / replicated pools address bytes inside a block, so their
-        geometry only lines up when both sides use the same tokens_per_block."""
-        if ri.page_table is None:
-            return False
-        return any(
-            pool_view.mapper_kind in (MapperKind.NHD, MapperKind.REPLICATED)
-            for layer_group in ri.page_table.layer_groups
-            for pool_view in getattr(layer_group, "pool_views", ())
+    def _require(cond: bool, reason: str, **kv) -> None:
+        """Raise ``ValueError`` with ``reason`` and the given values when ``cond`` is false."""
+        if cond:
+            return
+        details = ", ".join(f"{k}={v!r}" for k, v in kv.items())
+        raise ValueError(
+            f"AttentionPolicy: incompatible: {reason}" + (f"; {details}" if details else "")
         )
 
-    def _tpb_check(self, local: int, peer: int, peer_ri: RankInfo) -> bool:
-        if local == peer:
-            return False
-        if self._uses_exact_tpb_mapper(self._ri) or self._uses_exact_tpb_mapper(peer_ri):
-            logger.warning(
-                "AttentionPolicy: incompatible: tokens_per_block mismatch for "
-                "NHD/replicated pools; local=%d peer=%d",
-                local,
-                peer,
-            )
-            return True
-        larger, smaller = max(local, peer), min(local, peer)
-        if larger % smaller != 0:
-            logger.warning(
-                "AttentionPolicy: incompatible: tokens_per_block not divisible; local=%d peer=%d",
-                local,
-                peer,
-            )
-            return True
-        logger.warning(
-            "AttentionPolicy: tokens_per_block mismatch (local=%d, peer=%d); "
-            "KV transfer proceeds — ensure block boundaries align during transfer.",
-            local,
-            peer,
-        )
-        return False
+    def _require_equal(self, field: str, local, peer) -> None:
+        self._require(local == peer, f"{field} mismatch", local=local, peer=peer)
 
     @staticmethod
     def validate_peer_compatible(
@@ -715,45 +635,33 @@ class AttentionPolicy:
                 f"overlapping layers: {differing}"
             )
 
-    def check_peer_compatible(self, peer_ri: RankInfo) -> bool:
+    def validate_topology(self, peer_ri: RankInfo) -> None:
+        """Reject a peer whose attention cache geometry cannot pair with this rank's."""
         a = self._ri.attention
         b = peer_ri.attention
-
-        return not (
-            self._mismatch("is_mla", a.is_mla, b.is_mla)
-            or self._fail_if(
-                self._ri.cp_size != 1 and peer_ri.cp_size != 1,
-                "cp_size must be 1 on at least one side (helix pairs a cp=1 "
-                "context instance with a cp=N generation instance)",
-                local=self._ri.cp_size,
-                peer=peer_ri.cp_size,
-            )
-            or self._fail_if(
-                (self._ri.cp_size != 1 or peer_ri.cp_size != 1)
-                and a.tokens_per_block != b.tokens_per_block,
-                "helix block-interleaved transfer requires equal "
-                "tokens_per_block on both sides (block boundaries must "
-                "coincide for [cp_rank::cp_size] ownership)",
-                local=a.tokens_per_block,
-                peer=b.tokens_per_block,
-            )
-            or self._mismatch("element_bytes", a.element_bytes, b.element_bytes)
-            or self._fail_if(
-                not self.head_match(peer_ri)[0]
-                and not float(a.tokens_per_block * a.dims_per_head * a.element_bytes).is_integer(),
-                "sub-byte head slicing is not byte-aligned",
-                tokens_per_block=a.tokens_per_block,
-                dims_per_head=a.dims_per_head,
-                element_bytes=a.element_bytes,
-            )
-            or self._tpb_check(a.tokens_per_block, b.tokens_per_block, peer_ri)
-            or self._mismatch("dims_per_head", a.dims_per_head, b.dims_per_head)
-            or self._fail_if(
-                a.is_mla and (a.kv_heads_per_rank != 1 or b.kv_heads_per_rank != 1),
-                "MLA requires kv_heads_per_rank == 1 for both ranks",
-                local=a.kv_heads_per_rank,
-                peer=b.kv_heads_per_rank,
-            )
+        self._require_equal("is_mla", a.is_mla, b.is_mla)
+        self._require(
+            self._ri.cp_size == 1 or peer_ri.cp_size == 1,
+            "cp_size must be 1 on at least one side (helix pairs a cp=1 "
+            "context instance with a cp=N generation instance)",
+            local=self._ri.cp_size,
+            peer=peer_ri.cp_size,
+        )
+        self._require_equal("element_bytes", a.element_bytes, b.element_bytes)
+        self._require(
+            a.kv_heads_per_rank == b.kv_heads_per_rank
+            or float(a.tokens_per_block * a.dims_per_head * a.element_bytes).is_integer(),
+            "sub-byte head slicing is not byte-aligned",
+            tokens_per_block=a.tokens_per_block,
+            dims_per_head=a.dims_per_head,
+            element_bytes=a.element_bytes,
+        )
+        self._require_equal("dims_per_head", a.dims_per_head, b.dims_per_head)
+        self._require(
+            not a.is_mla or (a.kv_heads_per_rank == 1 and b.kv_heads_per_rank == 1),
+            "MLA requires kv_heads_per_rank == 1 for both ranks",
+            local=a.kv_heads_per_rank,
+            peer=b.kv_heads_per_rank,
         )
 
     @staticmethod
@@ -768,62 +676,22 @@ class AttentionPolicy:
             )
         return heads
 
-    def _head_counts(
-        self,
-        peer_ri: RankInfo,
-        self_pv: Optional[PoolView],
-        peer_pv: Optional[PoolView],
-    ) -> tuple[int, int]:
-        if self_pv is None and peer_pv is None:
-            # Topology checks without a view pair use whole-rank metadata.
-            return self._ri.attention.kv_heads_per_rank, peer_ri.attention.kv_heads_per_rank
-        if self_pv is None or peer_pv is None:
-            raise ValueError("Both pool views are required for per-view head geometry")
-        return self.view_kv_heads(self_pv), self.view_kv_heads(peer_pv)
+    def heads_match(self, self_pv: PoolView, peer_pv: PoolView) -> bool:
+        """Whether the matched views hold the same number of heads per rank."""
+        return self.view_kv_heads(self_pv) == self.view_kv_heads(peer_pv)
 
-    def _head_factors(
-        self,
-        peer_ri: RankInfo,
-        self_pv: Optional[PoolView] = None,
-        peer_pv: Optional[PoolView] = None,
-    ) -> tuple[int, int]:
-        self_tp = self._tp_per_dp(self._ri)
-        peer_tp = self._tp_per_dp(peer_ri)
-        self_heads, peer_heads = self._head_counts(peer_ri, self_pv, peer_pv)
-        return self_heads * self_tp, peer_heads * peer_tp
+    def duplicate_head_factor(
+        self, self_pv: PoolView, peer_pv: PoolView, self_shards: int, peer_shards: int
+    ) -> int:
+        """Count the connected senders that hold each head of the peer view.
 
-    def head_match(
-        self,
-        peer_ri: RankInfo,
-        self_pv: Optional[PoolView] = None,
-        peer_pv: Optional[PoolView] = None,
-    ) -> tuple[bool, bool]:
-        """Whether the matched views hold the same heads per rank.
-
-        Without a view pair this compares the rank-wide head counts.
+        Each side splits ``heads per rank x shards`` heads, counting a duplicated head once per
+        rank that holds it. More local shards than heads (an MLA latent on every TP rank, or
+        GQA heads fewer than ranks) give several local copies of one peer head.
         """
-        factor_self, factor_peer = self._head_factors(peer_ri, self_pv, peer_pv)
-        is_dup_head = factor_self != factor_peer
-        # An MLA target can also own head-sharded GQA draft views.
-        self_heads, peer_heads = self._head_counts(peer_ri, self_pv, peer_pv)
-        return self_heads == peer_heads, is_dup_head
-
-    def duplicate_head_factors(
-        self,
-        peer_ri: RankInfo,
-        self_pv: Optional[PoolView] = None,
-        peer_pv: Optional[PoolView] = None,
-    ) -> tuple[int, int]:
-        # Head duplication only applies to attention KV.  In particular, do
-        # not divide 0 / 0 for an attention-free hybrid PP stage; MambaPolicy
-        # computes its TP mapping separately.
-        self_heads, peer_heads = self._head_counts(peer_ri, self_pv, peer_pv)
-        if self_heads == 0 or peer_heads == 0:
-            return 1, 1
-        factor_self, factor_peer = self._head_factors(peer_ri, self_pv, peer_pv)
-        dup_head = max(1, factor_self // factor_peer)
-        peer_dup_head = max(1, factor_peer // factor_self)
-        return dup_head, peer_dup_head
+        local = self.view_kv_heads(self_pv) * self_shards
+        peer = self.view_kv_heads(peer_pv) * peer_shards
+        return max(1, local // peer)
 
     def build_mapper(
         self,
@@ -840,6 +708,10 @@ class AttentionPolicy:
         peer_lg=None,
         self_pv=None,
         peer_pv=None,
+        self_head_shard: Shard,
+        peer_head_shard: Shard,
+        self_pages_per_entry: int = 1,
+        peer_pages_per_entry: int = 1,
     ) -> RegionMapperBase:
         """Pick the mapper for one view pair.
 
@@ -849,13 +721,15 @@ class AttentionPolicy:
         The kind only decides the two irreducible semantic differences:
 
         - REPLICATED skips head matching entirely (bytes are identical on
-          every TP rank; fan-in ownership is decided by ``should_send``).
+          every TP rank; the registrar elects one sender).
         - Under head mismatch, HND (INDEXED) slices one contiguous head
           range per K/V buffer, while NHD must slice inside every token.
 
-        Head-matched views of any kind collapse into IntactMapper,
+        ``self_head_shard`` and ``peer_head_shard`` are the head shards of the
+        two view placements. Head-matched views of any kind collapse into IntactMapper,
         whose run merging degrades to a single whole-region copy per block
-        when the selected layers are contiguous on both sides.
+        when the selected layers are contiguous on both sides. An entry that
+        holds several pages always takes a head mapper, which copies one page.
         """
         self_ring = getattr(self_pv, "ring_slot_bytes", None)
         peer_ring = getattr(peer_pv, "ring_slot_bytes", None)
@@ -889,8 +763,8 @@ class AttentionPolicy:
 
         if self_pv is None or peer_pv is None:
             raise ValueError("Both pool views are required for per-view head geometry")
-        head_match, _ = self.head_match(peer_ri, self_pv, peer_pv)
-        if head_match:
+        single_page_entries = self_pages_per_entry == peer_pages_per_entry == 1
+        if single_page_entries and self.heads_match(self_pv, peer_pv):
             return IntactMapper(
                 self_layer_offsets,
                 peer_layer_offsets,
@@ -899,29 +773,21 @@ class AttentionPolicy:
                 mapper_name=mapper_kind.name,
             )
 
-        if mapper_kind == MapperKind.NHD:
-            return NHDHeadMismatchMapper(
-                src_layer_offsets=self_layer_offsets,
-                dst_layer_offsets=peer_layer_offsets,
-                self_ri=self._ri,
-                peer_ri=peer_ri,
-                self_bytes_per_layer=self_bytes_per_layer,
-                peer_bytes_per_layer=peer_bytes_per_layer,
-                self_buffers_per_layer=self_buffers_per_layer,
-                peer_buffers_per_layer=peer_buffers_per_layer,
-                self_kv_heads=self.view_kv_heads(self_pv),
-                peer_kv_heads=self.view_kv_heads(peer_pv),
-            )
-
-        return HNDHeadMismatchMapper(
+        geometry = dict(
             src_layer_offsets=self_layer_offsets,
             dst_layer_offsets=peer_layer_offsets,
-            self_ri=self._ri,
-            peer_ri=peer_ri,
+            self_head_shard=self_head_shard,
+            peer_head_shard=peer_head_shard,
             self_bytes_per_layer=self_bytes_per_layer,
             peer_bytes_per_layer=peer_bytes_per_layer,
             self_buffers_per_layer=self_buffers_per_layer,
             peer_buffers_per_layer=peer_buffers_per_layer,
             self_kv_heads=self.view_kv_heads(self_pv),
             peer_kv_heads=self.view_kv_heads(peer_pv),
+            self_pages_per_entry=self_pages_per_entry,
+            peer_pages_per_entry=peer_pages_per_entry,
         )
+        if mapper_kind == MapperKind.NHD:
+            # Registration requires the same page width on both sides.
+            return NHDHeadMismatchMapper(tokens_per_page=self._ri.tokens_per_page, **geometry)
+        return HNDHeadMismatchMapper(**geometry)

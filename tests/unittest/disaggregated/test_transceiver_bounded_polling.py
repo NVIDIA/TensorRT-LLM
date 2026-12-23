@@ -575,6 +575,7 @@ def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed) -> 
             [[], [21], [], [21], [21]] if peer_failed else [[], [], [], [], [21]],
         ],
     )
+    transceiver._ctx_allgather = transceiver._dist.tp_allgather
 
     cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
         [21], [], [], [21], [21]
@@ -608,6 +609,7 @@ def test_ctx_tp_vote_spreads_an_executor_observed_deadline(observed_here) -> Non
         return [payload, [[], [], [21], [21], [] if observed_here else [21]]]
 
     transceiver._dist = SimpleNamespace(tp_allgather=tp_allgather)
+    transceiver._ctx_allgather = tp_allgather
 
     cancelled, failed, completed, quiesced, backend_failed = transceiver._ctx_consensus_outcome(
         [21], [], [], [21], [21]
@@ -632,6 +634,7 @@ def test_ctx_consensus_keeps_failure_evidence_with_cancel(local_failure) -> None
     transceiver._dist = SimpleNamespace(
         tp_allgather=lambda payload: [payload, [[21], [], [], [21], []]],
     )
+    transceiver._ctx_allgather = transceiver._dist.tp_allgather
 
     cancelled, failed, completed, quiesced, backend_failed = transceiver._ctx_consensus_outcome(
         [21], [], [21] if local_failure else [], [] if local_failure else [21], [21]
@@ -651,6 +654,7 @@ def test_ctx_pp_consensus_does_not_complete_when_peer_times_out() -> None:
         tp_allgather=Mock(side_effect=AssertionError("TP allgather must be skipped")),
         pp_allgather=lambda payload: [payload, [[], [], [], [], []]],
     )
+    transceiver._ctx_allgather = transceiver._dist.tp_allgather
 
     cancelled, failed, completed, quiesced, _ = transceiver._ctx_consensus_outcome(
         [22], [], [], [22], [22]
@@ -977,7 +981,7 @@ def _construct_worker_config(
     """
     monkeypatch.delenv("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", raising=False)
     monkeypatch.delenv("TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE", raising=False)
-    worker = SimpleNamespace(page_table=None)
+    worker = SimpleNamespace(rank_info=SimpleNamespace(page_table=None))
     worker_constructor = Mock(return_value=worker)
     monkeypatch.setattr(
         "tensorrt_llm._torch.disaggregation.transceiver.TransferWorker",
@@ -1679,8 +1683,8 @@ def _make_gen_ranks(world_size: int, fail_fetch: bool = False):
         transceiver._assert_disagg_history_declared = lambda _req: None
         transceiver._open_peer_source = lambda _req: _RecvFetch(fail_fetch)
         transceiver._create_cache_extent = lambda _req: SimpleNamespace(local=None)
+        transceiver._rank_info = SimpleNamespace(page_table=None)
         transceiver._page_table = None
-        transceiver._kv_size_rank_factor = 1
         ranks.append(transceiver)
     return collective, ranks
 
@@ -1874,6 +1878,7 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
     transceiver._recv_sessions = {}
     transceiver._recv_reqs = {}
     transceiver._pending_rank_info_admissions = None
+    transceiver._rank_info = SimpleNamespace(page_table=None)
     transceiver._page_table = None
     transceiver._validate_bridge_req = lambda req, synchronous=False: True
     transceiver._create_cache_extent = lambda req: SimpleNamespace(local=None)
@@ -1881,7 +1886,9 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
         fetch=lambda extent, expected_write_bytes: None
     )
     transceiver._legacy_session = lambda fetches: session
-    monkeypatch.setattr(transceiver_mod, "_chunk_bytes_by_kind", lambda table, chunk: (0, 0))
+    monkeypatch.setattr(
+        transceiver_mod, "_chunk_bytes", lambda rank_info, chunk: transceiver_mod.ChunkBytes(0, 0)
+    )
     closes: list[bool] = []
     real_close = session.close
 

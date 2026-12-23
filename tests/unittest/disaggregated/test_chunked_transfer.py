@@ -30,6 +30,8 @@ from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBuffer
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVSendTask,
@@ -43,6 +45,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     _pack_first_gen_log_probs,
     _unpack_first_gen_log_probs,
 )
+from tensorrt_llm._torch.disaggregation.resource.page import AttentionLayerGroup, KVCachePageTable
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState, LlmRequestType
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.executor.logprobs import Logprob
@@ -144,6 +147,44 @@ def _positional(total: int, **at) -> np.ndarray:
     return table
 
 
+def _rank_info(
+    tokens_per_block: int, page_table, *, name: str = "ctx", cp_size: int = 1, cp_rank: int = 0
+) -> RankInfo:
+    """A RankInfo of one TP rank whose ledger blocks and pages hold ``tokens_per_block`` tokens.
+
+    The implied placement of an attention group deals its pages over the CP ranks.
+    """
+    return RankInfo(
+        instance_name=name,
+        instance_rank=cp_rank,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint=f"tcp://{name}:0",
+        transfer_engine_info=b"",
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        attention=AttentionInfo(1, tokens_per_block, 1, 1, False, False),
+        page_table=page_table,
+    )
+
+
+def _use_attention_rank_info(transceiver, tokens_per_block: int, windows) -> None:
+    """Give a transceiver stub one attention group per sliding window, on a single rank."""
+    page_table = KVCachePageTable(
+        tokens_per_block=tokens_per_block,
+        layer_groups=[
+            AttentionLayerGroup(pool_group_idx=0, sliding_window_size=window) for window in windows
+        ],
+        pool_groups=[],
+    )
+    transceiver._rank_info = _rank_info(tokens_per_block, page_table)
+    transceiver._page_table = page_table
+
+
 _PROJECTION_TPB = 8
 _PROJECTION_PROMPT_TOKENS = 8 * _PROJECTION_TPB
 
@@ -160,16 +201,6 @@ def _make_projection_sender() -> Sender:
     how both extractor paths build it; they read max_attention_window_vec, so an
     attention group never carries None.
     """
-    peer_ri = SimpleNamespace(
-        dp_rank=0,
-        device_id=0,
-        instance_name="decode",
-        instance_rank=0,
-        self_endpoint="tcp://decode:0",
-        cp_size=1,
-        cp_rank=0,
-    )
-
     extractor = MagicMock()
     # Write metas group fragments by the memory type of each view's physical pool, so each
     # group's single view resolves to a device pool.
@@ -182,10 +213,13 @@ def _make_projection_sender() -> Sender:
                 sliding_window_size=_PROJECTION_PROMPT_TOKENS,
                 pool_group_idx=0,
                 pool_views=[SimpleNamespace(pool_idx=0)],
+                placement=None,
             )
             for _ in range(2)
         ],
     )
+    # Both sides own this page table, so each holds every page in a one-page entry.
+    peer_ri = _rank_info(_PROJECTION_TPB, extractor.page_table, name="decode")
     # extract(region_ids, layer_group_id, pool_idx) - the caller passes the
     # layer-group and pool indices positionally, so swallow them.
     extractor.extract.side_effect = lambda block_ids, *_, **__: SimpleNamespace(
@@ -196,13 +230,19 @@ def _make_projection_sender() -> Sender:
     )
 
     mapper = MagicMock()
+    mapper.page_strides = (0, 0)
     mapper.map.side_effect = lambda src_region, dst_region: SimpleNamespace(
         src=src_region,
         dst=dst_region,
     )
 
     registrar = MagicMock()
-    registrar.self_rank_info = SimpleNamespace(cp_size=1, cp_rank=0)
+    registrar.self_rank_info = _rank_info(_PROJECTION_TPB, extractor.page_table)
+    # Read the local RankInfo at call time: a test may replace it.
+    registrar.entry_layouts.side_effect = lambda ri, self_lg, peer_lg: (
+        registrar.self_rank_info.entry_layout(extractor.page_table, self_lg),
+        ri.entry_layout(ri.page_table, peer_lg),
+    )
     registrar.self_extractor = extractor
     registrar.get_peer_rank_info.return_value = peer_ri
     registrar.get_peer_overlap.return_value = SimpleNamespace(ranks=[0])
@@ -330,9 +370,23 @@ def _projection_task_for(start_block: int, end_block: int) -> KVSendTask:
 def test_context_parallelism_is_refused_only_for_a_piece_short_of_the_prompt():
     """The guard only fires for a piece short of the whole prompt; a sole whole-prompt piece passes."""
     sender = _make_projection_sender()
-    sender._registrar.self_rank_info = SimpleNamespace(cp_size=2, cp_rank=0)
+    # Helix CP rank 0 of 2 holds the even pages, so its whole-prompt tables have 4 entries.
+    sender._registrar.self_rank_info = _rank_info(
+        _PROJECTION_TPB, sender._registrar.self_extractor.page_table, cp_size=2, cp_rank=0
+    )
+    whole = KVSendTask(
+        Chunk(
+            block_ids_per_layer_groups=[np.arange(4, dtype=np.int64), _positional(4, o3=[10])],
+            kind_per_layer_group=[CacheKind.PAGED, CacheKind.PAGED],
+            token_range=_projection_token_range(0, 8),
+            is_last=True,
+        ),
+        _make_params(),
+        slice_id=0,
+        prompt_len=_PROJECTION_PROMPT_TOKENS,
+    )
 
-    sender._build_kv_write_meta(_projection_task_for(0, 8), _make_projection_req_info())
+    sender._build_kv_write_meta(whole, _make_projection_req_info())
     with pytest.raises(ValueError, match="context parallelism"):
         sender._build_kv_write_meta(_projection_task_for(4, 8), _make_projection_req_info())
 
@@ -1245,9 +1299,7 @@ def test_pipelined_multiple_chunks_use_real_builder_and_tx_session():
         get_block_ids=_unexpected_get_block_ids,
         get_block_ordinals=lambda _req, _idx, _lg: source_block_ids,
     )
-    transceiver._page_table = SimpleNamespace(
-        layer_groups=[SimpleNamespace(kind=CacheKind.PAGED, sliding_window_size=None)]
-    )
+    _use_attention_rank_info(transceiver, tokens_per_block, [None])
     transceiver._kv_cache_manager = SimpleNamespace(tokens_per_block=tokens_per_block)
     transceiver._dp_rank = 0
     transceiver._context_info_endpoint = "ctx"
@@ -1328,32 +1380,31 @@ def _build_prefill_chunk_tokens_for(
     """
     from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 
+    if prompt_len is None:
+        prompt_len = _REUSE_TOTAL_BLOCKS * _REUSE_TPB
     if resident_blocks is None:
         resident_blocks = (chunk_end_pos + _REUSE_TPB - 1) // _REUSE_TPB
     if source_block_ids is None:
         source_block_ids = np.full(_REUSE_TOTAL_BLOCKS, -1, dtype=np.int64)
         source_block_ids[:resident_blocks] = np.arange(resident_blocks)
+    # As _describe_local does, the whole-prompt chunk spans the prompt.
     whole = Chunk(
         block_ids_per_layer_groups=[np.asarray(source_block_ids, dtype=np.int64)],
         kind_per_layer_group=[CacheKind.PAGED],
-        token_range=TokenRange(start=0, end=resident_blocks * _REUSE_TPB),
+        token_range=TokenRange(start=0, end=prompt_len),
         is_last=True,
     )
 
     transceiver = MagicMock()
     transceiver._kv_cache_manager.tokens_per_block = _REUSE_TPB
     transceiver._describe_local = MagicMock(return_value=whole)
-    transceiver._page_table = SimpleNamespace(
-        layer_groups=[
-            SimpleNamespace(kind=CacheKind.PAGED, sliding_window_size=sliding_window_size)
-        ]
-    )
+    _use_attention_rank_info(transceiver, _REUSE_TPB, [sliding_window_size])
     transceiver._send_reqs = {}
 
     req = MagicMock()
     req.py_disaggregated_params = DisaggregatedParams(disagg_request_id=42)
     req.py_beam_width = 1
-    req.prompt_len = _REUSE_TOTAL_BLOCKS * _REUSE_TPB if prompt_len is None else prompt_len
+    req.prompt_len = prompt_len
     req.prepopulated_prompt_len = prepopulated_tokens
     req.py_last_context_chunk = (chunk_start_pos, chunk_end_pos)
     req.context_remaining_length = req.prompt_len - chunk_end_pos
