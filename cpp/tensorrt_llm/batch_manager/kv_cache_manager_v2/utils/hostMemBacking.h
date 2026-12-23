@@ -19,6 +19,7 @@
 
 #include "kv_cache_manager_v2/common.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -203,7 +204,7 @@ public:
     //! Bytes resident and reachable, from the base. Moves one chunk per step.
     [[nodiscard]] size_t committedSize() const noexcept
     {
-        return mCommitted;
+        return mCommitted.load(std::memory_order_acquire);
     }
 
     //! Bytes the GPU may be copied to or from, from the base. Never exceeds
@@ -268,7 +269,7 @@ private:
     size_t mSize = 0;
 
     size_t mTarget = 0;
-    size_t mCommitted = 0;
+    std::atomic<size_t> mCommitted{0};
 
     //! Bytes actually mapped: mSize rounded up to a page.
     size_t mMapped = 0;

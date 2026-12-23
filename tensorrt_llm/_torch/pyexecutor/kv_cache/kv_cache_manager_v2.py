@@ -1106,6 +1106,7 @@ def _compute_auto_host_tier_quota(
     memlock_limit: float,
     shares_device_memory: bool = False,
     pins_offloaded_history: bool = False,
+    has_process_reservations: bool = False,
 ) -> int:
     """Compute the auto-provisioned host cache tier quota for a single rank.
 
@@ -1134,11 +1135,16 @@ def _compute_auto_host_tier_quota(
             connector pins host memory beside the tier. ``mem_available`` and ``memlock_limit``
             already exclude it, so falling back to the device quota could pin
             past them; allows a zero result instead.
+        has_process_reservations: Whether live process host reservations
+            (active disk write-behind staging or other live host cache tiers)
+            already claim memory from ``mem_available``. When true, exhausted
+            headroom returns 0 instead of falling back to the device quota, and
+            any memlock-induced fallback is capped at the remaining headroom.
 
     Returns:
-        Host cache tier quota in bytes. Positive, except on integrated GPUs or
-        beside offloaded history with no headroom left, where 0 means
-        "provision no host tier".
+        Host cache tier quota in bytes. Positive, except on integrated GPUs,
+        beside offloaded history, or when live process reservations exhaust
+        headroom, where 0 means "provision no host tier".
     """
     if shares_device_memory and mem_available != float("inf"):
         mem_available = max(0.0, mem_available - quota)
@@ -1164,6 +1170,28 @@ def _compute_auto_host_tier_quota(
             return 0
         if pins_offloaded_history:
             return 0
+        if has_process_reservations:
+            mem_cap = (
+                int(mem_available / local_ranks * AUTO_HOST_MEMORY_SHARE)
+                if mem_available != float("inf")
+                else quota
+            )
+            if mem_cap <= 0:
+                logger.warning(
+                    "KV cache manager v2 auto host tier sizing has no headroom "
+                    "left after accounting for live process host reservations; "
+                    "provisioning no host tier. Set an explicit "
+                    "kv_cache_config.host_cache_size or reduce "
+                    "kv_cache_config.disk_write_behind_mib."
+                )
+                return 0
+            capped = min(quota, mem_cap)
+            logger.warning(
+                f"KV cache manager v2 auto host tier sizing computed a "
+                f"non-positive quota ({host_quota}); capping fallback to "
+                f"post-reservation headroom {capped / (1 << 30):.2f}GiB"
+            )
+            return capped
         logger.warning(
             f"KV cache manager v2 auto host tier sizing computed a "
             f"non-positive quota ({host_quota}); falling back to the "
@@ -1292,17 +1320,38 @@ def _unregister_live_host_tier_quota(manager: "KVCacheManagerV2") -> None:
         _LIVE_HOST_TIER_QUOTAS.pop(manager, None)
 
 
-def _uncommitted_live_host_tier_bytes() -> int:
-    """Host tier quota promised by live managers in this process that is not yet resident."""
-    with _LIVE_HOST_TIER_QUOTAS_LOCK:
-        total_quota = sum(_LIVE_HOST_TIER_QUOTAS.values())
-    if total_quota <= 0:
+def _manager_committed_host_bytes(manager: "KVCacheManagerV2") -> int:
+    """Physical bytes currently committed by ``manager``'s host cache tier (0 if unavailable)."""
+    impl = getattr(manager, "impl", None)
+    committed_fn = getattr(impl, "committed_bytes", None)
+    if committed_fn is None:
         return 0
     try:
-        resident = int(live_slab_bytes())
+        return max(0, int(committed_fn(CACHE_LEVEL1)))
     except Exception:
-        resident = 0
-    return max(0, total_quota - resident)
+        return 0
+
+
+def _uncommitted_live_host_tier_bytes(*, exclude: Optional["KVCacheManagerV2"] = None) -> int:
+    """Host tier quota promised by live managers in this process that is not yet committed."""
+    with _LIVE_HOST_TIER_QUOTAS_LOCK:
+        entries = [
+            (mgr, quota)
+            for mgr, quota in _LIVE_HOST_TIER_QUOTAS.items()
+            if mgr is not exclude and quota > 0
+        ]
+    return sum(max(0, quota - _manager_committed_host_bytes(mgr)) for mgr, quota in entries)
+
+
+def _has_live_process_host_reservations(*, exclude: Optional["KVCacheManagerV2"] = None) -> bool:
+    """Whether active disk write-behind or another live host cache tier claims memory in this process."""
+    process_cap, active_positive, _resident = _disk_write_behind_snapshot()
+    if active_positive > 0 and process_cap > 0:
+        return True
+    with _LIVE_HOST_TIER_QUOTAS_LOCK:
+        return any(
+            mgr is not exclude and quota > 0 for mgr, quota in _LIVE_HOST_TIER_QUOTAS.items()
+        )
 
 
 def _disk_write_behind_snapshot() -> tuple[int, int, int]:
@@ -4177,6 +4226,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 pins_offloaded_history=(
                     self._sparse_kv_offload is not None or connector_pinned_bytes > 0
                 ),
+                has_process_reservations=(
+                    uncommitted_process_bytes > 0 or _has_live_process_host_reservations()
+                ),
             )
             history_sized_automatically = (
                 self._sparse_kv_offload is not None
@@ -6615,14 +6667,19 @@ class KVCacheManagerV2(BaseResourceManager):
                 # still returns 0 instead of falling back to gpu_quota).
                 shares_device = is_device_integrated()
                 effective_mem_available = mem_available
+                has_process_reservations = _has_live_process_host_reservations(exclude=self)
                 if effective_mem_available != float("inf"):
-                    # mem_available reflects resident slabs R = R_self + R_others. Replacing self's
-                    # quota Q_self while keeping all other live managers' quotas Q_others yields:
-                    #   mem_available + R_self - (Q_others - R_others) = mem_available + Q_self - (Q_total - R).
-                    effective_mem_available += local_ranks * current_host_quota
+                    # mem_available excludes self's committed host pool backing R_self as well
+                    # as other live managers' committed backing R_others. Replacing self's host
+                    # tier while keeping write-behind and other live managers' quotas yields:
+                    #   mem_available + R_self - (uncommitted_wb + (Q_others - R_others)).
+                    effective_mem_available += local_ranks * _manager_committed_host_bytes(self)
                     uncommitted_process_bytes = (
-                        _uncommitted_disk_write_behind_bytes() + _uncommitted_live_host_tier_bytes()
+                        _uncommitted_disk_write_behind_bytes()
+                        + _uncommitted_live_host_tier_bytes(exclude=self)
                     )
+                    if uncommitted_process_bytes > 0:
+                        has_process_reservations = True
                     effective_mem_available = max(
                         0.0, effective_mem_available - local_ranks * uncommitted_process_bytes
                     )
@@ -6638,6 +6695,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     memlock_limit,
                     shares_device_memory=shares_device,
                     pins_offloaded_history=False,
+                    has_process_reservations=has_process_reservations,
                 )
                 target_host_quota = _sync_host_tier_quota(target_host_quota, self.mapping)
             # On integrated GPUs a 0 target means no headroom remains beyond the

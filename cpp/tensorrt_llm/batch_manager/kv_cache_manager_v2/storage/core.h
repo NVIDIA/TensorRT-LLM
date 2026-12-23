@@ -372,6 +372,12 @@ public:
     //! so a group of one tier may still hold a pool of another.
     [[nodiscard]] virtual CacheTier medium() const noexcept = 0;
 
+    //! Physical bytes currently committed in this pool's backing.
+    [[nodiscard]] virtual size_t committedBytes() const noexcept
+    {
+        return 0;
+    }
+
     //! Block until the backing for every slot up to `slot` exists.
     //!
     //! Only a progressively filled pool has anything to wait for; the rest are backed when
@@ -488,6 +494,11 @@ public:
     [[nodiscard]] CacheTier medium() const noexcept override
     {
         return CacheTier::HOST_MEM;
+    }
+
+    [[nodiscard]] size_t committedBytes() const noexcept override
+    {
+        return mHostMem.committedBytes();
     }
 
     //! Blocks until `slot` is backed by physical memory, rethrowing the fill worker's
@@ -766,6 +777,19 @@ public:
     [[nodiscard]] virtual size_t roundedNumBytes(CacheTier medium) const
     {
         return roundedBytesWith(numSlots(), medium);
+    }
+
+    [[nodiscard]] size_t committedBytes(CacheTier medium) const noexcept
+    {
+        size_t total = 0;
+        for (auto const& pool : mPools)
+        {
+            if (pool->medium() == medium)
+            {
+                total += pool->committedBytes();
+            }
+        }
+        return total;
     }
 
 protected:
@@ -1047,6 +1071,16 @@ public:
         size_t total = 0;
         for (auto const& pg : mPoolGroups)
             total += pg->roundedNumBytes(medium);
+        return total;
+    }
+
+    [[nodiscard]] size_t committedBytes(CacheTier medium) const noexcept
+    {
+        size_t total = 0;
+        for (auto const& pg : mPoolGroups)
+        {
+            total += pg->committedBytes(medium);
+        }
         return total;
     }
 

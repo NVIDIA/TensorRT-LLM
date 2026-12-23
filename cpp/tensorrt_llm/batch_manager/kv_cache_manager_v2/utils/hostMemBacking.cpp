@@ -340,14 +340,16 @@ void HostMemBacking::setTargetSize(size_t size)
     TLLM_CHECK_WITH_INFO(size <= mSize, "HostMemBacking target %zu exceeds the reservation of %zu", size, mSize);
     TLLM_CHECK_WITH_INFO(
         size % mUnit == 0, "HostMemBacking target %zu is not a multiple of the granularity %zu", size, mUnit);
-    TLLM_CHECK_WITH_INFO(mCommitted == mTarget, "HostMemBacking: a new target with %zu of %zu bytes still to commit",
-        mTarget - mCommitted, mTarget);
+    size_t const committed = mCommitted.load(std::memory_order_relaxed);
+    TLLM_CHECK_WITH_INFO(committed == mTarget, "HostMemBacking: a new target with %zu of %zu bytes still to commit",
+        mTarget - committed, mTarget);
     mTarget = size;
 }
 
 size_t HostMemBacking::resizeStep(bool populated)
 {
-    if (mCommitted == mTarget)
+    size_t const committed = mCommitted.load(std::memory_order_relaxed);
+    if (committed == mTarget)
     {
         return mRegisteredEnd;
     }
@@ -355,16 +357,16 @@ size_t HostMemBacking::resizeStep(bool populated)
     // the device, which does not give it one.
     cuCheck(cuCtxSetCurrent(static_cast<CUcontext>(mContext)));
 
-    if (mCommitted < mTarget)
+    if (committed < mTarget)
     {
         // Rounding up from one past the end lands on the next chunk boundary
         // whether or not the previous step ended on one, so a step that resumed
         // a partial chunk completes it rather than carrying the offset forward.
-        commitUpTo(std::min(roundUp(mCommitted + 1, kCommitChunkSize), mTarget), populated);
+        commitUpTo(std::min(roundUp(committed + 1, kCommitChunkSize), mTarget), populated);
     }
     else
     {
-        decommitFrom(std::max(mTarget, (mCommitted - 1) / kCommitChunkSize * kCommitChunkSize));
+        decommitFrom(std::max(mTarget, (committed - 1) / kCommitChunkSize * kCommitChunkSize));
     }
     return mRegisteredEnd;
 }
@@ -376,13 +378,14 @@ size_t HostMemBacking::commitChunkSize() noexcept
 
 size_t HostMemBacking::nextStepEnd() const noexcept
 {
-    return mCommitted < mTarget ? std::min(roundUp(mCommitted + 1, kCommitChunkSize), mTarget) : mCommitted;
+    size_t const committed = mCommitted.load(std::memory_order_relaxed);
+    return committed < mTarget ? std::min(roundUp(committed + 1, kCommitChunkSize), mTarget) : committed;
 }
 
 void HostMemBacking::resizeTo(size_t size)
 {
     setTargetSize(size);
-    while (mCommitted != mTarget)
+    while (mCommitted.load(std::memory_order_relaxed) != mTarget)
     {
         resizeStep();
     }
@@ -391,9 +394,10 @@ void HostMemBacking::resizeTo(size_t size)
 void HostMemBacking::shrinkToDirectly(size_t size)
 {
     setTargetSize(size);
+    size_t const committed = mCommitted.load(std::memory_order_relaxed);
     TLLM_CHECK_WITH_INFO(
-        size <= mCommitted, "HostMemBacking::shrinkToDirectly target %zu exceeds committed %zu", size, mCommitted);
-    if (mCommitted == mTarget)
+        size <= committed, "HostMemBacking::shrinkToDirectly target %zu exceeds committed %zu", size, committed);
+    if (committed == mTarget)
     {
         return;
     }
@@ -407,8 +411,9 @@ void HostMemBacking::abortGrowTo(size_t size) noexcept
     {
         return;
     }
-    size_t const clamped = std::min(size, mCommitted);
-    size_t const uncommittedBegin = mCommitted;
+    size_t const committed = mCommitted.load(std::memory_order_relaxed);
+    size_t const clamped = std::min(size, committed);
+    size_t const uncommittedBegin = committed;
     size_t const uncommittedSize = mTarget > uncommittedBegin ? mTarget - uncommittedBegin : 0;
     if (mContext != nullptr)
     {
@@ -421,22 +426,22 @@ void HostMemBacking::abortGrowTo(size_t size) noexcept
         discardUncommitted(uncommittedBegin, uncommittedSize);
     }
     decommitFrom(clamped);
-    mTarget = mCommitted;
+    mTarget = mCommitted.load(std::memory_order_relaxed);
 }
 
 void HostMemBacking::commitUpTo(size_t end, bool populated)
 {
+    size_t const begin = mCommitted.load(std::memory_order_relaxed);
     // With `populated` the caller has already opened and populated this range;
     // the step only has to register it.
     if (!populated)
     {
-        open(mCommitted, end - mCommitted);
-        populate(mCommitted, end - mCommitted);
+        open(begin, end - begin);
+        populate(begin, end - begin);
     }
 
-    size_t const begin = mCommitted;
     size_t const beginReg = mRegisteredEnd;
-    mCommitted = end;
+    mCommitted.store(end, std::memory_order_release);
     try
     {
         registerUpTo(end, /*allowPartialChunk=*/end == mTarget);
@@ -619,7 +624,8 @@ void HostMemBacking::unregisterFrom(size_t end) noexcept
 
 void HostMemBacking::decommitFrom(size_t end, std::optional<size_t> exactRegEnd) noexcept
 {
-    if (mAddr == 0 || end >= mCommitted)
+    size_t const committed = mCommitted.load(std::memory_order_relaxed);
+    if (mAddr == 0 || end >= committed)
     {
         return;
     }
@@ -638,8 +644,8 @@ void HostMemBacking::decommitFrom(size_t end, std::optional<size_t> exactRegEnd)
     {
         unregisterFrom(end);
     }
-    auto const [dropAddr, dropSize] = pagesWithin(mAddr + end, mCommitted - end);
-    mCommitted = end;
+    auto const [dropAddr, dropSize] = pagesWithin(mAddr + end, committed - end);
+    mCommitted.store(end, std::memory_order_release);
     if (dropSize == 0)
     {
         return;
@@ -666,7 +672,7 @@ void HostMemBacking::discardUncommitted(size_t offset, size_t size) noexcept
     }
     // Never registered -- registration happens in the commit -- so unlike
     // decommitFrom() this only has pages to drop.
-    TLLM_CHECK_DEBUG(offset >= mCommitted);
+    TLLM_CHECK_DEBUG(offset >= mCommitted.load(std::memory_order_relaxed));
     auto const [dropAddr, dropSize] = pagesWithin(mAddr + offset, size);
     if (dropSize == 0)
     {
@@ -705,7 +711,7 @@ void HostMemBacking::destroy() noexcept
     mSize = 0;
     mMapped = 0;
     mTarget = 0;
-    mCommitted = 0;
+    mCommitted.store(0, std::memory_order_release);
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

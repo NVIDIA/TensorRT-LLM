@@ -418,6 +418,7 @@ public:
     bool resize(CacheLevel level, size_t quota, bool bestEfforts = false,
         std::vector<BatchDesc> const& minBatchConstraints = {});
     size_t getQuota(CacheLevel level) const;
+    size_t committedBytes(CacheLevel level) const;
 
     // ---- Statistics -------------------------------------------------------
 

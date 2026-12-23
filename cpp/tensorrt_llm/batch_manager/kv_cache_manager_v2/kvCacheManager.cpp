@@ -1515,6 +1515,13 @@ size_t KvCacheManager::getQuota(CacheLevel level) const
     return storage.roundedNumBytes(storage.cacheTier());
 }
 
+size_t KvCacheManager::committedBytes(CacheLevel level) const
+{
+    auto const apiLock = lockShared();
+    auto const& storage = *mStorage->mLevels.at(level).storage;
+    return storage.committedBytes(storage.cacheTier());
+}
+
 // ---- Statistics ----------------------------------------------------------
 
 void KvCacheManager::commitStats(
