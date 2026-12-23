@@ -2554,6 +2554,13 @@ class FlashInferAttentionMetadata(MultiItemCudaGraphMetadata):
                     raise NotImplementedError(
                         "FlashInfer multi-item masking without a KV cache manager "
                         "does not support CUDA graph capture.")
+                # FlashInfer ignores custom masks when it receives prefix lengths.
+                # The fixed-layout probe discards this result and skips capture.
+                if (plan_params.attention_mask_data is not None
+                        and self._multi_item_cuda_graph_stride is None):
+                    raise ValueError(
+                        "FlashInfer cannot combine multi-item and custom attention masks."
+                    )
                 ragged_flashinfer_backend = flashinfer_backend
                 # BatchPrefillWithRaggedKVCacheWrapper silently ignores multi-item scoring arguments,
                 # using flashinfer.BatchPrefillWithPagedKVCacheWrapper with page_size=1 instead.

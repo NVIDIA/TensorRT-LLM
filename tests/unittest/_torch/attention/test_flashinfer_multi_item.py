@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -13,6 +13,7 @@ from tensorrt_llm._torch.attention.backends.flashinfer import (
 )
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, Direction
+from tensorrt_llm.functional import AttentionMaskType
 
 pytestmark = pytest.mark.cpu_only
 
@@ -45,6 +46,34 @@ def metadata(monkeypatch: pytest.MonkeyPatch) -> FlashInferAttentionMetadata:
         [[1, 5], [1, 1]], device=torch.device("cpu")
     )
     return metadata
+
+
+def test_multi_item_custom_mask_rejected_only_for_eager_requests(
+    metadata: FlashInferAttentionMetadata, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    metadata._plan_params_to_wrappers = {}
+    monkeypatch.setattr(metadata, "_page_size_one_prefill_wrapper_builder", Mock())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def plan() -> None:
+        masks = [torch.eye(n, dtype=torch.bool).flatten() for n in (8, 4)]
+        metadata.plan(
+            num_heads=1,
+            num_kv_heads=1,
+            head_dim=64,
+            q_dtype=torch.float16,
+            kv_dtype=torch.float16,
+            attention_mask_type=AttentionMaskType.custom_mask,
+            attention_mask_data=torch.cat(masks),
+        )
+
+    with patch.object(metadata, "_plan_ragged_no_kv") as plan_ragged:
+        plan()
+        assert not metadata.can_capture_multi_item_cuda_graph()
+        metadata._multi_item_cuda_graph_stride = None
+        with pytest.raises(ValueError, match="multi-item and custom attention masks"):
+            plan()
+        plan_ragged.assert_called_once()
 
 
 def test_multi_item_replay_updates_stable_length_buffers(
