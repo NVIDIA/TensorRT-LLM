@@ -44,6 +44,7 @@ class DecodeTarget(StagedDecodeTarget):
 
     overlap = True
     _verify_sms = 0
+    _paired_join_rows = range(5 * QUERY_ROWS, 10 * QUERY_ROWS, QUERY_ROWS)
     _verify_rows = range(QUERY_ROWS, 12 * QUERY_ROWS + 1, QUERY_ROWS)
 
     def __init__(
