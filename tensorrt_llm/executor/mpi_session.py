@@ -1256,7 +1256,8 @@ class MpiCommSession(MpiSession):
                 rank0_future.add_done_callback(self._rank0_futures.discard)
                 return [rank0_future] + worker_futures
             finally:
-                if getattr(self, '_abandoned', False):
+                if (getattr(self, '_abandoned', False)
+                        or getattr(dispatcher, 'abandoned', False)):
                     _abandon_mpi_pool_threads(pool)
                     _abandon_thread_pool_threads(
                         getattr(dispatcher, 'executor', None))
@@ -1328,8 +1329,9 @@ class MpiCommSession(MpiSession):
         dispatcher = (getattr(self, '_rank0_dispatcher', None)
                       or getattr(self, '_shutdown_dispatcher', None))
         if dispatcher is not None:
-            with dispatcher.lock:
-                dispatcher.abandoned = True
+            # Do not acquire dispatcher.lock here because submit() holds it
+            # across blocking pool.submit() calls.
+            dispatcher.abandoned = True
             if owns_pool or self._has_pending_rank0_futures():
                 _abandon_thread_pool_threads(
                     getattr(dispatcher, 'executor', None))
@@ -1762,12 +1764,9 @@ class RemoteMpiCommSessionClient(MpiSession):
             "grey")
 
     def release_exit_joins(self):
-        io_lock = getattr(self, '_io_lock', None)
-        if io_lock is not None:
-            with io_lock:
-                self._abandoned = True
-        else:
-            self._abandoned = True
+        # Do not acquire _io_lock here because submit() and poll() hold it
+        # across blocking ZMQ operations.
+        self._abandoned = True
 
     def shutdown_abort(self, grace: float = 60, reason=None):
         self.release_exit_joins()
