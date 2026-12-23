@@ -50,14 +50,15 @@ def _fp8_merged_ref(
         x_q = (x.float() / scale_a).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
     else:
         x_q = x_fp8
-    x_f = x_q.float() * scale_a
-    ws = weight_scales.reshape(-1).float()
+    scale_a64 = input_scale.double().reshape(())
+    ws64 = weight_scales.reshape(-1).double()
+    x_q_f = x_q.float()
     parts = []
     offset = 0
     with true_fp32_matmul():
         for i, sr in enumerate(segment_rows):
-            w_f = weight[offset : offset + sr].float() * ws[i]
-            parts.append((x_f @ w_f.t()).to(x.dtype))
+            dot = (x_q_f @ weight[offset : offset + sr].float().t()).double()
+            parts.append(((dot * scale_a64) * ws64[i]).to(x.dtype))
             offset += sr
     full = torch.cat(parts, dim=-1)
     return full[:, :split_out].contiguous(), full[:, split_out:].contiguous()

@@ -580,7 +580,7 @@ class IndexPlan:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Select per pass, then attend per row tile over the union of each tile's keys."""
         k_data, v_data, k_scales, v_scales = planes[:4]
-        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        out: torch.Tensor | None = None
         scale = head_dim**-0.5
         decoded = q_items = None
         if self.dense_kv is not None and (
@@ -610,6 +610,7 @@ class IndexPlan:
             )
         tiles = self.causal_tiles
         if tiles is not None:
+            out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
             union_sparse_attention_nvfp4(
                 q,
                 *planes,
@@ -786,9 +787,13 @@ class IndexPlan:
                 )
                 if len(self.passes) == 1:
                     return result.flatten(1), fp8_out
+                if out is None:
+                    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
                 out[rows] = result
                 continue
 
+            if out is None:
+                out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
             words = triton.cdiv(work.width, 32)
             num_tiles = tiles.row0.numel()
             bits = step_bits[: n * words].view(n, words)
@@ -846,6 +851,8 @@ class IndexPlan:
                 if decoded is None or tiles.kv_base is None
                 else (decoded, tiles.kv_base),
             )
+        if out is None:
+            out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         return out.flatten(1), None
 
     def attend(self, qkv: torch.Tensor, out: torch.Tensor, rows: torch.Tensor, args: dict) -> None:
@@ -920,7 +927,6 @@ class IndexState:
             self.item_rows = _context_kernel.rows_per_item(heads_per_kv)
         self._layouts: weakref.WeakKeyDictionary[object, _Layout] = weakref.WeakKeyDictionary()
         self._rows: torch.Tensor | None = None
-        self._requests: torch.Tensor | None = None
         self._decode_tiles: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._width = 0
         self._nvfp4_index = False
@@ -954,7 +960,6 @@ class IndexState:
         width = getattr(md.kv_cache_manager, "mixed_precision_max_seq_len", md.max_seq_len)
         self._nvfp4_index = bool(getattr(md.kv_cache_manager, "nvfp4_index_key", False))
         self._rows = torch.arange(rows, dtype=torch.int32, device=device)
-        self._requests = torch.arange(md.max_num_sequences, dtype=torch.int32, device=device)
         self._decode_tiles = {}
         for w in range(1, max_width + 1):
             max_reqs = rows // w
@@ -1403,15 +1408,9 @@ class IndexState:
                 rank = self._lam.rank
                 b_local = b_total // tp
                 n_local_tiles = b_local * tiles_per_req
-                req_local = self._requests[:b_local]
-                tok_off = self._rows[:w]
-                own_rows = ((req_local * tp + rank)[:, None] * w + tok_off[None, :]).reshape(-1)
-                own_rows = own_rows.long()
-                ranks = self._rows[:tp]
-                dst_rows = (
-                    (ranks[:, None] + req_local[None, :] * tp)[:, :, None] * w
-                    + tok_off[None, None, :]
-                ).reshape(-1)
+                n_local_rows = b_local * w
+                dst_rows = self._rows[:n_rows].view(b_local, tp, w).transpose(0, 1).reshape(-1)
+                own_rows = dst_rows[rank * n_local_rows : (rank + 1) * n_local_rows].long()
                 local_reqs = requests.index_select(0, own_rows)
                 local_lens = positions.index_select(0, own_rows) + 1
                 local_splits = min(

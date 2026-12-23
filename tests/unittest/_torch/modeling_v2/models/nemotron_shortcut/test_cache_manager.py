@@ -763,11 +763,20 @@ def test_gdp_replay_reserved_device_bytes_and_min_native_budget(
         own_slots=False,
         checkpoint_dtype=torch.float16,
     )
-    # 255 + 1 CUDA-graph dummy slot = 256 state index rows.
-    expected_ws = _StubGdpNc.workspace_bytes(3, 256, 2)
-    expected_meta = 8 * 256 * 4 + 10 * 8
+
+    # 255 + 1 CUDA-graph dummy slot = 256 state index rows; each allocation rounds up to 512 B.
+    def _q512(n: int) -> int:
+        return ((n + 511) // 512) * 512
+
+    expected_ws = _q512(_StubGdpNc.workspace_bytes(3, 256, 2))
+    expected_meta = 7 * _q512(256 * 4) + _q512(1 * 2 * 8) + _q512(1 * 8 * 8)
     assert reserved == expected_ws + expected_meta
     assert GdpReplayState.reserved_gpu_bytes(replay_spec, 1, 256) == reserved
+    # Private-slot replay adds one aligned per-row vector (region.cuda_indices).
+    from dataclasses import replace
+
+    own_spec = replace(replay_spec, own_slots=True)
+    assert GdpReplayState.metadata_bytes(own_spec, 1, 2) == 8 * 512 + 512 + 512
 
     # Verify _min_native_gpu_bytes accounts for rounded pool granularities and fixed regions.
     granularity = 2 << 20
@@ -937,3 +946,124 @@ def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.Monkey
     assert p1 == (8 << 20, 8 << 20)
     # 1 error check + 1 clamped flag check + 1 post-clamp quota re-sync.
     assert dist_post.calls == 3
+
+    # 3. B-05: SWA scratch reuse still aligns when locality is disabled, while locality enabled
+    #    defers rounding to native sizing.
+    mgr_swa = _make_stub_mgr(0)
+    mgr_swa.enable_swa_scratch_reuse = True
+    six_gib = 6 << 30
+    monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: 8 << 20)
+    assert mgr_swa._align_reserved_gpu_quota(
+        six_gib - 1, six_gib - 1, enable_locality_domains=False
+    ) == six_gib - (8 << 20)
+    assert mgr_swa._align_reserved_gpu_quota(
+        5 << 30, six_gib - 1, enable_locality_domains=False
+    ) == (5 << 30)
+    assert (
+        mgr_swa._align_reserved_gpu_quota(six_gib - 1, six_gib - 1, enable_locality_domains=True)
+        == six_gib - 1
+    )
+
+    # 4. B-08: Single-rank 2048 MiB granularity transition (4 MiB -> 2 MiB) steps down to
+    #    2048 MiB - 1 so native pools round to 2048 MiB instead of rejecting a 2052 MiB minimum.
+    gib2 = 2048 << 20
+    monkeypatch.setattr(
+        kv_mod, "_gpu_alloc_granularity", lambda q: (4 << 20) if q >= gib2 else (2 << 20)
+    )
+    assert kv_mod._lower_gpu_granularity_boundary(gib2) == gib2 - 1
+    mgr_1r = object.__new__(KVCacheManagerV2)
+    mgr_1r.mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    mgr_1r._model_reserved_bytes = 1 << 20
+    mgr_1r._independent_draft_layers = lambda: set()
+    mgr_1r._minimum_live_gpu_quota = lambda: 2040 << 20
+    monkeypatch.setattr(
+        kv_mod,
+        "_min_native_gpu_bytes",
+        lambda _cfg, gran, num_locality_domains=1: (
+            (2052 << 20) if gran >= (4 << 20) else (2042 << 20)
+        ),
+    )
+    cfg_2g = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=gib2)])
+    cfg_out, q_out = mgr_1r._enforce_model_reserved_gpu_budget(
+        cfg_2g,
+        gib2,
+        gpu_byte_limit=gib2,
+        max_util_for_resume=1.0,
+        enable_locality_domains=False,
+        mapping=mgr_1r.mapping,
+    )
+    assert cfg_out.cache_tiers[0].quota == gib2 - 1
+    assert q_out == gib2 - 1
+
+    # 5. B-06: Rank-local ValueError during config build raises on every rank instead of hanging.
+    dist_err = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_err))
+
+    def _run_build_err(rank: int) -> None:
+        err = ValueError("tight rank below live minimum") if rank == 0 else None
+        kv_mod._raise_on_every_rank(
+            err,
+            Mapping(world_size=2, tp_size=2, rank=rank),
+            "Building the KV cache configuration beside model-reserved device buffers",
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(_run_build_err, 0)
+        f1 = pool.submit(_run_build_err, 1)
+        with pytest.raises(ValueError, match="tight rank below live minimum"):
+            f0.result()
+        with pytest.raises(RuntimeError, match="failed on another rank"):
+            f1.result()
+
+
+@pytest.mark.cpu_only
+def test_min_native_gpu_bytes_tie_break_is_order_independent() -> None:
+    """Ensure P-05 equal-size dense/sparse buffer tie-breaks match C++ sorted key order."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _min_native_gpu_bytes
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        AttentionLayerConfig,
+        BufferConfig,
+        DataRole,
+        GpuCacheTierConfig,
+        LayerId,
+        ReusePolicy,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        KVCacheManagerConfig as KVCacheManagerConfigPy,
+    )
+
+    dense_buf = BufferConfig(role=DataRole("k_dense"), size=4096, is_sparse=False)
+    sparse_buf = BufferConfig(role=DataRole("k_sparse"), size=4096, is_sparse=True)
+
+    def _cfg(order_a: list[BufferConfig], order_b: list[BufferConfig]) -> KVCacheManagerConfigPy:
+        return KVCacheManagerConfigPy(
+            tokens_per_block=32,
+            cache_tiers=[GpuCacheTierConfig(quota=16 << 20)],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=LayerId(0),
+                    buffers=order_a,
+                    sliding_window_size=32,
+                    num_sink_tokens=0,
+                    reuse_policy=ReusePolicy.REQUIRED,
+                ),
+                AttentionLayerConfig(
+                    layer_id=LayerId(1),
+                    buffers=order_b,
+                    sliding_window_size=64,
+                    num_sink_tokens=0,
+                    reuse_policy=ReusePolicy.REQUIRED,
+                ),
+            ],
+            regions=[],
+            constraints=[],
+            max_util_for_resume=1.0,
+            commit_min_snapshot=False,
+        )
+
+    gran = 2 << 20
+    # Reversed buffer declaration order across the two lifecycles must still coalesce identically.
+    bytes_same = _min_native_gpu_bytes(_cfg([dense_buf, sparse_buf], [dense_buf, sparse_buf]), gran)
+    bytes_rev = _min_native_gpu_bytes(_cfg([dense_buf, sparse_buf], [sparse_buf, dense_buf]), gran)
+    assert bytes_same == gran
+    assert bytes_rev == bytes_same

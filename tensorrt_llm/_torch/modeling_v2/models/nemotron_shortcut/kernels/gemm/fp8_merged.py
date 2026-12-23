@@ -47,9 +47,9 @@ def _seg_rescale_split_kernel(
     m = col < N_TOT
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    v = tl.load(inp + row * N_TOT + col, mask=m, other=0.0).to(tl.float32)
-    s_in = tl.load(input_scale).to(tl.float32)
-    s_w = tl.load(scales_col + col, mask=m, other=1.0).to(tl.float32)
+    v = tl.load(inp + row * N_TOT + col, mask=m, other=0.0).to(tl.float64)
+    s_in = tl.load(input_scale).to(tl.float64)
+    s_w = tl.load(scales_col + col, mask=m, other=1.0).to(tl.float64)
     y = ((v * s_in) * s_w).to(tl.bfloat16)
     m0 = col < SPLIT_OUT
     m1 = (col >= SPLIT_OUT) & m

@@ -165,6 +165,91 @@ def test_fp8_merged_gemm_preq_64_extreme_scales() -> None:
     torch.testing.assert_close(res_r[1], ref_r[1], rtol=0, atol=0)
     torch.testing.assert_close(res_r[1], expected_scaled.expand_as(res_r[1]), rtol=0, atol=0)
 
+    # Case 4 (P-03): reciprocal huge/tiny scales with dot=256 (256 * 2^120 * 2^-120 == 256)
+    # must stay finite in both orders across rows=64 and forced small-row cuBLAS widths (24, 40).
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm import (
+        fp8_merged as fp8_merged_kernel,
+    )
+
+    for test_rows, test_seg, test_split in ((64, seg, split_out), (4, (24, 40), 24)):
+        n_t = sum(test_seg)
+        w_big = torch.zeros((n_t, k), device="cuda", dtype=torch.bfloat16)
+        w_big[:, :256] = 1.0
+        w_big_fp8 = w_big.to(torch.float8_e4m3fn).contiguous()
+        x_t = torch.zeros((test_rows, k), device="cuda", dtype=torch.bfloat16)
+        x_t[:, :256] = 1.0
+        x_t_fp8 = x_t.to(torch.float8_e4m3fn).contiguous()
+        for s_in_val, s_w_val in (
+            (float(2**120), float(2**-120)),
+            (float(2**-120), float(2**120)),
+        ):
+            s_in_t = torch.tensor([s_in_val], device="cuda", dtype=torch.float32)
+            s_w_t = torch.full((len(test_seg),), s_w_val, device="cuda", dtype=torch.float32)
+            ws0_t, scol_t = make_merged_fp8_scales(s_w_t, test_seg)
+            if test_rows == 4:
+                res_t = fp8_merged_kernel._cublas_rescale_split(
+                    x_t_fp8, w_big_fp8, s_in_t, ws0_t, scol_t, test_split, torch.bfloat16
+                )
+            else:
+                res_t = fp8_merged_gemm(
+                    x_t,
+                    w_big_fp8,
+                    s_w_t,
+                    s_in_t,
+                    ws0_t,
+                    scol_t,
+                    test_split,
+                    test_seg,
+                    x_fp8=x_t_fp8,
+                )
+            assert res_t is not None
+            ref_t = fp8_merged_gemm.reference(
+                x_t, w_big_fp8, s_w_t, s_in_t, ws0_t, scol_t, test_split, test_seg, x_fp8=x_t_fp8
+            )
+            expected_256 = torch.tensor(256.0, device="cuda", dtype=torch.bfloat16)
+            for got_part, ref_part in zip(res_t, ref_t):
+                assert torch.isfinite(got_part).all()
+                torch.testing.assert_close(got_part, ref_part, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    got_part, expected_256.expand_as(got_part), rtol=0, atol=0
+                )
+
+        # Also check dot=0.25 with two 2^64 scales -> exact 2^126 (where s_in*s_w=2^128 overflows FP32).
+        w_q = torch.zeros((n_t, k), device="cuda", dtype=torch.bfloat16)
+        w_q[:, 0] = 0.5
+        w_q_fp8 = w_q.to(torch.float8_e4m3fn).contiguous()
+        x_q = torch.zeros((test_rows, k), device="cuda", dtype=torch.bfloat16)
+        x_q[:, 0] = 0.5
+        x_q_fp8 = x_q.to(torch.float8_e4m3fn).contiguous()
+        s_64 = torch.tensor([float(2**64)], device="cuda", dtype=torch.float32)
+        sw_64 = torch.full((len(test_seg),), float(2**64), device="cuda", dtype=torch.float32)
+        ws0_64, scol_64 = make_merged_fp8_scales(sw_64, test_seg)
+        if test_rows == 4:
+            res_q = fp8_merged_kernel._cublas_rescale_split(
+                x_q_fp8, w_q_fp8, s_64, ws0_64, scol_64, test_split, torch.bfloat16
+            )
+        else:
+            res_q = fp8_merged_gemm(
+                x_q,
+                w_q_fp8,
+                sw_64,
+                s_64,
+                ws0_64,
+                scol_64,
+                test_split,
+                test_seg,
+                x_fp8=x_q_fp8,
+            )
+        assert res_q is not None
+        ref_q = fp8_merged_gemm.reference(
+            x_q, w_q_fp8, sw_64, s_64, ws0_64, scol_64, test_split, test_seg, x_fp8=x_q_fp8
+        )
+        expected_2p126 = torch.tensor(float(2**126), device="cuda", dtype=torch.bfloat16)
+        for got_part, ref_part in zip(res_q, ref_q):
+            assert torch.isfinite(got_part).all()
+            torch.testing.assert_close(got_part, ref_part, rtol=0, atol=0)
+            torch.testing.assert_close(got_part, expected_2p126.expand_as(got_part), rtol=0, atol=0)
+
 
 @pytest.mark.parametrize(
     "cell", nvfp4_low_m_gemm.CELLS, ids=[c.why[:48] for c in nvfp4_low_m_gemm.CELLS]

@@ -383,7 +383,12 @@ def fused_nvfp4_experts(
     x_fp4: tuple[torch.Tensor, torch.Tensor] | None = None,
     batch_invariant: bool = False,
 ) -> torch.Tensor:
-    """Run Blackwell NVFP4 routed experts via SmallM, fused NVFP4, or masked GEMM."""
+    """Run Blackwell NVFP4 routed experts via SmallM, fused NVFP4, or masked GEMM.
+
+    Non-deterministic mode selects SmallM for low-M decode throughput and accumulates experts
+    in FP32 without per-expert BF16 rounding; ``batch_invariant=True`` forces the grouped
+    BF16-reduced path so token outputs remain invariant to batch size.
+    """
     m_rows = expert_ids.shape[0]
     hidden = up.weight.shape[2] * 2
     use_small_m = not batch_invariant and small_m_supported(

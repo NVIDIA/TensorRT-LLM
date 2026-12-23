@@ -57,10 +57,12 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     core._layers = [{"layer_idx": 0, "id": 0}]
     core._layer_by_id = {0: core._layers[0]}
     core.tp_reduce = lambda t: t
-    core._attend = lambda kv, p, qkv, iq, step, md, plan, idx: (
-        torch.full((qkv.shape[0], 6), 3.0),
-        None,
-    )
+
+    def _attend_stub(kv, p, qkv, iq, step, md, plan, idx, *, return_quantized: bool = False):
+        assert return_quantized is False
+        return torch.full((qkv.shape[0], 6), 3.0), None
+
+    core._attend = _attend_stub
 
     holder = ShortcutForCausalLM.__new__(ShortcutForCausalLM)
     holder.__dict__["model"] = core

@@ -116,7 +116,7 @@ class GdpStep:
     ctx_slots_cpu: Sequence[int] | torch.Tensor | None = None
 
 
-def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
+def prepare_gdp_step(md: Any, n_rows: int, *, batch_invariant: bool = False) -> GdpStep:
     """Read host-side batch geometry once, before a Target's captured forward."""
     contexts = md.num_contexts
     ctx_tokens = md.num_ctx_tokens if contexts else 0
@@ -131,8 +131,9 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
     if contexts:
         ctx_lens_cpu = md.seq_lens[:contexts]
         ctx_longest = int(ctx_lens_cpu.max())
-        ctx_cu_cpu = torch.zeros(contexts + 1, dtype=torch.int32)
-        torch.cumsum(ctx_lens_cpu.to(dtype=torch.int32), 0, out=ctx_cu_cpu[1:])
+        if not batch_invariant:
+            ctx_cu_cpu = torch.zeros(contexts + 1, dtype=torch.int32)
+            torch.cumsum(ctx_lens_cpu.to(dtype=torch.int32), 0, out=ctx_cu_cpu[1:])
         meta_slots_cpu = getattr(meta, "state_indices_cpu", None)
         if meta_slots_cpu is not None:
             ctx_slots_cpu = meta_slots_cpu[:contexts]
@@ -437,8 +438,9 @@ def _recurrent_rows(
             )
         if prefilled is None:
             prefill = gdp_ordered_prefill if supports_ordered_prefill(*context) else _prefill
+            prefill_slots = pool_slots if gathered_fp32 else pool_slots.long()
             prefilled = prefill(
-                *context, pool_slots.long(), resumed, long_bounds, prepared_state=gathered_fp32
+                *context, prefill_slots, resumed, long_bounds, prepared_state=gathered_fp32
             )
         if gathered_fp32:
             gdp_state_scatter(pool, cache.temporal, slots[:contexts])

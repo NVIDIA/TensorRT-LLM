@@ -802,7 +802,6 @@ def test_gdp_replay_bookkeeping_kernels():
         hist_len=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
         ring_bank=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
         valid_len=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
-        valid_len_one=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
     )
 
     # hand_off copies conv windows (transposed [C, TAPS] -> [TAPS, C]), checkpoints, and zeroes targets.
@@ -832,7 +831,6 @@ def test_gdp_replay_bookkeeping_kernels():
     assert state.hist_len.tolist() == [0, 3, 4, 0, 0, 0]
     assert state.ring_bank.tolist() == [0, 1, 1, 0, 0, 0]
     assert state.valid_len.tolist() == [3, 3, 3, 3, 0, 0]
-    assert state.valid_len_one.tolist() == [1, 1, 1, 1, 0, 0]
 
     # advance commits clamped accepted counts, rotates base/bank on flush, and skips slot=-1.
     accepted = torch.tensor([2, 99, 2, 0, 3], dtype=torch.int32, device=dev)
@@ -1234,7 +1232,7 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
         state.stage(batch_slots, dummy, first=0, live_rows=decodes)
         assert state.slots.tolist() == [0, -1]
         assert state.valid_len.tolist() == [max_tokens, 0]
-        assert state.valid_len_one.tolist() == [1, 0]
+        assert state.idle_words.tolist() == [1, 1]
         flushing = int(state.hist_len[0].item()) >= flush_min
         pre_flush_ref = ref_state.clone()
         proj = (
@@ -1298,3 +1296,96 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
             cache,
             decodes,
         )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Requires sm_100 or sm_103 GPU",
+)
+@pytest.mark.parametrize("mode", ["fused", "separate_vec", "separate_scalar"])
+def test_gdp_replay_extreme_negative_softplus_and_fp16_t1_padding(mode: str):
+    """Verify B-07 stable softplus on all bundled replay gate paths and P-09 T=1 [0, -1] padding."""
+    import math
+
+    dev = torch.device("cuda")
+    gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels()
+    heads, dv, dk, m = 4, geom.DV, geom.DK, geom.NU
+    conv_ch = geom.C_HEAD * heads
+    tokens = 1
+    ring_s = gdp_op.hist_slots(3)
+    conv_rows = gdp_op.conv_state_rows(3)
+    pool = 2
+
+    # 1. B-07: a_raw=-20, dt_bias=0, A_log=20, g_clamp=5 with zero K/V update decays prior state
+    #    by analytic exp(-exp(20) * log1p(exp(-20))) ~= 0.367879 across fused/vec/scalar gates.
+    checkpoint = torch.zeros((pool, heads, dv, dk), dtype=torch.float16, device=dev)
+    checkpoint[0, :, :, 0] = 1.0
+    checkpoint[1] = 3.5
+    ckpt_slot1_orig = checkpoint[1].clone()
+    conv_ring = torch.zeros((pool, conv_rows, conv_ch), dtype=torch.bfloat16, device=dev)
+    conv_w = torch.zeros((conv_ch, 4), dtype=torch.bfloat16, device=dev)
+    # Set q_0 = 1.0 via conv tap 3 on the Q channels while leaving K and V zero (zero update).
+    q_start = m * heads * (dv + dk)
+    conv_w[q_start::dk, 3] = 1.0
+    in_proj = torch.zeros((2, conv_ch + (m + 1) * heads), dtype=torch.bfloat16, device=dev)
+    conv_in = in_proj[:, :conv_ch]
+    ab = in_proj[:, conv_ch:]
+    conv_in[0, q_start::dk] = 1.0
+    ab[:, m * heads :] = -20.0
+    # 4-byte misaligned slice forces scalar gate_prep (log_alpha_of) vs 8-byte aligned (bf16_half).
+    if mode == "separate_scalar":
+        raw_gp = torch.zeros((2 * heads + 1,), dtype=torch.float32, device=dev)
+        gate_params = raw_gp[1:].view(2, heads)
+        assert gate_params.data_ptr() % 8 == 4
+    else:
+        gate_params = torch.zeros((2, heads), dtype=torch.float32, device=dev)
+    gate_params[0].fill_(20.0)
+    gate_params[1].fill_(0.0)
+
+    k_ring = torch.zeros((pool, heads, 2, ring_s, m, dk), dtype=torch.float16, device=dev)
+    u_ring = torch.zeros((pool, heads, 2, ring_s, m, dv), dtype=torch.float16, device=dev)
+    g_ring = torch.zeros((pool, heads, 2, ring_s), dtype=torch.float32, device=dev)
+    ws = torch.empty(gdp_op.workspace_bytes(tokens, 2, heads), dtype=torch.uint8, device=dev)
+    slots = torch.tensor([0, -1], dtype=torch.int32, device=dev)
+    zeros = torch.zeros((2,), dtype=torch.int32, device=dev)
+    ones = torch.ones((2,), dtype=torch.int32, device=dev)
+    out = torch.full((2, tokens, heads, dv), float("nan"), dtype=torch.bfloat16, device=dev)
+    gdp_op.gdp_conv_replay(
+        conv_in,
+        ab,
+        conv_w,
+        conv_ring,
+        slots,
+        gate_params,
+        checkpoint,
+        k_ring,
+        u_ring,
+        g_ring,
+        slots,
+        zeros,
+        zeros,
+        ones,
+        None,
+        scale=1.0,
+        flush_min=3,
+        out=out,
+        workspace=ws,
+        hist_layout="banked",
+        hist_bank=zeros,
+        lower_bound=-5.0,
+        zero_inactive_out=True,
+        fused=(mode == "fused"),
+    )
+    analytic_decay = math.exp(-math.exp(20.0) * math.log1p(math.exp(-20.0)))
+    # query is L2-normalized with only lane 0 nonzero, so out[0, 0] equals analytic_decay (~0.367879).
+    q0 = float(F.silu(torch.tensor(1.0)).item())
+    expected_val = analytic_decay * (q0 / math.sqrt(q0 * q0 + 1e-6))
+    torch.testing.assert_close(
+        out[0, 0].float(),
+        torch.full((heads, dv), expected_val, device=dev),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    # P-09: padding row slot=-1 with valid_len=1 outputs exact zero and leaves slot 1 untouched.
+    assert (out[1] == 0).all()
+    assert torch.equal(checkpoint[1], ckpt_slot1_orig)

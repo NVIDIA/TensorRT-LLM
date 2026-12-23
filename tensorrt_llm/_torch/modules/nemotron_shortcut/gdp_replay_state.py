@@ -339,6 +339,16 @@ class GdpReplayLayerCache(MambaLayerCache):
     replay: GdpReplayState = field(metadata={"slot_shared": True})
 
 
+_CUDA_ALLOC_QUANTUM = 512
+
+
+def _align_cuda_alloc_bytes(nbytes: int) -> int:
+    """Round an allocation size up to PyTorch's 512-byte CUDA caching allocator quantum."""
+    if nbytes <= 0:
+        return 0
+    return ((nbytes + _CUDA_ALLOC_QUANTUM - 1) // _CUDA_ALLOC_QUANTUM) * _CUDA_ALLOC_QUANTUM
+
+
 class GdpReplayState:
     """Replay planes, trackers and the staged per-row metadata of one cache manager."""
 
@@ -357,7 +367,7 @@ class GdpReplayState:
         self.layers: list[dict[DataRole, torch.Tensor]] = []
         self.trackers: torch.Tensor | None = None
         self.slots = self.base = self.hist_len = self.ring_bank = None
-        self.valid_len = self.valid_len_one = None
+        self.valid_len = None
         self.seeds = self.workspace = None
         self.conv_table = None
         self.conv_taps = 0
@@ -368,21 +378,22 @@ class GdpReplayState:
     def workspace_bytes_for_capacity(spec: GdpReplaySpec, state_index_capacity: int) -> int:
         """Return device bytes reserved once for the GDP replay kernel workspace."""
         gdp_nc, _ = get_gdp_replay_kernels()
-        return int(gdp_nc.workspace_bytes(spec.tokens, state_index_capacity, spec.heads))
+        return _align_cuda_alloc_bytes(
+            int(gdp_nc.workspace_bytes(spec.tokens, state_index_capacity, spec.heads))
+        )
 
     @staticmethod
     def metadata_bytes(spec: GdpReplaySpec, layers: int, state_index_capacity: int) -> int:
         """Return device bytes for non-workspace replay metadata tensors."""
         if layers <= 0:
             return 0
-        # Eight int32 per-row vectors in GdpReplayState.bind() plus one in GdpReplayRegion.bind().
-        row_vectors = 8 + int(spec.own_slots)
+        # Seven int32 per-row vectors in GdpReplayState.bind() plus one in GdpReplayRegion.bind().
+        row_vectors = 7 + int(spec.own_slots)
+        row_bytes = _align_cuda_alloc_bytes(state_index_capacity * torch.int32.itemsize)
         # Per-layer int64 tensors: seeds [layers, 2] and conv_table [layers, 8].
-        layer_words = layers * 10
-        return (
-            row_vectors * state_index_capacity * torch.int32.itemsize
-            + layer_words * torch.int64.itemsize
-        )
+        seeds_bytes = _align_cuda_alloc_bytes(layers * 2 * torch.int64.itemsize)
+        conv_table_bytes = _align_cuda_alloc_bytes(layers * 8 * torch.int64.itemsize)
+        return row_vectors * row_bytes + seeds_bytes + conv_table_bytes
 
     @classmethod
     def reserved_gpu_bytes(cls, spec: GdpReplaySpec, layers: int, state_index_capacity: int) -> int:
@@ -429,11 +440,11 @@ class GdpReplayState:
         device = ssm_states[0].device
         capacity = context.state_index_capacity
         self.slots = torch.full((capacity,), -1, dtype=torch.int32, device=device)
-        self.base, self.hist_len, self.ring_bank, self.valid_len, self.valid_len_one = (
-            torch.zeros(capacity, dtype=torch.int32, device=device) for _ in range(5)
+        self.base, self.hist_len, self.ring_bank, self.valid_len = (
+            torch.zeros(capacity, dtype=torch.int32, device=device) for _ in range(4)
         )
         self.idle_slots = torch.full_like(self.slots, -1)
-        self.idle_words = torch.zeros_like(self.slots)
+        self.idle_words = torch.ones_like(self.slots)
         self.seeds = torch.zeros(len(self.layers), 2, dtype=torch.int64, device=device)
         gdp_nc, _ = get_gdp_replay_kernels()
         spec = self.spec
@@ -511,7 +522,7 @@ class GdpReplayState:
         self.layers = []
         self.trackers = None
         self.slots = self.base = self.hist_len = self.ring_bank = None
-        self.valid_len = self.valid_len_one = None
+        self.valid_len = None
         self.seeds = self.workspace = None
         self.conv_table = None
         self.idle_slots = self.idle_words = None

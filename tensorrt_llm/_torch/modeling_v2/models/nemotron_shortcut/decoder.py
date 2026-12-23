@@ -39,7 +39,6 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
-from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.utils import get_moe_graph_padding
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -1836,7 +1835,13 @@ class _DecoderTarget:
             metadata,
             step,
             plan,
-            prepare_gdp_step(metadata, rows) if rows and core.has_gdp else None,
+            (
+                prepare_gdp_step(metadata, rows, batch_invariant=True)
+                if core.batch_invariant
+                else prepare_gdp_step(metadata, rows)
+            )
+            if rows and core.has_gdp
+            else None,
             read_streams,
             tp_reduce,
             core.attn_dp and any(metadata.all_rank_num_tokens),
@@ -2500,29 +2505,6 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
         return logits if keep_lm_head_dtype else widen_logits_to_fp32(logits)
 
 
-def _preserve_greedy_tie_break(
-    logits: torch.Tensor,
-    sampled: torch.Tensor,
-    spec_metadata: Any,
-) -> torch.Tensor:
-    """Keep lowest-ID argmax on locally greedy rows under non-fused dense sampling."""
-    if (
-        isinstance(logits, torch.Tensor)
-        and logits.numel() > 0
-        and not getattr(spec_metadata, "is_all_greedy_sample", True)
-        and not getattr(spec_metadata, "sharded_target_logits", False)
-        and not getattr(getattr(spec_metadata, "advanced_sampling_mode", None), "is_fused", True)
-    ):
-        temps = spec_metadata.temperatures[: logits.shape[0]]
-        greedy_rows = temps <= GREEDY_TEMPERATURE_THRESHOLD
-        return torch.where(
-            greedy_rows,
-            logits.argmax(dim=-1).to(sampled.dtype),
-            sampled,
-        )
-    return sampled
-
-
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
@@ -2662,10 +2644,15 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             ):
                 self.spec_worker._promotion_stream = torch.cuda.Stream()
                 self.spec_worker._promotion_done = torch.cuda.Event()
+            spec_adv_mode = getattr(spec, "advanced_sampling_mode", None)
+            use_fused_advanced_sampling = spec_adv_mode is None or bool(
+                getattr(spec_adv_mode, "is_fused", False)
+            )
             if (
                 isinstance(self.lm_head, DepShardedLmHead)
                 and hasattr(self.spec_worker, "draft_head")
                 and bool(getattr(model_config, "use_cuda_graph", False))
+                and use_fused_advanced_sampling
             ):
                 self._dep_draft_head = DepDraftHead(self.lm_head)
                 self.spec_worker.draft_head = self._dep_draft_head
@@ -2683,8 +2670,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     if pre is not None:
                         worker._dep_precomputed_tokens = None
                         return pre
-                    sampled = orig_sample(logits, spec_metadata, num_contexts, batch_size)
-                    return _preserve_greedy_tie_break(logits, sampled, spec_metadata)
+                    return orig_sample(logits, spec_metadata, num_contexts, batch_size)
 
                 worker._sample_tokens_for_batch = _shortcut_sample_tokens_for_batch
 
@@ -2697,6 +2683,11 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def samples_greedy_from_vocab_shards(self) -> bool:
         """Enable cross-DP-rank greedy flag sync without capturing temperature-only graphs."""
         return getattr(self, "_dep_draft_head", None) is not None
+
+    @property
+    def requires_adp_capture_key_agreement(self) -> bool:
+        """Require cross-DP-rank CUDA graph capture-key agreement for the sharded LM head."""
+        return isinstance(getattr(self, "lm_head", None), DepShardedLmHead)
 
     def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.spec_worker is not None and self.spec_worker.set_guided_decoder(guided_decoder)
@@ -2719,7 +2710,15 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 if core.index is not None and core.has_local_attention
                 else None
             ),
-            gdp_step=prepare_gdp_step(md, live) if core.has_gdp else None,
+            gdp_step=(
+                (
+                    prepare_gdp_step(md, live, batch_invariant=True)
+                    if getattr(core, "batch_invariant", False)
+                    else prepare_gdp_step(md, live)
+                )
+                if core.has_gdp
+                else None
+            ),
         )
 
     def forward(

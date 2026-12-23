@@ -126,7 +126,7 @@ def gdp_replay_decode(core, layer, projection, cache, decodes, out_buf=None):
         )
     if not replay.compiled_rows and not torch.cuda.is_current_stream_capturing():
         warmup_replay_decode(core, layer, projection, cache)
-    valid_len = replay.valid_len_one if tokens == 1 else replay.valid_len
+    valid_len = replay.idle_words if tokens == 1 else replay.valid_len
     metadata = (replay.slots, replay.base, replay.hist_len, replay.ring_bank, valid_len)
     return _replay(core, layer, projection, cache, decodes, metadata, out_buf=out_buf)
 

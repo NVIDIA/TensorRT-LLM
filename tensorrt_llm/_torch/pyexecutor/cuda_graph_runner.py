@@ -370,6 +370,8 @@ class CUDAGraphRunnerConfig:
     # Agree on a captured graph to replay in the attention-DP shape exchange
     # (RuntimeHooks.skip_adp_count_gather).
     skip_adp_count_gather: bool = False
+    # Require attention-DP ranks to agree on exact CUDA graph capture keys before replay.
+    agree_adp_capture_keys: bool = False
     enable_encoder_decoder_mixed_cuda_graph: bool = False
     enable_in_graph_sampling: bool = False
     # One-engine sampling variants that have graphs (cuda_graph_config.sampling_variants); None for all.
@@ -1247,11 +1249,14 @@ class CUDAGraphRunner:
                                                promoted_context_request_ids),
             )
         key_tag = None
+        local_key = None
+        needs_adp_key_tag = (
+            getattr(self.config, "agree_adp_capture_keys", False)
+            or (spec_metadata is not None and getattr(
+                spec_metadata, "samples_greedy_from_vocab_shards", False)))
         if (self.enabled and self.config.enable_attention_dp
-                and self.config.mapping.tp_size > 1
-                and not self._capture_allowed
-                and spec_metadata is not None and getattr(
-                    spec_metadata, "samples_greedy_from_vocab_shards", False)):
+                and self.config.mapping.tp_size > 1 and needs_adp_key_tag
+                and not getattr(self, "_capture_allowed", False)):
             assert local_graph_shape is not None
             local_key = (self.get_graph_key(
                 batch,
@@ -1264,10 +1269,8 @@ class CUDAGraphRunner:
                 resolved_graph_shape=local_graph_shape) if can_run_cuda_graph
                          and batch.generation_requests else None)
             if (local_key is None
-                    or (not self.graph_variants
-                        and local_graph_shape[0] == SampleType.FULL
-                        and self._resolve_captured_key(
-                            local_key, is_mixed_encoder_decoder) is None)):
+                    or (not self.graph_variants and self._resolve_captured_key(
+                        local_key, is_mixed_encoder_decoder) is None)):
                 can_run_cuda_graph = False
                 local_key = None
             key_tag = (-1 if local_key is None else
@@ -1327,14 +1330,17 @@ class CUDAGraphRunner:
                 local if forced is None else forced
                 for forced, local in zip(forced_variants, local_variants)),
         )
-        key = self.get_graph_key(batch,
-                                 new_tensors_device,
-                                 spec_resource_manager,
-                                 spec_metadata,
-                                 promoted_context_request_ids,
-                                 peft_cache_data_type,
-                                 use_lora_graph,
-                                 resolved_graph_shape=agreed_graph_shape)
+        if local_key is not None and agreed_graph_shape == local_graph_shape:
+            key = local_key
+        else:
+            key = self.get_graph_key(batch,
+                                     new_tensors_device,
+                                     spec_resource_manager,
+                                     spec_metadata,
+                                     promoted_context_request_ids,
+                                     peft_cache_data_type,
+                                     use_lora_graph,
+                                     resolved_graph_shape=agreed_graph_shape)
         if key is None:
             return None, None, None
         if is_mixed_encoder_decoder:

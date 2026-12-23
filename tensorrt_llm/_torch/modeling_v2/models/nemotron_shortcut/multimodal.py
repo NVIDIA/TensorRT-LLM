@@ -141,3 +141,7 @@ class ShortcutMultimodalModel(MultimodalModelForCausalLM):
     @property
     def samples_greedy_from_vocab_shards(self) -> bool:
         return self.llm.samples_greedy_from_vocab_shards
+
+    @property
+    def requires_adp_capture_key_agreement(self) -> bool:
+        return self.llm.requires_adp_capture_key_agreement

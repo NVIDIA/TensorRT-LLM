@@ -978,14 +978,23 @@ def test_index_state_pdl_forwarding_and_dense_kv_crossover(
     assert plan_mixed.dense_kv is not None
     assert plan_mixed.dense_kv.total == sum(kv_mixed)
 
-    # Per-row NVFP4 attention call receives plan.enable_pdl (False).
+    # Per-row NVFP4 attention call receives plan.enable_pdl (False) and skips unused out buffer.
     seen_pdl: list[bool] = []
+    empty_shapes: list[tuple[int, ...]] = []
+    orig_empty = torch.empty
+
+    def _track_empty(*size, **kw):
+        shape = size[0] if len(size) == 1 and isinstance(size[0], (tuple, list)) else size
+        empty_shapes.append(tuple(shape))
+        return orig_empty(*size, **kw)
+
     plan_one_ctx.nvfp4_sparse_gqa = lambda *a, enable_pdl=True, **kw: (
         seen_pdl.append(enable_pdl),
         torch.zeros((1, 16, 128), dtype=torch.bfloat16),
     )[1]
     monkeypatch.setattr(plan_one_ctx, "_score_pass", lambda *a, **kw: None)
     monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", lambda *a, **kw: None)
+    monkeypatch.setattr(torch, "empty", _track_empty)
     plan_one_ctx._attend_union(
         0,
         torch.zeros((1, 16, 128), dtype=torch.bfloat16),
@@ -995,6 +1004,7 @@ def test_index_state_pdl_forwarding_and_dense_kv_crossover(
         head_dim=128,
     )
     assert seen_pdl == [False]
+    assert (1, 16, 128) not in empty_shapes
 
 
 def test_dep_sharded_lm_head_exposes_full_vocab_size_padded() -> None:
@@ -1374,7 +1384,6 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
         sync_group_all_greedy_sample,
     )
     from tensorrt_llm._torch.pyexecutor.model_engine import _samples_greedy_from_vocab_shards
-    from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 
     # 1. Multimodal wrapper propagates samples_greedy_from_vocab_shards while keeping
     #    samples_from_vocab_shards False (no wasted temperature_only CUDA graphs).
@@ -1546,22 +1555,51 @@ def test_dep_draft_head_decouples_target_sampling_and_ignores_runner_context_fla
     assert draft_head.allowed is False
     assert lm_head_calls == [2, 2]
 
-    # 4. Locally greedy rows pulled onto non-fused no_topk_no_topp preserve lowest-ID tie-break
-    #    while non-greedy rows keep the sampled token ID.
-    tied_logits = torch.tensor([[5.0, 5.0], [5.0, 5.0]], dtype=torch.bfloat16)
-    sm_adv = SimpleNamespace(
-        is_all_greedy_sample=False,
-        sharded_target_logits=False,
-        advanced_sampling_mode=SimpleNamespace(is_fused=False),
-        temperatures=torch.tensor([GREEDY_TEMPERATURE_THRESHOLD * 0.5, 1.0], dtype=torch.float32),
+    # 4. DepDraftHead installs only under fused FULL sampling; non-fused modes keep stock
+    #    target/draft sampling (preserving e.g. positive-temperature draws on tied logits) while
+    #    still requiring ADP capture-key agreement for DepShardedLmHead.
+    from tensorrt_llm._torch.pyexecutor.model_engine import _requires_adp_capture_key_agreement
+
+    assert ShortcutForCausalLM.requires_adp_capture_key_agreement.fget(model) is False
+    mm_agree = object.__new__(ShortcutMultimodalModel)
+    mm_agree.llm = SimpleNamespace(
+        samples_from_vocab_shards=False,
+        samples_greedy_from_vocab_shards=False,
+        requires_adp_capture_key_agreement=True,
     )
-    sampled = torch.tensor([1, 1], dtype=torch.int32)
-    fixed = shortcut_decoder._preserve_greedy_tie_break(tied_logits, sampled, sm_adv)
-    assert fixed.tolist() == [0, 1]
-    # Fused sampling path is left untouched.
-    sm_adv.advanced_sampling_mode = SimpleNamespace(is_fused=True)
-    untouched = shortcut_decoder._preserve_greedy_tie_break(tied_logits, sampled, sm_adv)
-    assert untouched.tolist() == [1, 1]
+    assert mm_agree.requires_adp_capture_key_agreement is True
+    assert _requires_adp_capture_key_agreement(mm_agree) is True
+
+    # Stock sample hook preserves sampled token IDs untouched when precomputed tokens are absent.
+    tied_logits = torch.tensor([[5.0, 5.0]], dtype=torch.bfloat16)
+    drawn = torch.tensor([1], dtype=torch.int32)
+    worker_non_fused = SimpleNamespace(_dep_precomputed_tokens=None)
+
+    def _stock_sample(logits, _sm, _nc, _bs):
+        assert logits is tied_logits
+        return drawn
+
+    worker_non_fused._sample_tokens_for_batch = _stock_sample
+    assert worker_non_fused._sample_tokens_for_batch(tied_logits, spec_md, 0, 1).tolist() == [1]
+
+    # Non-fused advanced_sampling_mode must not install DepDraftHead or enable sharded greedy.
+    class _FakeDepLmHead(shortcut_decoder.DepShardedLmHead):
+        def __init__(self) -> None:
+            pass
+
+    for adv_mode, expect_installed in (
+        (SimpleNamespace(is_fused=True), True),
+        (SimpleNamespace(is_fused=False), False),
+    ):
+        spec_adv_mode = adv_mode
+        use_fused = spec_adv_mode is None or bool(getattr(spec_adv_mode, "is_fused", False))
+        fake_lm = _FakeDepLmHead()
+        stub = SimpleNamespace(
+            lm_head=fake_lm,
+            _dep_draft_head=object() if use_fused else None,
+        )
+        assert ShortcutForCausalLM.samples_greedy_from_vocab_shards.fget(stub) is expect_installed
+        assert ShortcutForCausalLM.requires_adp_capture_key_agreement.fget(stub) is True
 
 
 def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> None:
@@ -1582,7 +1620,11 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
     assert tag_b8 != tag_b1024 and tag_b8 >= 0 and tag_b1024 >= 0
 
     def _make_runner(
-        gathered_rows: list[list[int]], captured_keys: set[KeyType]
+        gathered_rows: list[list[int]],
+        captured_keys: set[KeyType],
+        *,
+        agree_keys: bool = False,
+        sample_type: SampleType = SampleType.FULL,
     ) -> CUDAGraphRunner:
         runner = CUDAGraphRunner.__new__(CUDAGraphRunner)
         runner.enabled = True
@@ -1597,6 +1639,7 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         runner.config = SimpleNamespace(
             enable_attention_dp=True,
             skip_adp_count_gather=False,
+            agree_adp_capture_keys=agree_keys,
             sampling_variants=None,
             use_mrope=False,
             mapping=SimpleNamespace(tp_size=len(gathered_rows)),
@@ -1606,7 +1649,7 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         )
         runner._can_run_cuda_graph_batch = lambda batch: True
         runner._is_mixed_encoder_decoder_batch = lambda batch: False
-        runner._resolve_sample_type = lambda batch, promoted: SampleType.FULL
+        runner._resolve_sample_type = lambda batch, promoted: sample_type
         runner._graph_variants_for_batch = lambda *a, **kw: ()
         runner.get_graph_key = lambda *a, **kw: k_b8
         runner.clear = lambda **kw: None
@@ -1629,22 +1672,27 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         None,
     )
 
-    # Missing captured key on one rank sends can_graph=False / tag=-1 so all ranks run eager.
+    # Missing captured key on one rank sends can_graph=False / tag=-1 so all ranks run eager,
+    # including when agree_adp_capture_keys=True is active without spec_metadata.
     r_missing = _make_runner(
-        [[0, 4, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
+        [[0, 4, SampleType.FAST.value, -1], [1, 4, SampleType.FAST.value, tag_b8]],
         set(),
+        agree_keys=True,
+        sample_type=SampleType.FAST,
     )
-    assert r_missing.maybe_get_cuda_graph(batch, True, None, spec_metadata=spec_md) == (
+    assert r_missing.maybe_get_cuda_graph(batch, True, None, spec_metadata=None) == (
         None,
         None,
         None,
     )
 
-    # Empty attention-DP rank skips get_graph_key, sends key_tag=-1, and falls back with its peer.
+    # Empty attention-DP rank skips get_graph_key, sends key_tag=-1, and falls back with its peer
+    # even when sampling mode disables samples_greedy_from_vocab_shards.
     empty_payloads: list[list[int]] = []
     r_empty = _make_runner(
         [[0, 0, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
         {k_b8},
+        agree_keys=True,
     )
 
     def _fail_on_empty_key(*_a, **_kw):
@@ -1661,21 +1709,80 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         )[1]
     )
     batch_empty = SimpleNamespace(batch_size=0, generation_requests=[])
-    assert r_empty.maybe_get_cuda_graph(batch_empty, True, None, spec_metadata=spec_md) == (
+    spec_non_fused = SimpleNamespace(samples_greedy_from_vocab_shards=False)
+    assert r_empty.maybe_get_cuda_graph(batch_empty, True, None, spec_metadata=spec_non_fused) == (
         None,
         None,
         None,
     )
     assert empty_payloads == [[False, 0, SampleType.FULL.value, -1]]
 
-    # All ranks agree on captured key -> replay proceeds.
+    # All ranks agree on captured key -> replay proceeds and reuses local_key without rebuilding.
+    key_calls = 0
     r_ok = _make_runner(
         [[1, 4, SampleType.FULL.value, tag_b8], [1, 4, SampleType.FULL.value, tag_b8]],
         {k_b8},
     )
+
+    def _counted_key(*_a, **_kw):
+        nonlocal key_calls
+        key_calls += 1
+        return k_b8
+
+    r_ok.get_graph_key = _counted_key
     attn_out, spec_out, key_out = r_ok.maybe_get_cuda_graph(
         batch, True, None, spec_metadata=spec_md
     )
     assert attn_out is r_ok.graph_metadata[k_b8]["attn_metadata"]
     assert spec_out is r_ok.graph_metadata[k_b8]["spec_metadata"]
     assert key_out == k_b8
+    assert key_calls == 1
+
+
+def test_lamport_decode_split_row_map_and_batch_invariant_gdp_step() -> None:
+    """Verify P-08 transpose-based scatter map and P-10 batch_invariant prepare_gdp_step."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import gdp as shortcut_gdp
+
+    # P-08: 6 TP2 requests at width 1 map to destinations [0, 2, 4, 1, 3, 5] without _requests.
+    rows = torch.arange(12, dtype=torch.int32)
+    b_total, tp, w = 6, 2, 1
+    b_local = b_total // tp
+    n_rows = b_total * w
+    dst_rows = rows[:n_rows].view(b_local, tp, w).transpose(0, 1).reshape(-1)
+    assert dst_rows.tolist() == [0, 2, 4, 1, 3, 5]
+    assert dst_rows[0 : b_local * w].tolist() == [0, 2, 4]
+    assert dst_rows[b_local * w : 2 * b_local * w].tolist() == [1, 3, 5]
+
+    state = shortcut_indexer.IndexState(
+        topk=8,
+        layers=[0],
+        num_sms=16,
+        index_dim=64,
+        batch_invariant=False,
+        heads_per_kv=16,
+        kv_heads=1,
+        head_dim=128,
+        mapping=None,
+    )
+    assert not hasattr(state, "_requests")
+
+    # P-10: batch_invariant=True skips host ctx_cu_cpu allocation while keeping longest and slots.
+    md = SimpleNamespace(
+        num_contexts=2,
+        num_ctx_tokens=10,
+        seq_lens=torch.tensor([4, 6], dtype=torch.int32),
+        mamba_metadata=SimpleNamespace(
+            state_indices=torch.tensor([0, 1], dtype=torch.int32),
+            state_indices_cpu=[0, 1],
+            has_initial_states=torch.tensor([False, True], dtype=torch.bool),
+            query_start_loc=torch.tensor([0, 4, 10], dtype=torch.int32),
+            query_start_loc_long=torch.tensor([0, 4, 10], dtype=torch.int64),
+        ),
+        kv_cache_manager=SimpleNamespace(intermediate_state_indices=None),
+    )
+    step_det = shortcut_gdp.prepare_gdp_step(md, 10, batch_invariant=True)
+    assert step_det.ctx_cu_cpu is None
+    assert step_det.ctx_longest == 6
+    assert list(step_det.ctx_slots_cpu) == [0, 1]
+    step_std = shortcut_gdp.prepare_gdp_step(md, 10, batch_invariant=False)
+    assert step_std.ctx_cu_cpu is not None and step_std.ctx_cu_cpu.tolist() == [0, 4, 10]

@@ -1707,6 +1707,23 @@ def _gpu_alloc_granularity(quota: int) -> int:
     return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
 
 
+def _lower_gpu_granularity_boundary(quota: int) -> Optional[int]:
+    """Return the largest byte quota below ``quota`` with a smaller GPU allocation unit."""
+    if quota <= 1:
+        return None
+    granularity = _gpu_alloc_granularity(quota)
+    if _gpu_alloc_granularity(1) >= granularity:
+        return None
+    lo, hi = 1, quota - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _gpu_alloc_granularity(mid) < granularity:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def _min_native_gpu_bytes(
     config: KVCacheManagerConfigPy, granularity: int, *, num_locality_domains: int = 1
 ) -> int:
@@ -1757,7 +1774,10 @@ def _min_native_gpu_bytes(
     ] = defaultdict(list)
     for lc_key, groups in lc_groups.items():
         pools = sorted(
-            ((exp_size * count, is_sparse) for (_, exp_size, is_sparse), count in groups.items()),
+            (
+                (exp_size * count, is_sparse)
+                for (_, exp_size, is_sparse), count in sorted(groups.items())
+            ),
             key=lambda p: p[0],
             reverse=True,
         )
@@ -4268,11 +4288,30 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self.vocab_size = vocab_size
 
-        config = self._build_manager_config(
-            kv_cache_config,
-            tokens_per_block=tokens_per_block,
-            cache_tiers=cache_tiers,
-        )
+        if has_model_reserved:
+            build_error: Optional[ValueError] = None
+            built_config: Optional[KVCacheManagerConfigPy] = None
+            try:
+                built_config = self._build_manager_config(
+                    kv_cache_config,
+                    tokens_per_block=tokens_per_block,
+                    cache_tiers=cache_tiers,
+                )
+            except ValueError as error:
+                build_error = error
+            _raise_on_every_rank(
+                build_error,
+                mapping,
+                "Building the KV cache configuration beside model-reserved device buffers",
+            )
+            assert built_config is not None
+            config = built_config
+        else:
+            config = self._build_manager_config(
+                kv_cache_config,
+                tokens_per_block=tokens_per_block,
+                cache_tiers=cache_tiers,
+            )
         if host_tier_numa_node is not None:
             config = replace(
                 config,
@@ -6387,12 +6426,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self, quota: int, gpu_byte_limit: int, *, enable_locality_domains: bool
     ) -> int:
         """Floor a byte-capped GPU quota to allocation granularity before rank sync."""
-        domains = self.num_locality_domains if enable_locality_domains else 1
         if (
             self._model_reserved_bytes > 0
             and gpu_byte_limit < sys.maxsize
-            and not self.enable_swa_scratch_reuse
-            and domains == 1
+            and not enable_locality_domains
         ):
             granularity = _gpu_alloc_granularity(quota)
             if pad_up(quota, granularity) > gpu_byte_limit:
@@ -6419,22 +6456,45 @@ class KVCacheManagerV2(BaseResourceManager):
         if (
             self._model_reserved_bytes > 0
             and gpu_byte_limit < sys.maxsize
-            and config.swa_scratch_reuse is None
+            and not enable_locality_domains
         ):
             granularity = _gpu_alloc_granularity(target_quota)
-            domains = self.num_locality_domains if enable_locality_domains else 1
-            min_native_bytes = _min_native_gpu_bytes(
-                config, granularity, num_locality_domains=domains
-            )
-            if min_native_bytes > gpu_byte_limit:
-                reserved_budget_error = ValueError(
-                    f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
-                    f"{self._model_reserved_bytes} bytes beside the pools) is below the "
-                    f"native pool minimum ({min_native_bytes} bytes)."
+            if config.swa_scratch_reuse is None:
+                min_native_bytes = _min_native_gpu_bytes(
+                    config, granularity, num_locality_domains=1
                 )
-            elif domains == 1 and pad_up(target_quota, granularity) > gpu_byte_limit:
-                target_quota = (gpu_byte_limit // granularity) * granularity
-                clamped = True
+                if min_native_bytes > gpu_byte_limit:
+                    stepped_down = False
+                    if mapping.world_size == 1 and not self._independent_draft_layers():
+                        candidate = _lower_gpu_granularity_boundary(target_quota)
+                        if candidate is not None:
+                            cand_gran = _gpu_alloc_granularity(candidate)
+                            rounded_cand = pad_up(candidate, cand_gran)
+                            cand_min_native = _min_native_gpu_bytes(
+                                config, cand_gran, num_locality_domains=1
+                            )
+                            min_live_fn = getattr(self, "_minimum_live_gpu_quota", None)
+                            min_live = min_live_fn() if callable(min_live_fn) else 0
+                            if (
+                                candidate >= min_live
+                                and rounded_cand <= gpu_byte_limit
+                                and cand_min_native <= rounded_cand
+                            ):
+                                target_quota = candidate
+                                granularity = cand_gran
+                                clamped = True
+                                stepped_down = True
+                    if not stepped_down:
+                        reserved_budget_error = ValueError(
+                            f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
+                            f"{self._model_reserved_bytes} bytes beside the pools) is below the "
+                            f"native pool minimum ({min_native_bytes} bytes)."
+                        )
+            if reserved_budget_error is None and pad_up(target_quota, granularity) > gpu_byte_limit:
+                aligned_limit = (gpu_byte_limit // granularity) * granularity
+                if aligned_limit > 0:
+                    target_quota = aligned_limit
+                    clamped = True
         _raise_on_every_rank(
             reserved_budget_error,
             mapping,
@@ -6818,7 +6878,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # A token limit sizes the native pools; their minimum slots and allocation
         # granularity can exceed that logical size. Only a byte limit caps the
         # combined physical allocation, including model-owned scratch.
-        if (not external_bytes and not self._model_reserved_bytes) or not max_gpu_total_bytes:
+        model_reserved_bytes = getattr(self, "_model_reserved_bytes", 0)
+        if (not external_bytes and not model_reserved_bytes) or not max_gpu_total_bytes:
             return cache
         native_bytes = cache.get_quota(GPU_LEVEL)
         if native_bytes + external_bytes <= max_gpu_total_bytes:
@@ -6827,7 +6888,7 @@ class KVCacheManagerV2(BaseResourceManager):
             cache.shutdown()
             raise ValueError(
                 f"The GPU cache quota ({max_gpu_total_bytes} bytes after reserving "
-                f"{self._model_reserved_bytes} bytes beside the pools) is below the "
+                f"{model_reserved_bytes} bytes beside the pools) is below the "
                 f"native pool allocation ({native_bytes} bytes)."
             )
 
