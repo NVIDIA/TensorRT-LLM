@@ -414,13 +414,14 @@ def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
     from tensorrt_llm._torch.memory.monitor import providers
 
     class _FakeCppAgent:
-        def __init__(self, *, enabled=True, arena=0, exec_bytes=0, dev=0):
+        def __init__(self, *, enabled=True, arena=0, exec_bytes=0, dev=0, raise_on_shutdown=False):
             self.bounce_enabled = enabled
             self.bounce_arena_bytes = arena
             self.bounce_exec_device_bytes = exec_bytes
             self.bounce_device_id = dev
             self.numa_node = None
             self.shutdown_calls = 0
+            self._raise_on_shutdown = raise_on_shutdown
 
         def shutdown(self):
             self.shutdown_calls += 1
@@ -428,10 +429,12 @@ def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
             self.bounce_arena_bytes = 0
             self.bounce_exec_device_bytes = 0
             self.bounce_device_id = -1
+            if self._raise_on_shutdown:
+                raise RuntimeError("injected native shutdown failure")
 
     fake_agents = [
         _FakeCppAgent(enabled=True, arena=256 * MB, exec_bytes=16 * MB, dev=0),
-        _FakeCppAgent(enabled=True, arena=128 * MB, exec_bytes=0, dev=1),
+        _FakeCppAgent(enabled=True, arena=128 * MB, exec_bytes=0, dev=1, raise_on_shutdown=True),
         _FakeCppAgent(enabled=False, arena=0, exec_bytes=0, dev=-1),
     ]
     monkeypatch.setattr(agent_cpp, "BaseAgentConfig", lambda *a, **kw: SimpleNamespace())
@@ -462,14 +465,27 @@ def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
         assert len(entries_dev1) == 1
         assert entries_dev1[0].size_bytes == 128 * MB
 
+        def _registered_bounce_devices() -> set[int]:
+            return {
+                p.device_index for p in default_providers() if isinstance(p, NixlBounceProvider)
+            }
+
+        assert _registered_bounce_devices() == {0, 1}
+
+        # shutdown() must unregister the provider group immediately, while the executor is active.
         a0.shutdown()
+        assert _registered_bounce_devices() == {1}
         assert not [
             e
             for e in providers.collect_all(device_index=0)
             if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
         ]
         assert a0.bounce_arena_bytes == 0 and a0.bounce_exec_device_bytes == 0
-        a1.shutdown()
+
+        # Even if native shutdown() raises, the finally block must unregister the provider group.
+        with pytest.raises(RuntimeError, match="injected native shutdown failure"):
+            a1.shutdown()
+        assert _registered_bounce_devices() == set()
         a_off.shutdown()
     finally:
         providers.end_executor(token)
@@ -563,3 +579,16 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
     assert EncoderStagingProvider().collect() == []
     assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
     assert transport.live_staging_allocations(1) == (0, 0, 0, 0)
+
+    # Stale finalizer must not remove a replacement buffer allocated at the same device address,
+    # and a failed cudaFree must retain the live record.
+    reused_ptr = 0x50000
+    old_id = transport._record_live_staging(0, reused_ptr, 2 * MB)
+    new_id = transport._record_live_staging(0, reused_ptr, 6 * MB)
+    transport._release_live_staging(0, reused_ptr, old_id)
+    assert transport.live_staging_allocations(0) == (1, 6 * MB, 0, 0)
+    failing_rt = types.SimpleNamespace(cudaFree=lambda _ptr: (1,))
+    transport._free_staging(failing_rt, reused_ptr, torch.device("cuda:0"), 0, new_id)
+    assert transport.live_staging_allocations(0) == (1, 6 * MB, 0, 0)
+    transport._release_live_staging(0, reused_ptr, new_id)
+    assert transport.live_staging_allocations(0) == (0, 0, 0, 0)

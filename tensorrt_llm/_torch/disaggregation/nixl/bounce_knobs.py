@@ -81,7 +81,7 @@ _PLAN_ENTRY_BYTES = 20  # 2 * sizeof(uint64_t) + sizeof(uint32_t)
 
 
 def _parse_bounce_bool(raw: str) -> bool | None:
-    val = str(raw).strip().lower()
+    val = str(raw).lower()
     if val in ("0", "false", "no", "off"):
         return False
     if val in ("1", "true", "yes", "on"):
@@ -90,11 +90,11 @@ def _parse_bounce_bool(raw: str) -> bool | None:
 
 
 def _parse_bounce_bytes(raw: str) -> int | None:
-    s = str(raw).strip().lower()
-    if not s or not s[0].isdigit():
+    s = str(raw).lower()
+    if not s or not s[0].isascii() or not s[0].isdigit():
         return None
     idx = 0
-    while idx < len(s) and s[idx].isdigit():
+    while idx < len(s) and s[idx].isascii() and s[idx].isdigit():
         idx += 1
     num = int(s[:idx])
     suffix = s[idx:]
@@ -114,11 +114,14 @@ def _parse_bounce_bytes(raw: str) -> int | None:
     mult = multipliers.get(suffix)
     if mult is None:
         return None
+    max_u64 = (1 << 64) - 1
+    if num > max_u64 // mult:
+        return None
     return num * mult
 
 
 def _parse_bounce_u32(raw: str, *, max_value: int = _MAX_UINT32) -> int | None:
-    s = str(raw).strip()
+    s = str(raw)
     if not s or not s.isascii() or not s.isdigit():
         return None
     val = int(s)

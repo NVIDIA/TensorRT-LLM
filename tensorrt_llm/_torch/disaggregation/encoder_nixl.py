@@ -59,10 +59,11 @@ _DTYPES = {
 _QUARANTINED = []
 
 _STAGING_LOCK = threading.Lock()
-# device_index -> {pointer: size_bytes} for live cudaMalloc staging buffers.
-_LIVE_STAGING_BY_DEVICE: dict[int, dict[int, int]] = {}
-# device_index -> {pointer: size_bytes} for buffers currently retained in _QUARANTINED.
-_QUARANTINED_STAGING_BY_DEVICE: dict[int, dict[int, int]] = {}
+_NEXT_STAGING_ALLOC_ID = 0
+# device_index -> {pointer: (alloc_id, size_bytes)} for live cudaMalloc staging buffers.
+_LIVE_STAGING_BY_DEVICE: dict[int, dict[int, tuple[int, int]]] = {}
+# device_index -> {pointer: (alloc_id, size_bytes)} for buffers currently retained in _QUARANTINED.
+_QUARANTINED_STAGING_BY_DEVICE: dict[int, dict[int, tuple[int, int]]] = {}
 
 
 def _device_index(device: torch.device) -> int:
@@ -71,21 +72,29 @@ def _device_index(device: torch.device) -> int:
     return int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
 
 
-def _record_live_staging(device_index: int, pointer: int, size: int) -> None:
+def _record_live_staging(device_index: int, pointer: int, size: int) -> int:
+    global _NEXT_STAGING_ALLOC_ID
     with _STAGING_LOCK:
-        _LIVE_STAGING_BY_DEVICE.setdefault(device_index, {})[pointer] = size
+        _NEXT_STAGING_ALLOC_ID += 1
+        alloc_id = _NEXT_STAGING_ALLOC_ID
+        _LIVE_STAGING_BY_DEVICE.setdefault(device_index, {})[pointer] = (alloc_id, size)
+        return alloc_id
 
 
-def _release_live_staging(device_index: int, pointer: int) -> None:
+def _release_live_staging(device_index: int, pointer: int, alloc_id: int) -> None:
     with _STAGING_LOCK:
         bucket = _LIVE_STAGING_BY_DEVICE.get(device_index)
         if bucket is not None:
-            bucket.pop(pointer, None)
+            entry = bucket.get(pointer)
+            if entry is not None and entry[0] == alloc_id:
+                del bucket[pointer]
             if not bucket:
                 _LIVE_STAGING_BY_DEVICE.pop(device_index, None)
         q_bucket = _QUARANTINED_STAGING_BY_DEVICE.get(device_index)
         if q_bucket is not None:
-            q_bucket.pop(pointer, None)
+            q_entry = q_bucket.get(pointer)
+            if q_entry is not None and q_entry[0] == alloc_id:
+                del q_bucket[pointer]
             if not q_bucket:
                 _QUARANTINED_STAGING_BY_DEVICE.pop(device_index, None)
 
@@ -101,19 +110,21 @@ def _record_quarantined_tensors(tensors) -> None:
         return
     with _STAGING_LOCK:
         for dev_idx, ptr, nbytes in entries:
-            _QUARANTINED_STAGING_BY_DEVICE.setdefault(dev_idx, {})[ptr] = nbytes
+            live_entry = _LIVE_STAGING_BY_DEVICE.get(dev_idx, {}).get(ptr)
+            alloc_id = live_entry[0] if live_entry is not None else 0
+            _QUARANTINED_STAGING_BY_DEVICE.setdefault(dev_idx, {})[ptr] = (alloc_id, nbytes)
 
 
 def live_staging_allocations(device_index: int) -> tuple[int, int, int, int]:
     """Return ``(count, total_bytes, quarantined_count, quarantined_bytes)`` on ``device_index``."""
     with _STAGING_LOCK:
-        live = dict(_LIVE_STAGING_BY_DEVICE.get(device_index, ()))
-        quarantined = dict(_QUARANTINED_STAGING_BY_DEVICE.get(device_index, ()))
+        live = list(_LIVE_STAGING_BY_DEVICE.get(device_index, {}).values())
+        quarantined = list(_QUARANTINED_STAGING_BY_DEVICE.get(device_index, {}).values())
     return (
         len(live),
-        sum(live.values()),
+        sum(size for _, size in live),
         len(quarantined),
-        sum(quarantined.values()),
+        sum(size for _, size in quarantined),
     )
 
 
@@ -142,15 +153,21 @@ def _native_agent(name):
     return NixlTransferAgent(name)
 
 
-def _free_staging(runtime, pointer: int, device: torch.device, dev_idx: int | None = None) -> None:
+def _free_staging(
+    runtime,
+    pointer: int,
+    device: torch.device,
+    dev_idx: int | None = None,
+    alloc_id: int | None = None,
+) -> None:
     resolved_idx = _device_index(device) if dev_idx is None else dev_idx
     try:
         with torch.cuda.device(torch.device("cuda", resolved_idx)):
             error = runtime.cudaFree(pointer)[0]
         if int(error):
             logger.error(f"encoder staging cudaFree failed: {error}")
-        else:
-            _release_live_staging(resolved_idx, int(pointer))
+        elif alloc_id is not None:
+            _release_live_staging(resolved_idx, int(pointer), alloc_id)
     except Exception as error:
         logger.error(f"encoder staging cleanup failed: {error}")
 
@@ -167,8 +184,8 @@ class _CudaStagingBuffer:
             error, pointer = runtime.cudaMalloc(size)
         if int(error):
             raise RuntimeError(f"encoder staging cudaMalloc failed: {error}")
-        _record_live_staging(dev_idx, int(pointer), size)
-        weakref.finalize(self, _free_staging, runtime, pointer, resolved_device, dev_idx)
+        alloc_id = _record_live_staging(dev_idx, int(pointer), size)
+        weakref.finalize(self, _free_staging, runtime, pointer, resolved_device, dev_idx, alloc_id)
         self.__cuda_array_interface__ = {
             "shape": (size,),
             "typestr": "|u1",
