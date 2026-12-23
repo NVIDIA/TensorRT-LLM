@@ -16,11 +16,13 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import torch
-from cutlass import Float32, Int32, Int64
+from cutlass import Float32, Int32, Int64, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from .mxfp8_scale import MXFP8_SCALE_PTX
 
 #: Weight rows per MMA (UMMA M).
 MMA_M = 128
@@ -148,30 +150,12 @@ def _mul_rn(a, b, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _mxfp8_scale(amax, rcp448, *, loc=None, ip=None):
-    """``(ue8m0 byte, 1 / scale)`` of a 32-block with absolute maximum ``amax``: ``mxfp8_quantize``'s
-    arithmetic (scale = ``amax * rcp.approx(448)`` rounded up to a power of two; 0 for an all-zero block).
-    The same scale is used to encode the intermediate for FC2."""
+def mxfp8_scale(amax: Float32, rcp448: Float32, *, loc=None, ip=None) -> tuple[Int32, Float32]:
+    """Return the scale byte and the reciprocal for one 32-value block."""
     res = _asm(
         llvm.StructType.get_literal([T.i32(), T.f32()]),
         [_f32(amax, loc, ip), _f32(rcp448, loc, ip)],
-        "{\n"
-        ".reg .f32 sf;\n.reg .b16 e;\n.reg .b32 eb, sb;\n.reg .pred pz, pe0, pe254;\n"
-        "mul.rn.f32 sf, $2, $3;\n"
-        "cvt.rp.satfinite.ue8m0x2.f32 e, sf, sf;\n"
-        "cvt.u32.u16 eb, e;\n"
-        "and.b32 eb, eb, 255;\n"
-        "setp.eq.f32 pz, $2, 0f00000000;\n"
-        "setp.eq.u32 pe0, eb, 0;\n"
-        "setp.eq.u32 pe254, eb, 254;\n"
-        "sub.u32 sb, 254, eb;\n"
-        "shl.b32 sb, sb, 23;\n"
-        "selp.b32 sb, 0x00400000, sb, pe254;\n"
-        "selp.b32 sb, 0x3F800000, sb, pe0;\n"
-        "selp.b32 sb, 0, sb, pz;\n"
-        "mov.b32 $0, eb;\n"
-        "mov.b32 $1, sb;\n"
-        "}",
+        MXFP8_SCALE_PTX,
         "=r,=f,f,f",
         loc=loc,
         ip=ip,
@@ -244,10 +228,10 @@ def _red_release_add(addr, v, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _atom_add(addr, v, *, loc=None, ip=None):
+def _atom_acq_rel_add(addr, v, *, loc=None, ip=None):
     return Int32(
         _asm(T.i32(), [_i64(addr, loc, ip), _i32(v, loc, ip)],
-             "atom.relaxed.gpu.global.add.s32 $0, [$1], $2;", "=r,l,r", loc=loc, ip=ip)
+             "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;", "=r,l,r", loc=loc, ip=ip)
     )  # fmt: skip
 
 
@@ -431,16 +415,16 @@ def _route_layout(local_experts: int, max_rows: int, n_tile: int) -> dict:
 
 
 class ErgoRoutedExpertsKernel:
-    """One rank's routed experts, FC1 + ReLU^2 + MXFP8 requant + FC2, as one persistent launch; see the
-    module docstring.
+    """Run FC1, squared ReLU, MXFP8 quantization and FC2 in one cooperative launch.
 
     Args:
         n_tile: route rows per tile (UMMA N), one of :data:`SUPPORTED_N_TILES`.
-        local_experts: this rank's experts (EP4 64, EP8 32), even and at most 64.
+        local_experts: this rank's owner or replica slots, even and at most 64.
         max_rows: the most tokens a launch may carry (sizes the shared-memory routing tables).
         hidden, inter: the model width (FC1 K, FC2 rows) and the expert width (FC1 rows, FC2 K).
         max_stages: bound of the shared-memory ring (the stage count is what fits, at most this).
         smem_capacity: shared memory per SM in bytes (default: the SM100 family's).
+        enable_pdl: enable programmatic dependent launch and its grid synchronization.
     """
 
     def __init__(
@@ -452,13 +436,16 @@ class ErgoRoutedExpertsKernel:
         inter: int = INTER,
         max_stages: int = 16,
         smem_capacity: int | None = None,
-    ):
+        *,
+        enable_pdl: bool,
+    ) -> None:
         assert n_tile in SUPPORTED_N_TILES, n_tile
         assert 2 <= local_experts <= 64 and local_experts % 2 == 0, local_experts
         assert (
             hidden % MMA_M == 0 and inter % MMA_M == 0 and hidden % KBLK == 0 and inter % KBLK == 0
         )
         assert max_rows * TOP_K < (1 << 16), "a packed tile keeps the first route row in 16 bits"
+        self.enable_pdl = enable_pdl
         self.n_tile = n_tile
         self.local = local_experts
         self.max_rows = max_rows
@@ -630,7 +617,7 @@ class ErgoRoutedExpertsKernel:
             # FC2 can wait for another CTA's FC1; every CTA must be admitted together.
             cooperative=True,
             min_blocks_per_mp=1,
-            use_pdl=True,
+            use_pdl=self.enable_pdl,
         )
 
     # ------------------------------------------------------------------ device
@@ -696,7 +683,8 @@ class ErgoRoutedExpertsKernel:
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(st.tmem_ready)
         # Everything below reads what earlier kernels wrote (ids, x).
-        _griddepcontrol_wait()
+        if const_expr(self.enable_pdl):
+            _griddepcontrol_wait()
         rbase = st.sRoute.data_ptr().toint()
         self._route(rbase, ids_addr, e2p_addr, num_tokens, local_offset, bid, tidx, warp)
         nt = _lds_b32(rbase + self.route["misc"])
@@ -713,7 +701,8 @@ class ErgoRoutedExpertsKernel:
             self._epilogue(st, tiled_mma, rbase, h_addr, h_sf_addr, y_addr, done1_addr, done2_addr, nt, bid,
                            nctas, tidx)  # fmt: skip
         # Only now: a dependent launched earlier could hold an SM a CTA of this grid still needs.
-        _griddepcontrol_launch_dependents()
+        if const_expr(self.enable_pdl):
+            _griddepcontrol_launch_dependents()
 
     # ------------------------------------------------------------------ routing
     @cute.jit
@@ -1130,7 +1119,7 @@ class ErgoRoutedExpertsKernel:
             if fc2:
                 self._epi_fc2(rAcc, tTR_cAcc, epi_base, warp, col, y_addr, row0, rows, mi, tidx)
                 if tidx == 0:
-                    old = _atom_add(done2_addr + Int64(c) * 4, Int32(1))
+                    old = _atom_acq_rel_add(done2_addr + Int64(c) * 4, Int32(1))
                     if old == self.mt2 - 1:
                         # every FC2 unit of the tile is past its wait: re-arm both counters
                         _stg_b32(done1_addr + Int64(c) * 4, Int32(0))
@@ -1165,7 +1154,7 @@ class ErgoRoutedExpertsKernel:
                 amax = act
                 for m in cutlass.range_constexpr(5):
                     amax = cute.arch.fmax(amax, _shfl_xor_f32(amax, 1 << m))
-                sf, sc = _mxfp8_scale(amax, rcp448)
+                sf, sc = mxfp8_scale(amax, rcp448)
                 _sts_u8(epi_base + n * MMA_M + 32 * warp + col, _e4m3_byte(_mul_rn(act, sc)))
                 if lane == 0:
                     _stg_u8(sf_slots + Int64(n) * 16 + warp, sf)
@@ -1228,6 +1217,10 @@ def _s2t_copy_and_partition(sSF: cute.Tensor, tSF: cute.Tensor):
 
 
 # ---------------------------------------------------------------------- launch
+_SMALL_ROWS, _SMALL_TILE = 64, 8
+_LARGE_ROWS, _LARGE_TILE = 512, 16
+
+
 def _fp4_ptr(addr: int):
     return make_ptr(cutlass.Float4E2M1FN, addr, cute.AddressSpace.gmem, assumed_align=32)
 
@@ -1241,11 +1234,13 @@ ErgoRoutedExpertsKernel.kernel.set_name_prefix(
 )
 
 
-def _compile_routed_experts(n_tile: int, local_experts: int, max_rows: int) -> Callable:
+def _compile_routed_experts(
+    n_tile: int, local_experts: int, max_rows: int, enable_pdl: bool
+) -> Callable:
     """Compile the launcher for one load-time shape bucket."""
     from cutlass.cute.runtime import make_fake_stream
 
-    kernel = ErgoRoutedExpertsKernel(n_tile, local_experts, max_rows)
+    kernel = ErgoRoutedExpertsKernel(n_tile, local_experts, max_rows, enable_pdl=enable_pdl)
     a = Int64(1 << 20)
     return cute.compile(
         kernel,
@@ -1272,24 +1267,32 @@ def _compile_routed_experts(n_tile: int, local_experts: int, max_rows: int) -> C
 
 @dataclass(frozen=True)
 class DecodeExpertPlan:
-    """Load-fixed launchers for an Ergo EP rank. The plan owns no mutable scratch."""
+    """Launchers and tile counters for one rank.
+
+    Order all uses of a plan on the GPU, including graph replays. The final FC2
+    arrival on each active tile resets both of its counters for the next launch.
+    """
 
     small: Callable
     large: Callable
     num_sms: int
     local_experts: int
+    counters: torch.Tensor
     prefill: bool = False
 
     @classmethod
     def build(
-        cls, device: torch.device, local_experts: int, *, prefill: bool = False
+        cls, device: torch.device, local_experts: int, *, enable_pdl: bool, prefill: bool = False
     ) -> DecodeExpertPlan:
+        """Compile both row buckets and reserve their shared tile counters before capture."""
         with torch.cuda.device(device):
+            tiles = max_tiles_for(_LARGE_ROWS, local_experts, _LARGE_TILE)
             return cls(
-                _compile_routed_experts(8, local_experts, 64),
-                _compile_routed_experts(16, local_experts, 512),
+                _compile_routed_experts(_SMALL_TILE, local_experts, _SMALL_ROWS, enable_pdl),
+                _compile_routed_experts(_LARGE_TILE, local_experts, _LARGE_ROWS, enable_pdl),
                 torch.cuda.get_device_properties(device).multi_processor_count,
                 local_experts,
+                torch.zeros((2, tiles), dtype=torch.int32, device=device),
                 prefill,
             )
 
@@ -1303,18 +1306,20 @@ class DecodeExpertPlan:
         fc2_w: torch.Tensor,
         fc2_s: torch.Tensor,
         offset: int,
-        counters: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return BF16 FC2 rows and the local row index (or -1) of each token's eight routes.
-
-        Supplied counters must start at zero on the input device. The caller must order all
-        uses on the GPU. The last FC2 arrival resets both counters of each active tile.
-        """
+        """Return BF16 FC2 rows and the local row index (or -1) of each token's eight routes."""
         tokens, hidden = xq.shape
         routes = ids.numel()
         device = xq.device
-        launcher, tile = (self.small, 8) if tokens <= 64 else (self.large, 16)
+        if not 0 < tokens <= _LARGE_ROWS:
+            raise ValueError(f"Expected 1 to {_LARGE_ROWS} expert input rows, got {tokens}")
+        launcher, tile = (
+            (self.small, _SMALL_TILE) if tokens <= _SMALL_ROWS else (self.large, _LARGE_TILE)
+        )
         tiles = max_tiles_for(tokens, self.local_experts, tile)
+        counters = self.counters
+        if counters.device != device or tiles > counters.shape[1]:
+            raise ValueError("The expert plan must cover every route tile on the input device")
         intermediate = fc1_w.shape[1]
         rows = torch.empty((routes, hidden), dtype=torch.bfloat16, device=device)
         permutation = torch.empty(routes, dtype=torch.int32, device=device)
@@ -1322,13 +1327,6 @@ class DecodeExpertPlan:
         inter_sf = torch.empty(
             tiles * (intermediate // KBLK) * tile * 16, dtype=torch.uint8, device=device
         )
-        # The two rows count FC1 production and FC2 consumption for each route tile.
-        if counters is None:
-            counters = torch.zeros((2, tiles), dtype=torch.int32, device=device)
-        else:
-            assert counters.dtype == torch.int32 and counters.device == device
-            assert counters.ndim == 2 and counters.shape[0] == 2 and counters.shape[1] >= tiles
-            assert counters.is_contiguous()
         launcher(
             _fp4_ptr(fc1_w.data_ptr()),
             _sf_ptr(fc1_s.data_ptr()),

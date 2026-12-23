@@ -5,6 +5,10 @@
 import triton
 import triton.language as tl
 
+from ...kernels.mxfp8_scale import MXFP8_SCALE_PTX
+
+_SCALE_PTX = tl.constexpr(MXFP8_SCALE_PTX)
+
 
 @triton.jit
 def _store_expert_input(values, data, scales, row, HIDDEN: tl.constexpr):
@@ -20,16 +24,15 @@ def _store_expert_input(values, data, scales, row, HIDDEN: tl.constexpr):
         is_pure=True,
         pack=1,
     )
-    bits = (amax * inv_max).to(tl.uint32, bitcast=True)
-    exp = ((bits >> 23) & 0xFF).to(tl.int32)
-    mantissa = bits & 0x7FFFFF
-    code = tl.where(
-        exp == 0,
-        (mantissa > 0x400000).to(tl.int32),
-        tl.minimum(exp + (mantissa != 0).to(tl.int32), 254),
+    code, inv = tl.inline_asm_elementwise(
+        _SCALE_PTX,
+        "=r,=f,f,f",
+        [amax, inv_max],
+        dtype=(tl.int32, tl.float32),
+        is_pure=True,
+        pack=1,
     )
-    inv = ((254 - code).to(tl.uint32) << 23).to(tl.float32, bitcast=True)
-    q = tl.maximum(tl.minimum(v * tl.where(code == 0, 0.0, inv)[:, None], 448.0), -448.0)
+    q = tl.maximum(tl.minimum(v * inv[:, None], 448.0), -448.0)
     bi = tl.arange(0, blocks)
     tl.store(scales + row * blocks + bi, code.to(tl.uint8))
     tl.store(

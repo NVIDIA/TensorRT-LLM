@@ -20,6 +20,8 @@ from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from .paged_attention_ptx import ld_s_f32, ld_s_v4f32, st_g_f32, st_s_v4f32
+
 WARPS = 8
 THREADS = WARPS * 32
 PAD = 16  # bytes of padding a shared row: ldmatrix's 8 row addresses then fall in 8 distinct 16 B bank groups
@@ -151,15 +153,6 @@ def st_s_v2f32(addr: Int32, a: Float32, b: Float32, *, loc=None, ip=None) -> Non
 
 
 @dsl_user_op
-def ld_s_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        _asm(
-            T.f32(), _ir((Int32(addr),), loc, ip), "ld.shared.f32 $0, [$1];", "=f,r", loc=loc, ip=ip
-        )
-    )
-
-
-@dsl_user_op
 def cluster_ctarank(*, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(T.i32(), [], "mov.u32 $0, %cluster_ctarank;", "=r", side_effects=False, loc=loc, ip=ip)
@@ -269,48 +262,8 @@ def st_async_v4(
 
 
 @dsl_user_op
-def st_s_v4f32(
-    addr: Int32, a: Float32, b: Float32, c: Float32, d: Float32, *, loc=None, ip=None
-) -> None:
-    _asm(
-        None,
-        _ir((Int32(addr), Float32(a), Float32(b), Float32(c), Float32(d)), loc, ip),
-        "st.shared.v4.f32 [$0], {$1, $2, $3, $4};",
-        "r,f,f,f,f",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def ld_s_v4f32(addr: Int32, *, loc=None, ip=None):
-    st = llvm.StructType.get_literal([T.f32()] * 4)
-    v = _asm(
-        st,
-        _ir((Int32(addr),), loc, ip),
-        "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,r",
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(Float32(llvm.extractvalue(T.f32(), v, [i], loc=loc, ip=ip)) for i in range(4))
-
-
-@dsl_user_op
 def bar_sync0(*, loc=None, ip=None) -> None:
     _asm(None, [], f"bar.sync 0, {THREADS};", "", loc=loc, ip=ip)
-
-
-@dsl_user_op
-def st_g_f32(addr: Int64, a: Float32, *, loc=None, ip=None) -> None:
-    _asm(
-        None,
-        _ir((Int64(addr), Float32(a)), loc, ip),
-        "st.global.f32 [$0], $1;",
-        "l,f",
-        loc=loc,
-        ip=ip,
-    )
 
 
 class _RouterProjection:
@@ -493,6 +446,11 @@ class _RouterProjection:
                         for rr in cutlass.range_constexpr(self.ks):
                             s = s + ld_s_f32(sslot + (Int32(rr * vals) + v) * Int32(4))
                         st_g_f32(out + (Int64(tok) * Int64(self.e) + Int64(row0 + n)) * Int64(4), s)
+
+
+_RouterProjection.kernel.set_name_prefix(
+    _RouterProjection.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 def compile_projection(pdl: bool, stream: cuda.CUstream) -> Callable:

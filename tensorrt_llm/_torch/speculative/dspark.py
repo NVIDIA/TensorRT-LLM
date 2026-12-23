@@ -25,7 +25,7 @@ import math
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 from torch import nn
@@ -56,10 +56,7 @@ from .vocab_parallel import markov_sampled_chain, tp_pair_exchange
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DSparkDecodingConfig
     from ..pyexecutor.llm_request import LlmRequest
-    from ..pyexecutor.sampler.penalties import PenaltyState
-    from .filtered_markov import FilteredMarkovSampler
     from .group_sharded_sampling import GroupShardedVerify
-    from .logit_edits import LogitEditState
     from .sharded_sampling import VocabShardedSampler
 
 # Verify rows per rank up to which a group shares the LM head; the replicated head wins above it.
@@ -2393,24 +2390,6 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         return outputs
 
 
-def _tp_leader_rows(values: torch.Tensor, mapping: Mapping) -> torch.Tensor:
-    """Take one TP rank's sampled rows without a host synchronization."""
-    from ..distributed.ops import allgather
-
-    gathered = allgather(values, mapping, dim=0)
-    assert isinstance(gathered, torch.Tensor)
-    return gathered[: values.shape[0]]
-
-
-def _tp_leader_accepted(
-    tokens: torch.Tensor, lengths: torch.Tensor, mapping: Mapping
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Share the token block and its lengths in a single collective."""
-    packed = torch.cat((tokens.flatten(), lengths))
-    leader = _tp_leader_rows(packed, mapping)
-    return leader[: tokens.numel()].view_as(tokens), leader[tokens.numel() :]
-
-
 class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     """Worker for a *standalone* DSpark drafter (DFlash lineage).
 
@@ -2449,103 +2428,6 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     draft K/V here, a worker-owned rolling window in
     :class:`DSv4DSparkWorker`.
     """
-
-    _tp_sample_mapping: Mapping | None = None
-    _ancestral_sampler: "FilteredMarkovSampler | None" = None
-
-    def enable_fused_ancestral_sampling(self, draft_model: nn.Module) -> bool:
-        """Prepare a filtered Markov sampler after loading the draft head on all TP ranks."""
-        spec_config = cast("DSparkDecodingConfig", self.spec_config)
-        if (
-            self.mapping is None
-            or self.mapping.tp_size != 16
-            or self.mapping.enable_attention_dp
-            or self._tp_sample_mapping is not None
-            or not spec_config.use_ancestral_draft_sampling
-            or spec_config.max_draft_len != 8
-            or not draft_model.has_markov_head
-        ):
-            return False
-        from .filtered_markov import FilteredMarkovSampler
-
-        self._ancestral_sampler = FilteredMarkovSampler.prepare(
-            self.mapping, draft_model.markov_w1, draft_model.markov_w2
-        )
-        return self._ancestral_sampler is not None
-
-    def enable_tp_sample_sync(self) -> None:
-        """Share sampled blocks only across ranks serving the same requests."""
-        if self.mapping.tp_size <= 1 or not self.mapping.tp_group_shares_requests:
-            raise ValueError("Sample synchronization requires a TP group with shared requests")
-        self._tp_sample_mapping = self.mapping
-
-    def _commit_accepted_tokens(
-        self,
-        accepted: tuple[torch.Tensor, torch.Tensor],
-        batch_size: int,
-        spec_metadata: SpecMetadata,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # skip_drafting commits a single token for its side effects and returns the local sample.
-        if (
-            self._tp_sample_mapping is not None
-            and not spec_metadata.is_all_greedy_sample
-            and accepted[0].shape[1] > 1
-        ):
-            # Seeded floating-point sampling can differ across ranks. Agree before
-            # updating penalties, advancing draft KV or finishing requests.
-            accepted = _tp_leader_accepted(*accepted, self._tp_sample_mapping)
-        return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
-
-    _single_request_edit: (
-        Callable[
-            [
-                torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
-                "PenaltyState | None",
-                "LogitEditState | None",
-            ],
-            torch.Tensor | None,
-        ]
-        | None
-    ) = None
-
-    def enable_fused_logit_edits(self) -> None:
-        """Bind the linear verification editor for this worker at load."""
-        from .fused_logit_edits import edit_single_request
-
-        self._single_request_edit = edit_single_request
-
-    def _edit_target_logits(
-        self,
-        logits: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        num_contexts: int,
-        batch_size: int,
-        spec_metadata: SpecMetadata,
-    ) -> torch.Tensor:
-        edit = self._single_request_edit
-        if (
-            edit is not None
-            and num_contexts == 0
-            and batch_size == 1
-            and logits.is_cuda
-            and draft_tokens.shape == (1, 8)
-            and isinstance(spec_metadata, SpecMetadata)
-            and spec_metadata.enable_penalty
-            and not spec_metadata.is_ragged_verify
-            and not spec_metadata.is_spec_dec_tree
-            and not spec_metadata.is_spec_dec_dynamic_tree
-            and spec_metadata.batch_slot_ids is not None
-        ):
-            slots = spec_metadata.batch_slot_ids
-            state = spec_metadata.logit_edit_state
-            edited = edit(logits, draft_tokens, slots, spec_metadata.penalty_state, state)
-            if edited is not None:
-                return self._shift_edited_logits(edited, state, slots[:1])
-        return super()._edit_target_logits(
-            logits, draft_tokens, num_contexts, batch_size, spec_metadata
-        )
 
     # Whether this worker draws sampled drafts through an installed ancestral block or glue
     # override (enable_ancestral_override); off unless the model opts in.
@@ -2847,29 +2729,6 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         # full-vocab proposals.
         gen_logits = self.maybe_gather_sharded_draft_logits(gen_logits, spec_metadata)
         vocab = gen_logits.shape[-1]
-        sampler = self._ancestral_sampler
-        if (
-            sampler is not None
-            and not overrides_on
-            and self._tp_sample_mapping is None
-            and num_contexts == 0
-            and batch_size == 1
-            and spec_metadata.advanced_sampling_mode.is_fused
-            and not spec_metadata.is_ragged_verify
-            and not spec_metadata.is_spec_dec_tree
-            and not spec_metadata.is_spec_dec_dynamic_tree
-        ):
-            tokens = sampler.sample(
-                gen_logits,
-                inputs["first_prev_tokens"],
-                draft_model.markov_w1,
-                draft_model.markov_w2,
-                spec_metadata,
-                self._draft_sampling_params(spec_metadata, 0, 1),
-            )
-            if tokens is not None:
-                spec_metadata.draft_probs_last_dim = vocab
-                return tokens, vocab
         # CUDA-graph padding requests decode from uninitialized state; zero their
         # rows, as advanced_sample_draft_block does, so every draw is legal.
         gen_logits = self._zero_padding_rows(
@@ -2961,11 +2820,7 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 emb = torch.nn.functional.embedding(tokens, markov_w1)
         if draft_probs is not None:
             spec_metadata.draft_probs_last_dim = vocab
-        proposals = torch.stack(drawn, dim=1).to(torch.int32)
-        if self._tp_sample_mapping is not None:
-            # The same rank supplies the proposals and verifies them against its stored probabilities.
-            proposals = _tp_leader_rows(proposals, self._tp_sample_mapping)
-        return proposals, vocab
+        return torch.stack(drawn, dim=1).to(torch.int32), vocab
 
     def _refine_block_logits(
         self,
@@ -2983,52 +2838,6 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         if not getattr(draft_model, "has_markov_head", False):
             return gen_logits
         return self._apply_dspark_markov_bias(draft_model, gen_logits, inputs["first_prev_tokens"])
-
-    _single_block_verify: (
-        Callable[
-            [
-                torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
-                Callable[[torch.Tensor], torch.Tensor],
-            ],
-            tuple[torch.Tensor, torch.Tensor] | None,
-        ]
-        | None
-    ) = None
-
-    def enable_fused_block_verify(self) -> None:
-        """Bind the verifier for single-request linear decode blocks at load."""
-        from .linear_block_verify import verify_single_block
-
-        self._single_block_verify = verify_single_block
-
-    def _block_verify(
-        self,
-        spec_metadata: SpecMetadata,
-        draft_tokens: torch.Tensor,
-        draft_probs: torch.Tensor,
-        target_probs: torch.Tensor,
-        seed: torch.Tensor,
-        offset: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        verify = self._single_block_verify
-        if (
-            verify is not None
-            and spec_metadata.advanced_sampling_mode.is_fused
-            and not spec_metadata.is_ragged_verify
-            and not spec_metadata.is_spec_dec_tree
-            and not spec_metadata.is_spec_dec_dynamic_tree
-        ):
-            sample_emitted = self._block_emission_sampler(spec_metadata, seed, offset)
-            result = verify(draft_tokens, draft_probs, target_probs, seed, offset, sample_emitted)
-            if result is not None:
-                return result
-        return super()._block_verify(
-            spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset
-        )
 
     def _apply_dspark_markov_bias(
         self,

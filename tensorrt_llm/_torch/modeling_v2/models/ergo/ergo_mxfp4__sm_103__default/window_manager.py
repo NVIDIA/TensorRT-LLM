@@ -13,10 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from tensorrt_llm._torch.pyexecutor.ced_replay import requires_full_decoder_prefill
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-    DraftContextWriteSpan,
-    KVCacheManagerV2,
-)
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import DraftContextWriteSpan
 
 from .window_recovery import WindowGeometry, WindowMatches
 from .window_ring import WindowRing
@@ -25,12 +22,14 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
         ContextCacheFactory,
         KVCacheLayerSpec,
+        KVCacheManagerV2,
     )
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
     from ..cache_layout import MixedAttentionMetadata
+    from ..cache_manager import ErgoKVCacheManager
     from .window_pages import RecoveryWindowPages
     from .window_recovery import WindowAdmission
 
@@ -100,8 +99,10 @@ class ErgoContextWindowPlan:
         return frozenset(optional)
 
     def bind(self, manager: KVCacheManagerV2) -> ErgoContextWindows:
-        if type(manager) is not KVCacheManagerV2:
-            raise ValueError("Window recovery requires the canonical allocator")
+        from ..cache_manager import ErgoKVCacheManager
+
+        if not isinstance(manager, ErgoKVCacheManager):
+            raise ValueError("Window recovery requires the Ergo KV cache manager")
         for layer_id, sliding in enumerate(self.local_layers):
             if not sliding:
                 manager.get_e4m3_attention_pages(layer_id)
@@ -123,7 +124,7 @@ class _ActiveWindow:
 class ErgoContextWindows:
     """Keep each recovery ring with its matched cache, not in a process-wide request map."""
 
-    def __init__(self, owner: KVCacheManagerV2) -> None:
+    def __init__(self, owner: ErgoKVCacheManager) -> None:
         self._owner = weakref.ref(owner)
         self._window_matches: WindowMatches | None = None
         self._layout: ErgoContextWindowPlan | None = None
@@ -131,7 +132,7 @@ class ErgoContextWindows:
         self._windows: dict[int, _ActiveWindow] = {}
 
     @property
-    def owner(self) -> KVCacheManagerV2:
+    def owner(self) -> ErgoKVCacheManager:
         owner = self._owner()
         if owner is None:
             raise RuntimeError("The window allocator no longer exists")
@@ -176,12 +177,7 @@ class ErgoContextWindows:
     ) -> tuple[_KVCache | None, int | None]:
         owner = self.owner
         matches = self._window_matches
-        # KV sizing submits ordinary requests. They can match a common prefix but cannot replay.
-        if (
-            matches is None
-            or matches.manager is not owner.impl
-            or (not req.is_context_only_request and not owner.is_estimating_kv_cache)
-        ):
+        if matches is None or matches.manager is not owner.impl:
             raise RuntimeError("Window selection requires the bound native context worker")
         rid = req.py_request_id
         if rid in self._pending_windows or rid in self._windows:
@@ -199,6 +195,7 @@ class ErgoContextWindows:
                 raise RuntimeError("Cannot discard another request's prefix match")
             owner._remove_kv_cache(rid)
 
+        # Health probes and sizing requests can reuse a common prefix without replay.
         eligible = self.has_window_capacity and self._can_replay_context(req)
         admission = matches.open(lookup, discard, limit=reuse_limit, eligible=eligible)
         if admission is None:
@@ -325,8 +322,16 @@ class ErgoContextWindows:
         self._windows[rid] = _ActiveWindow(req, admission, ring, plan.start)
         return True
 
+    def has_live_windows(self, request_ids: list[int]) -> bool:
+        """Return whether the batch needs a private attention row for recovery."""
+        return bool(self._windows) and not self._windows.keys().isdisjoint(request_ids)
+
     def stage_base_rows(
-        self, request_ids: list[int], num_contexts: int, copy_idx: torch.Tensor
+        self,
+        request_ids: list[int],
+        num_contexts: int,
+        copy_idx: torch.Tensor,
+        device_rows: torch.Tensor,
     ) -> None:
         owner = self.owner
         if not self._windows:
@@ -348,12 +353,11 @@ class ErgoContextWindows:
                 or not 0 <= row < owner.host_kv_cache_block_offsets.size(1)
             ):
                 raise ValueError("Recovery must use the request's current mapped base row")
-            # Both K and V converters read base plane zero, each applying its own layer offset.
-            idx = (claim.target_group, row, 0)
+            # Native rows use the request slot. The device copy follows batch order.
             window.ring.stage_front(
                 claim.cache,
-                owner.host_kv_cache_block_offsets[idx],
-                owner._device_kv_cache_block_offsets_input[idx],
+                owner.host_kv_cache_block_offsets[claim.target_group, row, 0],
+                device_rows[claim.target_group, i, 0],
             )
 
     @contextmanager

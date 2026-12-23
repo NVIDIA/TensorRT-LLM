@@ -16,15 +16,27 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
-from .dflash import dflash_allocated_ctx_limit, dflash_rebased_ctx_view
+from tensorrt_llm._torch.speculative.dflash import (
+    dflash_allocated_ctx_limit,
+    dflash_rebased_ctx_view,
+)
+
 from .ergo_draft_book import write_greedy_proposals
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends import AttentionMetadata
+    from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
+
+    from .worker import ErgoDSparkWorker
 
 _BLOCK = 8
 
 
-def _has_block_space(worker, request_id: int) -> bool:
+def _has_block_space(worker: ErgoDSparkWorker, request_id: int) -> bool:
     """Check the prompt and scratch block against the manager's host allocation."""
     slot = worker._req_to_slot.get(request_id)
     if slot is None or slot == worker._dummy_slot:
@@ -52,10 +64,10 @@ def _has_block_space(worker, request_id: int) -> bool:
 
 
 def draft_first_block(
-    worker,
-    draft_model,
-    attn_metadata,
-    spec_metadata,
+    worker: ErgoDSparkWorker,
+    draft_model: torch.nn.Module,
+    attn_metadata: AttentionMetadata | None,
+    spec_metadata: DFlashSpecMetadata | None,
     accepted_tokens: torch.Tensor,
 ) -> torch.Tensor | None:
     """Return int32 [1, 8] drafts with their stored proposals, or None to keep placeholders.
@@ -72,11 +84,12 @@ def draft_first_block(
         or spec_metadata.is_cuda_graph
         or spec_metadata.is_ragged_verify
         or torch.cuda.is_current_stream_capturing()
-        or not worker._ergo_draft
+        or not worker.supports_context_draft
         or worker.guided_decoder is not None
         or not worker._ctx_buf_inited
         or not worker._ctx_paged
         or worker._ctx_block_tables is None
+        or worker._batch_to_slot_buffer is None
         or worker._resolved_mask_token_id is None
         or worker._d2t is not None
         or not callable(getattr(draft_model, "project_target_hidden", None))

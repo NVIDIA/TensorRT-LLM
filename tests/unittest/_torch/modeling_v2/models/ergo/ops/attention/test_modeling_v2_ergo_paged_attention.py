@@ -8,6 +8,7 @@ from itertools import accumulate
 import pytest
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify import PagedVerifyPlan
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_kv import (
@@ -128,12 +129,28 @@ def _stage(cell: Cell, rng: torch.Generator) -> None:
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def _qkv(cell: Cell, rng: torch.Generator) -> None:
+@pytest.fixture(scope="module")
+def qkv_plan() -> QkvProjectionPlan:
+    return QkvProjectionPlan(
+        torch.device("cuda", torch.cuda.current_device()),
+        eps=1e-12,
+        theta=1_000_000.0,
+        enable_pdl=get_env_enable_pdl(),
+    )
+
+
+@pytest.mark.parametrize("cell", ergo_qkv.CELLS, ids=lambda c: c.why)
+def test_qkv(
+    cell: Cell,
+    qkv_plan: QkvProjectionPlan,
+    certifying: Callable[[OpWrapper], None],  # noqa: F811
+) -> None:
+    certifying(ergo_qkv)
+    rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
     # Small integers keep the split-K partial sums exact.
-    plan = QkvProjectionPlan(rng.device, eps=1e-12, theta=1_000_000.0, enable_pdl=True)
     x = torch.randint(-5, 6, (9, 8192), generator=rng, device="cuda", dtype=BF16)
     weight = torch.randint(-5, 6, (768, 8192), generator=rng, device="cuda", dtype=BF16).t()
-    args = x, weight, 1 + 0.2 * torch.randn((2, 128), device="cuda", generator=rng), plan
+    args = x, weight, 1 + 0.2 * torch.randn((2, 128), device="cuda", generator=rng), qkv_plan
     if cell.spec.get("local"):
         pos = torch.arange(9, device="cuda", dtype=torch.int32)
         expected = ergo_qkv.reference(*args, positions=pos)
@@ -144,9 +161,24 @@ def _qkv(cell: Cell, rng: torch.Generator) -> None:
             table.fill_(-1)
         kw = dict(table=table, lengths=_i32([cell.spec["length"]]))
         pool = torch.ones((5, 1, 32, 128), device="cuda").to(E4M3)
-        ref_pool = pool.clone()
-        expected = ergo_qkv.reference(*args, pool=ref_pool, **kw)
+        expected = ergo_qkv.reference(*args)
+        before = pool.clone()
         actual = ergo_qkv(*args, pool=pool, **kw)
+        # Check the cast and page addresses using the rounded K that the projection returned.
+        # The separate ULP check below compares the normalization with FP64.
+        empty = kw["lengths"][:0]
+        ref_pool = ergo_append_kv.reference(
+            actual,
+            before,
+            table,
+            kw["lengths"],
+            empty,
+            empty,
+            empty,
+            context_rows=0,
+            gen_q=9,
+            max_q=9,
+        )
         assert torch.equal(pool.view(torch.uint8), ref_pool.view(torch.uint8))
     assert torch.equal(actual[:, -128:], expected[:, -128:])
     assert_within_ulp(
@@ -157,8 +189,21 @@ def _qkv(cell: Cell, rng: torch.Generator) -> None:
     )
 
 
-def _sliding(cell: Cell, rng: torch.Generator) -> None:
-    plan = SlidingAttention(torch.device("cuda", torch.cuda.current_device()), enable_pdl=True)
+@pytest.fixture(scope="module")
+def sliding_plan() -> SlidingAttention:
+    return SlidingAttention(
+        torch.device("cuda", torch.cuda.current_device()), enable_pdl=get_env_enable_pdl()
+    )
+
+
+@pytest.mark.parametrize("cell", ergo_sliding_attention.CELLS, ids=lambda c: c.why)
+def test_sliding(
+    cell: Cell,
+    sliding_plan: SlidingAttention,
+    certifying: Callable[[OpWrapper], None],  # noqa: F811
+) -> None:
+    certifying(ergo_sliding_attention)
+    rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
     n = cell.spec["length"]
     start, end = max(0, n - 512 - 8) // 32, (n + 31) // 32
     live = end - start
@@ -171,7 +216,7 @@ def _sliding(cell: Cell, rng: torch.Generator) -> None:
         pool[table[0, 1, end - 1], 0, n % 32 :].fill_(torch.nan)
     qkv = torch.randn(9, 776, device="cuda", generator=rng).bfloat16()[:, :768]
     out = torch.full((9, 520), torch.nan, device="cuda", dtype=BF16)
-    args = plan, qkv, pool, table, _i32([n]), out[:, :512]
+    args = sliding_plan, qkv, pool, table, _i32([n]), out[:, :512]
     expected, pages = ergo_sliding_attention.reference(*args)
     actual, written = ergo_sliding_attention(*args)
     assert torch.equal(written.view(torch.uint8), pages.view(torch.uint8))
@@ -182,14 +227,24 @@ def _sliding(cell: Cell, rng: torch.Generator) -> None:
 def _verify(cell: Cell, rng: torch.Generator) -> None:
     s = cell.spec
     b, r, h, group = s["batch"], s["rows"], s["kv_heads"], s.get("group", 8)
-    plan = PagedVerifyPlan.build(torch.device("cuda", torch.cuda.current_device()), r, h, group)
+    plan = PagedVerifyPlan.build(
+        torch.device("cuda", torch.cuda.current_device()),
+        r,
+        h,
+        group,
+        single_tep16=s.get("single_tep16", False) and get_env_enable_pdl(),
+    )
     q = torch.randn(b * r, h * (group + 2), 128, device="cuda", dtype=BF16, generator=rng)[
         :, : h * group
     ]
-    pool = torch.randn(34, h, 32, 128, device="cuda", generator=rng).to(E4M3)
+    pages = (max(s["lengths"]) + 31) // 32 if "lengths" in s else 17
+    pool = torch.randn(2 * pages, h, 32, 128, device="cuda", generator=rng).to(E4M3)
     table = torch.stack(
-        [torch.randperm(34, device="cuda", dtype=torch.int32, generator=rng) for _ in range(b)]
-    ).view(b, 2, 17)
+        [
+            torch.randperm(2 * pages, device="cuda", dtype=torch.int32, generator=rng)
+            for _ in range(b)
+        ]
+    ).view(b, 2, pages)
     lengths = torch.randint(r, 545, (b,), device="cuda", dtype=torch.int32, generator=rng)
     if b == 1 and r == 1:
         lengths.fill_(2)
@@ -200,7 +255,11 @@ def _verify(cell: Cell, rng: torch.Generator) -> None:
         lengths[0], lengths[1], lengths[-1] = 32, 0, 33
     original = pool.view(torch.uint8).clone()
     out = torch.full(q.shape, torch.nan, device="cuda", dtype=BF16)
-    _check_attention(ergo_paged_verify, q, pool, table, lengths, out, plan)
+    for length in s.get("lengths", (None,)):
+        if length is not None:
+            lengths.fill_(length)
+        out.fill_(torch.nan)
+        _check_attention(ergo_paged_verify, q, pool, table, lengths, out, plan)
     assert torch.equal(original, pool.view(torch.uint8))
 
 
@@ -282,8 +341,6 @@ def _split(cell: Cell, rng: torch.Generator) -> None:
         for op, check in (
             (ergo_append_kv, _append),
             (ergo_stage_kv, _stage),
-            (ergo_qkv, _qkv),
-            (ergo_sliding_attention, _sliding),
             (ergo_paged_verify, _verify),
             (ergo_paged_prefill, _prefill),
             (ergo_ragged_prefill, _ragged),

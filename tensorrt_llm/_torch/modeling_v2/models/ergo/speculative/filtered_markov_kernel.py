@@ -22,6 +22,7 @@ its BF16 bias shard to every peer before those peers draw the next token.
 
 from __future__ import annotations
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, const_expr
@@ -33,7 +34,6 @@ VOCAB = 262144
 WIDTH = 256
 DEPTH = 8
 RANKS = 16
-TIMEOUT_NS = 20_000_000_000
 NBINS = 2048
 CPP_THREADS = 1024
 # Each bin stores a count and two sums of 12-bit mantissa halves. Both sums fit
@@ -98,10 +98,11 @@ class FilteredMarkovKernel:
         slots: Int64,
         probs: Int64,
         toks: Int64,
+        timeout_ns: Int64,
         rank_off: Int32,
         step: Int32,
         capacity: Int32,
-        stream,
+        stream: cuda.CUstream,
     ) -> None:
         self.kernel(
             logits,
@@ -121,6 +122,7 @@ class FilteredMarkovKernel:
             slots,
             probs,
             toks,
+            timeout_ns,
             rank_off,
             step,
             capacity,
@@ -130,6 +132,8 @@ class FilteredMarkovKernel:
             cluster=[self.ctas, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
+            # The sampling cluster and three projection clusters wait for one another.
+            cooperative=self.distributed,
             use_pdl=self.pdl,
         )
 
@@ -153,6 +157,7 @@ class FilteredMarkovKernel:
         slots: Int64,
         probs: Int64,
         toks: Int64,
+        timeout_ns: Int64,
         rank_off: Int32,
         step: Int32,
         capacity: Int32,
@@ -184,6 +189,7 @@ class FilteredMarkovKernel:
                     slots,
                     probs,
                     toks,
+                    timeout_ns,
                     step,
                     Int32(DEPTH),
                     capacity,
@@ -199,6 +205,7 @@ class FilteredMarkovKernel:
                     peers,
                     ctl,
                     flags,
+                    timeout_ns,
                     rank_off,
                 )
             # Advance the slot epoch only after every CTA consumed its current inputs.
@@ -228,6 +235,7 @@ class FilteredMarkovKernel:
                 slots,
                 probs,
                 toks,
+                timeout_ns,
                 step,
                 Int32(1),
                 capacity,
@@ -245,6 +253,7 @@ class FilteredMarkovKernel:
         peers: Int64,
         ctl: Int64,
         flags: Int64,
+        timeout_ns: Int64,
         rank_off: Int32,
     ) -> None:
         """Keep the local bias shard in shared memory across all eight positions."""
@@ -282,7 +291,7 @@ class FilteredMarkovKernel:
         for k in range(DEPTH):
             if k > 0:
                 if tid == 0:
-                    token, ok = P.poll_flag(flags, epoch * 16 + k - 1, Int64(TIMEOUT_NS))
+                    token, ok = P.poll_flag(flags, epoch * 16 + k - 1, timeout_ns)
                     if ok == 0:
                         P.trap()
                     P.st_s_s32(base + self.g_tk, token)
@@ -701,6 +710,7 @@ class FilteredMarkovKernel:
         slots: Int64,
         probs: Int64,
         toks: Int64,
+        timeout_ns: Int64,
         first_step: Int32,
         steps: Int32,
         capacity: Int32,
@@ -752,7 +762,7 @@ class FilteredMarkovKernel:
                     + 2 * Int64((epoch & 1) * DEPTH + k) * Int64(V)
                     + 8 * (Int64(PCV) * Int64(crank) + Int64(tid))
                 )
-                bw = P.poll_bias(entry, Int64(TIMEOUT_NS), VPT, 8 * NT)
+                bw = P.poll_bias(entry, timeout_ns, VPT, 8 * NT)
                 if bw[2 * VPT] == 0:
                     P.trap()
                 P.reset_bias(entry, VPT, 8 * NT)

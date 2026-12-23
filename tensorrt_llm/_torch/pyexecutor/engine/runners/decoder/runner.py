@@ -1325,14 +1325,8 @@ class DecoderRunner(ScheduledModelRunner):
             logits = outputs
             outputs = {"logits": logits}
 
-        # A generation-only verification batch already contains every row in request order.
-        if gather_ids is not None and not (
-            getattr(spec_metadata, "skip_verify_row_gather", False)
-            and getattr(inputs.get("attn_metadata"), "num_contexts", None) == 0
-            and isinstance(logits, torch.Tensor)
-            and logits.ndim >= 1
-            and logits.shape[0] == gather_ids.shape[0]
-        ):
+        # If we have special gather_ids, gather the logits
+        if gather_ids is not None:
             outputs["logits"] = logits[gather_ids]
 
         # Sample at the tail of the forward pass, so that under CUDA graph

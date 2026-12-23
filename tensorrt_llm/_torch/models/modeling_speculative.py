@@ -490,15 +490,6 @@ def build_markov_head(*, markov_head_type: str, vocab_size: int,
     raise ValueError(f"Unsupported markov_head_type: {markov_head_type!r}")
 
 
-class _ConfidenceProjection(nn.Linear):
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        # Keep the checkpoint storage dtype while computing confidence scores in FP32.
-        bias = self.bias
-        return F.linear(features.float(), self.weight.float(),
-                        None if bias is None else bias.float())
-
-
 class DSparkConfidenceHead(nn.Module):
     """Per-position acceptance-confidence predictor.
 
@@ -512,15 +503,14 @@ class DSparkConfidenceHead(nn.Module):
                  markov_rank: int = 0,
                  with_markov: bool = False,
                  bias: bool = False,
-                 block_size: int = 0,
-                 storage_dtype: torch.dtype = torch.float32):
+                 block_size: int = 0):
         super().__init__()
         self.with_markov = bool(with_markov)
         input_dim = int(hidden_size) + (int(markov_rank) if with_markov else 0)
-        self.proj = _ConfidenceProjection(input_dim,
-                                          1,
-                                          bias=bool(bias),
-                                          dtype=storage_dtype)
+        self.proj = nn.Linear(input_dim,
+                              1,
+                              bias=bool(bias),
+                              dtype=torch.float32)
         self.register_buffer(
             "sts_temperatures",
             torch.ones(max(int(block_size), 1), dtype=torch.float32),
@@ -540,7 +530,8 @@ class DSparkConfidenceHead(nn.Module):
                 dim=-1)
         else:
             features = hidden_states
-        return self.proj(features).squeeze(-1)
+        # fp32 matmul for a stable confidence score (mirrors the reference).
+        return self.proj(features.float()).squeeze(-1)
 
     def apply_sts(self, confidence_logits: torch.Tensor) -> torch.Tensor:
         """Convert raw logits to calibrated acceptance probabilities."""

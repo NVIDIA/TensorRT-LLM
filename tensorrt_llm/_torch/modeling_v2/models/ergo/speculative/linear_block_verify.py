@@ -20,11 +20,12 @@ import torch
 import triton
 import triton.language as tl
 
-from .block_verification import _draft_log_ratios
+from tensorrt_llm._torch.speculative.block_verification import _UNIFORM_DOMAIN, _draft_log_ratios
 
 # Keep subnormals and round each FP32 operation separately throughout the
 # target, acceptance and emission computations near probability boundaries.
 VERIFICATION_FP_OPTIONS: dict[str, bool] = {"enable_fp_fusion": False, "enable_reflect_ftz": False}
+_ACCEPT_DOMAIN = tl.constexpr(_UNIFORM_DOMAIN)
 
 
 @triton.jit
@@ -40,7 +41,7 @@ def _accept_uniforms(seed_ptr, offset_ptr):
     j = tl.arange(0, 8)
     seed = tl.load(seed_ptr)
     offset = tl.load(offset_ptr)
-    key = _mix_u32(seed.to(tl.uint32) ^ tl.full((), 0x5BD1E995, tl.uint32))
+    key = _mix_u32(seed.to(tl.uint32) ^ tl.full((), _ACCEPT_DOMAIN, tl.uint32))
     key = _mix_u32(key ^ (seed >> 32).to(tl.uint32))
     key = _mix_u32(key ^ offset.to(tl.uint32))
     key = _mix_u32(key ^ (offset >> 32).to(tl.uint32))
@@ -60,6 +61,19 @@ def _prefix_draws(log_ratios, seed_ptr, offset_ptr, log_weights, uniforms):
 
 
 @triton.jit
+def _positive_residual(p, q, previous_weight):
+    # The product rounds to FP32 before the subtraction. Keep NaNs through the clamp.
+    value = previous_weight * p - q
+    return tl.where(value < 0.0, 0.0, value)
+
+
+@triton.jit
+def _invalid_proposal(q):
+    bad = (q < 0.0) | (q > 1.0) | (q != q)
+    return tl.max(bad.to(tl.int32), 0)
+
+
+@triton.jit
 def _residuals(target, draft, weights, rows, invalid, vocab: tl.constexpr, tile: tl.constexpr):
     row = tl.program_id(1)
     block = tl.program_id(0)
@@ -68,11 +82,26 @@ def _residuals(target, draft, weights, rows, invalid, vocab: tl.constexpr, tile:
     p = tl.load(target + idx, mask=col < vocab, other=0.0)
     q = tl.load(draft + idx, mask=col < vocab, other=0.0)
     prev = tl.load(weights + row - 1, mask=row > 0, other=1.0)
-    # The product rounds to FP32 before the subtraction. Keep NaNs through the clamp.
-    r = prev * p - q
-    tl.store(rows + idx, tl.where(r < 0.0, 0.0, r), mask=col < vocab)
-    bad = (q < 0.0) | (q > 1.0) | (q != q)
-    tl.store(invalid + row * tl.num_programs(0) + block, tl.max(bad.to(tl.int32), 0))
+    tl.store(rows + idx, _positive_residual(p, q, prev), mask=col < vocab)
+    tl.store(invalid + row * tl.num_programs(0) + block, _invalid_proposal(q))
+
+
+@triton.jit
+def _select_prefix(w, mass, bad, uniforms):
+    """Apply the block thresholds to the eight draws and select the emission row."""
+    j = tl.arange(0, 8)
+    following = (j + 1) % 8
+    valid = tl.gather(bad, following, axis=0) == 0
+    lookahead = tl.gather(mass, following, axis=0)
+    denom = (lookahead + 1.0) - w
+    take = valid & (denom > 0.0)
+    quotient = tl.div_rn(lookahead, tl.where(take, denom, 1.0))
+    h = tl.where(take, quotient, (valid & (denom == 0.0)).to(tl.float32))
+    # The last draft has no lookahead. Its threshold is always its joint ratio.
+    h = tl.where(j == 7, w, h)
+    length = tl.max(tl.where(uniforms <= h.to(tl.float64), j + 1, 0), 0)
+    keep = (j == length) & (bad == 0) & (mass > 0.0)
+    return h, length, tl.max(keep.to(tl.int32), 0)
 
 
 @triton.jit
@@ -82,21 +111,12 @@ def _select(
     j = tl.arange(0, 8)
     cols = tl.arange(0, splits)
     bad = tl.max(tl.load(invalid + j[:, None] * splits + cols[None, :]), 1)
-    w = tl.load(weights + j)
-    # Each preceding threshold uses this row's validity. The last threshold is w[-1].
-    next_row = (j + 1) % 8
-    valid = tl.gather(bad, next_row, axis=0) == 0
-    m = tl.load(mass + next_row)
-    denom = (m + 1.0) - w
-    take = valid & (denom > 0.0)
-    quotient = tl.div_rn(m, tl.where(take, denom, 1.0))
-    h = tl.where(take, quotient, (valid & (denom == 0.0)).to(tl.float32))
-    h = tl.where(j == 7, w, h)
+    h, length, keep = _select_prefix(
+        tl.load(weights + j), tl.load(mass + j), bad, tl.load(uniforms + j)
+    )
     tl.store(thresholds + j, h)
-    length = tl.max(tl.where(tl.load(uniforms + j) <= h.to(tl.float64), j + 1, 0), 0)
-    keep = (j == length) & (bad == 0) & (tl.load(mass + j) > 0.0)
     tl.store(count, length + 1)
-    tl.store(use_residual, tl.max(keep.to(tl.int32), 0))
+    tl.store(use_residual, keep)
 
 
 @triton.jit

@@ -23,217 +23,25 @@ from cutlass import (
     const_expr,
 )
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import llvm, nvvm, vector
+from cutlass._mlir.dialects import nvvm
 from cutlass.cute.nvgpu import CacheEvictionPriority, CopyG2ROp, CopyUniversalOp
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
-from cutlass.cutlass_dsl import T, dsl_user_op
 
-_NVVM_CTA_GROUP_MAP = [None, nvvm.CTAGroupKind.CTA_1, nvvm.CTAGroupKind.CTA_2]
-_LDST_MAP = {
-    "32x32b": (nvvm.Tcgen05LdStShape.SHAPE_32X32B, 1),
-    "16x128b": (nvvm.Tcgen05LdStShape.SHAPE_16X128B, 2),
-    "16x256b": (nvvm.Tcgen05LdStShape.SHAPE_16X256B, 4),
-}
+from . import paged_attention_ptx as P
+from .paged_verify_launch import (
+    HEAD_DIM,
+    HEADS,
+    PAGE,
+    PARTIAL_WORDS,
+    QUERY_ROWS,
+    compile_single_tep16,
+)
+from .small_projection_ptx import tma_load_2d
 
-
-def _make_tmem_llvm_ptr(addr, *, loc=None, ip=None):
-    ptr_ty = llvm.PointerType.get(cute.AddressSpace.tmem.value)
-    val = Int32(addr).ir_value(loc=loc, ip=ip)
-    return llvm.inttoptr(ptr_ty, val, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def _tcgen05_alloc(taddr: cute.Pointer, cta_group: int = 1, *, loc=None, ip=None) -> None:
-    nvvm.tcgen05_alloc(
-        taddr.to_llvm_ptr(loc=loc, ip=ip),
-        Uint32(512).ir_value(loc=loc, ip=ip),
-        group=_NVVM_CTA_GROUP_MAP[cta_group],
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _tcgen05_dealloc(cta_group: int = 1, *, loc=None, ip=None) -> None:
-    nvvm.tcgen05_dealloc(
-        _make_tmem_llvm_ptr(0, loc=loc, ip=ip),
-        Int32(512).ir_value(loc=loc, ip=ip),
-        group=_NVVM_CTA_GROUP_MAP[cta_group],
-        loc=loc,
-        ip=ip,
-    )
-
-
-def _make_bf16_idesc(
-    mma_m: int,
-    mma_n: int,
-    *,
-    transpose_a: bool = False,
-    transpose_b: bool = False,
-):
-    idesc = Uint32((1 << 4) | (1 << 7) | (1 << 10) | ((mma_n >> 3) << 17) | ((mma_m >> 4) << 24))
-    idesc |= Uint32(transpose_a) << 15
-    idesc |= Uint32(transpose_b) << 16
-    return idesc
-
-
-def _make_sdesc_128b_swizzle(lbo: int):
-    sbo = 8 * 128
-    return Uint64((lbo >> 4 << 16) | (sbo >> 4 << 32) | (1 << 46) | (2 << 61))
-
-
-@dsl_user_op
-def _tcgen05_mma_ts_f16(
-    d_tmem, a_tmem, b_desc, idesc, enable_input_d, cta_group: int = 1, *, loc=None, ip=None
-) -> None:
-    with cute.arch.elect_one():
-        nvvm.tcgen05_mma(
-            nvvm.Tcgen05MMAKind.F16,
-            _NVVM_CTA_GROUP_MAP[cta_group],
-            _make_tmem_llvm_ptr(d_tmem, loc=loc, ip=ip),
-            _make_tmem_llvm_ptr(a_tmem, loc=loc, ip=ip),
-            Uint64(b_desc).ir_value(loc=loc, ip=ip),
-            Int32(idesc).ir_value(loc=loc, ip=ip),
-            Boolean(enable_input_d).ir_value(loc=loc, ip=ip),
-            loc=loc,
-            ip=ip,
-        )
-
-
-@dsl_user_op
-def _tcgen05_commit(mbar, cta_group: int = 1, *, loc=None, ip=None) -> None:
-    with cute.arch.elect_one():
-        nvvm.tcgen05_commit(
-            mbar.to_llvm_ptr(loc=loc, ip=ip),
-            group=_NVVM_CTA_GROUP_MAP[cta_group],
-            loc=loc,
-            ip=ip,
-        )
-
-
-@dsl_user_op
-def _tcgen05_ld(row, col, shape: str, num: int, *, loc=None, ip=None):
-    nvvm_shape, regs_per_num = _LDST_MAP[shape]
-    num_regs = regs_per_num * num
-    tmem = (Int32(row) << Int32(16)) | Int32(col)
-    tmem_ptr = _make_tmem_llvm_ptr(tmem, loc=loc, ip=ip)
-    vec_i32_ty = ir.VectorType.get([num_regs], Int32.mlir_type, loc=loc)
-    vec_f32_ty = ir.VectorType.get([num_regs], Float32.mlir_type, loc=loc)
-    regs = nvvm.tcgen05_ld(vec_i32_ty, nvvm_shape, tmem_ptr, loc=loc, ip=ip)
-    regs_f32 = llvm.bitcast(vec_f32_ty, regs, loc=loc, ip=ip)
-    return cute.TensorSSA(regs_f32, (num_regs,), Float32)
-
-
-@dsl_user_op
-def _tcgen05_ld_red_max(row, col, num: int, *, loc=None, ip=None):
-    tmem = (Int32(row) << Int32(16)) | Int32(col)
-    f32 = Float32.mlir_type
-    regs = ", ".join(f"${i}" for i in range(num))
-    out = llvm.inline_asm(
-        llvm.StructType.get_literal([f32] * (num + 1)),
-        [tmem.ir_value(loc=loc, ip=ip)],
-        f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 {{{regs}}}, ${num}, [${num + 1}];",
-        ",".join(["=f"] * (num + 1)) + ",r,~{memory}",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-    vals = [Float32(llvm.extractvalue(f32, out, [i], loc=loc, ip=ip)) for i in range(num + 1)]
-    return vals[:num], vals[num]
-
-
-@dsl_user_op
-def _tcgen05_st(row, col, shape: str, num: int, vals, *, loc=None, ip=None) -> None:
-    if isinstance(vals, cute.TensorSSA):
-        vals_ = cute.make_rmem_tensor_like(vals)
-        vals_.store(vals)
-        vals = vals_
-    vals = cute.recast_tensor(vals, Int32)
-    nvvm_shape, regs_per_num = _LDST_MAP[shape]
-    num_regs = regs_per_num * num
-    tmem = (Int32(row) << Int32(16)) | Int32(col)
-    tmem_ptr = _make_tmem_llvm_ptr(tmem, loc=loc, ip=ip)
-    vec_i32_ty = ir.VectorType.get([num_regs], Int32.mlir_type, loc=loc)
-    val_vec = vector.from_elements(
-        vec_i32_ty,
-        [vals[i].ir_value(loc=loc, ip=ip) for i in range(num_regs)],
-        loc=loc,
-        ip=ip,
-    )
-    nvvm.tcgen05_st(nvvm_shape, tmem_ptr, val_vec, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def _tcgen05_fence_after(*, loc=None, ip=None):
-    nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.AFTER_THREAD_SYNC, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def _tcgen05_fence_before(*, loc=None, ip=None):
-    nvvm.tcgen05_fence(nvvm.Tcgen05FenceKind.BEFORE_THREAD_SYNC, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def _tcgen05_wait_ld(*, loc=None, ip=None):
-    nvvm.tcgen05_wait(nvvm.Tcgen05WaitKind.LOAD, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def _tcgen05_wait_st(*, loc=None, ip=None):
-    nvvm.tcgen05_wait(nvvm.Tcgen05WaitKind.STORE, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def _e4m3x4_to_bf16x4(word: Uint32, *, loc=None, ip=None) -> tuple[Uint32, Uint32]:
-    pair = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(word).ir_value(loc=loc, ip=ip)],
-        "{\n\t.reg .b16 lo, hi;\n\tmov.b32 {lo, hi}, $2;\n\t"
-        "cvt.rn.bf16x2.e4m3x2 $0, lo;\n\tcvt.rn.bf16x2.e4m3x2 $1, hi;\n\t}",
-        "=r,=r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    lo = Uint32(llvm.extractvalue(T.i32(), pair, [0], loc=loc, ip=ip))
-    hi = Uint32(llvm.extractvalue(T.i32(), pair, [1], loc=loc, ip=ip))
-    return lo, hi
-
-
-@dsl_user_op
-def _tma_load_2d(
-    dst: Int32, tensor_map: Int64, c0: Int32, c1: Int32, bar: Int32, *, loc=None, ip=None
-) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int32(dst).ir_value(loc=loc, ip=ip),
-            Int64(tensor_map).ir_value(loc=loc, ip=ip),
-            Int32(c0).ir_value(loc=loc, ip=ip),
-            Int32(c1).ir_value(loc=loc, ip=ip),
-            Int32(bar).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx"
-        "::bytes [$0], [$1, {$2, $3}], [$4];",
-        "r,l,r,r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-HEADS = 8
-HEAD_DIM = 128
-PAGE = 32
 PAGES_PER_TILE = 4
 TILE = PAGE * PAGES_PER_TILE  # 128
 MAX_QT = 10
 MAX_REQUESTS = 32  # One lane per request in the partition scan.
-FP8_STAGES = 2
 K_STAGES = 2
 V_STAGES = 2
 SOFTMAX_WARPS = 4
@@ -257,8 +65,8 @@ SW128_ROW = 128
 HALF_BYTES = TILE * SW128_ROW
 
 # The FP32 output and LSE share a 16-byte-aligned slot for vector copies.
-SLOT_BYTES = 4 * HEAD_DIM + 16
-SLOT_F = SLOT_BYTES // 4  # 132
+SLOT_F = PARTIAL_WORDS
+SLOT_BYTES = 4 * SLOT_F
 LSE_F = HEAD_DIM  # 128
 MERGE_WARPS = 16
 
@@ -281,6 +89,11 @@ class _Geometry:
         self.hkv = hkv
         self.q_tokens = q_tokens
         self.multi_reqs = multi_reqs
+        # Adjacent CTAs read adjacent heads of each physical page during attention-DP verification.
+        self.interleave_heads = hkv == 8 and q_tokens == QUERY_ROWS
+        self.partial_grid = (hkv, num_ctas, 1) if self.interleave_heads else (num_ctas, hkv, 1)
+        # A third E4M3 stage overlaps page transfers with conversion and attention.
+        self.fp8_stages = 3 if self.interleave_heads else 2
         self.heads_per_kv = heads_per_kv
         self.q_rows = q_tokens * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
@@ -306,7 +119,10 @@ class PagedVerifyPartials(_Geometry):
         scale_log2: Float32,
     ):
         thread_idx, _, _ = cute.arch.thread_idx()
-        cta_idx, kv_head, _ = cute.arch.block_idx()
+        if const_expr(self.interleave_heads):
+            kv_head, cta_idx, _ = cute.arch.block_idx()
+        else:
+            cta_idx, kv_head, _ = cute.arch.block_idx()
         warp = cute.arch.warp_idx()
         lane = cute.arch.lane_idx()
 
@@ -328,7 +144,7 @@ class PagedVerifyPartials(_Geometry):
         tile_elems = TILE * HEAD_DIM
         ring = alloc.allocate_tensor(
             Float8E4M3FN,
-            cute.make_layout((tile_elems, 2, FP8_STAGES)),
+            cute.make_layout((tile_elems, 2, self.fp8_stages)),
             byte_alignment=1024,
         )
         k_smem = alloc.allocate_tensor(
@@ -338,10 +154,10 @@ class PagedVerifyPartials(_Geometry):
             BFloat16, cute.make_layout((tile_elems, V_STAGES)), byte_alignment=1024
         )
         s_tmem_base = alloc.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=8)
-        fp8_k_full_mbar = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
-        fp8_k_empty_mbar = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
-        fp8_v_full_mbar = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
-        fp8_v_empty_mbar = alloc.allocate_array(Int64, FP8_STAGES, byte_alignment=8)
+        fp8_k_full_mbar = alloc.allocate_array(Int64, self.fp8_stages, byte_alignment=8)
+        fp8_k_empty_mbar = alloc.allocate_array(Int64, self.fp8_stages, byte_alignment=8)
+        fp8_v_full_mbar = alloc.allocate_array(Int64, self.fp8_stages, byte_alignment=8)
+        fp8_v_empty_mbar = alloc.allocate_array(Int64, self.fp8_stages, byte_alignment=8)
         k_full_mbar = alloc.allocate_array(Int64, K_STAGES, byte_alignment=8)
         k_empty_mbar = alloc.allocate_array(Int64, K_STAGES, byte_alignment=8)
         v_full_mbar = alloc.allocate_array(Int64, V_STAGES, byte_alignment=8)
@@ -367,7 +183,7 @@ class PagedVerifyPartials(_Geometry):
 
         if warp == Int32(TMA_V_WARP):
             with cute.arch.elect_one():
-                for s in cutlass.range_constexpr(FP8_STAGES):
+                for s in cutlass.range_constexpr(self.fp8_stages):
                     cute.arch.mbarrier_init(fp8_k_full_mbar + s, 1)
                     cute.arch.mbarrier_init(fp8_k_empty_mbar + s, DEQUANT_WARPS * 32)
                     cute.arch.mbarrier_init(fp8_v_full_mbar + s, 1)
@@ -407,13 +223,13 @@ class PagedVerifyPartials(_Geometry):
             self._tma_loop(*tma_args, v_mbars, 1)
         elif warp == Int32(MMA_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
-            _tcgen05_alloc(s_tmem_base.iterator)
+            P.tmem_alloc(s_tmem_base.iterator)
             cute.arch.relinquish_tmem_alloc_permit()
-            _tcgen05_fence_before()
+            P.fence_before_thread_sync()
             cute.arch.barrier_arrive(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
             tbase = s_tmem_base[0]
             cute.arch.mbarrier_wait(q_full_mbar, 0)
-            _tcgen05_fence_after()
+            P.fence_after_thread_sync()
             qk_mbars = (k_full_mbar, k_empty_mbar, s_full_mbar)
             pv_mbars = (v_full_mbar, v_empty_mbar, p_lo_full_mbar, p_hi_full_mbar, o_done_mbar)
             self._issue_qk(k_smem, tbase, Int32(0), *qk_mbars)
@@ -422,8 +238,8 @@ class PagedVerifyPartials(_Geometry):
                 self._issue_pv(v_smem, tbase, i, *pv_mbars)
             self._issue_pv(v_smem, tbase, num_tiles - 1, *pv_mbars)
             cute.arch.mbarrier_wait(o_read_mbar, 0)
-            _tcgen05_fence_after()
-            _tcgen05_dealloc()
+            P.fence_after_thread_sync()
+            P.tmem_dealloc()
         elif warp == Int32(IDLE_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
         elif warp >= Int32(SOFTMAX_WARPS + DEQUANT_WARPS):
@@ -442,7 +258,7 @@ class PagedVerifyPartials(_Geometry):
                     meta[0, req] = first_cta
                     meta[1, req] = active
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
-            _tcgen05_fence_after()
+            P.fence_after_thread_sync()
             softmax_mbars = (q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar, o_done_mbar)
             self._softmax(
                 stage,
@@ -458,7 +274,7 @@ class PagedVerifyPartials(_Geometry):
                 scale_log2,
                 softmax_mbars,
             )
-            _tcgen05_fence_before()
+            P.fence_before_thread_sync()
             cute.arch.mbarrier_arrive(o_read_mbar)
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=softmax_threads)
             words = SLOT_F * self.q_rows
@@ -522,11 +338,11 @@ class PagedVerifyPartials(_Geometry):
         tmap_addr = kv_tmap.get_ptr().toint()
         last_page = (seq_len - Int32(1)) // Int32(PAGE)
         for i in range(num_tiles):
-            s = i % FP8_STAGES
+            s = i % self.fp8_stages
             tile = first_tile + i
             mbar = full_mbar + s
-            if i >= FP8_STAGES:
-                cute.arch.mbarrier_wait(empty_mbar + s, ((i // FP8_STAGES) - 1) & 1)
+            if i >= self.fp8_stages:
+                cute.arch.mbarrier_wait(empty_mbar + s, ((i // self.fp8_stages) - 1) & 1)
             dst_base = ring[None, kv, s].iterator.toint()
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(mbar, TILE * HEAD_DIM)
@@ -534,7 +350,7 @@ class PagedVerifyPartials(_Geometry):
                     page_idx = cutlass.min(tile * Int32(PAGES_PER_TILE) + Int32(p), last_page)
                     blk = block_table[req, kv, page_idx]
                     row = (blk * Int32(self.hkv) + kv_head) * Int32(PAGE)
-                    _tma_load_2d(
+                    tma_load_2d(
                         dst_base + Int32(p * PAGE * HEAD_DIM),
                         tmap_addr,
                         Int32(0),
@@ -555,7 +371,7 @@ class PagedVerifyPartials(_Geometry):
                 cute.make_layout((4, 8, TILE, 2, n), stride=(1, 4, 32, 32 * TILE, 64 * TILE)),
             )
 
-        src = chunks(ring.iterator, FP8_STAGES)[None, None, None, kv, None]
+        src = chunks(ring.iterator, self.fp8_stages)[None, None, None, kv, None]
         dst = chunks(dst_smem.iterator, stages)
         cp16 = cute.make_copy_atom(CopyUniversalOp(), Uint32, num_bits_per_copy=128)
 
@@ -568,10 +384,10 @@ class PagedVerifyPartials(_Geometry):
         bf16 = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
 
         for i in range(num_tiles):
-            fs = i % FP8_STAGES
+            fs = i % self.fp8_stages
             s = i % stages
             tile = first_tile + i
-            cute.arch.mbarrier_wait(fp8_full_mbar + fs, (i // FP8_STAGES) & 1)
+            cute.arch.mbarrier_wait(fp8_full_mbar + fs, (i // self.fp8_stages) & 1)
             for j in cutlass.range_constexpr(8):
                 key = key0 + 4 * j
                 ch = c8 ^ rk ^ (4 * (j & 1))
@@ -599,7 +415,7 @@ class PagedVerifyPartials(_Geometry):
                     w = fp8[2 * h + k, j]
                     if zero_tail:
                         w = Uint32(cutlass.select_(valid, w, Uint32(0)))
-                    bf16[2 * k], bf16[2 * k + 1] = _e4m3x4_to_bf16x4(w)
+                    bf16[2 * k], bf16[2 * k + 1] = P.e4m3x4_to_bf16x4(w)
                 cute.copy(cp16, bf16, dst[None, (c2 + h) ^ rx, key])
 
     @cute.jit
@@ -607,21 +423,19 @@ class PagedVerifyPartials(_Geometry):
         ks = i % K_STAGES
         b = i % 2
         cute.arch.mbarrier_wait(k_full_mbar + ks, (i // K_STAGES) & 1)
-        _tcgen05_fence_after()
-        idesc = _make_bf16_idesc(TILE, TILE, transpose_a=False, transpose_b=False)
+        P.fence_after_thread_sync()
+        idesc = P.make_bf16_idesc(TILE, TILE, transpose_a=False, transpose_b=False)
         k_stage = Int32(k_smem[None, ks].iterator.toint())
         s_tmem = tbase + TMEM_S + b * TILE
         for h in cutlass.range_constexpr(2):
-            k_desc = _make_sdesc_128b_swizzle(0) | Uint64(
+            k_desc = P.make_sdesc_128b_swizzle(0) | Uint64(
                 ((k_stage + h * HALF_BYTES) >> 4) & 0x3FFF
             )
             for k in cutlass.range_constexpr(4):
                 acc = Int32(1) if const_expr(h > 0 or k > 0) else Int32(0)
-                _tcgen05_mma_ts_f16(
-                    s_tmem, tbase + TMEM_Q + 32 * h + 8 * k, k_desc + 2 * k, idesc, acc
-                )
-        _tcgen05_commit(k_empty_mbar + ks)
-        _tcgen05_commit(s_full_mbar + b)
+                P.mma_ts_f16(s_tmem, tbase + TMEM_Q + 32 * h + 8 * k, k_desc + 2 * k, idesc, acc)
+        P.commit(k_empty_mbar + ks)
+        P.commit(s_full_mbar + b)
 
     @cute.jit
     def _issue_pv(
@@ -640,20 +454,20 @@ class PagedVerifyPartials(_Geometry):
         phase_p = (i // 2) & 1
         cute.arch.mbarrier_wait(p_lo_full_mbar + b, phase_p)
         cute.arch.mbarrier_wait(v_full_mbar + vs, (i // V_STAGES) & 1)
-        _tcgen05_fence_after()
-        idesc = _make_bf16_idesc(TILE, TILE, transpose_a=False, transpose_b=True)
+        P.fence_after_thread_sync()
+        idesc = P.make_bf16_idesc(TILE, TILE, transpose_a=False, transpose_b=True)
         v_stage = Int32(v_smem[None, vs].iterator.toint())
-        v_desc = _make_sdesc_128b_swizzle(HALF_BYTES) | Uint64((v_stage >> 4) & 0x3FFF)
+        v_desc = P.make_sdesc_128b_swizzle(HALF_BYTES) | Uint64((v_stage >> 4) & 0x3FFF)
         p_tmem = tbase + TMEM_S + b * TILE
         for k in cutlass.range_constexpr(4):
             acc = Int32(1) if const_expr(k > 0) else Int32(i > 0)
-            _tcgen05_mma_ts_f16(tbase + TMEM_O, p_tmem + 8 * k, v_desc + 128 * k, idesc, acc)
+            P.mma_ts_f16(tbase + TMEM_O, p_tmem + 8 * k, v_desc + 128 * k, idesc, acc)
         cute.arch.mbarrier_wait(p_hi_full_mbar + b, phase_p)
-        _tcgen05_fence_after()
+        P.fence_after_thread_sync()
         for k in cutlass.range_constexpr(4, 8):
-            _tcgen05_mma_ts_f16(tbase + TMEM_O, p_tmem + 8 * k, v_desc + 128 * k, idesc, Int32(1))
-        _tcgen05_commit(v_empty_mbar + vs)
-        _tcgen05_commit(o_done_mbar + b)
+            P.mma_ts_f16(tbase + TMEM_O, p_tmem + 8 * k, v_desc + 128 * k, idesc, Int32(1))
+        P.commit(v_empty_mbar + vs)
+        P.commit(o_done_mbar + b)
 
     @cute.jit
     def _update_max(self, tmax, tmem_lane0, tbase, i, valid_row, neg_max, row_sum, o_done_mbar):
@@ -675,13 +489,13 @@ class PagedVerifyPartials(_Geometry):
                 row_sum = row_sum * c_scale
                 prev = i - 1
                 cute.arch.mbarrier_wait(o_done_mbar + prev % 2, (prev // 2) & 1)
-                _tcgen05_fence_after()
+                P.fence_after_thread_sync()
                 for c in cutlass.range_constexpr(4):
                     o_col = tbase + TMEM_O + 32 * c
-                    o_vals = _tcgen05_ld(tmem_lane0, o_col, "32x32b", 32)
-                    _tcgen05_wait_ld()
-                    _tcgen05_st(tmem_lane0, o_col, "32x32b", 32, o_vals * c_scale)
-                _tcgen05_wait_st()
+                    o_vals = P.tmem_ld(tmem_lane0, o_col, "32x32b", 32)
+                    P.wait_ld()
+                    P.tmem_st(tmem_lane0, o_col, "32x32b", 32, o_vals * c_scale)
+                P.wait_st()
         return delta, neg_max, row_sum
 
     def _exp_store_p(self, scores, tmem_lane0, s_col, row_sum, p_lo_full_mbar):
@@ -697,10 +511,10 @@ class PagedVerifyPartials(_Geometry):
                     p[e + 1] = cute.math.exp2(x1, fastmath=True)
                     sum0, sum1 = cute.arch.add_packed_f32x2((sum0, sum1), (p[e], p[e + 1]))
                 cute.local_tile(p_bf16, (8,), (g,)).store(p.load().to(BFloat16))
-            _tcgen05_st(tmem_lane0, s_col + 16 * c, "32x32b", 16, p_bf16)
+            P.tmem_st(tmem_lane0, s_col + 16 * c, "32x32b", 16, p_bf16)
             if c == 1:
-                _tcgen05_wait_st()
-                _tcgen05_fence_before()
+                P.wait_st()
+                P.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(p_lo_full_mbar)
         return row_sum + (sum0 + sum1)
 
@@ -755,9 +569,9 @@ class PagedVerifyPartials(_Geometry):
         for c in cutlass.range_constexpr(4):
             for k in cutlass.range_constexpr(16):
                 buf[k] = cutlass.select_(valid_row, words[16 * c + k], Float32(0.0))
-            _tcgen05_st(tmem_lane0, tbase + TMEM_Q + 16 * c, "32x32b", 16, buf)
-        _tcgen05_wait_st()
-        _tcgen05_fence_before()
+            P.tmem_st(tmem_lane0, tbase + TMEM_Q + 16 * c, "32x32b", 16, buf)
+        P.wait_st()
+        P.fence_before_thread_sync()
         cute.arch.mbarrier_arrive(q_full_mbar)
 
         neg_max = Float32(0.0)
@@ -769,12 +583,12 @@ class PagedVerifyPartials(_Geometry):
             b = i % 2
             s_col = tbase + TMEM_S + b * TILE
             cute.arch.mbarrier_wait(s_full_mbar + b, (i // 2) & 1)
-            _tcgen05_fence_after()
+            P.fence_after_thread_sync()
             tile_start = (first_tile + i) * TILE
 
-            v0, m0 = _tcgen05_ld_red_max(tmem_lane0, s_col, 64)
-            v1, m1 = _tcgen05_ld_red_max(tmem_lane0, s_col + 64, 64)
-            _tcgen05_wait_ld()
+            v0, m0 = P.tmem_ld_red_max(tmem_lane0, s_col, 64)
+            v1, m1 = P.tmem_ld_red_max(tmem_lane0, s_col + 64, 64)
+            P.wait_ld()
             raw_max = cute.arch.fmax(m0, m1)
             vs = [v0, v1]
 
@@ -827,19 +641,19 @@ class PagedVerifyPartials(_Geometry):
                     )
 
                 row_sum = self._exp_store_p(scaled, tmem_lane0, s_col, row_sum, p_lo_full_mbar + b)
-            _tcgen05_wait_st()
-            _tcgen05_fence_before()
+            P.wait_st()
+            P.fence_before_thread_sync()
             cute.arch.mbarrier_arrive(p_hi_full_mbar + b)
 
         slot = parts[None, r_clamped]
         last = num_tiles - 1
         cute.arch.mbarrier_wait(o_done_mbar + last % 2, (last // 2) & 1)
-        _tcgen05_fence_after()
+        P.fence_after_thread_sync()
         inv_sum = cutlass.select_(
             row_sum > Float32(0.0), cute.arch.rcp_approx(row_sum), Float32(0.0)
         )
-        ovs = [_tcgen05_ld(tmem_lane0, tbase + TMEM_O + 64 * c, "32x32b", 64) for c in range(2)]
-        _tcgen05_wait_ld()
+        ovs = [P.tmem_ld(tmem_lane0, tbase + TMEM_O + 64 * c, "32x32b", 64) for c in range(2)]
+        P.wait_ld()
         vals = cute.make_tensor(slot.iterator, cute.make_layout(HEAD_DIM))
         for c in cutlass.range_constexpr(2):
             o_vals = ovs[c]
@@ -971,7 +785,7 @@ class _PagedVerify(_Geometry):
             swizzle=cuda_exp.TensorMapSwizzle.s128b,
         )
         self.partials.kernel(kv_tmap, q, block_table, seq_lens, workspace, scale_log2).launch(
-            grid=(self.num_ctas, self.hkv, 1),
+            grid=self.partial_grid,
             block=(THREADS, 1, 1),
             stream=stream,
             min_blocks_per_mp=1,
@@ -1051,7 +865,7 @@ class PagedVerifyPlan:
     ) -> "PagedVerifyPlan":
         if heads_per_kv != HEADS and (kv_heads, heads_per_kv) != (1, 4):
             raise ValueError("Four queries per KV head require one local KV head")
-        if rows not in (1, 9) or kv_heads not in (1, 2, 8) or device.type != "cuda":
+        if rows not in (1, QUERY_ROWS) or kv_heads not in (1, 2, 8) or device.type != "cuda":
             raise ValueError(
                 "paged verification requires one or nine rows and one, two or eight KV heads"
             )
@@ -1071,8 +885,6 @@ class PagedVerifyPlan:
                     "paged verification needs at least one CTA per request per KV head"
                 )
             if single_tep16:
-                from .paged_verify_launch import QUERY_ROWS, compile_single_tep16
-
                 if (rows, kv_heads, heads_per_kv) != (QUERY_ROWS, 1, 4):
                     raise ValueError("TP16 verification requires nine rows and four query heads")
                 single = compile_single_tep16(num_ctas)

@@ -18,9 +18,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
 
 _BLOCK = 8
 _HIDDEN = 8192
@@ -38,10 +42,22 @@ class _Projection:
     device: torch.device
     kernel: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
-    def takes_rows(self, module, rows: int) -> bool:
+    def warmup(self) -> None:
+        """Load the kernel with the same BF16 shapes and strides as graph capture."""
+        x = torch.zeros((self.rows, self.shape[1]), device=self.device, dtype=torch.bfloat16)
+        self.kernel(x, x.new_zeros(self.shape).t())
+
+    def takes_rows(self, module: torch.nn.Module | None, rows: int) -> bool:
         return rows == self.rows and torch.cuda.is_current_stream_capturing()
 
-    def apply(self, module, input_tensor, weight, bias, force_active: bool = False):
+    def apply(
+        self,
+        module: torch.nn.Module | None,
+        input_tensor: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        force_active: bool = False,
+    ) -> torch.Tensor | None:
         x = input_tensor
         if (
             bias is not None
@@ -62,7 +78,9 @@ class _Projection:
         out = self.kernel(x.view(self.rows, -1), weight.t())
         return out.view(*x.shape[:-1], weight.shape[0])
 
-    def __call__(self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None):
+    def __call__(
+        self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
         if x.ndim == 2 and not torch.compiler.is_compiling():
             out = self.apply(None, x, weight, bias)
             if out is not None:
@@ -70,13 +88,13 @@ class _Projection:
         return F.linear(x, weight, bias)
 
 
-def bind_projections(drafter, *, enable_pdl: bool) -> _Projection | None:
+def bind_projections(drafter: GQADSparkForCausalLM, *, enable_pdl: bool) -> _Projection | None:
     """Bind the loaded BF16 decoder linears and return the context K/V projection.
 
     The context callable takes activations [9, 8192] and weights [1280, 8192].
     Other sizes and eager forwards retain the ordinary linear operation.
     """
-    from ..modules.linear import Linear, UnquantizedLinearMethod
+    from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod
 
     mapping = drafter.model_config.mapping
     layers = drafter.model.layers
@@ -111,16 +129,18 @@ def bind_projections(drafter, *, enable_pdl: bool) -> _Projection | None:
         )
         return None
 
-    def cluster(token_tile: int, stages: int):
+    def cluster(
+        token_tile: int, stages: int
+    ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
         tactic = SplitKTactic(64, token_tile, 4, stages)
 
-        def project(x, weight):
+        def project(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             out = x.new_empty((x.shape[0], weight.shape[1]))
             return run_splitk_dense(x, weight, None, out, enable_pdl, tactic)
 
         return project
 
-    def small(x, weight):
+    def small(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return mm_bf16(x, weight, pdl=enable_pdl, backend="cute-dsl")
 
     inter = config.intermediate_size // mapping.tp_size
@@ -128,6 +148,8 @@ def bind_projections(drafter, *, enable_pdl: bool) -> _Projection | None:
     output = _Projection(_BLOCK, (_HIDDEN, _Q), device, small)
     gate_up = _Projection(_BLOCK, (2 * inter, _HIDDEN), device, small)
     down = _Projection(_BLOCK, (_HIDDEN, inter), device, small)
+    context = _Projection(_BLOCK + 1, (2 * _KV * _LAYERS, _HIDDEN), device, cluster(16, 10))
+    bindings: list[tuple[Linear, _Projection]] = []
     for layer in layers:
         for module, dispatcher in (
             (layer.self_attn.qkv_proj, qkv),
@@ -144,5 +166,14 @@ def bind_projections(drafter, *, enable_pdl: bool) -> _Projection | None:
                 and module.weight.shape == dispatcher.shape
                 and getattr(module, "_low_m_gemm_dispatcher", None) is None
             ):
-                module._low_m_gemm_dispatcher = dispatcher
-    return _Projection(_BLOCK + 1, (2 * _KV * _LAYERS, _HIDDEN), device, cluster(16, 10))
+                bindings.append((module, dispatcher))
+
+    # Eager forwards bypass these kernels. Warm each projection once before capture,
+    # including the context weight that the drafter stacks on its first forward.
+    with torch.cuda.device(device):
+        context.warmup()
+        for dispatcher in dict.fromkeys(d for _, d in bindings):
+            dispatcher.warmup()
+    for module, dispatcher in bindings:
+        module._low_m_gemm_dispatcher = dispatcher
+    return context

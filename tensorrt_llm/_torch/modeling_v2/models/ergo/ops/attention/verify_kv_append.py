@@ -3,48 +3,11 @@
 """Append a decode rank's BF16 verify K/V to its unit-scale global E4M3 pages."""
 
 import torch
-import triton
-import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...kernels.paged_kv import append_kv
 from ...kernels.paged_verify_launch import HEAD_DIM, HEADS, PAGE, QUERY_ROWS
-
-
-@triton.jit
-def _append_verify_kv(
-    qkv,
-    pool,
-    table,
-    lengths,
-    row_stride,
-    request_stride,
-    kv_stride,
-    Q_HEADS: tl.constexpr,
-    D: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    ROWS: tl.constexpr,
-    TILE: tl.constexpr,
-):
-    req = tl.program_id(0).to(tl.int64)
-    length = tl.load(lengths + req)
-    row = tl.arange(0, TILE)
-    write = (length >= ROWS) & (row < ROWS)
-    pos = tl.maximum(length - ROWS, 0) + row
-    col = tl.arange(0, D)
-    for kv in tl.static_range(2):
-        block = tl.load(
-            table + req * request_stride + kv * kv_stride + pos // PAGE_SIZE, mask=write, other=0
-        ).to(tl.int64)
-        src = (req * ROWS + row) * row_stride + (Q_HEADS + kv) * D
-        dst = (block * PAGE_SIZE + pos % PAGE_SIZE) * D
-        value = tl.load(qkv + src[:, None] + col[None, :], mask=write[:, None], other=0)
-        value = tl.minimum(tl.maximum(value.to(tl.float32), -448.0), 448.0)
-        tl.store(
-            pool + dst[:, None] + col[None, :],
-            value.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
-            mask=write[:, None],
-        )
 
 
 class VerifyKvAppend(OpWrapper):
@@ -77,21 +40,7 @@ class VerifyKvAppend(OpWrapper):
             (HEADS + 2) * HEAD_DIM,
         ):
             raise ValueError("Invalid TP8 generation projection or query width")
-        _append_verify_kv[(lengths.numel(),)](
-            qkv,
-            pool,
-            table,
-            lengths,
-            qkv.stride(0),
-            table.stride(0),
-            table.stride(1),
-            HEADS,
-            HEAD_DIM,
-            PAGE,
-            width,
-            triton.next_power_of_2(width),
-            num_warps=4,
-        )
+        append_kv(qkv, pool, table, lengths, gen_q=width)
         return pool
 
     def reference(

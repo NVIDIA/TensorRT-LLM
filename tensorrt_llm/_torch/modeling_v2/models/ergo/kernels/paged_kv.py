@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Append BF16 K/V to an E4M3 cache and gather pages into BF16 context scratch."""
 
+import torch
 import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["nctx", "ctx_tokens", "gen_q"])
+@triton.jit(do_not_specialize=["nctx", "ctx_tokens"])
 def _append_kernel(
     x,
     xs,
@@ -18,9 +19,10 @@ def _append_kernel(
     cu,
     qctx,
     kvctx,
+    descriptors,
     nctx,
     ctx_tokens,
-    gen_q,
+    GEN_Q: tl.constexpr,
     HQ: tl.constexpr,
     HKV: tl.constexpr,
     D: tl.constexpr,
@@ -28,18 +30,32 @@ def _append_kernel(
     TILE: tl.constexpr,
 ):
     r, tile = tl.program_id(0), tl.program_id(1)
-    if r < nctx:
-        start = tl.load(cu + r)
-        q = tl.load(qctx + r)
-        length = tl.load(kvctx + r)
+    floor = 0
+    if cu is None and descriptors is None:
+        start = r * GEN_Q
+        q = GEN_Q
+        length = tl.load(seq + r)
+    elif r < nctx:
+        if descriptors is not None:
+            desc = descriptors + r.to(tl.int64) * 4
+            start = tl.load(desc)
+            q = tl.load(desc + 1)
+            length = tl.load(desc + 2)
+            floor = tl.load(desc + 3)
+        else:
+            start = tl.load(cu + r)
+            q = tl.load(qctx + r)
+            length = tl.load(kvctx + r)
     else:
-        start = ctx_tokens + (r - nctx) * gen_q
-        q = gen_q
+        start = ctx_tokens + (r - nctx) * GEN_Q
+        q = GEN_Q
         length = tl.load(seq + r)
     j = tile * TILE + tl.arange(0, TILE)
-    # Physical rows in a padded generation step can have no new keys.
-    valid = (j < q) & (length >= q)
     pos = length - q + j
+    # Padding has no writable page. A protected prefix can extend past this chunk.
+    valid = (j < q) & (length >= q)
+    if descriptors is not None:
+        valid &= pos >= floor
     row = table + r.to(tl.int64) * ts
     kb = tl.load(row + pos // PAGE, mask=valid, other=0).to(tl.int64)
     vb = tl.load(row + vs + pos // PAGE, mask=valid, other=0).to(tl.int64)
@@ -51,16 +67,22 @@ def _append_kernel(
         off = ((h * PAGE + pos % PAGE).to(tl.int64) * D)[:, None] + dim[None, :]
         tl.store(
             pool + (kb * (HKV * PAGE * D))[:, None] + off,
-            tl.clamp(key, -448.0, 448.0).to(tl.float8e4nv),
+            tl.clamp(key, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL).to(
+                tl.float8e4nv, fp_downcast_rounding="rtne"
+            ),
             mask=valid[:, None],
         )
         tl.store(
             pool + (vb * (HKV * PAGE * D))[:, None] + off,
-            tl.clamp(val, -448.0, 448.0).to(tl.float8e4nv),
+            tl.clamp(val, -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL).to(
+                tl.float8e4nv, fp_downcast_rounding="rtne"
+            ),
             mask=valid[:, None],
         )
+    if cu is None and descriptors is None:
+        return
     tail = length % PAGE
-    if (r < nctx) & (tile == 0) & (q > 0) & (length >= q) & (tail != 0):
+    if (r < nctx) & (tile == 0) & (q > 0) & (length >= q) & (length >= floor) & (tail != 0):
         last = tl.load(row + vs + (length - 1) // PAGE).to(tl.int64)
         slot = tl.arange(0, PAGE)
         # Masked probability times a stale NaN is still NaN in paged context attention.
@@ -119,31 +141,68 @@ def _dequant_kernel(
             )
 
 
-def append_kv(qkv, pool, tab, seq, cu, ctx_len, ctx_kv, nc, ct, genq, n, maxq, hq, hkv, dim):
-    _append_kernel[(n, triton.cdiv(maxq, 16))](
+def append_kv(
+    qkv: torch.Tensor,
+    pool: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    gen_q: int,
+    nctx: int = 0,
+    context_rows: int = 0,
+    tiles: int = 1,
+    cu_q: torch.Tensor | None = None,
+    ctx_q: torch.Tensor | None = None,
+    ctx_kv: torch.Tensor | None = None,
+    descriptors: torch.Tensor | None = None,
+) -> None:
+    """Append BF16 projections to independent E4M3 K and V pages.
+
+    Context metadata is either three int32 vectors or a packed [nctx, 4] tensor
+    of start, count, KV length and write floor. Generation reads live lengths.
+    """
+    kv_heads, page_size, dim = pool.shape[1:]
+    tile = 16 if nctx else triton.next_power_of_2(gen_q)
+    if not nctx:
+        cu_q = ctx_q = ctx_kv = descriptors = None
+    _append_kernel[(lengths.numel(), tiles)](
         qkv,
         qkv.stride(0),
         pool,
-        tab,
-        tab.stride(0),
-        tab.stride(1),
-        seq,
-        cu,
-        ctx_len,
+        table,
+        table.stride(0),
+        table.stride(1),
+        lengths,
+        cu_q,
+        ctx_q,
         ctx_kv,
-        nc,
-        ct,
-        genq,
-        hq,
-        hkv,
+        descriptors,
+        nctx,
+        context_rows,
+        gen_q,
+        qkv.size(1) // dim - 2 * kv_heads,
+        kv_heads,
         dim,
-        32,
-        16,
+        page_size,
+        tile,
         num_warps=4,
     )
 
 
-def stage_kv(pool, tab, req, npg, fst, k, v, groups, max_pages, hkv, dim, compact):
+def stage_kv(
+    pool: torch.Tensor,
+    tab: torch.Tensor,
+    req: torch.Tensor,
+    npg: torch.Tensor,
+    fst: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    groups: int,
+    max_pages: int,
+    hkv: int,
+    dim: int,
+    compact: tuple[torch.Tensor, torch.Tensor] | None,
+) -> None:
     starts, lengths = compact if compact is not None else (fst, npg)
     _dequant_kernel[(groups, triton.cdiv(max_pages, 8))](
         pool,

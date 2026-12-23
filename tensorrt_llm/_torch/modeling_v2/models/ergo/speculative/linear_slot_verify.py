@@ -27,13 +27,16 @@ from .linear_block_emission import sample_block_emission, start_program
 from .linear_block_verify import (
     VERIFICATION_FP_OPTIONS,
     _accept_uniforms,
+    _invalid_proposal,
     _place,
+    _positive_residual,
+    _select_prefix,
     zero_padding_rows_inplace,
 )
 from .linear_target_probs import target_probs
 
 if TYPE_CHECKING:
-    from .interface import SpecMetadata
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata
 
 _FLOAT_MAX = tl.constexpr(3.4028234663852886e38)
 
@@ -105,12 +108,9 @@ def _slot_masses(
         proposal = tl.load(q + index, mask=row < length, other=0.0)
         point = (cols == tl.load(tokens + row)).to(tl.float32)
         proposal = tl.where(row < length, proposal, point)
-        # Keep separate FP32 roundings for the multiply and subtract.
-        value = prev * p - proposal
-        residual = tl.where(value < 0.0, 0.0, value)
-        bad = (proposal < 0.0) | (proposal > 1.0) | (proposal != proposal)
+        residual = _positive_residual(p, proposal, prev)
         tl.store(masses + tile * 8 + row, tl.sum(residual, 0))
-        tl.store(invalid + tile * 8 + row, tl.max(bad.to(tl.int32), 0))
+        tl.store(invalid + tile * 8 + row, _invalid_proposal(proposal))
 
 
 @triton.jit
@@ -139,22 +139,12 @@ def _slot_decision(
     tiles = tl.arange(0, vocab // 1024)
     index = tiles[:, None] * 8 + j[None, :]
     mass = tl.sum(tl.load(masses + index), 0)
-    valid = tl.max(tl.load(invalid + index), 0) == 0
-    following = (j + 1) % 8
-    lookahead = tl.gather(mass, following, axis=0)
-    usable = tl.gather(valid.to(tl.int32), following, axis=0) != 0
-    denom = (lookahead + 1.0) - w
-    take = usable & (denom > 0.0)
-    ratio = tl.div_rn(lookahead, tl.where(take, denom, 1.0))
-    h = tl.where(take, ratio, (usable & (denom == 0.0)).to(tl.float32))
-    h = tl.where(j == 7, tl.where(valid, w, 0.0), h)
-    u = _accept_uniforms(seed_ptr, offset_ptr)
-    accepted = tl.max(tl.where(u <= h.to(tl.float64), j + 1, 0), 0)
-    keep = (j == accepted) & valid & (mass > 0.0)
+    bad = tl.max(tl.load(invalid + index), 0)
+    _, accepted, keep = _select_prefix(w, mass, bad, _accept_uniforms(seed_ptr, offset_ptr))
     selected = tl.max(tl.where(j == accepted - 1, w, 0.0), 0)
     tl.store(count, accepted + 1)
     tl.store(selected_weight, tl.where(accepted == 0, 1.0, selected))
-    tl.store(use_residual, tl.max(keep.to(tl.int32), 0))
+    tl.store(use_residual, keep)
 
 
 @triton.jit
@@ -183,8 +173,7 @@ def _slot_emission(
     src = tl.minimum(row, 7)
     proposal = tl.load(q + src * vocab + cols, mask=take & (row < length), other=0.0)
     proposal = tl.where(row < length, proposal, (cols == tl.load(tokens + src)).to(tl.float32))
-    value = tl.load(selected_weight) * p - proposal
-    residual = tl.where(value < 0.0, 0.0, value)
+    residual = _positive_residual(p, proposal, tl.load(selected_weight))
     tl.store(out + cols, tl.where(take, residual, p))
 
 

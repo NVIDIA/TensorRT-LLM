@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
 """PTX primitives for the SM103 projection kernels.
 
@@ -18,13 +19,13 @@ from .paged_attention_ptx import NVVM_CTA_GROUP_MAP, _asm, _ir, _tmem_ptr
 def tma_load_2d(
     dst: Int32, tensor_map: Int64, c0: Int32, c1: Int32, bar: Int32, *, loc=None, ip=None
 ) -> None:
-    """Load an activation tile into shared memory with the default L2 policy."""
+    """Load a tile into shared memory with the default L2 policy."""
     _asm(
         None,
         _ir((Int32(dst), Int64(tensor_map), Int32(c0), Int32(c1), Int32(bar)), loc, ip),
         "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes"
         " [$0], [$1, {$2, $3}], [$4];",
-        "r,l,r,r,r",
+        "r,l,r,r,r,~{memory}",
         loc=loc,
         ip=ip,
     )

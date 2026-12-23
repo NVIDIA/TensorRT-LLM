@@ -70,8 +70,10 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
 }
 
 KvCache::KvCache(KvCacheManager& manager, ScratchTag)
-    : KvCache(Use::kScratch, manager, {}, std::nullopt, std::nullopt, std::nullopt, {}, std::nullopt, std::nullopt,
-        false, std::nullopt, false, 0)
+    : KvCache(Use::kScratch, manager, /*reuseScope=*/{}, /*localityDomainId=*/std::nullopt,
+        /*reuseMatch=*/std::nullopt, /*mId=*/std::nullopt, /*priorityCb=*/{}, /*expectedPromptLength=*/std::nullopt,
+        /*textOnly=*/std::nullopt, /*enableRequestStats=*/false, /*retentionConfig=*/std::nullopt,
+        /*isPrefetch=*/false, /*optionalReuseMaxBacktrack=*/0)
 {
 }
 

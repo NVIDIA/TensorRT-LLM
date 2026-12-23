@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._utils import prefer_pinned
 
 from ...kernels.paged_verify_launch import HEAD_DIM, PAGE
 from .mixed_kv_append import ContextRows
@@ -278,10 +279,14 @@ class PreparedScratchGroup:
             ints.extend(accumulate(qs, initial=0))
             ints.extend(accumulate(kv, initial=0))
             ints.extend(p.first_page for p in call)
+            ints.extend(p.first_page + triton.cdiv(p.kv, PAGE) - 1 for p in call)
         if max(ints) >= 2**31:
             raise ValueError("Context call exceeds the int32 length or scratch index range")
         packed = torch.tensor(
-            ints, dtype=torch.int32, device="cpu", pin_memory=device.type == "cuda"
+            ints,
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=device.type == "cuda" and prefer_pinned(),
         )
         if device.type == "cuda":
             from .step_copy import copy_scratch_descriptors
@@ -289,11 +294,13 @@ class PreparedScratchGroup:
             packed = copy_scratch_descriptors(packed, device)
         calls = []
         for call, (pos, n, mq, mkv) in zip(group.calls, outlines):
-            seq, cu_q, cu_kv, first = packed[pos : pos + 4 * n + 2].split((n, n + 1, n + 1, n))
-            table = (
-                first[:, None]
-                + torch.arange(triton.cdiv(mkv, PAGE), device=device, dtype=torch.int32)[None, :]
+            seq, cu_q, cu_kv, first, last = packed[pos : pos + 5 * n + 2].split(
+                (n, n + 1, n + 1, n, n)
             )
+            # A masked lane of the final 128-token tile can still load a page.
+            # Repeat each request's last visible page in every padding column.
+            cols = torch.arange(4 * triton.cdiv(mkv, 4 * PAGE), device=device, dtype=torch.int32)
+            table = torch.minimum(first[:, None] + cols[None, :], last[:, None])
             calls.append(
                 _ContextCall(
                     call[0].row, call[-1].row + call[-1].count, mq, mkv, seq, cu_q, cu_kv, table
@@ -314,10 +321,11 @@ class ScratchContextReader:
     values: torch.Tensor
     workspace: torch.Tensor
     counter: torch.Tensor
+    enable_pdl: bool
 
     @classmethod
     def prepare(
-        cls, device: torch.device, capacity: int, *, kv_heads: int = 2
+        cls, device: torch.device, capacity: int, *, enable_pdl: bool, kv_heads: int = 2
     ) -> ScratchContextReader:
         if capacity < 1 or kv_heads not in (1, 2):
             raise ValueError(
@@ -331,6 +339,7 @@ class ScratchContextReader:
             torch.zeros_like(keys),
             torch.zeros(128 << 20, device=device, dtype=torch.uint8),
             torch.zeros(1 << 20, device=device, dtype=torch.uint8),
+            enable_pdl,
         )
 
     def read(
@@ -352,8 +361,8 @@ class Bf16ContextRead(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
         Cell(
-            why="two different prefixes in one equal-tile context call",
-            spec={"queries": (5, 9), "kv": (39, 64)},
+            why="the short final request ends at scratch capacity and pads its last KV tile",
+            spec={"queries": (5, 9), "kv": (96, 20)},
         ),
         Cell(
             why="one KV head over a multi-page causal suffix",
@@ -382,7 +391,7 @@ class Bf16ContextRead(OpWrapper):
             window_left=-1,
             out=out,
             kv_layout="HND",
-            enable_pdl=True,
+            enable_pdl=buffers.enable_pdl,
             causal=True,
             multi_ctas_kv_counter_buffer=buffers.counter,
         )
@@ -459,10 +468,12 @@ class Bf16ContextRead(OpWrapper):
             and c.cu_kv.diff().tolist() == kv
         )
         assert max(qs) == c.max_q and max(kv) == c.max_kv and len(qs) == len(kv) == c.table.size(0)
-        for r, (count, n) in enumerate(zip(qs, kv)):
-            assert 0 < count <= n <= c.table.size(1) * PAGE
-            ids = c.table[r, : triton.cdiv(n, PAGE)]
-            assert ((ids >= 0) & (ids < buffers.keys.size(0))).all()
+        assert c.table.size(1) == 4 * triton.cdiv(c.max_kv, 4 * PAGE)
+        assert ((c.table >= 0) & (c.table < buffers.keys.size(0))).all()
+        for r, (count, n) in enumerate(zip(qs, kv, strict=True)):
+            assert 0 < count <= n
+            last = triton.cdiv(n, PAGE) - 1
+            assert (c.table[r, last:] == c.table[r, last]).all()
 
 
 bf16_context_read = Bf16ContextRead()

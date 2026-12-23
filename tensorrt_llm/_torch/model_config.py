@@ -84,13 +84,12 @@ _LINUX_EBADHANDLE = 521
 
 @dataclass(frozen=True)
 class KVCacheLayerSpec:
-    """Unsharded KV geometry and optional storage dtype for one attention layer."""
+    """Model-provided, unsharded KV-cache geometry for one attention layer."""
 
     head_dim: int
     num_kv_heads: int
     num_q_heads: int
     attention_window: Optional[int] = None
-    storage_dtype: Optional[torch.dtype] = None
 
 
 def _get_kv_cache_layer_specs(

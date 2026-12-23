@@ -4,15 +4,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 import torch
 import triton
-import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._utils import prefer_pinned
 
+from ...kernels.paged_kv import append_kv
 from ...kernels.paged_verify_launch import HEAD_DIM, PAGE, QUERY_ROWS
 
 
@@ -77,7 +78,7 @@ class MixedAppendPlan:
             [(r.start, r.count, r.kv_length, r.write_floor) for r in rows],
             dtype=torch.int32,
             device="cpu",
-            pin_memory=device.type == "cuda",
+            pin_memory=device.type == "cuda" and prefer_pinned(),
         )
         if device.type == "cuda":
             from .step_copy import copy_context_descriptors
@@ -106,71 +107,6 @@ class MixedAppendPlan:
         ):
             raise ValueError("Expected one device int32 KV length per active request")
         return lengths[:count]
-
-
-@triton.jit
-def _append_mixed(
-    qkv,
-    pool,
-    table,
-    lengths,
-    descriptor,
-    qkv_stride,
-    request_stride,
-    kv_stride,
-    ncontext,
-    context_tokens,
-    generation_width,
-    HQ: tl.constexpr,
-    HKV: tl.constexpr,
-    D: tl.constexpr,
-    PAGE_SIZE: tl.constexpr,
-    TILE: tl.constexpr,
-):
-    r = tl.program_id(0)
-    tile = tl.program_id(1)
-    row = tile * TILE + tl.arange(0, TILE)
-    is_ctx = r < ncontext
-    if is_ctx:
-        desc = descriptor + r.to(tl.int64) * 4
-        start = tl.load(desc)
-        count = tl.load(desc + 1)
-        length = tl.load(desc + 2)
-        floor = tl.load(desc + 3)
-    else:
-        start = context_tokens + (r - ncontext) * generation_width
-        count = generation_width
-        length = tl.load(lengths + r)
-        floor = 0
-    # An inactive generation lane has no page, irrespective of its position in a captured batch.
-    pos = length - count + row
-    write = (length >= count) & (row < count) & (pos >= floor)
-    row_table = table + r.to(tl.int64) * request_stride
-    dim = tl.arange(0, D)
-    for plane in tl.static_range(2):
-        block = tl.load(row_table + plane * kv_stride + pos // PAGE_SIZE, mask=write, other=0).to(
-            tl.int64
-        )
-        for head in tl.static_range(HKV):
-            src = (start + row).to(tl.int64) * qkv_stride + (HQ + plane * HKV + head) * D
-            dst = ((block * HKV + head) * PAGE_SIZE + pos % PAGE_SIZE) * D
-            values = tl.load(qkv + src[:, None] + dim[None, :], mask=write[:, None], other=0).to(
-                tl.float32
-            )
-            values = tl.minimum(tl.maximum(values, -448.0), 448.0)
-            tl.store(
-                pool + dst[:, None] + dim[None, :],
-                values.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
-                mask=write[:, None],
-            )
-    # Causal context FMHA reads whole V pages. Never clear a suffix in a still-protected page.
-    tail = length % PAGE_SIZE
-    if is_ctx & (tile == 0) & (tail != 0) & (length >= floor):
-        last_v = tl.load(row_table + kv_stride + (length - 1) // PAGE_SIZE).to(tl.int64)
-        slot = tl.arange(0, PAGE_SIZE)
-        for head in tl.static_range(HKV):
-            tail_dst = ((last_v * HKV + head) * PAGE_SIZE + slot) * D
-            tl.store(pool + tail_dst[:, None] + dim[None, :], 0.0, mask=slot[:, None] >= tail)
 
 
 class MixedKvAppend(OpWrapper):
@@ -245,24 +181,16 @@ class MixedKvAppend(OpWrapper):
             raise ValueError("Missing or invalid K/V page table for an active request")
         if any(t.device != pages.device for t in (qkv, table, active, plan.descriptors)):
             raise ValueError("Mixed attention operands must share a device")
-        _append_mixed[(active.numel(), plan.tile_count)](
+        append_kv(
             qkv,
             pages,
             table,
             active,
-            plan.descriptors,
-            qkv.stride(0),
-            table.stride(0),
-            table.stride(1),
-            len(plan.contexts),
-            plan.context_tokens,
-            plan.generation_width,
-            8 * hkv,
-            hkv,
-            HEAD_DIM,
-            PAGE,
-            16,
-            num_warps=4,
+            gen_q=plan.generation_width,
+            nctx=len(plan.contexts),
+            context_rows=plan.context_tokens,
+            tiles=plan.tile_count,
+            descriptors=plan.descriptors,
         )
         return pages
 
@@ -338,7 +266,7 @@ class MixedKvAppend(OpWrapper):
                     touched[block] = max(end, prev_end), min(start, prev_start)
 
 
-def _rows(plan: MixedAppendPlan, lengths: torch.Tensor):
+def _rows(plan: MixedAppendPlan, lengths: torch.Tensor) -> Iterator[ContextRows]:
     yield from plan.contexts
     for i, n in enumerate(plan.active_lengths(lengths)[len(plan.contexts) :].tolist()):
         yield ContextRows(

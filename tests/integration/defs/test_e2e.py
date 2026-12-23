@@ -1206,6 +1206,66 @@ def test_multi_nodes_eval(model_path: str, llm_api_config: Optional[dict[str,
     assert mmlu_accuracy > mmlu_threshold, f"MMLU accuracy {mmlu_accuracy} is less than threshold {mmlu_threshold}"
 
 
+def _run_ergo_collective_rank(script: str, port: int) -> tuple[int, str]:
+    """Use a fresh interpreter so a wedged collective cannot hold the MPI worker."""
+    import socket
+    import sys
+
+    from mpi4py import MPI
+
+    from tensorrt_llm.executor.mpi_session import split_mpi_env
+    from tensorrt_llm.executor.utils import LlmLauncherEnvs
+
+    comm = MPI.COMM_WORLD
+    host = socket.gethostname()
+    hosts = comm.allgather(host)
+    if any(hosts.count(h) != 4 for h in set(hosts)):
+        return comm.rank, f"Expected four ranks per tray, got {hosts}"
+    env, _ = split_mpi_env([*LlmLauncherEnvs, "tllm_mpi_size"])
+    env.update(TLLM_DISABLE_MPI="1",
+               MASTER_ADDR=hosts[0],
+               MASTER_PORT=str(port),
+               RANK=str(comm.rank),
+               WORLD_SIZE=str(comm.size),
+               LOCAL_RANK=str(hosts[:comm.rank].count(host)))
+    try:
+        child = subprocess.run([sys.executable, script],
+                               env=env,
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT,
+                               text=True,
+                               errors="replace",
+                               timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return comm.rank, str(error)
+    if child.returncode:
+        return comm.rank, f"exit {child.returncode}\n{child.stdout[-4000:]}"
+    return comm.rank, ""
+
+
+@pytest.mark.parametrize("world_size", [8, 16], ids=["tp8", "tp16"])
+def test_ergo_collective_joins(world_size: int) -> None:
+    """Compare Ergo decode joins with their references on two or four GB300 trays."""
+    from defs.common import get_free_port_in_ci
+
+    from tensorrt_llm.executor.mpi_session import (RemoteMpiCommSessionClient,
+                                                   get_mpi_world_size)
+    from tensorrt_llm.executor.utils import create_mpi_comm_session
+
+    assert get_mpi_world_size() == world_size
+    session = create_mpi_comm_session(world_size)
+    assert isinstance(session, RemoteMpiCommSessionClient)
+    script = unittest_path() / ("_torch/modeling_v2/models/ergo/ops/comm/"
+                                "_ergo_collective_join_op_matrix.py")
+    results = session.submit_sync(_run_ergo_collective_rank, str(script),
+                                  get_free_port_in_ci())
+    if isinstance(results, BaseException):
+        raise results
+    assert sorted(rank for rank, _ in results) == list(range(world_size))
+    failures = [f"rank {rank}: {err}" for rank, err in results if err]
+    assert not failures, "\n".join(failures)
+
+
 @pytest.mark.skip_less_device_memory(80000)
 @pytest.mark.skip_less_mpi_world_size(2)
 @pytest.mark.parametrize("tp_size,pp_size", [(2, 1), (1, 2)],

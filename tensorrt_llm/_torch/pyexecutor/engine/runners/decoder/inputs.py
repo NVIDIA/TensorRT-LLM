@@ -69,10 +69,11 @@ from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import (
     steady_glue_enabled,
 )
 from tensorrt_llm._torch.speculative import SpecMetadata, get_num_extra_kv_tokens
-from tensorrt_llm._torch.speculative.dflash import ContextDraft, DFlashSpecMetadata, DFlashWorker
+from tensorrt_llm._torch.speculative.dflash import ContextDraft, DFlashSpecMetadata
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 from tensorrt_llm._torch.speculative.interface import (
     INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    SpecWorkerBase,
     get_force_num_accepted_tokens_float,
 )
 from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_lists
@@ -3685,7 +3686,7 @@ class DecoderInputPreparer:
             ):
                 return
             worker = self._get_spec_worker()
-            if isinstance(worker, DFlashWorker) and worker._ergo_draft:
+            if isinstance(worker, SpecWorkerBase) and worker.supports_context_draft:
                 self._context_draft = ContextDraft(request.py_request_id, request.py_seq_slot)
                 metadata.context_draft = self._context_draft
         elif (

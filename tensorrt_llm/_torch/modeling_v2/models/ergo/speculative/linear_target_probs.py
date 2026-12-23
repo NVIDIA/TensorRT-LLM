@@ -24,7 +24,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
+
 from .linear_block_verify import VERIFICATION_FP_OPTIONS
 
 __all__ = ["target_probs"]

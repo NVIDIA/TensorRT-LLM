@@ -1,4 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team
 # SPDX-License-Identifier: Apache-2.0
 """PTX primitives for SM103 paged attention.
 
@@ -138,7 +140,7 @@ def tmem_ld_red_max(row, col, num: int, *, loc=None, ip=None):
         llvm.StructType.get_literal([f32] * (num + 1)),
         [tmem.ir_value(loc=loc, ip=ip)],
         f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 {{{regs}}}, ${num}, [${num + 1}];",
-        ",".join(["=f"] * (num + 1)) + ",r",
+        ",".join(["=f"] * (num + 1)) + ",r,~{memory}",
         has_side_effects=True,
         loc=loc,
         ip=ip,
@@ -346,7 +348,7 @@ def st_g_f32(addr: Int64, a: Float32, *, loc=None, ip=None) -> None:
         None,
         _ir((Int64(addr), Float32(a)), loc, ip),
         "st.global.f32 [$0], $1;",
-        "l,f",
+        "l,f,~{memory}",
         loc=loc,
         ip=ip,
     )
@@ -422,20 +424,6 @@ def atom_acq_rel_add_u32(addr: Int64, v: Uint32, *, loc=None, ip=None) -> Uint32
 
 
 @dsl_user_op
-def atom_relaxed_add_u32(addr: Int64, v: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        _asm(
-            T.i32(),
-            _ir((Int64(addr), Uint32(v)), loc, ip),
-            "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r",
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
 def ld_acquire_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
     return Uint32(
         _asm(
@@ -458,7 +446,12 @@ def nanosleep(ns: int, *, loc=None, ip=None) -> None:
 def ld_s_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
     return Float32(
         _asm(
-            T.f32(), _ir((Int32(addr),), loc, ip), "ld.shared.f32 $0, [$1];", "=f,r", loc=loc, ip=ip
+            T.f32(),
+            _ir((Int32(addr),), loc, ip),
+            "ld.shared.f32 $0, [$1];",
+            "=f,r,~{memory}",
+            loc=loc,
+            ip=ip,
         )
     )
 
@@ -483,7 +476,7 @@ def st_s_v4f32(
         None,
         _ir((Int32(addr), Float32(a), Float32(b), Float32(c), Float32(d)), loc, ip),
         "st.shared.v4.f32 [$0], {$1, $2, $3, $4};",
-        "r,f,f,f,f",
+        "r,f,f,f,f,~{memory}",
         loc=loc,
         ip=ip,
     )
@@ -496,7 +489,7 @@ def ld_s_v4f32(addr: Int32, *, loc=None, ip=None):
         st,
         _ir((Int32(addr),), loc, ip),
         "ld.shared.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,r",
+        "=f,=f,=f,=f,r,~{memory}",
         loc=loc,
         ip=ip,
     )

@@ -4,15 +4,21 @@
 ergo_feed_forward_join) and their two helpers."""
 
 import zlib
+from collections.abc import Callable
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
     ergo_feed_forward_join as join_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
     ergo_gated_residual as op,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
+    ergo_gated_residual_for_experts as expert_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
     ergo_prenorm as prenorm_op,
@@ -32,6 +38,7 @@ pytestmark = pytest.mark.skipif(
 
 # Ergo's rms_norm_eps.
 EPS = 1e-12
+SMS = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 BF16 = torch.bfloat16
 
 # The fp32 stream against fp64, scored in fp32 ulp of each row's largest output. A kernel's
@@ -136,8 +143,9 @@ def _g64(scale: torch.Tensor) -> torch.Tensor:
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     args = _build(cell.spec, _seed(cell.why))
-    stream, nxt = op(*args)
-    ref_stream, ref_next = op.reference(*args)
+    sms = SMS if cell.spec.get("persistent") else 0
+    stream, nxt = op(*args, prefill_sms=sms)
+    ref_stream, ref_next = op.reference(*args, prefill_sms=sms)
     shape = (cell.spec["tokens"], cell.spec["hidden"])
     assert stream.shape == shape and nxt.shape == shape
     assert stream.dtype == torch.float32, "the residual stream stays fp32"
@@ -146,6 +154,24 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     _report(f"gated residual next, {cell.why[:32]}", nxt, ref_next)
     assert_within_ulp(stream, ref_stream, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
     assert_within_ulp(nxt, ref_next, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
+
+
+@pytest.mark.parametrize("cell", expert_op.CELLS, ids=lambda c: c.why)
+def test_quantized_join(
+    cell: Cell,
+    certifying: Callable[[OpWrapper], None],  # noqa: F811
+) -> None:
+    certifying(expert_op)
+    branch, residual, norm, b, r, next_weight, eps, _ = _build(cell.spec, _seed(cell.why))
+    args = branch, residual, norm, b, r, next_weight, eps, SMS
+    stream, nxt, data, scales = expert_op(*args, enable_pdl=cell.spec.get("pdl", False))
+    ref_stream, ref_next, _, _ = expert_op.reference(*args)
+    assert_within_ulp(stream, ref_stream, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
+    assert_within_ulp(nxt, ref_next, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
+    # The quantizer reads the rounded BF16 rows, which can differ from the FP64 reference.
+    expected_data, expected_scales = mxfp8_quantize.reference(nxt, False)
+    assert torch.equal(data.view(torch.uint8), expected_data.view(torch.uint8))
+    assert torch.equal(scales, expected_scales)
 
 
 @pytest.mark.parametrize("cell", prenorm_op.CELLS, ids=[c.why[:48] for c in prenorm_op.CELLS])
@@ -165,8 +191,9 @@ def test_prenorm_certified_cells(cell, certifying) -> None:  # noqa: F811
 def test_feed_forward_join_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(join_op)
     args = _build_join(cell.spec, _seed(cell.why))
-    stream, nxt = join_op(*args)
-    ref_stream, ref_next = join_op.reference(*args)
+    sms = SMS if cell.spec.get("persistent") else 0
+    stream, nxt = join_op(*args, prefill_sms=sms)
+    ref_stream, ref_next = join_op.reference(*args, prefill_sms=sms)
     shape = (cell.spec["tokens"], cell.spec["hidden"])
     assert stream.shape == shape and stream.dtype == torch.float32
     assert nxt.shape == shape and nxt.dtype == cell.spec["dtype"]
