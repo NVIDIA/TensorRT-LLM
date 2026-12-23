@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -108,6 +109,25 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
     """Use compact prefill scratch for generation and allow larger direct requests."""
 
     step_targets = (PrefillTarget, DecodeTarget)
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+        mapping = self.model.model_config.mapping
+        # All ranks must enter the same setup collectives, including ranks with no live requests.
+        ready = (
+            self.spec_worker is not None
+            and self.draft_model is not None
+            and not torch.are_deterministic_algorithms_enabled()
+            and os.environ.get("FORCE_DETERMINISTIC") != "1"
+        )
+        if not all(MnnvlMemory.get_comm(mapping).allgather(ready)):
+            return
+        if self.model.comm is not None:
+            from ..speculative.ergo_draft_projections import prepare_draft_mlp
+
+            self.spec_worker.block_mlp = prepare_draft_mlp(self.draft_model, mapping)
 
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:

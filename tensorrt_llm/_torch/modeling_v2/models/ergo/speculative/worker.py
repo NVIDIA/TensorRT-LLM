@@ -68,6 +68,28 @@ class ErgoDSparkWorker(DSparkWorker):
 
     _tp_sample_mapping: Mapping | None = None
     _ancestral_sampler: "FilteredMarkovSampler | None" = None
+    block_mlp: Callable | None = None
+
+    def _draft_block_forward(
+        self, draft_model: nn.Module, attn_metadata: TrtllmAttentionMetadata, **block_inputs
+    ) -> torch.Tensor:
+        # A decode graph fixes the same padded counts on the entire attention-DP group.
+        if (
+            self.block_mlp is not None
+            and attn_metadata.is_cuda_graph
+            and not attn_metadata.num_contexts
+        ):
+            batch = attn_metadata.num_seqs
+            rows = attn_metadata.all_rank_num_tokens
+            if (
+                1 <= batch <= 10
+                and rows is not None
+                and len(rows) == 16
+                and all(n == batch * 9 for n in rows)
+                and block_inputs["noise_embedding"].shape == (batch, 8, 8192)
+            ):
+                block_inputs["block_mlp"] = self.block_mlp
+        return super()._draft_block_forward(draft_model, attn_metadata, **block_inputs)
 
     def enable_fused_ancestral_sampling(self, draft_model: nn.Module) -> bool:
         """Prepare a filtered Markov sampler after loading the draft head on all TP ranks."""
