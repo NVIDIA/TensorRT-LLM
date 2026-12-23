@@ -120,10 +120,17 @@ class CopySite(CopySiteEnum):
     # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
     PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
-    # TrtllmAttentionMetadata.
+    # Attention metadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    # TrtllmCoreMetadata reads the base lengths and applies offsets immediately.
+    ATTN_BASE_SEQ_LENS = ("attn.base_seq_lens", Direction.H2D)
+    ATTN_BASE_KV_LENS = ("attn.base_kv_lens", Direction.H2D)
+    ATTN_SEQ_LENS_FROM_BASE = ("attn.seq_lens_from_base", Direction.D2D)
+    ATTN_KV_LENS_FROM_BASE = ("attn.kv_lens_from_base", Direction.D2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
+    DSA_EXPANDED_KV_LENS = ("dsa.expanded_kv_lens", Direction.D2D)
+    DSA_EXPANDED_BLOCK_TABLE = ("dsa.expanded_block_table", Direction.D2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
     RECURRENT_DUMMY_MASK = ("recurrent.dummy_mask", Direction.H2D)
