@@ -45,6 +45,7 @@ __all__ = [
     "claim_attention_metadata",
     "claim_buffer_pool",
     "claim_module_memory",
+    "claim_sampler_runtime",
     "claimed_modules",
     "claimed_runtime_storage_spans",
     "claimed_runtime_storages",
@@ -434,6 +435,77 @@ def forget_claims_of(token: object) -> None:
         stale = [key for key, (owner_token, _) in _claimed_owners.items() if owner_token is token]
         for key in stale:
             del _claimed_owners[key]
+
+
+def _collect_sampler_runtime_pointers(
+    sampler: object,
+    found: list[_StorageSpan],
+    label: str,
+    device_index: int | None,
+) -> None:
+    """Collect lazy serving-time CUDA tensors owned by ``TorchSampler``."""
+    penalty_handler = getattr(sampler, "_penalty_handler", None)
+    penalty_store = getattr(penalty_handler, "store", None) if penalty_handler is not None else None
+    if penalty_store is not None:
+        for attr in (
+            "counts_cuda",
+            "presence_prefix_cuda",
+            "request_offsets_cuda",
+            "request_num_steps_cuda",
+            "request_num_beams_cuda",
+        ):
+            val = getattr(penalty_store, attr, None)
+            if isinstance(val, torch.Tensor):
+                _append_storage_span(found, val, label, device_index=device_index)
+
+    bias_cache = getattr(sampler, "_embedding_bias_cache", None)
+    if bias_cache is not None:
+        slot_allocations = getattr(bias_cache, "_slot_allocations", None)
+        if isinstance(slot_allocations, dict):
+            seen_ids: set[int] = set()
+            for alloc in list(slot_allocations.values()):
+                tensor = getattr(alloc, "tensor", None)
+                if isinstance(tensor, torch.Tensor) and id(tensor) not in seen_ids:
+                    seen_ids.add(id(tensor))
+                    _append_storage_span(found, tensor, label, device_index=device_index)
+        batch_meta = getattr(bias_cache, "_cached_batch_meta", None)
+        if isinstance(batch_meta, torch.Tensor):
+            _append_storage_span(found, batch_meta, label, device_index=device_index)
+
+    store = getattr(sampler, "store", None)
+    beam_store = getattr(store, "beam_search_store", None) if store is not None else None
+    cba = getattr(beam_store, "cba", None) if beam_store is not None else None
+    if cba is not None:
+        for attr in (
+            "cba_tokens",
+            "cba_cum_log_probs",
+            "cba_normed_scores",
+            "cba_lengths",
+            "cba_caps",
+            "original_log_probs",
+            "cba_log_probs",
+        ):
+            val = getattr(cba, attr, None)
+            if isinstance(val, torch.Tensor):
+                _append_storage_span(found, val, label, device_index=device_index)
+
+
+def claim_sampler_runtime(sampler: object) -> bool:
+    """Attribute lazily-allocated CUDA tensors owned by ``sampler`` to ``"sampler"``.
+
+    Covers serving-time lazy allocations created after startup tag freezing
+    (``PenaltyStore`` occurrence workspaces, ``EmbeddingBiasCache`` packed bias
+    buffers, and ``BeamSearchStore.cba`` candidate-beam tensors).
+
+    Args:
+        sampler: Sampler instance whose lazy CUDA tensors should be attributed
+            to ``Category.SAMPLER`` when a memory report is built.
+
+    Returns:
+        ``True`` if ``sampler`` was weakly registered, ``False`` if it cannot be
+        weakly referenced or belongs to an unmonitored executor.
+    """
+    return _claim_owner(sampler, _collect_sampler_runtime_pointers, "sampler")
 
 
 def claim_buffer_pool(pool: Buffers) -> bool:

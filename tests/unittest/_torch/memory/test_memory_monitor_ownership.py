@@ -1127,9 +1127,10 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
         observed_on_oom.extend(claimed_runtime_storages(device_index=0))
         raise torch.OutOfMemoryError("simulated page-table OOM")
 
-    monkeypatch.setattr(fi_backend_mod.torch, "empty", _oom_on_page_table)
-    with pytest.raises(torch.OutOfMemoryError, match="simulated page-table OOM"):
-        fi_meta._post_init_with_buffers(None)
+    with monkeypatch.context() as oom_mp:
+        oom_mp.setattr(fi_backend_mod.torch, "empty", _oom_on_page_table)
+        with pytest.raises(torch.OutOfMemoryError, match="simulated page-table OOM"):
+            fi_meta._post_init_with_buffers(None)
     assert (fi_oom_addr, ATTENTION_WORKSPACE) in observed_on_oom
     del fi_meta
     gc.collect()
@@ -1141,5 +1142,77 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
         p
         for p, _ in claimed_runtime_storages(device_index=0)
         if p in (ws_addr, ws_addr_new, buf_addr, cross_addr, added_buf_addr, graph_addr, live_addr)
+    ]
+    assert not claims_mod._claimed_owners
+
+    # 9. Sampler lazy serving-time buffers (PenaltyStore, EmbeddingBiasCache, BeamSearchStore.cba)
+    #    are weakly attributed under Category.SAMPLER ("sampler") without keeping the sampler alive.
+    from tensorrt_llm._torch.memory.monitor.claims import claim_sampler_runtime
+
+    p_counts_addr = 0x7600_0000
+    p_prefix_addr = 0x7700_0000
+    bias_shared_addr = 0x7800_0000
+    bias_meta_addr = 0x7900_0000
+    cba_tok_addr = 0x7A00_0000
+    cba_lp_addr = 0x7B00_0000
+    shared_bias_tensor = _fake_cuda(bias_shared_addr)
+    fake_sampler = _WeakObj(
+        _penalty_handler=SimpleNamespace(
+            store=SimpleNamespace(
+                counts_cuda=_fake_cuda(p_counts_addr),
+                presence_prefix_cuda=_fake_cuda(p_prefix_addr),
+            )
+        ),
+        _embedding_bias_cache=SimpleNamespace(
+            _slot_allocations={
+                0: SimpleNamespace(tensor=shared_bias_tensor),
+                1: SimpleNamespace(tensor=shared_bias_tensor),
+            },
+            _cached_batch_meta=_fake_cuda(bias_meta_addr),
+        ),
+        store=SimpleNamespace(
+            beam_search_store=SimpleNamespace(
+                cba=SimpleNamespace(
+                    cba_tokens=_fake_cuda(cba_tok_addr),
+                    cba_log_probs=_fake_cuda(cba_lp_addr),
+                )
+            )
+        ),
+    )
+    assert claim_sampler_runtime(fake_sampler) is True
+    sampler_claims = claimed_runtime_storages(device_index=0)
+    for addr in (
+        p_counts_addr,
+        p_prefix_addr,
+        bias_shared_addr,
+        bias_meta_addr,
+        cba_tok_addr,
+        cba_lp_addr,
+    ):
+        assert (addr, "sampler") in sampler_claims
+    # Deduplicated bias tensor shared across two slots must only be claimed once.
+    assert sampler_claims.count((bias_shared_addr, "sampler")) == 1
+    sampler_by_tag, _ = live_attribution(
+        TagSnapshot(supported=True),
+        [{"segment_pool_id": (0, 0), "blocks": [_blk(p_counts_addr), _blk(cba_tok_addr)]}],
+        device_index=0,
+    )
+    assert sampler_by_tag.get("sampler") == 2 * size
+    sampler_entries = [e for e in _tag_entries(sampler_by_tag) if e.category is Category.SAMPLER]
+    assert len(sampler_entries) == 1 and sampler_entries[0].size_bytes == 2 * size
+    del fake_sampler, shared_bias_tensor
+    gc.collect()
+    assert not [
+        p
+        for p, _ in claimed_runtime_storages(device_index=0)
+        if p
+        in (
+            p_counts_addr,
+            p_prefix_addr,
+            bias_shared_addr,
+            bias_meta_addr,
+            cba_tok_addr,
+            cba_lp_addr,
+        )
     ]
     assert not claims_mod._claimed_owners

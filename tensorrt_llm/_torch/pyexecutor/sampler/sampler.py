@@ -710,6 +710,13 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             make_side_stream_copier=self._make_side_stream_copier,
         )
 
+        # Register weak-reference runtime attribution so lazily allocated
+        # serving-time buffers (PenaltyStore, EmbeddingBiasCache, BeamSearchStore.cba)
+        # report under Category.SAMPLER instead of unattributed live memory.
+        from ...memory.monitor.claims import claim_sampler_runtime
+
+        claim_sampler_runtime(self)
+
     @property
     def _use_beam_search(self) -> bool:
         return self.max_beam_width > 1

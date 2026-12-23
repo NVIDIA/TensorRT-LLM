@@ -63,8 +63,10 @@ from tensorrt_llm._torch.pyexecutor._util import (
     KvCacheCreator,
     compute_max_num_sequences,
     create_torch_sampler_args,
+    get_beam_search_store,
     get_overlap_headroom_penalty_workspace_bytes,
     get_penalty_store,
+    get_unmaterialized_beam_cba_bytes,
     is_disagg_enabled,
     kv_cache_manager_v2_incompatible_features,
     resolve_max_num_sequences,
@@ -79,6 +81,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_RE
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.model_engine import resolve_mrope_position_deltas_cache
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.sampler.beam_search import BeamSearchStore
 from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyStore
 from tensorrt_llm._torch.pyexecutor.seq_slot_manager import SeqSlotManager
 from tensorrt_llm.llmapi.llm_args import (
@@ -1156,6 +1159,69 @@ def test_kv_estimation_reserves_the_headroom_penalty_workspace(enable_overlap_he
     assert creator._get_penalty_workspace_reserve(SimpleNamespace(sampler=SimpleNamespace())) == 0
     # Nor does a mocked executor, as the KV-estimation tests pass in.
     assert creator._get_penalty_workspace_reserve(Mock()) == 0
+
+
+def test_kv_estimation_reserves_unmaterialized_beam_cba_and_skips_when_materialized():
+    """Unmaterialized BeamSearchStore.cba bytes are reserved and drop to 0 once allocated."""
+    max_batch_size, max_beam_width, max_seq_len, vocab_size = 8, 4, 32, 1000
+    beam_store = BeamSearchStore.create(
+        cache_indirection_shape=(max_batch_size, max_beam_width, max_seq_len),
+        max_num_sequences=max_batch_size,
+        max_beam_width=max_beam_width,
+        device="cpu",
+    )
+    sampler = SimpleNamespace(
+        _penalty_handler=SimpleNamespace(store=_penalty_store(max_batch_size, max_beam_width)),
+        store=SimpleNamespace(beam_search_store=beam_store),
+    )
+    assert get_beam_search_store(sampler) is beam_store
+    assert get_beam_search_store(SimpleNamespace()) is None
+    assert get_beam_search_store(Mock()) is None
+
+    creator = _new_cache_creator()
+    creator._mapping = Mapping(world_size=1, tp_size=1, pp_size=1)
+    creator._max_batch_size = max_batch_size
+    creator._llm_args = SimpleNamespace(disable_overlap_scheduler=False)
+    creator._model_engine = SimpleNamespace(
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(pretrained_config=SimpleNamespace(vocab_size=vocab_size))
+        )
+    )
+    py_executor = SimpleNamespace(sampler=sampler)
+
+    expected_cba = (
+        max_batch_size * max_beam_width * max_seq_len * 12
+        + max_batch_size * max_beam_width * 12
+        + max_batch_size * 4
+    )
+    assert get_unmaterialized_beam_cba_bytes(beam_store) == expected_cba
+    assert creator._get_penalty_workspace_reserve(py_executor) == expected_cba
+
+    # Once ensure_cba() runs, the real tensors are already counted in peak memory -> reserve 0.
+    cba = beam_store.ensure_cba()
+    actual_bytes = sum(
+        t.numel() * t.element_size()
+        for t in (
+            cba.cba_tokens,
+            cba.cba_cum_log_probs,
+            cba.cba_normed_scores,
+            cba.cba_lengths,
+            cba.cba_caps,
+            cba.original_log_probs,
+            cba.cba_log_probs,
+        )
+    )
+    assert actual_bytes == expected_cba
+    assert get_unmaterialized_beam_cba_bytes(beam_store) == 0
+    assert creator._get_penalty_workspace_reserve(py_executor) == 0
+
+    # Similarly, once PenaltyStore.counts_cuda is already materialized, do not double-reserve.
+    seats_with_headroom = 2 * max_batch_size
+    pstore = _penalty_store(seats_with_headroom, max_beam_width)
+    p_exec = SimpleNamespace(sampler=_sampler_with(pstore))
+    assert creator._get_penalty_workspace_reserve(p_exec) > 0
+    pstore.ensure_workspace(vocab_size=vocab_size, needs_prefix=False)
+    assert creator._get_penalty_workspace_reserve(p_exec) == 0
 
 
 def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):

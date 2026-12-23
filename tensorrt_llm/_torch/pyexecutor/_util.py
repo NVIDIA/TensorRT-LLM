@@ -126,6 +126,7 @@ from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
                                ResourceManager, ResourceManagerType)
 from .runtime_hooks import runtime_hooks_of
 from .sampler import TorchSampler
+from .sampler.beam_search import BeamSearchStore
 from .sampler.penalties import PenaltyStore
 from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
                         KVCacheV2Scheduler, MultimodalEagerEncoderScheduler,
@@ -856,6 +857,32 @@ def get_penalty_store(sampler) -> Optional[PenaltyStore]:
     penalty_handler = getattr(sampler, "_penalty_handler", None)
     store = getattr(penalty_handler, "store", None)
     return store if isinstance(store, PenaltyStore) else None
+
+
+def get_beam_search_store(sampler) -> Optional[BeamSearchStore]:
+    """Return the sampler's ``BeamSearchStore``, or None if beam search is inactive."""
+    store = getattr(sampler, "store", None)
+    beam_store = getattr(store, "beam_search_store", None)
+    return beam_store if isinstance(beam_store, BeamSearchStore) else None
+
+
+def get_unmaterialized_beam_cba_bytes(beam_store: BeamSearchStore) -> int:
+    """Bytes ``BeamSearchStore.ensure_cba()`` will allocate if not yet materialized.
+
+    The CBA tensors (``cba_tokens`` int32, ``original_log_probs`` fp32,
+    ``cba_log_probs`` fp32, plus per-beam/per-sequence scalar tables) are
+    allocated lazily on the first beam-search request. Normal KV profiling
+    exercises beam search and materializes them; when estimation is skipped or
+    did not materialize ``cba``, reserve their size up front.
+    """
+    if beam_store.cba is not None:
+        return 0
+    num_sequences, max_beam_width, seq_len = beam_store.original_tokens.shape
+    full = num_sequences * max_beam_width * seq_len
+    per_beam = num_sequences * max_beam_width
+    return (full * (torch.int32.itemsize + 2 * torch.float32.itemsize) +
+            per_beam * (2 * torch.float32.itemsize + torch.int32.itemsize) +
+            num_sequences * torch.int32.itemsize)
 
 
 def get_mla_context_workspace_kv_len_cap(
@@ -2126,26 +2153,33 @@ class KvCacheCreator:
         return reserve
 
     def _get_penalty_workspace_reserve(self, py_executor) -> int:
-        """Reserve the overlap-headroom seats' penalty workspace.
+        """Reserve unmaterialized lazy sampler workspaces for KV sizing.
 
-        Sized from the profiling executor's own ``PenaltyStore``, so it follows
-        the sampler that will serve. See
-        ``get_overlap_headroom_penalty_workspace_bytes``.
+        Covers the overlap-headroom seats' ``PenaltyStore`` occurrence workspace
+        (see ``get_overlap_headroom_penalty_workspace_bytes``) plus any
+        unmaterialized ``BeamSearchStore.cba`` candidate-beam tables (see
+        ``get_unmaterialized_beam_cba_bytes``). Sized from the profiling
+        executor's own sampler stores so it follows the sampler that will serve.
         """
-        store = get_penalty_store(getattr(py_executor, "sampler", None))
-        if store is None:
-            return 0
-        return get_overlap_headroom_penalty_workspace_bytes(
-            max_num_sequences=store.max_num_sequences,
-            num_sequences_without_headroom=compute_max_num_sequences(
-                self._mapping,
-                self._max_batch_size,
-                self._llm_args.disable_overlap_scheduler,
-                enable_overlap_headroom=False,
-                gen_preemption_headroom=self._gen_preemption_headroom),
-            max_beam_width=store.max_beam_width,
-            vocab_size=resolve_vocab_size(
-                self._model_engine.model.model_config.pretrained_config))
+        sampler = getattr(py_executor, "sampler", None)
+        reserve = 0
+        store = get_penalty_store(sampler)
+        if store is not None and store.counts_cuda is None:
+            reserve += get_overlap_headroom_penalty_workspace_bytes(
+                max_num_sequences=store.max_num_sequences,
+                num_sequences_without_headroom=compute_max_num_sequences(
+                    self._mapping,
+                    self._max_batch_size,
+                    self._llm_args.disable_overlap_scheduler,
+                    enable_overlap_headroom=False,
+                    gen_preemption_headroom=self._gen_preemption_headroom),
+                max_beam_width=store.max_beam_width,
+                vocab_size=resolve_vocab_size(
+                    self._model_engine.model.model_config.pretrained_config))
+        beam_store = get_beam_search_store(sampler)
+        if beam_store is not None:
+            reserve += get_unmaterialized_beam_cba_bytes(beam_store)
+        return reserve
 
     def _get_token_num_for_estimation(self) -> int:
         """Compute KV cache capacity required for estimate_max_kv_cache_tokens to succeed."""
