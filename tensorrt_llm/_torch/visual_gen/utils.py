@@ -25,6 +25,9 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell._deco_eligibility import (
+    indexed_device,
+)
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 
 
@@ -51,10 +54,7 @@ def modality_tags(*runs: tuple[Modality, int], device: torch.device | str) -> to
     if torch.compiler.is_compiling():
         # Dynamo traces the build into the graph: no cache, no sync, no graph break.
         return _build_tags(runs, device)
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        # The cache key must name one GPU.
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = indexed_device(device)
     if device.type == "cuda" and torch.cuda.current_stream(device).is_capturing():
         # Build the same non-inference tensor kind as the cached warmup tags so compiled guards match.
         with torch.inference_mode(False):

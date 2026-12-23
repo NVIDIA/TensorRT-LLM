@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .._deco_eligibility import indexed_device as _indexed
 from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
 from .runtime import Basis, not_under_capture
@@ -157,14 +158,6 @@ def _sample_count(s: int, pair: tuple[int, int], rate: float | None, min_rows: i
     elif type(min_rows) is not int or min_rows < 1:
         raise ValueError(f"min_rows must be an int from 1 up, got {min_rows!r}")
     return max(rows, min_rows)
-
-
-def _indexed(device: torch.device | str) -> torch.device:
-    """Return the device with its index ("cuda": the current CUDA device), so that cached tensors stay per device."""
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
-    return device
 
 
 def _version(tensor: torch.Tensor | None) -> int | None:
