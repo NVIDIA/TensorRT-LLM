@@ -15,6 +15,8 @@ PAGE_TOKENS = 32
 QUERY_TILE = 256
 # Minimum causal query/key pairs per exchanged key token.
 HEAD_SHARE_MIN_ROWS = 1024
+# One 16-row tile for each of 128 attention units.
+SHARED_QUERY_ROWS = 2048
 # Express the cost of moving one BF16 K/V token across the two trays
 # in equivalent query rows on SM103. Charge for the entire last page.
 _HEAD_TRANSFER_ROWS = 768
@@ -80,7 +82,7 @@ def _page_groups(pages: Sequence[int], capacity: int) -> Iterator[slice]:
 
 def shared_head_owners(
     batches: Sequence[tuple[list[int], list[int]]], scratch_pages: int
-) -> tuple[tuple[int, int, slice], ...]:
+) -> tuple[tuple[int, slice], ...]:
     """Choose at most one stage per rank to share, in descending order of rank load.
 
     All ranks see the same request lengths in rank order. The shared stage stays
@@ -104,7 +106,7 @@ def shared_head_owners(
         # Maximize work removed from the owner after charging its own head and transfers.
         gain = 0
         choice = None
-        for stage, requests in enumerate(_page_groups(pages, scratch_pages)):
+        for requests in _page_groups(pages, scratch_pages):
             load = sum(work[rank][requests])
             if load < 64 * 1024**2 or load < HEAD_SHARE_MIN_ROWS * sum(kv[requests]):
                 continue
@@ -112,11 +114,11 @@ def shared_head_owners(
             saved = (len(batches) - 1) * load - transfer
             if saved > gain:
                 gain = saved
-                choice = stage, requests, load, transfer
+                choice = requests, load, transfer
         if choice is None:
             break
-        stage, requests, load, transfer = choice
-        owners.append((rank, stage, requests))
+        requests, load, transfer = choice
+        owners.append((rank, requests))
         shared += load + transfer
         residual = max(residual, loads[rank] - load)
         cost = max(residual, loads[next_rank]) + ceildiv(shared, len(batches))
@@ -125,6 +127,53 @@ def shared_head_owners(
             best = cost
     # Leave headroom for the two synchronization points per layer.
     return tuple(owners[:count]) if 4 * best < 3 * peak else ()
+
+
+def shared_head_chunks(
+    batches: Sequence[tuple[list[int], list[int]]], scratch_pages: int
+) -> tuple[tuple[int, int], ...]:
+    """Offload whole 2,048-row requests until the remaining slowest rank and peer work balance."""
+    # Under light load the two barriers can outweigh a per-request split.
+    if sum(sum(q) for q, _ in batches) < 2 * SHARED_QUERY_ROWS * len(batches):
+        return ()
+    loads = []
+    candidates = []
+    for q, kv in batches:
+        loads.append(sum(n * (2 * k - n + 1) // 2 for n, k in zip(q, kv, strict=True)))
+        candidates.append(
+            {
+                i: k
+                for i, (n, k) in enumerate(zip(q, kv, strict=True))
+                if n == SHARED_QUERY_ROWS and k >= 32768
+            }
+        )
+    peak = best = max(loads)
+    used = [0] * len(batches)
+    chosen = []
+    shared = count = 0
+    # Process the same deterministic prefix on every rank, including ranks with no local queries.
+    while True:
+        rank = max(range(len(loads)), key=loads.__getitem__)
+        options = candidates[rank]
+        if not options:
+            break
+        request = max(options, key=options.__getitem__)
+        k = options.pop(request)
+        pages = ceildiv(k, PAGE_TOKENS)
+        if used[rank] + pages > scratch_pages:
+            continue
+        used[rank] += pages
+        chosen.append((rank, request))
+        n = SHARED_QUERY_ROWS
+        work = n * (2 * k - n + 1) // 2
+        loads[rank] -= work
+        # FP8 halves the transfer cost. Both BF16 Q and O have eight heads per KV head.
+        shared += work + (pages * PAGE_TOKENS + 16 * n) * (_HEAD_TRANSFER_ROWS // 2)
+        cost = max(loads) + ceildiv(shared, len(batches))
+        if cost < best:
+            best, count = cost, len(chosen)
+    # Avoid the two synchronization points when savings are small.
+    return tuple(chosen[:count]) if 16 * best < 15 * peak else ()
 
 
 @dataclass(frozen=True)
@@ -303,7 +352,11 @@ class ContextPlan:
 
 
 def plan_context(
-    limits: Limits, query_lengths: Sequence[int], kv_lengths: Sequence[int]
+    limits: Limits,
+    query_lengths: Sequence[int],
+    kv_lengths: Sequence[int],
+    *,
+    shared: frozenset[int] = frozenset(),
 ) -> ContextPlan:
     """Group complete KV histories by staging capacity, and partition only query rows for FMHA."""
     if len(query_lengths) != len(kv_lengths) or len(query_lengths) > limits.max_requests:
@@ -317,11 +370,13 @@ def plan_context(
     ):
         raise ValueError("invalid context query or KV length")
     starts = tuple(accumulate(query_lengths, initial=0))
-    pages = tuple(ceildiv(k, PAGE_TOKENS) for k in kv_lengths)
+    if shared and limits.query_heads != 64:
+        raise ValueError("Only eight-way attention DP can omit shared requests")
+    pages = tuple(0 if i in shared else ceildiv(k, PAGE_TOKENS) for i, k in enumerate(kv_lengths))
     stages = []
     for group in _page_groups(pages, limits.scratch_pages):
-        reqs = tuple(range(group.start, group.stop))
-        counts = pages[group]
+        reqs = tuple(i for i in range(group.start, group.stop) if pages[i])
+        counts = tuple(pages[i] for i in reqs)
         first = tuple(accumulate(counts, initial=0))[:-1]
         calls = []
         current = []
@@ -357,7 +412,9 @@ def plan_context(
                 n = min(limits.rows_per_piece, q - offset)
                 nt = ceildiv(n, QUERY_TILE)
                 if current and (
-                    nt != tiles or (len(current) + 1) * nt * limits.query_heads > limits.sms
+                    nt != tiles
+                    or (len(current) + 1) * nt * limits.query_heads > limits.sms
+                    or current[-1].step_row + current[-1].rows != starts[r] + offset
                 ):
                     calls.append(Call(tuple(current)))
                     current = []

@@ -31,7 +31,14 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.quantization import QuantMode
 
-from .context_plan import HEAD_SHARE_MIN_ROWS, Limits, plan_context, shared_head_owners
+from .context_plan import (
+    HEAD_SHARE_MIN_ROWS,
+    SHARED_QUERY_ROWS,
+    Limits,
+    plan_context,
+    shared_head_chunks,
+    shared_head_owners,
+)
 from .kernels.paged_verify import PagedVerifyPlan
 from .kernels.paged_verify_launch import MAX_UNITS, QUERY_ROWS
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
@@ -99,10 +106,16 @@ class Context(NamedTuple):
 
 
 def _prepare_context(
-    limits: Limits, q: list[int], kv: list[int], device: torch.device, ordinals: torch.Tensor
+    limits: Limits,
+    q: list[int],
+    kv: list[int],
+    device: torch.device,
+    ordinals: torch.Tensor,
+    *,
+    shared: frozenset[int] = frozenset(),
 ) -> Context:
     """Upload disjoint operands once per live batch, before any layer or graph break reads them."""
-    plan = plan_context(limits, q, kv)
+    plan = plan_context(limits, q, kv, shared=shared)
     words = plan.table_words
     counts = []
 
@@ -213,11 +226,12 @@ def _attend_paged(
 
 class _HeadWork(NamedTuple):
     rank: int
-    stage: int
+    requests: slice
     start: int
     rows: int
-    pages: int
-    calls: tuple[ContextCall, ...]
+    pages: slice
+    group: PageGroup
+    tile_lengths: torch.Tensor | None
 
 
 class _Peer(NamedTuple):
@@ -225,6 +239,10 @@ class _Peer(NamedTuple):
     value: torch.Tensor
     query: torch.Tensor
     output: torch.Tensor
+
+    @property
+    def packed(self) -> torch.Tensor:
+        return self.key.view(torch.float8_e4m3fn).view(8, 2, -1, 32, 128)
 
 
 class _HeadExchange:
@@ -247,16 +265,14 @@ class _HeadExchange:
             return None
         if len(set(comm.allgather(limits))) != 1:
             raise ValueError("Prefill ranks disagree on their attention limits")
-        failure = None
         exchange = None
         try:
             exchange = cls(comm, mapping, limits, device)
-        except (RuntimeError, MemoryError, ValueError) as exc:
-            failure = exc
-        if not _mnnvl_workspace_all_succeeded(comm, failure is None):
-            raise RuntimeError(
-                "Could not prepare shared global attention on all ranks"
-            ) from failure
+        finally:
+            # A binding or compiler failure must still participate in the peers' final vote.
+            ready = _mnnvl_workspace_all_succeeded(comm, exchange is not None)
+        if not ready:
+            raise RuntimeError("Could not prepare shared global attention on all ranks")
         return exchange
 
     def __init__(
@@ -267,7 +283,8 @@ class _HeadExchange:
         self.group = list(range(8))
         self.limits = replace(limits, query_heads=8, paged_only=True)
         pages, rows = limits.scratch_pages, limits.max_query_tokens
-        # The ordinary BF16 staging buffers also serve the seven peer readers.
+        # Allocate for local BF16 staging. These buffers are reinterpreted only after
+        # every local attention call has finished reading them.
         history = pages * 8 * 32 * 128
         features = rows * 64 * 128
         words = 2 * (history + features)
@@ -294,61 +311,129 @@ class _HeadExchange:
         self.output = torch.empty_like(self.query)
         self.sync = torch.zeros(1, device=device, dtype=torch.int32)
 
+        # The K region holds pairs of FP8 planes per outgoing head. The V region
+        # holds the same layout indexed by sender. Q and output stay BF16.
+        self.received = self.local.value.view(torch.float8_e4m3fn).view(8, 2, pages, 32, 128)
+        self.chunk_plan = None
+        # The tile scheduler uses int32 products of CTA count and total page load.
+        if limits.sms == 152 and rows >= SHARED_QUERY_ROWS and pages <= 32768:
+            self.chunk_plan = PagedVerifyPlan.for_context_tiles(self.value)
+        if self.chunk_plan is not None:
+            width = self.chunk_plan.rows
+            self.ordinals = torch.arange(2 * pages, device=device, dtype=torch.int32)
+            self.table = self.ordinals.view(1, 2, pages).expand(MAX_UNITS, 2, pages)
+            self.ends = torch.arange(
+                width, SHARED_QUERY_ROWS + 1, width, device=device, dtype=torch.int32
+            )
+
     def plan(self, q: list[int], kv: list[int], ordinals: torch.Tensor) -> tuple[_HeadWork, ...]:
         batches = self.comm.allgather((q, kv))
+        capacity = self.limits.scratch_pages
+        selected = shared_head_owners(batches, capacity)
+        chunks = self.chunk_plan is not None and not selected
+        if chunks:
+            selected = tuple((r, slice(i, i + 1)) for r, i in shared_head_chunks(batches, capacity))
         work = []
-        for rank, stage, requests in shared_head_owners(batches, self.limits.scratch_pages):
+        first = [0] * len(batches)
+        for rank, requests in selected:
             queries, lengths = batches[rank]
             start = sum(queries[: requests.start])
             q_rows, kv_rows = queries[requests], lengths[requests]
-            ctx = _prepare_context(self.limits, q_rows, kv_rows, self.key.device, ordinals)
+            rows = sum(q_rows)
             pages = sum((length + 31) // 32 for length in kv_rows)
-            work.append(_HeadWork(rank, stage, start, ctx.rows, pages, ctx.groups[0].calls))
+            span = slice(first[rank], first[rank] + pages)
+            first[rank] = span.stop
+            tile_lengths = None
+            if chunks:
+                # Treat each 16-row tile as one bottom-right causal query over the same
+                # page table. The tile's last query sees exactly prefix + tile_end keys.
+                # Single-request staging needs just [0], [page_count], [0].
+                zero = self.ordinals[:1]
+                group = PageGroup(
+                    zero, self.ordinals[pages : pages + 1], zero, pages, (), (), (), None
+                )
+                tile_lengths = self.ends + (kv_rows[0] - rows)
+            else:
+                ctx = _prepare_context(self.limits, q_rows, kv_rows, self.key.device, ordinals)
+                group = ctx.groups[0]
+            work.append(_HeadWork(rank, requests, start, rows, span, group, tile_lengths))
         return tuple(work)
 
     def run(
         self,
         work: tuple[_HeadWork, ...],
-        owned_rows: slice | None,
+        pages: torch.Tensor,
+        table: torch.Tensor,
         q: torch.Tensor,
         out: torch.Tensor,
         workspace: torch.Tensor,
         counter: torch.Tensor,
     ) -> None:
-        head = self.rank
-        if owned_rows is not None:
-            q, out = q[owned_rows], out[owned_rows]
+        owned = [item for item in work if item.rank == self.rank]
+        for item in owned:
+            group = item.group
+            rows = slice(item.start, item.start + item.rows)
+            key, value = self.local.packed[:, :, item.pages].permute(1, 2, 0, 3, 4).unbind()
+            ergo_stage_kv(
+                pages,
+                table[item.requests],
+                group.requests,
+                group.pages,
+                group.first,
+                key,
+                value,
+                max_pages=group.max_pages,
+            )
             device_copy.copy(
                 _CopySite.SHARE_QUERY,
-                self.local.query[:, : len(q)],
-                q.view(-1, 8, 8, 128).transpose(0, 1),
+                self.local.query[:, rows],
+                q[rows].view(-1, 8, 8, 128).transpose(0, 1),
             )
         # Peer reads follow the owner's staging. All writes to the owner's
         # output must in turn precede its projection and reuse of the pages.
         allgather(self.sync, None, self.group)
         for item in work:
             peer = self.peers[item.rank]
+            rows = slice(item.start, item.start + item.rows)
             device_copy.copy(
-                _CopySite.READ_QUERY, self.query[: item.rows], peer.query[head, : item.rows]
+                _CopySite.READ_QUERY, self.query[: item.rows], peer.query[self.rank, rows]
             )
+            src = peer.packed[self.rank, :, item.pages]
+            dst = self.received[item.rank, :, item.pages]
+            device_copy.copy(_CopySite.READ_KEY, dst[0], src[0])
+            device_copy.copy(_CopySite.READ_VALUE, dst[1], src[1])
+            if item.tile_lengths is not None:
+                ergo_paged_verify(
+                    self.query[: item.rows],
+                    self.received[item.rank].view(-1, 1, 32, 128),
+                    self.table[:, :, item.pages],
+                    item.tile_lengths,
+                    self.output[: item.rows],
+                    self.chunk_plan,
+                )
+            else:
+                key, value = dst.unbind()
+                device_copy.copy(_CopySite.READ_KEY, self.key[: len(key), 0], key)
+                device_copy.copy(_CopySite.READ_VALUE, self.value[: len(value), 0], value)
+                _attend_paged(
+                    item.group.calls,
+                    self.query,
+                    self.key,
+                    self.value,
+                    self.output,
+                    workspace,
+                    counter,
+                )
             device_copy.copy(
-                _CopySite.READ_KEY, self.key[: item.pages, 0], peer.key[: item.pages, head]
-            )
-            device_copy.copy(
-                _CopySite.READ_VALUE, self.value[: item.pages, 0], peer.value[: item.pages, head]
-            )
-            _attend_paged(
-                item.calls, self.query, self.key, self.value, self.output, workspace, counter
-            )
-            device_copy.copy(
-                _CopySite.RETURN_HEAD, peer.output[head, : item.rows], self.output[: item.rows]
+                _CopySite.RETURN_HEAD, peer.output[self.rank, rows], self.output[: item.rows]
             )
         allgather(self.sync, None, self.group)
-        if owned_rows is not None:
+        for item in owned:
+            rows = slice(item.start, item.start + item.rows)
             device_copy.copy(
                 _CopySite.JOIN_HEADS,
-                out.view(-1, 8, 8, 128),
-                self.local.output[:, : len(q)].transpose(0, 1),
+                out[rows].view(-1, 8, 8, 128),
+                self.local.output[:, rows].transpose(0, 1),
             )
 
 
@@ -362,7 +447,6 @@ class PageStep:
     context: Context
     shared: tuple[_HeadWork, ...] = ()
     scratch: tuple[torch.Tensor, torch.Tensor] | None = None
-    owned_rows: slice | None = None
 
 
 class PagedGlobalAttention:
@@ -505,6 +589,7 @@ class PagedGlobalAttention:
         pools = self.bind(manager, tables)
         ctx = self.decode_context
         scratch = None
+        limits = self.limits
         q, kv = [], []
         if md.num_contexts:
             n = md.num_contexts
@@ -512,7 +597,6 @@ class PagedGlobalAttention:
             kv = md.kv_lens_runtime[:n].tolist()
             if sum(q) != md.num_ctx_tokens:
                 raise ValueError("live context lengths do not cover the packed query rows")
-            limits = self.limits
             # A direct request to a generation worker can have a cached prefix.
             # Give its larger staging buffers the lifetime of this step.
             longest = max(kv)
@@ -521,9 +605,8 @@ class PagedGlobalAttention:
                 limits = replace(limits, max_sequence=longest, scratch_pages=pages)
                 key = self.key.new_empty((pages, *self.key.shape[1:]))
                 scratch = (key, torch.empty_like(key))
-            ctx = _prepare_context(limits, q, kv, self.key.device, self.ordinals)
         shared = ()
-        owned_rows = None
+        owned = frozenset()
         # Use the same group-wide bound even on ranks with no context rows.
         # The causal work per key cannot exceed the number of local queries.
         if (
@@ -532,14 +615,14 @@ class PagedGlobalAttention:
             and max(md.all_rank_num_tokens) > HEAD_SHARE_MIN_ROWS
         ):
             shared = self.exchange.plan(q, kv, self.ordinals)
-            for item in shared:
-                if item.rank == self.exchange.rank:
-                    owned_rows = slice(item.start, item.start + item.rows)
-                    # Stage the shared group last so the peer reads see its pages.
-                    groups = list(ctx.groups)
-                    groups.append(groups.pop(item.stage))
-                    ctx = ctx._replace(groups=tuple(groups))
-                    break
+            owned = frozenset(
+                i
+                for item in shared
+                if item.rank == self.exchange.rank
+                for i in range(item.requests.start, item.requests.stop)
+            )
+        if q:
+            ctx = _prepare_context(limits, q, kv, self.key.device, self.ordinals, shared=owned)
         return PageStep(
             manager,
             pools,
@@ -548,7 +631,6 @@ class PagedGlobalAttention:
             ctx,
             shared,
             scratch,
-            owned_rows,
         )
 
     def attend(
@@ -605,8 +687,6 @@ class PagedGlobalAttention:
                 max_pages=group.max_pages,
                 compact=group.compact,
             )
-            if step.owned_rows is not None and group is ctx.groups[-1]:
-                continue
             if self.split_workspace is not None:
                 for batch in group.split:
                     ergo_split_context(q[: ctx.rows], self.split_workspace, batch, o[: ctx.rows])
@@ -622,7 +702,7 @@ class PagedGlobalAttention:
                     )
             _attend_paged(group.calls, q, key, value, o, self.workspace, self.counter)
         if exchange is not None and step.shared:
-            exchange.run(step.shared, step.owned_rows, q, o, self.workspace, self.counter)
+            exchange.run(step.shared, pages, table, q, o, self.workspace, self.counter)
         if n < lengths.numel():
             ergo_paged_verify(
                 q[ctx.rows :],

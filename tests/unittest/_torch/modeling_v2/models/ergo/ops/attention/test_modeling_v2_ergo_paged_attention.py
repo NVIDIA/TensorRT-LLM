@@ -112,7 +112,12 @@ def _stage(cell: Cell, rng: torch.Generator) -> None:
         (len(pages) + 1) * 2 * width, device="cuda", generator=rng, dtype=torch.int32
     ).view(-1, 2, width)
     pool = torch.randn(table.numel(), h, 32, 128, device="cuda", generator=rng).to(E4M3)
-    k = torch.full((sum(pages) + 1, h, 32, 128), -701.0, device="cuda", dtype=BF16)
+    if s.get("packed"):
+        buf = torch.zeros((h, 2, sum(pages) + 2, 32, 128), device="cuda", dtype=E4M3)
+        k, v = buf[:, :, 1:].permute(1, 2, 0, 3, 4).unbind()
+    else:
+        k = torch.full((sum(pages) + 1, h, 32, 128), -701.0, device="cuda", dtype=BF16)
+        v = -k
     args = (
         pool,
         table,
@@ -120,13 +125,14 @@ def _stage(cell: Cell, rng: torch.Generator) -> None:
         _i32(pages),
         _i32(tuple(accumulate(pages, initial=0))[:-1]),
         k,
-        -k,
+        v,
     )
     lengths = s.get("lengths")
     compact = (_i32(tuple(accumulate(lengths, initial=3))[:-1]), _i32(lengths)) if lengths else None
     expected = ergo_stage_kv.reference(*args, max_pages=width, compact=compact)
     actual = ergo_stage_kv(*args, max_pages=width, compact=compact)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
 @pytest.fixture(scope="module")
@@ -243,17 +249,22 @@ def test_sliding(
 def _verify(cell: Cell, rng: torch.Generator) -> None:
     s = cell.spec
     b, r, h, group = s["batch"], s["rows"], s["kv_heads"], s.get("group", 8)
-    plan = PagedVerifyPlan.build(
-        torch.device("cuda", torch.cuda.current_device()),
-        r,
-        h,
-        group,
-        single_tep16=s.get("single_tep16", False) and get_env_enable_pdl(),
-    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    if r == 16:
+        plan = PagedVerifyPlan.for_context_tiles(
+            torch.empty((4096, 1, 32, 128), device=device, dtype=BF16)
+        )
+        assert plan is not None
+    else:
+        plan = PagedVerifyPlan.build(
+            device, r, h, group, single_tep16=s.get("single_tep16", False) and get_env_enable_pdl()
+        )
     q = torch.randn(b * r, h * (group + 2), 128, device="cuda", dtype=BF16, generator=rng)[
         :, : h * group
     ]
     pages = (max(s["lengths"]) + 31) // 32 if "lengths" in s else 17
+    if r == 16:
+        pages = (b * r + 7 + 31) // 32
     pool = torch.randn(2 * pages, h, 32, 128, device="cuda", generator=rng).to(E4M3)
     table = torch.stack(
         [
@@ -262,7 +273,10 @@ def _verify(cell: Cell, rng: torch.Generator) -> None:
         ]
     ).view(b, 2, pages)
     lengths = torch.randint(r, 545, (b,), device="cuda", dtype=torch.int32, generator=rng)
-    if b == 1 and r == 1:
+    if r == 16:
+        table = table[:1].expand(b, -1, -1)
+        lengths = torch.arange(r, b * r + 1, r, dtype=torch.int32, device=device) + 7
+    elif b == 1 and r == 1:
         lengths.fill_(2)
         key, value = table[0, :, 0].tolist()
         _probe(q, pool[key], pool[value])
