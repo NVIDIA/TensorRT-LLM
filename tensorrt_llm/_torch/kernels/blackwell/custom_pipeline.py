@@ -48,16 +48,10 @@ from typing import Optional
 
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Boolean, if_generate
-from cutlass.pipeline import (
-    Agent,
-    CooperativeGroup,
-    PipelineAsync,
-    PipelineOp,
-    PipelineState,
-    agent_sync,
-)
+from cutlass.pipeline import (Agent, CooperativeGroup, PipelineAsync,
+                              PipelineOp, PipelineState, agent_sync)
 
-from tensorrt_llm._torch.kernels.tmem_pipeline import AccumulatorPipeline, make_accumulator_pipeline
+from tensorrt_llm._torch.kernels import tmem_pipeline
 
 _SM100_SYNC_FACTORY_ERROR = (
     "Custom UMMA pipelines require "
@@ -302,7 +296,7 @@ class PipelineTmaUmma(PipelineAsync):
         """
 
 
-class PipelineUmmaAsync(AccumulatorPipeline):
+class PipelineUmmaAsync(tmem_pipeline.AccumulatorPipeline):
     """Use the caller's pipeline initialization barrier for dense GEMMs."""
 
     @staticmethod
@@ -313,9 +307,9 @@ class PipelineUmmaAsync(AccumulatorPipeline):
         consumer_group: CooperativeGroup,
         barrier_storage: Optional[cute.Pointer] = None,
         cta_layout_vmnk: Optional[cute.Layout] = None,
-    ) -> AccumulatorPipeline:
+    ) -> tmem_pipeline.AccumulatorPipeline:
         """Fence the stage barriers before the caller synchronizes the cluster."""
-        pipe = make_accumulator_pipeline(
+        pipe = tmem_pipeline.make_accumulator_pipeline(
             barrier_storage=barrier_storage,
             num_stages=num_stages,
             producer_group=producer_group,
