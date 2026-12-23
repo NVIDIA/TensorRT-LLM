@@ -499,6 +499,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
         vgm = model_config.visual_gen_mapping
         num_heads = getattr(model_config.pretrained_config, "num_attention_heads", 48)
         self.sharder = SequenceSharder.from_vgm(vgm, num_attention_heads=num_heads)
+        self._ulysses_size = vgm.ulysses_size if vgm is not None else 1
 
         # Extract pretrained config from model_config (following WAN/FLUX.1 pattern)
         pretrained_config = model_config.pretrained_config
@@ -786,7 +787,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
         # Ulysses gathers the [text | image] shards of all ranks in rank order.
         token_tags = modality_tags(
             *[(Modality.TEXT, txt_seq_len), (Modality.VISUAL, hidden_states.shape[1])]
-            * self.sharder.size,
+            * self._ulysses_size,
             device=hidden_states.device,
         )
 

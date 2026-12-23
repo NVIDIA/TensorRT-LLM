@@ -231,7 +231,14 @@ def test_joint_blocks_share_the_token_tags_and_the_padding_mask(monkeypatch):
     calls: list[dict] = []
     backend_forward = VanillaAttention.forward
 
-    def record(self, q, k=None, v=None, token_tags=None, **kwargs):
+    def record(
+        self: VanillaAttention,
+        q: torch.Tensor,
+        k: torch.Tensor | None = None,
+        v: torch.Tensor | None = None,
+        token_tags: object = None,
+        **kwargs: object,
+    ) -> torch.Tensor:
         if isinstance(token_tags, torch.Tensor):  # the token refiner passes Modality.TEXT
             calls.append(kwargs | {"token_tags": token_tags})
         return backend_forward(self, q, k, v, **kwargs)

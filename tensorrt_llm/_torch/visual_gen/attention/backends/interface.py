@@ -118,10 +118,14 @@ class AttentionBackend(ABC):
           Backends whose ``support_valid_seq_len()`` is true attend the keys of that prefix
           only and return zeros in the rows after it; TRTLLM does so on calls that also
           pass ``discard_padded_queries=True``.
-        * ``token_tags``: a ``Modality`` or an int tensor ``[S]`` from ``modality_tags``.
-          It tags the Q rows, and the K/V rows in self-attention. DeCo-Attention requires it.
-        * ``kv_token_tags``: the tags of the K/V rows in cross-attention. With it,
-          ``key_padding_mask`` marks only keys. DeCo-Attention cross-attention requires it.
+        * ``token_tags``: a ``Modality`` for a single-modality sequence (sampled uniformly,
+          whatever its value) or a 1-D integer tensor ``[S]`` (for example from
+          ``modality_tags``; 0 visual, positive non-visual rows pooled together, negative
+          padding). It tags the Q rows, and the K/V rows in self-attention; under Ulysses,
+          the tags describe the rows after the all-to-all. DeCo-Attention requires it.
+        * ``kv_token_tags``: a ``Modality`` or 1-D integer tensor ``[S_kv]`` tagging the K/V
+          rows in cross-attention. With it, ``key_padding_mask`` marks only keys, even at
+          equal Q and K lengths. DeCo-Attention cross-attention requires it.
         * ``kv``: a ``ForwardPlan`` from a ``RolloutKVCacheInterface``; only backends
           whose ``support_kv_cache()`` is true accept it. ``k``/``v`` are then this
           call's new tokens, staged into the cache and attended together with what the

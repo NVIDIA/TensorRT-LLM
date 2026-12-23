@@ -310,7 +310,9 @@ class TestLTX2CrossAttention(unittest.TestCase):
         calls = []
         attn_impl = attn._attn_impl
 
-        def record_attn_impl(q, k, v, **kwargs):
+        def record_attn_impl(
+            q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: object
+        ) -> torch.Tensor:
             calls.append((k, kwargs))
             return attn_impl(q, k, v, **kwargs)
 

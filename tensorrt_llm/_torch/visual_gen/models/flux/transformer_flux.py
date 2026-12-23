@@ -674,6 +674,7 @@ class FluxTransformer2DModel(BaseDiffusionModel):
         vgm = model_config.visual_gen_mapping
         num_heads = getattr(model_config.pretrained_config, "num_attention_heads", 24)
         self.sharder = SequenceSharder.from_vgm(vgm, num_attention_heads=num_heads)
+        self._ulysses_size = vgm.ulysses_size if vgm is not None else 1
 
         # Extract pretrained config from model_config
         pretrained_config = model_config.pretrained_config
@@ -922,7 +923,7 @@ class FluxTransformer2DModel(BaseDiffusionModel):
                     (Modality.TEXT, encoder_hidden_states.shape[1]),
                     (Modality.VISUAL, hidden_states.shape[1]),
                 ]
-                * self.sharder.size,
+                * self._ulysses_size,
                 device=hidden_states.device,
             ),
         }

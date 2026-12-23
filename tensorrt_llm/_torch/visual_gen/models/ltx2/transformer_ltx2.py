@@ -119,9 +119,9 @@ class LTX2Attention(Attention):
         self._context_dim = context_dim if context_dim is not None else query_dim
         self.rope_type = rope_type
         self._is_cross_attn = context_dim is not None
-        self._token_tags = {"token_tags": modality}
+        self._tag_kwargs = {"token_tags": modality}
         if kv_modality is not None:
-            self._token_tags["kv_token_tags"] = kv_modality
+            self._tag_kwargs["kv_token_tags"] = kv_modality
 
         # Async-Ulysses opt-in: interleaves the Q/K/V GEMMs with the all-to-all on a side
         # stream. Gated on enable_sequence_parallel + async_ulysses + ulysses_size > 1.
@@ -442,7 +442,7 @@ class LTX2Attention(Attention):
         else:
             raise ValueError(f"Unsupported QKV mode: {self.qkv_mode}")
 
-        attn_kwargs = dict(self._token_tags)
+        attn_kwargs = dict(self._tag_kwargs)
         if key_padding_mask is not None:
             attn_kwargs["key_padding_mask"] = key_padding_mask
         out = self._attn_impl(q, k, v, timestep=timestep, **attn_kwargs)
@@ -556,7 +556,7 @@ class LTX2Attention(Attention):
             compute_v,
             issue_order=issue_order,
             timestep=timestep,
-            **self._token_tags,
+            **self._tag_kwargs,
         )
 
         # LTX-2 gated-attention scaling in 4D before to_out (gate on the Q input).
