@@ -4,7 +4,6 @@
 
 import builtins
 import sys
-from enum import Enum
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -136,32 +135,6 @@ def test_rejected_hardware_or_shape_does_not_import_target(monkeypatch, sm):
         )
 
 
-@pytest.mark.parametrize(
-    "field,value,message",
-    [
-        ("load_format", "dummy", "load_format must be auto"),
-        ("max_beam_width", 2, "max_beam_width must be 1"),
-        ("max_num_tokens", None, "max_num_tokens must be explicitly set"),
-        ("torch_compile_config", object(), "torch_compile_config must be None"),
-        ("prefill_cuda_graph_backend", "piecewise", "prefill_cuda_graph_backend must be disabled"),
-        (
-            "prefill_cuda_graph_backend",
-            Enum("PrefillBackend", {"BREAKABLE": "breakable"}).BREAKABLE,
-            "prefill_cuda_graph_backend must be disabled",
-        ),
-    ],
-)
-def test_execution_mode_refused_before_checkpoint_access(monkeypatch, field, value, message):
-    reads = Mock(side_effect=AssertionError("unsupported options must not read checkpoints"))
-    monkeypatch.setattr(routing, "checkpoint_refusal", reads)
-    config = _config()
-    args = NS(cuda_graph_config=None, disable_overlap_scheduler=True, max_num_tokens=8192)
-    setattr(args, field, value)
-    with pytest.raises(_router_index.NoTarget, match=message):
-        _route(config.pretrained_config, config.mapping, (10, 3), None, None, llm_args=args)
-    reads.assert_not_called()
-
-
 @pytest.fixture
 def route_target(monkeypatch: pytest.MonkeyPatch) -> tuple[type, Mock]:
     target = type("Target", (), {})
@@ -220,34 +193,3 @@ def test_loader_admission_precedes_checkpoint_access(route_target):
             is target
         )
     assert reads.call_count == 2
-
-
-@pytest.mark.parametrize(
-    "ids,end_id,lora,error",
-    [
-        ([0, 9], None, None, None),
-        ([9], -1, None, None),
-        ([0], 9, None, None),
-        ([-1], None, None, "Token ID out of range"),
-        ([10], None, None, "Token ID out of range"),
-        ([0], -2, None, "EndId"),
-        ([0], 10, None, "EndId"),
-        ([0], None, 0, "LoRA requests are not supported"),
-    ],
-)
-def test_request_admission(ids, end_id, lora, error):
-    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (  # noqa: E501
-        ModelingV2BeamFullModelNvfp4Sm103Tp4 as Target,
-    )
-
-    target = NS(model=NS(vocab_size=10))
-    request = NS(
-        py_end_id=end_id,
-        lora_task_id=lora,
-        check_token_id_range=lambda n: all(0 <= token < n for token in ids),
-    )
-    if error is None:
-        Target.validate_request(target, request)
-    else:
-        with pytest.raises(ValueError, match=error):
-            Target.validate_request(target, request)

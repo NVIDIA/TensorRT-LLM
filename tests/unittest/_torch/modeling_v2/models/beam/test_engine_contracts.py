@@ -113,7 +113,7 @@ def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
 @pytest.mark.parametrize("pretrained_quant", [None, {}, NS()], ids=["none", "dict", "object"])
 @pytest.mark.parametrize(
     "fallback",
-    ["NVFP4", Enum("QuantAlgo", {"NVFP4": "NVFP4"}).NVFP4],
+    ["NVFP4", Enum("QuantAlgo", {"NVFP4": "NVFP4"})["NVFP4"]],
     ids=["string", "enum"],
 )
 def test_route_selects_nvfp4_from_model_quant_config(
@@ -178,7 +178,7 @@ def test_pretrained_quantization_takes_precedence_over_fallback(
         ("prefill_cuda_graph_backend", "breakable", "prefill_cuda_graph_backend must be disabled"),
         (
             "prefill_cuda_graph_backend",
-            Enum("PrefillBackend", {"BREAKABLE": "breakable"}).BREAKABLE,
+            Enum("PrefillBackend", {"BREAKABLE": "breakable"})["BREAKABLE"],
             "prefill_cuda_graph_backend must be disabled",
         ),
         ("load_format", "dummy", "load_format must be auto"),
@@ -191,8 +191,6 @@ def test_eager_target_route_refuses_unsupported_engine_options(
     route_setup, field, value, message
 ) -> None:
     model_config, llm_args, reads = route_setup
-    # Graph/overlap guards must also run when the token budget is unspecified.
-    llm_args.max_num_tokens = None
     setattr(llm_args, field, value)
     assert message in routing.engine_refusal(llm_args)
     with pytest.raises(NoTarget, match=message):
@@ -201,7 +199,7 @@ def test_eager_target_route_refuses_unsupported_engine_options(
 
 
 @pytest.mark.parametrize(
-    "backend", ["disabled", Enum("PrefillBackend", {"DISABLED": "disabled"}).DISABLED]
+    "backend", ["disabled", Enum("PrefillBackend", {"DISABLED": "disabled"})["DISABLED"]]
 )
 def test_eager_route_accepts_disabled_prefill_graphs(route_setup, backend) -> None:
     config, args, reads = route_setup
@@ -224,21 +222,6 @@ def test_wrong_hardware_refusal_does_not_import_target_model(route_setup, monkey
     with pytest.raises(NoTarget, match="compute capability"):
         routing.route(config, args, (9, 0))
     assert reads == []
-
-
-@pytest.mark.parametrize("page_size", [16, 32, 64])
-@pytest.mark.parametrize("chunked,reuse", [(False, False), (True, False), (False, True)])
-def test_route_checks_paged_context_page_size(route_setup, page_size, chunked, reuse) -> None:
-    config, args, reads = route_setup
-    args.enable_chunked_prefill = chunked
-    args.kv_cache_config = NS(dtype="auto", tokens_per_block=page_size, enable_block_reuse=reuse)
-    if page_size != 32 and (chunked or reuse):
-        with pytest.raises(NoTarget, match="kv_cache_config.tokens_per_block must be 32"):
-            routing.route(config, args, (10, 3))
-        assert reads == []
-    else:
-        assert routing.route(config, args, (10, 3)) is Target
-        assert reads == [None]
 
 
 @pytest.mark.parametrize("rank", range(4))

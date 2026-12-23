@@ -84,29 +84,29 @@ def test_draft_position_capacity():
 
 
 @pytest.mark.parametrize(
-    "ids,end_id,lora,valid",
+    "ids,end_id,lora,error",
     [
-        ([0, 9], None, None, True),
-        ([9], -1, None, True),
-        ([0], 9, None, True),
-        ([-1], None, None, False),
-        ([10], None, None, False),
-        ([0], -2, None, False),
-        ([0], 10, None, False),
-        ([0], None, 0, False),
+        ([0, 9], None, None, None),
+        ([9], -1, None, None),
+        ([0], 9, None, None),
+        ([-1], None, None, "Token ID out of range"),
+        ([10], None, None, "Token ID out of range"),
+        ([0], -2, None, "EndId"),
+        ([0], 10, None, "EndId"),
+        ([0], None, 0, "LoRA requests are not supported"),
     ],
 )
-def test_request_rejected_before_batch_execution(ids, end_id, lora, valid):
+def test_request_rejected_before_batch_execution(ids, end_id, lora, error):
     target = SimpleNamespace(model=SimpleNamespace(vocab_size=10))
     request = SimpleNamespace(
         py_end_id=end_id,
         lora_task_id=lora,
         check_token_id_range=lambda n: all(0 <= token < n for token in ids),
     )
-    if valid:
+    if error is None:
         Target.validate_request(target, request)
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=error):
             Target.validate_request(target, request)
 
 
