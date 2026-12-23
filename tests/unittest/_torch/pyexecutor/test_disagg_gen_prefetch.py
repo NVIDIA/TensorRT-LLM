@@ -103,13 +103,16 @@ def test_prefetch_admits_one_more_generation_request():
 
 
 def test_overlap_prefetch_never_widens_pools(monkeypatch: pytest.MonkeyPatch) -> None:
-    mapping = Mapping(world_size=2, tp_size=2)
+    mapping = Mapping(world_size=8, tp_size=8, moe_ep_size=2)
+    adp = Mapping(world_size=8, tp_size=8, moe_ep_size=8, enable_attention_dp=True)
     set_model_default(4, use_overlap_headroom=True)
-    assert overlap_prefetch_slots(4, False) == 4
-    assert overlap_prefetch_slots(4, True) == 3
-    assert overlap_prefetch_slots(1, True) == 0
+    assert overlap_prefetch_slots(4, mapping) == 4
+    assert overlap_prefetch_slots(4, adp) == 0
+    monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "4")
+    assert overlap_prefetch_slots(4, adp) == 3
+    assert overlap_prefetch_slots(1, adp) == 0
     monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "8")
-    assert overlap_prefetch_slots(32, True) == 4
+    assert overlap_prefetch_slots(32, adp) == 4
     assert (
         resolve_disagg_gen_prefetch_requests(
             is_disagg=True, enable_attention_dp=False, has_pp=False
@@ -118,12 +121,12 @@ def test_overlap_prefetch_never_widens_pools(monkeypatch: pytest.MonkeyPatch) ->
     )
     assert disagg_gen_prefetch_leases(is_disagg=True, mapping=mapping) == 0
     monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "1")
-    assert overlap_prefetch_slots(32, True) == 1
+    assert overlap_prefetch_slots(32, adp) == 1
     monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "0")
-    assert overlap_prefetch_slots(32, False) == 0
+    assert overlap_prefetch_slots(32, mapping) == 0
     monkeypatch.delenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV)
     monkeypatch.setenv(DISABLE_ENV, "1")
-    assert overlap_prefetch_slots(4, False) == 0
+    assert overlap_prefetch_slots(4, mapping) == 0
     monkeypatch.delenv(DISABLE_ENV)
     # The next model uses the original dedicated prefetch slots.
     set_model_default(1)
@@ -142,10 +145,60 @@ def _overlap_executor():
     ex.scheduler.prioritizes_first_token_gen = False
     ex.dist.pp_size = ex.dist.cp_size = 1
     ex._gen_preemption = None
-    ex.model_engine = Mock(enable_overlap_headroom=True)
+    ex.model_engine = Mock(
+        enable_overlap_headroom=True, mapping=Mapping(world_size=4, tp_size=4, moe_ep_size=4)
+    )
     ex.kv_cache_transceiver = Mock(consumes_transfer_buffer=False)
     ex._is_kv_manager_v2 = True
     return ex
+
+
+@pytest.mark.parametrize(
+    "batch,tp,ep,adp,override,expected",
+    [
+        (4, 8, 2, False, None, 4),
+        (1, 8, 8, False, None, 1),
+        (5, 8, 2, False, None, 0),
+        (4, 8, 1, False, None, 0),
+        (4, 1, 1, False, None, 0),
+        (4, 8, 8, True, None, 0),
+        (32, 32, 32, True, None, 0),
+        (64, 32, 32, True, None, 0),
+        (256, 16, 16, True, None, 0),
+        (4, 8, 2, False, "0", 0),
+        (4, 8, 2, False, "1", 1),
+        (5, 8, 2, False, "4", 4),
+        (4, 8, 8, True, "4", 3),
+        (32, 32, 32, True, " ", 0),
+        (32, 32, 32, True, "4", 4),
+    ],
+)
+def test_overlap_prefetch_default_and_override(
+    batch: int,
+    tp: int,
+    ep: int,
+    adp: bool,
+    override: str | None,
+    expected: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if override is not None:
+        monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, override)
+    ex = _overlap_executor()
+    ex.max_num_active_requests = batch
+    ex.dist.tp_size = tp
+    ex.enable_attention_dp = adp
+    ex.model_engine.mapping = Mapping(
+        world_size=tp, tp_size=tp, moe_ep_size=ep, enable_attention_dp=adp
+    )
+    ex._configure_overlap_prefetch()
+    assert ex.disagg_gen_prefetch_requests == expected
+    assert ex._prefetch_in_headroom == bool(expected)
+    assert ex._get_request_admission_capacity() == (batch * tp if adp else batch + expected)
+    if expected:
+        ex.scheduler.set_prefetch_batch_size.assert_called_once_with(batch)
+    else:
+        ex.scheduler.set_prefetch_batch_size.assert_not_called()
 
 
 @pytest.mark.parametrize(

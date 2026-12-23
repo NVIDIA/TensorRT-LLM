@@ -15,18 +15,18 @@
 """Generation-worker KV prefetch for disaggregated serving.
 
 A disaggregated generation worker normally admits at most ``max_batch_size``
-requests, so the next request's KV transfer only starts after a running
-request finishes. With ``TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS=N`` (opt-in; unset
-or 0 keeps the default behavior) the worker admits up to ``N`` more
-generation-only requests. A model opts in with
-``RuntimeHooks.disagg_gen_prefetch_requests`` (``set_model_default``); the
-variable overrides that either way. They receive their KV while the running batch
-decodes; the forward batch is still capped at ``max_batch_size`` by the
-scheduler's request budget (a request that is still receiving its KV is not
-counted in that budget and is not part of the forward batch, and a request
-whose KV has landed is ordered after the running decodes).
+requests. Set ``TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS=N`` to admit up to ``N``
+additional generation-only requests while the current batch decodes. Zero
+disables prefetch. If unset, the worker uses the model default from
+``RuntimeHooks.disagg_gen_prefetch_requests``.
+
+The scheduler excludes requests that still receive KV from the forward
+budget. Running decodes take priority over completed receives. The forward
+batch stays within ``max_batch_size``.
 
 A model with ``disagg_gen_prefetch_in_headroom`` uses existing overlap slots.
+By default, only TEP workers with a maximum batch size of four or less use
+these slots. An explicit request count overrides this default.
 The executor limits prefetch to four requests and charges retiring requests
 against this limit. Attention DP also reserves one slot for a padding dummy.
 The engine and KV cache manager add no slots for this policy.
@@ -52,6 +52,7 @@ import os
 
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 
 DISAGG_GEN_PREFETCH_REQUESTS_ENV = "TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS"
 # Off unless requested. One request is the useful setting for a small decode
@@ -107,9 +108,20 @@ def get_disagg_gen_prefetch_requests() -> int:
     return value
 
 
-def overlap_prefetch_slots(batch_size: int, enable_attention_dp: bool) -> int:
-    """Limit prefetch to the overlap slots that remain after padding."""
-    return max(0, min(get_disagg_gen_prefetch_requests(), 4, batch_size - int(enable_attention_dp)))
+def overlap_prefetch_slots(max_batch_size: int, mapping: Mapping) -> int:
+    """Apply the small-batch TEP default before reserving the attention-DP padding slot."""
+    requested = get_disagg_gen_prefetch_requests()
+    if not _explicitly_requested():
+        # Attention TP and expert parallelism can have different group sizes.
+        if (
+            mapping.enable_attention_dp
+            or mapping.attn_tp_size <= 1
+            or mapping.moe_ep_size <= 1
+            or max_batch_size > 4
+        ):
+            return 0
+    available = max_batch_size - int(mapping.enable_attention_dp)
+    return max(0, min(requested, 4, available))
 
 
 def resolve_disagg_gen_prefetch_requests(
