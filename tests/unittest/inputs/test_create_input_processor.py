@@ -23,6 +23,7 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.model_config as model_config_mod
+import tensorrt_llm._torch.modeling_v2._router_index as router_index_mod
 import tensorrt_llm._torch.models as models_mod
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     find_input_mm_embeds,
@@ -35,7 +36,7 @@ from tensorrt_llm.inputs.registry import (
     DefaultInputProcessor,
     create_input_processor,
 )
-from tensorrt_llm.llmapi.llm import LLM
+from tensorrt_llm.llmapi.llm import LLM, BaseLLM
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -173,7 +174,10 @@ def test_full_request_encoder_accepts_preprocessed_refs_without_output_lengths(
     llm._encode_only = False
     llm._hf_model_config = llm._post_processor_hook = None
     llm.args = SimpleNamespace(
-        mm_encoder_only=False, multimodal_config=None, return_perf_metrics=False
+        mm_encoder_only=False,
+        disable_mm_encoder=False,
+        multimodal_config=None,
+        return_perf_metrics=False,
     )
     llm._executor = Mock()
     llm._executor.is_shutdown.return_value = False
@@ -197,6 +201,23 @@ def test_full_request_encoder_accepts_preprocessed_refs_without_output_lengths(
         )
         assert embeddings[0].flatten().tolist() == [10, 11, 20, 21, 22]
         assert find_input_mm_embeds(embeddings, [request])[0].flatten().tolist() == [11, 20]
+
+
+def test_raw_media_is_rejected_before_input_processing(tmp_path, monkeypatch):
+    monkeypatch.setattr(BaseLLM, "_build_model", lambda self: None)
+    with BaseLLM(
+        model=tmp_path, backend="pytorch", gpus_per_node=1, disable_mm_encoder=True
+    ) as llm:
+        llm._tokenizer = None
+        llm.input_processor = Mock(
+            spec=BaseMultimodalInputProcessor, side_effect=AssertionError("processor ran")
+        )
+        sampling = SamplingParams(end_id=2)
+        request = {"prompt": "<image>", "multi_modal_data": {"image": [torch.ones(3, 4, 4)]}}
+        with pytest.raises(ValueError, match="runs no multimodal encoder"):
+            llm.preprocess(request, sampling)
+        assert llm.preprocess([1], sampling).prompt_token_ids == [1]
+        llm.input_processor.assert_not_called()
 
 
 @pytest.mark.parametrize("checkpoint_format", ["HF", "MX"])
@@ -257,6 +278,34 @@ def test_vision_gpu_normalize_requires_model_opt_in(
     if capability is not None:
         monkeypatch.setattr(
             _FakeVisionLanguageModel, "supports_vision_gpu_normalize", capability, raising=False
+        )
+    options = {} if enabled is None else {"vision_gpu_normalize": enabled}
+    processor = create_input_processor("/ckpt", object(), **options)
+    assert isinstance(processor, _RecordingInputProcessor)
+    if enabled is None:
+        assert "vision_gpu_normalize" not in processor.kwargs
+    else:
+        assert processor.kwargs["vision_gpu_normalize"] is (enabled and capability is True)
+
+
+@pytest.mark.parametrize("capability", [None, False, True])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_vision_gpu_normalize_uses_processor_opt_in_without_model_class(
+    config_loads: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capability: bool | None,
+    enabled: bool | None,
+) -> None:
+    def _get_model_architecture(_config):
+        raise RuntimeError("unregistered model")
+
+    monkeypatch.setattr(models_mod, "get_model_architecture", _get_model_architecture)
+    monkeypatch.setattr(
+        router_index_mod, "modeling_v2_input_processor", lambda config: _RecordingInputProcessor
+    )
+    if capability is not None:
+        monkeypatch.setattr(
+            _RecordingInputProcessor, "supports_vision_gpu_normalize", capability, raising=False
         )
     options = {} if enabled is None else {"vision_gpu_normalize": enabled}
     processor = create_input_processor("/ckpt", object(), **options)

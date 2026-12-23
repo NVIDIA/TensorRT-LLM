@@ -42,6 +42,7 @@ from transformers import AutoTokenizer
 
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.kernels.blackwell.engram.decode_hash import (
+    DECODE_REFRESH_MAX_ROWS,
     compile_engram_decode_hash,
     compile_engram_decode_refresh,
 )
@@ -53,10 +54,12 @@ from tensorrt_llm._torch.kernels.blackwell.engram.lookup import (
 from tensorrt_llm._utils import CUASSERT, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.logger import logger
 
+from ._fabric import FabricShard
 from ._host_memory import (
     HostNumaMem,
     HostNumaOutOfMemoryError,
     HostRegisteredMem,
+    ImportedFabricMem,
     ImportedHostMem,
     host_numa_mem,
     host_numa_node,
@@ -67,9 +70,7 @@ from .functional import engram_history_scatter
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
-
-# Decode rows up to which one single-CTA launch scatters and hashes every layer (per-layer above).
-DECODE_REFRESH_MAX_ROWS = 64
+    from tensorrt_llm.llmapi.llm_args import EngramFabricConfig
 
 # Default Engram embedding vocabulary size per n-gram level.
 # Derived from the DeepSeek-V3 tokenizer vocab size (129280) scaled by 5.
@@ -422,6 +423,9 @@ class EngramHashProvider:
     ``NgramHashMapping`` is used only at init to derive constants
     (lookup table, multipliers, moduli) and then discarded.
 
+    With ``use_ring_history``, consecutive tokens and their n-gram prefix must fit in one ring.
+    Call ``seed_context_history`` before resuming a context outside the retained window.
+
     Usage:
         # At model initialization
         hash_provider = EngramHashProvider(config)
@@ -434,8 +438,43 @@ class EngramHashProvider:
         output = engram_layer(hidden_states, precomputed=precomputed)
     """
 
-    def __init__(self, config: EngramConfig):
+    # Limit automatic selection to validated budgets. Retain rollback depth independently.
+    RING_TOKEN_BUDGET = 4096
+    MIN_RING_COLUMNS = 4096
+
+    @classmethod
+    def for_model(
+        cls,
+        config: EngramConfig,
+        *,
+        attention_dp: bool,
+        max_num_tokens: int,
+        max_seq_len: int | None,
+    ) -> "EngramHashProvider":
+        """Select the history layout before the first allocation.
+
+        Args:
+            config: Engram parameters, including the n-gram prefix length.
+            attention_dp: Attention DP bypasses dense-only TP staging.
+            max_num_tokens: Upper bound on tokens per forward.
+            max_seq_len: Dense row length before power-of-two rounding, if known.
+        """
+        columns = max(cls.MIN_RING_COLUMNS, max_num_tokens + config.max_ngram_size - 1)
+        width = 1 << (columns - 1).bit_length()
+        # Dense rows round up to a power of two and use half the bytes per cell.
+        use_ring = (
+            attention_dp
+            and 0 < max_num_tokens <= cls.RING_TOKEN_BUDGET
+            and (max_seq_len is None or max_seq_len > width)
+        )
+        provider = cls(config, use_ring_history=use_ring)
+        provider._ring_columns = width
+        return provider
+
+    def __init__(self, config: EngramConfig, *, use_ring_history: bool = False) -> None:
         self.config = config
+        self._use_ring_history = use_ring_history
+        self._ring_columns = self.MIN_RING_COLUMNS
 
         # Use NgramHashMapping only to derive constants, then discard it.
         hash_mapping = NgramHashMapping(
@@ -503,9 +542,9 @@ class EngramHashProvider:
         # the reference implementation, which keeps the same per-sequence buffer
         # for the same reason.
         #
-        # Rows are grown on demand rather than sized from `max_batch_size` up
-        # front: the column count is `max_seq_len`, so a fixed allocation costs
-        # hundreds of MiB on a long-context config that may never use it.
+        # Slot = position & (width - 1). Negative positions never write ring cells.
+        # Dense rows store int32 IDs. Ring cells store the absolute position in the high
+        # 32 bits and the same signed int32 ID in the low bits. A stale tag means a gap.
         self._history: Optional[torch.Tensor] = None
         self._history_row_of: Dict[int, int] = {}
         self._history_free_rows: List[int] = []
@@ -583,9 +622,32 @@ class EngramHashProvider:
         compressed = self._lookup_table[raw_ids]
         if text_mask:
             compressed = torch.where(packed[3].bool(), compressed, self._DEAD)
-        self._history[row_ids, position_ids] = compressed.to(torch.int32)
+        self._scatter_history(row_ids, position_ids, compressed)
 
-    def _consume_history_seeds(self, request_ids: list[int], rows: list[int]) -> None:
+    def _scatter_history(
+        self, rows: torch.Tensor, positions: torch.Tensor, compressed: torch.Tensor
+    ) -> None:
+        if self._use_ring_history and compressed.is_cuda:
+            engram_history_scatter(
+                compressed.contiguous(),
+                positions.contiguous(),
+                rows.contiguous(),
+                token_mask=None,
+                lookup_table=None,
+                history=self._history,
+                dead=self._DEAD,
+            )
+        elif self._use_ring_history:
+            live = positions >= 0
+            rows, positions, compressed = rows[live], positions[live], compressed[live]
+            cells = (positions.long() << 32) | (compressed.long() & 0xFFFFFFFF)
+            self._history[rows, positions & (self._history.shape[1] - 1)] = cells
+        else:
+            self._history[rows, positions] = compressed.to(torch.int32)
+
+    def _consume_history_seeds(
+        self, request_ids: list[int], rows: list[int], max_seq_len: int
+    ) -> None:
         if not self._pending_history_seeds:
             return
         slots, positions, raw, text_mask, consumed = [], [], [], [], []
@@ -595,7 +657,7 @@ class EngramHashProvider:
                 continue
             start, token_ids, token_mask = seed
             end = start + len(token_ids)
-            if end > self._history.shape[1]:
+            if end > (max_seq_len if self._use_ring_history else self._history.shape[1]):
                 raise ValueError("Engram history seed exceeds the configured sequence length")
             slots.extend([row] * len(token_ids))
             positions.extend(range(start, end))
@@ -611,13 +673,19 @@ class EngramHashProvider:
         request_ids: List[int],
         min_columns: int,
         device: torch.device,
+        num_tokens: int = 0,
     ) -> List[int]:
         """Reserve rows without discarding requests absent from this forward.
 
+        Dense rows cover min_columns. Ring rows ignore that limit and cover the configured
+        window and num_tokens plus the entire n-gram prefix.
         Deferred requests retain their history until ``release_request_state``.
         Recycled rows start with ``_DEAD`` cells so a completed request's tokens
         cannot enter another request's hash.
         """
+        if self._use_ring_history:
+            # Scatter can write the entire chunk before the first token reads its prefix.
+            min_columns = max(self._ring_columns, num_tokens + self.config.max_ngram_size - 1)
         history = self._history
         if history is not None and history.device == device and history.shape[1] >= min_columns:
             try:
@@ -636,15 +704,28 @@ class EngramHashProvider:
         while needed_columns < min_columns:
             needed_columns *= 2
 
-        if self._history is None or needed_rows > rows or needed_columns > columns:
+        if (
+            history is None
+            or history.device != device
+            or needed_rows > rows
+            or needed_columns > columns
+        ):
             grown = torch.full(
                 (needed_rows, needed_columns),
                 self._DEAD,
-                dtype=torch.int32,
+                dtype=torch.int64 if self._use_ring_history else torch.int32,
                 device=device,
             )
-            if self._history is not None and self._history.device == device:
-                grown[:rows, :columns] = self._history
+            if history is not None and history.device == device:
+                if self._use_ring_history and needed_columns > columns:
+                    # A wider mask preserves each old slot's low bits. Empty slots use
+                    # their old indices so all scatter destinations remain distinct.
+                    tags = history >> 32
+                    slots = torch.arange(columns, device=device)
+                    targets = torch.where(tags < 0, slots, tags & (needed_columns - 1))
+                    grown[:rows].scatter_(1, targets, history)
+                else:
+                    grown[:rows, :columns] = history
             else:
                 # A device change invalidates the row map along with the buffer.
                 self._history_row_of = {}
@@ -698,6 +779,10 @@ class EngramHashProvider:
                 raise ValueError("Engram history token_mask must have one entry per token")
             if any(token < 0 or token >= self._lookup_table.numel() for token in tokens):
                 raise ValueError("Engram lookback token is outside the tokenizer vocabulary")
+        # An unindexed CUDA device refers to the current GPU. Compare concrete devices
+        # so a partial context restore keeps the rows of deferred requests.
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         self._ensure_on_device(device)
         rows = dict(zip(request_ids, self._reserve_history_rows(request_ids, max_seq_len, device)))
         slots, positions, raw, text_mask = [], [], [], []
@@ -735,8 +820,8 @@ class EngramHashProvider:
         min_columns = max_seq_len
         if min_columns is None:
             min_columns = int(positions.max().item()) + 1 if num_tokens else 1
-        rows = self._reserve_history_rows(request_ids, min_columns, device)
-        self._consume_history_seeds(request_ids, rows)
+        rows = self._reserve_history_rows(request_ids, min_columns, device, num_tokens)
+        self._consume_history_seeds(request_ids, rows, min_columns)
         # Expanded on the host and copied once, rather than by a device-side
         # `repeat_interleave`: the latter has to read the counts back to size its
         # output, which is a full sync on the critical path.
@@ -752,7 +837,7 @@ class EngramHashProvider:
             f"forward carries {num_tokens}"
         )
 
-        self._history[row_of_token, positions] = compressed.to(torch.int32)
+        self._scatter_history(row_of_token, positions, compressed)
 
         shifts: List[torch.Tensor] = []
         # `blocked` accumulates: once a shorter look-back is unusable every longer
@@ -760,7 +845,12 @@ class EngramHashProvider:
         # leaving a hole in the middle of it. This is the reference's rule.
         blocked = torch.zeros(num_tokens, dtype=torch.bool, device=device)
         for shift in range(self.config.max_ngram_size):
-            source = self._history[row_of_token, (positions - shift).clamp_min(0)]
+            previous = (positions - shift).clamp_min(0)
+            if self._use_ring_history:
+                cells = self._history[row_of_token, previous & (self._history.shape[1] - 1)]
+                source = torch.where((cells >> 32) == previous, cells.int(), self._DEAD)
+            else:
+                source = self._history[row_of_token, previous]
             blocked = blocked | (positions < shift) | (source == self._DEAD)
             shifts.append(
                 torch.where(
@@ -813,6 +903,7 @@ class EngramHashProvider:
             or len(request_ids) == num_tokens
             or num_tokens > DECODE_REFRESH_MAX_ROWS
             or type(max_seq_len) is not int
+            or self._use_ring_history  # The fused TP staging kernel requires dense int32 rows.
             or history.shape[1] < max_seq_len
             or self._pending_history_seeds.keys() & set(request_ids)
         ):
@@ -874,6 +965,7 @@ class EngramHashProvider:
             or self._pad_id is None
             or num_tokens > DECODE_REFRESH_MAX_ROWS
             or type(max_seq_len) is not int
+            or self._use_ring_history  # The fused TP staging kernel requires dense int32 rows.
             or history.shape[1] < max_seq_len
         ):
             return None
@@ -1029,14 +1121,18 @@ class EngramHashProvider:
         # Repeated IDs (CUDA graph padding) share one row; each distinct ID needs a row of its own.
         unique_ids = len(set(request_ids))
         scatter_first = unique_ids != len(request_ids) or len(request_ids) != input_ids.numel()
-        # Off SM100/SM103 repeated IDs keep the Torch scatter.
-        torch_scatter = unique_ids != len(request_ids) and not is_blackwell_datacenter()
-        rows = self._reserve_history_rows(request_ids, max_seq_len, input_ids.device)
+        # Off SM100/SM103 repeated IDs in dense rows keep the Torch scatter.
+        torch_scatter = (
+            unique_ids != len(request_ids)
+            and not is_blackwell_datacenter()
+            and not self._use_ring_history
+        )
+        rows = self._reserve_history_rows(request_ids, max_seq_len, input_ids.device, num_tokens)
         if len(set(rows)) != unique_ids:
             return None
         # Row assignment and seed consumption must happen even on a map hit:
         # a released request can immediately reuse the same physical row.
-        self._consume_history_seeds(request_ids, rows)
+        self._consume_history_seeds(request_ids, rows, max_seq_len)
         row_map = self._decode_history_rows(rows, lengths, input_ids.device)
         if token_mask is not None:
             token_mask = token_mask.to(device=input_ids.device)
@@ -1050,12 +1146,17 @@ class EngramHashProvider:
             self._retain_hashes(shape_key, cached)
             self._cached_hash_stacks[shape_key] = stack
         stack = self._cached_hash_stacks.get(shape_key)
+        # Keep each request in one CTA. For example, 21 three-token drafts use 63 threads.
+        tokens_per_cta = DECODE_REFRESH_MAX_ROWS
         if (
-            is_blackwell_datacenter()
-            and scatter_first
-            and stack is not None
-            and num_output_tokens <= DECODE_REFRESH_MAX_ROWS
+            self._use_ring_history
+            and unique_ids == len(request_ids)
+            and lengths.count(lengths[0]) == len(lengths)
         ):
+            tokens_per_cta -= tokens_per_cta % lengths[0]
+        elif not scatter_first or num_output_tokens > DECODE_REFRESH_MAX_ROWS:
+            tokens_per_cta = 0
+        if tokens_per_cta and stack is not None and is_blackwell_datacenter():
             if self._multiplier_stack is None or self._multiplier_stack.device != input_ids.device:
                 self._multiplier_stack = torch.stack(
                     [self._multipliers[layer_id] for layer_id in self.config.layer_ids]
@@ -1067,6 +1168,8 @@ class EngramHashProvider:
                 token_mask is not None,
                 input_ids.dtype,
                 position_ids.dtype,
+                use_ring_history=self._use_ring_history,
+                single_token=not scatter_first,
             )(
                 input_ids.view(-1),
                 position_ids.view(-1),
@@ -1077,6 +1180,7 @@ class EngramHashProvider:
                 self._multiplier_stack,
                 stack,
                 num_tokens,
+                tokens_per_cta,
             )
             self._cached_hashes = cached
             return cached
@@ -1109,6 +1213,7 @@ class EngramHashProvider:
                 mask is not None,
                 input_ids.dtype,
                 position_ids.dtype,
+                use_ring_history=self._use_ring_history,
             )(
                 input_ids.view(-1),
                 position_ids.view(-1),
@@ -1394,7 +1499,11 @@ def _bucket_offsets(list_of_N: List[int]) -> torch.Tensor:
 class _CudaArrayInterfaceView:
     """Expose a device pointer as bytes; NumPy typestr has no FP8 spelling."""
 
-    def __init__(self, ptr: int, shape: Tuple[int, ...]):
+    def __init__(
+        self, ptr: int, shape: Tuple[int, ...], owner: ImportedFabricMem | None = None
+    ) -> None:
+        # PyTorch keeps the interface object until the last tensor view disappears.
+        self.owner = owner
         self.__cuda_array_interface__ = {
             "shape": tuple(shape),
             "typestr": "|u1",
@@ -1474,8 +1583,12 @@ def _host_bytes(host: object, nbytes: int) -> torch.Tensor:
     """The first ``nbytes`` of a host mapping as a CPU tensor that keeps the mapping alive."""
     raw = (ctypes.c_uint8 * nbytes).from_address(host.address)
     # The tensor's storage keeps ``raw``, and so the mapping, alive.
-    raw.host_mem = host
+    setattr(raw, "host_mem", host)
     return torch.frombuffer(raw, dtype=torch.uint8)
+
+
+# Bound staging memory when context workers compare a shard against the checkpoint.
+_FABRIC_VERIFY_CHUNK_BYTES = 16 << 20
 
 
 # A node's workers reach a table seconds apart; one off the home node waits for home owners this long
@@ -1494,16 +1607,22 @@ def _join_off_home(share: NodeShare) -> tuple[list[int], dict] | None:
         _off_home_waited_s += time.monotonic() - start
 
 
-def _shared_table_home_node(own: Optional[int], tp_rank: int, tp_size: int) -> Optional[int]:
+def _shared_table_home_node(
+    own: Optional[int], tp_rank: int, tp_size: int, *, group_size: int = 1, layer: int | None = None
+) -> Optional[int]:
     """Host NUMA node a node-shared table belongs on: the owner's own (``own``) if the split has one
     shard, which has nothing to spread, or a shard per GPU, else the ``tp_rank``-th GPU host node
-    (modulo), as workers on several may share it."""
-    if own is None or tp_size == 1:
+    (modulo), as workers on several may share it. When one export group spans the
+    tray, distribute tables by layer across the host NUMA nodes."""
+    if own is None or (tp_size == 1 and layer is None):
         return own
     gpu_nodes = node_gpu_numa_nodes()
     homes = sorted({node for node in gpu_nodes if node >= 0})
     if len(homes) < 2 or tp_size >= len(gpu_nodes):
         return own
+    if layer is not None and group_size >= len(gpu_nodes):
+        # An entire tray owns one shard. Distribute its layers across NUMA nodes.
+        return homes[(layer - 1) % len(homes)]
     return homes[tp_rank % len(homes)]
 
 
@@ -1923,7 +2042,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
     and the caller combines full-width contributions with a sum all-reduce.
     ``shard_heads`` selects the collective in ``DeepseekV41Engram.precompute``.
 
-    Both shard layouts stay in pinned host memory; lookup reads them through UVA.
+    Local lookups use UVA views of pinned host memory. Context ranks can instead
+    read the generation group's tables through read-only device mappings.
     The default scale block size is 32 lanes. Processes of one node and user that pass
     the same ``share_key`` map one copy, which ``load_weights`` elects an owner to load;
     the others' copy is complete after ``post_load_weights``.
@@ -1939,6 +2059,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         tp_rank: int = 0,
         share_key: Optional[str] = None,
         mxfp4: bool = False,
+        fabric_config: Optional["EngramFabricConfig"] = None,
+        replica: int = 0,
     ):
         super().__init__()
         if D % block_size != 0:
@@ -1995,8 +2117,12 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         self._share_spec = ""
         # The owner of a node-shared table serves it while this module lives.
         self._share: Optional[NodeShare] = None
-        # An importer's checkpoint rows until its owner marks the table ready.
-        self._share_source: Optional[Dict] = None
+        # Keep the group decision available while the per-rank share serves local rows.
+        self._export_fallback: NodeShare | None = None
+        # Keep the original share geometry in case this peer must take over publication.
+        self._share_source: tuple[Dict, FabricShard | None] | None = None
+        if os.environ.get("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", "0") == "1":
+            share_key = None
         if share_key is not None:
             self._share_spec = (
                 f"{share_key} heads {self.num_heads} rows {self.num_embeddings} "
@@ -2004,6 +2130,20 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             )
             digest = hashlib.blake2b(f"{os.getuid()} {self._share_spec}".encode(), digest_size=16)
             self._share_name = f"trtllm-engram-{digest.hexdigest()}"
+
+        self._share_key = share_key
+        self._fabric_config = fabric_config
+        self._replica = replica
+        self._fabric: FabricShard | None = None
+        self._fabric_source: dict | None = None
+        self._fabric_views: tuple[torch.Tensor, torch.Tensor] | None = None
+        if fabric_config is not None and share_key is None:
+            logger.warning(
+                "Engram: fabric sharing requires a checkpoint index entry and node sharing "
+                "(check TRTLLM_ENGRAM_DISABLE_NODE_SHARE). Loading privately."
+            )
+        elif fabric_config is not None and share_key is not None:
+            self._fabric = self._fabric_shard(share_key, list_of_N, fabric_config)
 
         # Override the model's CUDA construction context for table storage.
         if not prefer_pinned():
@@ -2054,18 +2194,92 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             self._materialize_pinned()
         return result
 
+    def _fabric_shard(
+        self, share_key: str, buckets: list[int], config: "EngramFabricConfig"
+    ) -> FabricShard | None:
+        """Group complete heads without changing any rank's local row offsets."""
+        tp = config.shard_count(self.tp_size)
+        if self.tp_size > 1 and not self.shard_heads:
+            raise ValueError("Engram fabric sharing requires complete heads per rank")
+        rank = self.tp_rank // (self.tp_size // tp)
+        width = self.num_heads // tp
+        start = sum(buckets[: rank * width])
+        end = start + sum(buckets[rank * width : (rank + 1) * width])
+        layout = f"{buckets} {tp} {self.embedding_dim} {self.block_size} {self.mxfp4}"
+        shard = FabricShard.from_share_key(config.directory, share_key, layout, rank, start, end)
+        if shard is None:
+            logger.warning(
+                f"Engram {self._share_spec}: missing checkpoint identity, loading locally"
+            )
+        return shard
+
+    def _map_fabric(
+        self, descriptor: tuple[bytes, int, int], device: int, weights: dict
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mapping = ImportedFabricMem(*descriptor, device)
+        data = torch.as_tensor(
+            _CudaArrayInterfaceView(mapping.address, (self._table_bytes(),), mapping),
+            device=torch.device("cuda", device),
+        )
+        if data.data_ptr() != mapping.address:
+            raise RuntimeError("Engram requires a zero-copy CUDA mapping")
+        views = self._split_table(data, self.part_num_embeddings)
+        if not self._rows_match(views, weights):
+            raise ValueError("checkpoint rows differ")
+        return views
+
+    def _import_fabric(self, weights: dict) -> bool:
+        config, shard = self._fabric_config, self._fabric
+        assert config is not None and shard is not None
+        try:
+            device = torch.cuda.current_device()
+            CUASSERT(cudart.cudaSetDevice(device))
+            nbytes = self._table_bytes()
+            logger.info(
+                f"Engram layer {shard.layer} shard {shard.rank}: polling {config.directory} "
+                f"for fabric records (discovery_timeout_s={config.discovery_timeout_s:g})"
+            )
+            for descriptor in shard.candidates(nbytes, config.discovery_timeout_s):
+                try:
+                    self._fabric_views = self._map_fabric(descriptor, device, weights)
+                except (OSError, RuntimeError, ValueError) as error:
+                    logger.warning(
+                        f"Engram {self._share_spec}: unusable mapping in {config.directory} ({error})"
+                    )
+                    continue
+                logger.info(f"Engram: verified {nbytes} bytes mapped read-only over fabric")
+                return True
+        except (OSError, ValueError) as error:
+            logger.warning(
+                f"Engram {self._share_spec}: discovery in {config.directory} failed ({error})"
+            )
+        logger.warning(f"Engram {self._share_spec}: no usable fabric replica, loading locally")
+        return False
+
     def load_weights(self, weights: List[Dict]) -> None:
-        """Load this rank's rows from full-height checkpoint weights and scales.
+        """Load local rows, fill a generation group or defer a context import to post-load.
 
         Slice safetensors lazily so unowned rows are not read into host memory.
         """
         weights = weights[0] if isinstance(weights, list) else weights
+        if self._fabric is not None and self._fabric_config is not None:
+            if not self.weight.is_meta or self._fabric_views is not None:
+                self._release_shared()
+            if self._fabric_config.role == "ctx_import":
+                # Do not wait for another worker while loading other layers.
+                self._fabric_source = weights
+                return
+            if self._load_node_shared(weights, self._fabric):
+                return
+        self._load_local(weights)
+
+    def _load_local(self, weights: dict) -> None:
         if self._share_name is not None and self._load_node_shared(weights):
             return
         self._materialize_pinned()
         self._load_rows(weights)
 
-    def _load_node_shared(self, weights: Dict) -> bool:
+    def _load_node_shared(self, weights: Dict, export: FabricShard | None = None) -> bool:
         """Map the node's copy of this table, or allocate, serve and fill it if this process is
         elected its owner; False, after one warning, if this process must load a private copy.
 
@@ -2074,28 +2288,75 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         ``post_load_weights``: a rank of a multi-rank worker never waits on another worker's
         weight load while its own peers may still need it in a collective of the weight load.
         """
-        share = NodeShare(self._share_name)
+        name = self._share_name
+        assert name is not None
+        rows = self.part_num_embeddings
+        rank, tp = self.tp_rank, self.tp_size
+        if export is not None:
+            assert self._fabric_config is not None
+            rank, tp = export.rank, self._fabric_config.shard_count(self.tp_size)
+            rows = export.end - export.start
+            assert self._share_key is not None
+            name = export.node_share_name(self._share_key, self._replica)
+        share = NodeShare(name)
+        nbytes = self._table_bytes(rows)
         device = torch.cuda.current_device()
         # The driver API maps memory in the context current on this thread.
         CUASSERT(cudart.cudaSetDevice(device))
+        allocating_export = False
         try:
             own = host_numa_node(device)
-            home = _shared_table_home_node(own, self.tp_rank, self.tp_size)
+            if export is not None and own is None:
+                raise RuntimeError("host NUMA VMM is unavailable")
+            home = _shared_table_home_node(
+                own, rank, tp, group_size=self.tp_size // tp, layer=export.layer if export else None
+            )
             # CUDA allocates host-NUMA memory only on the owner's node, so off-home workers let a home one claim.
             received = _join_off_home(share) if home != own else share.join(0.0)
             if received is None:
-                host = _shareable_host_mem(self._table_bytes(), device)
+                if export is not None and own is not None:
+                    allocating_export = True
+                    host = host_numa_mem(nbytes, device, own, fabric=True)
+                else:
+                    host = _shareable_host_mem(nbytes, device)
                 registered = isinstance(host, HostRegisteredMem)
+                place = "in registered memory" if registered else f"on NUMA node {host.numa_node}"
                 # A memfd has no VMM granularity; importers map it instead.
+                fd = host.export_fd()
+                allocating_export = False
                 share.publish(
-                    [host.export_fd()],
+                    [fd],
                     {"size": host.size, "granularity": None if registered else host.granularity},
                 )
+            elif export is not None and received == ([], {"fallback": True}):
+                share.close()
+                return False
             else:
-                host = _import_host_mem(*received, self._table_bytes(), device)
-            views = self._table_views(host)
-        except (OSError, RuntimeError, ValueError) as error:
-            share.close()
+                host = _import_host_mem(*received, nbytes, device)
+            table = self._split_table(_host_bytes(host, nbytes), rows)
+            views = table
+            if export is not None:
+                offset = self.vocab_start_idx - export.start
+                local = slice(offset, offset + self.part_num_embeddings)
+                views = table[0][local], table[1][local]
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            HostNumaOutOfMemoryError,
+        ) as error:
+            if allocating_export:
+                # Tell late joiners to load locally. An unexpected owner exit still permits election.
+                share.publish([], {"fallback": True})
+                share.mark_ready()
+                self._export_fallback = share
+            else:
+                share.close()
+            if export is not None:
+                logger.warning(
+                    f"Engram {self._share_spec}: fabric allocation failed ({error}), loading locally"
+                )
+                return False
             logger.warning(
                 f"Engram: cannot share table ({self._share_spec}): {error}; loading a private copy"
             )
@@ -2105,16 +2366,29 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             self.register_parameter(name, nn.Parameter(view, requires_grad=False))
         if received is not None:
             # Checked against this process's checkpoint once the owner marks the table ready.
-            self._share_source = weights
+            self._share_source = weights, export
             return True
         try:
-            self._load_rows(weights)
+            if export is None:
+                self._load_rows(weights)
+            else:
+                self._validate_table_weights(weights)
+                self._fill_rows(weights, table, export.start, export.end)
         except BaseException:
             # Processes waiting for this owner elect another one.
-            share.close()
+            self._release_shared()
             raise
         share.mark_ready()
-        place = "in registered memory" if registered else f"on NUMA node {host.numa_node}"
+        if export is not None:
+            assert isinstance(host, HostNumaMem)
+            try:
+                export.publish(host, self._replica)
+            except (OSError, RuntimeError, ValueError) as error:
+                # The local POSIX mapping remains valid for every generation rank.
+                logger.warning(
+                    f"Engram {self._share_spec}: cannot publish replica {self._replica} in "
+                    f"{export.directory} ({error}), keeping local table"
+                )
         logger.info(
             f"Engram: serving node-shared table ({self._share_spec}), "
             f"{host.size / (1 << 30):.1f} GiB {place}"
@@ -2125,11 +2399,19 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         self.wait_shared_ready()
 
     def wait_shared_ready(self) -> None:
-        """Importer of a node-shared table: wait until its owner marks the table ready and check
+        """Poll for a context mapping and verify it before falling back to local loading.
+
+        For a node-shared table, wait until its owner marks the table ready and check
         it against this process's checkpoint; elect again if the owner left first, and load a
         private copy if the rows differ, the owner is too late or this process cannot share."""
+        if self._fabric_source is not None:
+            weights, self._fabric_source = self._fabric_source, None
+            if self._import_fabric(weights):
+                return
+            self._load_local(weights)
         while self._share_source is not None:
-            weights, self._share_source = self._share_source, None
+            weights, export = self._share_source
+            self._share_source = None
             try:
                 ready = self._share.wait_ready()
             except TimeoutError as error:
@@ -2155,7 +2437,10 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
                         "filling it; electing again"
                     )
                     self._release_shared()
-                    if self._load_node_shared(weights):
+                    if self._load_node_shared(weights, export):
+                        continue
+                    if export is not None:
+                        self._load_local(weights)
                         continue
             self._release_shared()
             self._materialize_pinned()
@@ -2163,6 +2448,12 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
 
     def _release_shared(self) -> None:
         """Drop this process's mapping of a node-shared table; the table is meta until reloaded."""
+        if self._export_fallback is not None:
+            self._export_fallback.close()
+            self._export_fallback = None
+        self._fabric_views = None
+        self._fabric_source = None
+        self._share_source = None
         if self._share is not None:
             self._share.close()
             self._share = None
@@ -2172,35 +2463,69 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             self.register_parameter(name, nn.Parameter(meta, requires_grad=False))
         self._views = self._views_src = None
 
-    def _table_bytes(self) -> int:
-        return self.part_num_embeddings * (self._row_bytes + self.embedding_dim // self.block_size)
+    def _table_bytes(self, rows: int | None = None) -> int:
+        count = self.part_num_embeddings if rows is None else rows
+        return count * (self._row_bytes + self.embedding_dim // self.block_size)
 
-    def _table_views(self, host: object) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Weight rows, then scale rows, of one host mapping."""
-        data = _host_bytes(host, self._table_bytes())
-        split = self.part_num_embeddings * self._row_bytes
+    def _split_table(self, data: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Weight rows, then scale rows, of one host or device mapping."""
+        split = rows * self._row_bytes
         return (
-            data[:split].view(self._weight_dtype).view(self.part_num_embeddings, -1),
-            data[split:].view(torch.float8_e8m0fnu).view(self.part_num_embeddings, -1),
+            data[:split].view(self._weight_dtype).view(rows, -1),
+            data[split:].view(torch.float8_e8m0fnu).view(rows, -1),
         )
 
     def _rows_match(self, views: Tuple[torch.Tensor, torch.Tensor], weights: Dict) -> bool:
-        """64 spread rows of this shard, read by the GPU as lookups read them, equal the checkpoint."""
+        """Verify the full context shard even on POSIX fallback. Other peers sample 64 rows."""
         start = self.vocab_start_idx
         count = self.vocab_end_idx - start
+        if (
+            self._fabric is not None
+            and self._fabric_config is not None
+            and self._fabric_config.role == "ctx_import"
+        ):
+            # File size and geometry only identify candidates. Bound verification scratch
+            # space even when the checkpoint is a lazy safetensors slice.
+            for name, view in zip(("weight", "scale"), views):
+                device_view = view if view.is_cuda else _uva_device_view(view)
+                rows = max(1, _FABRIC_VERIFY_CHUNK_BYTES // view.stride(0))
+                for offset in range(0, count, rows):
+                    end = min(count, offset + rows)
+                    source = weights[name][start + offset : start + end]
+                    expected = torch.as_tensor(source).to(view.dtype).view(torch.uint8)
+                    actual = device_view[offset:end].view(torch.uint8)
+                    if not torch.equal(actual, expected.to(actual.device)):
+                        return False
+            return True
         picks = sorted({i * (count - 1) // 63 for i in range(64)})
         index = torch.tensor(picks, device="cuda")
         for name, view in zip(("weight", "scale"), views):
             rows = [torch.as_tensor(weights[name][start + row : start + row + 1]) for row in picks]
             expected = torch.cat(rows).to(view.dtype).view(torch.uint8)
-            actual = _uva_device_view(view).view(torch.uint8)[index]
+            device_view = view if view.is_cuda else _uva_device_view(view)
+            actual = device_view.view(torch.uint8)[index]
             if not torch.equal(actual, expected.to(actual.device)):
                 return False
         return True
 
+    @staticmethod
+    def _validate_table_weights(weights: Dict) -> None:
+        missing = [name for name in ("weight", "scale") if name not in weights]
+        if missing:
+            raise KeyError(
+                f"Engram table requires both 'weight' and 'scale' before writing; missing {missing}"
+            )
+
     def _load_rows(self, weights: Dict) -> None:
-        start, end = self.vocab_start_idx, self.vocab_end_idx
-        for name, param in (("weight", self.weight), ("scale", self.scale)):
+        self._validate_table_weights(weights)
+        self._fill_rows(
+            weights, (self.weight, self.scale), self.vocab_start_idx, self.vocab_end_idx
+        )
+
+    def _fill_rows(
+        self, weights: Dict, table: tuple[torch.Tensor, torch.Tensor], start: int, end: int
+    ) -> None:
+        for name, param in zip(("weight", "scale"), table):
             src = weights[name]
             shard = src[start:end]
             if not isinstance(shard, torch.Tensor):
@@ -2223,8 +2548,10 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
                 param.data.copy_(shard.to(param.dtype))
 
     def storage(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return cached UVA ``(weight, scale)`` views, refreshed if host addresses change."""
+        """Return read-only fabric views or cached UVA views of the local weight and scale."""
         self.wait_shared_ready()
+        if self._fabric_views is not None:
+            return self._fabric_views
         src = (self.weight.data_ptr(), self.scale.data_ptr())
         if self._views_src != src:
             self._views = (

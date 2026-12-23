@@ -49,7 +49,7 @@ from .profiling import ProfileController
 from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import RequestBroadcaster, drain_queued_items, merge_requests_to_llm_requests
 from .scheduler import ScheduledRequests
-from .scheduler.waiting_queue import create_waiting_queue
+from .scheduler.waiting_queue import AgingPriorityWaitingQueue, create_waiting_queue
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -192,6 +192,9 @@ class ScheduledEncoderExecutor:
     A pooling model's runner pairs with ``PoolingCompletion``, a multimodal encoder's
     with ``MultimodalEmbeddingCompletion``.
     """
+
+    if TYPE_CHECKING:
+        _memory_monitor_token: monitor_providers.ExecutorToken
 
     is_generation_model = False
     kv_cache_transceiver = None
@@ -402,10 +405,8 @@ class ScheduledEncoderExecutor:
         Returns:
             The request id the executor answers under.
         """
-        request_id = self._request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([request_id], result_wait_queue)
-        return request_id
+        waiter = None if result_wait_queue is None else (self._response_channel, result_wait_queue)
+        return self._request_queue.enqueue_request(request, waiter=waiter)
 
     @overload
     def await_responses(
@@ -663,7 +664,7 @@ class ScheduledEncoderExecutor:
             with self._hang_detector.pause():
                 items = self._request_queue.get_from_request_queue(timeout)
         items = self._broadcaster.broadcast(items, prefer_cpu=idle)
-        if self._broadcaster.sync_clock:
+        if isinstance(self._waiting_queue, AgingPriorityWaitingQueue):
             self._waiting_queue.set_now(self._broadcaster.rank0_now)
 
         canceled_ids = set()
@@ -707,8 +708,13 @@ class ScheduledEncoderExecutor:
         ):
             raise ValueError(_MULTIMODAL_INPUT_ERROR)
         check_prompt_capacity(request.num_input_tokens, min(self.max_seq_len, self.max_num_tokens))
-        if mm_data and any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
-            validate_multimodal_output_lengths(mm_data)
+        if mm_data:
+            if self._completion.accepts_multimodal_inputs:
+                validate_mm = getattr(self._runner, "validate_multimodal_request_data", None)
+                if validate_mm is not None:
+                    validate_mm(mm_data)
+            if any(mm_data.get(modality) is not None for modality in MEDIA_MODALITIES):
+                validate_multimodal_output_lengths(mm_data)
         rows, tokens = prompt_cost(item)
         if rows > self.max_batch_size or tokens > self.max_num_tokens:
             raise ValueError(

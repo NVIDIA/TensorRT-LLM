@@ -2,7 +2,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import copy
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Any, ClassVar, Dict, List, Optional, Tuple,
+                    Union)
 
 import numpy as np
 import torch
@@ -17,7 +18,6 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
 from tensorrt_llm._torch.models.checkpoints.hf.llava_next_weight_mapper import \
     LlavaNextHfWeightMapper
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalParams, split_multimodal_embedding_items)
@@ -37,6 +37,14 @@ from .modeling_multimodal_utils import (find_input_mm_embeds, fuse_input_embeds,
                                         get_attached_multimodal_embeddings,
                                         get_multimodal_embeddings)
 from .modeling_utils import register_auto_model, register_vision_encoder
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+    from transformers.models.llava_next.processing_llava_next import \
+        LlavaNextProcessor
+
+    class _LlavaNextProcessor(LlavaNextProcessor):
+        tokenizer: PreTrainedTokenizerBase
 
 
 class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
@@ -83,7 +91,7 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> AutoProcessor:
+    def processor(self) -> "_LlavaNextProcessor":
         return self._processor
 
     @property
@@ -687,7 +695,7 @@ class LlavaNextModel(PreTrainedModel):
         super().__init__(config)
         if hasattr(self, "llm"):
             return
-        if not _is_mm_disagg():
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = LlavaNextVisionModel(model_config)
         else:
             self.mm_encoder = None

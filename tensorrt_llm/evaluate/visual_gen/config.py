@@ -31,13 +31,13 @@ def load_yaml_mapping(path: str | None, *, param_hint: str) -> dict[str, Any]:
 
 
 def load_generator_config(
-    path: str | None, *, explicit_cli_telemetry: bool = False
+    path: str | None, *, explicit_cli_telemetry: bool = False, param_hint: str = "--visual_gen_args"
 ) -> dict[str, Any]:
     """Read generator YAML once and consume its CLI telemetry opt-out."""
     from tensorrt_llm.commands._telemetry import apply_raw_config_telemetry_opt_out
     from tensorrt_llm.usage.config import UsageContext
 
-    config = load_yaml_mapping(path, param_hint="--visual_gen_args")
+    config = load_yaml_mapping(path, param_hint=param_hint)
     apply_raw_config_telemetry_opt_out(
         config,
         usage_context=UsageContext.CLI_EVAL,
@@ -114,6 +114,8 @@ def load_prompt_records(
 
 def split_generator_config(
     config: dict[str, Any],
+    *,
+    param_hint: str = "--visual_gen_args",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     visual_gen_args_config = dict(config)
     generation_params_config: dict[str, Any] = {}
@@ -123,15 +125,15 @@ def split_generator_config(
         if value is None:
             continue
         if not isinstance(value, dict):
-            raise click.BadParameter(f"{key} must be a mapping", param_hint="--visual_gen_args")
+            raise click.BadParameter(f"{key} must be a mapping", param_hint=param_hint)
         generation_params_config.update(value)
 
     if "backend" in visual_gen_args_config:
         raise click.BadParameter(
-            "Do not set a generator backend in --visual_gen_args. For "
+            f"Do not set a generator backend in {param_hint}. For "
             "image_generation_eval, root --model and --visual_gen_args configure "
             "VisualGen directly.",
-            param_hint="--visual_gen_args",
+            param_hint=param_hint,
         )
 
     return visual_gen_args_config, generation_params_config

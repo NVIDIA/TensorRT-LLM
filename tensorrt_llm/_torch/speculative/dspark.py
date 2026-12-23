@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 from torch import nn
+from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
@@ -47,6 +48,8 @@ from .interface import (
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
     SpecMetadata,
     SpecWorkerBase,
+    _force_accept_params,
+    _real_draft_rows,
 )
 from .vocab_parallel import markov_sampled_chain, tp_pair_exchange
 
@@ -188,8 +191,19 @@ def _dspark_position_ceiling(max_ctx: int, block_size: int, max_draft_len: int) 
     return int(max_ctx) + int(max_draft_len) + int(block_size) + 3
 
 
+class _PolicyWindowOutput(TypedDict):
+    new_tokens: torch.Tensor
+    new_tokens_lens: torch.Tensor
+    next_draft_tokens: torch.Tensor
+    next_new_tokens: torch.Tensor
+    verify_lens: NotRequired[torch.Tensor]
+    verify_lens_in_output_order: NotRequired[bool]
+    host_policy_windows_snapshot: NotRequired[bool]
+    native_uniform_verify: NotRequired[bool]
+
+
 def _publish_policy_window_output(
-    outputs: dict[str, torch.Tensor | bool],
+    outputs: _PolicyWindowOutput,
     verify_lens: Optional[torch.Tensor],
     *,
     num_contexts: int,
@@ -508,6 +522,9 @@ class DSparkConfidenceMixin:
     position -> row).
     """
 
+    spec_config: "DSparkDecodingConfig"
+    _req_to_slot: dict[int, int]
+
     def _init_confidence_state(self) -> None:
         # ``return_confidence`` is read once here (never per step) so the
         # captured draft graph cannot diverge. ``_confidence_logits`` is the
@@ -571,6 +588,19 @@ class DSparkConfidenceMixin:
         """Make ``slot`` neutral: a recycled slot still holds the previous occupant's scores."""
         if self._confidence_logits is not None:
             self._confidence_logits[slot].fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+
+    def _reset_confidence_for_forward_hot_reload(self) -> None:
+        """Make every confidence row neutral and forget staged snapshots, in place.
+
+        Captured graphs hold the confidence and stamp addresses. The draft
+        sequence counter stays monotonic, so zeroed stamps read as stale and
+        fall back to neutral.
+        """
+        if self._confidence_logits is not None:
+            self._confidence_logits.fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+            self._confidence_stamp.zero_()
+        if self.verify_planner is not None:
+            self.verify_planner.reset_forward_hot_reload_state()
 
     def _snapshot_confidence(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Copy of the confidence state, so a warmup forward's scores never reach the planner."""
@@ -796,6 +826,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
+        self._sm103_argmax_rows = 0
         self._fused_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
@@ -820,6 +851,33 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
     def _batch_slot_buffer(self) -> Optional[torch.Tensor]:
         return self._batch_to_slot
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Drop every request's rolling window for a drained forward hot reload.
+
+        Clears in place: captured graphs hold the window, slot-map and
+        confidence tensor addresses. Called by the forward hot reload adapter
+        (``pyexecutor/forward_hot_reload.py``) at a drained, synchronized boundary.
+        """
+        self._prep_fork = None
+        self._fused_target_tokens = None
+        draft_ref = getattr(self, "_draft_model_ref", None)
+        draft_model = draft_ref() if draft_ref is not None else None
+        take_next = getattr(draft_model, "take_next_new_tokens", None)
+        if callable(take_next):
+            take_next()
+        if not self._win_inited:
+            return
+        self._req_to_slot.clear()
+        self._free_slots = deque(range(self._scratch_slot))
+        self._host_batch_to_slot = []
+        self._batch_to_slot.fill_(self._scratch_slot)
+        if self._kv_windows is not None:
+            self._kv_windows.zero_()
+        self._ctx_len.zero_()
+        self._valid_len.zero_()
+        self._position_initialized.zero_()
+        self._reset_confidence_for_forward_hot_reload()
 
     @property
     def max_draft_len(self) -> int:
@@ -868,7 +926,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 # rank keeps its draft length: the acceptance-rate gate can stop one rank alone. The
                 # group head computes BF16 logits, so a head with another output dtype stays replicated.
                 if not (
-                    spec.use_rejection_sampling
+                    group_size not in (2, 4, 8)
+                    or spec.use_rejection_sampling
                     or spec.enable_penalty
                     or (
                         spec.acceptance_rate_window_size
@@ -988,7 +1047,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self, lm_head: nn.Module, attn_metadata: Any, spec_metadata: SpecMetadata
     ) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
-        CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
+        BF16 argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
         self._fused_target_tokens = None
         if not self._supports_replicated_bf16_head(lm_head):
             return False
@@ -1029,8 +1088,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._fused_target_keys is None
                 or self._fused_target_keys.device != weight.device
                 or self._fused_target_keys.numel() < rows
-                or not is_bf16_argmax_ready(
-                    rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                or (
+                    (is_temp_only or rows > self._sm103_argmax_rows)
+                    and not is_bf16_argmax_ready(
+                        rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                    )
                 )
             ):
                 return False
@@ -1176,6 +1238,16 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     valid_n=valid_n,
                     keys=key_buf,
                 )
+            elif rows <= self._sm103_argmax_rows:
+                from ..kernels.blackwell.argmax_epilogue import (
+                    _ensure_bf16_aligned,
+                    argmax_tokens_from_keys,
+                )
+
+                torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                    _ensure_bf16_aligned(normalized), lm_head.weight, valid_n, 0, key_buf
+                )
+                tokens = argmax_tokens_from_keys(key_buf[:rows])
             else:
                 tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens
@@ -1585,23 +1657,17 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             target_tokens = self._sample_tokens_for_batch(logits, spec_metadata, 0, num_gens)
             target_tokens = target_tokens.reshape(-1).contiguous()
-        # TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, as _apply_force_accepted_tokens.
+        params = _force_accept_params(self, K, spec_metadata, device)
         force_base, force_frac = None, 0.0
-        if self.force_num_accepted_tokens != 0.0 and not (
-            spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
-        ):
-            int_part = int(self.force_num_accepted_tokens)
-            frac_part = self.force_num_accepted_tokens - int_part
-            force_base = min(int_part + 1, K + 1)
-            if frac_part > 0.0 and force_base < K + 1:
-                self._ensure_force_accept_rng_state(device)
-                # Advance before acceptance so CUDA Graph replay also advances the RNG when the
-                # Markov chain supplies the next inputs directly.
+        if params is not None:
+            force_base, _, force_frac = params
+            if force_frac > 0.0:
+                # Advance before acceptance, including graph replays with direct Markov inputs.
                 self._force_accept_rng_counter += 1
-                force_frac = frac_part
         force = dict(
             force_base=force_base,
             force_frac=force_frac,
+            real_draft_rows=_real_draft_rows(spec_metadata, num_gens),
             rng_pool=self._force_accept_rng_pool,
             rng_counter=self._force_accept_rng_counter,
             rng=(

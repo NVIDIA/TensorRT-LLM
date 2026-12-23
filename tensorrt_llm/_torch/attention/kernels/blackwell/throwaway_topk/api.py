@@ -58,7 +58,7 @@ class ThrowawayTopK:
             model_config = resolve_model_config(q.shape[1], 128, top_k, compression_ratio, model_config)
         # Preparation and replay validate model-specific numerical contracts.
         if model_config is not None:
-            if model_config not in ('DS-V3.2', 'Qwen3.8-Flash-Next', 'GLM-5.3-Flash', 'DS-V4-Flash', 'DS-V4-Pro', 'GLM-5.3'):
+            if model_config not in ('DS-V3.2', 'Qwen3.8-Flash-Next', 'GLM-5.3-Flash', 'DS-V4-Flash', 'DS-V4-Pro', 'GLM-5.3', 'CSA2'):
                 raise ValueError('unknown indexer model_config')
             if model_config == 'DS-V3.2' and q.shape[1] != 64:
                 raise ValueError('DS-V3.2 requires H64')
@@ -76,6 +76,8 @@ class ThrowawayTopK:
                 _filter_config = policy
             if model_config == 'GLM-5.3-Flash' and (phase!='prefill' or q.shape[1]!=32 or top_k!=512):
                 raise ValueError('GLM-5.3-Flash requires prefill H32/K512')
+            if model_config == 'CSA2':
+                _filter_config = dict(_filter_config or {}, csa2_reduction=True)
             if model_config == 'Qwen3.8-Flash-Next':
                 if phase != 'prefill' or q.shape[1] != 4 or top_k != 512:
                     raise ValueError('Qwen3.8-Flash-Next requires prefill H4/K512')

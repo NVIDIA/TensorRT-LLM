@@ -32,6 +32,9 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::convert_req_index_to_global", c10::DispatchKey::CUDA, true},
         {"trtllm::convert_req_index_to_global_grouped", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_aux_sm103_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::csa2_cand_bucketed_topk_sm103", c10::DispatchKey::CUDA, true},
+        {"trtllm::csa2_fp4_paged_sparse_mqa_logits_sm103", c10::DispatchKey::CUDA, true},
+        {"trtllm::csa2_fp4_paged_sparse_mqa_schedule_bytes", c10::DispatchKey::CompositeImplicitAutograd, true},
         {"trtllm::csa2_index_rope_pack_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_prefix_gather_sm103", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_shared_compact_worklist_sm103", c10::DispatchKey::CUDA, true},
@@ -54,6 +57,10 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::csa2_sparse_decode", c10::DispatchKey::CUDA, true},
         {"trtllm::csa2_sparse_decode_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
         {"trtllm::csa2_sparse_decode_workspace_size", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::csa2_sparse_gen_fmha", c10::DispatchKey::CUDA, true},
+        {"trtllm::csa2_sparse_gen_fmha_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::dspark_stage0_sm103_supported", c10::DispatchKey::CompositeImplicitAutograd, true},
+        {"trtllm::dspark_stage0_sm103", c10::DispatchKey::CUDA, true},
 #if defined(TLLM_TEST_HAS_DSPARK_ATTENTION_H8)
         {"trtllm::try_dspark_attention_h8_sm103", c10::DispatchKey::CUDA, true},
 #endif

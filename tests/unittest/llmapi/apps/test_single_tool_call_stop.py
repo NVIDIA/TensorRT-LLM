@@ -34,7 +34,8 @@ from utils.llm_data import llm_models_root
 
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve import openai_server as openai_server_module
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve._base.request_context import RequestContext
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -336,7 +337,11 @@ def test_anthropic_disable_parallel_tool_use_configures_the_stop_when_possible(
         stop_sequences=stop_sequences,
     )
     with _chat_server(tmp_path, monkeypatch, tool_parser) as (server, seen):
-        response = asyncio.run(server.anthropic_messages(request, _raw_request()))
+        response = asyncio.run(
+            server.app.state.anthropic_serving_messages.create_message(
+                request, RequestContext.from_http(_raw_request())
+            )
+        )
 
     assert response.status_code == 200, response.body
     assert seen["sampling_params"].stop == (list(V41_STOPS) if enforced else stop_sequences)
@@ -406,7 +411,7 @@ def test_a_streamed_chat_reply_reports_its_call_and_no_stop_the_server_added():
     frames = []
     for diff, done in [(head, False), ("<｜DSML｜ invoke" + tail, True)]:
         output = _output(diff, "stop" if done else None, V41_STOPS[0] if done else None)
-        rsp = SimpleNamespace(id=1, outputs=[output], cached_tokens=0, _done=done)
+        rsp = SimpleNamespace(id=1, outputs=[output], cached_tokens=0, finished=done)
         frames += chat_stream_post_processor(rsp, args)
 
     choices = [json.loads(frame[len("data: ") :])["choices"][0] for frame in frames]

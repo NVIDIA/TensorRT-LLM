@@ -14,13 +14,13 @@
 # limitations under the License.
 
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from diffusers.models.embeddings import PixArtAlphaTextProjection, TimestepEmbedding, Timesteps
+from diffusers.models.embeddings import PixArtAlphaTextProjection, Timesteps
 from tqdm import tqdm
 
 from tensorrt_llm._torch.models.hf_parameter_utils import get_parameter_device
@@ -211,7 +211,13 @@ class WanTimeTextImageEmbedding(nn.Module):
         self.timesteps_proj = Timesteps(
             num_channels=time_freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0
         )
-        self.time_embedder = TimestepEmbedding(in_channels=time_freq_dim, time_embed_dim=dim)
+        self.time_embedder = nn.Sequential(
+            OrderedDict(
+                linear_1=nn.Linear(time_freq_dim, dim, dtype=torch.float32),
+                act=nn.SiLU(),
+                linear_2=nn.Linear(dim, dim, dtype=torch.float32),
+            )
+        )
         self.act_fn = nn.SiLU()
 
         self.time_proj = Linear(
@@ -408,6 +414,7 @@ class WanBlock(nn.Module):
             config=model_config,
             layer_idx=_layer_idx,
             reduce_output=(tp_size != 1),
+            enable_gemm_allreduce_fusion=not model_config.parallel.token_sharded_tp,
         )
 
         # VSA gates are shared by the backend-specific fine-stage implementations.
@@ -504,7 +511,7 @@ class WanBlock(nn.Module):
 
         # Use torch.empty().normal_(std=...) instead of torch.randn()/scale for MetaInitMode compatibility
         self.scale_shift_table = nn.Parameter(
-            torch.empty(1, 6, hidden_size).normal_(std=hidden_size**-0.5)
+            torch.empty(1, 6, hidden_size, dtype=torch.float32).normal_(std=hidden_size**-0.5)
         )
 
     def plan_fp8_fusions(self, log: bool = False) -> bool:
@@ -968,7 +975,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
         )
         # Use torch.empty().normal_(std=...) instead of torch.randn()/scale for MetaInitMode compatibility
         self.scale_shift_table = nn.Parameter(
-            torch.empty(1, 2, hidden_size).normal_(std=hidden_size**-0.5)
+            torch.empty(1, 2, hidden_size, dtype=torch.float32).normal_(std=hidden_size**-0.5)
         )
 
         self.__post_init__()
@@ -1060,6 +1067,8 @@ class WanTransformer3DModel(BaseDiffusionModel):
 
         # Time and text/image embeddings. WAN timestep embeddings use the
         # scheduler's 1000-step scale internally.
+        if timestep is None:
+            raise ValueError("WAN requires a timestep tensor.")
         timestep_for_embedding = timestep * 1000
         # Timestep shape: [batch_size] or [batch_size, seq_len]
         if timestep_for_embedding.ndim == 2:
@@ -1076,6 +1085,10 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 timestep_seq_len=ts_seq_len,
             )
         )
+        if ts_seq_len is None:
+            # Broadcast shared conditioning before selecting the token layout.
+            temb = temb.expand(B, -1)
+            temb_proj = temb_proj.expand(B, -1)
         # Reshape temb_proj based on whether timesteps were expanded
         if ts_seq_len is not None:
             # batch_size, seq_len, 6, hidden_size
@@ -1139,7 +1152,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
         else:
             # batch_size, hidden_size
             shift, scale = (self.scale_shift_table + temb.unsqueeze(1)).chunk(2, dim=1)
-        x = self.norm_out(x) * (1 + scale) + shift
+        x = self.norm_out(x.float()) * (1 + scale) + shift
         x = x.to(hidden_states.dtype)
 
         return self.unpatchify(self.proj_out(x), original_shape)
@@ -1180,7 +1193,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
         # Handle root-level parameters (filter_weights doesn't work for empty prefix)
         for param_name, param in self._parameters.items():
             if param is not None and param_name in weights:
-                param.data.copy_(weights[param_name].to(self.model_config.torch_dtype))
+                param.data.copy_(weights[param_name].to(param.dtype))
 
         params_map = {
             "qkv_proj": ["to_q", "to_k", "to_v"],
@@ -1211,16 +1224,12 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 module_weights = loader.filter_weights(name, weights)
                 for param_name, param in module._parameters.items():
                     if param is not None and param_name in module_weights:
-                        param.data.copy_(
-                            module_weights[param_name].to(self.model_config.torch_dtype)
-                        )
+                        param.data.copy_(module_weights[param_name].to(param.dtype))
 
     def post_load_weights(self) -> None:
-        """Call post_load_weights on all Linear modules and convert embedders to target dtype."""
-        # Convert condition_embedder components to target dtype
+        """Run Linear post-load hooks and set the text projection dtype."""
+        # Preserve the timestep embedder precision and convert the text projection.
         target_dtype = self.model_config.torch_dtype
-        if hasattr(self.condition_embedder, "time_embedder"):
-            self.condition_embedder.time_embedder.to(target_dtype)
         if hasattr(self.condition_embedder, "text_embedder"):
             self.condition_embedder.text_embedder.to(target_dtype)
 

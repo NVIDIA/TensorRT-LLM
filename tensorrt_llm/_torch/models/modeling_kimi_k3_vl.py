@@ -58,7 +58,6 @@ from ..pyexecutor.config_utils import resolve_hf_torch_dtype
 from .kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
-    DISAGG,
     KimiK25ForConditionalGeneration,
     KimiK25InputProcessor,
     KimiK25VisionAttention,
@@ -344,7 +343,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
         # wo projects qkv -> hidden_dim, so q/k/v live in the qkv space.
         qkv_hidden_size = vision_cfg.get("qkv_hidden_size", hidden_dim)
         head_dim = qkv_hidden_size // num_heads
-        self.model_config.pretrained_config.head_dim = head_dim
+        setattr(self.model_config.pretrained_config, "head_dim", head_dim)
         self.model_config._frozen = True
 
         mlp_dim = vision_cfg.get("vt_intermediate_size", vision_cfg.get("intermediate_size", 4096))
@@ -534,7 +533,7 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         # --- Vision encoder (deferred under MetaInitMode, recreated in
         # load_weights) ---
         self.mm_encoder = None
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             try:
                 mm_encoder = self._VISION_MODEL_CLS(model_config)
                 if _has_meta_tensors(mm_encoder):

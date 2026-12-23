@@ -563,9 +563,15 @@ class TestHandler:
 
     def test_new_occupant_resets_the_slot(self):
         _, handler = self._handler()
-        handler.observe([_request(1, 1, [1, 2, 3])], _can_sample)
+        first = _request(1, 1, [1, 2, 3])
+        handler.observe([first], _can_sample)
         rows = handler.begin([1])
         handler.commit(rows, _device([4], torch.int32))
+        # The same occupant keeps the history it committed.
+        handler.observe([first], _can_sample)
+        kept = handler.begin([1])
+        assert not torch.equal(kept.seeds, rows.seeds)
+        handler.commit(kept, _device([5], torch.int32))
         handler.observe([_request(2, 1, [1, 2, 3])], _can_sample)
         again = handler.begin([1])
         assert torch.equal(again.seeds, rows.seeds)

@@ -24,11 +24,12 @@ class Allgather(OpWrapper):
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
     # deepseek-r1 at dep4 and the gpt-oss default target under attention DP
-    # are the callers, and both always pass `sizes=None`: each pads every rank
-    # to a common height first, so the ragged form the op also supports is
-    # not something a shipped target reaches. Row counts span what an
-    # attention-DP rank feeds its expert-parallel MoE call, from one decode
-    # token to a full prefill chunk.
+    # pass `sizes=None`: each pads every rank to a common height first. The
+    # ergo default target and mistral-large-4 sm_107 dep also pass explicit
+    # per-rank `sizes` when row counts differ (the latter over a c10d process
+    # group when MPI is disabled); those cells are in the op matrix. Row
+    # counts span what an attention-DP rank feeds its expert-parallel MoE
+    # call, from one decode token to a full prefill chunk.
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode: one row per rank, hidden 7168",
@@ -45,9 +46,10 @@ class Allgather(OpWrapper):
     )
 
     note = """
-    The ragged form (`sizes` as an explicit per-rank vector) and dtypes other
-    than bf16 work and are exercised by the op matrix, but no shipped target
-    reaches them, so they are not cells.
+    The ragged form (`sizes` as an explicit per-rank vector) is a target cell
+    of the op matrix and is exercised by its own named check there. Dtypes
+    other than bf16 work and are exercised by the op matrix, but no shipped
+    target reaches them, so they are not cells.
 
     CUDA graph behaviour -- capture at every engine batch size, replays
     surviving eager calls of other shapes, the captured sizes vector being held

@@ -1479,8 +1479,9 @@ private:
             // Check TWOSHOT constraint: seq_len >= tp_size
             if (mStrategy == AllReduceStrategyType::TWOSHOT && seq_len < mGroup.size())
             {
-                TLLM_LOG_WARNING("TWOSHOT strategy requires seq_len >= tp_size (%zu < %zu), falling back to ONESHOT",
-                    seq_len, mGroup.size());
+                TLLM_LOG_WARNING_ONCE("allreduce/twoshot_seq_len_fallback",
+                    "TWOSHOT strategy requires seq_len >= tp_size (%zu < %zu), falling back to ONESHOT", seq_len,
+                    mGroup.size());
                 return AllReduceStrategyType::ONESHOT;
             }
             return mStrategy;
@@ -2275,6 +2276,7 @@ std::vector<torch::Tensor> mnnvlFusionAllReduce(torch::Tensor& input, torch::opt
                 "[mnnvlFusionAllReduce] hidden dimension must be divisible by 16 for NVFP4 quantization");
 
             std::vector<int64_t> quantShape(input.sizes().begin(), input.sizes().end());
+            TORCH_CHECK(!quantShape.empty(), "[mnnvlFusionAllReduce] quantized output shape must not be empty");
             quantShape.back() /= 2;
             quantOut = at::detail::empty_cuda(quantShape, FLOAT4_E2M1X2, input.device(), std::nullopt);
             scaleOut
