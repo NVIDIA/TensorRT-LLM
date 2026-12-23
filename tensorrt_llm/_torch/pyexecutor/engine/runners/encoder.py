@@ -1023,9 +1023,8 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
 
     @cached_property
     def _supports_multi_item_padding(self) -> bool:
-        # A subclass can replace the scoring head. Require the concrete model to opt in.
-        model = getattr(self._model, "_orig_mod", self._model)
-        return vars(type(model)).get("supports_multi_item_padding") is True
+        # A wrapper or subclass can change the logits. Only the outer scorer can opt in.
+        return vars(type(self._model)).get("supports_multi_item_padding") is True
 
     @cached_property
     def _has_dynamic_per_tensor_scales(self) -> bool:
