@@ -53,9 +53,9 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         CacheTier,
         CorruptedError,
         CudaStream,
-        CuError,
         DataRole,
         DiskCacheTierConfig,
+        DiskPageFailedError,
         GpuCacheTierConfig,
         HostCacheTierConfig,
         IndexTableSpec,
@@ -119,9 +119,9 @@ else:
         CacheTier,
         CorruptedError,
         CudaStream,
-        CuError,
         DataRole,
         DiskCacheTierConfig,
+        DiskPageFailedError,
         GpuCacheTierConfig,
         HostCacheTierConfig,
         IndexTableSpec,
@@ -12884,6 +12884,7 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
         reuse = None
         zero_first = None
         zreuse = None
+        prev_writer_cap = None
         try:
             self.disk_tier_options = {
                 "num_io_threads": 4,
@@ -12891,7 +12892,7 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
             }
             self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
             self.assertTrue(_introspection.async_disk_io_enabled())
-            _introspection.set_disk_io_max_write_threads_for_testing(1)
+            prev_writer_cap = _introspection.set_disk_io_max_write_threads_for_testing(1)
             _introspection.delay_disk_write_behind_flushes_for_testing(60.0)
 
             first = self.new_request(next(req_ids), None, 256, seq_len - 256)
@@ -12945,7 +12946,8 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
             self.manager.clear_reusable_blocks()
         finally:
             _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
-            _introspection.set_disk_io_max_write_threads_for_testing(0)
+            if prev_writer_cap is not None:
+                _introspection.set_disk_io_max_write_threads_for_testing(prev_writer_cap)
             _introspection.wait_for_disk_io_for_testing()
             first = None
             reuse = None
@@ -12976,8 +12978,10 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
             for _ in range(5):
                 self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
             self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
-            _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
+            # Shrink while flushes are still delayed to prove tail discard drains without blocking on delay.
             self.assertTrue(self.manager.resize(CacheLevel(2), 64 << 20))
+            self.assertLessEqual(self.manager.get_quota(CacheLevel(2)), 64 << 20)
+            _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
             _introspection.wait_for_disk_io_for_testing()
             self.assertEqual(_introspection.disk_write_behind_pages_for_testing(), 0)
             self.manager.clear_reusable_blocks()
@@ -12987,6 +12991,7 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
             gc.collect()
 
             # Part B: normal restore read rejects a page whose disk eviction write failed.
+            _introspection.disk_write_behind_stats_for_testing(True)
             self.disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": 0}
             self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
             victim = self.new_request(next(req_ids), None, 256, seq_len - 256)
@@ -13004,12 +13009,15 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
                 next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32
             )
             self.assertGreater(restore.kv_cache.num_committed_tokens, 0)
-            with self.assertRaises((CuError, CorruptedError, RuntimeError)):
+            with self.assertRaises(DiskPageFailedError):
                 self._run_and_close(restore)
+            self.assertGreaterEqual(
+                _introspection.disk_write_behind_stats_for_testing(False)["rejected_failed_reads"],
+                1,
+            )
         finally:
             _introspection.inject_disk_write_failures_for_testing(0)
             _introspection.delay_disk_write_behind_flushes_for_testing(0.0)
-            _introspection.set_disk_io_max_write_threads_for_testing(0)
             _introspection.wait_for_disk_io_for_testing()
             if restore is not None:
                 try:

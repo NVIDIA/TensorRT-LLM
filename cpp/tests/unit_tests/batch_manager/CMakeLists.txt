@@ -398,6 +398,9 @@ add_tllm_gtest(
   kvCacheManagerV2DiskIoCoreTest.cpp
   LINK_LIBRARIES
   tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  TIMEOUT
+  120
   LABELS
   "unit;batch-manager;host")
 
@@ -409,6 +412,9 @@ add_tllm_gtest(
   kvCacheManagerV2CopyUtilsTest.cpp
   LINK_LIBRARIES
   tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  TIMEOUT
+  180
   LABELS
   "unit;batch-manager;gpu")
 

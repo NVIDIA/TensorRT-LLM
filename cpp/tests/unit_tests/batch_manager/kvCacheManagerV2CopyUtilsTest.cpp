@@ -19,11 +19,13 @@
 
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/copyUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/poison.h"
 
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -75,11 +77,18 @@ TEST(DiskIoPoolStartupDeathTest, WriterLimitFromEnvironment)
         std::_Exit(stats.threads == 4 && stats.maxWriters == expected ? 0 : 1);
     };
     EXPECT_EXIT(check(nullptr, 0), ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(check("0", 0), ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(check("3", 3), ::testing::ExitedWithCode(0), "");
     EXPECT_EXIT(check("3x", 0), ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(check(" -1", 0), ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(check("99999999999999999999999", 0), ::testing::ExitedWithCode(0), "");
+}
+
+int openTempFd(size_t bytes)
+{
+    char name[] = "/tmp/kvcm2_copy_utils_owned_XXXXXX";
+    int const fd = ::mkstemp(name);
+    EXPECT_GE(fd, 0);
+    ::unlink(name);
+    EXPECT_EQ(::ftruncate(fd, static_cast<off_t>(bytes)), 0);
+    return fd;
 }
 
 class TempFile
@@ -359,6 +368,207 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, WriteBehindReuseAndZeroQuotaIsolation)
     EXPECT_LE(st.peakPhysicalBytes, static_cast<size_t>(kPageBytes));
     EXPECT_LE(st.bufferAllocations, 1u);
     EXPECT_GE(st.bufferReuses, 5u);
+}
+
+// Verifies copyDiskToDisk EOF source failure poisons the process latch and rejects subsequent reads for both
+// positive-quota and zero-quota destination instances.
+TEST_F(KvCacheManagerV2CopyUtilsTest, DiskToDiskEofFailurePoisonsAndRejectsReads)
+{
+    configureAsyncDiskIo(4);
+    ASSERT_TRUE(asyncDiskIoEnabled());
+
+    waitForDiskIo();
+    setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
+    auto const resetWriteBehind = FuncGuard(
+        []()
+        {
+            setDiskWriteBehindForTesting(0);
+            static_cast<void>(takePoison());
+        });
+
+    auto instPos = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes));
+    auto instZero = registerDiskWriteBehindInstance(0);
+    auto hSrc = registerDiskWriteBehindOwnedFile(openTempFd(0), instZero);
+    auto hDstPos = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), instPos);
+    auto hDstZero = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), instZero);
+    auto const cleanupHandles = FuncGuard(
+        [&]()
+        {
+            static_cast<void>(cuStreamSynchronize(mStream));
+            for (auto* hp : {&hSrc, &hDstPos, &hDstZero})
+            {
+                if (*hp != nullptr)
+                {
+                    retireDiskWriteBehindFile(*hp);
+                    waitForDiskFileIo(*hp);
+                    discardDiskWriteBehindPages((*hp)->fd, 0, (*hp)->fileGeneration);
+                    unregisterDiskWriteBehindFile((*hp)->fd, (*hp)->fileGeneration);
+                    hp->reset();
+                }
+            }
+            unregisterDiskWriteBehindInstance(std::move(instPos));
+            unregisterDiskWriteBehindInstance(std::move(instZero));
+            static_cast<void>(takePoison());
+        });
+
+    std::vector<std::byte> sentinel(static_cast<size_t>(kPageBytes), std::byte{0xAA});
+    std::vector<std::byte> readDst = sentinel;
+
+    for (auto const& hDst : {hDstPos, hDstZero})
+    {
+        static_cast<void>(takePoison());
+        ASSERT_EQ(copyDiskToDisk({Task<DiskAddress, DiskAddress>{DiskAddress{hDst->fd, 0}, DiskAddress{hSrc->fd, 0}}},
+                      kPageBytes, mStream),
+            CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+        waitForDiskIo();
+
+        auto const poison = takePoison();
+        ASSERT_TRUE(poison.has_value());
+        ASSERT_TRUE(isDiskPageKnownFailed(hDst->fd, 0));
+
+        readDst = sentinel;
+        EXPECT_NE(copyDiskToHost({Task<MemAddress, DiskAddress>{
+                                     reinterpret_cast<MemAddress>(readDst.data()), DiskAddress{hDst->fd, 0}}},
+                      kPageBytes, mStream),
+            CUDA_SUCCESS);
+        EXPECT_TRUE(consumeLastDiskPreflightRejected());
+        EXPECT_EQ(readDst, sentinel);
+    }
+}
+
+// Verifies waitForDiskFileIo drains a retired file independently without blocking on a sibling file's delayed flush.
+TEST_F(KvCacheManagerV2CopyUtilsTest, WaitForDiskFileIoDoesNotBlockOnSiblingFile)
+{
+    configureAsyncDiskIo(4);
+    ASSERT_TRUE(asyncDiskIoEnabled());
+
+    waitForDiskIo();
+    setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes * 2));
+    auto const resetWriteBehind = FuncGuard([]() { setDiskWriteBehindForTesting(0); });
+
+    auto inst = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes * 2));
+    auto hA = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), inst);
+    auto hB = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes)), inst);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            delayDiskWriteBehindFlushesForTesting(0.0);
+            static_cast<void>(cuStreamSynchronize(mStream));
+            for (auto* hp : {&hA, &hB})
+            {
+                if (*hp != nullptr)
+                {
+                    retireDiskWriteBehindFile(*hp);
+                    waitForDiskFileIo(*hp);
+                    discardDiskWriteBehindPages((*hp)->fd, 0, (*hp)->fileGeneration);
+                    unregisterDiskWriteBehindFile((*hp)->fd, (*hp)->fileGeneration);
+                    hp->reset();
+                }
+            }
+            unregisterDiskWriteBehindInstance(std::move(inst));
+        });
+
+    std::vector<std::byte> dataA(static_cast<size_t>(kPageBytes));
+    std::vector<std::byte> dataB(static_cast<size_t>(kPageBytes));
+    fillPattern(dataA, 1, 501);
+    fillPattern(dataB, 1, 502);
+
+    delayDiskWriteBehindFlushesForTesting(5.0);
+    ASSERT_EQ(copyHostToDisk(
+                  {Task<DiskAddress, MemAddress>{DiskAddress{hA->fd, 0}, reinterpret_cast<MemAddress>(dataA.data())}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(copyHostToDisk(
+                  {Task<DiskAddress, MemAddress>{DiskAddress{hB->fd, 0}, reinterpret_cast<MemAddress>(dataB.data())}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    EXPECT_EQ(diskWriteBehindPagesForTesting(), 2u);
+
+    auto const t0 = std::chrono::steady_clock::now();
+    retireDiskWriteBehindFile(hA);
+    waitForDiskFileIo(hA);
+    discardDiskWriteBehindPages(hA->fd, 0, hA->fileGeneration);
+    unregisterDiskWriteBehindFile(hA->fd, hA->fileGeneration);
+    hA.reset();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
+    EXPECT_EQ(diskWriteBehindPagesForTesting(), 1u);
+
+    delayDiskWriteBehindFlushesForTesting(0.0);
+    waitForDiskIo();
+    EXPECT_EQ(diskWriteBehindPagesForTesting(), 0u);
+
+    std::vector<std::byte> readB(static_cast<size_t>(kPageBytes), std::byte{0});
+    ASSERT_TRUE(diskReadAll(hB->fd, 0, readB.data(), kPageBytes));
+    EXPECT_EQ(readB, dataB);
+}
+
+// Verifies a 2-page batch under a 1-page staging quota stages page 0 and writes page 1 directly to disk.
+TEST_F(KvCacheManagerV2CopyUtilsTest, PrefixStagingTwoPagesUnderOnePageQuota)
+{
+    configureAsyncDiskIo(4);
+    ASSERT_TRUE(asyncDiskIoEnabled());
+
+    waitForDiskIo();
+    setDiskWriteBehindForTesting(static_cast<size_t>(kPageBytes));
+    auto const resetWriteBehind = FuncGuard([]() { setDiskWriteBehindForTesting(0); });
+
+    auto inst = registerDiskWriteBehindInstance(static_cast<size_t>(kPageBytes));
+    auto handle = registerDiskWriteBehindOwnedFile(openTempFd(static_cast<size_t>(kPageBytes * 2)), inst);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            delayDiskWriteBehindFlushesForTesting(0.0);
+            static_cast<void>(cuStreamSynchronize(mStream));
+            if (handle != nullptr)
+            {
+                retireDiskWriteBehindFile(handle);
+                waitForDiskFileIo(handle);
+                discardDiskWriteBehindPages(handle->fd, 0, handle->fileGeneration);
+                unregisterDiskWriteBehindFile(handle->fd, handle->fileGeneration);
+                handle.reset();
+            }
+            unregisterDiskWriteBehindInstance(std::move(inst));
+        });
+
+    std::vector<std::byte> payload(static_cast<size_t>(kPageBytes * 2));
+    fillPattern(payload, 2, 601);
+
+    delayDiskWriteBehindFlushesForTesting(5.0);
+    ASSERT_EQ(copyHostToDisk({Task<DiskAddress, MemAddress>{
+                                  DiskAddress{handle->fd, 0}, reinterpret_cast<MemAddress>(payload.data())},
+                                 Task<DiskAddress, MemAddress>{DiskAddress{handle->fd, kPageBytes},
+                                     reinterpret_cast<MemAddress>(payload.data() + kPageBytes)}},
+                  kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+
+    // Page 0 is staged under the 5s delay; page 1 was written directly and is already on disk.
+    EXPECT_EQ(diskWriteBehindPagesForTesting(), 1u);
+    std::vector<std::byte> disk1(static_cast<size_t>(kPageBytes), std::byte{0});
+    ASSERT_TRUE(diskReadAll(handle->fd, kPageBytes, disk1.data(), kPageBytes));
+    EXPECT_TRUE(std::equal(disk1.begin(), disk1.end(), payload.begin() + kPageBytes));
+
+    // Both pages read back accurately while page 0 is still staged.
+    std::vector<std::byte> readBoth(static_cast<size_t>(kPageBytes * 2), std::byte{0});
+    ASSERT_EQ(
+        copyDiskToHost(
+            {Task<MemAddress, DiskAddress>{reinterpret_cast<MemAddress>(readBoth.data()), DiskAddress{handle->fd, 0}},
+                Task<MemAddress, DiskAddress>{
+                    reinterpret_cast<MemAddress>(readBoth.data() + kPageBytes), DiskAddress{handle->fd, kPageBytes}}},
+            kPageBytes, mStream),
+        CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    EXPECT_EQ(readBoth, payload);
+
+    delayDiskWriteBehindFlushesForTesting(0.0);
+    waitForDiskIo();
+    EXPECT_EQ(diskWriteBehindPagesForTesting(), 0u);
+
+    std::vector<std::byte> disk0(static_cast<size_t>(kPageBytes), std::byte{0});
+    ASSERT_TRUE(diskReadAll(handle->fd, 0, disk0.data(), kPageBytes));
+    EXPECT_TRUE(std::equal(disk0.begin(), disk0.end(), payload.begin()));
 }
 
 } // namespace

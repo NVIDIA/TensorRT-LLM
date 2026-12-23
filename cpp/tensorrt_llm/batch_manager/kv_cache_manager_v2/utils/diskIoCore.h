@@ -732,6 +732,10 @@ public:
     //! Testing only: reset monotonic counters (allocations, reuses, peak physical, failure counters).
     void resetCountersForTesting() noexcept;
 
+    //! Testing only: make the next \p count untracked write-failure recordings skip mPages slot allocation so the
+    //! emergency OOM failure path (per-file slot bitmap / fallback table) is exercised deterministically.
+    void injectFailureRecordAllocFailuresForTesting(uint64_t count) noexcept;
+
 private:
     struct EmergencyFailedEntry
     {
@@ -825,6 +829,8 @@ private:
     UrgentReaderCallback mOnUrgentReader;
     PhysicalWriteHook mPhysicalWriteHook;
     std::atomic<bool> mHasWriteHook{false};
+    std::atomic<uint64_t> mInjectedFailureRecordAllocFailures{0};
+    [[nodiscard]] bool consumeFailureRecordAllocFailureForTesting() noexcept;
 };
 
 struct DiskIoReadTask

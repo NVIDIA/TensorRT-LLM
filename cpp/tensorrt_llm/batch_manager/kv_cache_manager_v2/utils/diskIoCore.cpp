@@ -2276,12 +2276,15 @@ void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGener
     uint64_t const effectiveSubmitOrder = submitOrder != 0 ? submitOrder : failOrder;
     DiskPageKey const key{fd, fileGeneration, pos};
     std::shared_ptr<DiskPageSlotState> preallocSlot;
-    try
+    if (!consumeFailureRecordAllocFailureForTesting())
     {
-        preallocSlot = std::make_shared<DiskPageSlotState>();
-    }
-    catch (...)
-    {
+        try
+        {
+            preallocSlot = std::make_shared<DiskPageSlotState>();
+        }
+        catch (...)
+        {
+        }
     }
     std::shared_ptr<StagedDiskPage> released;
     bool changed = false;
@@ -3205,6 +3208,24 @@ void DiskWriteBehindCore::resetCountersForTesting() noexcept
         mFlushPermanentFailures = 0;
         mRejectedFailedReads = 0;
     }
+}
+
+void DiskWriteBehindCore::injectFailureRecordAllocFailuresForTesting(uint64_t count) noexcept
+{
+    mInjectedFailureRecordAllocFailures.store(count, std::memory_order_release);
+}
+
+bool DiskWriteBehindCore::consumeFailureRecordAllocFailureForTesting() noexcept
+{
+    uint64_t cur = mInjectedFailureRecordAllocFailures.load(std::memory_order_relaxed);
+    while (cur > 0)
+    {
+        if (mInjectedFailureRecordAllocFailures.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------

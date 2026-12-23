@@ -2171,6 +2171,30 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
     ]
 
 
+@pytest.mark.cpu_only
+def test_disk_write_behind_mib_passed_to_disk_tier_config(tmp_path) -> None:
+    impl = Mock()
+    _manager, impl_constructor = _make_manager_for_cache_tier_test(
+        KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=0,
+            disk_cache_size=16 << 20,
+            disk_cache_path=str(tmp_path),
+            disk_io_threads=2,
+            disk_write_behind_mib=2,
+        ),
+        [impl],
+    )
+
+    cache_tiers = impl_constructor.call_args.args[0].cache_tiers
+    assert [type(tier) for tier in cache_tiers] == [
+        GpuCacheTierConfig,
+        DiskCacheTierConfig,
+    ]
+    assert cache_tiers[1].num_io_threads == 2
+    assert cache_tiers[1].write_behind_bytes == 2 << 20
+
+
 def test_disk_init_failure_does_not_use_host_fallback(tmp_path) -> None:
     with pytest.raises(_CacheTierInitError, match="disk tier init failed"):
         _make_manager_for_cache_tier_test(

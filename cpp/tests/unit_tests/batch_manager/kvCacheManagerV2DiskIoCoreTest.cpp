@@ -2541,4 +2541,285 @@ TEST(DiskIoCoreTest, MultiPieceReadReleasesReaderPinWhenFileRetiresMidRead)
     wb.unregisterInstance(std::move(inst));
 }
 
+TEST(DiskIoCoreTest, FlushRetirementOnCompleteDiscardAndRequeueRace)
+{
+    constexpr ssize_t kPageBytes = 4096;
+    TempFile backing(static_cast<size_t>(kPageBytes));
+    int const ownedFd = ::dup(backing.fd());
+    ASSERT_GE(ownedFd, 0);
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kPageBytes, &wb);
+    ASSERT_EQ(pool.start(2, /*maxWriters=*/2, /*detach=*/false), 2u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes));
+    auto handle = wb.registerOwnedFile(ownedFd, inst);
+    ASSERT_NE(handle, nullptr);
+
+    auto const data = makePattern(kPageBytes, 0x51);
+    pool.delayFlushes(std::chrono::seconds(5));
+    auto w = makeTrackedWriteTransfer(wb, ownedFd, 0, data.data(), kPageBytes, /*tryStage=*/true, /*requireSlot=*/true);
+    ASSERT_TRUE(w->hasStagedTasks());
+
+    // Calling discardPages + purgeRetiredFlushes synchronously inside onComplete must neither self-deadlock
+    // nor leak staged pages or logical quota.
+    w->onComplete = [&](DiskIoTransfer&)
+    {
+        wb.discardPages(ownedFd, 0, handle->fileGeneration);
+        pool.purgeRetiredFlushes();
+    };
+    pool.submit(w);
+    w->wait();
+    EXPECT_TRUE(w->ok.load());
+
+    EXPECT_FALSE(wb.hasTrackedState());
+    EXPECT_EQ(wb.stagedPageCount(), 0u);
+    EXPECT_EQ(wb.stats(false).logicalReservedBytes, 0u);
+
+    // Next reservation immediately succeeds without waiting for the 5s flush delay.
+    ASSERT_TRUE(wb.tryReserveStaging(inst, static_cast<size_t>(kPageBytes)));
+    wb.unreserveStaging(inst, static_cast<size_t>(kPageBytes));
+
+    pool.purgeRetiredFlushes();
+    EXPECT_EQ(wb.stats(false).logicalReservedBytes, 0u);
+
+    pool.delayFlushes(std::chrono::milliseconds(0));
+    wb.retireFile(handle);
+    pool.waitFileIdle(handle);
+    wb.unregisterFile(ownedFd, handle->fileGeneration);
+    handle.reset();
+    wb.unregisterInstance(std::move(inst));
+}
+
+TEST(DiskIoCoreTest, ManagedFileOomFailureIsolationAndResize)
+{
+    constexpr size_t kSlotBytes = 4096;
+    constexpr size_t kSlots = 128;
+
+    auto makeManagedFd = [](size_t slots) -> int
+    {
+        char name[] = "/tmp/kvcm2_oom_iso_XXXXXX";
+        int const fd = ::mkstemp(name);
+        EXPECT_GE(fd, 0);
+        ::unlink(name);
+        EXPECT_EQ(::ftruncate(fd, static_cast<off_t>(slots * kSlotBytes)), 0);
+        return fd;
+    };
+
+    DiskWriteBehindCore wb;
+    auto inst = wb.registerInstance(0);
+    auto hA = wb.registerOwnedFile(makeManagedFd(kSlots), inst);
+    auto hB = wb.registerOwnedFile(makeManagedFd(kSlots), inst);
+    auto hC = wb.registerOwnedFile(makeManagedFd(kSlots), inst);
+    wb.reserveFileSlots(hA, kSlotBytes, kSlots);
+    wb.reserveFileSlots(hB, kSlotBytes, kSlots);
+    wb.reserveFileSlots(hC, kSlotBytes, kSlots);
+
+    // Record 65 (>64) OOM write failures on A and 1 on C; A's healthy slots and B must stay readable.
+    wb.injectFailureRecordAllocFailuresForTesting(66);
+    for (size_t i = 0; i < 65; ++i)
+    {
+        wb.recordUntrackedWriteFailure(hA->fd, hA->fileGeneration, static_cast<ssize_t>(i * kSlotBytes));
+        EXPECT_FALSE(wb.preflightReadSource(hA->fd, static_cast<ssize_t>(i * kSlotBytes)));
+    }
+    EXPECT_EQ(hA->emergencySlotFailedCount, 65u);
+    EXPECT_TRUE(wb.preflightReadSource(hA->fd, static_cast<ssize_t>(100 * kSlotBytes)));
+    EXPECT_TRUE(wb.preflightReadSource(hB->fd, 0));
+
+    wb.recordUntrackedWriteFailure(hC->fd, hC->fileGeneration, 0);
+    EXPECT_FALSE(wb.preflightReadSource(hC->fd, 0));
+
+    // Retiring A must not clear C's recorded failure, and reusing A's fd number with a new generation starts clean.
+    int const oldFdA = hA->fd;
+    uint64_t const oldGenA = hA->fileGeneration;
+    wb.retireFile(hA);
+    wb.discardPages(hA->fd, 0, hA->fileGeneration);
+    wb.unregisterFile(hA->fd, hA->fileGeneration);
+    hA.reset();
+
+    EXPECT_TRUE(wb.preflightReadSource(hB->fd, 0));
+    EXPECT_FALSE(wb.preflightReadSource(hC->fd, 0));
+
+    auto hNew = wb.registerOwnedFile(makeManagedFd(kSlots), inst);
+    wb.reserveFileSlots(hNew, kSlotBytes, kSlots);
+    wb.recordUntrackedWriteFailure(oldFdA, oldGenA, 0);
+    EXPECT_TRUE(wb.preflightReadSource(hNew->fd, 0));
+
+    // Shrink and re-grow managed bitmap on hB: in-range bits survive, truncated bits are dropped and never resurrected.
+    wb.injectFailureRecordAllocFailuresForTesting(4);
+    for (size_t idx : {size_t{0}, size_t{63}, size_t{64}, size_t{127}})
+    {
+        wb.recordUntrackedWriteFailure(hB->fd, hB->fileGeneration, static_cast<ssize_t>(idx * kSlotBytes));
+    }
+    EXPECT_EQ(hB->emergencySlotFailedCount, 4u);
+    wb.discardPages(hB->fd, static_cast<ssize_t>(64 * kSlotBytes), hB->fileGeneration);
+    wb.reserveFileSlots(hB, kSlotBytes, 64);
+    EXPECT_EQ(hB->emergencySlotFailedCount, 2u);
+    wb.reserveFileSlots(hB, kSlotBytes, 129);
+    EXPECT_FALSE(wb.preflightReadSource(hB->fd, 0));
+    EXPECT_FALSE(wb.preflightReadSource(hB->fd, static_cast<ssize_t>(63 * kSlotBytes)));
+    EXPECT_TRUE(wb.preflightReadSource(hB->fd, static_cast<ssize_t>(64 * kSlotBytes)));
+    EXPECT_TRUE(wb.preflightReadSource(hB->fd, static_cast<ssize_t>(127 * kSlotBytes)));
+
+    // Clean overwrite repairs surviving emergency bits; active failure pin blocks premature clearing.
+    DiskUntrackedFailurePin pin{};
+    wb.injectFailureRecordAllocFailuresForTesting(1);
+    wb.recordUntrackedWriteFailure(
+        hB->fd, hB->fileGeneration, static_cast<ssize_t>(100 * kSlotBytes), wb.nextOrderSeq(), &pin);
+    wb.clearUntrackedWriteFailure(
+        hB->fd, hB->fileGeneration, static_cast<ssize_t>(100 * kSlotBytes), wb.nextOrderSeq(), wb.nextOrderSeq());
+    EXPECT_FALSE(wb.preflightReadSource(hB->fd, static_cast<ssize_t>(100 * kSlotBytes)));
+    wb.endUntrackedWriteFailure(hB->fd, hB->fileGeneration, static_cast<ssize_t>(100 * kSlotBytes), pin);
+    wb.clearUntrackedWriteFailure(
+        hB->fd, hB->fileGeneration, static_cast<ssize_t>(100 * kSlotBytes), wb.nextOrderSeq(), wb.nextOrderSeq());
+    EXPECT_TRUE(wb.preflightReadSource(hB->fd, static_cast<ssize_t>(100 * kSlotBytes)));
+
+    for (auto* hp : {&hB, &hC, &hNew})
+    {
+        auto& h = *hp;
+        wb.retireFile(h);
+        wb.discardPages(h->fd, 0, h->fileGeneration);
+        wb.unregisterFile(h->fd, h->fileGeneration);
+        h.reset();
+    }
+    wb.unregisterInstance(std::move(inst));
+    EXPECT_FALSE(wb.hasFailureState());
+}
+
+TEST(DiskIoCoreTest, PerFileWaitDrainsOnlyRetiredFile)
+{
+    constexpr ssize_t kPageBytes = 4096;
+    TempFile backingA(static_cast<size_t>(kPageBytes));
+    TempFile backingB(static_cast<size_t>(kPageBytes));
+    int const fdA = ::dup(backingA.fd());
+    int const fdB = ::dup(backingB.fd());
+    ASSERT_GE(fdA, 0);
+    ASSERT_GE(fdB, 0);
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kPageBytes, &wb);
+    ASSERT_EQ(pool.start(2, /*maxWriters=*/2, /*detach=*/false), 2u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes * 2));
+    auto hA = wb.registerOwnedFile(fdA, inst);
+    auto hB = wb.registerOwnedFile(fdB, inst);
+
+    auto const dataA = makePattern(kPageBytes, 0x61);
+    auto const dataB = makePattern(kPageBytes, 0x62);
+    pool.delayFlushes(std::chrono::seconds(5));
+
+    auto wA = makeTrackedWriteTransfer(wb, fdA, 0, dataA.data(), kPageBytes, /*tryStage=*/true, /*requireSlot=*/true);
+    auto wB = makeTrackedWriteTransfer(wb, fdB, 0, dataB.data(), kPageBytes, /*tryStage=*/true, /*requireSlot=*/true);
+    ASSERT_TRUE(wA->hasStagedTasks());
+    ASSERT_TRUE(wB->hasStagedTasks());
+    pool.submit(wA);
+    pool.submit(wB);
+    wA->wait();
+    wB->wait();
+    EXPECT_EQ(wb.stats(false).logicalReservedBytes, static_cast<size_t>(kPageBytes * 2));
+
+    // Retire A while keeping completed wA alive and B's 5s flush delayed: waitFileIdle(hA) must return promptly
+    // without blocking on sibling file B.
+    auto const t0 = std::chrono::steady_clock::now();
+    wb.retireFile(hA);
+    pool.waitFileIdle(hA);
+    wb.discardPages(fdA, 0, hA->fileGeneration);
+    wb.unregisterFile(fdA, hA->fileGeneration);
+    hA.reset();
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
+    EXPECT_EQ(wb.stats(false).logicalReservedBytes, static_cast<size_t>(kPageBytes));
+
+    // Releasing the flush delay lets B persist cleanly and returns quota to 0.
+    pool.delayFlushes(std::chrono::milliseconds(0));
+    pool.waitIdle();
+    EXPECT_EQ(wb.stats(false).logicalReservedBytes, 0u);
+
+    std::vector<std::byte> readB(static_cast<size_t>(kPageBytes), std::byte{0});
+    ASSERT_TRUE(diskReadAll(fdB, 0, readB.data(), kPageBytes));
+    EXPECT_EQ(readB, dataB);
+
+    wb.retireFile(hB);
+    pool.waitFileIdle(hB);
+    wb.discardPages(fdB, 0, hB->fileGeneration);
+    wb.unregisterFile(fdB, hB->fileGeneration);
+    hB.reset();
+    wb.unregisterInstance(std::move(inst));
+}
+
+TEST(DiskIoCoreTest, PrefixStagingPartialQuotaAndInlineFallback)
+{
+    // Page larger than kDefaultDiskIoChunkBytes so the direct tail splits into multiple pieces.
+    constexpr ssize_t kPageBytes = kDefaultDiskIoChunkBytes + 4096;
+    TempFile backing(static_cast<size_t>(kPageBytes * 2));
+    int const fd = ::dup(backing.fd());
+    ASSERT_GE(fd, 0);
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kDefaultDiskIoChunkBytes, &wb);
+    ASSERT_EQ(pool.start(2, /*maxWriters=*/2, /*detach=*/false), 2u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes));
+    auto handle = wb.registerOwnedFile(fd, inst);
+
+    for (bool forceInline : {false, true})
+    {
+        auto const p0 = makePattern(kPageBytes, forceInline ? 0x71 : 0x73);
+        auto const p1 = makePattern(kPageBytes, forceInline ? 0x72 : 0x74);
+        pool.delayFlushes(std::chrono::seconds(5));
+
+        auto transfer = std::make_shared<DiskIoTransfer>();
+        transfer->isRead = false;
+        transfer->writeBehind = &wb;
+        transfer->numBytes = kPageBytes;
+        transfer->submitOrder = wb.nextOrderSeq();
+        size_t const stagedPages = wb.tryReserveStagingPages(inst, static_cast<size_t>(kPageBytes), 2);
+        ASSERT_EQ(stagedPages, 1u);
+        transfer->stagedTaskCount = stagedPages;
+        transfer->stagedInstance = inst;
+        transfer->unconsumedStagingBytes.store(static_cast<size_t>(kPageBytes), std::memory_order_relaxed);
+
+        for (size_t i = 0; i < 2; ++i)
+        {
+            uint64_t seq = 0;
+            auto slot = wb.prepareWriteSlotResolved(
+                fd, static_cast<ssize_t>(i) * kPageBytes, /*requireSlot=*/true, handle->fileGeneration, inst, &seq);
+            ASSERT_NE(slot, nullptr);
+            transfer->writes.push_back(DiskIoWriteTask{fd, static_cast<ssize_t>(i) * kPageBytes,
+                (i == 0 ? p0.data() : p1.data()), handle->fileGeneration, std::move(slot), seq, {}, false, handle});
+        }
+
+        if (forceInline)
+        {
+            // Fail on the 2nd push (first direct-tail piece after page 0 enters mStage).
+            pool.injectQueuePushFailuresForTesting(/*count=*/1, /*skip=*/1);
+        }
+        pool.submit(transfer);
+        transfer->wait();
+        ASSERT_TRUE(transfer->ok.load());
+
+        // Page 0 remains staged under the 5s delay; page 1 was already persisted directly on disk.
+        EXPECT_EQ(wb.stagedPageCount(), 1u);
+        EXPECT_EQ(wb.stats(false).logicalReservedBytes, static_cast<size_t>(kPageBytes));
+        std::vector<std::byte> disk1(static_cast<size_t>(kPageBytes), std::byte{0});
+        ASSERT_TRUE(diskReadAll(fd, kPageBytes, disk1.data(), kPageBytes));
+        EXPECT_EQ(disk1, p1);
+
+        pool.delayFlushes(std::chrono::milliseconds(0));
+        pool.waitIdle();
+        EXPECT_EQ(wb.stagedPageCount(), 0u);
+        EXPECT_EQ(wb.stats(false).logicalReservedBytes, 0u);
+
+        std::vector<std::byte> disk0(static_cast<size_t>(kPageBytes), std::byte{0});
+        ASSERT_TRUE(diskReadAll(fd, 0, disk0.data(), kPageBytes));
+        EXPECT_EQ(disk0, p0);
+    }
+
+    wb.retireFile(handle);
+    pool.waitFileIdle(handle);
+    wb.discardPages(fd, 0, handle->fileGeneration);
+    wb.unregisterFile(fd, handle->fileGeneration);
+    handle.reset();
+    wb.unregisterInstance(std::move(inst));
+}
+
 } // namespace

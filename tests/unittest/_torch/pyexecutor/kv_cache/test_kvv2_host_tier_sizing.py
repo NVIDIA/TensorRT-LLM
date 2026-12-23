@@ -301,27 +301,6 @@ class TestDiskWriteBehindHostBudget:
             )
             dummy_auto.impl.committed = 2 * GiB
 
-            # When resizing an existing manager (Q1=10 GiB) alongside another live manager (Q2=12 GiB),
-            # mem_available + R_self - uncommitted_other must equal true_free - Q2 regardless of each
-            # manager's fill progress.
-            dummy_expanding = _DummyManager(committed=0)
-            kv2._register_live_host_tier_quota(dummy_expanding, 10 * GiB)
-            try:
-                true_free = 100 * GiB
-                for r_expanding, r_other in ((10 * GiB, 0), (0, 12 * GiB), (3 * GiB, 4 * GiB)):
-                    dummy_expanding.impl.committed = r_expanding
-                    dummy_auto.impl.committed = r_other
-                    os_mem_available = true_free - (r_expanding + r_other)
-                    effective = (
-                        os_mem_available
-                        + kv2._manager_committed_host_bytes(dummy_expanding)
-                        - kv2._uncommitted_live_host_tier_bytes(exclude=dummy_expanding)
-                    )
-                    assert effective == true_free - 12 * GiB
-            finally:
-                kv2._unregister_live_host_tier_quota(dummy_expanding)
-            dummy_auto.impl.committed = 2 * GiB
-
             # 2 local ranks x (10 GiB existing + 8 GiB new host + 4 GiB write-behind) = 44 GiB > 40 GiB -> reject.
             with pytest.raises(ValueError, match="exceeds available host memory"):
                 kv2._check_disk_write_behind_host_budget(4 * GiB, 8 * GiB, 0, _FakeMapping())
@@ -598,53 +577,75 @@ class TestDiskWriteBehindHostBudget:
         finally:
             kv2._unregister_live_host_tier_quota(mgr_sd)
 
-        # 3. expand_from_estimation deducts uncommitted write-behind bytes when
-        #    sizing the expanded host tier in place.
+        # 3. expand_from_estimation deducts uncommitted write-behind and sibling host-tier
+        #    bytes while crediting its own committed bytes regardless of fill progress.
         monkeypatch.setattr(kv2, "is_device_integrated", lambda: False)
         monkeypatch.setattr(kv2, "_gpu_alloc_granularity", lambda _q: 2 << 20)
         monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 0))
-        exp_mgr = object.__new__(kv2.KVCacheManagerV2)
-        exp_mgr.mapping = single_rank_mapping
-        exp_mgr.is_estimating_kv_cache = True
-        exp_mgr.pool_generation = 0
-        exp_mgr._gpu_max_tokens = None
-        exp_mgr.kv_cache_map = {}
-        exp_mgr._kv_alloc_extra_tokens = 0
-        exp_mgr._reserves_disagg_completion = False
-        exp_mgr._index_mapper_capacity = 4
-        exp_mgr.max_seq_len = 512
-        exp_mgr.max_blocks_per_seq = 16
-        exp_mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
-            tokens_per_block=32,
-            cache_tiers=[
-                kv2.GpuCacheTierConfig(quota=1 * GiB),
-                kv2.HostCacheTierConfig(quota=1 * GiB),
-            ],
-            layers=[],
-        )
-        exp_quotas = {kv2.GPU_LEVEL: 1 * GiB, kv2.CACHE_LEVEL1: 1 * GiB}
-        exp_mgr.impl = SimpleNamespace(
-            get_quota=lambda lvl: exp_quotas[lvl],
-            committed_bytes=lambda lvl: 1 * GiB if lvl == kv2.CACHE_LEVEL1 else 0,
-            resize=lambda lvl, q: (exp_quotas.__setitem__(lvl, q) or True),
-        )
-        exp_mgr.enable_deferred_close = MagicMock()
-        exp_mgr.release_guard_page_for_sleep = lambda: False
-        exp_mgr._resolve_gpu_quota_from_config = lambda _cfg: 8 * GiB
-        exp_mgr.reset_reuse_state = MagicMock()
-        exp_mgr.check_invalid_values_in_kv_cache = MagicMock()
-        exp_mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
-        exp_mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
-        exp_mgr._prepare_page_table_tensor = MagicMock()
+        sibling_committed = [0]
+        sibling_mgr = object.__new__(kv2.KVCacheManagerV2)
+        sibling_mgr.impl = SimpleNamespace(committed_bytes=lambda lvl: sibling_committed[0])
+        kv2._register_live_host_tier_quota(sibling_mgr, 3 * GiB)
         try:
-            exp_cfg = KvCacheConfig(
-                use_kv_cache_manager_v2=True,
-                max_gpu_total_bytes=8 * GiB,
-                host_cache_size=None,
-            )
-            assert exp_mgr.expand_from_estimation(exp_cfg, max_seq_len=2048) is True
-            # effective_mem_available = 10 + 1 - 4 = 7 GiB -> 50% = 3.5 GiB.
-            assert exp_quotas[kv2.CACHE_LEVEL1] == int(3.5 * GiB)
-            assert kv2._uncommitted_live_host_tier_bytes() == int(2.5 * GiB)
+            true_free = 14 * GiB
+            for r_self, r_other in ((1 * GiB, 0), (0, 3 * GiB), (1 * GiB, 2 * GiB)):
+                sibling_committed[0] = r_other
+                os_free = true_free - (r_self + r_other)
+                monkeypatch.setattr(
+                    kv2,
+                    "get_host_memory_limits",
+                    lambda _m, avail=os_free: kv2.HostMemoryLimits(
+                        local_ranks=1, mem_available=float(avail), memlock_limit=float("inf")
+                    ),
+                )
+                exp_mgr = object.__new__(kv2.KVCacheManagerV2)
+                exp_mgr.mapping = single_rank_mapping
+                exp_mgr.is_estimating_kv_cache = True
+                exp_mgr.pool_generation = 0
+                exp_mgr._gpu_max_tokens = None
+                exp_mgr.kv_cache_map = {}
+                exp_mgr._kv_alloc_extra_tokens = 0
+                exp_mgr._reserves_disagg_completion = False
+                exp_mgr._index_mapper_capacity = 4
+                exp_mgr.max_seq_len = 512
+                exp_mgr.max_blocks_per_seq = 16
+                exp_mgr.kv_cache_manager_py_config = kv2.KVCacheManagerConfigPy(
+                    tokens_per_block=32,
+                    cache_tiers=[
+                        kv2.GpuCacheTierConfig(quota=1 * GiB),
+                        kv2.HostCacheTierConfig(quota=1 * GiB),
+                    ],
+                    layers=[],
+                )
+                exp_quotas = {kv2.GPU_LEVEL: 1 * GiB, kv2.CACHE_LEVEL1: 1 * GiB}
+                exp_mgr.impl = SimpleNamespace(
+                    get_quota=lambda lvl, q=exp_quotas: q[lvl],
+                    committed_bytes=lambda lvl, rs=r_self: rs if lvl == kv2.CACHE_LEVEL1 else 0,
+                    resize=lambda lvl, val, q=exp_quotas: (q.__setitem__(lvl, val) or True),
+                )
+                exp_mgr.enable_deferred_close = MagicMock()
+                exp_mgr.release_guard_page_for_sleep = lambda: False
+                exp_mgr._resolve_gpu_quota_from_config = lambda _cfg: 8 * GiB
+                exp_mgr.reset_reuse_state = MagicMock()
+                exp_mgr.check_invalid_values_in_kv_cache = MagicMock()
+                exp_mgr.get_num_available_tokens = lambda token_num_upper_bound=None: 4096
+                exp_mgr._get_max_blocks_per_seq = lambda seq_len: seq_len // 32
+                exp_mgr._prepare_page_table_tensor = MagicMock()
+                kv2._register_live_host_tier_quota(exp_mgr, 1 * GiB)
+                try:
+                    exp_cfg = KvCacheConfig(
+                        use_kv_cache_manager_v2=True,
+                        max_gpu_total_bytes=8 * GiB,
+                        host_cache_size=None,
+                    )
+                    assert exp_mgr.expand_from_estimation(exp_cfg, max_seq_len=2048) is True
+                    # effective_mem_available = (14 - r_self - r_other) + r_self - (3 - r_other) - 4
+                    # = 7 GiB -> 50% = 3.5 GiB.
+                    assert exp_quotas[kv2.CACHE_LEVEL1] == int(3.5 * GiB)
+                    assert kv2._uncommitted_live_host_tier_bytes(exclude=sibling_mgr) == int(
+                        3.5 * GiB - r_self
+                    )
+                finally:
+                    kv2._unregister_live_host_tier_quota(exp_mgr)
         finally:
-            kv2._unregister_live_host_tier_quota(exp_mgr)
+            kv2._unregister_live_host_tier_quota(sibling_mgr)
