@@ -7669,6 +7669,38 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
+    @pytest.mark.parametrize("second_domain, started", [(0, False), (1, False), (1, True)])
+    def test_aged_prefills_keep_their_shares_if_no_holder_needs_to_finish(
+        self, second_domain, started
+    ):
+        sched, mgr = self._make(
+            exact=False,
+            context_demote_uncached_tokens=512,
+            context_demote_max_iters=1,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+        )
+        mgr.can_evict = True
+        mgr.can_fit_context_prompts.return_value = True
+        sched._sched_iter = 10
+        waiting = [self._req(i, 1024, 1024) for i in range(2)]
+        for req, domain in zip(waiting, [0, second_domain]):
+            req.py_ctx_sched_since_iter = 0
+            req.py_locality_domain_id = domain
+            req.is_context_only_request = True
+        if started:
+            # An unrelated continuation has no claim on the second domain's share.
+            first = waiting[0]
+            first.py_ctx_sched_since_iter = 10
+            first.prompt_len = 2048
+            first.context_current_position = 1024
+            first.is_first_context_chunk = False
+            mgr.kv_cache_map[0].is_active = True
+        out = sched.schedule_request(waiting, set())
+        assert ids(out.context_requests) == [0, 1]
+        assert [req.context_chunk_size for req in waiting] == [768, 256]
+        assert mgr.can_fit_context_prompts.call_count == int(second_domain == 0)
+
     @pytest.mark.parametrize("max_batch_size, stale", [(1, False), (8, False), (8, True)])
     def test_starved_starters_cannot_reserve_their_holders_last_slot_or_tokens(
         self, max_batch_size, stale

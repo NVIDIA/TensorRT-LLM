@@ -283,6 +283,26 @@ class _ContextDemotionPass:
         domain = getattr(req, "py_locality_domain_id", None)
         return domain if isinstance(domain, int) else None
 
+    def order_fcfs(self, pending: RequestList) -> RequestList:
+        """Move only the continuations an expired first chunk must wait for."""
+        if not self.priority or not self.holders:
+            return pending
+        waiting_domains: set[int | None] = set()
+        continuations, remaining = [], []
+        first_waiter = len(pending)
+        for req in pending:
+            rid = req.py_request_id
+            if rid in self.priority:
+                if not waiting_domains:
+                    first_waiter = len(remaining)
+                waiting_domains.add(self.domain(req))
+            if rid in self.holders and self.domain(req) in waiting_domains:
+                continuations.append(req)
+            else:
+                remaining.append(req)
+        remaining[first_waiter:first_waiter] = continuations
+        return remaining
+
     def order_aged(
         self,
         pending: RequestList,
@@ -297,7 +317,7 @@ class _ContextDemotionPass:
         then aged requests across all domains, then fresh arrivals. Aged
         requests outside the contention case keep their usual shares.
         """
-        if not (self.starters or released):
+        if not self.holders or not (self.starters or released):
             return pending, starved
         aged = list(starved)
         fresh = pending
@@ -316,7 +336,8 @@ class _ContextDemotionPass:
                 self.priority.add(rid)
             if rid in self.priority or rid in released or rid in self.holders:
                 self.draining.add(self.domain(req))
-        if not self.draining:
+        # An unrelated domain must not lose the shares it can use.
+        if self.draining.isdisjoint(self.domain(holder) for holder in self.holders.values()):
             return pending, starved
 
         holders, remaining = [], []
@@ -2062,7 +2083,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             else frozenset()
         )
 
-        if self._ctx_shortest_first or self._swa_scratch_reuse:
+        if self._ctx_shortest_first or self._swa_scratch_reuse or demotion:
             pending_ctx, starved_ctx = self._order_context_passes(pending_ctx, demotion)
         else:
             starved_ctx = []
@@ -2632,9 +2653,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         keep: RequestList = []
         deferred: RequestList = []
         demotion = _ContextDemotionPass()
-        waiting_domains: set[int | None] = set()
-        continuations: list[LlmRequest] = []
-        first_waiter = 0
         for req in pending_ctx:
             rid = req.py_request_id
             if (
@@ -2665,10 +2683,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if started:
                     self._ctx_demote_released.add(rid)
                 else:
-                    if not waiting_domains:
-                        first_waiter = len(keep)
                     demotion.priority.add(rid)
-                    waiting_domains.add(demotion.domain(req))
             elif (
                 rid not in self._ctx_demote_released
                 and req.py_uncached_prefill_tokens is not None
@@ -2680,15 +2695,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
             ):
                 demotion.unverified_short.add(req.py_request_id)
-            # A stream of short, two-chunk requests can otherwise replace the
-            # holder every pass. Finish its continuation before the expired
-            # waiter so that the waiter can use the budget it leaves.
-            if rid in demotion.holders and demotion.domain(req) in waiting_domains:
-                continuations.append(req)
-            else:
-                keep.append(req)
-        if continuations:
-            keep[first_waiter:first_waiter] = continuations
+            keep.append(req)
         demoted = {req.py_request_id for req in deferred}
         if self._ctx_demote_before_start_only:
             return protected + keep + deferred, demoted, demotion
@@ -3210,8 +3217,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         self, pending_ctx: RequestList, demotion: _ContextDemotionPass | None
     ) -> tuple[RequestList, RequestList]:
         """Resolve policy order and dependencies before prefix planning and budget holds."""
-        if self._ctx_shortest_first and len(pending_ctx) > 1:
-            pending_ctx = self._order_ctx_shortest_first(pending_ctx)
+        if self._ctx_shortest_first:
+            if len(pending_ctx) > 1:
+                pending_ctx = self._order_ctx_shortest_first(pending_ctx)
+        elif demotion:
+            pending_ctx = demotion.order_fcfs(pending_ctx)
         starved_ctx: RequestList = []
         if self._ctx_starvation_iterations is not None:
             pending_ctx, starved_ctx = self._split_starved_ctx(pending_ctx)
