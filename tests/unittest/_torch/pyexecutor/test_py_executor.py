@@ -2097,10 +2097,9 @@ def test_overlap_prev_batch_forward_fail_does_not_drop_healthy_next_batch(
         iter_id=0,
         disk_poison_abort_only=True,
         disk_poison_forward_failed=True,
-        disk_poison_current_forward_failed=False,
     )
 
-    assert ex1._consume_aborted_previous_batch() is True
+    assert ex1._consume_aborted_previous_batch(current_forward_failed=False) is True
     assert ex1.previous_batch is None
     assert ex1._last_peer_current_forward_failed_ranks == []
     ex1.dist.tp_allgather_int64.assert_called_once_with([2], prefer_cpu=True)
@@ -2114,9 +2113,11 @@ def test_overlap_prev_batch_forward_fail_does_not_drop_healthy_next_batch(
     assert ex0._last_peer_current_forward_failed_ranks == []
 
     # Contrast: when bit 4 is set (current overlapped forward failed on peer rank 1),
-    # _last_peer_current_forward_failed_ranks reports [1] so rank 0 drops the current batch too.
-    ex0_cur = _make_rank([[0], [6]])
+    # _update_requests defers _handle_errors to the single unified overlap-loop abort
+    # so error budget and terminations are never applied twice.
+    ex0_cur = _make_rank([[0], [4]])
     ex0_cur._update_requests(step0_sample)
+    ex0_cur._handle_errors.assert_not_called()
     assert ex0_cur._last_peer_current_forward_failed_ranks == [1]
 
 
@@ -8200,7 +8201,6 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     disk_poison_error=None,
                     disk_poison_abort_only=False,
                     disk_poison_forward_failed=False,
-                    disk_poison_current_forward_failed=False,
                     microbatch_id=-1,
                     relay_error=None,
                     disk_poison_settled=False,

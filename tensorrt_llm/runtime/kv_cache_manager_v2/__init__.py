@@ -84,7 +84,14 @@ CoalescedBuffer = _cpp.CoalescedBuffer
 CacheTier = _cpp.CacheTier
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
-DiskPageFailedError = getattr(_cpp, "DiskPageFailedError", CuError)
+if hasattr(_cpp, "DiskPageFailedError"):
+    DiskPageFailedError = _cpp.DiskPageFailedError
+else:
+
+    class DiskPageFailedError(CuError):
+        """Distinct fallback subclass so catching DiskPageFailedError never catches arbitrary CuError."""
+
+
 CuOOMError = _cpp.CuOOMError
 DiskCacheTierConfig = _cpp.DiskCacheTierConfig
 DiskOOMError = _cpp.DiskOOMError

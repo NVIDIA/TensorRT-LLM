@@ -869,7 +869,6 @@ class BatchState:
     disk_poison_error: Optional[str] = None
     disk_poison_abort_only: bool = False
     disk_poison_forward_failed: bool = False
-    disk_poison_current_forward_failed: bool = False
 
 
 @dataclasses.dataclass
@@ -10882,16 +10881,16 @@ class PyExecutor:
                             if prev is not None:
                                 # Keep an abort-only settlement entry for prev
                                 # so this rank pairs healthy peers' vote in
-                                # this iteration and signals that both prev and
-                                # the overlapped current forward failed.
+                                # this iteration while current_forward_failed
+                                # (bit 4) is passed at settlement time.
                                 self.previous_batch = BatchState(
                                     scheduled_requests=prev.scheduled_requests,
                                     sample_state=None,
                                     iter_id=prev.iter_id,
                                     disk_poison_error=prev.disk_poison_error,
                                     disk_poison_abort_only=True,
-                                    disk_poison_forward_failed=True,
-                                    disk_poison_current_forward_failed=True,
+                                    disk_poison_forward_failed=prev.
+                                    disk_poison_forward_failed,
                                 )
                                 should_process_previous_batch = True
                             else:
@@ -10903,7 +10902,6 @@ class PyExecutor:
                                     iter_id=self.iter_counter,
                                     disk_poison_abort_only=True,
                                     disk_poison_forward_failed=True,
-                                    disk_poison_current_forward_failed=False,
                                 )
                         else:
                             self.previous_batch = None
@@ -10936,7 +10934,8 @@ class PyExecutor:
 
                 self._last_peer_current_forward_failed_ranks = []
                 if (should_process_previous_batch
-                        and self._consume_aborted_previous_batch()):
+                        and self._consume_aborted_previous_batch(
+                            current_forward_failed=(batch_outputs is None))):
                     should_process_previous_batch = False
 
                 if self.previous_batch is not None and should_process_previous_batch:
@@ -10949,43 +10948,52 @@ class PyExecutor:
                             self._intake_window.clear()
                     # Turning off speculative decoding when Acceptance Rate is low.
                     # In overlap scheduler path, it will do an extra iter with spec decode on.
-                    if self.speculation_gate is not None:
-                        self._update_batch_acceptance_rate(
-                            self.previous_batch.scheduled_requests,
-                            self.previous_batch.sample_state,
-                            iteration_id=self.iter_counter)
+                    if not self._last_peer_current_forward_failed_ranks:
+                        if self.speculation_gate is not None:
+                            self._update_batch_acceptance_rate(
+                                self.previous_batch.scheduled_requests,
+                                self.previous_batch.sample_state,
+                                iteration_id=self.iter_counter)
 
-                    self._stage_mark('update_requests')
-                    self._send_kv_async(
-                        self.previous_batch.scheduled_requests.all_requests())
+                        self._stage_mark('update_requests')
+                        self._send_kv_async(self.previous_batch.
+                                            scheduled_requests.all_requests())
 
-                if (batch_outputs is not None
-                        and self._last_peer_current_forward_failed_ranks):
+                if self._last_peer_current_forward_failed_ranks:
                     # A stage peer hit a recoverable forward failure on THIS
-                    # iteration's overlapped batch and signaled it via bit 4
-                    # during previous-batch settlement; drop this batch on
-                    # healthy peers too so neither side queues an unmatched
-                    # next vote, while leaving bit-2-only previous-batch
-                    # failures from clobbering a healthy new batch.
-                    error_msg = (
-                        "Forward step failed on peer rank(s) "
-                        f"{self._last_peer_current_forward_failed_ranks}")
-                    logger.error(error_msg)
-                    self._handle_errors(error_msg,
-                                        requests=list(
-                                            scheduled_batch.all_requests()))
-                    can_queue = False
-                    can_queue_this_rank = False
-                    batch_outputs = None
-                    if multistep_reservation:
-                        MultistepDecode.release(
-                            self, scheduled_batch.generation_requests[0],
-                            multistep_reservation)
-                        multistep_reservation = 0
-                    if gpu_forward_events_from_perf_pool:
-                        self.perf_manager.release_forward_timing_events(
-                            gpu_forward_start, gpu_forward_end)
-                        gpu_forward_events_from_perf_pool = False
+                    # iteration's overlapped batch (bit 4) and already ran
+                    # _handle_errors(requests=None) while dropping both
+                    # previous_batch and the current forward. Mirror that exact
+                    # single-entry abort here so error budget, active requests,
+                    # and previous_batch stay in lockstep across all peers.
+                    if self.previous_batch is not None:
+                        if self.previous_batch.gpu_forward_events_from_perf_pool:
+                            self.perf_manager.release_forward_timing_events(
+                                self.previous_batch.gpu_forward_start_event,
+                                self.previous_batch.gpu_forward_end_event)
+                        self.previous_batch = None
+                    should_process_previous_batch = False
+                    if batch_outputs is not None:
+                        error_msg = (
+                            "Forward step failed on peer rank(s) "
+                            f"{self._last_peer_current_forward_failed_ranks}")
+                        logger.error(error_msg)
+                        self._handle_errors(error_msg)
+                        can_queue = False
+                        can_queue_this_rank = False
+                        batch_outputs = None
+                        self.has_previous_draft_tokens = False
+                        target_inputs = None
+                        previous_tensors_device = None
+                        if multistep_reservation:
+                            MultistepDecode.release(
+                                self, scheduled_batch.generation_requests[0],
+                                multistep_reservation)
+                            multistep_reservation = 0
+                        if gpu_forward_events_from_perf_pool:
+                            self.perf_manager.release_forward_timing_events(
+                                gpu_forward_start, gpu_forward_end)
+                            gpu_forward_events_from_perf_pool = False
 
                 # Receives whose admission work is still running are posted by
                 # the next scheduling pass instead of waited for here.
@@ -15722,7 +15730,10 @@ class PyExecutor:
         return bool(prev is not None
                     and getattr(prev, "disk_poison_abort_only", False))
 
-    def _consume_aborted_previous_batch(self) -> bool:
+    def _consume_aborted_previous_batch(self,
+                                        *,
+                                        current_forward_failed: bool = False
+                                        ) -> bool:
         """Settle and clear an abort-only ``previous_batch`` placeholder.
 
         Returns True when an abort-only placeholder was present and consumed so
@@ -15734,7 +15745,7 @@ class PyExecutor:
         reason = self._check_kv_cache_disk_poison_after_sample(
             local_poison_override=prev.disk_poison_error,
             forward_failed=prev.disk_poison_forward_failed,
-            current_forward_failed=prev.disk_poison_current_forward_failed)
+            current_forward_failed=current_forward_failed)
         if reason is not None:
             raise CorruptedError(f"KV cache manager is poisoned: {reason}")
         self.previous_batch = None
@@ -15827,6 +15838,12 @@ class PyExecutor:
             error_msg = str(sampler_error)
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
+            return
+
+        if getattr(self, "_last_peer_current_forward_failed_ranks", []):
+            # Overlapped current-forward failure on a peer is handled once by
+            # the overlap loop (mirroring the failing peer's full abort without
+            # double-charging error budget or double-terminating requests).
             return
 
         peer_failed_ranks = getattr(self, "_last_peer_forward_failed_ranks", [])
