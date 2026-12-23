@@ -389,13 +389,6 @@ class RuntimeHooks:
     # tag back, so the iteration-1 chunk can carry no content). Emission only;
     # tokens are unchanged. 1 keeps the stock schedule.
     first_content_emit_iters: int = 1
-    # Streaming on a disaggregated generation worker: a generation-only request's first response waits for decoding
-    # iteration stream_interval (or its finish) like every later one, instead of going out on its first generation
-    # step. The context worker produced the first token, so the client's first streamed text then carries the
-    # tokens of the whole interval. Emission only; tokens are unchanged. Off keeps the stock schedule.
-    # MV2-EXCEPTION(modelcore): engine executor loop - gen_first_emit_at_stream_interval: when a generation-only
-    # request's first response is emitted; response emission is the executor's.
-    gen_first_emit_at_stream_interval: bool = False
     # On SM107, run FlashInfer's CuTe DSL MXFP8 GEMM above 32 rows at the pinned tuned tactics of
     # custom_ops/mxfp8_cute_pinned_tactics (bitwise the default tactic's output, faster). The GEMM runner does not
     # know the model, so the executor arms the table process-wide when the model opts in.

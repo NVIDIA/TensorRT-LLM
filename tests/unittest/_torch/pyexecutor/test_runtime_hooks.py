@@ -338,7 +338,6 @@ _SEAM_ATTRS = {
     "runtime_hooks": DEFAULT_RUNTIME_HOOKS,
     "decode_prologue": None,
     "first_content_emit_iters": 1,
-    "gen_first_emit_at_stream_interval": False,
     "_late_compile_detect": False,
 }
 # Locals the call sites hold a hook (or a decision on one) in.

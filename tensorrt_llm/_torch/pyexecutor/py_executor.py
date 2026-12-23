@@ -1579,11 +1579,6 @@ class PyExecutor:
                 f"first-content emission engaged: emit on decoding iters "
                 f"<= {self.first_content_emit_iters} (stream_interval "
                 f"{self.stream_interval}), rank {self.dist.rank}")
-        # A generation-only request's first response waits for
-        # stream_interval like the rest when the model's runtime hooks ask for
-        # it (RuntimeHooks.gen_first_emit_at_stream_interval).
-        self.gen_first_emit_at_stream_interval = (
-            model_hooks.gen_first_emit_at_stream_interval)
         self._late_compile_detect = False
         if model_hooks.mxfp8_pinned_tactics or model_hooks.late_compile_detect:
             self._late_compile_detect = _arm_runtime_opt_ins(model_hooks)
@@ -17338,12 +17333,9 @@ class PyExecutor:
                 if route_capture is not None:
                     route_capture.attach_routes(request)  # R3: append routes
             # A generation-only request's first streamed content must not wait
-            # for stream_interval after the context-side first token, unless
-            # the model's runtime hooks ask for it.
+            # for stream_interval after the context-side first token.
             first_gen_emit = (is_generation_only
                               and not request.py_gen_first_emitted)
-            if first_gen_emit and self.gen_first_emit_at_stream_interval:
-                first_gen_emit = False
             should_emit = self._should_emit_response(request, emit_first_iter,
                                                      first_gen_emit)
             # A non-streaming request yields no result until it finishes
