@@ -320,22 +320,29 @@ TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
 Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
 worker claims its own local slot while preserving explicit overrides.
 When you also set `TRTLLM_CACHE_DIR` without setting `TRITON_CACHE_DIR`, each
-importing process copies valid entries older than 60 s (JSON metadata and
-complete ELF binaries) from `<TRTLLM_CACHE_DIR>/triton` into its local slot.
-Seeding stops after 300 s, when free space falls below 512 MiB, or when the
-disk fills. Set `TRTLLM_MPI_IDENTITY_TIMEOUT` above the seed time when running
-`MpiPoolSession(wait_shutdown=True)` with a large shared cache. Each importing
-process publishes only entries compiled after startup (older than 5 s during
-the 45-minute window, plus a final flush on clean exit) through atomic renames
-every 60 s. Processes serialize writes per node and target with `fcntl.lockf`,
-stop on target-wide read-only or quota errors, replace empty shared key
-directories older than 60 s, and delete `.trtllm.*` temp directories older
-than 1 hour. Seeded entries, including native `.so` modules and cubins, run as
-code in each process, so only trusted accounts may write to
-`<TRTLLM_CACHE_DIR>/triton`. Seeded copies stay in `worker-<N>/triton` until
-you delete them. To disable shared Triton seeding and publishing, unset
-`TRTLLM_CACHE_DIR` (which also disables its other cache defaults) or set
-`TRITON_CACHE_DIR` explicitly (which disables the local Triton slot).
+importing process seeds its local slot from `<TRTLLM_CACHE_DIR>/triton`.
+Seeding copies valid entries older than 60 s (Triton metadata, UTF-8 IR text,
+and complete ELF binaries) once into `<local_root>/.seed/`. Each
+`worker-<N>/triton` slot hard-links those files and writes only its own group
+manifest. Seeding uses a cooperative 300 s limit, stops at 1 GiB of unique
+seeded bytes, keeps 512 MiB free, and stops on disk-full errors. Reserve at
+least 1.5 GiB locally for seeded files and free headroom, plus space for each
+slot's newly compiled caches. Set `TRTLLM_MPI_IDENTITY_TIMEOUT` above the seed
+time plus worker startup when running `MpiPoolSession(wait_shutdown=True)` with
+a large shared cache. Every 60 s, each importing process publishes entries older
+than 5 s that compilers add to its local slot after startup. At clean Python
+exit, it runs one best-effort pass without the 5 s limit and waits up to 5 s.
+Forced kills such as `SIGKILL` or `ray.kill()` skip that exit pass and rely on
+the 60 s passes. Publishing uses atomic renames in random key order and stops on
+target-wide read-only or quota errors. Publishers also replace empty shared key
+directories older than 60 s and delete `.trtllm.*` temp directories older than
+1 hour. Seeded entries, including native `.so` modules and cubins, run as code
+in each process, so only trusted accounts may write to
+`<TRTLLM_CACHE_DIR>/triton`. Seeded files stay in `.seed/` and
+`worker-<N>/triton` until you delete them. To disable shared Triton seeding and
+publishing, unset `TRTLLM_CACHE_DIR` or set `TRITON_CACHE_DIR` explicitly.
+Unsetting `TRTLLM_CACHE_DIR` disables its other cache defaults, and setting
+`TRITON_CACHE_DIR` disables the local Triton slot.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its
