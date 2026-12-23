@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch.profiler import ProfilerActivity, profile
+from utils.quantized_activation import assert_mxfp8_close
 from utils.util import skip_pre_blackwell
 
 import tensorrt_llm._torch.modules.mhc.hyper_connection as hyper_connection
@@ -2610,6 +2611,29 @@ _MID_ROWS, _HI_ROWS, _CTX_ROWS = 150, 1280, 32768
 
 @skip_pre_blackwell
 @requires_cuda
+def test_hi768_sinkhorn_capture_isolation(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
+    if module._boundary_weight is None:
+        pytest.skip("requires the CuTe DSL mHC boundary")
+    residual = _residual(768, module.hidden_size)
+    x_prev = residual[:, 0, :].contiguous()
+    pre, post, comb = module.hc_coeffs(residual)
+    norm_w = torch.ones(module.hidden_size, dtype=torch.bfloat16, device=residual.device)
+    expected_post = module.post_mapping(x_prev, residual, post, comb)
+    with with_multi_stream(True):
+        module.pre_mapping_lagged(residual, pre, norm_weight=norm_w)
+    independent = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(independent), monkeypatch.context() as capture_patch:
+        capture_patch.setattr(torch.cuda.Stream, "wait_stream", Mock(side_effect=AssertionError()))
+        captured_post = module.post_mapping(x_prev, residual, post, comb)
+    independent.replay()
+    assert torch.equal(captured_post, expected_post)
+
+
+@skip_pre_blackwell
+@requires_cuda
 # On SM100/SM103, (128, 5120) runs the single-pass CuTe DSL boundary, (384, 5120) its stream and
 # finalize kernels and (1024, 1024) DeepGEMM's mega_mhc; the rest keep the in-tree kernels. At 5120
 # the mid rows run the single-pass boundary on small tiles, the hi rows mega_mhc with fewer K splits
@@ -2699,8 +2723,6 @@ def _check_delivered_boundary(
         *outputs, (values, scales) = module.fused_hc_lagged(
             *args, norm_weight=norm_w, norm_eps=1e-6, mxfp8=True
         )
-        # Joins the side-stream Sinkhorn that writes comb under multi-stream.
-        hyper_connection._join_sinkhorn()
         # The single-pass boundary leaves the scales of the last tile's padding rows unwritten.
         scales = scales.view(-1)[index] if single_pass else scales.view(-1)
         return (*outputs, values.view(torch.uint8), scales)
@@ -2784,6 +2806,83 @@ def test_single_pass_boundary_weight_follows_weight_updates():
     assert_matches(loaded)
 
 
+def _tc_reference_coefficients(
+    module: mHC, residual: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    return module.split_sinkhorn(mixes)
+
+
+@requires_cuda
+def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the last counter group and replay the prewarmed kernel."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The larger TC counter buffer requires SM103")
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    # Use a distinct variant for a cold first run. In-process retries can reuse it.
+    module = _build_mhc(
+        V41_REAL_HIDDEN_SIZE, single_pass=True, sinkhorn_iters=V41_SINKHORN_ITERS + 2
+    )
+    monkeypatch.setattr(mhc_boundary, "prewarm", Mock(return_value=0))
+    with monkeypatch.context() as failed:
+        failed.setattr(tc, "coefficient_counters", Mock(side_effect=torch.OutOfMemoryError))
+        with pytest.raises(torch.OutOfMemoryError):
+            module.prewarm_boundary(32768)
+    assert module._tc_weight is None
+    compiled = tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    with torch.inference_mode():
+        assert module.prewarm_boundary(32768) == int(not compiled)
+    assert module.prewarm_boundary(32768) == 0
+    assert module._use_tc_v2(2048)
+    assert tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    assert module.tc_rows(32768) and module.coefficient_kernel_ready(32768)
+    assert not module.tc_rows(32769) and not module.coefficient_kernel_ready(32769)
+
+    residual = _residual(32768, V41_REAL_HIDDEN_SIZE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        # Long-context prewarm compiles only the variable-row kernel.
+        with monkeypatch.context() as cold:
+            key = (tc.MhcCoefficientTcKernel, module.hidden_size, module.sinkhorn_iters)
+            cold.setattr(tc, "_COMPILED", {key})
+            assert module.coefficient_kernel_ready(2048)
+            small = module.lagged_coefficients(residual[:2048])
+        assert module.coefficient_kernel_ready(32768)
+        actual = module.lagged_coefficients(residual)
+
+    # Reload outside inference mode without changing the captured weight address.
+    assert module._tc_weight is not None
+    address = module._tc_weight.data_ptr()
+    module.load_state_dict(_build_mhc(V41_REAL_HIDDEN_SIZE, seed=3).state_dict())
+    assert module._tc_weight.data_ptr() == address
+    graph.replay()
+    for got, want in zip(small, actual, strict=True):
+        torch.testing.assert_close(got, want[:2048], atol=0, rtol=0)
+    # Compare every counter group with eager launches that use only the first 8192 rows.
+    for start in range(0, 32768, 8192):
+        chunk = slice(start, start + 8192)
+        expected = module.lagged_coefficients(residual[chunk])
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got[chunk], want, atol=0, rtol=0)
+    # Check the first expanded group, an interior row and the final counter group.
+    rows = [8192, 8193, 16384, 32767]
+    reference = _tc_reference_coefficients(module, residual[rows])
+    for got, want in zip(actual, reference, strict=True):
+        sample = got[rows].double()
+        torch.testing.assert_close(sample, want.view_as(sample), rtol=1e-5, atol=1e-6)
+    assert module._tc_counters is not None
+    assert torch.count_nonzero(module._tc_counters).item() == 0
+
+
 @skip_pre_blackwell
 @requires_cuda
 def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2852,9 +2951,17 @@ def test_fused_hc_lagged_force_deterministic_row_independent(
 
 @skip_pre_blackwell
 @requires_cuda
-def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph():
-    """Captured with multi-stream, the boundary's Sinkhorn iterations run on a side stream that
-    ``post_mapping`` joins; the replay matches the eager in-kernel results bit for bit."""
+@pytest.mark.parametrize("breakable", [False, True], ids=["ordinary", "breakable"])
+def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph(monkeypatch, breakable):
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        break_graph,
+        enable_breakable_cuda_graph,
+    )
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
     if module._boundary_weight is None:
         pytest.skip("the single-pass mHC boundary needs SM100/SM103 and the CuTe DSL")
@@ -2863,19 +2970,41 @@ def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph():
     x_prev = _residual(num_tokens, V41_REAL_HIDDEN_SIZE, seed=4)[:, 0, :].contiguous()
     pre_prev, post_prev, comb_prev = module.hc_coeffs(residual_prev)
     norm_w = torch.ones(V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
+    sinkhorn_stream = torch.cuda.Stream()
 
-    def boundary_then_post_mapping():
-        residual, _, post, comb, layer_input = module.fused_hc_lagged(
-            x_prev, residual_prev, post_prev, comb_prev, pre_prev, norm_weight=norm_w, norm_eps=1e-6
+    def boundary_then_post_mapping(cross_segment=False):
+        residual, _, post, comb, layer_input, done = module.fused_hc_lagged(
+            x_prev,
+            residual_prev,
+            post_prev,
+            comb_prev,
+            pre_prev,
+            norm_weight=norm_w,
+            norm_eps=1e-6,
+            sinkhorn_stream=sinkhorn_stream,
+            return_coeff_event=True,
         )
+        assert (done is not None) == (torch.cuda.is_current_stream_capturing() and not breakable)
+        if done is not None:
+            torch.cuda.current_stream().wait_event(done)
+        if cross_segment:
+            break_graph()
         return comb, module.post_mapping(layer_input, residual, post, comb)
 
     expected = boundary_then_post_mapping()
-    graph = torch.cuda.CUDAGraph()
     with with_multi_stream(True):
         boundary_then_post_mapping()
-        with torch.cuda.graph(graph):
-            captured = boundary_then_post_mapping()
+        if breakable:
+            graph = BreakableCUDAGraph()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with enable_breakable_cuda_graph(), BreakableCUDAGraphCapture(graph, stream=stream):
+                captured = boundary_then_post_mapping(cross_segment=True)
+            assert graph.num_segments == 2
+        else:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = boundary_then_post_mapping()
     graph.replay()
     torch.cuda.synchronize()
     for replayed, eager in zip(captured, expected):
@@ -4247,13 +4376,7 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         module._tc_counters,
     )
     expected = tc.mhc_coefficients_tc(*args)
-    # Independently round the mixer to TF32, including the bits below the BF16 high part.
-    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
-    flat = residual.flatten(1).double()
-    mixes = (flat @ tf32.double().T) * torch.rsqrt(
-        flat.square().mean(1, keepdim=True) + module.norm_eps
-    )
-    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+    for got, want in zip(expected, _tc_reference_coefficients(module, residual), strict=True):
         torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
     for cap, deferred in ((32, False), (64, False), (64, True)):
         actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
@@ -4282,9 +4405,8 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         module.lagged_coefficients(residual)
         with torch.cuda.graph(graph):
             # Hide readiness entries locally so prior JIT cache hits cannot mask a cold capture.
-            fused = (v2.MhcCoefficientTcV2Kernel, module.hidden_size, module.sinkhorn_iters)
             with monkeypatch.context() as cold:
-                cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
+                cold.setattr(tc, "_COMPILED", set())
                 assert not module.coefficient_kernel_ready(m)
                 with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
                     v2.mhc_coefficients_tc_v2(*args)
@@ -4480,6 +4602,169 @@ def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
     assert torch.equal(cg_li, out_li)
     assert torch.equal(cg_q.view(torch.uint8), out_q.view(torch.uint8))
     assert torch.equal(cg_sf[index], out_sf[index])
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("m", "fold", "skip_bf16", "after_wait", "out_sq", "norm_eps", "backend"),
+    [
+        (32, "plane", True, False, False, V41_RMS_NORM_EPS, "tma"),
+        (32, "shared_add", True, False, False, V41_RMS_NORM_EPS, "tma"),
+        (32, "indexed", True, False, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "weighted", True, False, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "plane", False, False, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "plane", True, True, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "plane", True, False, True, V41_RMS_NORM_EPS, "cluster"),
+        (128, "masked", False, True, False, V41_RMS_NORM_EPS, "tma"),
+        (128, "two_round", False, False, False, V41_RMS_NORM_EPS, "tma"),
+        (128, "masked", False, True, True, V41_RMS_NORM_EPS, "cute"),
+        (128, "shared_add", False, False, False, V41_RMS_NORM_EPS, "tma"),
+        # The TMA path requires at least the smallest normal FP32 epsilon.
+        (128, "shared_add", False, False, False, 2.0**-127, "cute"),
+        (128, "shared_add", False, False, False, 2.0**-126, "tma"),
+    ],
+)
+@torch.inference_mode()
+def test_sm103_mid_tma40_mhc_fold_accuracy_and_graph(
+    m: int,
+    fold: str,
+    skip_bf16: bool,
+    after_wait: bool,
+    out_sq: bool,
+    norm_eps: float,
+    backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check TMA dispatch and graph output accuracy for both residual-read orderings."""
+    import triton
+    import triton.language as tl
+
+    _require_sm103_mhc()
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    if m == 128 and torch.cuda.get_device_properties().multi_processor_count < m:
+        backend = "cute"
+    hidden = V41_REAL_HIDDEN_SIZE
+    x, res, post, comb, pre, weight = _split_inputs(m)
+    plane = torch.randn(m, 6, hidden, dtype=torch.bfloat16, device=x.device) * 0.25
+    x[0, :32].zero_()
+    plane[0, :, :32].zero_()
+    indices = scores = None
+    if fold in ("indexed", "masked"):
+        indices = torch.zeros((m, 6), device=x.device, dtype=torch.int64)
+        indices[1, 1:] = -1
+    if fold in ("weighted", "masked"):
+        scores = torch.ones((m, 6), device=x.device, dtype=torch.float32)
+    if scores is not None and fold == "masked":
+        # Only slot zero contributes. Give masked slots a large, detectable value.
+        plane[1, 1:, 0].fill_(8)
+        scores[1, 0], plane[1, 0, 0], x[1, 0] = 0.5, 2.0, 0.0
+        post[1].fill_(1)
+        comb[1].zero_()
+    if fold == "two_round":
+        # BF16 rounds the routed sum to one before the shared operand cancels it.
+        plane[2, :, 0].zero_()
+        plane[2, 0, 0], plane[2, 1, 0], x[2, 0] = 1.0, 2.0**-8, -1.0
+        post[2].fill_(1)
+        comb[2].zero_()
+    folded = (
+        mhc_lowm.MoeSharedAdd(x, plane[:, 0].contiguous())
+        if fold == "shared_add"
+        else mhc_lowm.MoeCombinePlane(
+            x, plane, indices, int(indices is not None), scores, single_round=fold != "two_round"
+        )
+    )
+    res_input = res.clone()
+    res_sq = torch.empty(m, dtype=torch.float32, device=x.device) if out_sq else None
+    args = (post, comb, pre, weight, norm_eps)
+    pdl = m == 32 or fold != "shared_add"
+
+    def run(residual: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return mhc_lowm.mhc_post_collapse_norm(
+            folded,
+            residual,
+            *args,
+            mxfp8=pdl,
+            skip_bf16=skip_bf16,
+            out_sq_buf=res_sq,
+            residual_after_wait=after_wait,
+        )
+
+    @triton.jit
+    def write_residual(src, dst, size: tl.constexpr):
+        tl.extra.cuda.gdc_launch_dependents()
+        # Widen the overlap window. CUDA can also serialize the two launches.
+        start = tl.extra.cuda.globaltimer()
+        now = start
+        while now - start < 100_000:
+            now = tl.extra.cuda.globaltimer()
+        offset = tl.program_id(0) * 32768 + tl.arange(0, 32768)
+        tl.store(dst + offset, tl.load(src + offset, offset < size), offset < size)
+
+    def produce() -> None:
+        if after_wait:
+            grid = (triton.cdiv(res.numel(), 32768),)
+            # pyrefly: ignore [unexpected-keyword]
+            write_residual[grid](res, res_input, res.numel(), launch_pdl=True)
+
+    op = torch.ops.trtllm.mhc_post_collapse_norm_sm103
+    with monkeypatch.context() as mp:
+        mp.setattr(mhc_lowm, "get_env_enable_pdl", lambda: pdl)
+        produce()
+        kernels = profile_fn(lambda: run(res_input), warmup=0, iters=1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            produce()
+            actual = run(res_input)
+    pcn = [name for name in kernels if "mhcPcn" in name]
+    if backend == "cute":
+        assert not pcn
+    elif backend == "cluster":
+        assert len(pcn) == 1 and "mhcPcnClusterSm103Kernel<5120, 2, 320," in pcn[0], pcn
+    else:
+        parity = "true" if m == 128 else "false"
+        tma = f"mhcPcnClusterSm103Kernel<5120, 1, 640, true, false, {str(pdl).lower()}, true, {parity}>"
+        assert len(pcn) == 1 and tma in pcn[0], pcn
+
+    res.mul_(0.5)
+    # The original SM103 and CuTe paths have different denormal handling. Probe a full scale block.
+    res[0, :, :32].fill_(2.0**-130)
+    if res_sq is not None:
+        res_sq.fill_(float("nan"))
+    if after_wait:
+        res_input.fill_(float("nan"))
+    else:
+        res_input.copy_(res)
+    graph.replay()
+    torch.cuda.synchronize()
+    actual_sq = res_sq.clone() if res_sq is not None else None
+    if actual_sq is not None:
+        sq_ref = actual[0].float().flatten(1).square().sum(-1)
+        torch.testing.assert_close(actual_sq, sq_ref, rtol=1e-5, atol=1e-4)
+    if fold == "masked":
+        row = actual[0][1, :, 0]
+        torch.testing.assert_close(row, torch.ones_like(row), rtol=1e-2, atol=1e-5)
+    if fold == "two_round":
+        row = actual[0][2, :, 0]
+        torch.testing.assert_close(row, torch.zeros_like(row), rtol=1e-2, atol=1e-5)
+
+    with monkeypatch.context() as mp:
+        if m == 32:
+            mp.setattr(
+                torch.ops.trtllm, "mhc_post_collapse_norm_sm103", lambda *a: op(*a[:-2], 2, a[-1])
+            )
+        else:
+            mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+        expected = run(res)
+    materialized = 1 if skip_bf16 else 2
+    for got, ref in zip(actual[:materialized], expected[:materialized]):
+        torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-3)
+    if actual_sq is not None and res_sq is not None:
+        torch.testing.assert_close(actual_sq, res_sq, rtol=1e-5, atol=1e-4)
+    if pdl:
+        actual_q, actual_scales = actual[2]
+        expected_q, expected_scales = expected[2]
+        assert_mxfp8_close(actual_q, actual_scales, expected_q, expected_scales)
 
 
 @requires_cuda

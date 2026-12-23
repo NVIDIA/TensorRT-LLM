@@ -33,9 +33,7 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (is_nemotron_hybrid,
-                                                         is_nemotron_shortcut,
-                                                         load_pretrained_config)
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -74,7 +72,8 @@ if TYPE_CHECKING:
     from tensorrt_llm.bindings import ModelConfig as ModelConfigCpp
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig,
-                                              LoraConfig, SparseAttentionConfig,
+                                              LoraConfig, MTPDecodingConfig,
+                                              SparseAttentionConfig,
                                               SpeculativeConfig)
 
 TConfig = TypeVar("TConfig", bound=transformers.PretrainedConfig)
@@ -482,6 +481,22 @@ class MoESelection:
                                                quant_config=quant_config)
 
 
+def resolve_megamoe_combine_format(model_config: "ModelConfig",
+                                   *,
+                                   low_precision: Optional[bool] = None) -> str:
+    """Select the MegaMoE wire format before sizing symmetric buffers."""
+    if getattr(model_config, "is_speculative_draft", False):
+        return "bf16"
+    # Routing can supply the engine flag before ModelConfig has it. The environment wins.
+    if low_precision is None:
+        low_precision = getattr(model_config, "use_low_precision_moe_combine",
+                                False)
+    # Localized SM107 weights require BF16. Explicit overrides still undergo layout validation.
+    localized = os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none"
+    default = "16e2m1xbf16" if low_precision and not localized else "bf16"
+    return os.environ.get("MEGAMOE_COMBINE_FORMAT", default)
+
+
 @dataclass(kw_only=True)
 class ModelConfig(Generic[TConfig]):
     pretrained_config: Optional[TConfig] = None
@@ -547,6 +562,8 @@ class ModelConfig(Generic[TConfig]):
     megamoe_fuse_shared_expert: bool = False
     # If true, use low precision combine in MoE operations (only for NVFP4 quantization)
     use_low_precision_moe_combine: bool = False
+    # True on a speculative draft. MegaMoE always combines its outputs in BF16.
+    is_speculative_draft: bool = False
 
     # NVFP4 GEMM backend configuration - list of backends to consider for auto-selection
     nvfp4_gemm_allowed_backends: List[str] = field(
@@ -846,11 +863,11 @@ class ModelConfig(Generic[TConfig]):
         return False
 
     def get_quant_config(self, name: Optional[str] = None) -> QuantConfig:
-        if name is None or self.per_layer_quant_configs is None:
+        if name is None or self.quant_config_dict is None:
             return self.quant_config
 
-        if name in self.per_layer_quant_configs:
-            return self.per_layer_quant_configs[name]
+        if name in self.quant_config_dict:
+            return self.quant_config_dict[name]
 
         raise ValueError(f'quant config of {name} is not found')
 
@@ -2649,12 +2666,13 @@ class ModelConfig(Generic[TConfig]):
         num_attention_layers = self.get_num_attention_layers()
         if (self.spec_config is not None
                 and self.spec_config.spec_dec_mode.is_mtp_one_model()):
-            assert self.spec_config.num_nextn_predict_layers is not None, (
+            mtp_config: "MTPDecodingConfig" = self.spec_config
+            assert mtp_config.num_nextn_predict_layers is not None, (
                 "num_nextn_predict_layers must be set from model config before building ModelConfig. "
                 "Ensure update_spec_config_from_model_config() has been called."
             )
-            num_layers += self.spec_config.num_nextn_predict_layers
-            num_attention_layers += self.spec_config.num_nextn_predict_layers
+            num_layers += mtp_config.num_nextn_predict_layers
+            num_attention_layers += mtp_config.num_nextn_predict_layers
 
         model_config_cpp = ModelConfigCpp(
             vocab_size=self.pretrained_config.vocab_size,
@@ -2689,11 +2707,10 @@ class ModelConfig(Generic[TConfig]):
                                     attn_tp_size * attn_cp_size)
             model_config_cpp.set_num_kv_heads(num_kv_heads)
 
-        # For hybrid models (e.g., Nemotron-H with Mamba + Attention), LoRA can be applied
-        # to non-attention layers (e.g., Mamba in_proj/out_proj). Set num_lora_layers to
-        # total layers so the C++ LoRA validation accepts all layer indices.
-        if is_nemotron_hybrid(self.pretrained_config) or is_nemotron_shortcut(
-                self.pretrained_config):
+        # Hybrid models whose decoder includes non-attention layers still index
+        # LoRA modules by global layer index. Set num_lora_layers to total
+        # layers so C++ LoRA validation accepts every layer index.
+        if num_attention_layers < num_layers:
             model_config_cpp.set_num_lora_layers(num_layers)
 
         mlp_hidden_size = None

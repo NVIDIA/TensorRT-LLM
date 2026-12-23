@@ -15,8 +15,9 @@
 
 VisualGen is a self-contained subsystem under
 `tensorrt_llm/_torch/visual_gen/` (Flux / LTX-2 / Wan diffusion models)
-plus the public API surface at `tensorrt_llm/visual_gen/` and the media
-helpers at `tensorrt_llm/media/`.
+plus the public API surface at `tensorrt_llm/visual_gen/`, the media
+helpers at `tensorrt_llm/media/` and the HTTP serving package at
+`tensorrt_llm/serve/api/visual_gen/`.
 
 For families with a routing module, narrow to mirrored tests and importing targets.
 Modeling V2 catalog entries are traced through the LLM and VisualGen source trees.
@@ -32,10 +33,22 @@ Public VisualGen and media modules participate in shared serving imports.
 Their changes keep the complete CPU suite, shared serving integration tests,
 and package/performance sanity checks in addition to VG entries. Missing API,
 schema, lazy-import, or serving validation keeps the baseline fallback.
+
+Internal serving package:
+`tensorrt_llm/serve/api/visual_gen/` is a standalone HTTP server package
+(`VisualGenServer`), not shared with LLM serving. Outside callers are limited to
+the VisualGen launcher in `tensorrt_llm/commands/serve.py`, the lazy re-export
+in `tensorrt_llm.serve.openai_protocol`, and the VisualGen benchmark client.
+Because of this isolation, changes under the package narrow like other internal
+VisualGen paths.
+`tests/unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py`
+asserts this; if it fails, claiming this prefix is no longer safe.
 """
 
 from __future__ import annotations
 
+import posixpath
+import shlex
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Optional
@@ -58,16 +71,23 @@ from .modeling_v2_source import PACKAGE, routed_targets
 # TestsDefRule; the two rules' scopes combine via _TESTSONLY_FAMILY.
 # fused-DiT paths stay unclaimed: those diffs also touch `inplace_info()`
 # in `tensorrt_llm/_torch/compilation/utils.py`, which no VG rule claims.
+_VG_SERVE_PREFIX = "tensorrt_llm/serve/api/visual_gen/"
+_SERVE_IMPORT_ISOLATION_CHECK = (
+    "unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py"
+)
+
 _VG_SRC_PREFIXES: tuple[str, ...] = (
     "examples/visual_gen/",
     "scripts/visualgen_eval/",
     "tensorrt_llm/_torch/visual_gen/",
     "tensorrt_llm/media/",
+    _VG_SERVE_PREFIX,
     "tensorrt_llm/visual_gen/",
 )
 
 _VG_SCHEMA_PATH = "tensorrt_llm/schemas/trtllm-serve-visual-gen-config.schema.json"
 _CATALOG = "tensorrt_llm/_torch/modeling_v2/catalog/"
+_VG_V1_PACKAGE = "tensorrt_llm._torch.visual_gen"
 _VG_V2 = "tensorrt_llm/_torch/visual_gen/modeling_v2"
 _VG_V2_PACKAGE = _VG_V2.replace("/", ".")
 _MODELS = f"{_VG_V2}/models/"
@@ -76,6 +96,27 @@ _VG_QUALITY = "visual_gen/modeling_v2"
 _VG_CATALOG = f"{_VG_V2}/catalog/"
 _VG_CATALOG_PACKAGE = f"{_VG_V2_PACKAGE}.catalog"
 _VG_CATALOG_UNIT = f"{_VG_UNIT}/catalog"
+# The Ulysses service and primitive serve V1 and V2. Keep their V1 tests
+# explicit; trace V2 consumers through imports of the real V1 modules.
+# Generic CE transport and memory sources keep the broader VisualGen selection.
+_VG_CE_SOURCE_EXTRA_TESTS = {
+    "tensorrt_llm/_torch/visual_gen/ulysses_ce_context.py": {"test_warmup.py"},
+    "tensorrt_llm/_torch/visual_gen/parallel/ulysses_ce_exchange.py": {"test_warmup.py"},
+    "tensorrt_llm/_torch/visual_gen/parallel/ulysses_head_plan.py": {"test_visual_gen_args.py"},
+}
+_VG_CE_SOURCE_TESTS = {
+    source: {
+        "unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py",
+        "examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_ce_lpips_against_golden",
+        *(f"unittest/_torch/visual_gen/{test}" for test in tests),
+    }
+    for source, tests in _VG_CE_SOURCE_EXTRA_TESTS.items()
+}
+_VG_CE_GENERIC_SOURCES = {
+    "tensorrt_llm/_torch/visual_gen/parallel/_wait_many.py",
+    "tensorrt_llm/_torch/visual_gen/parallel/ce_transport.py",
+    "tensorrt_llm/_torch/visual_gen/parallel/symm_mem_pool.py",
+}
 _CATALOG_CONTRACT_TEST = "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py"
 # Trace shared provider packages as units, including changes to private or deleted implementation files.
 _PRIMS_PACKAGE = "tensorrt_llm._torch.attention.backends.prims_ts"
@@ -87,7 +128,7 @@ _LOW_M_RUNNER_SOURCES = {
     "tensorrt_llm/_torch/kernels/blackwell/low_m_mma_gemm.py",
 }
 _BLACKWELL_UTILS = "tensorrt_llm/_torch/kernels/blackwell/utils.py"
-_SHARED_PROVIDERS = (_PRIMS_PACKAGE, _SAGE_PACKAGE, _LOW_M_RUNNER)
+_IMPORT_PROVIDERS = (_PRIMS_PACKAGE, _SAGE_PACKAGE, _LOW_M_RUNNER, _VG_V1_PACKAGE)
 _SHARED_VG_KERNELS = "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/"
 _SOL_PREDICTOR_KERNEL = "tensorrt_llm/_torch/visual_gen/attention/backends/sparse/sol/kernels.py"
 _H3_GEMM_PROVIDERS = frozenset(
@@ -122,6 +163,8 @@ _SHARED_NATIVE_BUILD = frozenset(
 _NATIVE_CMAKE_TEST = "unittest/_torch/visual_gen/test_native_cmake.py"
 
 # These packages expose shared protocol and media dependencies to serving.
+# `tensorrt_llm/serve/api/visual_gen/` is not listed: it is internal (see the
+# module docstring).
 _VG_OUTWARD_PREFIXES: tuple[str, ...] = (
     "tensorrt_llm/media/",
     "tensorrt_llm/visual_gen/",
@@ -137,12 +180,14 @@ _SHARED_SERVING_PREFIXES = (
     "unittest/llmapi",
     "unittest/disaggregated",
 )
+_API_STABILITY_CHECK = "unittest/api_stability"
 _PUBLIC_CPU_CHECKS = (
-    "unittest/api_stability",
+    _API_STABILITY_CHECK,
     _SCHEMA_TEST_TARGET,
     "unittest/llmapi/apps/test_serve_lazy_import.py",
     "unittest/others/test_lazy_model_zoo.py",
 )
+_SPLITTABLE_PUBLIC_CPU_CHECKS = frozenset({_API_STABILITY_CHECK})
 _PUBLIC_SERVING_CHECKS = (
     "test_e2e.py::test_openai_chat_example",
     "test_e2e.py::test_openai_completions_example",
@@ -150,17 +195,143 @@ _PUBLIC_SERVING_CHECKS = (
 )
 
 
+# Short pytest options that consume the remainder of the token as their argument.
+_VALUE_TAKING_SHORT_OPTIONS = frozenset({"c", "n", "o", "p", "r", "W"})
+
+
+def _entry_options(entry: str) -> Optional[list[str]]:
+    """Split a test-db entry like pytest/test_unittests, failing closed on bad quoting."""
+    try:
+        tokens = shlex.split(entry)
+    except ValueError:
+        return None
+    return tokens[1:]
+
+
+def _is_disallowed_selector_option(option: str) -> bool:
+    """Whether ``option`` narrows pytest test selection (including attached/clustered -k/-m)."""
+    if option == "SKIP":
+        return True
+    name = option.split("=", 1)[0]
+    if name in {
+        "-k",
+        "-m",
+        "-V",
+        "-h",
+        "--ignore-glob",
+        "--deselect",
+        "--collect-only",
+        "--collectonly",
+        "--co",
+        "--setup-only",
+        "--setup-plan",
+        "--fixtures",
+        "--funcargs",
+        "--fixtures-per-test",
+        "--markers",
+        "--cache-show",
+        "--version",
+        "--help",
+        "--lf",
+        "--last-failed",
+        "--lfnf",
+        "--last-failed-no-failures",
+        "--ff",
+        "--failed-first",
+        "--nf",
+        "--new-first",
+        "--sw",
+        "--stepwise",
+        "--sw-skip",
+        "--stepwise-skip",
+    }:
+        return True
+    if option.startswith("-") and not option.startswith("--") and len(option) > 1:
+        for ch in option[1:]:
+            if ch in {"k", "m", "V", "h"}:
+                return True
+            if ch in _VALUE_TAKING_SHORT_OPTIONS:
+                return False
+    return False
+
+
+def _is_pre_merge_stage(stage_name: str, stage: Stage) -> bool:
+    return stage.mako.get("stage", "pre_merge") == "pre_merge" and "Post-Merge" not in stage_name
+
+
 def _covers_check(entry: str, check: str) -> bool:
     """Require an unfiltered test entry covering the complete validation target."""
-    options = entry.split()[1:]
+    options = _entry_options(entry)
+    if options is None:
+        return False
     if any(
-        option == "SKIP"
-        or option.split("=", 1)[0] in {"-k", "-m", "--ignore", "--ignore-glob", "--deselect"}
+        _is_disallowed_selector_option(option) or option.split("=", 1)[0] == "--ignore"
         for option in options
     ):
         return False
     target = _entry_target(entry)
     return bool(target and _target_in_filter_subtree(check, target))
+
+
+def _covering_entries_for_check(entries: list[str], check: str) -> list[str]:
+    """Return entries in one block that together cover ``check``.
+
+    Accepts a single unfiltered entry covering ``check``. Only checks in
+    ``_SPLITTABLE_PUBLIC_CPU_CHECKS`` may additionally be satisfied by a parent
+    entry that narrows via ``--ignore=<path>`` when every ignored path is a
+    subtree of ``check`` and covered by an unfiltered sibling entry in
+    ``entries``.
+    """
+    covered: list[str] = [entry for entry in entries if _covers_check(entry, check)]
+    if covered or check not in _SPLITTABLE_PUBLIC_CPU_CHECKS:
+        return covered
+    for entry in entries:
+        options = _entry_options(entry)
+        if options is None:
+            continue
+        ignored_paths: list[str] = []
+        disallowed = False
+        idx = 0
+        while idx < len(options):
+            opt = options[idx]
+            if _is_disallowed_selector_option(opt):
+                disallowed = True
+                break
+            raw_ignored: str | None = None
+            if opt.startswith("--ignore="):
+                raw_ignored = opt.split("=", 1)[1]
+            elif opt == "--ignore" and idx + 1 < len(options):
+                raw_ignored = options[idx + 1]
+                idx += 1
+            elif opt == "--ignore":
+                disallowed = True
+                break
+            if raw_ignored is not None:
+                norm = posixpath.normpath(raw_ignored.strip("\"'"))
+                if not norm or norm == "." or norm.startswith(("/", "..")):
+                    disallowed = True
+                    break
+                ignored_paths.append(norm)
+            idx += 1
+        if disallowed or not ignored_paths:
+            continue
+        target = _entry_target(entry)
+        if not (target and _target_in_filter_subtree(check, target)):
+            continue
+        siblings: list[str] = []
+        all_ignored_covered = True
+        for ignored in ignored_paths:
+            if not _target_in_filter_subtree(ignored, check):
+                all_ignored_covered = False
+                break
+            matches = [other for other in entries if _covers_check(other, ignored)]
+            if not matches:
+                all_ignored_covered = False
+                break
+            siblings.extend(matches)
+        if all_ignored_covered:
+            return [entry, *siblings]
+    return []
 
 
 # Substrings that mark a test entry as VG. VG tests are expected to live
@@ -200,7 +371,7 @@ def _vg_entries(block) -> list[str]:
     return [t for t in block.tests if _entry_is_vg(t)]
 
 
-def _catalog_module(path: str) -> str:
+def _source_module(path: str) -> str:
     return _module_name(PurePosixPath(path).relative_to("tensorrt_llm"), "tensorrt_llm")
 
 
@@ -247,7 +418,7 @@ class VisualGenFamilyScope:
             _parse,
             package=self.package,
             catalog_roots=self.catalog_roots,
-            provider_packages=_SHARED_PROVIDERS,
+            provider_packages=_IMPORT_PROVIDERS,
         )
 
     def _target_tests(self, target: str) -> set[str]:
@@ -265,7 +436,7 @@ class VisualGenFamilyScope:
             elif category:
                 module = f"{_VG_CATALOG_PACKAGE}.{category}"
             elif path.endswith(".py"):
-                module = _catalog_module(path)
+                module = _source_module(path)
             else:
                 return whole
             prefixes = set()
@@ -321,7 +492,7 @@ class VisualGenRule(Rule):
             _parse,
             package=_VG_CATALOG_PACKAGE,
             catalog_roots={f"{PACKAGE}.catalog": self.root / _CATALOG},
-            provider_packages=_SHARED_PROVIDERS,
+            provider_packages=_IMPORT_PROVIDERS,
         )
 
     def _catalog_tests(self, path: str, provider: Optional[str] = None) -> set[str]:
@@ -333,7 +504,7 @@ class VisualGenRule(Rule):
         if category:
             _, tests = self.catalog_graph.importers(f"{_VG_CATALOG_PACKAGE}.{category}")
             return {f"{_VG_CATALOG_UNIT}/{test}" for test in tests | {PurePosixPath(category)}}
-        _, tests = self.catalog_graph.importers(provider or _catalog_module(path))
+        _, tests = self.catalog_graph.importers(provider or _source_module(path))
         if path.startswith(_VG_CATALOG):
             rel = PurePosixPath(path.removeprefix(_VG_CATALOG))
             if len(rel.parts) == 2 and not rel.name.startswith("_"):
@@ -368,6 +539,7 @@ class VisualGenRule(Rule):
     def apply(self, pr: PRInputs) -> Optional[RuleResult]:
         claimed: set[str] = set()
         selected: set[str] = set()
+        ce_provider_consumers: set[str] = set()
         all_vg = False
         shared: set[str] = set()
         for path in pr.changed_files:
@@ -415,6 +587,19 @@ class VisualGenRule(Rule):
                     selected |= consumers
                     if not provider:
                         claimed.add(path)
+            elif path in _VG_CE_SOURCE_TESTS:
+                claimed.add(path)
+                selected |= _VG_CE_SOURCE_TESTS[path]
+                if self.root is None:
+                    all_vg = True
+                else:
+                    module = _source_module(path)
+                    selected |= self._catalog_tests(path, module)
+                    for prefix, scope in self.families.items():
+                        consumers = scope.select(path, module)
+                        selected |= consumers
+                        if consumers:
+                            ce_provider_consumers.add(prefix)
             elif _is_vg_claim(path):
                 claimed.add(path)
                 family = next(
@@ -433,8 +618,12 @@ class VisualGenRule(Rule):
         outward = {f for f in claimed if f.startswith(_VG_OUTWARD_PREFIXES)}
 
         for prefix, family in self.families.items():
-            if (family.unit_root / "test_dependencies.py").is_file() and any(
-                path.endswith(".py") and path.startswith((_VG_CATALOG, prefix)) for path in claimed
+            if (family.unit_root / "test_dependencies.py").is_file() and (
+                prefix in ce_provider_consumers
+                or any(
+                    path.endswith(".py") and path.startswith((_VG_CATALOG, prefix))
+                    for path in claimed
+                )
             ):
                 selected.add(f"{family.unit}/test_dependencies.py")
 
@@ -445,10 +634,14 @@ class VisualGenRule(Rule):
         if shared or any(
             path.startswith((_VG_CATALOG, _SHARED_VG_KERNELS))
             or path == _SOL_PREDICTOR_KERNEL
+            or path in _VG_CE_SOURCE_TESTS
+            or path in _VG_CE_GENERIC_SOURCES
             or (path.startswith(tuple(self.families)) and "/ops/" in path)
             for path in claimed
         ):
             required_checks[_CATALOG_CONTRACT_TEST] = "catalog contract"
+        if any(path.startswith(_VG_SERVE_PREFIX) for path in claimed):
+            required_checks[_SERVE_IMPORT_ISOLATION_CHECK] = "serve import isolation"
         check_filters_by_target: dict[str, dict[tuple[str, int], dict[str, set[str]]]] = {
             check: {} for check in required_checks
         }
@@ -457,6 +650,8 @@ class VisualGenRule(Rule):
             if not all_vg:
                 entries = _kept_entries(entries, selected)
             for check, filters in check_filters_by_target.items():
+                if check == _SERVE_IMPORT_ISOLATION_CHECK and block.yaml_stem != CPU_TEST_YAML_STEM:
+                    continue
                 for entry in block.tests:
                     if _covers_check(entry, check):
                         key = (block.yaml_stem, block.block_index)
@@ -495,12 +690,11 @@ class VisualGenRule(Rule):
                 for block in self.yaml_index.blocks:
                     if check in _PUBLIC_CPU_CHECKS and block.yaml_stem != CPU_TEST_YAML_STEM:
                         continue
-                    for entry in block.tests:
-                        if _covers_check(entry, check):
-                            key = (block.yaml_stem, block.block_index)
-                            check_filters.setdefault(key, {}).setdefault(
-                                _entry_target(entry), set()
-                            ).add(entry)
+                    for entry in _covering_entries_for_check(block.tests, check):
+                        key = (block.yaml_stem, block.block_index)
+                        check_filters.setdefault(key, {}).setdefault(
+                            _entry_target(entry), set()
+                        ).add(entry)
                 if not resolve_affected_stages(
                     check_filters, self.yaml_index, self._stages_by_yaml
                 ):
@@ -527,6 +721,12 @@ class VisualGenRule(Rule):
             )
         for check, filters in check_filters_by_target.items():
             check_stages = resolve_affected_stages(filters, self.yaml_index, self._stages_by_yaml)
+            if check == _SERVE_IMPORT_ISOLATION_CHECK and not any(
+                _is_pre_merge_stage(name, stage)
+                for name, stage in self._stages_by_yaml.get(CPU_TEST_YAML_STEM, [])
+                if name in check_stages
+            ):
+                check_stages = set()
             if not check_stages:
                 return RuleResult(
                     handled_files=claimed,

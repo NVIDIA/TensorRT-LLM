@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Disaggregated Serving
 
 - [Motivation](#motivation)
@@ -664,15 +667,43 @@ Two prototype options of a generation server's configuration:
   rejected together with KV cache block reuse, KV cache events, a KV cache
   connector, routed-expert capture, context parallelism, the SA, NGram or AUTO
   drafters, KV cache manager V1, or a cache transceiver runtime other than
-  `PYTHON`.
+  `PYTHON`. For Helix context parallelism, see
+  `TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS` in [Environment Variables](#environment-variables).
 
 ## Environment Variables
 
 TRT-LLM uses some environment variables to control the behavior of disaggregated service.
 
+* `TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS` defaults to `0` (off). Set it to `1` to skip unused
+  prompt IDs when a disaggregated Helix generation worker broadcasts requests across ranks.
+  The frontend still sends the full prompt to rank zero.
+  The worker requires KV cache manager V2, the Python transceiver, disabled block reuse, and no KV cache connector.
+  The target and any separate drafter or draft model must opt in through `RuntimeHooks.supports_disagg_gen_skip_prompt_tokens`.
+  The worker keeps the full prompt when a feature needs the IDs, such as watermarking or repetition penalties.
+
+* `TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES` sets the minimum prompt size for this optimization.
+  Each prompt ID occupies four bytes. The default is `4096` bytes (1,024 IDs).
+  Set it to `0` to include all eligible nonempty prompts.
+
 * `TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT`: Set to `1` to request [PACT protection](#kv-transfer-lifecycle-enforcement-pact) for a supported Python/NIXL profile. Unset or `0` leaves context-first protection off; the existing FP4 bridge opt-in remains supported as described above. This setting is fixed at executor startup and does not release outstanding ownership claims.
 
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
+
+* `TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC` defaults to `0`. Only `1` enables it.
+  Dedicated context workers can skip generation admission, receive and cancellation collectives.
+  The executor rejects each generation-only request before scheduling. Other requests continue.
+  Use identical settings on every rank. Set `TRTLLM_DISAGG_ROLE=context` on each executor rank.
+  This role also activates other context-worker behavior. For MPI workers, set both variables in the worker configuration.
+
+  ```yaml
+  context_servers:
+    env_overrides:
+      TRTLLM_DISAGG_ROLE: context
+      TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC: "1"
+  ```
+
+  If you already use top-level `env_overrides`, move the shared settings into both server sections.
+  Leave this switch off for workers that serve both request types.
 
 * `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
   (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their
@@ -691,6 +722,13 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 * `TRTLLM_NIXL_KVCACHE_BACKEND`: Selects the transport NIXL itself uses. Valid values are `UCX` (default) and `LIBFABRIC`; an unsupported value logs a warning and falls back to `UCX`. `LIBFABRIC` additionally requires a NIXL build carrying the libfabric plugin — see the [disaggregated serving examples](source:examples/disaggregated/README.md).
 
 * `TRTLLM_GPU_KEEPALIVE`: If set to `1`, a generation worker that is waiting at the benchmark fill gate (`TLLM_BENCHMARK_REQ_QUEUES_SIZE`) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is `0`.
+
+* `TRTLLM_SHM_POSTPROC_RELAY`: Opt-in Rank-0 shared-memory relay subprocess for local postprocess workers in the MPI/IPC `worker_main` path (`1 <= num_postprocess_workers <= 64`, Linux only). Accepts `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no` (raises `ValueError` for unrecognized values on the MPI/IPC `worker_main` path); defaults to `0` (off), keeping `FusedIpcQueue` unchanged with no extra subprocess or `/dev/shm` usage. Ignored with a warning (including unrecognized values) on RPC/Ray workers, and inactive with a warning when `TLLM_ENGINE_PROTO_MODE` is not `off` (frontend postprocessing).
+  * **Container `/dev/shm` sizing**: The ring plus a 4 KiB header is preallocated in `/dev/shm` via `posix_fallocate`. The relay child unlinks the name immediately after attaching (with Rank 0 also unlinking after the startup handshake as a fallback), leaving only a brief startup window before child attach where killing the entire job can leave a named segment behind on persistent `/dev/shm`. Because the default 64 MiB ring plus header exceeds Docker's and Kubernetes' default 64 MiB `/dev/shm`, run with `--ipc=host` or `--shm-size` with headroom (for example `--shm-size=128m`); otherwise initialization logs a warning and falls back to `FusedIpcQueue`.
+  * **Frame size and timeout limits**: Only with the relay enabled, a single serialized response larger than `capacity - 56` bytes fails that request with an `ErrorResponse` (increase `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB` if large logprobs or payloads hit this limit). Ring pushes use a fixed 5 s timeout (not configurable); a push timeout is fatal, failing all in-flight requests and recording a sticky fatal error on the executor (the worker exits when the next request arrives, and health remains green until then).
+  * **Fault isolation scope**: Each postprocess worker runs in its own single-worker pool so a crashed or exited worker, or a transport-level send stall/disconnect after the worker's first accepted delivery, isolates only that lane and routes new requests to the remaining healthy lanes (if all lanes fault, the executor stops). A `PostprocWorker` that remains alive with a blocked Python loop is not detected because its receive socket uses an unbounded libzmq receive queue (`HWM=0`, matching `FusedIpcQueue`), and final responses already handed to a worker beyond the 256-entry per-lane recovery window before a crash may receive no `ErrorResponse` (also matching `FusedIpcQueue`).
+
+* `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB`: Size in MiB of the POSIX `/dev/shm` ring when `TRTLLM_SHM_POSTPROC_RELAY=1` is enabled. Defaults to `64` (valid integer range `1`–`2048`).
 
 There are some other useful environment variables that may help when encountering failures or performance issues.
 
@@ -758,7 +796,7 @@ measured zero overhead. Diagnostics do not change admission or timeout policy.
 
 *Q. What are the limitations of disaggregated serving in TRT-LLM?*
 
-A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ, and TRT-LLM will handle the heterogeneity of KV cache.
+A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ. TensorRT LLM handles the heterogeneity of the KV cache. Both phases of a request must use the same `schedule_style`. The Python transceiver refuses either mismatched pairing. An unset `schedule_style` counts as `context_first`. On a refusal it writes no KV and fails the transfer and the generation request.
 
 *Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?*
 

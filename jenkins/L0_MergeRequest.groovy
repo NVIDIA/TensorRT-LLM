@@ -115,7 +115,8 @@ def getContainerURIs()
         "LLM_SBSA_DOCKER_IMAGE",
         "LLM_SBSA_WHEEL_DOCKER_IMAGE",
         "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE"
+        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE",
+        "LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE"
     ]
     for (key in keys) {
         uris[key] = tagProps[key]
@@ -2001,9 +2002,12 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/halo_r_reference.py",
         "tests/unittest/_torch/moe/features/test_halo_r_breakable_graph.py",
         "tests/unittest/_torch/moe/features/test_halo_r_relay.py",
-        "tests/unittest/_torch/moe/multi_gpu/",
-        "tests/unittest/_torch/moe/test_megamoe_before_launch.py",
-        "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
+        "tests/unittest/_torch/moe/communication/test_moe_a2a_workspace.py",
+        "tests/unittest/_torch/moe/communication/test_nvlink_one_sided.py",
+        "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
+        "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
+        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",

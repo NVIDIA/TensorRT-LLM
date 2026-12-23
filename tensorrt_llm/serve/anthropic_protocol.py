@@ -512,7 +512,16 @@ class AnthropicErrorEvent(AnthropicBaseModel):
     error: AnthropicError
 
 
-def anthropic_sse(event: AnthropicBaseModel) -> str:
+def anthropic_sse(
+    event: AnthropicMessageStartEvent
+    | AnthropicContentBlockStartEvent
+    | AnthropicContentBlockDeltaEvent
+    | AnthropicContentBlockStopEvent
+    | AnthropicMessageDeltaEvent
+    | AnthropicMessageStopEvent
+    | AnthropicPingEvent
+    | AnthropicErrorEvent,
+) -> str:
     """Serialize an event model into one Anthropic SSE frame."""
     return f"event: {event.type}\ndata: {event.model_dump_json(exclude_none=True)}\n\n"
 

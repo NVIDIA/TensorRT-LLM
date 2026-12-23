@@ -29,6 +29,7 @@ row ``t``.
 """
 
 from dataclasses import dataclass, field
+from typing import cast
 
 import cutlass
 import cutlass.cute as cute
@@ -609,7 +610,7 @@ class GmemScoreResource(MemoryResource):
         self.smem_visible[(tx // 32) * 32 + lane] = visible
         cute.arch.sync_warp()
         num_cols = cutlass.Int64(self.scores.shape[1])
-        self.row_ptr = self.scores.iterator.toint() + (
+        self.row_ptr = cast(cute.Pointer, self.scores.iterator).toint() + (
             cutlass.Int64(self.first_row) * num_cols * (acc_dtype.width // 8)
         )
 

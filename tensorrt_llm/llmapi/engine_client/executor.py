@@ -26,7 +26,7 @@ from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.logger import logger, set_level
 
 from ..._errors import ConfigInputError
-from ..._utils import mpi_world_size
+from ..._utils import mpi_world_size, normalize_disagg_role
 from ...conversation_params import ConversationParams
 from ...disaggregated_params import DisaggregatedParams
 from ...executor.mpi_session import (MpiSession, external_mpi_comm_available,
@@ -104,6 +104,8 @@ class GenerationExecutor(ABC):
         self._fatal_error: Optional[BaseException] = None
 
         self._last_client_id: int = 1
+        # Workers store None when the proxy owns the result.
+        self._results: dict[int, GenerationResult | None] = {}
 
         # whether it's the executor instance of LLM API
         self._is_llm_executor = is_llm_executor
@@ -139,9 +141,16 @@ class GenerationExecutor(ABC):
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        keep_prompt_int32: bool = False,
     ) -> GenerationResult:
         """Generate output for the given prompt token ids in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
+
+        ``keep_prompt_int32`` is internal. trtllm-serve sets it for a
+        context-only base64 relay. The request then holds its prompt as int32
+        bytes, 4 bytes per token, from submission until it is freed. Like any
+        request, it keeps the caller's list too, which must not be edited in
+        place once submitted.
 
         ``prompt_adapter_request`` is deprecated. Prompt adapters are unsupported;
         omit this argument or pass None.
@@ -176,7 +185,8 @@ class GenerationExecutor(ABC):
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
             kv_hints=kv_hints,
-            prompt_embeds=prompt_embeds)
+            prompt_embeds=prompt_embeds,
+            keep_prompt_int32=keep_prompt_int32)
         result = self.submit(request)
         # release memory in time
         if hasattr(request, "multimodal_params"):
@@ -352,6 +362,16 @@ class GenerationExecutor(ABC):
         """Return True if the executor is shutting down or fatally errored."""
         return self.doing_shutdown or self._fatal_error is not None
 
+    @property
+    def fatal_error(self) -> Optional[BaseException]:
+        """The unrecoverable engine error recorded by ``_set_fatal_error``, or None."""
+        return self._fatal_error
+
+    @property
+    def engine_dead(self) -> bool:
+        """Whether the engine is known dead (an unrecoverable error was recorded)."""
+        return self._fatal_error is not None
+
     def check_health(self) -> bool:
         """Check whether the executor is healthy and able to process requests.
 
@@ -503,6 +523,11 @@ class GenerationExecutor(ABC):
         self._iter_kv_events_result.set_timeout(timeout)
         return self._iter_kv_events_result
 
+    @property
+    def disagg_transfer_backend(self) -> str:
+        """Return the remote KV transfer backend name, or ``""`` when unavailable."""
+        return ""
+
     def get_disaggregated_params(self) -> dict:
         return {}
 
@@ -612,6 +637,18 @@ class GenerationExecutor(ABC):
         # world_size against model_world_size.
         attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
         engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
+        supervised = args.pop("_supervised_attach_info", None)
+        if supervised is not None:
+            if attach_env or engine_endpoint is not None or supervised.get(
+                    "mode") != "supervised":
+                raise ValueError(
+                    "Invalid or conflicting supervised attach settings")
+            from .proxy import GenerationExecutorFrontendProxy
+            return GenerationExecutorFrontendProxy(
+                supervised,
+                frontend_id=supervised["lane_id"],
+                postproc_worker_config=postproc_worker_config,
+                is_llm_executor=is_llm_executor)
         if attach_env and engine_endpoint is not None:
             raise ValueError(
                 "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot be "
@@ -642,10 +679,6 @@ class GenerationExecutor(ABC):
                 is_llm_executor=is_llm_executor)
 
         if engine_endpoint is not None:
-            if postproc_worker_config.enabled:
-                raise ValueError(
-                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does "
-                    "not support num_postprocess_workers > 0")
             from .grpc_proxy import (GenerationExecutorGrpcProxy,
                                      validate_engine_endpoint)
 
@@ -690,6 +723,30 @@ class GenerationExecutor(ABC):
                         f"Tokenizer source {source!r} could not be resolved to local files. "
                         "The fingerprint check compares vocab size and special token ids only."
                     )
+            raw_role = os.getenv("TRTLLM_DISAGG_ROLE")
+            resolved_role = normalize_disagg_role(None if raw_role is
+                                                  None else raw_role.strip())
+
+            raw_fe_id = os.getenv("TLLM_EXECUTOR_FRONTEND_ID", "0")
+            try:
+                frontend_id = int(raw_fe_id)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TLLM_EXECUTOR_FRONTEND_ID must be an integer, got {raw_fe_id!r}"
+                ) from exc
+
+            effective_postproc_config = postproc_worker_config
+            if (postproc_worker_config.enabled
+                    and postproc_worker_config.postprocess_tokenizer_dir is None
+                    and resolved_tok_dir is not None):
+                effective_postproc_config = PostprocWorkerConfig(
+                    num_postprocess_workers=postproc_worker_config.
+                    num_postprocess_workers,
+                    postprocess_tokenizer_dir=str(resolved_tok_dir),
+                    post_processor_hook=postproc_worker_config.
+                    post_processor_hook,
+                )
+
             logger.info(
                 f"Connecting to external trtllm.engine.v1 server at {engine_endpoint!r}"
             )
@@ -704,8 +761,10 @@ class GenerationExecutor(ABC):
                                                   ()),
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
-                postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor)
+                postproc_worker_config=effective_postproc_config,
+                is_llm_executor=is_llm_executor,
+                server_role=resolved_role,
+                frontend_id=frontend_id)
 
         if world_size == 0:
             world_size = mpi_world_size()
@@ -842,7 +901,9 @@ class GenerationExecutor(ABC):
         # wait remaining active requests
         while len(wait_set) > 0:
             fut = wait_set.pop()
-            if fut.request_id not in self._results:
+            published = getattr(fut, "_postproc_terminal_published", None)
+            if fut.request_id not in self._results and (published is None
+                                                        or published.is_set()):
                 yield fut
             else:
                 wait_set.add(fut)

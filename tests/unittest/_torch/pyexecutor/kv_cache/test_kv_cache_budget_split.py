@@ -16,6 +16,7 @@
 
 import math
 from collections.abc import Callable
+from functools import partialmethod
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
@@ -28,6 +29,7 @@ from test_common.interface_checks import mock_target
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor import numa_pinned
 from tensorrt_llm._torch.pyexecutor._util import (
     _STANDALONE_DRAFT_TOKENS_PER_BLOCK,
     CacheCost,
@@ -151,7 +153,9 @@ def _make_creator(
         max_seq_len=1024,
         manager_cls=KVCacheManager,
     )
-    c._model_engine = Mock(cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False)
+    c._model_engine = Mock(
+        model=Mock(runtime_hooks=None), cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False
+    )
 
     c._kv_cache_manager_cls = Mock()
     c._is_kv_cache_manager_v2 = False
@@ -1591,6 +1595,56 @@ class TestBuildManagersBudgetGates:
         target_config, _ = self._configs_passed_to_managers(c)
         assert target_config.max_gpu_total_bytes == 10 * GB
         c._needs_gpu_kv_cache_budget_split.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled, pin_memory", [(False, False), (True, False), (True, True)])
+def test_v2_host_page_table_numa_allocation(enabled: bool, pin_memory: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
+
+    init = partialmethod(
+        KVCacheManagerV2.__init__, numa_local_pinned_buffers=enabled, max_beam_width=2
+    )
+    with patch.object(KVCacheManagerV2, "__init__", init):
+        manager = make_host_cache_manager()
+    manager.num_pools = 1
+    manager._pool_layer_ids_by_role = {(0, kv_cache_manager_v2.Role.KEY): 0}
+    shape = (1, 6, 2, manager.max_blocks_per_seq)
+    placed = torch.ones(shape, dtype=torch.int32)
+    empty = torch.empty
+
+    with (
+        patch.object(kv_cache_manager_v2, "prefer_pinned", return_value=pin_memory),
+        # Keep the auxiliary scale and offset tensors pageable on a CPU-only host.
+        patch.object(
+            torch,
+            "empty",
+            side_effect=lambda *args, **kw: empty(*args, **kw | {"pin_memory": False}),
+        ),
+        patch.object(numa_pinned, "_local_tensor", return_value=placed) as allocate,
+        patch.object(manager.impl, "get_page_index_scale", return_value=1),
+        patch.object(manager, "_build_pool_mapping_tensors", return_value=(None, None)),
+        patch.object(manager, "_prepare_page_table_materializer"),
+        patch.object(
+            numa_pinned, "numa_pinned_zeros", wraps=numa_pinned.numa_pinned_zeros
+        ) as zeros,
+    ):
+        manager._prepare_page_table_tensor(index_mapper_capacity=3)
+
+    table = manager.host_kv_cache_block_offsets
+    if enabled:
+        zeros.assert_called_once_with(
+            *shape, dtype=torch.int32, pin_memory=pin_memory, enabled=True
+        )
+    else:
+        zeros.assert_not_called()
+    if enabled and pin_memory:
+        allocate.assert_called_once_with(shape, torch.int32, None)
+        assert table is placed
+    else:
+        allocate.assert_not_called()
+    assert table.shape == shape
+    assert table.device.type == "cpu" and table.dtype == torch.int32
+    assert not table.count_nonzero()
 
 
 class TestRemoteLevelOwnership:

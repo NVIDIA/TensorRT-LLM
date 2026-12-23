@@ -158,6 +158,32 @@ def test_checkpoint_io_policy_rejects_unknown_value() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("kwargs", [
+    {
+        "load_format": "DUMMY"
+    },
+    {
+        "checkpoint_format": "MX"
+    },
+    {
+        "checkpoint_loader": object()
+    },
+    {
+        "model_kwargs": {
+            "num_hidden_layers": 1
+        }
+    },
+])
+def test_model_streamer_policy_rejects_incompatible_config(
+        kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValidationError,
+                       match="checkpoint_io_policy='model_streamer'"):
+        TorchLlmArgs(model=llama_model_path,
+                     checkpoint_io_policy="model_streamer",
+                     **kwargs)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("model_kwargs", "expected"),
     [
@@ -2075,7 +2101,7 @@ class TestModelDefaults:
             ("gemma4", 100, "trtllm", False, "trtllm", True),
             ("gemma4", 100, None, True, "FLASHINFER", False),
             ("gemma4", 100, "TRTLLM", True, "TRTLLM", False),
-            ("gemma3_vlm", 100, None, False, "TRTLLM", False),
+            ("gemma3_vlm", 100, None, False, "FLASHINFER", False),
             ("gemma4_vlm", 100, None, False, "TRTLLM", False),
             ("gemma4_unified", 100, None, False, "TRTLLM", False),
         ],
@@ -2132,6 +2158,8 @@ class TestModelDefaults:
             and not args.kv_cache_config.enable_block_reuse)
         if kv_setting != "omitted":
             assert args.kv_cache_config.enable_block_reuse is enable_block_reuse
+        elif model == "gemma3_vlm":
+            assert args.kv_cache_config.enable_block_reuse is False
 
     @pytest.mark.parametrize("model", ["gemma3", "gemma4"])
     @pytest.mark.parametrize("kv_setting", ["dict", "object"])
@@ -2183,11 +2211,17 @@ class TestModelDefaults:
         assert llm_args.model_fields_set == before | {"enable_chunked_prefill"}
         assert "modeling_v2" not in llm_args.model_fields_set
 
-    def test_applied_defaults_leave_nested_fields_unset(self):
+    @pytest.mark.parametrize("as_object", [False, True], ids=["dict", "object"])
+    def test_applied_defaults_leave_nested_fields_unset(
+            self, as_object: bool) -> None:
         """Nested configs keep only the fields the user set or a default applied."""
+        kv_cache_config = (KvCacheConfig(
+            free_gpu_memory_fraction=0.5) if as_object else {
+                "free_gpu_memory_fraction": 0.5
+            })
         llm_args = TorchLlmArgs(
             model="/tmp/dummy_model",
-            kv_cache_config={"free_gpu_memory_fraction": 0.5},
+            kv_cache_config=kv_cache_config,
             sparse_attention_config={
                 "algorithm": "deepseek_v4",
                 "index_n_heads": 64,
@@ -2519,6 +2553,27 @@ class TestKvCacheManagerV2AutoResolution:
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is False
 
+        v1_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                use_kv_cache_manager_v2="auto",
+                disagg_gen_prealloc_tokens=96,
+            ),
+        )
+        with pytest.raises(ValueError,
+                           match="disagg_gen_prealloc_tokens requires"):
+            _resolve_kv_cache_manager_v2_auto(v1_args)
+
+        v2_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                use_kv_cache_manager_v2="auto",
+                disagg_gen_prealloc_tokens=96,
+            ),
+        )
+        _resolve_kv_cache_manager_v2_auto(v2_args, self._PreferV2)
+        assert v2_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
     @pytest.mark.parametrize(
         ("backend", "runtime"),
         [
@@ -2538,6 +2593,20 @@ class TestKvCacheManagerV2AutoResolution:
         _resolve_kv_cache_manager_v2_auto(llm_args, self._PreferV2)
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is False
+
+        if (backend, runtime) == ("NIXL", "CPP"):
+            demoted = TorchLlmArgs(
+                model="/tmp/dummy_model",
+                kv_cache_config=KvCacheConfig(
+                    use_kv_cache_manager_v2="auto",
+                    disagg_gen_prealloc_tokens=96,
+                ),
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend=backend, transceiver_runtime=runtime),
+            )
+            with pytest.raises(ValueError,
+                               match="disagg_gen_prealloc_tokens requires"):
+                _resolve_kv_cache_manager_v2_auto(demoted, self._PreferV2)
 
     def test_auto_v2_keeps_python_nixl_preference(self):
         llm_args = TorchLlmArgs(
@@ -2602,6 +2671,46 @@ class TestKvCacheManagerV2AutoResolution:
 
         with pytest.raises(ValueError, match="use_kv_cache_manager_v2=False"):
             _resolve_kv_cache_manager_v2_auto(llm_args, self._RequireV2)
+
+    def test_routing_only_recurrent_manager_requires_v2(
+            self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Routing-only recurrent families resolve 'auto' to V2 and reject V1."""
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.modeling_v2 import _router_index
+
+        class _RoutingOnlyManager:
+            pass
+
+        arch = "RoutingOnlyRecurrentForCausalLM"
+        _router_index.registered_routes()
+        monkeypatch.setattr(_router_index, "_RECURRENT_KV_CACHE_MANAGERS",
+                            dict(_router_index._RECURRENT_KV_CACHE_MANAGERS))
+
+        @_router_index.recurrent_kv_cache_managers(arch)
+        def _declare_manager(_config: object) -> type:
+            return _RoutingOnlyManager
+
+        pretrained_config = SimpleNamespace(architectures=[arch])
+
+        auto_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto"),
+        )
+        assert _resolve_kv_cache_manager_v2_auto(
+            auto_args, model_cls=None,
+            pretrained_config=pretrained_config) is True
+        assert auto_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
+        explicit_v1_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False),
+        )
+        with pytest.raises(ValueError, match="requires KV cache manager v2"):
+            _resolve_kv_cache_manager_v2_auto(
+                explicit_v1_args,
+                model_cls=None,
+                pretrained_config=pretrained_config)
 
     @pytest.mark.parametrize(("user_setting", "model_cls"), [
         pytest.param(False, _PreferV2, id="explicit-v1"),
@@ -3172,6 +3281,33 @@ def test_KvCacheConfig_rejects_conflicting_branch_snapshot_flags() -> None:
             mamba_state_config=MambaStateConfig(enable_branch_snapshot=True))
 
 
+def _make_fake_snapshot_model_config(architecture: str) -> SimpleNamespace:
+    if architecture == "Qwen3NextForCausalLM":
+        pretrained_config = SimpleNamespace(
+            architectures=[architecture],
+            model_type="qwen3_next",
+            hybrid_override_pattern=None,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            linear_key_head_dim=8,
+            linear_conv_kernel_dim=4,
+            linear_num_value_heads=4,
+            linear_num_key_heads=1,
+            linear_value_head_dim=8,
+            torch_dtype=torch.bfloat16,
+        )
+    else:
+        pretrained_config = SimpleNamespace(
+            architectures=[architecture],
+            hybrid_override_pattern=None,
+        )
+    return SimpleNamespace(
+        pretrained_config=pretrained_config,
+        quant_config=QuantConfig(),
+        modeling_v2_target=None,
+    )
+
+
 @pytest.mark.cpu_only
 def test_KvCacheConfig_warns_when_disabling_periodic_conversation_snapshots(
         monkeypatch):
@@ -3193,10 +3329,7 @@ def test_KvCacheConfig_warns_when_disabling_periodic_conversation_snapshots(
             ),
         ),
     )
-    fake_cfg = MagicMock()
-    fake_cfg.pretrained_config = MagicMock(
-        architectures=["Qwen3NextForCausalLM"])
-    fake_cfg.modeling_v2_target = None
+    fake_cfg = _make_fake_snapshot_model_config("Qwen3NextForCausalLM")
 
     warnings_seen.clear()
     model_loader_mod._validate_and_adjust_mamba_snapshot_config(fake_cfg, args)
@@ -3220,10 +3353,7 @@ def test_KvCacheConfig_warns_when_disabling_periodic_conversation_snapshots(
             ),
         ),
     )
-    fake_cfg_mc = MagicMock()
-    fake_cfg_mc.pretrained_config = MagicMock(
-        architectures=["Qwen3NextForCausalLM"])
-    fake_cfg_mc.modeling_v2_target = None
+    fake_cfg_mc = _make_fake_snapshot_model_config("Qwen3NextForCausalLM")
     fake_cls_mc = MagicMock(supports_periodic_conversation_snapshots=True)
     warnings_seen.clear()
     model_loader_mod._validate_and_adjust_mamba_snapshot_config(
@@ -3336,8 +3466,38 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
     # The default transport is NIXL with its defaults.
     nixl = remote(directory=str(tmp_path), donor={"size": 1 << 30}).transport
     assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
-    assert (nixl.kind, nixl.transfer_timeout_s,
-            nixl.ucx_devices) == ("nixl", 30.0, None)
+    assert (nixl.kind, nixl.transfer_timeout_s, nixl.ucx_devices,
+            nixl.num_workers) == ("nixl", 30.0, None, None)
+    assert (level.io_threads, level.keep_copy_after_restore,
+            level.write_through, level.protected_copy_fraction,
+            level.staging_buffer_size) == (0, False, False, 1.0, 0)
+    # Valid NIXL async remote I/O + write-through configuration.
+    async_cfg = KvCacheConfig(
+        remote_cache_config={
+            "directory": str(tmp_path),
+            "transport": {
+                "kind": "nixl",
+                "num_workers": 4,
+            },
+            "level": {
+                "size": 64 << 30,
+                "io_threads": 2,
+                "keep_copy_after_restore": True,
+                "write_through": True,
+                "protected_copy_fraction": 0.5,
+                "staging_buffer_size": 256 << 20,
+            },
+        })
+    assert async_cfg.remote_cache_config is not None
+    assert isinstance(async_cfg.remote_cache_config.transport,
+                      llm_args_mod.RemoteNixlTransportConfig)
+    assert async_cfg.remote_cache_config.level is not None
+    assert async_cfg.remote_cache_config.transport.num_workers == 4
+    assert async_cfg.remote_cache_config.level.io_threads == 2
+    assert async_cfg.remote_cache_config.level.keep_copy_after_restore is True
+    assert async_cfg.remote_cache_config.level.write_through is True
+    assert async_cfg.remote_cache_config.level.protected_copy_fraction == 0.5
+    assert async_cfg.remote_cache_config.level.staging_buffer_size == 256 << 20
     assert KvCacheConfig().remote_cache_config is None
 
     for bad in (
@@ -3433,6 +3593,61 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
             "transport": {
                 "kind": "nixl",
                 "transfer_timeout_s": float("inf")
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "io_threads": 2
+            },
+            "transport": {
+                "kind": "fabric"
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "write_through": True
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "io_threads": 2,
+                "write_through": True
+            },
+            "transport": {
+                "kind": "fabric"
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "io_threads": 257
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "protected_copy_fraction": 1.5
+            }
+        },
+        {
+            "donor": {
+                "size": 1 << 30
+            },
+            "transport": {
+                "kind": "nixl",
+                "num_workers": 0
+            }
+        },
+        {
+            "donor": {
+                "size": 1 << 30
+            },
+            "transport": {
+                "kind": "fabric",
+                "num_workers": 2
             }
         },
             # The old flat fields are gone.
@@ -3801,21 +4016,26 @@ class TestMultimodalConfig:
         with pytest.raises(ValidationError):
             MultimodalConfig(vision_gpu_normalize=value)
 
-    @pytest.mark.parametrize("enabled", [False, True])
-    @pytest.mark.parametrize("encoder_only", [False, True])
-    def test_vision_gpu_normalize_reaches_input_processor(
-            self, enabled: bool, encoder_only: bool):
+    @staticmethod
+    def _input_processor_kwargs_from_build(*,
+                                           encoder_only: bool = False,
+                                           vision_gpu_normalize: bool = False,
+                                           mm_encoder_only: bool | None = None):
         from tensorrt_llm.llmapi.llm import BaseLLM
 
         cls = public_llmapi.MultimodalEncoder if encoder_only else TorchLLM
         llm = cls.__new__(cls)
         llm.shutdown = lambda: None
-        llm.args = SimpleNamespace(
-            multimodal_config=MultimodalConfig(vision_gpu_normalize=enabled),
+        args_kwargs = dict(
+            multimodal_config=MultimodalConfig(
+                vision_gpu_normalize=vision_gpu_normalize),
             trust_remote_code=True,
             enable_tokenization_cache=False,
             prompt_token_cache_config=None,
         )
+        if mm_encoder_only is not None:
+            args_kwargs["mm_encoder_only"] = mm_encoder_only
+        llm.args = SimpleNamespace(**args_kwargs)
         llm._hf_model_dir = "unused"
         for method in ("_try_load_tokenizer", "_try_load_hf_model_config",
                        "_capture_usage_startup",
@@ -3832,9 +4052,31 @@ class TestMultimodalConfig:
                  side_effect=ValueError("input processor boundary")) as factory:
             with pytest.raises(ValueError, match="input processor boundary"):
                 llm._build_model()
-        kwargs = factory.call_args.kwargs
+        return factory.call_args.kwargs
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    @pytest.mark.parametrize("encoder_only", [False, True])
+    def test_vision_gpu_normalize_reaches_input_processor(
+            self, enabled: bool, encoder_only: bool):
+        kwargs = self._input_processor_kwargs_from_build(
+            encoder_only=encoder_only,
+            vision_gpu_normalize=enabled,
+        )
         assert kwargs.get("vision_gpu_normalize", False) is enabled
         assert ("vision_gpu_normalize" in kwargs) is enabled
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        "mm_encoder_only",
+        [True, False],
+        ids=["torch_llm_mm_encoder_only", "torch_llm_full"],
+    )
+    def test_mm_encoder_only_reaches_input_processor(self,
+                                                     mm_encoder_only: bool):
+        kwargs = self._input_processor_kwargs_from_build(
+            mm_encoder_only=mm_encoder_only, )
+        assert kwargs.get("mm_encoder_only", False) is mm_encoder_only
+        assert ("mm_encoder_only" in kwargs) is mm_encoder_only
 
     @pytest.mark.parametrize(
         "parallel_args,error_match",
@@ -6776,9 +7018,10 @@ class TestSkipSoftmaxAttentionConfig:
         return copy.deepcopy(cls.CHECKPOINT_CONFIG)
 
     @staticmethod
-    def _kernel_params(config: SkipSoftmaxAttentionConfig, **kwargs):
+    def _thresholds(config: SkipSoftmaxAttentionConfig,
+                    **kwargs) -> tuple[float, float]:
         sparse_params = config.to_sparse_params(**kwargs)
-        return sparse_params.scheduler.get_runtime_params()
+        return sparse_params.scheduler.resolve_thresholds()
 
     def test_python_api_parses_skip_softmax_config(self):
         args = TorchLlmArgs(
@@ -6856,10 +7099,10 @@ sparse_attention_config:
             self):
         config = SkipSoftmaxAttentionConfig(threshold_scale_factor=1000.0)
 
-        params = self._kernel_params(config)
+        prefill, decode = self._thresholds(config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(1000.0)
+        assert prefill == pytest.approx(1000.0)
+        assert decode == pytest.approx(1000.0)
 
     def test_direct_threshold_scale_factor_can_be_configured_per_phase(self):
         config = SkipSoftmaxAttentionConfig(threshold_scale_factor={
@@ -6867,24 +7110,22 @@ sparse_attention_config:
             "decode": 500.0,
         })
 
-        params = self._kernel_params(config)
+        prefill, decode = self._thresholds(config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(500.0)
+        assert prefill == pytest.approx(1000.0)
+        assert decode == pytest.approx(500.0)
 
     def test_target_sparsity_scalar_uses_checkpoint_formula_for_each_phase(
             self):
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.3)
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.3))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.3))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.3))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.3))
 
     def test_target_sparsity_can_be_configured_per_phase(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity={
@@ -6892,29 +7133,25 @@ sparse_attention_config:
             "decode": 0.3,
         })
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.3))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.3))
 
     def test_checkpoint_target_sparsity_default_is_used_when_user_omits_it(
             self):
         config = SkipSoftmaxAttentionConfig()
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.3))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.3))
 
     def test_checkpoint_formula_can_be_shared_by_prefill_and_decode(self):
         checkpoint_config = {
@@ -6933,11 +7170,11 @@ sparse_attention_config:
         }
         config = SkipSoftmaxAttentionConfig()
 
-        params = self._kernel_params(config,
-                                     checkpoint_config=checkpoint_config)
+        prefill, decode = self._thresholds(config,
+                                           checkpoint_config=checkpoint_config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(1.0)
+        assert prefill == pytest.approx(1.0)
+        assert decode == pytest.approx(1.0)
 
     def test_user_target_sparsity_overrides_checkpoint_default(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity={
@@ -6945,15 +7182,13 @@ sparse_attention_config:
             "decode": 0.4,
         })
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.2))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.4))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.2))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.4))
 
     def test_threshold_scale_factor_wins_over_target_sparsity_without_checkpoint(
             self):
@@ -6965,10 +7200,10 @@ sparse_attention_config:
             target_sparsity=0.9,
         )
 
-        params = self._kernel_params(config)
+        prefill, decode = self._thresholds(config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(500.0)
+        assert prefill == pytest.approx(1000.0)
+        assert decode == pytest.approx(500.0)
 
     def test_target_sparsity_requires_checkpoint_formula(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.5)
@@ -6996,11 +7231,10 @@ sparse_attention_config:
             }
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.5)
 
-        params = self._kernel_params(config,
-                                     checkpoint_config=checkpoint_config)
+        prefill, _ = self._thresholds(config,
+                                      checkpoint_config=checkpoint_config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
 
     def test_checkpoint_ignore_patterns_disable_matching_module_name(self):
         checkpoint_config = self._checkpoint_config()
@@ -7020,12 +7254,12 @@ sparse_attention_config:
             module_name="model.layers.1.self_attn",
             checkpoint_config=checkpoint_config,
         ) is None)
-        params = self._kernel_params(
+        prefill, _ = self._thresholds(
             config,
             module_name="model.layers.2.self_attn",
             checkpoint_config=checkpoint_config,
         )
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
+        assert prefill == pytest.approx(1000.0)
 
     def test_checkpoint_ignore_patterns_match_layer_idx_aliases(self):
         checkpoint_config = self._checkpoint_config()
@@ -7038,12 +7272,12 @@ sparse_attention_config:
             layer_idx=0,
             checkpoint_config=checkpoint_config,
         ) is None)
-        params = self._kernel_params(
+        prefill, _ = self._thresholds(
             config,
             layer_idx=1,
             checkpoint_config=checkpoint_config,
         )
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
+        assert prefill == pytest.approx(1000.0)
 
     def test_multiple_skip_softmax_checkpoint_groups_are_invalid(self):
         checkpoint_config = self._checkpoint_config()
@@ -7061,14 +7295,13 @@ sparse_attention_config:
     def test_ckpt_sparse_attention_config_can_be_passed_directly(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.5)
 
-        params = self._kernel_params(
+        prefill, _ = self._thresholds(
             config,
             ckpt_sparse_attention_config=self.
             CHECKPOINT_SPARSE_ATTENTION_CONFIG,
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
 
 
 @pytest.mark.cpu_only
@@ -7297,10 +7530,8 @@ class TestMambaSnapshotConfigResolution:
             (staticmethod(lambda config: _NoModelDefaults)),
         )
         fake_loader = MagicMock()
-        fake_config = MagicMock()
-        fake_config.pretrained_config.architectures = [architecture]
-        fake_config.pretrained_config.hybrid_override_pattern = None
-        fake_loader.load_config.return_value = fake_config
+        fake_loader.load_config.return_value = _make_fake_snapshot_model_config(
+            architecture)
         return model_loader_mod.ModelLoader.load_config_and_apply_defaults(
             "/tmp/dummy_model", args, (fake_loader))
 
@@ -7319,7 +7550,8 @@ class TestMambaSnapshotConfigResolution:
     @pytest.mark.parametrize(
         ("kv_cache_config", "expected_reuse", "expected_warning"),
         [
-            (KvCacheConfig(), False, True),
+            (KvCacheConfig(), False, False),
+            (KvCacheConfig(enable_block_reuse=True), False, True),
             (
                 KvCacheConfig(
                     mamba_state_config=MambaStateConfig(
@@ -7341,6 +7573,15 @@ class TestMambaSnapshotConfigResolution:
             (
                 KvCacheConfig(
                     block_reuse_config=BlockReuseConfig(
+                        enable_branch_snapshot=True),
+                    use_kv_cache_manager_v2=True,
+                ),
+                True,
+                False,
+            ),
+            (
+                KvCacheConfig(
+                    block_reuse_config=BlockReuseConfig(
                         policy="per_conversation"),
                     mamba_state_config=MambaStateConfig(
                         periodic_snapshot_interval=64),
@@ -7350,7 +7591,14 @@ class TestMambaSnapshotConfigResolution:
                 True,
             ),
         ],
-        ids=["none", "periodic", "fixed", "per-conversation-no-fixed"],
+        ids=[
+            "none",
+            "explicit-reuse",
+            "periodic",
+            "fixed",
+            "branch-snapshot",
+            "per-conversation-no-fixed",
+        ],
     )
     def test_hybrid_snapshot_policy_controls_block_reuse(
         self,
@@ -7371,11 +7619,17 @@ class TestMambaSnapshotConfigResolution:
             assert any("no Mamba state snapshot policy" in w for w in warnings)
 
     def test_hybrid_fixed_snapshot_rejects_auto_resolved_v1(self, monkeypatch):
+        from tensorrt_llm._torch.models.modeling_qwen3_next import \
+            Qwen3NextForCausalLM
         from tensorrt_llm._torch.models.modeling_utils import \
             MODEL_CLASS_MAPPING
 
+        class _RecurrentNoV2Preference(_NoModelDefaults):
+            get_recurrent_state_spec = staticmethod(
+                Qwen3NextForCausalLM.get_recurrent_state_spec)
+
         monkeypatch.setitem(MODEL_CLASS_MAPPING, "Qwen3NextForCausalLM",
-                            _NoModelDefaults)
+                            _RecurrentNoV2Preference)
         args = TorchLlmArgs(
             model="/tmp/dummy_model",
             kv_cache_config=KvCacheConfig(
@@ -7390,13 +7644,37 @@ class TestMambaSnapshotConfigResolution:
                 match="use_kv_cache_manager_v2=True after resolving"):
             self._load_config(monkeypatch, args, "Qwen3NextForCausalLM")
 
+    @pytest.mark.parametrize(
+        ("kv_cache_config", "override_to_v1", "expected_v2"),
+        [
+            (KvCacheConfig(), False, True),
+            (
+                KvCacheConfig(
+                    mamba_state_config=MambaStateConfig(
+                        additional_snapshot_offsets_from_end=[0]),
+                    use_kv_cache_manager_v2="auto",
+                ),
+                True,
+                False,
+            ),
+        ],
+        ids=["default", "v1-auto-with-mamba-offsets"],
+    )
     def test_non_hybrid_without_snapshot_policy_preserves_block_reuse(
-            self, monkeypatch):
-        args = TorchLlmArgs(model="/tmp/dummy_model")
+            self, monkeypatch, kv_cache_config, override_to_v1, expected_v2):
+        if override_to_v1:
+            from tensorrt_llm._torch.models.modeling_utils import \
+                MODEL_CLASS_MAPPING
+
+            monkeypatch.setitem(MODEL_CLASS_MAPPING, "LlamaForCausalLM",
+                                _NoModelDefaults)
+        args = TorchLlmArgs(model="/tmp/dummy_model",
+                            kv_cache_config=kv_cache_config)
         self._capture_warnings(monkeypatch)
 
         self._load_config(monkeypatch, args, "LlamaForCausalLM")
 
+        assert args.kv_cache_config.use_kv_cache_manager_v2 is expected_v2
         assert args.kv_cache_config.enable_block_reuse is True
 
     def test_load_config_preserves_periodic_conversation_snapshots_for_opt_in_target(
@@ -7429,11 +7707,8 @@ class TestMambaSnapshotConfigResolution:
             lambda config, llm_args: _OptInTarget,
         )
         fake_loader = MagicMock()
-        fake_config = MagicMock()
-        fake_config.modeling_v2_target = None
-        fake_config.pretrained_config.architectures = ["Qwen3NextForCausalLM"]
-        fake_config.pretrained_config.hybrid_override_pattern = None
-        fake_loader.load_config.return_value = fake_config
+        fake_loader.load_config.return_value = _make_fake_snapshot_model_config(
+            "Qwen3NextForCausalLM")
 
         args = TorchLlmArgs(
             model="/tmp/dummy_model",
@@ -8238,20 +8513,31 @@ class TestDwdpLaunch:
                          skip_tokenizer_init=True,
                          dwdp_config=DwdpConfig(**_DWDP_ATTACHED))
 
-    @pytest.mark.parametrize(("dwdp", "fields"), [
-        (_DWDP_EXPERT, {}),
-        (_DWDP_EXPERT, _ATTENTION_DP),
-        (_DWDP_EXPERT, dict(disable_overlap_scheduler=False)),
-        (_DWDP_ATTACHED, {}),
-        (_DWDP_STANDALONE, _ATTENTION_DP),
-        (_DWDP_STANDALONE, dict(**_ATTENTION_DP,
-                                disable_overlap_scheduler=False)),
-    ],
-                             ids=[
-                                 "expert", "expert-attention_dp",
-                                 "expert-overlap_scheduler", "attached",
-                                 "standalone", "standalone-overlap_scheduler"
-                             ])
+    @pytest.mark.parametrize(
+        ("dwdp", "fields"), [
+            (_DWDP_EXPERT, {}),
+            (_DWDP_EXPERT, _ATTENTION_DP),
+            (_DWDP_EXPERT, dict(disable_overlap_scheduler=False)),
+            (_DWDP_ATTACHED, {}),
+            (_DWDP_STANDALONE, _ATTENTION_DP),
+            (_DWDP_STANDALONE,
+             dict(**_ATTENTION_DP, disable_overlap_scheduler=False)),
+            (_DWDP_STANDALONE,
+             dict(context_parallel_size=8,
+                  cp_config=CpConfig(cp_type=CpType.ULYSSES),
+                  disable_overlap_scheduler=False)),
+            (_DWDP_STANDALONE,
+             dict(context_parallel_size=8,
+                  cp_config=CpConfig(cp_type=CpType.ULYSSES),
+                  disable_overlap_scheduler=False,
+                  speculative_config=DSparkDecodingConfig(
+                      max_draft_len=4, context_kv_only=True))),
+        ],
+        ids=[
+            "expert", "expert-attention_dp", "expert-overlap_scheduler",
+            "attached", "standalone", "standalone-overlap_scheduler",
+            "standalone-ulysses", "standalone-ulysses-dspark-context-kv-only"
+        ])
     def test_accepted_launches(self, dwdp: dict, fields: dict) -> None:
         self._check(dwdp, **fields)
 
@@ -8304,14 +8590,46 @@ class TestDwdpLaunch:
          "requires lora_config=None, but lora_config is set"),
         (_DWDP_ATTACHED,
          dict(speculative_config=MTPDecodingConfig(max_draft_len=1)),
-         "requires speculative_config=None, but speculative_config is set"),
+         "requires speculative_config=None or a DSpark drafter with "
+         "context_kv_only=True, but speculative_config is a MTPDecodingConfig"),
+        (_DWDP_STANDALONE,
+         dict(**_ATTENTION_DP,
+              speculative_config=DSparkDecodingConfig(max_draft_len=4)),
+         "requires speculative_config=None or a DSpark drafter with "
+         "context_kv_only=True, but speculative_config is a "
+         "DSparkDecodingConfig with context_kv_only=False"),
+        (_DWDP_STANDALONE,
+         dict(**_ATTENTION_DP,
+              speculative_config=DFlashDecodingConfig(max_draft_len=4)),
+         "requires speculative_config=None or a DSpark drafter with "
+         "context_kv_only=True, but speculative_config is a "
+         "DFlashDecodingConfig"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, enable_locality_domains=True),
          "requires enable_locality_domains=False, but "
          "enable_locality_domains=True"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, pipeline_parallel_size=2),
          "requires pipeline_parallel_size=1, but pipeline_parallel_size=2"),
-        (_DWDP_STANDALONE, dict(**_ATTENTION_DP, context_parallel_size=2),
-         "requires context_parallel_size=1, but context_parallel_size=2"),
+        (_DWDP_STANDALONE,
+         dict(**_ATTENTION_DP,
+              context_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.ULYSSES)),
+         "requires enable_attention_dp=False with Ulysses context parallelism "
+         "(the dense group is the context-parallel group), but "
+         "enable_attention_dp=True"),
+        (_DWDP_STANDALONE, dict(context_parallel_size=2),
+         "requires cp_config.cp_type=ULYSSES with context_parallel_size > 1, "
+         "but cp_config.cp_type=None"),
+        (_DWDP_STANDALONE,
+         dict(context_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.HELIX)),
+         "requires cp_config.cp_type=ULYSSES with context_parallel_size > 1"),
+        (_DWDP_STANDALONE,
+         dict(context_parallel_size=2,
+              tensor_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.ULYSSES)),
+         "requires tensor_parallel_size=1 with Ulysses context parallelism"),
+        (_DWDP_STANDALONE, dict(**_ATTENTION_DP, context_parallel_size=0),
+         "requires context_parallel_size >= 1, but context_parallel_size=0"),
     ],
                              ids=[
                                  "attached-tensor_parallel",
@@ -8321,8 +8639,12 @@ class TestDwdpLaunch:
                                  "cuda_graph_config", "torch_compile_config",
                                  "prefill_cuda_graph_backend", "sleep_config",
                                  "lora_config", "speculative_config",
+                                 "dspark-without-context-kv-only",
+                                 "dflash-speculative-config",
                                  "enable_locality_domains", "pipeline_parallel",
-                                 "context_parallel"
+                                 "ulysses-with-attention_dp",
+                                 "cp-without-cp_config", "non-ulysses-cp",
+                                 "ulysses-with-tp", "nonpositive-cp"
                              ])
     def test_dense_dwdp_requirements(self, dwdp: dict, fields: dict,
                                      error: str) -> None:
@@ -8377,3 +8699,38 @@ def test_auto_v1_warns_when_completion_reservation_cannot_take_effect() -> None:
     assert args.kv_cache_config.enable_disagg_completion_reservation is False
     reloaded = KvCacheConfig.model_validate(args.kv_cache_config.model_dump())
     assert reloaded.use_kv_cache_manager_v2 is False
+
+
+@pytest.mark.cpu_only
+class TestKvCacheConnectorAdmissionQuery:
+    """kv_connector_config.admission_query: admission-time connector queries."""
+
+    @staticmethod
+    def _config(**kwargs):
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+        return KvCacheConnectorConfig(connector="mooncake-store", **kwargs)
+
+    def test_off_by_default(self) -> None:
+        assert self._config().admission_query is None
+
+    def test_empty_mapping_enables_page_booking_only(self) -> None:
+        admission = self._config(admission_query={}).admission_query
+        # {} admits no chunk uncharged and has no other setting.
+        assert admission.model_dump() == {"max_uncharged_parks": 0}
+
+    def test_round_trip(self) -> None:
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+        config = self._config(admission_query={"max_uncharged_parks": 4})
+        dumped = config.model_dump()
+        assert dumped["admission_query"] == {"max_uncharged_parks": 4}
+        restored = KvCacheConnectorConfig.model_validate_json(
+            config.model_dump_json())
+        assert restored.admission_query == config.admission_query
+
+    def test_negative_parks_are_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_uncharged_parks"):
+            self._config(admission_query={"max_uncharged_parks": -1})
+
+    def test_unknown_key_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_parks"):
+            self._config(admission_query={"max_parks": 1})

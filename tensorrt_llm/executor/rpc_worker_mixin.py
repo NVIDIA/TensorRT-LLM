@@ -14,20 +14,26 @@
 # limitations under the License.
 
 import asyncio
+import os
 import time
 from queue import Empty, Queue
 from threading import Event
-from typing import AsyncGenerator, Optional
+from typing import TYPE_CHECKING, AsyncGenerator, Optional
 
 from .._utils import nvtx_range_debug
 from ..llmapi.utils import logger_debug
 from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
-from .utils import ErrorResponse, RequestError
+from .utils import ErrorResponse, RequestError, RequestRejectedError
+
+if TYPE_CHECKING:
+    from .base_worker import BaseWorker as _WorkerBase
+else:
+    _WorkerBase = object
 
 
-class RpcWorkerMixin:
+class RpcWorkerMixin(_WorkerBase):
     """Mixin for workers that serve RPC requests.
 
     Provides:
@@ -90,6 +96,22 @@ class RpcWorkerMixin:
 
         num = self.postproc_config.num_postprocess_workers
         assert num > 0
+        if os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip():
+            from .shm_postproc_relay import is_shm_postproc_relay_enabled
+
+            try:
+                relay_enabled = is_shm_postproc_relay_enabled()
+            except ValueError as err:
+                logger.warning(
+                    f"Ignoring invalid TRTLLM_SHM_POSTPROC_RELAY on RPC/Ray worker ({err}); "
+                    "the SHM postproc relay is only supported on the MPI/IPC worker_main path."
+                )
+            else:
+                if relay_enabled:
+                    logger.warning(
+                        "TRTLLM_SHM_POSTPROC_RELAY is only supported on the MPI/IPC worker_main "
+                        "path and is ignored on RPC/Ray workers."
+                    )
         self._postproc_collector_stop.clear()
 
         self._postproc_input_queues = [
@@ -248,9 +270,16 @@ class RpcWorkerMixin:
                     raise
                 # The proxy sends submit without waiting for a reply, so the
                 # rejection reaches the client on the response stream instead.
-                logger.error(f"Failed to submit request {request.id}: {e}")
+                if isinstance(e, RequestRejectedError):
+                    # A client error: its type tells the server so. A fresh
+                    # one, as e's traceback would keep the request alive.
+                    logger.debug(f"Failed to submit request {request.id}: {e}")
+                    error = RequestRejectedError(str(e))
+                else:
+                    logger.error(f"Failed to submit request {request.id}: {e}")
+                    error = str(e)
                 self._await_response_helper.temp_error_responses.put(
-                    ErrorResponse(request.id, str(e), request.id)
+                    ErrorResponse(request.id, error, request.id)
                 )
                 return None
             logger_debug(f"[worker] Submitted request {request.id}", color="green")

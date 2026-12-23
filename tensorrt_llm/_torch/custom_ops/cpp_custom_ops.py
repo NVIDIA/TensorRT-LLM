@@ -336,6 +336,16 @@ def _register_fake():
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
 
+    if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
+
+        @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")
+        def _(hidden: torch.Tensor,
+              w2: torch.Tensor,
+              s2: torch.Tensor,
+              ctas: int,
+              enable_pdl: bool = True) -> torch.Tensor:
+            return hidden.new_empty((hidden.shape[0], w2.shape[0]))
+
     @torch.library.register_fake("trtllm::dsv3_router_gemm_op")
     def _(mat_a, mat_b, bias, out_dtype):
         shape = list(mat_a.shape)
@@ -543,17 +553,35 @@ def _register_fake():
           heads: int,
           sleep_ns: int = 128,
           gathered: Optional[torch.Tensor] = None,
-          max_count: int = 0) -> None:
+          max_count: int = 0,
+          cuda_rlx: bool = False) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_adp_owner_push")
-    def _(weight: torch.Tensor, scale: torch.Tensor, offsets: torch.Tensor,
-          counts: torch.Tensor, state: torch.Tensor, ticket: torch.Tensor,
-          peers: torch.Tensor, rows_byte_base: int, flags_byte_base: int,
-          max_count: int, num_rows: int, grid: int, rank: int, nranks: int,
-          layer: int, num_layers: int, capacity: int, heads: int,
-          local_heads: int, head_start: int, dim: int, rpt: int,
-          mxfp4: bool) -> None:
+    def _(weight: torch.Tensor,
+          scale: torch.Tensor,
+          offsets: torch.Tensor,
+          counts: torch.Tensor,
+          state: torch.Tensor,
+          ticket: torch.Tensor,
+          peers: torch.Tensor,
+          rows_byte_base: int,
+          flags_byte_base: int,
+          max_count: int,
+          num_rows: int,
+          grid: int,
+          rank: int,
+          nranks: int,
+          layer: int,
+          num_layers: int,
+          capacity: int,
+          heads: int,
+          local_heads: int,
+          head_start: int,
+          dim: int,
+          rpt: int,
+          mxfp4: bool,
+          cuda_rlx: bool = False) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_adp_receive_wait")
@@ -565,7 +593,8 @@ def _register_fake():
           cols: int,
           rank: int,
           nranks: int,
-          sleep_ns: int = 64) -> torch.Tensor:
+          sleep_ns: int = 64,
+          cuda_rlx: bool = False) -> torch.Tensor:
         return state.new_empty((local_count, cols), dtype=torch.bfloat16)
 
     @torch.library.register_fake("trtllm::engram_fused_gate_collapse_norm")
@@ -584,7 +613,11 @@ def _register_fake():
           token_mask: Optional[torch.Tensor] = None,
           engram_eps: float = 1e-5,
           norm_eps: float = 1e-6,
-          valid_rows: int = -1) -> None:
+          valid_rows: int = -1,
+          packed: Optional[torch.Tensor] = None,
+          scales: Optional[torch.Tensor] = None,
+          experts: Optional[torch.Tensor] = None,
+          num_experts: int = 0) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_gate_sm103")
@@ -1333,6 +1366,60 @@ def _register_fake():
             draft_token_ids.new_empty((batch_size, )),
         )
 
+    @torch.library.register_fake("trtllm::dspark_stage0_sm103")
+    def _fake_dspark_stage0_sm103(
+        bonus: torch.Tensor,
+        start: torch.Tensor,
+        embedding: torch.Tensor,
+        frequencies: torch.Tensor,
+        query_nope: torch.Tensor,
+        query_rope: torch.Tensor,
+        kv_nope: torch.Tensor,
+        kv_rope: torch.Tensor,
+        coefficients: torch.Tensor | None,
+        block: int,
+        hc: int,
+        noise: int,
+        modes: list[int],
+        pdl: bool,
+    ) -> list[torch.Tensor]:
+        heads, nope = query_nope.shape[1:]
+        rope = frequencies.shape[1]
+        rows = block if coefficients is not None else 0
+        return [
+            embedding.new_empty((1, block, hc, embedding.shape[1])),
+            bonus.new_empty((1, block)),
+            frequencies.new_empty((1, 1, rope // 2, 2)),
+            frequencies.new_empty((1, block, rope // 2, 2)),
+            frequencies.new_empty((1, block, hc, 1)),
+            embedding.new_empty((block, heads * (nope + rope))),
+            embedding.new_empty((1, 8, nope + rope)),
+            frequencies.new_empty((block, 2, rope // 2)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, hc)),
+        ]
+
+    if hasattr(torch.ops.trtllm, "dsv4_draft_moe_sm103"):
+
+        @torch.library.register_fake("trtllm::dsv4_draft_moe_sm103")
+        def _draft_moe_sm103(
+            x: torch.Tensor, scales: torch.Tensor, w1: torch.Tensor,
+            s1: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
+            clamp: Optional[torch.Tensor], ids: torch.Tensor,
+            weights: torch.Tensor, offset: int, local: int,
+            table: Optional[torch.Tensor]
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = x.shape[0]
+            # Each active expert needs one tile before any can fill another.
+            routes = rows * 3
+            used = torch.sym_min(local, routes)
+            tiles = used + (routes - used) // 8
+            output = weights.new_empty((tiles * 8, 5120))
+            if table is not None:
+                return output, weights.new_empty((0, 3)), ids.new_empty((0, 8))
+            return output, weights.new_empty((0, 3)), ids.new_empty((rows, 3))
+
     if hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"):
 
         @torch.library.register_fake("trtllm::dspark_markov_chain_sm103")
@@ -1640,8 +1727,15 @@ def _register_fake():
             num_non_exiting_tiles = torch.empty((1, ),
                                                 dtype=torch.int32,
                                                 device=device)
+            from ..moe.fused_moe.routing import RoutingMethodType
+
+            # MiniMax2 routing writes bf16 weights whatever the bias dtype.
+            if routing_method_type == int(RoutingMethodType.MiniMax2):
+                token_final_scales_dtype = torch.bfloat16
+            else:
+                token_final_scales_dtype = routing_bias_dtype
             new_token_final_scales = torch.empty((num_tokens, top_k),
-                                                 dtype=routing_bias_dtype,
+                                                 dtype=token_final_scales_dtype,
                                                  device=device)
             return [
                 tile_idx_to_expert_idx, tile_idx_to_mn_limit,

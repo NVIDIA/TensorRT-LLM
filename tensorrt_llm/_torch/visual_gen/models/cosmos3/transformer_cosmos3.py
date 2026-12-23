@@ -77,15 +77,15 @@ def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
 
 
 def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
-    """Return CUTEDSL; DeCo-Attention on SM120 raises (its kernels serve SM100, SM103 and SM107)."""
-    if get_quant_algorithm(quant_attention_config) == "deco_attention":
-        from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import target
-
-        if target.kernel_family() == "sm120":
-            raise ValueError(
-                "Cosmos3 with DeCo-Attention is not supported on SM120. Use attention backend "
-                "VANILLA."
-            )
+    """Return CUTEDSL; DeCo-Attention with NVFP4 PV (SM120 only) raises."""
+    if (
+        get_quant_algorithm(quant_attention_config) == "deco_attention"
+        and quant_attention_config.v_dtype == "nvfp4"
+    ):
+        raise ValueError(
+            "Cosmos3 with DeCo-Attention does not support v_dtype nvfp4. Use v_dtype fp8 or "
+            "attention backend VANILLA."
+        )
     return "CUTEDSL"
 
 
@@ -846,6 +846,8 @@ class Cosmos3CrossAttention(Attention):
                 qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
                 # Q, K and V project the generated tokens; forward prepends the text K/V afterwards
                 separate_qkv_is_self_attention=True,
+                # Bidirectional generation prepends the understanding K/V after projection.
+                fused_qkv_is_cross_attention=not is_sim,
                 qk_norm=False,
                 qk_norm_mode="per_head",
                 bias=False,
@@ -853,6 +855,7 @@ class Cosmos3CrossAttention(Attention):
                 layer_idx=layer_idx,
                 module_name=module_name,
                 enable_sequence_parallel=True,
+                cross_attention_layer=True,
             )
         finally:
             model_config.attention.backend = original_backend

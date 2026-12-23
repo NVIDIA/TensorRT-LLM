@@ -252,14 +252,14 @@ files = [
 
 [[package]]
 name = "openai"
-version = "3.72.0"
+version = "3.76.0"
 description = "The official Python library for the openai API"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "openai-3.72.0-py3-none-any.whl", hash = "sha256:81a0b6989d73d526a3ea44db9cb2567655c84d137f94019e4eafdc2361790c1b"},
-    {file = "openai-3.72.0.tar.gz", hash = "sha256:f61827ddd51b8bbbe9f889633630f26a0faad93cd3e1aeac6db43578b53d68dd"},
+    {file = "openai-3.76.0-py3-none-any.whl", hash = "sha256:f5033f2a1b96336c588a2ff50c121f64a25720a911055cd26fe1b6ac74fbe8b7"},
+    {file = "openai-3.76.0.tar.gz", hash = "sha256:a369cbec214472870cc821f3bac0129cfeee22d2bced4bd1575618ae221c566e"},
 ]
 
 [package.dependencies]

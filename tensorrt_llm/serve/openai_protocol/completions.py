@@ -264,9 +264,8 @@ class CompletionRequest(OpenAIBaseModel):
         # prefill, and a context-only worker's logprobs are dropped when its
         # response is handed to the generation worker, so computing them would
         # only cost it its KV cache reuse.
-        # The engine accepts the request type in any case (DisaggregatedParams).
         is_disagg_worker = (self.disaggregated_params is not None
-                            and self.disaggregated_params.request_type.lower()
+                            and self.disaggregated_params.request_type
                             in ("context_only", "generation_only"))
         if echo_prompt_logprobs and is_disagg_worker:
             logger.warning_once(

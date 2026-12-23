@@ -57,7 +57,11 @@ from ..pyexecutor.sampler.sampler_features import (
 from ..pyexecutor.sampler.watermark import request_carries_watermark
 from ..pyexecutor.scheduler import ScheduledRequests
 from . import logit_edits, spec_host
-from .interface import OneModelSamplingParams, get_force_num_accepted_tokens_float
+from .interface import (
+    NONFINITE_REQUEST_FLAGS_KEY,
+    OneModelSamplingParams,
+    get_force_num_accepted_tokens_float,
+)
 from .spec_store_scatter import spec_store_scatter
 from .target_logprobs import OUTPUT_KEY as TARGET_LOGPROBS_KEY
 from .target_logprobs import UNAVAILABLE_KEY as TARGET_LOGPROBS_UNAVAILABLE_KEY
@@ -477,6 +481,10 @@ class SampleStateTensorsSpec(SampleStateTensors):
     # Ids of the requests that asked for logprobs in a step whose forward published no scores (the sampler
     # cannot score the step). It rides on the host tensors so every pipeline stage ends the same requests.
     unscored_request_ids: Optional[list[int]] = None
+    # One flag per sampling request whose verify rows held NaN or +-inf (NONFINITE_REQUEST_FLAGS_KEY).
+    # None when the forward published no flags. The flags ride on the host tensors, so every pipeline
+    # stage fails the same requests.
+    nonfinite_request_flags: Optional[torch.Tensor] = None
 
 
 @dataclass(kw_only=True)
@@ -492,6 +500,16 @@ class SampleStateSpec(SampleState):
     # instead would see the NEXT step's buffer, which update_requests itself
     # installs.
     draft_lens: Optional[list[int]] = None
+
+
+@dataclass(frozen=True)
+class OneModelSamplingCapabilities:
+    """Report the sampling features that the active speculative deployment accepts."""
+
+    min_p: bool
+    logit_edits: bool
+    penalties: bool
+    raw_logprobs: bool
 
 
 class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
@@ -885,6 +903,16 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         reference to the model."""
         self._model_logprobs_check = check
 
+    def sampling_capabilities(self) -> OneModelSamplingCapabilities:
+        """Use the same deployment checks as request validation."""
+        return OneModelSamplingCapabilities(
+            min_p=self._fused_sampling,
+            logit_edits=self._logit_edits_unsupported is None,
+            penalties=self._enable_penalty and self._penalty_unsupported_reason is None,
+            raw_logprobs=self._target_logprobs_unsupported is None
+            and self._model_logprobs_reason() is None,
+        )
+
     def _model_logprobs_reason(self) -> Optional[str]:
         return None if self._model_logprobs_check is None else self._model_logprobs_check()
 
@@ -909,7 +937,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         assert isinstance(state, SampleStateSpec)
 
         state.sampler_event.synchronize()
-        if self._update_requests_native(state):
+        nonfinite = self._record_nonfinite_requests(state)
+        if not nonfinite and self._update_requests_native(state):
             return
         new_tokens = state.host.new_tokens.tolist()
         new_tokens_lens_list = state.host.new_tokens_lens.tolist()
@@ -922,7 +951,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
 
         if token_windows is not None:
             for request_index, request in enumerate(state.requests):
-                if request.state == LlmRequestState.GENERATION_COMPLETE:
+                if request.state == LlmRequestState.GENERATION_COMPLETE or request in nonfinite:
                     continue
                 token_window = token_windows[request_index]
                 num_new_tokens = new_tokens_lens_list[request.py_seq_slot]
@@ -945,7 +974,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         )
         unscored = set(state.host.unscored_request_ids or ())
         for req_idx, req in enumerate(state.requests):
-            if req.state == LlmRequestState.GENERATION_COMPLETE:
+            if req.state == LlmRequestState.GENERATION_COMPLETE or req in nonfinite:
                 continue
             seq_slot = req.py_seq_slot
             assert seq_slot is not None
@@ -993,6 +1022,25 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_rewind_len = verified_len - num_accepted
             req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
             req.py_decoding_iter += 1
+
+    def _record_nonfinite_requests(self, state: SampleStateSpec) -> list[LlmRequest]:
+        """Add the requests whose verify rows held NaN or +-inf to ``state.nonfinite_requests``.
+
+        Returns that list. Their tokens are not applied; the executor fails them. Dummy requests are
+        padding with no client and are left alone.
+        """
+        flags = state.host.nonfinite_request_flags
+        # None when the check is off: sample_async copies no flags then.
+        if flags is None or not bool(flags.any()):
+            return []
+        state.nonfinite_requests.extend(
+            request
+            for request, flagged in zip(state.requests, flags.tolist())
+            if flagged
+            and not request.is_dummy
+            and request.state != LlmRequestState.GENERATION_COMPLETE
+        )
+        return state.nonfinite_requests
 
     def _update_requests_native(self, state: SampleStateSpec) -> bool:
         mod = spec_host.get(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
@@ -1321,6 +1369,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         host_tensors.log_probs, host_tensors.unscored_request_ids = (
             self._copy_target_logprobs_to_host(outputs, sampling_requests, num_skip)
         )
+        nonfinite = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
+        if nonfinite is not None and self.fail_nonfinite_logits:
+            host_tensors.nonfinite_request_flags = self._copy_to_host(
+                nonfinite[num_skip : num_skip + num_sampling_requests]
+            )
         sampler_event = self._record_sampler_event(side_stream_event=side_stream_event)
 
         # Add dummy draft tokens to context requests for KV cache preparation
@@ -1335,3 +1388,51 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             runtime_draft_len=runtime_draft_len,
             draft_lens=draft_lens,
         )
+
+    def multistep_samples(
+        self,
+        first: SampleStateSpec,
+        rows: torch.Tensor,
+        final_outputs: dict[str, torch.Tensor],
+        accepted_total: torch.Tensor,
+    ) -> list[SampleStateSpec]:
+        """Snapshot each follow-up and stage the complete group for the next forward."""
+        from ..pyexecutor.multistep_decode_graph import DecodeGraphOutputs
+
+        assert self.spec_step_fold is None
+        width = first.runtime_draft_len + 1
+        host_rows = self._copy_to_host(rows)
+        # Correct stale host offsets on the next forward without changing any
+        # of the per-step host snapshots used for KV and token commit.
+        counts = self.store.new_tokens_lens
+        final_count = final_outputs["new_tokens_lens"]
+        outputs = {**final_outputs, "new_tokens_lens": accepted_total.view_as(final_count)}
+        if self._store_copies_done is not None:
+            # Preserve the ordinary first step's host snapshot before replacing the stores.
+            current_cuda_stream().wait_event(self._store_copies_done)
+        # Multi-step admission requires both the sequence slot and batch index to be zero.
+        self._scatter_to_stores(outputs, 0, [0])
+        event = self._record_sampler_event()
+        device = SampleStateTensorsSpec(
+            new_tokens=self.store.next_new_tokens,
+            new_tokens_lens=counts,
+            next_draft_tokens=self.store.next_draft_tokens,
+        )
+        return [
+            SampleStateSpec(
+                requests=first.requests,
+                device=device,
+                host=SampleStateTensorsSpec(
+                    new_tokens=tokens,
+                    new_tokens_lens=counts_row,
+                    next_draft_tokens=drafts,
+                    nonfinite_request_flags=flags if self.fail_nonfinite_logits else None,
+                ),
+                sampler_event=event,
+                runtime_draft_len=first.runtime_draft_len,
+                draft_lens=[first.runtime_draft_len],
+            )
+            for tokens, counts_row, drafts, flags in (
+                DecodeGraphOutputs.unpack(row, width) for row in host_rows.unbind()
+            )
+        ]
