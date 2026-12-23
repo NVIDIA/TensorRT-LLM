@@ -290,9 +290,17 @@ def _bounded_logits(q_sf, ksf_bounds, query_head, kv_head, row, num_queries, row
     )
 
 
-def _f16_pair_raw(z0: Float32, z1: Float32) -> Int32:
-    """Two FP16 values in one word, z0 in the low half. z0 and z1 are FP32 subnormals whose
-    bit pattern is the FP16 value; a negative one gives zero."""
+def _cvt_pack_sat_u16x2_from_f32_bits(z0: Float32, z1: Float32) -> Int32:
+    """Two unsigned 16-bit integers in one word, made from the bit patterns of `z0` and `z1`.
+    The value from `z0` goes to the low half.
+
+    The function reads the bits of each FP32 input as a signed 32-bit integer. It does not
+    convert the number. It clamps each integer to the range 0 to 65535. A negative input
+    gives 0.
+
+    `z0` and `z1` must be FP32 subnormals or negative. The exponent field of a subnormal is
+    zero, thus its bit pattern is an integer count of the smallest FP32 step.
+    """
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .b32 a0, a1;\n"
@@ -312,9 +320,9 @@ def _pack_upper_bytes_of_f16x4(pair1: Int32, pair2: Int32) -> Int32:
     The softmax uses this to make the probabilities 2^score directly as bit patterns, without
     an exponential. Each 16-bit value is the base-2 logarithm of a probability in steps of
     1 / 2048 of a factor of two: 4 bits of exponent above 11 bits of fraction, as from
-    `_f16_pair_raw`. The upper byte of such a value is a zero sign bit, the 4 exponent bits and
-    the top 3 fraction bits. That is exactly the E4M3 byte of the probability. The function
-    drops the lower byte.
+    `_cvt_pack_sat_u16x2_from_f32_bits`. The upper byte of such a value is a zero sign bit,
+    the 4 exponent bits and the top 3 fraction bits. That is exactly the E4M3 byte of the
+    probability. The function drops the lower byte.
     """
     return cute.arch.inline_ptx(
         # Bytes 1 and 3 of the first operand, then bytes 1 and 3 of the second operand.
@@ -2228,8 +2236,8 @@ class BlackwellPlpAttentionForward:
         for e in range(0, TILE, 4):
             z0 = cute.arch.fma_packed_f32x2((rS[e], rS[e + 1]), (mult, mult), (offset, offset))
             z1 = cute.arch.fma_packed_f32x2((rS[e + 2], rS[e + 3]), (mult, mult), (offset, offset))
-            low = _f16_pair_raw(z0[0], z0[1])
-            high = _f16_pair_raw(z1[0], z1[1])
+            low = _cvt_pack_sat_u16x2_from_f32_bits(z0[0], z0[1])
+            high = _cvt_pack_sat_u16x2_from_f32_bits(z1[0], z1[1])
             rP_i32[e // 4] = _pack_upper_bytes_of_f16x4(low, high)
         return row_sum
 
