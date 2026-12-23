@@ -86,9 +86,13 @@ def compute_local_tokenizer_fingerprint(
     hf_tokenizer = getattr(tokenizer, "tokenizer", None)
     if hf_tokenizer is None:
         hf_tokenizer = tokenizer
+    vocab_size: int | None = None
     if isinstance(hf_tokenizer, Sized):
-        vocab_size = len(hf_tokenizer)
-    else:
+        try:
+            vocab_size = len(hf_tokenizer)
+        except NotImplementedError:
+            vocab_size = None
+    if vocab_size is None:
         vocab_size = getattr(hf_tokenizer, "vocab_size", None)
         if vocab_size is None:
             get_vocab = getattr(hf_tokenizer, "get_vocab", None)

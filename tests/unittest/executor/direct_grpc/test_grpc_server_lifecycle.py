@@ -832,8 +832,14 @@ async def _stalled_control_server(
     svc_mod: ModuleType,
     *,
     control_rpc_timeout_ms: int,
-) -> AsyncIterator[tuple[grpc_stubs.ControlServiceStub, _RawControlStream, asyncio.Task[object]]]:
-    """Start a single-slot control server and open a HEADERS-only stalled control stream."""
+    num_stalled: int = 1,
+) -> AsyncIterator[
+    tuple[
+        grpc_stubs.ControlServiceStub,
+        list[tuple[_RawControlStream, asyncio.Task[object]]],
+    ]
+]:
+    """Start a single-slot control server and open HEADERS-only stalled control streams."""
     cfg = svc_mod.DirectServerConfig()
     cfg.bind_address = "127.0.0.1:0"
     cfg.max_concurrent_control_rpcs = 1
@@ -845,24 +851,32 @@ async def _stalled_control_server(
     try:
         async with grpc.aio.insecure_channel(srv.bound_address) as ch:
             await ch.channel_ready()
-            # Open a control stream sending HEADERS only (no DATA) so StartRead stalls on server.
+            # Open control streams sending HEADERS only (no DATA) so StartRead stalls on server.
             raw_health_stream = ch.stream_stream(
                 "/trtllm.engine.v1.ControlService/Health",
                 request_serializer=lambda x: x,
                 response_deserializer=lambda x: x,
             )
-            stalled = cast(_RawControlStream, raw_health_stream())
-            stalled_reader: asyncio.Task[object] = asyncio.create_task(stalled.read())
+            stalled_pairs: list[tuple[_RawControlStream, asyncio.Task[object]]] = []
+            for _ in range(num_stalled):
+                stalled = cast(_RawControlStream, raw_health_stream())
+                reader: asyncio.Task[object] = asyncio.create_task(stalled.read())
+                stalled_pairs.append((stalled, reader))
             ctrl = grpc_stubs.ControlServiceStub(ch)
             try:
-                yield ctrl, stalled, stalled_reader
+                yield ctrl, stalled_pairs
             finally:
-                if not stalled_reader.done():
-                    stalled.cancel()
-                    try:
-                        await asyncio.wait_for(stalled_reader, timeout=2.0)
-                    except (asyncio.CancelledError, grpc.aio.AioRpcError, asyncio.TimeoutError):
-                        pass
+                for stalled, reader in stalled_pairs:
+                    if not reader.done():
+                        stalled.cancel()
+                        try:
+                            await asyncio.wait_for(reader, timeout=2.0)
+                        except (
+                            asyncio.CancelledError,
+                            grpc.aio.AioRpcError,
+                            asyncio.TimeoutError,
+                        ):
+                            pass
     finally:
         srv.stop(500)
 
@@ -889,26 +903,32 @@ async def _wait_for_control_health_serving(
 @pytest.mark.asyncio
 async def test_unary_control_concurrency_cap_enforced(svc_mod: ModuleType) -> None:
     """Stalled control stream holds the single concurrency slot and triggers RESOURCE_EXHAUSTED."""
-    async with _stalled_control_server(svc_mod, control_rpc_timeout_ms=10000) as (
+    async with _stalled_control_server(svc_mod, control_rpc_timeout_ms=10000, num_stalled=2) as (
         ctrl,
-        stalled,
-        stalled_reader,
+        stalled_pairs,
     ):
-        saw_exhausted = False
-        deadline = asyncio.get_running_loop().time() + 3.0
-        while asyncio.get_running_loop().time() < deadline:
-            try:
-                await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=1.0)
-            except grpc.aio.AioRpcError as exc:
-                if exc.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
-                    saw_exhausted = True
-                    break
-            await asyncio.sleep(0.01)
-        assert saw_exhausted, "expected RESOURCE_EXHAUSTED while control slot is held"
+        # Neither HEADERS-only stream finishes on its own for 10 s, so whichever arrives first
+        # holds the single slot and the second deterministically fails with RESOURCE_EXHAUSTED.
+        task_to_stream = {reader: stream for stream, reader in stalled_pairs}
+        done, pending = await asyncio.wait(
+            list(task_to_stream),
+            timeout=5.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        assert len(done) == 1 and len(pending) == 1
+        loser_task = next(iter(done))
+        winner_task = next(iter(pending))
+        with pytest.raises(grpc.aio.AioRpcError) as exc_loser:
+            await loser_task
+        assert exc_loser.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
 
-        stalled.cancel()
+        with pytest.raises(grpc.aio.AioRpcError) as exc_health:
+            await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=1.0)
+        assert exc_health.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+
+        task_to_stream[winner_task].cancel()
         with pytest.raises((asyncio.CancelledError, grpc.aio.AioRpcError)):
-            await asyncio.wait_for(stalled_reader, timeout=2.0)
+            await asyncio.wait_for(winner_task, timeout=2.0)
 
         await _wait_for_control_health_serving(ctrl)
 
@@ -918,14 +938,11 @@ async def test_unary_control_watchdog_timeout_reclaims_slot(svc_mod: ModuleType)
     """Watchdog cancels a stalled control stream and frees its concurrency slot."""
     async with _stalled_control_server(svc_mod, control_rpc_timeout_ms=300) as (
         ctrl,
-        _stalled,
-        stalled_reader,
+        stalled_pairs,
     ):
+        (_stalled, stalled_reader) = stalled_pairs[0]
         with pytest.raises(grpc.aio.AioRpcError) as exc_stalled:
             await asyncio.wait_for(stalled_reader, timeout=3.0)
-        assert exc_stalled.value.code() in (
-            grpc.StatusCode.CANCELLED,
-            grpc.StatusCode.DEADLINE_EXCEEDED,
-        )
+        assert exc_stalled.value.code() == grpc.StatusCode.CANCELLED
 
         await _wait_for_control_health_serving(ctrl)

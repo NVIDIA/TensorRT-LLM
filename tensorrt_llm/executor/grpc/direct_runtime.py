@@ -127,7 +127,10 @@ class DirectRuntimeConfig:
         fatal_drain_timeout_s: Maximum seconds to wait after an engine fatal
             error is observed for already-published engine responses to finish
             draining before sweeping remaining live requests with
-            ``ENGINE_DEAD`` and transitioning the server to ``DEAD``. Must be
+            ``ENGINE_DEAD`` and transitioning the server to ``DEAD``. While this
+            window is active, newly drained ingress requests receive
+            ``ERROR_CODE_DRAINING`` (``RETRY_SCOPE_SAME_REQUEST``,
+            ``engine_fatal=False``) so frontends can retry elsewhere. Must be
             finite and non-negative.
     """
 
@@ -905,7 +908,7 @@ class DirectRuntime:
                 self._deferred_cancels.pop(sid, None)
             sink.push_direct_cancelled(handle, cancel_reason)
             return
-        drain_err = self._fatal_drain_error_if_active()
+        drain_err = self._fatal_drain_error_if_active(_engine_fatal_error(self._worker))
         if drain_err is not None:
             sink.push_direct_error(
                 handle,
@@ -948,13 +951,12 @@ class DirectRuntime:
                 mapped.meta.handle, int(pb.common_pb2.ERROR_CODE_INTERNAL), str(exc)
             )
 
-    def _fatal_drain_error_if_active(self) -> str | None:
+    def _fatal_drain_error_if_active(self, engine_err: object) -> str | None:
         """Start or continue the fatal-error drain window while live requests remain.
 
         Returns the fatal error message while the drain window is active, or ``None``
-        when no engine fatal error is set, no live work remains, or the window has expired.
+        when ``engine_err`` is ``None``, no live work remains, or the window has expired.
         """
-        engine_err = _engine_fatal_error(self._worker)
         if engine_err is None:
             return None
         has_work = self._adapter.has_live_entries() or self._adapter.has_inflight_push()
@@ -970,9 +972,9 @@ class DirectRuntime:
         return None
 
     def _check_fatal_error(self) -> None:
-        if self._fatal_drain_error_if_active() is not None:
-            return
         engine_err = _engine_fatal_error(self._worker)
+        if self._fatal_drain_error_if_active(engine_err) is not None:
+            return
         err = engine_err if engine_err is not None else getattr(self._worker, "_fatal_error", None)
         if err is not None:
             self._adapter.handle_fatal_error(str(err))

@@ -336,8 +336,8 @@ def _apply_worker_capabilities(
 
     try:
         populate_worker_model_metadata(worker, model, out, preserve_existing=True)
-    except (OSError, ValueError, TypeError, OverflowError) as exc:
-        logger.warning(f"Cannot overlay worker model metadata onto direct capabilities: {exc}")
+    except (OSError, ValueError, TypeError, OverflowError, NotImplementedError) as exc:
+        logger.warning(f"Cannot overlay worker model metadata onto direct capabilities: {exc!r}")
 
     worker_max_active = _pos_int(getattr(engine, "max_num_active_requests", None))
     if worker_max_active > 0:
@@ -371,7 +371,21 @@ def _apply_worker_capabilities(
             )
         )
 
-    apply_one_model_spec_dec_restrictions(worker, out)
+    if apply_one_model_spec_dec_restrictions(worker, out):
+        # Preserve caller opt-outs on direct capabilities snapshots.
+        if not capabilities.sampling.logit_bias.supported:
+            out.sampling.logit_bias.supported = False
+            out.sampling.logit_bias.max_entries = 0
+        if not capabilities.stop.bad_sequences:
+            out.stop.bad_sequences = False
+            out.stop.max_bad_sequences = 0
+            out.stop.max_bad_sequence_len = 0
+        if not capabilities.logprobs.HasField("max_top_k") or (
+            capabilities.logprobs.modes
+            and pb.request_pb2.LOGPROBS_MODE_RAW not in capabilities.logprobs.modes
+        ):
+            out.logprobs.ClearField("max_top_k")
+            del out.logprobs.modes[:]
     return out
 
 
@@ -398,8 +412,10 @@ class DirectGrpcEngineServer:
         worker: Fresh rank-0 ``BaseWorker`` without a registered result queue.
         config: Optional ``DirectGrpcServerConfig`` overriding native defaults.
         capabilities: Optional ``trtllm.engine.v1.Capabilities`` snapshot;
-            worker model, beam, and chunked-prefill limits are overlaid onto a
-            copy without mutating the caller's message.
+            worker model metadata, limits (vocab, seq, batch, beam, max_num_sequences),
+            parallel/KV fields, real-tokenizer fingerprint, and one-model spec-dec
+            restrictions are overlaid onto a copy without mutating the caller's
+            message (preserving caller opt-outs and tighter numeric limits).
         ring_module: Optional preloaded ``_direct_ring`` extension module.
         service_module: Optional preloaded ``_direct_engine_service`` module.
     """
@@ -550,7 +566,7 @@ class DirectGrpcEngineServer:
                 default ``grace_ms=2000``: up to 1000 ms for in-flight requests
                 to finish naturally, followed by ``cancel_all_sessions`` with up
                 to 800 ms waiting for cancelled requests to emit final rows and
-                at least 200 ms reserved for native transport teardown).
+                up to 200 ms remaining for native transport teardown).
             runtime_timeout_s: Maximum seconds to wait for the Python runtime
                 thread to join after stopping the native transport.
         """

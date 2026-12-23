@@ -102,7 +102,16 @@ def populate_worker_model_metadata(
     *,
     preserve_existing: bool = False,
 ) -> None:
-    """Populate model metadata and tokenizer fingerprint; retain caller fields if ``preserve_existing``."""
+    """Populate model metadata, engine runtime flags, and tokenizer fingerprint onto ``caps``.
+
+    When ``preserve_existing`` is ``True`` (direct gRPC overlay mode):
+    - Caller-provided ``vocab_size``, ``bos_token_id``, ``pad_token_id``, ``eos_token_ids``,
+      and ``tokenizer`` are preserved if already set.
+    - Worker/engine-reported ``chunked_prefill``, ``is_encoder_decoder``, and ``stream_interval``
+      take precedence when present; otherwise caller values are retained.
+    - ``caps.tokenizer`` is populated only when the worker carries a real tokenizer object
+      (avoiding synthesized config-derived fingerprints on direct servers).
+    """
     args = getattr(worker, "llm_args", None)
     model_dir = getattr(worker, "_hf_model_dir", None) or getattr(worker, "hf_model_dir", None)
     model_dir = model_dir or getattr(args, "model", None)
@@ -127,63 +136,6 @@ def populate_worker_model_metadata(
             or _positive_int(config.get("vocab_size"))
             or 0
         )
-    tokenizer = getattr(worker, "_tokenizer", None) or getattr(worker, "tokenizer", None)
-    has_real_tokenizer = tokenizer is not None
-    if tokenizer is None:
-        metadata = _tokenizer_metadata(tok_root)
-        tokenizer = SimpleNamespace(
-            vocab_size=metadata.get("vocab_size", 0),
-            bos_token_id=metadata.get(
-                "bos_token_id",
-                config.get("bos_token_id", getattr(pretrained, "bos_token_id", None)),
-            ),
-            eos_token_id=metadata.get(
-                "eos_token_id",
-                config.get("eos_token_id", getattr(pretrained, "eos_token_id", None)),
-            ),
-            pad_token_id=metadata.get("pad_token_id"),
-        )
-    hf = getattr(tokenizer, "tokenizer", None) or tokenizer
-    for name in ("bos_token_id", "pad_token_id"):
-        if caps.model.HasField(name):
-            continue
-        for value in (
-            generation.get(name),
-            config.get(name),
-            getattr(pretrained, name, None),
-            getattr(hf, name, None),
-        ):
-            if type(value) is int and 0 <= value < (1 << 31):
-                setattr(caps.model, name, value)
-                break
-    if not caps.model.eos_token_ids:
-        eos_ids: list[int] = []
-        for src in (
-            config.get("eos_token_id"),
-            getattr(pretrained, "eos_token_id", None),
-            generation.get("eos_token_id"),
-            getattr(hf, "eos_token_id", None),
-        ):
-            values = src if isinstance(src, (list, tuple)) else [src]
-            eos_ids.extend(value for value in values if type(value) is int)
-        caps.model.eos_token_ids.extend(dict.fromkeys(eos_ids))
-    if not caps.HasField("tokenizer"):
-        try:
-            fingerprint = compute_local_tokenizer_fingerprint(
-                tokenizer, root, tokenizer_dir=tok_root
-            )
-        except (OSError, ValueError) as exc:
-            logger.warning(f"Cannot read tokenizer fingerprint: {exc}")
-            fingerprint = compute_local_tokenizer_fingerprint(tokenizer)
-        has_fp_data = bool(
-            has_real_tokenizer
-            or fingerprint.vocab_size > 0
-            or fingerprint.files_sha256
-            or fingerprint.eos_token_ids
-            or fingerprint.bos_token_id is not None
-        )
-        if not preserve_existing or has_fp_data:
-            caps.tokenizer.CopyFrom(fingerprint.to_proto())
     engine = getattr(worker, "engine", None)
     features = getattr(getattr(engine, "model_engine", None), "attn_runtime_features", None)
     engine_chunked = getattr(features, "chunked_prefill", None)
@@ -215,6 +167,59 @@ def populate_worker_model_metadata(
         or _positive_int(caps.model.stream_interval)
         or 1
     )
+    tokenizer = getattr(worker, "_tokenizer", None)
+    if tokenizer is None:
+        tokenizer = getattr(worker, "tokenizer", None)
+    has_real_tokenizer = tokenizer is not None
+    if tokenizer is None:
+        metadata = _tokenizer_metadata(tok_root)
+        tokenizer = SimpleNamespace(
+            vocab_size=metadata.get("vocab_size", 0),
+            bos_token_id=metadata.get(
+                "bos_token_id",
+                config.get("bos_token_id", getattr(pretrained, "bos_token_id", None)),
+            ),
+            eos_token_id=metadata.get(
+                "eos_token_id",
+                config.get("eos_token_id", getattr(pretrained, "eos_token_id", None)),
+            ),
+            pad_token_id=metadata.get("pad_token_id"),
+        )
+    hf = getattr(tokenizer, "tokenizer", None)
+    if hf is None:
+        hf = tokenizer
+    for name in ("bos_token_id", "pad_token_id"):
+        if caps.model.HasField(name):
+            continue
+        for value in (
+            generation.get(name),
+            config.get(name),
+            getattr(pretrained, name, None),
+            getattr(hf, name, None),
+        ):
+            if type(value) is int and 0 <= value < (1 << 31):
+                setattr(caps.model, name, value)
+                break
+    if not caps.model.eos_token_ids:
+        eos_ids: list[int] = []
+        for src in (
+            config.get("eos_token_id"),
+            getattr(pretrained, "eos_token_id", None),
+            generation.get("eos_token_id"),
+            getattr(hf, "eos_token_id", None),
+        ):
+            values = src if isinstance(src, (list, tuple)) else [src]
+            eos_ids.extend(value for value in values if type(value) is int)
+        caps.model.eos_token_ids.extend(dict.fromkeys(eos_ids))
+    if not caps.HasField("tokenizer") and (has_real_tokenizer or not preserve_existing):
+        try:
+            fingerprint = compute_local_tokenizer_fingerprint(
+                tokenizer, root, tokenizer_dir=tok_root
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Cannot read tokenizer fingerprint: {exc}")
+            fingerprint = compute_local_tokenizer_fingerprint(tokenizer)
+        caps.tokenizer.CopyFrom(fingerprint.to_proto())
 
 
 def apply_one_model_spec_dec_restrictions(
@@ -356,7 +361,12 @@ def populate_worker_parallel_and_kv(
     capacity: pb.control_pb2.KvCapacityResponse | None = None,
     preserve_existing: bool = False,
 ) -> tuple[int, bool]:
-    """Populate KV capacity and parallelism fields (retaining caller fields if ``preserve_existing``)."""
+    """Populate KV capacity and parallelism fields onto ``caps``.
+
+    When ``preserve_existing`` is ``True``, worker-reported non-zero KV/parallel
+    fields and explicit ``enable_attention_dp`` flags overwrite caller values, while
+    unreported fields retain caller-provided values instead of being zeroed.
+    """
     engine = getattr(worker, "engine", None)
     args = getattr(worker, "llm_args", None)
     mapping = getattr(worker, "mapping", None)

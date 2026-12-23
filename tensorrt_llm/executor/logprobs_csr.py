@@ -18,6 +18,8 @@ _MISSING = object()
 
 
 def _coerce_logprob_float(value: object) -> float:
+    if type(value) is float:
+        return value
     if isinstance(value, bool):
         raise TypeError(f"Unsupported boolean logprob value: {value!r}")
     if isinstance(value, (int, float, numbers.Real, SupportsFloat, SupportsIndex)):
@@ -35,7 +37,7 @@ def _is_scalar_logprob(value: object) -> bool:
 def pick_out_of_topk_fallback(
     raw_items: Sequence[tuple[int, float, int]],
 ) -> tuple[int, float, int]:
-    """Choose the target ``(tid, lp, rank)`` from ``raw_items`` when ``target_tid`` is absent."""
+    """Choose the target ``(tid, lp, rank)`` from ``raw_items`` when the target token is absent."""
     n_items = len(raw_items)
     if n_items >= 2:
         # 1. Rank strictly > n_items is unconditionally out-of-top-k.
@@ -138,11 +140,11 @@ def extract_row_logprobs_csr(
     has_topk = False
 
     for tid, entry in zip(tokens, lp_seq):
-        if _is_scalar_logprob(entry):
-            sampled.append(_coerce_logprob_float(entry))
+        if type(entry) is float:
+            sampled.append(entry)
             ranks.append(0)
             topk_offsets.append(len(topk_ids))
-        elif isinstance(entry, Mapping):
+        elif type(entry) is dict or isinstance(entry, Mapping):
             _, chosen_lp, chosen_rank, cands = split_logprob_entry(entry, int(tid))
             if chosen_rank != 0:
                 has_rank = True
@@ -153,6 +155,10 @@ def extract_row_logprobs_csr(
                     topk_lps.append(lp_val)
             sampled.append(chosen_lp)
             ranks.append(chosen_rank)
+            topk_offsets.append(len(topk_ids))
+        elif _is_scalar_logprob(entry):
+            sampled.append(_coerce_logprob_float(entry))
+            ranks.append(0)
             topk_offsets.append(len(topk_ids))
         else:
             return [], [], [], [], []

@@ -1374,7 +1374,7 @@ def test_extract_row_logprobs_out_of_topk_fallback() -> None:
 def test_apply_worker_capabilities_aligns_seed_scope_parallel_kv_and_spec_dec(
     tmp_path: Path,
 ) -> None:
-    """Verify shared worker capability overlay populates seed_scope, parallel, KV, tokenizer, and spec-dec limits."""
+    """Verify shared worker capability overlay populates seed_scope, parallel, KV, and spec-dec limits."""
     from types import SimpleNamespace
 
     from tensorrt_llm.executor.grpc.server import _apply_worker_capabilities
@@ -1438,7 +1438,8 @@ def test_apply_worker_capabilities_aligns_seed_scope_parallel_kv_and_spec_dec(
     assert merged.model.stream_interval == 2
     assert merged.model.bos_token_id == 1
     assert list(merged.model.eos_token_ids) == [2, 3]
-    assert merged.HasField("tokenizer")
+    # Direct path omits synthesized file-only tokenizer fingerprints when worker has no tokenizer.
+    assert not merged.HasField("tokenizer")
     assert merged.parallel.tp == 4
     assert merged.parallel.pp == 2
     assert merged.parallel.ep == 4
@@ -1680,3 +1681,147 @@ def test_one_model_spec_dec_restrictions_preserve_tighter_caller_caps() -> None:
     assert unset_caps.sampling.logit_bias.max_entries == logit_edits.MAX_BIAS_TOKENS
     assert unset_caps.stop.max_bad_sequences == logit_edits.MAX_BAD_WORDS
     assert unset_caps.stop.max_bad_sequence_len == logit_edits.MAX_BAD_WORD_LEN
+
+    # Direct overlay preserves caller opt-outs for logit_bias, bad_sequences, and logprobs.
+    from tensorrt_llm.executor.grpc.server import _apply_worker_capabilities
+
+    opted_out = build_default_capabilities(vocab_size=128, max_logprobs_top_k=None)
+    opted_out.sampling.logit_bias.supported = False
+    opted_out.stop.bad_sequences = False
+    merged_out = _apply_worker_capabilities(worker, opted_out)
+    assert merged_out.sampling.logit_bias.supported is False
+    assert merged_out.sampling.logit_bias.max_entries == 0
+    assert merged_out.stop.bad_sequences is False
+    assert merged_out.stop.max_bad_sequences == 0
+    assert merged_out.stop.max_bad_sequence_len == 0
+    assert not merged_out.logprobs.HasField("max_top_k")
+    assert list(merged_out.logprobs.modes) == []
+
+    processed_only = build_default_capabilities(vocab_size=128, max_logprobs_top_k=5)
+    del processed_only.logprobs.modes[:]
+    processed_only.logprobs.modes.append(pb.request_pb2.LOGPROBS_MODE_PROCESSED)
+    merged_proc = _apply_worker_capabilities(worker, processed_only)
+    assert not merged_proc.logprobs.HasField("max_top_k")
+    assert list(merged_proc.logprobs.modes) == []
+
+
+def test_direct_overlay_skips_qwen_synthesized_fp_and_handles_transformers_tokenizer(
+    tmp_path: Path,
+) -> None:
+    """Direct overlay skips file-synthesized Qwen BOS fingerprints and avoids bool() on TransformersTokenizer."""
+    from tensorrt_llm.executor.grpc.server import _apply_worker_capabilities
+    from tensorrt_llm.tokenizer.tokenizer import TransformersTokenizer
+
+    (tmp_path / "config.json").write_text(
+        '{"vocab_size": 151936, "bos_token_id": 151643, "eos_token_id": 151645}',
+        encoding="utf-8",
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"bos_token": null, "eos_token": "<|im_end|>"}',
+        encoding="utf-8",
+    )
+
+    no_tok_worker = SimpleNamespace(
+        _hf_model_dir=str(tmp_path),
+        engine=SimpleNamespace(
+            model_engine=SimpleNamespace(
+                attn_runtime_features=SimpleNamespace(chunked_prefill=False)
+            )
+        ),
+    )
+    merged_qwen = _apply_worker_capabilities(no_tok_worker, build_default_capabilities())
+    assert merged_qwen.model.chunked_prefill is False
+    assert not merged_qwen.HasField("tokenizer")
+
+    class _InnerHfTokenizer:
+        eos_token_id = [151645]
+        bos_token_id = None
+        all_special_ids = [151645]
+
+        def __len__(self) -> int:
+            return 151936
+
+    real_tok = TransformersTokenizer(_InnerHfTokenizer())
+    with pytest.raises(NotImplementedError):
+        bool(real_tok)
+
+    tok_worker = SimpleNamespace(
+        _hf_model_dir=str(tmp_path),
+        tokenizer=real_tok,
+        engine=SimpleNamespace(
+            model_engine=SimpleNamespace(
+                attn_runtime_features=SimpleNamespace(chunked_prefill=False)
+            )
+        ),
+    )
+    merged_tok = _apply_worker_capabilities(tok_worker, build_default_capabilities())
+    assert merged_tok.model.chunked_prefill is False
+    assert merged_tok.HasField("tokenizer")
+    assert merged_tok.tokenizer.vocab_size == 151936
+    assert list(merged_tok.tokenizer.eos_token_ids) == [151645]
+    assert not merged_tok.tokenizer.HasField("bos_token_id")
+
+
+def test_check_fatal_error_reads_engine_error_once_per_tick(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_check_fatal_error must read _engine_fatal_error once so a racing error does not skip draining."""
+    from tensorrt_llm.executor.grpc import direct_runtime as rt_mod
+    from tensorrt_llm.executor.grpc.direct_adapter import DirectWorkerAdapter
+    from tensorrt_llm.executor.grpc.direct_runtime import (
+        DirectRuntime,
+        DirectRuntimeConfig,
+        _NativeServerProto,
+    )
+
+    ring_mod, svc_mod = native_mods
+    draining_calls: list[str] = []
+    fatal_calls: list[str] = []
+
+    class _FakeNative:
+        def ring_bridge(self) -> object:
+            return ring_mod.RingBridge(16)
+
+        def pop_session_events(self) -> list[object]:
+            return []
+
+        def enter_draining(self, message: str) -> None:
+            draining_calls.append(message)
+
+        def enter_dead(self, message: str) -> None:
+            pass
+
+    class _FakeAdapter:
+        pending_fatal_message: str | None = None
+
+        def has_live_entries(self) -> bool:
+            return True
+
+        def has_inflight_push(self) -> bool:
+            return False
+
+        def handle_fatal_error(self, message: str) -> None:
+            fatal_calls.append(message)
+
+        def notify_fatal_error(self, message: str) -> None:
+            pass
+
+    probes = iter([None, RuntimeError("late fatal")])
+    monkeypatch.setattr(rt_mod, "_engine_fatal_error", lambda _w: next(probes))
+    rt = DirectRuntime(
+        cast(BaseWorker, SimpleNamespace(_fatal_error=None)),
+        cast(_NativeServerProto, _FakeNative()),
+        ring_mod,
+        svc_mod,
+        adapter=cast(DirectWorkerAdapter, _FakeAdapter()),
+        config=DirectRuntimeConfig(fatal_drain_timeout_s=5.0),
+    )
+
+    rt._check_fatal_error()
+    assert draining_calls == []
+    assert fatal_calls == []
+
+    rt._check_fatal_error()
+    assert draining_calls == ["late fatal"]
+    assert fatal_calls == []
