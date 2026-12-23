@@ -74,7 +74,8 @@ pytestmark = pytest.mark.skipif(
     reason="the slot scatter runs on SM 100 / SM 103 / SM 107 with the CuTe DSL",
 )
 needs_gather = pytest.mark.skipif(
-    not _supported(), reason="the step-input gather runs on SM 100 / SM 103 with the CuTe DSL"
+    not _supported(),
+    reason="the step-input gather runs on SM 100 / SM 103 / SM 107 with the CuTe DSL",
 )
 
 
@@ -587,6 +588,21 @@ def test_contract():
     assert not op.SlotScatter().scatter(wide, *scatter[1:])
     torch.cuda.synchronize()
     assert not mismatches(before, b), "a declined call wrote"
+
+
+def test_is_supported_enables_sm107(monkeypatch):
+    """Both ``StepInputGather`` (``is_supported``) and ``SlotScatter`` allow SM 107."""
+    op = _op()
+    monkeypatch.setattr(op, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(op, "is_blackwell_datacenter", lambda: False)
+    monkeypatch.setattr(op, "get_sm_version", lambda: 107)
+    assert op.is_supported()
+    assert op.slot_scatter_supported()
+
+    monkeypatch.setattr(op, "get_sm_version", lambda: 90)
+    assert not op.is_supported()
+    assert not op.slot_scatter_supported()
 
 
 # ----------------------------------------------------------------------------------------------------------------

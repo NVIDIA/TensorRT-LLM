@@ -583,3 +583,38 @@ def test_replay_with_a_different_copier_issues_its_copies_eagerly(early):
     torch.cuda.synchronize()
     assert out[:16].tolist() == [77] * 16
     assert out[16:32].tolist() == [88] * 16
+
+
+@pytest.mark.parametrize("early", [False, True], ids=["prologue_copy", "early_copy"])
+def test_empty_final_segment_after_large_barrier_quiesces_graph_window(early: bool) -> None:
+    """Skip empty final segments in ``flush(in_graph=True)`` and clear the replay window.
+
+    An eager barrier near ``CAPACITY`` leaves fewer than ``data_start`` bytes in the slot.
+    """
+    copier, graph, (a, b, c), out = _graph_case(early)
+    pack = copier._pack
+    assert pack is not None
+    _step(copier, graph, (a, b, c), (list(range(16)), list(range(100, 116))))
+    torch.cuda.synchronize()
+    assert pack.ghost[: pack.HEADER_BYTES].any()
+
+    # Overwrite ``a`` so a stale replay window would restore the prior step's values.
+    a.fill_(-1)
+    table_dst = torch.zeros((7, 2048), dtype=torch.int32, device=_device())
+    table_src = torch.arange(7 * 2048, dtype=torch.int32).view(7, 2048)
+
+    with device_copy.active(copier):
+        device_copy.begin()
+        _copy(table_dst, table_src)
+        device_copy.barrier()
+        assert pack.CAPACITY - pack.seg == 2032
+        assert pack.used > pack.CAPACITY
+        device_copy.flush(in_graph=True)
+
+    assert not pack.ghost[: pack.HEADER_BYTES].any()
+    graph.replay()
+    copier.on_graph_replay()
+    torch.cuda.synchronize()
+    assert torch.equal(table_dst.cpu(), table_src)
+    assert a.eq(-1).all()
+    assert out[:16].eq(-1).all()
