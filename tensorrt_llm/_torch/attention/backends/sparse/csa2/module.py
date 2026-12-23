@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import nn
@@ -57,6 +57,9 @@ from .params import (
     q_fp8_scale_exponent,
 )
 from .sm103_support import is_sm103_device, sm103_aux_supported
+
+if TYPE_CHECKING:
+    from .backend import CSA2TrtllmAttention
 
 # GB300, cold L2: the dense CuTe DSL GEMM beats every native config of O-B (5120 x 8192) from
 # 384 rows; below, a native config is faster.
@@ -206,6 +209,8 @@ class DeepseekV41Attention(nn.Module):
     Native MXFP8 projections preserve checkpoint FP8 values and block scales.
     BF16 projections remain the default; cache quantization is independent.
     """
+
+    backend: CSA2TrtllmAttention
 
     def __init__(
         self,
@@ -1647,7 +1652,7 @@ class DeepseekV41Attention(nn.Module):
             from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 
             # The kernel rotates in FP32 in its epilogue, before the single BF16 rounding.
-            query = mxfp8_lowm_linear(
+            query: torch.Tensor = mxfp8_lowm_linear(
                 qr.contiguous(),
                 self.index_wq_b.weight,
                 self.index_wq_b.weight_scale,

@@ -22,7 +22,7 @@ import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal,
-                    Optional, Sequence, Union)
+                    Optional, Sequence, TypeGuard, Union)
 
 import numpy as np
 import torch
@@ -137,6 +137,8 @@ from .seq_slot_manager import SeqSlotManager
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
+    from tensorrt_llm.llmapi.llm_args import (DFlashDecodingConfig,
+                                              DSparkDecodingConfig)
 
     from ..recurrent_state_spec import RecurrentStateSpec
     from .kv_cache.remote_donor import RemoteMemDonor
@@ -166,6 +168,16 @@ _HELIX_AGG_FREE_GPU_MEMORY_FRACTION = 0.6
 # cross-rank MIN. TorchDist reduces scalars in float64, which holds 2**53
 # exactly (sys.maxsize would come back as 2**63).
 _NO_CTX_MLA_KV_LEN_CAP = 2**53
+
+
+def _is_dspark_config(
+        config: SpeculativeConfig) -> TypeGuard["DSparkDecodingConfig"]:
+    return config.spec_dec_mode.is_dspark()
+
+
+def _is_dflash_config(
+        config: SpeculativeConfig) -> TypeGuard["DFlashDecodingConfig"]:
+    return config.spec_dec_mode.is_dflash()
 
 
 def _cp_splits_kv(mapping: Mapping) -> bool:
@@ -1969,7 +1981,7 @@ class KvCacheCreator:
                                      output_config=trtllm.OutputConfig(),
                                      end_id=-1)
             if use_mrope(self._model_engine.model):
-                request.py_multimodal_data = {
+                multimodal_data = {
                     "mrope_config": {
                         "mrope_position_ids":
                         torch.zeros(3, 1, input_seq_len, dtype=torch.int32),
@@ -1977,7 +1989,8 @@ class KvCacheCreator:
                         torch.zeros(1, 1, dtype=torch.int32)
                     }
                 }
-            request.py_conversation_params = None
+                setattr(request, "py_multimodal_data", multimodal_data)
+            setattr(request, "py_conversation_params", None)
             requests.append(request)
             remaining_tokens -= input_seq_len
         if self._mapping.enable_attention_dp:
@@ -2959,7 +2972,7 @@ class KvCacheCreator:
                    None) != "csa2":
             return ()
         spec = self._speculative_config
-        if (spec is None or not spec.spec_dec_mode.is_dspark()
+        if (spec is None or not _is_dspark_config(spec)
                 or not spec.draft_is_embedded_in_target):
             return ()
         if not self._is_kv_cache_manager_v2:
@@ -3051,10 +3064,9 @@ class KvCacheCreator:
     def _unified_drafter_attention_backend(self) -> Optional[str]:
         """Resolved block-attention backend for DFlash or standalone DSpark."""
         spec_config = self._speculative_config
-        spec_dec_mode = spec_config.spec_dec_mode
-        if spec_dec_mode.is_dflash():
+        if _is_dflash_config(spec_config):
             return spec_config.attention_backend
-        if (not spec_dec_mode.is_dspark()
+        if (not _is_dspark_config(spec_config)
                 or spec_config.draft_is_embedded_in_target):
             return None
         backend = spec_config.attention_backend
@@ -3073,8 +3085,7 @@ class KvCacheCreator:
         layers through ``_get_embedded_draft_layer_specs``.
         """
         spec_config = self._speculative_config
-        spec_dec_mode = spec_config.spec_dec_mode
-        if (spec_dec_mode.is_dflash() or not spec_dec_mode.is_dspark()
+        if (_is_dflash_config(spec_config) or not _is_dspark_config(spec_config)
                 or spec_config.draft_is_embedded_in_target):
             return None
         return getattr(self._model_engine.model, "draft_model", None)
@@ -5854,13 +5865,19 @@ def _create_kv_cache_manager(
     return kv_cache_manager
 
 
+def _is_cold_page_config(
+    config: KvCacheCompressionConfig
+) -> TypeGuard[ColdPageQuantizationCompressionConfig]:
+    return config.algorithm == "quantization_for_cold_page"
+
+
 def validate_kv_cache_compression_compatibility(
     config: KvCacheCompressionConfig,
     kv_cache_config: KvCacheConfig,
     spec_config: Optional[SpeculativeConfig],
 ) -> None:
     """Reject unsupported KV-cache compression feature combinations."""
-    if config.algorithm == "quantization_for_cold_page":
+    if _is_cold_page_config(config):
         if config.quant == "nvfp4" and not is_sm_100f():
             raise UnsupportedError(
                 "NVFP4 cold-page quantization requires an SM100-family device "
@@ -5889,7 +5906,7 @@ def validate_kv_cache_compression_compatibility(
             "support speculative decoding with its current configuration"
             f"{guidance}")
     mode = spec_config.spec_dec_mode
-    if config.algorithm == "quantization_for_cold_page":
+    if _is_cold_page_config(config):
         supported = mode.is_mtp_eagle_one_model() or mode.is_eagle3_one_model()
         guidance = "one-model MTP-EAGLE or EAGLE3"
     else:
@@ -5942,7 +5959,7 @@ def create_kv_cache_compression_manager(
         raise ValueError(
             "KV-cache compression does not support HELIX context parallelism.")
 
-    if config.algorithm == "quantization_for_cold_page":
+    if _is_cold_page_config(config):
         if config.quant not in ("nvfp4", "turboquant"):
             raise NotImplementedError(
                 f"Unsupported cold-page quantization format {config.quant!r}")
@@ -6427,6 +6444,14 @@ def create_py_executor_resources(
         logger.warning(
             "scheduler_config.context_chunk_cap applies only to the KV cache "
             "manager V2 scheduler; it is ignored.")
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
+            and scheduler_config is not None
+            and (scheduler_config.context_demote_uncached_tokens is not None
+                 or scheduler_config.context_demote_max_iters is not None)):
+        logger.warning(
+            "scheduler_config.context_demote_uncached_tokens and "
+            "scheduler_config.context_demote_max_iters require the KV cache manager V2 scheduler."
+        )
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
         draft_kv_cache_manager = resources.get(
@@ -6460,6 +6485,12 @@ def create_py_executor_resources(
             # A disaggregated generation worker must not replay context locally.
             enable_recompute_pause=not is_disagg,
             context_scheduling_policy=context_scheduling_policy,
+            context_demote_uncached_tokens=(
+                scheduler_config.context_demote_uncached_tokens
+                if scheduler_config is not None else None),
+            context_demote_max_iters=(scheduler_config.context_demote_max_iters
+                                      if scheduler_config is not None else
+                                      None),
             context_starvation_iterations=scheduler_config.
             context_starvation_iterations
             if scheduler_config is not None else None,

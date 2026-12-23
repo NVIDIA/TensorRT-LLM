@@ -451,7 +451,7 @@ class RuntimeHooks:
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
     # engine's default margin (1 GiB). The KV cache budget does not change.
     torch_mem_safety_margin: Optional[int] = None
-    # With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0), the
+    # With long-prefill demotion enabled by config or environment, the
     # KV cache manager V2 scheduler classifies context requests by the prefix cache rather than
     # the router's estimate alone: an estimate above the threshold is checked once against the
     # radix tree (read-only probe), a request that already holds its cache is judged by its exact

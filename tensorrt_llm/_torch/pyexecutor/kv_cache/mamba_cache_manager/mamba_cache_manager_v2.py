@@ -1349,7 +1349,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._last_dummy_flags = None
 
         state_index_capacity = self.max_batch_size + self._num_reserved_dummy_slots
-        self._state_indices_buffer = DeviceCopyBuffer(
+        self._state_indices_buffer: DeviceCopyBuffer = DeviceCopyBuffer(
             torch.zeros([state_index_capacity], dtype=torch.int32, device="cuda"),
             site=CopySite.RECURRENT_STATE_INDICES,
             pin_memory=prefer_pinned(),
@@ -1358,7 +1358,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             [state_index_capacity], dtype=torch.int32, pin_memory=prefer_pinned()
         )
 
-        self._dummy_request_mask_buffer = DeviceCopyBuffer(
+        self._dummy_request_mask_buffer: DeviceCopyBuffer | None = DeviceCopyBuffer(
             torch.zeros(state_index_capacity, dtype=torch.bool, device="cuda"),
             site=CopySite.RECURRENT_DUMMY_MASK,
             pin_memory=prefer_pinned(),

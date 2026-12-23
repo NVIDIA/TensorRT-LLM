@@ -2709,7 +2709,7 @@ class DeepseekV41Model(DeepseekV4Model):
         if not isinstance(counts, (list, tuple)) or not exchange.takes(counts):
             self._engram_adp_round = None
             return None
-        engram = self.layers[layer_id].engram
+        engram: DeepseekV41Engram = self.layers[layer_id].engram
         table = engram.multi_head_embedding
         if dtype != table.dtype:
             raise ValueError(

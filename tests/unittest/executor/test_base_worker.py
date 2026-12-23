@@ -1939,6 +1939,7 @@ def test_other_ranks_pack_final_responses_and_the_leader_forwards_them(
             9: 109
         })
     worker._results_lock = RLock()
+    worker._streaming_clients = None
     worker._pop_result = MethodType(BaseWorker._pop_result, worker)
 
     AwaitResponseHelper(worker).handle_for_ipc_batched([packed])
@@ -1997,6 +1998,7 @@ def test_leader_sends_packed_finals_after_the_rest_of_a_drain(
             2: 102
         })
     worker._results_lock = RLock()
+    worker._streaming_clients = None
     worker._pop_result = MethodType(BaseWorker._pop_result, worker)
 
     AwaitResponseHelper(worker).handle_for_ipc_batched(drained)
