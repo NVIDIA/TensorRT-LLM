@@ -154,6 +154,8 @@ from .hang_detector import (HangDetector, distributed_warmup_guard,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
 from .iteration_stats import IterationStatsRecord
+from .kv_cache.async_prefix_onboarding import (AsyncPrefixOnboarder,
+                                               create_async_prefix_onboarder)
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
@@ -1123,6 +1125,9 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    # Side-stream onboarding of waiting requests' lower-tier prefixes
+    # (kv_cache_config.enable_async_prefix_onboarding); set at construction.
+    _async_prefix_onboarder: Optional[AsyncPrefixOnboarder] = None
     # Device memory in use as read for the last measured record, or at startup
     # before the first one. Zero-duration records (idle heartbeats, queue
     # snapshots) report it instead of querying CUDA, which can be unavailable
@@ -1686,6 +1691,13 @@ class PyExecutor:
         # context resources before transfer or response handling can terminate
         # a request.
         self._prefetched_request_ids: set[int] = set()
+        # `is True`: test stand-ins may mock the manager.
+        if (self._is_kv_manager_v2 and
+                self.kv_cache_manager.enable_async_prefix_onboarding is True):
+            self._async_prefix_onboarder = create_async_prefix_onboarder(
+                self.kv_cache_manager,
+                self.dist,
+                enable_attention_dp=self.enable_attention_dp)
         self.enable_kv_cache_events = (
             self.kv_cache_manager.event_buffer_max_size > 0 or getattr(
                 self.kv_cache_manager, "streaming_kv_events_enabled", False))
@@ -4541,6 +4553,9 @@ class PyExecutor:
         closed; no partially released request is safe for inference.
         """
         torch.cuda.synchronize()
+        # Staging caches of held requests serve no request; release them too.
+        if self._async_prefix_onboarder is not None:
+            self._async_prefix_onboarder.close()
         self._sleep_padding_dummies = []
         self._sleep_guard_managers = []
         for runner in self._sleep_graph_runners():
@@ -5987,6 +6002,10 @@ class PyExecutor:
         keepalive = getattr(self, "_gpu_keepalive", None)
         if keepalive is not None:
             keepalive.close()
+
+        # The KV cache manager cannot shut down while a staging cache is open.
+        if self._async_prefix_onboarder is not None:
+            self._async_prefix_onboarder.close()
 
         for i in range(self.num_micro_batches):
             try:
@@ -8001,6 +8020,9 @@ class PyExecutor:
         self._pad_attention_dp_dummy_request()
 
         self._prefetch_for_context_requests()
+        if self._async_prefix_onboarder is not None:
+            # Holds or releases context requests before scheduling.
+            self._async_prefix_onboarder.before_schedule(self.active_requests)
 
         if self.drafter is not None:
             # Honor permanent disable flag based on rolling acceptance first
@@ -10872,6 +10894,9 @@ class PyExecutor:
                     assert sample_state is not None, "Sampling failed"
                     if io_gate is not None:
                         io_gate.resume()
+                    if self._async_prefix_onboarder is not None:
+                        # Next prefix chunk, behind this step's GPU work.
+                        self._async_prefix_onboarder.after_sample()
 
                     # Handle guided decoder errors after _sample_async to avoid state conflicts.
                     # If called before, failed requests would be marked as GENERATION_COMPLETE,

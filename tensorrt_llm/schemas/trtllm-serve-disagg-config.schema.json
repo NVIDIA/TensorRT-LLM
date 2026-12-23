@@ -6757,6 +6757,13 @@
           "title": "Dtype",
           "type": "string"
         },
+        "enable_async_prefix_onboarding": {
+          "default": false,
+          "description": "Copy the reusable prefix of a waiting context request from the host or disk tier to the GPU before admission. The copies run in chunks on a side stream, so running generation requests do not wait for them. Requires KV cache manager v2, block reuse and a host or disk tier. Has no effect with attention data parallelism, pipeline or context parallelism, a remote cache level, locality domains or KV pool rebalance.",
+          "status": "prototype",
+          "title": "Enable Async Prefix Onboarding",
+          "type": "boolean"
+        },
         "enable_block_reuse": {
           "default": true,
           "description": "Controls if KV cache blocks can be reused for different requests.",

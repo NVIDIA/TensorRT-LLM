@@ -2878,6 +2878,8 @@ class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
     enable_kv_pool_rebalance: bool = False
+    # kv_cache_config.enable_async_prefix_onboarding; on the class for the same reason.
+    enable_async_prefix_onboarding: bool = False
     # The model's generation-init completion reservation opt-in
     # (RuntimeHooks.disagg_gen_completion_reservation, passed by the KV cache creator).
     gen_completion_reservation: bool = False
@@ -4449,6 +4451,11 @@ class KVCacheManagerV2(BaseResourceManager):
         # Rebalancing grows pools in place after startup; attention sizes the KV pool
         # extents it keeps across steps by it.
         self.enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
+        # The executor stages waiting requests' lower-tier prefixes on a side stream
+        # (AsyncPrefixOnboarder). getattr: test stand-ins pass configs without the field.
+        self.enable_async_prefix_onboarding = (
+            getattr(kv_cache_config, "enable_async_prefix_onboarding", False) is True
+        )
         self.disk_prefetch_num_reqs = kv_cache_config.disk_prefetch_num_reqs
         # With no eviction tier and a connector or the configuration asking for
         # it, an admitted full-attention request must keep the pages it needs
@@ -9563,6 +9570,28 @@ class KVCacheManagerV2(BaseResourceManager):
             ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)),
             self._context_reuse_tokens(req),
         )
+
+    def context_reuse_lookup(
+        self, req: LlmRequest
+    ) -> tuple[ReuseScope, Sequence[TokenIdExt]] | None:
+        """Reuse scope and lookup tokens of the claim `prepare_context` makes for ``req``.
+
+        For a caller that stages the prefix of a waiting request before its admission
+        (`AsyncPrefixOnboarder`). ``None`` when there is nothing to stage: reuse is off,
+        the request already holds a cache, the KV connector may serve it, or the claim
+        is shorter than one block.
+        """
+        if (
+            not self.enable_block_reuse
+            or req.py_request_id in self.kv_cache_map
+            or self._connector_may_serve(req)
+        ):
+            return None
+        tokens = self._context_reuse_tokens(req, self.context_reuse_claim_limit(req))
+        if len(tokens) < self.tokens_per_block:
+            return None
+        scope = ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt))
+        return scope, tokens
 
     def probe_connector_prefix(self, req: LlmRequest, num_computed_tokens: int) -> int | None:
         """Tokens past ``num_computed_tokens`` the KV connector could load for ``req``.
