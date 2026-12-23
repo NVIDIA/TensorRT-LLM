@@ -668,7 +668,7 @@ class SingleLayerMoeLoadBalancer:
         self.func_called_count["update_local_statistic"] += 1
         if self.updates_enabled:
             if self.local_statistic_tensor is None:
-                self.local_statistic_tensor = torch.empty(
+                self.local_statistic_tensor = torch.zeros(
                     (self.expert_count, ),
                     dtype=torch.int32,
                     device=torch.device('cuda'))
@@ -718,11 +718,8 @@ class SingleLayerMoeLoadBalancer:
         self.func_called_count["update_statistic_with_gathered_statistic"] += 1
 
         def _update_statistic():
-            global_statistic_info = torch.sum(gathered_local_statistic_tensor,
-                                              dim=0,
-                                              dtype=torch.int32)
             torch.ops.trtllm.moe_hierarchical_statistic_update(
-                global_statistic_info, self.statistic_flag_tensor,
+                gathered_local_statistic_tensor, self.statistic_flag_tensor,
                 self.single_layer_load_balancer_ptr)
 
         if self.updates_enabled:
@@ -1287,14 +1284,24 @@ adaptive_only_moe_model_arch_list = [
     'KimiK31ForConditionalGeneration',
 ]
 
+# Architectures the engine balances under per-layer dynamic EPLB only: their MoE
+# layers bind their own weights to its arena (per_layer_dynamic_eplb/live_planes.py).
+per_layer_dynamic_only_moe_model_arch_list = [
+    'KimiK31ForConditionalGeneration',
+]
+
 
 def _balances_architecture(architecture: Optional[str], mode: str) -> bool:
     """Whether the engine balances ``architecture`` under the EPLB config's
     ``mode``: an architecture of ``moe_model_arch_list`` under any mode, one of
-    ``adaptive_only_moe_model_arch_list`` under ``adaptive`` only."""
-    return architecture in moe_model_arch_list or (
-        mode == "adaptive"
-        and architecture in adaptive_only_moe_model_arch_list)
+    ``adaptive_only_moe_model_arch_list`` under ``adaptive`` only, and one of
+    ``per_layer_dynamic_only_moe_model_arch_list`` under ``per_layer_dynamic``
+    only."""
+    return (architecture in moe_model_arch_list
+            or (mode == "adaptive"
+                and architecture in adaptive_only_moe_model_arch_list)
+            or (mode == "per_layer_dynamic"
+                and architecture in per_layer_dynamic_only_moe_model_arch_list))
 
 
 #: The EPLB modes ``moe_load_balancer_mode`` reports.
@@ -1322,19 +1329,23 @@ def moe_load_balancer_mode(model_config,
         EPLB, ``"adaptive"`` for adaptive EPLB, and None when no balancer is
         created: no ``moe_load_balancer`` config, an architecture the mode
         does not balance (outside ``moe_model_arch_list``, or of
-        ``adaptive_only_moe_model_arch_list`` under another mode than
-        adaptive), a single EP rank, or smart routing
-        (``moe_cluster_size > 1``).
+        ``adaptive_only_moe_model_arch_list`` or
+        ``per_layer_dynamic_only_moe_model_arch_list`` under another mode
+        than its own), a single EP rank, smart routing
+        (``moe_cluster_size > 1``), or per-layer dynamic EPLB with MoE TP
+        (``moe_tp_size != 1``).
     """
     config = model_config.moe_load_balancer
     if config is None or mapping is None:
         return None
+    mode = getattr(config, "mode", "standard")
     architectures = getattr(model_config.pretrained_config, "architectures",
                             None) or [None]
-    mode = getattr(config, "mode", "standard")
     if not _balances_architecture(architectures[0], mode):
         return None
     if mapping.moe_ep_size <= 1 or mapping.moe_cluster_size > 1:
+        return None
+    if mode == "per_layer_dynamic" and mapping.moe_tp_size != 1:
         return None
     if mode == "standard":
         return "online" if config.layer_updates_per_iter > 0 else "static"
@@ -1365,6 +1376,10 @@ def maybe_create_moe_load_balancer(
         if using_smart_router:
             raise ValueError(f"{name} EPLB is incompatible with smart routing "
                              "(moe_cluster_size > 1)")
+        if mode == "per_layer_dynamic" and mapping.moe_tp_size != 1:
+            # Each EP group plans its helper slots alone, but the combine reduces across MoE TP.
+            raise ValueError("per-layer dynamic EPLB requires moe_tp_size 1, "
+                             f"got {mapping.moe_tp_size}")
     if getattr(config, "warmup_placement", None) is not None:
         if not in_supported_model_arch:
             raise ValueError(

@@ -116,8 +116,9 @@ class CopySite(CopySiteEnum):
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
     # Decoder inputs: host position ids.
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
-    # Decoder inputs: a context pass's prompt-embedding rows and the input rows they overwrite.
-    PROMPT_EMBEDS_DST_ROWS = ("inputs.prompt_embeds_dst_rows", Direction.H2D)
+    # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds
+    # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
+    PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
@@ -141,6 +142,8 @@ class CopySite(CopySiteEnum):
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
+    # LogitEditState: which slots' edited target logits are shifted by their row maximum.
+    SPEC_LOGIT_SHIFT_ROWS = ("spec.logit_shift_rows", Direction.H2D)
 
 
 class PrologueOp(Protocol):
@@ -391,9 +394,18 @@ class _Pack:
         check: bool,
         parallel_scatter: bool = False,
         in_graph: Optional[InGraph] = None,
+        *,
+        numa_local_pinned_buffers: bool = False,
     ) -> None:
+        if numa_local_pinned_buffers:
+            from tensorrt_llm._torch.pyexecutor.numa_pinned import pinned_buffer_factories
+
+            host_empty, host_zeros = pinned_buffer_factories(device)
+        else:
+            host_empty, host_zeros = torch.empty, torch.zeros
+
         self.host = [
-            torch.empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
+            host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
         ]
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
@@ -446,7 +458,7 @@ class _Pack:
             self.staged_ready.record(self.copy_stream)
             self.prologue_done.record(self.copy_stream)
         if in_graph is not None:
-            self.ghost = torch.zeros(
+            self.ghost = host_zeros(
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
@@ -766,11 +778,27 @@ class DeviceCopier:
     ``expect_landed``; any other early reader reads the poison.
     """
 
-    def __init__(self, plan: CopyPlan, device: torch.device) -> None:
+    def __init__(
+        self, plan: CopyPlan, device: torch.device, *, numa_local_pinned_buffers: bool = False
+    ) -> None:
+        """Create the copier for one engine.
+
+        Args:
+            plan: Copy sites and flush rules for the engine.
+            device: CUDA device that receives the copies.
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the merge pack's
+                pinned host buffers. Defaults to False.
+        """
         self.plan = plan
         self.check = CHECK_MODE
         self._pack = (
-            _Pack(device, self.check, plan.parallel_scatter, plan.final_flush)
+            _Pack(
+                device,
+                self.check,
+                plan.parallel_scatter,
+                plan.final_flush,
+                numa_local_pinned_buffers=numa_local_pinned_buffers,
+            )
             if plan.merge
             else None
         )

@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from ..attention.backends.sparse.qsa.prims_ts_core import \
         PrimsTSGraphResources
     from ..modules.engram import EngramPreReplayHook
+    from .multistep_decode_graph import (DecodeGraphInputs, DecodeGraphOutputs,
+                                         MultistepDecodeGraph)
 
 
 # Opt-in: catches attn_metadata/spec_metadata tensors rebound between capture
@@ -405,6 +407,12 @@ class CUDAGraphRunner:
     # Set for a capture pass whose shapes were all warmed by the warmup-only
     # pass: capture() then starts without an eager forward.
     skip_capture_warmup: bool = False
+    multistep_enabled = False
+    last_multistep_replay_key: KeyType | None = None
+    _multistep_chain: "MultistepDecodeGraph | None" = None
+    _multistep_chain_key: KeyType | None = None
+    _multistep_chain_signature: tuple | None = None
+    _multistep_capture_failure: tuple[tuple, int] | None = None
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -438,6 +446,10 @@ class CUDAGraphRunner:
         self._pre_replay_hooks: List[Callable[
             [KeyType, int, Dict[str, Any], Dict[str, Any]], None]] = []
         self._pre_replay_position_ids: Optional[torch.Tensor] = None
+        # What the MRoPE delta read-slot buffer is known to hold: (buffer address, the dummy seq
+        # slot, leading rows). Only replay() writes the buffer; it skips refilling rows that
+        # already hold the dummy slot.
+        self._mrope_dummy_rows: Optional[Tuple[int, int, int]] = None
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
@@ -702,6 +714,15 @@ class CUDAGraphRunner:
             return self.sparse_config.seq_len_threshold
         return None
 
+    @property
+    def short_seq_len_limit(self) -> int | None:
+        """Last total length the short graph can serve, including speculative headroom."""
+        threshold = self.short_long_seq_len_threshold
+        if threshold is None:
+            return None
+        from ..speculative import get_num_extra_kv_tokens
+        return threshold - get_num_extra_kv_tokens(self.spec_config)
+
     def _get_seq_len_mode(
         self,
         batch: ScheduledRequests,
@@ -714,26 +735,9 @@ class CUDAGraphRunner:
         that the decoder runner temporarily placed in the generation list. It is
         empty for the existing generation-only path.
         """
-        if self.short_long_seq_len_threshold is not None:
-            # Some sparse attention algorithms need to use different forward paths for short and long sequences.
-            # For example, the DSA can skip the MQA and Top-K in the indexer for short sequences to reduce the
-            # computational overhead. To support this feature, we need to capture separate CUDA graphs for short
-            # and long sequences. We need to first collect the sequence length of the requests and then determine
-            # the sequence length mode. For long sequences, use the default maximum sequence length. For short
-            # sequences, use the sequence length threshold as the maximum sequence length.
-            # Determine the sequence length mode.
-            from ..speculative import get_num_extra_kv_tokens
-            num_extra_kv_tokens = get_num_extra_kv_tokens(self.spec_config)
-            max_seq_len = self._max_total_seq_len(batch, new_tensors_device,
-                                                  promoted_context_request_ids)
-            if max_seq_len <= self.short_long_seq_len_threshold - num_extra_kv_tokens:
-                short_seq_len_mode = True
-            else:
-                short_seq_len_mode = False
-        else:
-            # For non-sparse attention or sparse attention that does not need separate short and long CUDA graphs,
-            # use the default sequence length mode.
-            short_seq_len_mode = False
+        limit = self.short_seq_len_limit
+        short_seq_len_mode = limit is not None and self._max_total_seq_len(
+            batch, new_tensors_device, promoted_context_request_ids) <= limit
         return short_seq_len_mode
 
     def get_graph_key(
@@ -992,10 +996,10 @@ class CUDAGraphRunner:
         the step's shape and the variants already settled, whatever the
         earlier ones are.
         """
+        if self._capture_allowed or key in self.graph_metadata:
+            return key
         shape = key._replace(variants=())
         for index in reversed(range(len(key.variants))):
-            if self._capture_allowed or key in self.graph_metadata:
-                return key
             settled = key.variants[index + 1:]
             captured = sorted({
                 captured_key.variants[index]
@@ -1009,6 +1013,8 @@ class CUDAGraphRunner:
                 key.variants[index], captured))
             key = key._replace(variants=key.variants[:index] + (value, ) +
                                settled)
+            if index and key in self.graph_metadata:
+                return key
         return key
 
     def _ragged_verify_bucket(self, batch: ScheduledRequests) -> Optional[int]:
@@ -1256,12 +1262,13 @@ class CUDAGraphRunner:
             return None, None, None
         if is_mixed_encoder_decoder:
             key = self._get_compatible_mixed_encoder_decoder_key(key)
-        if key.variants:
+        graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is None and key.variants and not self._capture_allowed:
             key = self._get_compatible_variant_key(key)
-
-        if key in self.graph_metadata:
-            return self.graph_metadata[key][
-                "attn_metadata"], self.graph_metadata[key]["spec_metadata"], key
+            graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is not None:
+            return graph_metadata["attn_metadata"], graph_metadata[
+                "spec_metadata"], key
 
         # Capturing a mixed graph on a live batch would execute its KV-cache
         # writes during graph warmup/capture and could resize shared attention
@@ -1492,7 +1499,9 @@ class CUDAGraphRunner:
             if self.is_warmup_only:
                 return output
 
-            graph = torch.cuda.CUDAGraph()
+            keep_graph = self._multistep_key_eligible(key)
+            graph = torch.cuda.CUDAGraph(
+                keep_graph=True) if keep_graph else torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
             # setup/capture; release its reference before entering.
             output = None
@@ -1525,6 +1534,8 @@ class CUDAGraphRunner:
                 output = forward_fn(capture_inputs)
 
             try:
+                if keep_graph:
+                    graph.instantiate()
                 if len(HOSTFUNC_USER_DATA_HANDLES) > num_hostfuncs:
                     self._hostfunc_graph_keys.add(key)
                 if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
@@ -1558,6 +1569,31 @@ class CUDAGraphRunner:
             device_copy.copy(site, dst, src)
         else:
             step_inputs.copy_(dst, src)
+
+    def on_engine_memory_change(self) -> None:
+        """Forget cached buffer contents when the backing memory can change at the same address."""
+        self._mrope_dummy_rows = None
+
+    def _fill_mrope_dummy_slots(self, buf: torch.Tensor, num_slots: int,
+                                dummy_slot: int) -> None:
+        """Fill the first ``num_slots`` MRoPE delta read slots with the dummy seq slot, unless
+        they already hold it: a generation-only decode step without multimodal requests
+        omits the slots on every replay, and the fill is then a launch a step that rewrites
+        the same values. Every other write of the buffer is replay()'s copy, which forgets
+        what it held; a capture never writes it."""
+        known = self._mrope_dummy_rows
+        if (known is not None and known[0] == buf.data_ptr()
+                and known[1] == dummy_slot and known[2] >= num_slots
+                and not torch.cuda.is_current_stream_capturing()):
+            return
+        buf[:num_slots].fill_(dummy_slot)
+        if torch.cuda.is_current_stream_capturing():
+            return
+        rows = num_slots
+        if (known is not None and known[0] == buf.data_ptr()
+                and known[1] == dummy_slot):
+            rows = max(rows, known[2])
+        self._mrope_dummy_rows = (buf.data_ptr(), dummy_slot, rows)
 
     @record_workflow_scope("trtllm::cuda_graph_replay",
                            metadata_factory=_decoder_replay_workflow_metadata)
@@ -1662,6 +1698,7 @@ class CUDAGraphRunner:
                                                   shape[0]].copy_(
                                                       mrope_delta_read_seq_slots,
                                                       non_blocking=True)
+                self._mrope_dummy_rows = None
             else:
                 # Omission means every slot reads the dummy seq slot's
                 # permanently-zero delta (DecoderInputPreparer's mrope_dummy_seq_slot
@@ -1672,7 +1709,8 @@ class CUDAGraphRunner:
                     "dummy seq slot instead of copying real values.")
                 mrope_dummy_seq_slot = get_mrope_dummy_seq_slot(
                     self.config.max_num_tokens, self.config.mapping.pp_size)
-                static_tensors['mrope_delta_read_seq_slots'][:num_slots].fill_(
+                self._fill_mrope_dummy_slots(
+                    static_tensors['mrope_delta_read_seq_slots'], num_slots,
                     mrope_dummy_seq_slot)
         else:
             expected_position_ids_shape = (1, seqlen)
@@ -1748,8 +1786,62 @@ class CUDAGraphRunner:
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
         output_ref = self.graph_outputs[key]
+        if self.multistep_enabled:
+            self.last_multistep_replay_key = key if self._multistep_key_eligible(
+                key) else None
 
         return output_ref
+
+    def _multistep_key_eligible(self, key: KeyType) -> bool:
+        return (self.multistep_enabled and key.batch_size == 1
+                and key.draft_len > 0 and key.num_contexts == 0
+                and key.is_all_greedy_sample and not key.temperature_only
+                and key.ragged_verify_bucket is None and not key.use_lora_graph)
+
+    def prepare_multistep_chain(
+            self, inputs: "DecodeGraphInputs", outputs: "DecodeGraphOutputs",
+            tensors: tuple[torch.Tensor, ...],
+            followups: int) -> "MultistepDecodeGraph | None":
+        """Prepare a bounded chain for the last replay without launching additional work."""
+        from .multistep_decode_graph import MultistepDecodeGraph
+
+        key = self.last_multistep_replay_key
+        if (key is None or key not in self.graphs or self._pre_replay_hooks
+                or key in self._hostfunc_graph_keys
+                or key in self._step_input_prologue_keys
+                or key in self._prologue_copiers):
+            logger.info_once(
+                "Multi-step graph requires a child without host callbacks or input copies",
+                key="multistep_requires_self_contained_child")
+            return None
+        signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
+        if signature != self._multistep_chain_signature:
+            failure = self._multistep_capture_failure
+            attempts = failure[
+                1] if failure is not None and failure[0] == signature else 0
+            if attempts >= 2:
+                return None
+            self._close_multistep_chain()
+            try:
+                self._multistep_chain = MultistepDecodeGraph(
+                    self.graphs[key], inputs, outputs, followups)
+                # Instantiation can fail and leave a parent that still needs cleanup.
+                self._multistep_chain_key = key
+                self._multistep_chain.instantiate()
+            except Exception:
+                self._multistep_capture_failure = (signature, attempts + 1)
+                raise
+            self._multistep_chain_signature = signature
+            self._multistep_capture_failure = None
+        return self._multistep_chain
+
+    def _close_multistep_chain(self) -> None:
+        # A partial close can destroy the executable but leave the parent.
+        self._multistep_chain_signature = None
+        if self._multistep_chain is not None:
+            self._multistep_chain.close()
+            self._multistep_chain = None
+            self._multistep_chain_key = None
 
     def _max_padded_batch_size(self) -> int:
         """Largest padded batch size ``_get_padded_batch`` may choose.
@@ -2388,6 +2480,15 @@ class CUDAGraphRunner:
 
     def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
         """Retire selected captures after their last replay has completed."""
+        if self._multistep_chain_key is not None and matches(
+                self._multistep_chain_key):
+            self._close_multistep_chain()
+        if (self._multistep_capture_failure is not None
+                and matches(self._multistep_capture_failure[0][0])):
+            self._multistep_capture_failure = None
+        if self.last_multistep_replay_key is not None and matches(
+                self.last_multistep_replay_key):
+            self.last_multistep_replay_key = None
         for key in tuple(self.graphs):
             if not matches(key):
                 continue
@@ -2422,6 +2523,9 @@ class CUDAGraphRunner:
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
+        self._close_multistep_chain()
+        self._multistep_capture_failure = None
+        self.last_multistep_replay_key = None
         graph_pool = self.memory_pool
         # PrimTS scratch was allocated before capture and can still be in use
         # by asynchronously queued replays.
@@ -2447,6 +2551,7 @@ class CUDAGraphRunner:
             meta_buffers.clear_all()
         self._hostfunc_graph_keys.clear()
         self._pre_replay_position_ids = None
+        self._mrope_dummy_rows = None
         self._step_input_prologue_keys.clear()
         self._prologue_copiers.clear()
         self.reset_padding_dummies()

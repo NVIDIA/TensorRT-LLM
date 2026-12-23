@@ -14,16 +14,21 @@
 # limitations under the License.
 
 import gc
+import multiprocessing
 import os
 import pickle  # nosec B403
+import socket
 import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterator
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import wait as wait_futures
+from contextlib import ExitStack, closing
 from pathlib import Path
-from typing import List, Optional
+from queue import Empty
+from typing import Any, List, Optional
 
 import zmq
 
@@ -47,8 +52,8 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
-                    RequestError, WorkerCommIpcAddrs,
-                    _check_collective_rpc_guard)
+                    RequestError, RequestRejectedError, SupervisedWorkerConfig,
+                    WorkerCommIpcAddrs, _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
 
@@ -141,8 +146,10 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         return [getattr(self, method)(*args, **(kwargs or {}))]
 
     def start_thread(self, thread: ManagedThread) -> None:
+        is_reload_leader = getattr(self, "_is_forward_hot_reload_leader", None)
         if not (self.engine.can_enqueue_requests()
-                or self._is_checkpoint_leader()):
+                or self._is_checkpoint_leader() or
+                (callable(is_reload_leader) and is_reload_leader())):
             return
         if thread.is_alive():
             return
@@ -159,8 +166,24 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 return
             thread.start()
 
+    supervised_config: Optional[SupervisedWorkerConfig] = None
+    publisher_failure: Optional[Future] = None
+    _publisher_stop_timed_out = False
+    _tokenizer_dir: Optional[str] = None
+
     def await_response_task(self) -> bool:
-        return self._await_response_helper()
+        if self.publisher_failure is None:
+            return self._await_response_helper()
+        try:
+            if self._await_response_helper():
+                return True
+            error = getattr(self.engine, "_event_loop_error", None)
+            raise RuntimeError(
+                "Supervised publisher stopped unexpectedly") from error
+        except Exception as exc:
+            # Return False so ManagedThread cannot retry a failed publication.
+            self.publisher_failure.set_exception(exc)
+            return False
 
     def start(self):
         # Stats and KV events are now fetched on-demand via RPC,
@@ -198,6 +221,9 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                     try:
                         thread = getattr(self, "await_response_thread", None)
                         if thread is not None and thread.is_alive():
+                            if self._publisher_stop_timed_out:
+                                raise RuntimeError(
+                                    "Response publisher is still running")
                             thread.stop()
                             thread.join()
 
@@ -332,6 +358,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         if self.engine is not None:
             thread = getattr(self, "await_response_thread", None)
             if thread is not None and thread.is_alive():
+                if self._publisher_stop_timed_out:
+                    raise RuntimeError("Response publisher is still running")
                 thread.stop()
                 thread.join()
 
@@ -406,6 +434,68 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 self.engine.wait_shutdown()
 
 
+def _supervised_requests(request_queue: IpcQueue, owner_queue: IpcQueue,
+                         worker: GenerationExecutorWorker) -> Iterator[object]:
+    """Wake intake on publisher failure even if both ZMQ sockets stay idle."""
+    failure = worker.publisher_failure
+    assert failure is not None
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        # Closing the writer makes the reader ready without sharing a ZMQ socket.
+        failure.add_done_callback(lambda _: writer.close())
+        yield from _poll_supervised_requests(request_queue, owner_queue, worker,
+                                             reader.fileno(), failure)
+
+
+def _poll_supervised_requests(request_queue: IpcQueue, owner_queue: IpcQueue,
+                              worker: GenerationExecutorWorker, wake_fd: int,
+                              failure: Future) -> Iterator[object]:
+    from .zmq_wire.transport import (ChannelTag, FrameFormatError,
+                                     unpack_raw_frame)
+    from .zmq_wire.worker_bridge import (FrontendPermissionError,
+                                         worker_decode_raw_frame)
+
+    poller = zmq.Poller()
+    poller.register(wake_fd, zmq.POLLIN)
+    poller.register(request_queue.socket, zmq.POLLIN)
+    poller.register(owner_queue.socket, zmq.POLLIN)
+    while True:
+        # Hold no request while the next poll() blocks.
+        frame = items = item = payload = None
+        ready = dict(poller.poll())
+        if failure.done():
+            failure.result()
+        try:
+            if owner_queue.socket in ready:
+                frame = owner_queue.get(timeout=0)
+                tag, sub_tag, payload = unpack_raw_frame(frame.data,
+                                                         owner_queue.hmac_key,
+                                                         verify_hmac=False)
+                if (tag, sub_tag, payload) == (ChannelTag.SHUTDOWN_SENTINEL, 0,
+                                               b""):
+                    return
+            if request_queue.socket not in ready:
+                continue
+            frame = request_queue.get(timeout=0)
+            items = worker_decode_raw_frame(frame.data,
+                                            request_queue.hmac_key,
+                                            worker=worker,
+                                            strict=True,
+                                            verify_hmac=False)
+        except Empty:
+            continue
+        except (FrameFormatError, StrictProtoWireError,
+                FrontendPermissionError) as exc:
+            logger.warning(str(exc))
+            continue
+        for item in items:
+            if failure.done():
+                failure.result()
+            if item is None:
+                return
+            yield item
+
+
 def _incoming_requests(
     request_queue: IpcQueue,
     worker: BaseWorker | None = None,
@@ -445,13 +535,20 @@ def _incoming_requests(
                 yield pickle.loads(payload)  # nosec B301
         else:
             yield msg
+        # Hold no request while the next get() blocks.
+        msg = item = payload = None
 
 
 _AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
+_RELAY_QUIT_SHUTDOWN_TIMEOUT_S = 5.0
 
 
 def _run_worker_pre_barrier_prelude(llm_args: Optional[BaseLlmArgs]) -> None:
-    """Replay env overrides, configure MoE launch queues, and sync MPI ranks."""
+    """Replay env overrides, configure MoE launch queues, and sync MPI ranks.
+
+    Keep in sync with the inline pre-barrier prelude in ``worker_main`` (kept
+    inline there so ``worker_main`` retains its standalone launch-queue flow).
+    """
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
     if llm_args is not None and llm_args.env_overrides:
         # MPI may have cached the parent's environment before this worker was
@@ -542,6 +639,88 @@ def _maybe_disable_worker_gc() -> None:
             torch._dynamo.config.run_gc_after_compile = False
 
 
+def _postproc_pool_context() -> Optional[multiprocessing.context.BaseContext]:
+    """Return the multiprocessing context of the postprocess worker pool.
+
+    A postprocess worker must be a forked copy of this process. With another
+    start method, each worker is a new interpreter that imports the package
+    again in the environment of an MPI rank. On a platform that has no
+    ``fork`` start method, return ``None``, which selects the default context.
+    """
+    if "fork" in multiprocessing.get_all_start_methods():
+        return multiprocessing.get_context("fork")
+    return None
+
+
+def _terminate_postproc_pools(pools: Sequence[ProcessPoolExecutor]) -> None:
+    """Terminate child processes in the given postprocess pools without blocking shutdown."""
+    for pool in pools:
+        procs = list((getattr(pool, "_processes", None) or {}).values())
+        for proc in procs:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        for proc in procs:
+            try:
+                proc.join(timeout=1.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=0.5)
+            except OSError:
+                pass
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _start_relay_postproc_pools(
+    shm_relay: Any,
+    result_queues: Sequence[Any],
+    proxy_result_addrs: Sequence[tuple[str, Optional[bytes]]],
+    postproc_worker_config: PostprocWorkerConfig,
+    is_shutting_down: Callable[[], bool],
+) -> tuple[list[ProcessPoolExecutor], list[Future[Any]]]:
+    """Spawn one single-worker ``ProcessPoolExecutor`` per lane for crash isolation."""
+    pools: list[ProcessPoolExecutor] = []
+    futures: list[Future[Any]] = []
+    mp_context = _postproc_pool_context()
+    try:
+        for wid in range(postproc_worker_config.num_postprocess_workers):
+            pool = ProcessPoolExecutor(max_workers=1, mp_context=mp_context)
+            pools.append(pool)
+            fut = pool.submit(
+                postproc_worker_main,
+                result_queues[wid].address,
+                proxy_result_addrs,
+                postproc_worker_config.postprocess_tokenizer_dir,
+                PostprocWorker.default_record_creator,
+                postproc_worker_config.post_processor_hook,
+            )
+
+            def _on_done(done_fut: Future[Any], lane_id: int = wid) -> None:
+                if is_shutting_down() or done_fut.cancelled():
+                    return
+                try:
+                    exc: Optional[BaseException] = done_fut.exception()
+                except BaseException as err:
+                    exc = err
+                if exc is not None:
+                    logger.error(
+                        f"Postprocess worker lane {lane_id} exited with error: {exc}"
+                    )
+                else:
+                    logger.warning(
+                        f"Postprocess worker lane {lane_id} exited unexpectedly"
+                    )
+                shm_relay.mark_lane_faulted(lane_id)
+
+            fut.add_done_callback(_on_done)
+            futures.append(fut)
+    except BaseException:
+        _terminate_postproc_pools(pools)
+        raise
+    return pools, futures
+
+
 @print_traceback_on_error
 def worker_main(
     worker_queues: WorkerCommIpcAddrs,
@@ -560,8 +739,11 @@ def worker_main(
     rpc_addr: Optional[str] = None,
     hmac_key: bytes = b"",
     control_addr: Optional[str] = None,
+    tokenizer_dir: Optional[Path] = None,
 ) -> None:
 
+    # Keep this inline pre-barrier prelude in sync with
+    # ``_run_worker_pre_barrier_prelude`` (used by ``direct_worker_main``).
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
     if llm_args is not None and llm_args.env_overrides:
         # MPI may have cached the parent's environment before this worker was
@@ -614,7 +796,23 @@ def worker_main(
 
     set_mpi_session_cpp(mpi_comm())
 
-    serve_engine_wire_mode = get_zmq_wire_mode()
+    raw_supervised = getattr(worker_queues, "supervised_config", None)
+    supervised = (raw_supervised if isinstance(
+        raw_supervised, SupervisedWorkerConfig) else None)
+    owner_queue = None
+    if supervised is not None:
+        if postproc_worker_config.enabled:
+            raise StrictProtoWireError(
+                "Supervised workers cannot use postprocess workers")
+        if (not multi_frontend_addrs or worker_process_identities_signal is None
+                or not hmac_key or not control_addr
+                or worker_queues.result_queue_addr != multi_frontend_addrs[0]
+                or worker_queues.resource_governor_queue_addr is not None):
+            raise ValueError("Invalid supervised worker queue mapping")
+        # The general pickle RPC server exposes shutdown. Use only the typed control RPCs.
+        rpc_addr = None
+    serve_engine_wire_mode = "strict" if supervised is not None else get_zmq_wire_mode(
+    )
     if (is_leader and serve_engine_wire_mode == "strict"
             and postproc_worker_config.enabled):
         raise StrictProtoWireError(
@@ -660,11 +858,18 @@ def worker_main(
                 return
         profile_ack_queue.put((kind, err, request_id))
 
-    worker_init_status_queue = request_queue = None
+    worker_init_status_queue: Any = None
+    request_queue: Any = None
+    shm_relay: Any = None
+    relay_postproc_pools: list[ProcessPoolExecutor] = []
+    postproc_worker_pool: Optional[ProcessPoolExecutor] = None
+    postprocess_worker_futures: list[Future[Any]] = []
+    proxy_result_addrs: Optional[List[tuple[str, Optional[bytes]]]] = None
     if is_leader:
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
         logger.set_level(log_level)
+    if is_leader and supervised is None:
         request_queue = IpcQueue(
             worker_queues.request_queue_addr,
             is_server=multi_frontend_addrs is not None,
@@ -684,14 +889,38 @@ def worker_main(
             name="worker_resource_governor_queue"
         ) if worker_queues.resource_governor_queue_addr else None
         if postproc_worker_config.enabled:
-            # IPC queues for sending inputs to the postprocess parallel
-            # processes, each one is a PAIR zmq socket
-            result_queues = [
-                FusedIpcQueue(is_server=True,
-                              fuse_message=False,
-                              name=f"postprocess_{i}_feedin_queue")
-                for i in range(postproc_worker_config.num_postprocess_workers)
-            ]
+            proxy_result_addrs = (multi_frontend_addrs
+                                  if multi_frontend_addrs is not None else
+                                  [worker_queues.result_queue_addr])
+            if os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip():
+                from .shm_postproc_relay import (
+                    ShmPostprocRelay, get_shm_postproc_relay_capacity_mb,
+                    is_shm_postproc_relay_enabled)
+                try:
+                    if is_shm_postproc_relay_enabled():
+                        cap_mb = get_shm_postproc_relay_capacity_mb()
+                        shm_relay = ShmPostprocRelay(
+                            postproc_worker_config.num_postprocess_workers,
+                            cap_mb,
+                            proxy_result_addrs=proxy_result_addrs,
+                        )
+                        result_queues = shm_relay.proxy_queues
+                        logger.info(
+                            f"Opt-in POSIX SHM postproc relay active (shm={shm_relay.shm_name})"
+                        )
+                except (OSError, RuntimeError, ValueError, TimeoutError,
+                        zmq.ZMQError) as relay_err:
+                    logger.warning(
+                        f"SHM postproc relay init failed ({relay_err}); falling back to FusedIpcQueue"
+                    )
+                    shm_relay = None
+            if result_queues is None:
+                result_queues = [
+                    FusedIpcQueue(is_server=True,
+                                  fuse_message=False,
+                                  name=f"postprocess_{i}_feedin_queue") for i in
+                    range(postproc_worker_config.num_postprocess_workers)
+                ]
         elif multi_frontend_addrs is not None:
             # One PUSH lane per frontend (see base_worker._send_rsp).
             frontend_result_queues = [
@@ -715,6 +944,120 @@ def worker_main(
     response_shm_token: Optional[str] = None
     worker_publisher_stopped = False
     all_result_lanes_failed = False
+    owner_stopped = False
+
+    def close_supervised_queues(*, publisher_stopped: bool) -> None:
+        if owner_queue is None:
+            return
+        with closing(owner_queue):
+            try:
+                owner_identity = getattr(
+                    getattr(owner_queue, "queue", owner_queue),
+                    "_last_identity", None)
+                if owner_stopped and publisher_stopped and owner_identity is not None:
+                    from .zmq_wire.worker_bridge import send_shutdown_sentinel
+                    if not send_shutdown_sentinel(
+                            owner_queue, sub_tag=1, strict=True):
+                        logger.warning("Owner shutdown ACK delivery failed")
+            finally:
+                try:
+                    request_queue.close()
+                finally:
+                    try:
+                        worker_init_status_queue.close()
+                    finally:
+                        if frontend_result_queues is not None:
+                            if publisher_stopped:
+                                first_err: Optional[BaseException] = None
+                                for lane in frontend_result_queues:
+                                    try:
+                                        lane.close()
+                                    except Exception as exc:
+                                        if first_err is None:
+                                            first_err = exc
+                                if first_err is not None:
+                                    raise first_err
+                            else:
+                                for lane in frontend_result_queues:
+                                    abandon = getattr(lane, "abandon_on_del",
+                                                      None)
+                                    if callable(abandon):
+                                        abandon()
+
+    postproc_shutting_down = False
+
+    def stop_relay_postproc_workers() -> None:
+        nonlocal postproc_shutting_down, worker_publisher_stopped
+        postproc_shutting_down = True
+        assert shm_relay is not None
+        pub_stopped = True
+        resp_t = getattr(worker, "await_response_thread",
+                         None) if worker is not None else None
+        if resp_t is not None and resp_t.is_alive():
+            try:
+                resp_t.stop()
+                resp_t.join(timeout=_AWAIT_RESPONSE_STOP_TIMEOUT_S)
+            except (RuntimeError, OSError) as err:
+                logger.warning(f"Failed stopping await_response_thread: {err}")
+            pub_stopped = not resp_t.is_alive()
+            worker_publisher_stopped = pub_stopped
+        if not pub_stopped:
+            if worker is not None:
+                worker._publisher_stop_timed_out = True
+            logger.error(
+                "await_response_thread did not stop within the shutdown "
+                "timeout; skipping postproc quit sentinels and terminating "
+                "relay postproc pools.")
+            _terminate_postproc_pools(relay_postproc_pools)
+            relay_postproc_pools.clear()
+            return
+        if (rc := shm_relay.is_child_dead()) is not None:
+            logger.warning(
+                f"SHM postproc relay child already exited (rc={rc}); "
+                "skipping quit sentinels and terminating postproc pools.")
+            _terminate_postproc_pools(relay_postproc_pools)
+            relay_postproc_pools.clear()
+            return
+        quit_deadline = time.monotonic() + _RELAY_QUIT_SHUTDOWN_TIMEOUT_S
+        failed_wids: set[int] = set()
+        num_queues = len(result_queues or ())
+        for wid in range(num_queues):
+            rem_s = quit_deadline - time.monotonic()
+            if rem_s <= 0.0:
+                failed_wids.update(range(wid, num_queues))
+                break
+            rem_ms = max(1, int(rem_s * 1000))
+            try:
+                shm_relay.send_quit(wid, timeout_ms=rem_ms)
+            except (RuntimeError, OSError):
+                failed_wids.add(wid)
+        unfinished_wids: set[int] = set(failed_wids)
+        if len(failed_wids) < num_queues:
+            # Active requests are aborted before shutdown; wait briefly for
+            # healthy lanes to consume quit sentinels without hanging teardown.
+            healthy_futs = [
+                fut for idx, fut in enumerate(postprocess_worker_futures)
+                if idx not in failed_wids
+            ]
+            if healthy_futs:
+                rem_s = max(0.0, quit_deadline - time.monotonic())
+                _, not_done = wait_futures(healthy_futs, timeout=rem_s)
+                if not_done:
+                    for idx, fut in enumerate(postprocess_worker_futures):
+                        if fut in not_done:
+                            unfinished_wids.add(idx)
+        if unfinished_wids:
+            logger.warning(
+                f"Postproc quit incomplete (unfinished={sorted(unfinished_wids)}); "
+                "terminating unfinished pools.")
+            _terminate_postproc_pools([
+                relay_postproc_pools[idx] for idx in sorted(unfinished_wids)
+                if idx < len(relay_postproc_pools)
+            ])
+        for idx, pool in enumerate(relay_postproc_pools):
+            if idx not in unfinished_wids:
+                pool.shutdown(wait=False, cancel_futures=False)
+        relay_postproc_pools.clear()
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
         nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
@@ -746,6 +1089,8 @@ def worker_main(
                                                  reset_worker_wire_state,
                                                  send_shutdown_sentinel)
             if not publisher_stopped:
+                if worker is not None:
+                    worker._publisher_stop_timed_out = True
                 dump_wire_stats_if_configured()
                 msg = (
                     "await_response_thread did not stop within the shutdown "
@@ -756,6 +1101,11 @@ def worker_main(
                 logger.error(msg)
                 if raise_on_failure:
                     raise RuntimeError(msg)
+                return
+            if supervised is not None:
+                # The owner drains and stops all frontends before shutdown.
+                dump_wire_stats_if_configured()
+                reset_worker_wire_state()
                 return
             strict = serve_engine_wire_mode == "strict"
             failed_lanes: list[str] = []
@@ -820,100 +1170,181 @@ def worker_main(
                 q.put(None)
         else:
             assert result_queues is not None
-            for q in result_queues:
-                q.put(None)
+            if shm_relay is not None:
+                stop_relay_postproc_workers()
+            else:
+                for q in result_queues:
+                    q.put(None)
 
-    postprocess_worker_futures = []
-    if is_leader and postproc_worker_config.enabled:
-        logger_debug(f"initiate postprocess workers...", "yellow")
-
-        # Each postproc worker pushes to every frontend result lane (a
-        # single lane in single-frontend mode).
-        proxy_result_addrs = (multi_frontend_addrs
-                              if multi_frontend_addrs is not None else
-                              [worker_queues.result_queue_addr])
-
-        assert result_queues is not None
-        # A reused worker process may still hold cyclic garbage from the LLM it
-        # hosted before, including CUDA objects. Collect it here: a forked
-        # postprocess worker that finalizes them aborts on CUDA.
-        gc.collect()
-        postproc_worker_pool = ProcessPoolExecutor(
-            max_workers=postproc_worker_config.num_postprocess_workers)
-        for i in range(postproc_worker_config.num_postprocess_workers):
-            fut = postproc_worker_pool.submit(
-                postproc_worker_main,
-                result_queues[i].address,
-                proxy_result_addrs,
-                postproc_worker_config.postprocess_tokenizer_dir,
-                PostprocWorker.default_record_creator,
-                postproc_worker_config.post_processor_hook,
-            )
-            postprocess_worker_futures.append(fut)
-
-    # Error handling in the Worker/MPI process
-    #   1. During Executor initialization, the errors will be captured and
-    #      send back via request_error_queue.
-    #   2. During execution, the errors will be captured by ManagedThreads
-    #      a) For per-request error, the error will be send back via
-    #         result_queue, and eventually raised in handle_response() in
-    #         the main thread.
-    #      b) For system error, the error will be raised in the MPI process
-    #         and handled by future.done_callback, that will propagate the
-    #         error to the error_queue in the main thread.
-
-    mpi_comm().barrier()
-    worker_process_identities = mpi_comm().allgather(
-        capture_worker_process_identity(mpi_rank()))
-
-    # Publish the process identities before backend construction begins. Model
-    # construction can load weights for several minutes, and an externally
-    # killed worker may not complete its MPI future. Registering the workers at
-    # this point lets the proxy observe such a death while it is still waiting
-    # for the READY signal.
-    if is_leader and worker_process_identities_signal is not None:
-        identities_msg = (worker_process_identities_signal, None,
-                          worker_process_identities)
-        if not worker_init_status_queue.notify_with_retry(identities_msg):
-            # The failed status queue cannot report its own failure. Let this
-            # escape through the MPI future so the proxy can observe it.
-            raise RuntimeError(
-                "Failed to deliver worker process identities to proxy")
-
-    logger_debug(f"Worker {mpi_rank()} ready to setup backend...\n", "green")
-
+    relay_entered_main_try = False
     try:
-        worker = worker_cls(postproc_worker_config=postproc_worker_config,
-                            is_llm_executor=is_llm_executor,
-                            hf_model_dir=hf_model_dir,
-                            tokenizer=tokenizer,
-                            llm_args=llm_args,
-                            rpc_addr=rpc_addr,
-                            hmac_key=hmac_key)
-    except Exception as e:
-        # Classify here: the cause chain and traceback are lost once the
-        # exception is pickled to the proxy.
-        info = _classify_and_log_startup_error(e)
-        if not is_leader:
-            # Only the leader has a status queue. The proxy sees a non-leader's
-            # failure through the rank's MPI future, or through the launcher,
-            # which forwards only the type and message of a raised exception.
-            raise wrap_worker_startup_error("Executor worker returned error",
-                                            info) from None
-        # Send error message with confirmation
-        error_msg = (e, traceback.format_exc(), info)
-        if not worker_init_status_queue.notify_with_retry(error_msg):
-            logger.error("Failed to deliver error message to proxy")
-        return
+        if is_leader and postproc_worker_config.enabled:
+            logger_debug(f"initiate postprocess workers...", "yellow")
 
-    # The leader sends responses straight to the proxy unless it post-processes
-    # them, routes them to frontends, or encodes them as serve_engine.v1 frames,
-    # so the other ranks can pack the final responses of their prefill-only requests.
-    if (not postproc_worker_config.enabled and multi_frontend_addrs is None
-            and serve_engine_wire_mode == "off"):
-        worker.engine.peer_response_packer = pack_final_responses
+            assert proxy_result_addrs is not None
+            assert result_queues is not None
+            # A reused worker process may still hold cyclic garbage from the LLM it
+            # hosted before, including CUDA objects. Collect it here: a forked
+            # postprocess worker that finalizes them aborts on CUDA.
+            gc.collect()
+            if shm_relay is not None:
+                relay_postproc_pools, postprocess_worker_futures = (
+                    _start_relay_postproc_pools(
+                        shm_relay,
+                        result_queues,
+                        proxy_result_addrs,
+                        postproc_worker_config,
+                        lambda: postproc_shutting_down,
+                    ))
+            else:
+                postproc_worker_pool = ProcessPoolExecutor(
+                    max_workers=postproc_worker_config.num_postprocess_workers,
+                    mp_context=_postproc_pool_context())
+                for i in range(postproc_worker_config.num_postprocess_workers):
+                    fut = postproc_worker_pool.submit(
+                        postproc_worker_main,
+                        result_queues[i].address,
+                        proxy_result_addrs,
+                        postproc_worker_config.postprocess_tokenizer_dir,
+                        PostprocWorker.default_record_creator,
+                        postproc_worker_config.post_processor_hook,
+                    )
+                    postprocess_worker_futures.append(fut)
 
-    _maybe_disable_worker_gc()
+        # Error handling in the Worker/MPI process
+        #   1. During Executor initialization, the errors will be captured and
+        #      send back via request_error_queue.
+        #   2. During execution, the errors will be captured by ManagedThreads
+        #      a) For per-request error, the error will be send back via
+        #         result_queue, and eventually raised in handle_response() in
+        #         the main thread.
+        #      b) For system error, the error will be raised in the MPI process
+        #         and handled by future.done_callback, that will propagate the
+        #         error to the error_queue in the main thread.
+
+        mpi_comm().barrier()
+        worker_process_identities = mpi_comm().allgather(
+            capture_worker_process_identity(mpi_rank()))
+
+        # Publish the process identities before backend construction begins. Model
+        # construction can load weights for several minutes, and an externally
+        # killed worker may not complete its MPI future. Registering the workers at
+        # this point lets the proxy observe such a death while it is still waiting
+        # for the READY signal.
+        if is_leader and worker_process_identities_signal is not None:
+            identities_msg = (worker_process_identities_signal, None,
+                              worker_process_identities)
+            if supervised is not None:
+                with ExitStack() as resources:
+                    worker_init_status_queue = resources.enter_context(
+                        closing(
+                            IpcQueue(
+                                worker_queues.worker_init_status_queue_addr,
+                                is_server=False,
+                                socket_type=zmq.DEALER,
+                                name="worker_init_status_queue")))
+                    delivered, reply = worker_init_status_queue.notify_with_retry_reply(
+                        identities_msg,
+                        match=lambda ack: isinstance(ack, tuple) and len(ack) ==
+                        2 and ack[0] == "IDENTITIES_ACK" and isinstance(
+                            ack[1], tuple))
+                    if not delivered:
+                        raise RuntimeError(
+                            "Missing rank-zero owner credentials")
+                    owner_queue = resources.enter_context(
+                        closing(
+                            IpcQueue(reply[1],
+                                     is_server=True,
+                                     socket_type=zmq.ROUTER,
+                                     name="worker_owner_shutdown_queue",
+                                     serve_engine_wire_strict=True)))
+                    request_queue = resources.enter_context(
+                        closing(
+                            IpcQueue(
+                                worker_queues.request_queue_addr,
+                                is_server=True,
+                                socket_type=zmq.PULL,
+                                name="worker_request_queue",
+                                serve_engine_wire_strict=True,
+                                socket_options={zmq.RCVHWM:
+                                                supervised.rcvhwm})))
+                    frontend_result_queues = [
+                        resources.enter_context(
+                            closing(
+                                FusedIpcQueue(addr,
+                                              is_server=False,
+                                              socket_type=zmq.PUSH,
+                                              name=f"worker_result_queue_{i}",
+                                              serve_engine_wire_strict=True,
+                                              socket_options={
+                                                  zmq.SNDHWM: supervised.sndhwm,
+                                                  zmq.IMMEDIATE: 1,
+                                                  zmq.LINGER: 0
+                                              })))
+                        for i, addr in enumerate(multi_frontend_addrs)
+                    ]
+                    resources.pop_all()
+            elif not worker_init_status_queue.notify_with_retry(identities_msg):
+                # The failed status queue cannot report its own failure. Let this
+                # escape through the MPI future so the proxy can observe it.
+                raise RuntimeError(
+                    "Failed to deliver worker process identities to proxy")
+
+        logger_debug(f"Worker {mpi_rank()} ready to setup backend...\n",
+                     "green")
+
+        try:
+            worker = worker_cls(postproc_worker_config=postproc_worker_config,
+                                is_llm_executor=is_llm_executor,
+                                hf_model_dir=hf_model_dir,
+                                tokenizer=tokenizer,
+                                llm_args=llm_args,
+                                rpc_addr=rpc_addr,
+                                hmac_key=hmac_key)
+        except Exception as e:
+            # Classify here: the cause chain and traceback are lost once the
+            # exception is pickled to the proxy.
+            info = _classify_and_log_startup_error(e)
+            if not is_leader:
+                # Only the leader has a status queue. The proxy sees a non-leader's
+                # failure through the rank's MPI future, or through the launcher,
+                # which forwards only the type and message of a raised exception.
+                raise wrap_worker_startup_error(
+                    "Executor worker returned error", info) from None
+            # Send error message with confirmation
+            error_msg = (e, traceback.format_exc(), info)
+            try:
+                if supervised is not None:
+                    delivered, _ = worker_init_status_queue.notify_with_retry_reply(
+                        error_msg, match=lambda ack: ack == "ERROR_ACK")
+                else:
+                    delivered = worker_init_status_queue.notify_with_retry(
+                        error_msg)
+                if not delivered:
+                    logger.error("Failed to deliver error message to proxy")
+            finally:
+                close_supervised_queues(publisher_stopped=True)
+            return
+
+        # The leader sends responses straight to the proxy unless it post-processes
+        # them, routes them to frontends, or encodes them as serve_engine.v1 frames,
+        # so the other ranks can pack the final responses of their prefill-only requests.
+        if (not postproc_worker_config.enabled and multi_frontend_addrs is None
+                and serve_engine_wire_mode == "off"):
+            worker.engine.peer_response_packer = pack_final_responses
+
+        _maybe_disable_worker_gc()
+
+        relay_entered_main_try = True
+    finally:
+        if is_leader and not relay_entered_main_try:
+            postproc_shutting_down = True
+            if shm_relay is not None:
+                shm_relay.close(close_error_queues=True)
+                shm_relay = None
+            if relay_postproc_pools:
+                _terminate_postproc_pools(relay_postproc_pools)
+                relay_postproc_pools.clear()
 
     control_server = None
     try:
@@ -940,6 +1371,10 @@ def worker_main(
                                 init_worker_response_shm_token
                             response_shm_token = init_worker_response_shm_token(
                             )
+                        if supervised is not None:
+                            worker.supervised_config = supervised
+                            worker._tokenizer_dir = tokenizer_dir
+                            worker.publisher_failure = Future()
                         worker.set_frontend_result_queues(
                             frontend_result_queues)
                         # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
@@ -962,6 +1397,8 @@ def worker_main(
 
                         control_server = ZmqControlServer(
                             worker, control_addr, hmac_key)
+                        if supervised is not None:
+                            control_server.prepare_metadata()
                         control_server.start()
 
                     # Send ready signal with confirmation
@@ -972,7 +1409,13 @@ def worker_main(
                     else:
                         ready_msg = (ready_signal, None,
                                      worker_process_identities)
-                    if not worker_init_status_queue.notify_with_retry(
+                    if supervised is not None:
+                        delivered, _ = worker_init_status_queue.notify_with_retry_reply(
+                            ready_msg, match=lambda ack: ack == "READY_ACK")
+                        if not delivered:
+                            raise RuntimeError(
+                                "Controller did not acknowledge READY")
+                    elif not worker_init_status_queue.notify_with_retry(
                             ready_msg):
                         logger.warning(
                             "Failed to deliver ready signal to proxy, continuing anyway"
@@ -988,10 +1431,11 @@ def worker_main(
                         # Parse each received request while the executor waits on the GPU.
                         request_queue.parse_gate = worker.engine.wait_for_intake_window
 
-                    for req in _incoming_requests(
-                            request_queue,
-                            worker=worker,
-                            serve_engine_wire_mode=serve_engine_wire_mode):
+                    requests = (
+                        _supervised_requests(request_queue, owner_queue, worker)
+                        if owner_queue is not None else _incoming_requests(
+                            request_queue, worker, serve_engine_wire_mode))
+                    for req in requests:
                         if isinstance(req, CancellingRequest):
                             worker.abort_request(req.id)
                         elif isinstance(req, StartProfileRequest):
@@ -1032,18 +1476,37 @@ def worker_main(
                             worker._await_response_helper.temp_error_responses.put(
                                 req)
                         elif isinstance(req, GenerationRequest):
+                            if (fatal_err := getattr(worker, "_fatal_error",
+                                                     None)) is not None:
+                                raise fatal_err
                             try:
                                 worker.submit(req)
                             except RequestError as e:
-                                logger.error(f"submit request failed: {e}")
-                                logger.error(traceback.format_exc())
+                                rejected = isinstance(e, RequestRejectedError)
+                                if rejected:
+                                    # A client error; the server logs it.
+                                    logger.debug(
+                                        f"Request {req.id} rejected: {e}")
+                                else:
+                                    logger.error(f"submit request failed: {e}")
+                                    logger.error(traceback.format_exc())
+                                # A fresh rejection, as e's traceback would keep
+                                # req alive; no local outlives this block.
                                 worker._await_response_helper.temp_error_responses.put(
-                                    ErrorResponse(req.id, e, req.id))
+                                    ErrorResponse(
+                                        req.id,
+                                        RequestRejectedError(str(e))
+                                        if rejected else e, req.id))
+                                # Nor does the loop hold it until the next request.
+                                del req
                         else:
                             raise ValueError(
                                 f"Unknown request type: {type(req)}")
 
                     notify_proxy_threads_to_quit()
+                    if supervised is not None:
+                        if worker.publisher_failure.done():
+                            worker.publisher_failure.result()
 
             except GenerationExecutorWorker.WorkerExit as e:
                 # This will capture by the with-statement and exit normally.
@@ -1059,18 +1522,29 @@ def worker_main(
                 if control_server is not None:
                     # Drain control RPCs while the worker context still owns the engine.
                     control_server.close()
+        if is_leader and supervised is not None:
+            owner_stopped = True
     finally:
+        resp_thread = getattr(worker, "await_response_thread", None)
+        publisher_stopped = worker_publisher_stopped or (
+            resp_thread is None or not resp_thread.is_alive())
+        if is_leader and shm_relay is not None:
+            shm_relay.close(close_error_queues=(
+                resp_thread is None or not resp_thread.is_alive()))
+            shm_relay = None
+        if is_leader and relay_postproc_pools:
+            postproc_shutting_down = True
+            _terminate_postproc_pools(relay_postproc_pools)
+            relay_postproc_pools.clear()
+        close_supervised_queues(publisher_stopped=publisher_stopped)
         if is_leader and response_shm_token is not None:
-            resp_thread = getattr(worker, "await_response_thread", None)
-            publisher_stopped = worker_publisher_stopped or (
-                resp_thread is None or not resp_thread.is_alive())
             if publisher_stopped:
                 # Sweep rank 0's response SHM token only when no proxy consumer
                 # can still be draining buffered frames (all result lanes failed
                 # or worker exited before notifying proxy threads). Under normal
                 # TLLM_SPAWN_PROXY_PROCESS=1 shutdown the proxy may still be
                 # reading tail frames before the sentinel arrives.
-                if all_result_lanes_failed or not notified_proxy_threads:
+                if owner_stopped or all_result_lanes_failed or not notified_proxy_threads:
                     from .zmq_wire.worker_bridge import \
                         sweep_worker_response_shm
                     sweep_worker_response_shm(response_shm_token)

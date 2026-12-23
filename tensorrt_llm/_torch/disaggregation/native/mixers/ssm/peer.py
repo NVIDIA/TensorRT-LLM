@@ -348,19 +348,18 @@ class MambaPolicy:
     def should_send(
         self, peer_overlap, peer_rank_info, *, mapper_kind: Optional[MapperKind] = None
     ) -> "bool | None":
-        """Mamba TP routing.
+        """Pair recurrent shards by head range.
 
-        Sharded state (conv/SSM): always send, each rank owns a unique shard.
-        When mamba_tp == 1 (attention_dp) the state is replicated, so return
-        None to signal fan-in election. REPLICATED side state holds identical
-        bytes on every rank regardless of mamba_tp, so it always elects.
+        Replicated views and unsharded state use one elected sender per destination.
+        Only CP rank zero participates in the TP election for these views.
         """
-        if mapper_kind == MapperKind.REPLICATED:
-            return None
-        mamba_tp, _ = MambaPolicy._mamba_tp(self._ri)
-        if mamba_tp == 1:
-            return None  # caller should use fan-in election
-        return True
+        if mapper_kind != MapperKind.REPLICATED:
+            mamba_tp, _ = self._mamba_tp(self._ri)
+            if mamba_tp > 1:
+                return self.is_paired(self._ri, peer_rank_info)
+
+        # A Helix sender requires a CP1 receiver, so all its CP ranks share a destination.
+        return None if self._ri.cp_rank == 0 else False
 
     def build_mapper(
         self,
@@ -499,18 +498,9 @@ class MambaPolicy:
         memory at transfer time. Raises ``ValueError`` naming the mismatched
         field.
 
-        The core invariant checked is *global* (TP-aggregated) state size:
-        for a TP-sharded state, ``per_rank_bytes * mamba_tp`` is
-        TP-invariant, so it must match between peers even when their TP
-        sizes differ. Kimi K3 KDA satisfies it: with attention-DP off the
-        cache manager head-shards the state across tp_size (matching the
-        model's head-sharded KDA compute), so heterogeneous ctx/gen TP
-        passes; under attention-DP the state is replicated and ``_mamba_tp``
-        is 1 on that side. A model that kept a replicated full-size per-rank
-        state while reporting ``mamba_tp > 1`` would violate the invariant
-        under heterogeneous TP — exactly the configuration where the
-        TP-mismatch mappers would compute shard offsets past the end of the
-        slot, silently corrupting the state — and is rejected here.
+        Sharded recurrent state needs equal global byte counts and group sizes that divide one another.
+        Each worker derives its recurrent group from its mapping. Attention DP can replicate state
+        or shard it across a local Helix group.
 
         It also rejects any transferable STATE role (after ignored-role
         filtering) declared on only one side for shared global layers, while
@@ -535,6 +525,11 @@ class MambaPolicy:
         # overlap.
         self_tp, _ = MambaPolicy._mamba_tp(self_ri)
         peer_tp, _ = MambaPolicy._mamba_tp(peer_ri)
+
+        if max(self_tp, peer_tp) % min(self_tp, peer_tp):
+            raise ValueError(
+                f"Recurrent head group sizes must divide one another (local={self_tp}, peer={peer_tp})"
+            )
 
         def _check_global(field: str, self_bytes: int, peer_bytes: int) -> None:
             if self_bytes * self_tp != peer_bytes * peer_tp:
@@ -632,15 +627,13 @@ class MambaPolicy:
 
     @staticmethod
     def _mamba_tp(ri: RankInfo) -> Tuple[int, int]:
-        """Return (mamba_effective_tp_size, mamba_effective_tp_rank).
-
-        When attention_dp is enabled, mamba is not TP-sharded, except across
-        a helix CP group at tp_size 1 (config_utils.mamba_effective_tp_size).
-        """
+        """Use the recurrent state layout from the worker mapping."""
         attention_dp = bool(ri.attention and ri.attention.enable_attention_dp)
         if ri.cp_size > 1:
             if attention_dp:
-                return (ri.cp_size, ri.cp_rank) if ri.tp_size == 1 else (1, 0)
+                if ri.tp_size == 1 or ri.helix_adp_local_tp:
+                    return ri.cp_size, ri.cp_rank
+                return 1, 0
             # Helix repurposes CP ranks as TP for the mamba layers, so the
             # shard grid is tp*cp with CP-minor flat rank (matches Mapping).
             return ri.tp_size * ri.cp_size, ri.tp_rank * ri.cp_size + ri.cp_rank

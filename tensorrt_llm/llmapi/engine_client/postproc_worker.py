@@ -108,9 +108,13 @@ class PostprocProcessor:
             perf_metrics = None
             disaggregated_params = None
             outputs = record.outputs if record.postproc_params else record._outputs
+            seq_idx = 0 if record.postproc_params else getattr(
+                result, "sequence_index", 0)
             if outputs:
-                perf_metrics = outputs[0].request_perf_metrics
-                disaggregated_params = outputs[0].disaggregated_params
+                candidate = (outputs[seq_idx]
+                             if 0 <= seq_idx < len(outputs) else outputs[0])
+                perf_metrics = candidate.request_perf_metrics
+                disaggregated_params = candidate.disaggregated_params
             if postproc_params := record.postproc_params:
                 # Internal streaming can deliver several steps for a single
                 # non-streaming result. Detokenize each step, then format once.
@@ -122,8 +126,10 @@ class PostprocProcessor:
             else:
                 # Keep the physical sequence order. record.outputs may sort
                 # and reindex best-of candidates for presentation.
-                out = (outputs[0] if len(outputs) == 1 else
-                       PostprocWorker.SequenceOutputs(tuple(outputs)))
+                active_idx = seq_idx if 0 <= seq_idx < len(outputs) else 0
+                out = (outputs[0]
+                       if len(outputs) == 1 else PostprocWorker.SequenceOutputs(
+                           tuple(outputs), active_idx))
 
             # TODO: Keep only the diff token_ids and text in streaming mode when
             # result_handler is not set
@@ -175,8 +181,13 @@ class PostprocProcessor:
             outputs = []
             if record is not None:
                 outputs = record.outputs if record.postproc_params else record._outputs
-            finish_reason = outputs[0].finish_reason if outputs else None
-            num_generated_tokens = outputs[0].length if outputs else None
+            seq_idx = (0 if record is None or record.postproc_params else
+                       getattr(response_result, "sequence_index", 0))
+            candidate = (outputs[seq_idx]
+                         if outputs and 0 <= seq_idx < len(outputs) else
+                         (outputs[0] if outputs else None))
+            finish_reason = candidate.finish_reason if candidate is not None else None
+            num_generated_tokens = candidate.length if candidate is not None else None
             context_logits = (record._context_logits if record is not None
                               and getattr(self, "_allow_logits", False) else
                               None)
@@ -266,6 +277,7 @@ class PostprocWorker(PostprocProcessor):
     class SequenceOutputs(NamedTuple):
         outputs: tuple[Union["CompletionOutput",
                              "PostprocWorker.CompletionDelta"], ...]
+        active_index: int = 0
 
     class Output(NamedTuple):
         client_id: int

@@ -317,7 +317,7 @@ onboarding priority. Check each target's actual support before enabling a featur
 | P0 | uint8 media | The processor accepts the loader's uint8 pixel format and supplies model-specific media I/O defaults through `get_preferred_media_io_kwargs` if needed. | Keeping pixels in uint8 reduces host storage. |
 | P0 | Prefill-to-decode handoff | Processors with M-RoPE implement `export_decode_state` and `restore_decode_state` to preserve positions at decode. | A decode worker can continue from transferred prefill state without processing the media again. |
 | P0 | Encoder data parallelism | Build the tower with the encoder mapping and batch independently encodable items. | Replicas distribute media encoding across GPUs. |
-| P0 | Encoder attention | Each tower declares `supported_encoder_attention_backends` (empty for fixed attention). Configurable towers use `model_config.get_encoder_attention_backend(name, default)`. | A deployment can select the kernel best suited to its hardware and media lengths. |
+| P0 | Encoder attention | Each tower declares `supported_encoder_attention_backends`. Modeling V2 towers normally use a fixed catalog op (such as `catalog.attention.thop_attention` in encoder-only mode) and declare `frozenset()` rather than importing Modeling V1 attention backends. Only towers with multiple Modeling V2-compliant attention ops read `model_config.get_encoder_attention_backend(name, default)`. | Routing rejects unsupported `encoder_attention_backend` overrides fail-fast; towers stay decoupled from Modeling V1 attention backends. |
 | P1 | Side-stream prefetch | Declare `multimodal_data_device_paths` and run safely on the current stream. Set `encoder_side_stream_max_ahead` with item scheduling disabled. | Prefetch can overlap upcoming encoder work with decoder execution. |
 | P1 | GPU vision normalization | Image and video towers and the model class registered for the architecture declare `supports_vision_gpu_normalize`. The processor supplies raw pixels with `VisionNormalization`, and the packer calls `normalize_vision_pixels` after transfer. | Transferring uint8 pixels reduces host-to-device traffic and moves normalization off the CPU. |
 | P1 | Encoder tensor parallelism | Shard tower weights and computation using the encoder mapping. | Sharding can reduce per-rank memory at the cost of communication. |
@@ -339,16 +339,16 @@ the encoder worker when `TLLM_MULTIMODAL_DISAGGREGATED=1`. A text-only target
 sets it on its own `model_config` as the last step of its construction, so a
 target that refuses there leaves the user's setting to the built-in fallback.
 
-| Media architecture | Composite | Existing encoder | Text-only targets |
-| --- | --- | --- | --- |
-| Qwen3.8-Flash-Next (sm103, sm107) | FP8 and NVFP4 | — | — |
-| GLM-5.3-Flash | — | — | FP8 and NVFP4 TP4 on sm100/sm103, NVFP4 default and default MTP-fused on sm100 |
-| Kimi K3 | — | — | Both sm100 MXFP4 TP16 targets and the sm107 NVFP4 TP1, DEP16 and both Helix8 targets |
-| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 |
-| MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 |
-| MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context |
-| Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — |
-| Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 |
+| Media architecture | Composite | Existing encoder | Text-only targets | Disabled P0 features |
+| --- | --- | --- | --- | --- |
+| Qwen3.8-Flash-Next (sm103, sm107) | FP8 and NVFP4 | — | — | Item scheduling (vision tower runs inline without item-level scheduling), encoder data parallelism (replicated vision tower; not wired for encoder DP) |
+| GLM-5.3-Flash | — | — | FP8 and NVFP4 TP4 on sm100/sm103, NVFP4 default and default MTP-fused on sm100 | — |
+| Kimi K3 | — | — | Both sm100 MXFP4 TP16 targets and the sm107 NVFP4 TP1, DEP16 and both Helix8 targets | — |
+| Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 | — |
+| MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
+| MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
+| Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — | — |
+| Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 | — |
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
 Both Qwen towers support encoder caching and GPU vision normalization and encode
@@ -599,7 +599,9 @@ MoE layers into it:
 A ModelCore reaches the balancer only through
 [`catalog/moe/eplb.py`](catalog/moe/eplb.py). The balancer
 (`_torch/moe/fused_moe/moe_load_balancer.py`) is engine runtime, like the KV
-cache managers, not Modeling V1 model code.
+cache managers, not Modeling V1 model code; so are the MoE communication
+strategies in `_torch/moe/fused_moe/communication/`, which
+[`catalog/comm/moe_alltoall.py`](catalog/comm/moe_alltoall.py) wraps.
 
 ### Static EPLB in a ModelCore
 
@@ -698,6 +700,28 @@ ModelCore does three more, and its innermost step target(s) declare
      forward hands it back, and no call of the layer may follow in that
      forward. The forward's stream joins the balancer's when the scope ends,
      so the hand-back runs beside the rest of the forward.
+8. **Under an alltoall.** A target whose ranks route their own tokens and
+   exchange them with an alltoall (`comm/moe_alltoall`) registers its layers
+   with `EplbLayers.register(..., view=TokenView.ALLTOALL)` and runs the
+   dispatch, the expert kernels and the combine inside `eplb_call`. Each rank
+   then counts only its own tokens' experts, so the histogram the balancer
+   places by is the sum the forward's last dispatch gathers: pass
+   `EplbLayer.local_statistic()` to that dispatch, and the dispatch's gathered
+   statistic to `EplbLayer.gathered()`. Every rank routes every round, also with no tokens
+   of its own, so every rank carries its histogram on the same dispatch. A
+   layer registered with `repeat_count` (a draft layer) runs one pass per draft
+   step: pass `last=True` on the last round of each pass, and the pass that
+   completes `repeat_count` of them completes the histogram its dispatch
+   carries. A forward that runs fewer passes, as when drafting stops early,
+   carries none, and `release` completes an empty statistic on every rank. A
+   forward that raised after a dispatch carried the histogram and before
+   `gathered()` took what it returned is the exception to step 7: the layer
+   refuses to go back, since the other ranks may have handed the balancer
+   those histograms, and the next forward is refused too.
+   Such a target passes `offset_by_ep_rank=True` to `eplb_call`, which
+   spreads the ranks' tokens over an expert's replicas; a target that gathers
+   its tokens keeps the default, since there every rank has to pick the same
+   slot.
 
 ### Testing EPLB
 

@@ -46,7 +46,6 @@ seed reproduces it.
 host synchronization, so they can be captured in a CUDA graph.
 """
 
-import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -65,7 +64,7 @@ from tensorrt_llm.watermark.state_kernels import commit_windows, plan_windows
 from tensorrt_llm.watermark.step_kernel import StepScratch, watermark_step
 
 from ..llm_request import LlmRequest
-from .sampler_common import request_random_seed
+from .sampler_common import request_random_seed, slot_owner_ref
 
 if TYPE_CHECKING:
     from tensorrt_llm.watermark.config import WatermarkConfig
@@ -122,14 +121,6 @@ def request_carries_watermark(config: "Optional[WatermarkConfig]", request: LlmR
 def _signed64(value: int) -> int:
     """``value`` in ``[0, 2**64)`` as the int64 with the same bit pattern."""
     return value - (1 << 64) if value >= (1 << 63) else value
-
-
-def _owner_ref(request: LlmRequest) -> Callable[[], Optional[LlmRequest]]:
-    """A reference to ``request`` that does not keep it alive when it can be weak."""
-    try:
-        return weakref.ref(request)
-    except TypeError:
-        return lambda: request
 
 
 @dataclass
@@ -271,7 +262,7 @@ class WatermarkHandler:
             owner = self._slot_owner[slot]
             if owner is not None and owner() is request:
                 continue
-            self._slot_owner[slot] = _owner_ref(request)
+            self._slot_owner[slot] = slot_owner_ref(request)
             if is_sampling is None:
                 enabled = request_carries_watermark(self.config, request)
             else:

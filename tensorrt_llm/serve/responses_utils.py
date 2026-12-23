@@ -63,9 +63,9 @@ from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
 from tensorrt_llm.llmapi.llm import RequestOutput
-from tensorrt_llm.llmapi.reasoning_parser import (BaseReasoningParser,
-                                                  ReasoningParserFactory,
-                                                  ReasoningParserResult)
+from tensorrt_llm.llmapi.reasoning import (BaseReasoningParser,
+                                           ReasoningParserFactory,
+                                           ReasoningParserResult)
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase, TransformersTokenizer
@@ -74,7 +74,8 @@ from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
-from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.disagg_auth import (is_context_only_disagg_params,
+                                            sanitize_opaque_state_text)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
     InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
@@ -83,15 +84,18 @@ from tensorrt_llm.serve.openai_protocol import (
     StreamingResponsesResponse, UCompletionRequest, UCompletionResponse,
     _response_format_text_config_to_guided_decoding_params,
     to_disaggregated_params)
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
+    BaseToolParser, warn_if_tool_call_unparsed)
+from tensorrt_llm.serve.parsers.tool.core_types import ToolCallItem
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.render import (RenderResources,
                                        prefer_native_ids_for_chat,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
-from tensorrt_llm.serve.serving_extensions import normalize_reasoning_effort
-from tensorrt_llm.serve.tool_parser.base_tool_parser import (
-    BaseToolParser, warn_if_tool_call_unparsed)
-from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
+from tensorrt_llm.serve.serving_extensions import (
+    get_serving_extension, normalize_reasoning_effort,
+    resolve_structured_output_format, validate_tools_for)
 from tensorrt_llm.serve.web_search import load_web_search_config
 
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
@@ -140,10 +144,11 @@ def _is_context_only(request: ResponsesRequest) -> bool:
     """Whether this request is the context half of a disaggregated split.
 
     Such a request comes from the orchestrator rather than a client, and its
-    response is consumed by the orchestrator alone.
+    response is consumed by the orchestrator alone. This is the serve routes'
+    shared test, which reads ``request_type`` in any letter case, as the engine
+    does.
     """
-    params = request.disaggregated_params
-    return params is not None and params.request_type == "context_only"
+    return is_context_only_disagg_params(request.disaggregated_params)
 
 
 _harmony_encoding = None
@@ -1090,7 +1095,16 @@ async def _create_input_messages(
     request: ResponsesRequest,
     prev_msgs: list[ChatCompletionMessageParam],
 ) -> list[ChatCompletionMessageParam]:
-    return chat_messages_from_responses_input(request, prev_msgs)
+    """The turn's conversation, without its instructions: see `_conversation_messages`."""
+    return _conversation_messages(request, prev_msgs)
+
+
+def _instructions_messages(
+        request: ResponsesRequest) -> list[ChatCompletionMessageParam]:
+    """The system message a request's ``instructions`` render as, if any."""
+    if not request.instructions:
+        return []
+    return [{"role": "system", "content": request.instructions}]
 
 
 def chat_messages_from_responses_input(
@@ -1098,12 +1112,24 @@ def chat_messages_from_responses_input(
     prev_msgs: list[ChatCompletionMessageParam],
 ) -> list[ChatCompletionMessageParam]:
     """Convert a Responses request's instructions, history and input to chat messages."""
+    return [
+        *_instructions_messages(request),
+        *_conversation_messages(request, prev_msgs)
+    ]
+
+
+def _conversation_messages(
+    request: ResponsesRequest,
+    prev_msgs: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """A Responses turn's replayed history and input as chat messages.
+
+    This is the history a stored turn keeps. The request's ``instructions`` are
+    not part of it: they apply to that response only, and a follow-up through
+    ``previous_response_id`` sends its own. A system or developer message sent
+    in ``input`` is part of the conversation and is kept.
+    """
     messages: list[ChatCompletionMessageParam] = []
-    if request.instructions:
-        messages.append({
-            "role": "system",
-            "content": request.instructions,
-        })
 
     # Prepend the conversation history.
     # Skip the reasoning output, but keep the tool calls a reasoning message
@@ -1513,13 +1539,14 @@ async def _render_input_tokens(
     media_processor: Any = None,
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
-    messages = await _create_input_messages(
+    conversation = await _create_input_messages(
         request=request,
         prev_msgs=prev_msgs,
     )
 
     if enable_store and request.store:
-        request._messages_to_store = messages
+        request._messages_to_store = conversation
+    messages = [*_instructions_messages(request), *conversation]
 
     model_type = resolve_top_level_model_type(model_config)
     # Same pipeline as the chat route: the server template and the model
@@ -1667,12 +1694,18 @@ async def request_preprocess(
     """Prepare prompt inputs and sampling parameters for a Responses request."""
     model_type = (None if use_harmony else
                   resolve_top_level_model_type(model_config))
+    validate_tools_for(reasoning_parser, request.tools)
+    structured_output_format = resolve_structured_output_format(
+        use_harmony=use_harmony,
+        extension=get_serving_extension(
+            "gpt_oss" if use_harmony else model_type),
+        reasoning_parser=reasoning_parser)
     sampling_params = request.to_sampling_params(
         default_sampling_params={
             "stop_token_ids":
             get_harmony_adapter().get_stop_tokens() if use_harmony else []
         },
-        reasoning_parser=reasoning_parser,
+        structured_output_format=structured_output_format,
         chat_template_kwargs=(None if use_harmony else
                               reasoning_chat_template_kwargs(
                                   request, model_type=model_type)),
@@ -1708,7 +1741,7 @@ async def request_preprocess(
                                                 prev_response,
                                                 prev_msgs=prev_msgs))
             else:
-                request._messages_to_store = chat_messages_from_responses_input(
+                request._messages_to_store = _conversation_messages(
                     request, prev_msgs)
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(
@@ -1748,7 +1781,7 @@ async def request_preprocess(
                 sampling_params.guided_decoding = (
                     _response_format_text_config_to_guided_decoding_params(
                         request.text.format,
-                        reasoning_parser=reasoning_parser,
+                        structured_output_format=structured_output_format,
                         chat_template_kwargs=reasoning_chat_template_kwargs(
                             request, model_type=model_type),
                     ))
@@ -3317,7 +3350,7 @@ class ResponsesStreamingProcessor:
             event_generator = _generate_streaming_event(
                 output=output,
                 request=self.request,
-                finished_generation=res._done,
+                finished_generation=res.finished,
                 streaming_events_helper=self.streaming_events_helper,
                 reasoning_parser_id=self.reasoning_parser,
                 tool_parser_id=self.tool_parser,
