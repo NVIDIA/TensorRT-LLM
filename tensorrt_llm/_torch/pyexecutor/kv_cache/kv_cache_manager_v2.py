@@ -46,7 +46,11 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    DisaggDraftLayout,
+    MapperKind,
+    RoleLayout,
+)
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
@@ -7808,6 +7812,17 @@ class KVCacheManagerV2(BaseResourceManager):
             for layer, (global_layer, model_layer) in zip(layers, names):
                 layer_ids[int(layer)] = (int(global_layer), int(model_layer))
         return layer_ids
+
+    def get_disagg_head_tp(self) -> tuple[int, int] | None:
+        """Return the size and rank of the request group that owns draft heads."""
+        return None
+
+    def get_disagg_draft_layout(self) -> DisaggDraftLayout | None:
+        """Describe standalone draft KV. Shared draft layers follow the target layout."""
+        return None
+
+    # Map a local draft layer and its ledger slots to physical page indices. Preserve holes.
+    get_draft_page_indices: Callable[[int, list[int]], list[int]] | None = None
 
     def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
         """Map native cache roles to disaggregation mapper kinds.

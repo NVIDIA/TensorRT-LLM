@@ -57,6 +57,16 @@
       "path": "attention_dp_config.kv_cache_routing_account_for_in_transfer"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "attention_dp_config.kv_cache_routing_cached_token_threshold"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "attention_dp_config.kv_cache_routing_cached_token_weight"
+    },
+    {
       "capture_policy": "bool",
       "kind": "value",
       "path": "attention_dp_config.kv_cache_routing_cold_start_warmup"
@@ -587,6 +597,26 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "encoder_max_num_tokens"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "executor_runtime_config.packed_postproc"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "executor_runtime_config.rank0_io_gate_ms"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "executor_runtime_config.stage_responses"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "executor_runtime_config.stagger_stream_interval"
     },
     {
       "capture_policy": "bool",
@@ -1465,6 +1495,11 @@
       "path": "moe_config.load_balancer.time_model"
     },
     {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.cost_min_batch_size_per_rank"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "moe_config.load_balancer.warmup_placement.count_every_steps"
@@ -1895,6 +1930,16 @@
       "capture_policy": "enum[ContextChunkingPolicy]|none",
       "kind": "categorical",
       "path": "scheduler_config.context_chunking_policy"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "scheduler_config.context_demote_max_iters"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "scheduler_config.context_demote_uncached_tokens"
     },
     {
       "allowed_values": [
