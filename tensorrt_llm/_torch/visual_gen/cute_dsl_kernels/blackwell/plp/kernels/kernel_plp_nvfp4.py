@@ -124,6 +124,7 @@ from ..constants import (
 from . import tile_scheduler
 from .common import (
     select_ternary,
+    mma_instruction_descriptor,
     smem_descriptor_high,
     smem_descriptor_low_ptx,
     smem_descriptor_units,
@@ -1990,12 +1991,12 @@ class BlackwellPlpAttentionForward:
         num_kphases = cute.size(tOrPi, mode=[2])
         (o_addr, p_addr, stages_addr, _), v_index = raw_args
         keys = TILE // num_kphases
-        # FP32 accumulator, E4M3 operands, both K-major, N, M.
-        idesc = (
-            (1 << 4)
-            | ((self.pv_cols >> 3) << 17)
-            | ((TILE >> 4) << 24)
-            | ((1 << 29) if keys == 64 else 0)
+        idesc = mma_instruction_descriptor(
+            output=cutlass.Float32,
+            a_format=cutlass.Float8E4M3FN,
+            b_format=cutlass.Float8E4M3FN,
+            rows=TILE,
+            columns=self.pv_cols,
         )
         v_addr = stages_addr + v_index * PACKED_KV_SLOT
         first = select_ternary(overwrite_result, 1, 0, Int32)
@@ -2044,7 +2045,7 @@ class BlackwellPlpAttentionForward:
         atom_args: Tuple,
         tensor_args: Tuple,
         prepared_step: int = -1,
-        range_path: bool = True,
+        scores_bounded: bool = False,
     ):
         """One 128-key tile of one softmax warpgroup: scores to the E4M3 bytes of P."""
         row_sum, row_max, row_code_offset, row_peak = stats_args
@@ -2122,7 +2123,7 @@ class BlackwellPlpAttentionForward:
         offset = None
         row_advanced = False
         any_row_advanced = True
-        if cutlass.const_expr(not range_path):
+        if cutlass.const_expr(scores_bounded):
             # The reference is the row's peak plus its headroom, in the units of the raw scores.
             direct_mult = octave_mult * Float32(E4M3_CODES_PER_OCTAVE)
             if cutlass.const_expr(prepared_step == 0):
@@ -2173,7 +2174,7 @@ class BlackwellPlpAttentionForward:
 
         rP = cute.make_rmem_tensor(p_shape, self.acc_dtype)
         rP_i32 = cute.recast_tensor(rP, dtype=Int32)
-        if cutlass.const_expr(not range_path):
+        if cutlass.const_expr(scores_bounded):
             for index in range(0, TILE, 4):
                 low = cute.arch.fma_packed_f32x2(
                     (rS[index], rS[index + 1]),
@@ -2197,7 +2198,7 @@ class BlackwellPlpAttentionForward:
             cute.copy(tiled_tmem_store, rP, tTMEM_STOREtP)
         if cutlass.const_expr(prepared_step != 0):
             if (cutlass.const_expr(prepared_step == 1) or kv_tile != 0) and any_row_advanced:
-                if cutlass.const_expr(not range_path):
+                if cutlass.const_expr(scores_bounded):
                     carry_octaves = (old_row_max - row_max) * octave_mult
                 else:
                     carry_octaves = select_ternary(
@@ -2259,7 +2260,7 @@ class BlackwellPlpAttentionForward:
         value_args_,
         atom_args,
         tensor_args_,
-        range_path: bool,
+        scores_bounded: bool,
     ):
         if kv_tiles > 1:
             stats_args, pipeline_args_ = self.softmax_step(
@@ -2271,7 +2272,7 @@ class BlackwellPlpAttentionForward:
                 atom_args,
                 tensor_args_,
                 prepared_step=0,
-                range_path=range_path,
+                scores_bounded=scores_bounded,
             )
             for tile_index in cutlass.range(1, kv_tiles - 1, 1, unroll=1):
                 stats_args, pipeline_args_ = self.softmax_step(
@@ -2283,7 +2284,7 @@ class BlackwellPlpAttentionForward:
                     atom_args,
                     tensor_args_,
                     prepared_step=1,
-                    range_path=range_path,
+                    scores_bounded=scores_bounded,
                 )
         return self.softmax_step(
             stage,
@@ -2294,7 +2295,7 @@ class BlackwellPlpAttentionForward:
             atom_args,
             tensor_args_,
             prepared_step=2,
-            range_path=range_path,
+            scores_bounded=scores_bounded,
         )
 
     @cute.jit
@@ -2473,6 +2474,16 @@ class BlackwellPlpAttentionForward:
                 query_coordinate
             )
             kv_head = cute.make_layout(heads, stride=((0, 1), heads[0][1]))(curr_block_coord[2])
+            # The two branches run the same softmax loop. `scores_bounded` is a compile-time option,
+            # thus each branch has its own copy of the loop, and the warp selects one copy here.
+            #
+            # Bounded scores: the scale bytes of the rows and of the keys show that no score of
+            # the warp can exceed the fixed limit. One multiply-add then takes a score to its
+            # probability code, with the reference of the row in the constant term.
+            #
+            # Scores without a bound: the constant term can be too large for the multiply-add.
+            # The loop then subtracts the reference of the row from the scores first. That is one
+            # more vote of the warp and one more pass over the scores for each key tile.
             if _bounded_logits(
                 q_sf_tensor, ksf_bounds, query_head, kv_head, row, seqlen_q, row_mult
             ):
@@ -2485,7 +2496,7 @@ class BlackwellPlpAttentionForward:
                     value_args_,
                     atom_args,
                     tensor_args_,
-                    False,
+                    scores_bounded=True,
                 )
             else:
                 stats_args, pipeline_args_ = self.prepared_softmax_loop(
@@ -2497,7 +2508,7 @@ class BlackwellPlpAttentionForward:
                     value_args_,
                     atom_args,
                     tensor_args_,
-                    True,
+                    scores_bounded=False,
                 )
             (
                 _,

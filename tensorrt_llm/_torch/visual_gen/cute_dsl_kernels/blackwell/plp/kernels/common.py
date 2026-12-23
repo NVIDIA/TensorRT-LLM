@@ -252,6 +252,36 @@ def make_aligned_tensor(pointer, dtype, space, size: int) -> cute.Tensor:
     return cute.make_tensor(aligned, cute.make_layout(size))
 
 
+# Codes of the formats in the instruction descriptor of a `tcgen05.mma.kind::f8f6f4` product.
+_MMA_OUTPUT_FORMAT_CODE = {cutlass.Float16: 0, cutlass.Float32: 1}
+_MMA_INPUT_FORMAT_CODE = {
+    cutlass.Float8E4M3FN: 0,
+    cutlass.Float8E5M2: 1,
+    cutlass.Float6E2M3FN: 3,
+}
+# The unit of the two size fields of the instruction descriptor.
+_MMA_COLUMNS_UNIT = 8
+_MMA_ROWS_UNIT = 16
+
+
+def mma_instruction_descriptor(*, output, a_format, b_format, rows: int, columns: int) -> int:
+    """Instruction descriptor of a `tcgen05.mma.kind::f8f6f4` product D = A @ B.
+
+    `output` is the data type of D: `cutlass.Float16` or `cutlass.Float32`. `a_format` and
+    `b_format` are the data types of A and B: `cutlass.Float8E4M3FN`, `cutlass.Float8E5M2` or
+    `cutlass.Float6E2M3FN`. D has `rows` rows and `columns` columns. A and B are K-major.
+    """
+    if rows % _MMA_ROWS_UNIT or columns % _MMA_COLUMNS_UNIT:
+        raise ValueError(f"The tensor cores do not have a {rows} x {columns} product")
+    return (
+        (_MMA_OUTPUT_FORMAT_CODE[output] << 4)
+        | (_MMA_INPUT_FORMAT_CODE[a_format] << 7)
+        | (_MMA_INPUT_FORMAT_CODE[b_format] << 10)
+        | ((columns // _MMA_COLUMNS_UNIT) << 17)
+        | ((rows // _MMA_ROWS_UNIT) << 24)
+    )
+
+
 def tcgen05_mma_f8f6f4(
     d_tmem: Int32, a_tmem: Int32, b_desc: Int64, idesc: int, accumulate: Int32
 ) -> None:
