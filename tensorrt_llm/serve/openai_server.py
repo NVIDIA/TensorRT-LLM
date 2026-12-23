@@ -3860,9 +3860,7 @@ class OpenAIServer:
             try:
                 async for output in generator:
                     result_queue.put_nowait((_item, output))
-            except asyncio.CancelledError:
-                raise
-            except BaseException as exc:
+            except Exception as exc:
                 result_queue.put_nowait((_error, exc))
             finally:
                 result_queue.put_nowait((_done, None))
@@ -3890,7 +3888,12 @@ class OpenAIServer:
             for generator in generators:
                 aclose = getattr(generator, "aclose", None)
                 if aclose is not None:
-                    await aclose()
+                    try:
+                        await aclose()
+                    except Exception as close_exc:
+                        logger.warning(
+                            "Failed to close merged completion generator: %s",
+                            close_exc)
 
     async def openai_completion(self, request: CompletionRequest,
                                 raw_request: Request) -> Response:
@@ -3943,15 +3946,27 @@ class OpenAIServer:
 
         async def completion_generator(promise: RequestOutput,
                                        params: Optional[PostprocParams]):
-            try:
-                async for output in promise:
-                    pp_result = self._postproc.apply(output, params)
-                    for pp_res in pp_result:
-                        yield pp_res
+            output = None
+            async for output in promise:
+                pp_result = self._postproc.apply(output, params)
+                for pp_res in pp_result:
+                    yield pp_res
+            if output is not None:
                 await self._extract_metrics(output, raw_request)
+
+        async def generator_wrapper(generator: AsyncIterator[Any]):
+            try:
+                first_response = True
+                async for output in generator:
+                    if first_response:
+                        raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
+                        )
+                        first_response = False
+                    yield output
+                yield "data: [DONE]\n\n"
             except Exception as e:
                 logger.error(sanitize_opaque_state_text(traceback.format_exc()))
-                # StreamingResponse commits HTTP 200 before the first
+                # ClosingStreamingResponse commits HTTP 200 before the first
                 # chunk, so we cannot change the status code.  Yield
                 # an SSE error event so the stream terminates cleanly
                 # instead of breaking the HTTP connection.
@@ -3964,16 +3979,6 @@ class OpenAIServer:
                     }
                 })
                 yield f"data: {error_data}\n\n"
-                yield "data: [DONE]\n\n"
-
-        async def generator_wrapper(generator: AsyncIterator[Any]):
-            try:
-                first_response = await anext(generator)
-                raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
-                )
-                yield first_response
-                async for output in generator:
-                    yield output
                 yield "data: [DONE]\n\n"
             finally:
                 aclose = getattr(generator, "aclose", None)
@@ -4107,7 +4112,7 @@ class OpenAIServer:
                 ]
                 response_generator = self._merge_generators(
                     generators) if len(promises) > 1 else generators[0]
-                http_response = StreamingResponse(
+                http_response = ClosingStreamingResponse(
                     content=generator_wrapper(response_generator),
                     media_type="text/event-stream")
             else:

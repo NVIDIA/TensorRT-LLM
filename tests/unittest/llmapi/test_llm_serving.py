@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import json
 
 import pytest
 from fastapi.responses import StreamingResponse
+from starlette.requests import ClientDisconnect
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import GenerationResultBase
@@ -14,6 +16,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.openai_protocol import CompletionRequest, StreamOptions
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.postprocess_handlers import ChatPostprocArgs, chat_stream_post_processor
+from tensorrt_llm.serve.responses_utils import ClosingStreamingResponse
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
@@ -352,7 +355,51 @@ def test_merge_generators_propagates_producer_exception_and_cancels_siblings() -
     asyncio.run(asyncio.wait_for(run(), timeout=1.0))
 
 
-def test_openai_completion_list_prompt_early_close_cleans_up_streams() -> None:
+def test_merge_generators_aclose_error_closes_remaining_and_preserves_original_error() -> None:
+    class _CloseableIter:
+        def __init__(self, *, fail_close: bool = False):
+            self.fail_close = fail_close
+            self.closed = False
+            self._yielded = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._yielded:
+                self._yielded = True
+                return "chunk"
+            await asyncio.sleep(10.0)
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            self.closed = True
+            if self.fail_close:
+                raise RuntimeError("aclose failed")
+
+    async def failing_prompt():
+        yield "before-error"
+        await asyncio.sleep(0.01)
+        raise ValueError("original failure")
+
+    async def run():
+        failing_close = _CloseableIter(fail_close=True)
+        healthy_close = _CloseableIter(fail_close=False)
+        with pytest.raises(ValueError, match="original failure"):
+            async for _ in OpenAIServer._merge_generators(
+                [failing_close, healthy_close, failing_prompt()]
+            ):
+                pass
+        assert failing_close.closed is True
+        assert healthy_close.closed is True
+
+    asyncio.run(asyncio.wait_for(run(), timeout=1.0))
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+def test_openai_completion_list_prompt_disconnect_during_send_cleans_up_streams(
+    spec_version: str,
+) -> None:
     class _ConnectedRawRequest(_FakeRawRequest):
         def __init__(self):
             super().__init__()
@@ -422,16 +469,211 @@ def test_openai_completion_list_prompt_early_close_cleans_up_streams() -> None:
 
         request = CompletionRequest(model="test-model", prompt=["A", "B"], stream=True)
         response = await server.openai_completion(request, _ConnectedRawRequest())
-        assert isinstance(response, StreamingResponse)
+        assert isinstance(response, ClosingStreamingResponse)
 
-        first_chunk = await asyncio.wait_for(anext(response.body_iterator), timeout=1.0)
-        assert first_chunk
-        await asyncio.wait_for(
-            asyncio.gather(*(event.wait() for event in generator.waiting_events)),
-            timeout=1.0,
-        )
-        await asyncio.wait_for(response.body_iterator.aclose(), timeout=1.0)
+        first_body = asyncio.Event()
+        bodies = 0
+
+        async def send(message):
+            nonlocal bodies
+            if message["type"] != "http.response.body":
+                return
+            bodies += 1
+            if bodies == 1:
+                await asyncio.wait_for(
+                    asyncio.gather(*(event.wait() for event in generator.waiting_events)),
+                    timeout=1.0,
+                )
+                first_body.set()
+                if spec_version == "2.4":
+                    raise OSError("connection reset")
+                await asyncio.Event().wait()
+
+        async def receive():
+            await first_body.wait()
+            return {"type": "http.disconnect"}
+
+        scope = {"type": "http", "asgi": {"spec_version": spec_version}}
+        with contextlib.suppress(ClientDisconnect):
+            await asyncio.wait_for(response(scope, receive, send), timeout=2.0)
+
+        assert bodies == 1
         assert len(generator.promises) == 2
         assert all(promise.cleaned_up for promise in generator.promises)
 
     asyncio.run(run_request())
+
+
+def test_openai_completion_list_prompt_error_cancels_sibling_and_emits_single_done() -> None:
+    class _ConnectedRawRequest(_FakeRawRequest):
+        def __init__(self):
+            super().__init__()
+            self.state.no_client_connection = True
+
+        async def is_disconnected(self):
+            return False
+
+    class _FailingCompletionPromise(_FakeCompletionPromise):
+        def __init__(self, result, prompt_token_ids, sibling_waiting: asyncio.Event):
+            super().__init__(result, prompt_token_ids)
+            self._sibling_waiting = sibling_waiting
+
+        async def __anext__(self):
+            if not self._yielded:
+                self._yielded = True
+                return self._result
+            await asyncio.wait_for(self._sibling_waiting.wait(), timeout=1.0)
+            raise RuntimeError("prompt-0 exploded")
+
+    class _BlockedSiblingPromise(_FakeCompletionPromise):
+        def __init__(self, result, prompt_token_ids, waiting: asyncio.Event):
+            super().__init__(result, prompt_token_ids)
+            self._waiting = waiting
+            self.cancelled = False
+            self.cleaned_up = False
+
+        @property
+        def finished(self):
+            return self.cleaned_up
+
+        async def __anext__(self):
+            self._waiting.set()
+            try:
+                await asyncio.sleep(10.0)
+                return self._result
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+            finally:
+                self.cleaned_up = True
+
+    class _FailingMultiPromptGenerator(_FakeCompletionGenerator):
+        def __init__(self):
+            super().__init__()
+            self.sibling_waiting = asyncio.Event()
+            self.sibling_promise: _BlockedSiblingPromise | None = None
+
+        def generate_async(
+            self, inputs, sampling_params, _postproc_params, streaming, **_kwargs
+        ):
+            assert streaming
+            idx = len(self.postproc_args)
+            result_id = 100 + idx
+            result = _FakeCompletionStreamResult(result_id, sampling_params)
+            result._done = False
+
+            output = result._outputs[0]
+            output.text = f"text-{result_id}"
+            output.token_ids = [result_id]
+            output.finish_reason = None
+
+            self.postproc_args.append(_postproc_params.postproc_args)
+            if idx == 0:
+                return _FailingCompletionPromise(
+                    result, inputs["prompt_token_ids"], self.sibling_waiting
+                )
+            promise = _BlockedSiblingPromise(
+                result, inputs["prompt_token_ids"], self.sibling_waiting
+            )
+            self.sibling_promise = promise
+            return promise
+
+    async def run_request():
+        generator = _FailingMultiPromptGenerator()
+        server = object.__new__(OpenAIServer)
+        server.generator = generator
+        server.model = "test-model"
+        server.model_config = _FakeModelConfig()
+        server.tokenizer = None
+        server.metrics_collector = None
+        server._collect_perf_metrics = False
+        server._input_proc_executor = None
+        server._adjusted_steady_clock = AdjustedSteadyClock()
+
+        request = CompletionRequest(model="test-model", prompt=["A", "B"], stream=True)
+        response = await server.openai_completion(request, _ConnectedRawRequest())
+        assert isinstance(response, ClosingStreamingResponse)
+
+        chunks = await asyncio.wait_for(
+            _collect_chunks(response.body_iterator), timeout=1.0
+        )
+        return generator, chunks
+
+    async def _collect_chunks(iterator):
+        return [chunk async for chunk in iterator]
+
+    generator, chunks = asyncio.run(run_request())
+
+    assert generator.sibling_promise is not None
+    assert generator.sibling_promise.cancelled is True
+    assert generator.sibling_promise.cleaned_up is True
+
+    done_indices = [i for i, chunk in enumerate(chunks) if chunk == "data: [DONE]\n\n"]
+    assert done_indices == [len(chunks) - 1]
+
+    payloads = _stream_payloads_from_chunks(chunks)
+    error_payloads = [payload for payload in payloads if "error" in payload]
+    assert len(error_payloads) == 1
+    assert error_payloads[0]["error"]["type"] == "server_error"
+    assert "prompt-0 exploded" in error_payloads[0]["error"]["message"]
+    assert payloads[-1] == error_payloads[0]
+
+
+@pytest.mark.parametrize("fail_after_first", [False, True])
+def test_openai_completion_single_prompt_error_emits_single_done(
+    fail_after_first: bool,
+) -> None:
+    class _SingleFailingPromise(_FakeCompletionPromise):
+        async def __anext__(self):
+            if fail_after_first and not self._yielded:
+                self._yielded = True
+                return self._result
+            raise RuntimeError("single prompt failed")
+
+    class _SingleFailingGenerator(_FakeCompletionGenerator):
+        def generate_async(
+            self, inputs, sampling_params, _postproc_params, streaming, **_kwargs
+        ):
+            assert streaming
+            result_id = 100 + len(self.postproc_args)
+            result = _FakeCompletionStreamResult(result_id, sampling_params)
+            result._done = False
+            output = result._outputs[0]
+            output.text = f"text-{result_id}"
+            output.token_ids = [result_id]
+            output.finish_reason = None
+            self.postproc_args.append(_postproc_params.postproc_args)
+            return _SingleFailingPromise(result, inputs["prompt_token_ids"])
+
+    async def run_request():
+        generator = _SingleFailingGenerator()
+        server = object.__new__(OpenAIServer)
+        server.generator = generator
+        server.model = "test-model"
+        server.model_config = _FakeModelConfig()
+        server.tokenizer = None
+        server.metrics_collector = None
+        server._collect_perf_metrics = False
+        server._input_proc_executor = None
+        server._adjusted_steady_clock = AdjustedSteadyClock()
+
+        request = CompletionRequest(model="test-model", prompt="A", stream=True)
+        response = await server.openai_completion(request, _FakeRawRequest())
+        assert isinstance(response, ClosingStreamingResponse)
+        return [chunk async for chunk in response.body_iterator]
+
+    chunks = asyncio.run(asyncio.wait_for(run_request(), timeout=1.0))
+
+    done_indices = [i for i, chunk in enumerate(chunks) if chunk == "data: [DONE]\n\n"]
+    assert done_indices == [len(chunks) - 1]
+
+    payloads = _stream_payloads_from_chunks(chunks)
+    error_payloads = [payload for payload in payloads if "error" in payload]
+    assert len(error_payloads) == 1
+    assert error_payloads[0]["error"]["type"] == "server_error"
+    assert "single prompt failed" in error_payloads[0]["error"]["message"]
+    assert payloads[-1] == error_payloads[0]
+    if fail_after_first:
+        assert len(payloads) == 2
+    else:
+        assert len(payloads) == 1
