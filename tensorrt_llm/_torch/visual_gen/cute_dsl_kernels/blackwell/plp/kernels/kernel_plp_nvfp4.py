@@ -124,11 +124,17 @@ from ..constants import (
 from . import tile_scheduler
 from .common import (
     select_ternary,
+    smem_descriptor_high,
+    smem_descriptor_low_ptx,
+    smem_descriptor_units,
+    SMEM_DESC_LEADING_OFFSET,
+    SMEM_DESC_LEADING_OFFSET_SHIFT,
+    SMEM_DESC_ADDRESS_MASK,
     cp_async_bulk_1d_global2shared,
     _pack_float8_codes,
     thread_fmax,
-    _tmem_acquire,
-    _tmem_release,
+    tcgen05_fence_after_thread_sync,
+    tcgen05_fence_before_thread_sync,
     BOX_MODES,
     MMA_TILE_MODES,
     make_aligned_tensor,
@@ -332,86 +338,88 @@ def _pack_upper_bytes_of_f16x4(pair1: Int32, pair2: Int32) -> Int32:
     )
 
 
-def _pv_sw128_with_sums(
-    o_addr: Int32, p_addr: Int32, v_addr: Int32, accumulate: Int32, idesc: int
+def _issue_pv_phase(
+    o_addr: Int32, p_addr: Int32, v_addr: Int32, overwrite_result: Int32, idesc: int
 ) -> None:
-    """Build the descriptor for a 32-key slice of a K-major SW128 value tile."""
-    high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    """One PV product for a 32-key part of a key tile: O = P @ V when `overwrite_result` is not
+    zero, O += P @ V when it is zero. One elected thread of the warp issues the product.
+
+    `o_addr` and `p_addr` are tensor-memory addresses. `v_addr` is the shared-memory address of
+    the value rows, K-major in the 128-byte swizzle layout. `idesc` gives the operand formats
+    and the matrix sizes.
+    """
+    high = smem_descriptor_high(swizzle_bytes=128)
     cute.arch.inline_ptx(
         "{\n"
         "  .reg .pred e, acc;\n"
         "  .reg .b32 lo, hi, id;\n"
-        "  .reg .b64 desc;\n"
-        "  shr.u32 lo, {$r2}, 4;\n"
-        "  and.b32 lo, lo, 16383;\n"
-        "  or.b32 lo, lo, 65536;\n"
+        "  .reg .b64 desc;\n" + smem_descriptor_low_ptx("lo", "{$r2}") + "\n"
         f"  mov.b32 hi, {high};\n"
         "  mov.b64 desc, {lo, hi};\n"
         f"  mov.b32 id, {idesc};\n"
-        "  setp.ne.b32 acc, {$r3}, 0;\n"
+        # The product adds to O when `acc` is set.
+        "  setp.eq.b32 acc, {$r3}, 0;\n"
         "  elect.sync _|e, -1;\n"
         "  @e tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
         " [{$r0}], [{$r1}], desc, id, acc;\n"
         "}",
-        read_only_args=[o_addr, p_addr, v_addr, accumulate],
+        read_only_args=[o_addr, p_addr, v_addr, overwrite_result],
     )
 
 
-def _pv_smem_sw128_with_sums(
-    o_addr: Int32, p_addr: Int32, v_addr: Int32, accumulate: Int32, idesc: int
+def _issue_pv_phase_smem_p(
+    o_addr: Int32, p_addr: Int32, v_addr: Int32, overwrite_result: Int32, idesc: int
 ) -> None:
-    """Multiply shared-memory probability and value tiles in SW128 layout."""
-    high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    """`_issue_pv_phase` for probabilities in shared memory. `p_addr` is the shared-memory
+    address of the probabilities, in the 128-byte swizzle layout."""
+    high = smem_descriptor_high(swizzle_bytes=128)
     cute.arch.inline_ptx(
         "{\n"
         "  .reg .pred e, acc;\n"
         "  .reg .b32 lo, hi, id, a_lo;\n"
         "  .reg .b64 desc, a_desc;\n"
-        "  shr.u32 lo, {$r2}, 4;\n"
-        "  and.b32 lo, lo, 16383;\n"
-        "  or.b32 lo, lo, 65536;\n"
-        "  shr.u32 a_lo, {$r1}, 4;\n"
-        "  and.b32 a_lo, a_lo, 16383;\n"
-        "  or.b32 a_lo, a_lo, 65536;\n"
+        + smem_descriptor_low_ptx("lo", "{$r2}")
+        + "\n"
+        + smem_descriptor_low_ptx("a_lo", "{$r1}")
+        + "\n"
         f"  mov.b32 hi, {high};\n"
         "  mov.b64 a_desc, {a_lo, hi};\n"
         "  mov.b64 desc, {lo, hi};\n"
         f"  mov.b32 id, {idesc};\n"
-        "  setp.ne.b32 acc, {$r3}, 0;\n"
+        "  setp.eq.b32 acc, {$r3}, 0;\n"
         "  elect.sync _|e, -1;\n"
         "  @e tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
         " [{$r0}], a_desc, desc, id, acc;\n"
         "}",
-        read_only_args=[o_addr, p_addr, v_addr, accumulate],
+        read_only_args=[o_addr, p_addr, v_addr, overwrite_result],
     )
 
 
-def _pv_sw128_four_phases(
-    o_addr: Int32, p_addr: Int32, v_addr: Int32, accumulate: Int32, idesc: int
+def _issue_pv_four_phases_smem_p(
+    o_addr: Int32, p_addr: Int32, v_addr: Int32, overwrite_result: Int32, idesc: int
 ) -> None:
-    """Issue four 32-key PV phases from the same SW128 probability and value tiles."""
-    high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    """The four `_issue_pv_phase_smem_p` products of one key tile. `overwrite_result` applies
+    to the first product. The other three add to O."""
+    high = smem_descriptor_high(swizzle_bytes=128)
+    # A phase has a quarter of the keys of a tile. A key is one byte of P and one byte of V.
+    step = smem_descriptor_units(TILE // 4)
     assembly = [
         "{",
         "  .reg .pred issuer, acc;",
         "  .reg .b32 a_lo, b_lo, hi, id;",
         "  .reg .b64 a_desc, b_desc;",
-        "  shr.u32 a_lo, {$r1}, 4;",
-        "  and.b32 a_lo, a_lo, 16383;",
-        "  or.b32 a_lo, a_lo, 65536;",
-        "  shr.u32 b_lo, {$r2}, 4;",
-        "  and.b32 b_lo, b_lo, 16383;",
-        "  or.b32 b_lo, b_lo, 65536;",
+        smem_descriptor_low_ptx("a_lo", "{$r1}"),
+        smem_descriptor_low_ptx("b_lo", "{$r2}"),
         f"  mov.b32 hi, {high};",
         f"  mov.b32 id, {idesc};",
-        "  setp.ne.b32 acc, {$r3}, 0;",
+        "  setp.eq.b32 acc, {$r3}, 0;",
         "  elect.sync _|issuer, -1;",
     ]
     for phase in range(4):
         if phase == 1:
             assembly.append("  setp.eq.b32 acc, 0, 0;")
         if phase > 0:
-            assembly.extend(("  add.u32 a_lo, a_lo, 2;", "  add.u32 b_lo, b_lo, 2;"))
+            assembly.extend((f"  add.u32 a_lo, a_lo, {step};", f"  add.u32 b_lo, b_lo, {step};"))
         assembly.extend(
             (
                 "  mov.b64 a_desc, {a_lo, hi};",
@@ -421,28 +429,32 @@ def _pv_sw128_four_phases(
             )
         )
     assembly.append("}")
-    cute.arch.inline_ptx("\n".join(assembly), read_only_args=[o_addr, p_addr, v_addr, accumulate])
+    cute.arch.inline_ptx(
+        "\n".join(assembly), read_only_args=[o_addr, p_addr, v_addr, overwrite_result]
+    )
 
 
 def _qk_sw128_ultra(score: Int32, q_addr: Int32, k_addr: Int32, q_sf: Int32, k_sf: Int32) -> None:
     """Accumulate K=96, K=96 and K=64 from TMEM queries and SW128 keys."""
     # Each SW128 row fits the 48B, 48B and 32B phases in the same swizzle box.
     # The Ultra descriptors use absolute LBO pointing back to the aligned row-box base.
-    descriptor_hi = (1024 >> 4) | (1 << 14) | (2 << 29)
+    descriptor_hi = smem_descriptor_high(swizzle_bytes=128)
     ultra_descriptor_hi = descriptor_hi | (1 << 20)
     # E2M1 operands, UE4M3 scales, M=N=128, K-major. IDs select SF bytes in each word.
     idesc = (1 << 7) | (1 << 10) | ((TILE >> 3) << 17) | ((TILE >> 7) << 27)
     ultra_idesc = idesc | (1 << 31)
     shifted_sf_idesc = ultra_idesc | (2 << 4) | (2 << 29)
-    final_phase = (1 << 16) | (96 >> 4)
+    # A key element has 4 bits. The phases start at byte 0, byte 48 and byte 96 of a key row.
+    second_phase = smem_descriptor_units(96 // 2)
+    final_phase = SMEM_DESC_LEADING_OFFSET | smem_descriptor_units(96)
     cute.arch.inline_ptx(
         "{\n"
         "  .reg .pred elected, overwrite, accumulate;\n"
         "  .reg .b32 k_base, k_wrap, k_lo, hi, id, sf_a, sf_b, q_phase;\n"
         "  .reg .b64 k_desc;\n"
         "  shr.u32 k_base, {$r2}, 4;\n"
-        "  and.b32 k_base, k_base, 16383;\n"
-        "  shl.b32 k_wrap, k_base, 16;\n"
+        f"  and.b32 k_base, k_base, {SMEM_DESC_ADDRESS_MASK};\n"
+        f"  shl.b32 k_wrap, k_base, {SMEM_DESC_LEADING_OFFSET_SHIFT};\n"
         "  or.b32 k_lo, k_base, k_wrap;\n"
         f"  mov.b32 hi, 0x{ultra_descriptor_hi:08x};\n"
         "  mov.b64 k_desc, {k_lo, hi};\n"
@@ -452,7 +464,7 @@ def _qk_sw128_ultra(score: Int32, q_addr: Int32, k_addr: Int32, q_sf: Int32, k_s
         "  elect.sync _|elected, -1;\n"
         "  @elected tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16"
         " [{$r0}], [{$r1}], k_desc, id, [{$r3}], [{$r4}], overwrite;\n"
-        "  add.u32 k_lo, k_lo, 3;\n"
+        f"  add.u32 k_lo, k_lo, {second_phase};\n"
         "  mov.b64 k_desc, {k_lo, hi};\n"
         f"  mov.b32 id, 0x{shifted_sf_idesc:08x};\n"
         "  add.u32 q_phase, {$r1}, 12;\n"
@@ -476,22 +488,23 @@ def _qk_sw128_ultra(score: Int32, q_addr: Int32, k_addr: Int32, q_sf: Int32, k_s
 
 def _stage_queries_in_tmem(destination: Int32, source: Int32) -> None:
     """Retain a 128-row FP4 query tile in TMEM across all key tiles."""
-    descriptor_high = (1024 >> 4) | (1 << 14) | (2 << 29)
+    descriptor_high = smem_descriptor_high(swizzle_bytes=128)
     assembly = [
         "{",
         "  .reg .pred elected;",
         "  .reg .b32 lo, hi, tmem;",
         "  .reg .b64 desc;",
-        "  shr.u32 lo, {$r1}, 4;",
-        "  and.b32 lo, lo, 16383;",
-        "  or.b32 lo, lo, 65536;",
+        smem_descriptor_low_ptx("lo", "{$r1}"),
         f"  mov.b32 hi, {descriptor_high};",
         "  mov.b32 tmem, {$r0};",
         "  elect.sync _|elected, -1;",
     ]
     for part in range(4):
         if part > 0:
-            assembly.extend(("  add.u32 lo, lo, 2;", "  add.u32 tmem, tmem, 8;"))
+            # A part has 32 bytes of each query row.
+            assembly.extend(
+                (f"  add.u32 lo, lo, {smem_descriptor_units(32)};", "  add.u32 tmem, tmem, 8;")
+            )
         assembly.extend(
             (
                 "  mov.b64 desc, {lo, hi};",
@@ -1826,13 +1839,10 @@ class BlackwellPlpAttentionForward:
                 previous_k_handle = k_handle
                 mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
                     pv_tiled_mma,
-                    i > 1,
-                    (
-                        tOrPi,
-                        tOtOi,
-                    ),
-                    (mma_corr_producer, p_mma_consumer),
-                    (pv_addrs, v_handle.index),
+                    overwrite_result=i == 1,
+                    tensor_args=(tOrPi, tOtOi),
+                    pipeline_args=(mma_corr_producer, p_mma_consumer),
+                    raw_args=(pv_addrs, v_handle.index),
                 )
                 v_handle.release()
                 k_handle = load_kv_consumer.wait_and_advance()
@@ -1855,13 +1865,10 @@ class BlackwellPlpAttentionForward:
                 v_handle = previous_k_handle
                 mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
                     pv_tiled_mma,
-                    kv_tiles > 2,
-                    (
-                        tOrPi,
-                        tOtOi,
-                    ),
-                    (mma_corr_producer, p_mma_consumer),
-                    (pv_addrs, v_handle.index),
+                    overwrite_result=kv_tiles <= 2,
+                    tensor_args=(tOrPi, tOtOi),
+                    pipeline_args=(mma_corr_producer, p_mma_consumer),
+                    raw_args=(pv_addrs, v_handle.index),
                 )
                 v_handle.release()
             v_handle = k_handle
@@ -1872,14 +1879,11 @@ class BlackwellPlpAttentionForward:
                 )
             mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
                 pv_tiled_mma,
-                kv_tiles > 1,
-                (
-                    tOrPi,
-                    tOtOi,
-                ),
-                (mma_corr_producer, p_mma_consumer),
-                (pv_addrs, v_handle.index),
-                terminal_phases,
+                overwrite_result=kv_tiles <= 1,
+                tensor_args=(tOrPi, tOtOi),
+                pipeline_args=(mma_corr_producer, p_mma_consumer),
+                raw_args=(pv_addrs, v_handle.index),
+                terminal_phases=terminal_phases,
             )
             epilogue_handle.commit()
             v_handle.release()
@@ -1919,14 +1923,14 @@ class BlackwellPlpAttentionForward:
             cute.copy(copy_q, sq[(None, None, None, None, q_index)], dq)
         if cutlass.const_expr(stage == 0):
             other_done.wait_and_advance()
-            _tmem_acquire()
+            tcgen05_fence_after_thread_sync()
         if cutlass.const_expr(stage == 0):
             cute.copy(copy_k, sk[(None, None, None, None, k_index)], dk)
         if cutlass.const_expr(self.wide_qk):
             cute.arch.inline_ptx(f"barrier.cta.sync {8 + stage}, 160;")
         else:
             qk_gate.wait_and_advance()
-        _tmem_acquire()
+        tcgen05_fence_after_thread_sync()
         if cutlass.const_expr(self.wide_qk):
             q_base, k_base = qk_code_bases
             score_addr = Int32(tStSi.iterator.toint())
@@ -1960,7 +1964,7 @@ class BlackwellPlpAttentionForward:
     def mma_pv_stage(
         self,
         tiled_mma: cute.TiledMma,
-        whether_acc: bool,
+        overwrite_result: bool,
         tensor_args: Tuple,
         pipeline_args: Tuple,
         raw_args: Tuple,
@@ -1968,7 +1972,10 @@ class BlackwellPlpAttentionForward:
     ):
         """The PV product of one key tile of one stage. The rows of the value tile behind the
         value channels leave the weighted row sums of P in the columns behind the stage's
-        accumulator."""
+        accumulator.
+
+        With `overwrite_result`, the product replaces the output in tensor memory. Without it,
+        the product adds to the output."""
         tOrPi, tOtOi = tensor_args
         mma_corr_producer, pi_mma_consumer = pipeline_args
         pv_tiled_mma = cutlass.new_from_mlir_values(
@@ -1979,7 +1986,7 @@ class BlackwellPlpAttentionForward:
             pi_handle = pi_mma_consumer.wait_and_advance(cutlass.Boolean(True))
         else:
             pi_handle = pi_mma_consumer.wait_and_advance()
-        _tmem_acquire()
+        tcgen05_fence_after_thread_sync()
         num_kphases = cute.size(tOrPi, mode=[2])
         (o_addr, p_addr, stages_addr, _), v_index = raw_args
         keys = TILE // num_kphases
@@ -1991,11 +1998,11 @@ class BlackwellPlpAttentionForward:
             | ((1 << 29) if keys == 64 else 0)
         )
         v_addr = stages_addr + v_index * PACKED_KV_SLOT
-        first = select_ternary(whether_acc, 1, 0, Int32)
+        first = select_ternary(overwrite_result, 1, 0, Int32)
         if cutlass.const_expr(keys != 32 or num_kphases != 4):
             raise ValueError("Packed V requires four 32-key PV phases")
         if cutlass.const_expr(self.wide_qk and terminal_phases is None):
-            _pv_sw128_four_phases(o_addr, p_addr, v_addr, first, idesc)
+            _issue_pv_four_phases_smem_p(o_addr, p_addr, v_addr, first, idesc)
         else:
             for kphase_idx in cutlass.range_constexpr(num_kphases):
                 issue_phase = True
@@ -2005,13 +2012,13 @@ class BlackwellPlpAttentionForward:
                     issue_phase = kphase_idx < terminal_phases
                 if issue_phase:
                     phase_p = p_addr + kphase_idx * (keys if self.wide_qk else keys // 4)
-                    phase_acc = first if kphase_idx == 0 else Int32(1)
+                    phase_overwrite = first if kphase_idx == 0 else Int32(0)
                     if cutlass.const_expr(self.wide_qk):
                         phase_v = v_addr + kphase_idx * keys
-                        _pv_smem_sw128_with_sums(o_addr, phase_p, phase_v, phase_acc, idesc)
+                        _issue_pv_phase_smem_p(o_addr, phase_p, phase_v, phase_overwrite, idesc)
                     else:
                         phase_v = v_addr + kphase_idx * keys
-                        _pv_sw128_with_sums(o_addr, phase_p, phase_v, phase_acc, idesc)
+                        _issue_pv_phase(o_addr, phase_p, phase_v, phase_overwrite, idesc)
         pi_handle.release()
         return mma_corr_producer, pi_mma_consumer
 
@@ -2063,7 +2070,7 @@ class BlackwellPlpAttentionForward:
         neg_inf = -Float32.inf
 
         mma_si_consumer.wait_and_advance(si_peek_status)
-        _tmem_acquire()
+        tcgen05_fence_after_thread_sync()
         rS = cute.make_rmem_tensor(s_shape, self.acc_dtype)
         reduced_score_max = Float32(0.0)
         # A middle key tile of a work tile loads its scores as two halves of 64 columns.
@@ -2081,7 +2088,7 @@ class BlackwellPlpAttentionForward:
                 cute.copy(half_load, lo_score, rLo)
                 cute.copy(half_load, hi_score, rHi)
             cute.arch.fence_view_async_tmem_load()
-            _tmem_release()
+            tcgen05_fence_before_thread_sync()
             self.signal_score_read(stage, qk_sf_inplace_producer)
             qk_sf_inplace_producer.advance()
             if cutlass.const_expr(self.wide_qk):
@@ -2092,7 +2099,7 @@ class BlackwellPlpAttentionForward:
         else:
             cute.copy(tiled_tmem_load, tTMEM_LOADtS, rS)
             cute.arch.fence_view_async_tmem_load()
-            _tmem_release()
+            tcgen05_fence_before_thread_sync()
             # S is in registers: the other stage's QK product may now write the score tile.
             self.signal_score_read(stage, qk_sf_inplace_producer)
             qk_sf_inplace_producer.advance()
@@ -2183,7 +2190,7 @@ class BlackwellPlpAttentionForward:
             row_sum = self.pack_fp8(rS, rP_i32, row_sum, code_mult, offset)
 
         pi_handle = pi_mma_producer.acquire_and_advance()
-        _tmem_acquire()
+        tcgen05_fence_after_thread_sync()
         if cutlass.const_expr(self.wide_qk):
             _store_probabilities_smem(p_smem, lane, rP_i32)
         else:
@@ -2201,7 +2208,7 @@ class BlackwellPlpAttentionForward:
                     cute.math.exp2(carry_octaves, fastmath=True),
                 )
         cute.arch.fence_view_async_tmem_store()
-        _tmem_release()
+        tcgen05_fence_before_thread_sync()
         if cutlass.const_expr(self.wide_qk):
             cute.arch.fence_view_async_shared()
         if cutlass.const_expr(self.wide_qk):
@@ -2718,7 +2725,7 @@ class BlackwellPlpAttentionForward:
             cute.arch.inline_ptx(f"nanosleep.u32 {EPILOG_POLL_NS};")
             oi_ready = mma_corr_consumer.try_wait()
         oi_handle = mma_corr_consumer.wait_and_advance(oi_ready)
-        _tmem_acquire()
+        tcgen05_fence_after_thread_sync()
         # The denominator is the tensor core's sum of this row's P.
         sum_cols = 2
         sum_load, _, tLoadSum, _, sum_shape = self.o_chunk_copies(thr_mma, sum_base, sum_cols)
@@ -2758,7 +2765,7 @@ class BlackwellPlpAttentionForward:
             if cutlass.const_expr(staged):
                 if cutlass.const_expr(i == chunks - 1):
                     cute.arch.fence_view_async_tmem_load()
-                    _tmem_release()
+                    tcgen05_fence_before_thread_sync()
                     oi_handle.release()
                 for h in cutlass.range_constexpr(2):
                     granule = 2 * (i % 4) + h
@@ -2804,7 +2811,7 @@ class BlackwellPlpAttentionForward:
                     ).store(rOut.load())
         if cutlass.const_expr(not staged):
             cute.arch.fence_view_async_tmem_load()
-            _tmem_release()
+            tcgen05_fence_before_thread_sync()
             oi_handle.release()
         return si_corr_consumer, mma_corr_consumer
 

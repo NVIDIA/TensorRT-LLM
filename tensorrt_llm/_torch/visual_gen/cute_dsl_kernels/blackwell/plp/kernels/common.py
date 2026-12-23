@@ -40,6 +40,62 @@ from ..constants import FP32_EXPONENT_BIAS, FP32_EXPONENT_MASK, FP32_MANTISSA_BI
 MMA_TILE_MODES = 3
 BOX_MODES = 2
 
+# The tensor cores address a shared-memory operand in core matrices of 8 rows by 16 bytes.
+CORE_MATRIX_ROWS = 8
+CORE_MATRIX_BYTES = 16
+CORE_MATRIX_BYTES_LOG2 = CORE_MATRIX_BYTES.bit_length() - 1
+
+# The shared-memory descriptor of a tensor-core operand has 64 bits. The unit of its address
+# and offset fields is `CORE_MATRIX_BYTES`. The low word has the start address in bits 0 to 13
+# and the leading-dimension byte offset in bits 16 to 29. The functions below give the
+# descriptor that `tcgen05.make_umma_smem_desc` gives for a K-major swizzled operand.
+SMEM_DESC_ADDRESS_MASK = (1 << 14) - 1
+SMEM_DESC_LEADING_OFFSET_SHIFT = 16
+
+
+def smem_descriptor_units(num_bytes: int) -> int:
+    """A number of bytes in the unit of the address and offset fields of a shared-memory
+    descriptor."""
+    if num_bytes % CORE_MATRIX_BYTES:
+        raise ValueError(f"{num_bytes} bytes is not a multiple of {CORE_MATRIX_BYTES}")
+    return num_bytes >> CORE_MATRIX_BYTES_LOG2
+
+
+# The next core matrix of a row starts `CORE_MATRIX_BYTES` after the current one.
+SMEM_DESC_LEADING_OFFSET = (
+    smem_descriptor_units(CORE_MATRIX_BYTES) << SMEM_DESC_LEADING_OFFSET_SHIFT
+)
+# Codes of the swizzle layouts in the high word, by the swizzle width in bytes.
+_SMEM_DESC_SWIZZLE_CODE = {128: 2, 32: 6}
+
+
+def smem_descriptor_high(swizzle_bytes: int) -> int:
+    """High word of the shared-memory descriptor of a K-major tensor-core operand.
+
+    `swizzle_bytes` is the width of the swizzle layout, 128 or 32. A row of the operand has
+    this number of bytes. The stride-dimension byte offset is the distance to the core matrix
+    below: `CORE_MATRIX_ROWS` rows. The descriptor version is 1.
+    """
+    stride_bytes = CORE_MATRIX_ROWS * swizzle_bytes
+    return (
+        smem_descriptor_units(stride_bytes)
+        | (1 << 14)
+        | (_SMEM_DESC_SWIZZLE_CODE[swizzle_bytes] << 29)
+    )
+
+
+def smem_descriptor_low_ptx(register: str, address: str) -> str:
+    """PTX lines that write the low word of a shared-memory descriptor to `register`.
+
+    `address` is the PTX operand that has the shared-memory address of the operand. The last
+    line has no line break.
+    """
+    return (
+        f"  shr.u32 {register}, {address}, {CORE_MATRIX_BYTES_LOG2};\n"
+        f"  and.b32 {register}, {register}, {SMEM_DESC_ADDRESS_MASK};\n"
+        f"  or.b32 {register}, {register}, {SMEM_DESC_LEADING_OFFSET};"
+    )
+
 
 def tma_partition_tiles(atom, smem, gmem, tile_modes: int, gmem_tile_modes: int | None = None):
     """The tiles of `smem` and of `gmem` for copies with the TMA atom `atom`, without multicast.
@@ -92,11 +148,15 @@ def subgroup_sync(barrier):
     cute.arch.inline_ptx(f"barrier.cta.sync {barrier.barrier_id}, {barrier.num_threads};")
 
 
-def _tmem_acquire():
+def tcgen05_fence_after_thread_sync():
+    """Order the tensor-core operations that follow after a synchronization with other threads.
+    Call it after the barrier or the wait, before the thread uses tensor memory."""
     cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;")
 
 
-def _tmem_release():
+def tcgen05_fence_before_thread_sync():
+    """Order the tensor-core operations of the thread before a synchronization with other
+    threads. Call it after the thread used tensor memory, before it signals other threads."""
     cute.arch.inline_ptx("tcgen05.fence::before_thread_sync;")
 
 
