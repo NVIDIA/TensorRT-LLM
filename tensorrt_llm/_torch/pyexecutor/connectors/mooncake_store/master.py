@@ -487,6 +487,9 @@ def _client_config(
         "async_load": pool.async_load,
         "async_load_workers": pool.async_load_workers,
         "group_blocks": pool.group_blocks,
+        "host_tier_chain": pool.host_tier_chain,
+        "exclusive_pool": pool.exclusive_pool,
+        "exclusive_delete_delay_s": pool.exclusive_delete_delay_s,
         # Omitted when off, which is what a reader that does not know the key
         # assumes too.
         **({"soft_pin_ttl_ms": pool.soft_pin_ttl_ms} if pool.soft_pin_ttl_ms is not None else {}),

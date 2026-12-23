@@ -28,18 +28,26 @@ first. Lower ``kv_cache_config.free_gpu_memory_fraction`` so that the lend
 and a reserve stay free.
 
 The segment uses the transport of the store it joins: RDMA, where a CUDA
-buffer is registered for GPUDirect RDMA, or NVLink under
-``TLLM_MOONCAKE_STORE_EGM=1``, where the buffer is a FABRIC allocation from
-Mooncake's NVLink allocator so that peers can map it.
+buffer is registered for GPUDirect RDMA, or NVLink (``protocol: nvlink``),
+where the buffer is a FABRIC allocation from Mooncake's NVLink allocator so
+that peers can map it.
 
-A Mooncake binding without that overload cannot mount caller memory. The
-donor then refuses the setting at startup, before the model loads.
+The pinned Mooncake release has no such overload. With
+``hbm_lend_bridge_path`` the buffer is mounted instead through a small native
+bridge over the client's ``PyClient`` capsule, built against the exact
+Mooncake release this process imports with
+``examples/disaggregated/mooncake_gpu_lend/build_bridge.sh``. The bridge is
+refused unless the record its build wrote next to it names the Mooncake store
+library this process loaded. Without a bridge, a binding that lacks the
+overload is refused at startup, before the model loads.
 """
 
 import contextlib
 import ctypes
+import hashlib
 import json
 import os
+import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
@@ -49,6 +57,10 @@ LOG_TAG = "STORE_HBM_LEND"
 RESERVE_BYTES = 8 << 30
 #: Mooncake's FABRIC allocator, shipped in the ``mooncake`` package.
 NVLINK_ALLOCATOR = "nvlink_allocator.so"
+#: Written next to the bridge by its build: the sha256 and path of the
+#: Mooncake store library it links.
+STORE_RECORD_SUFFIX = ".mooncake_store.sha256"
+_ERROR_BYTES = 4096
 
 
 class CudaBuffer:
@@ -120,13 +132,18 @@ class FabricBuffer:
         return True
 
 
-def hbm_lend_binding_check(store_type: Any = None, protocol: str = "rdma") -> None:
+def hbm_lend_binding_check(
+    store_type: Any = None, protocol: str = "rdma", bridge: bool = False
+) -> None:
     """Raise unless the Mooncake binding can mount GPU memory the caller owns.
 
     Args:
         store_type: The store class to check; None checks the installed binding.
         protocol: The lend's transport. ``nvlink`` also needs Mooncake's
             FABRIC allocator, checked only for the installed binding.
+        bridge: The lend mounts and retires through ``hbm_lend_bridge_path``,
+            so the binding's ``mount_segment`` need not take caller memory, nor
+            its ``unmount_segment`` segment ids.
 
     Raises:
         ValueError: The binding cannot lend, naming the setting that asked for it.
@@ -140,19 +157,20 @@ def hbm_lend_binding_check(store_type: Any = None, protocol: str = "rdma") -> No
                 "store_host_donor.hbm_lend_size_per_gpu needs the Mooncake Python bindings"
             ) from error
     doc = getattr(getattr(store_type, "mount_segment", None), "__doc__", None) or ""
-    if "buffer_ptr" not in doc:
+    if not bridge and "buffer_ptr" not in doc:
         raise ValueError(
             "store_host_donor.hbm_lend_size_per_gpu needs a Mooncake binding whose "
             "MooncakeDistributedStore.mount_segment takes caller memory (buffer_ptr); "
-            "the installed one does not. Set it to 0 or upgrade Mooncake."
+            "the installed one does not. Set hbm_lend_bridge_path, set it to 0 or "
+            "upgrade Mooncake."
         )
     doc = getattr(getattr(store_type, "unmount_segment", None), "__doc__", None) or ""
-    if "segment_ids" not in doc or "grace_period_seconds" not in doc:
+    if not bridge and ("segment_ids" not in doc or "grace_period_seconds" not in doc):
         raise ValueError(
             "store_host_donor.hbm_lend_size_per_gpu needs a Mooncake binding whose "
             "MooncakeDistributedStore.unmount_segment takes segment_ids and "
-            "grace_period_seconds; the installed one does not. Set it to 0 or upgrade "
-            "Mooncake."
+            "grace_period_seconds; the installed one does not. Set hbm_lend_bridge_path, "
+            "set it to 0 or upgrade Mooncake."
         )
     if installed and protocol == "nvlink":
         import mooncake
@@ -163,6 +181,122 @@ def hbm_lend_binding_check(store_type: Any = None, protocol: str = "rdma") -> No
                 "store_host_donor.hbm_lend_size_per_gpu over NVLink needs Mooncake's "
                 f"{NVLINK_ALLOCATOR}, which is missing from {os.path.dirname(path)}"
             )
+
+
+def _store_library(store: Any) -> str:
+    """The extension library that defines ``store``'s type."""
+    module = sys.modules.get(type(store).__module__)
+    path = getattr(module, "__file__", None)
+    if not path:
+        raise RuntimeError(f"{LOG_TAG}: cannot locate the Mooncake store library of {store!r}")
+    return os.path.realpath(path)
+
+
+def load_bridge(path: str, store: Any) -> Any:
+    """Load the native bridge after checking it was built for ``store``'s library.
+
+    The bridge calls into the store client of the library it links, so it is
+    only safe in a process that loaded exactly that library.
+    """
+    loaded = _store_library(store)
+    with open(loaded, "rb") as handle:
+        digest = hashlib.sha256(handle.read()).hexdigest()
+    record = path + STORE_RECORD_SUFFIX
+    try:
+        with open(record) as handle:
+            built_for = {
+                (line.split()[0], os.path.realpath(line.split(None, 1)[1].strip()))
+                for line in handle
+                if len(line.split()) >= 2
+            }
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"{LOG_TAG}: {record} is missing; build the bridge with "
+            "examples/disaggregated/mooncake_gpu_lend/build_bridge.sh"
+        ) from None
+    if (digest, loaded) not in built_for:
+        raise RuntimeError(
+            f"{LOG_TAG}: this process loaded the Mooncake store library {loaded} "
+            f"(sha256 {digest}); the bridge {path} was built for {sorted(built_for)}"
+        )
+    lib = ctypes.PyDLL(path)
+    u64 = ctypes.c_uint64
+    lib.gpu_lend_mount.argtypes = [
+        ctypes.py_object,
+        u64,
+        u64,
+        ctypes.c_char_p,
+        ctypes.POINTER(u64),
+        ctypes.POINTER(u64),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.gpu_lend_mount.restype = ctypes.c_int
+    lib.gpu_lend_retire.argtypes = [ctypes.py_object, u64, u64, ctypes.c_char_p, ctypes.c_size_t]
+    lib.gpu_lend_retire.restype = ctypes.c_int
+    # For the bridge's own check (check_bridge.py next to build_bridge.sh).
+    lib.gpu_lend_endpoint.argtypes = [
+        ctypes.py_object,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.gpu_lend_endpoint.restype = ctypes.c_int
+    return lib
+
+
+class BridgeMount:
+    """Mounts caller memory through the native bridge, for a binding that cannot.
+
+    Stands in for the store's ``mount_segment`` (with ``buffer_ptr``) and
+    ``unmount_segment``. A segment id is the bridge's 128-bit id as
+    ``"<high>-<low>"``.
+    """
+
+    def __init__(self, bridge: Any, store: Any) -> None:
+        self._bridge = bridge
+        # The native client of a set-up store, which every bridge call names.
+        self._capsule = store._get_pyclient_capsule()
+
+    def mount_segment(self, buffer_ptr: int, size: int, protocol: str) -> Dict[str, Any]:
+        high, low = ctypes.c_uint64(), ctypes.c_uint64()
+        error = ctypes.create_string_buffer(_ERROR_BYTES)
+        status = self._bridge.gpu_lend_mount(
+            self._capsule,
+            buffer_ptr,
+            size,
+            protocol.encode(),
+            ctypes.byref(high),
+            ctypes.byref(low),
+            error,
+            len(error),
+        )
+        if status != 0:
+            # No id to retire by: the lend keeps the buffer, as after a failed
+            # mount of the binding's own.
+            logger.error(
+                f"{LOG_TAG}: the bridge refused the mount with status {status}: "
+                f"{error.value.decode(errors='replace')}"
+            )
+            return {"ret": status, "segment_ids": []}
+        return {"ret": 0, "segment_ids": [f"{high.value}-{low.value}"]}
+
+    def unmount_segment(self, segment_ids: List[str], grace_period_seconds: int = 0) -> Any:
+        """Retire ``segment_ids`` at once: 0, or the first failure with the
+        bridge's message. The bridge has no grace period, so it refuses one."""
+        if grace_period_seconds != 0:
+            raise ValueError(
+                f"{LOG_TAG}: the bridge retires at once; it cannot keep a segment for "
+                f"grace_period_seconds={grace_period_seconds}"
+            )
+        for segment_id in segment_ids:
+            high, low = (int(part) for part in segment_id.split("-"))
+            error = ctypes.create_string_buffer(_ERROR_BYTES)
+            status = self._bridge.gpu_lend_retire(self._capsule, high, low, error, len(error))
+            if status != 0:
+                return f"{status}: {error.value.decode(errors='replace')}"
+        return 0
 
 
 def _default_allocate(size: int, device: int, protocol: str) -> Any:
@@ -200,6 +334,10 @@ class StoreHbmLend:
         metadata_server: The pool's metadata server.
         rank: This rank, for the log lines.
         store_factory: Builds a Mooncake client.
+        bridge_path: The native bridge to mount through, for a binding whose
+            ``mount_segment`` cannot take caller memory; None mounts with the
+            binding.
+        bridge_loader: Loads the bridge at ``bridge_path`` for a client.
         allocate: Allocates the buffer from (size, device, protocol).
         free_memory: Free bytes on a device.
         device: This rank's CUDA device.
@@ -216,6 +354,8 @@ class StoreHbmLend:
         metadata_server: str,
         rank: int,
         store_factory: Callable[[], Any],
+        bridge_path: Optional[str] = None,
+        bridge_loader: Callable[[str, Any], Any] = load_bridge,
         allocate: Callable[[int, int, str], Any] = _default_allocate,
         free_memory: Callable[[int], int] = _default_free_memory,
         device: Callable[[], int] = _default_device,
@@ -227,12 +367,16 @@ class StoreHbmLend:
         self.device_name = device_name
         self.metadata_server = metadata_server
         self.rank = rank
+        self.bridge_path = bridge_path
         self._store_factory = store_factory
+        self._bridge_loader = bridge_loader
         self._allocate = allocate
         self._free_memory = free_memory
         self._device = device
         self._reserve = reserve
         self.store: Any = None
+        #: What mounts and unmounts the buffer: the store, or a `BridgeMount`.
+        self._mounter: Any = None
         self.buffer: Any = None
         self.segment_ids: List[str] = []
         self.record: Optional[Dict[str, Any]] = None
@@ -253,6 +397,9 @@ class StoreHbmLend:
                 "free_gpu_memory_fraction or hbm_lend_size_per_gpu."
             )
         store = self._store_factory()
+        # Checked before setup: a bridge built for another Mooncake leaves
+        # nothing to release.
+        bridge = None if self.bridge_path is None else self._bridge_loader(self.bridge_path, store)
         try:
             status = store.setup(
                 hostname, self.metadata_server, 0, 0, self.protocol, self.device_name, self.master
@@ -268,12 +415,13 @@ class StoreHbmLend:
             raise
         self.store = store
         try:
+            self._mounter = store if bridge is None else BridgeMount(bridge, store)
             self.buffer = self._allocate(self.size, device, self.protocol)
         except BaseException:
             self._release()
             raise
         try:
-            result = store.mount_segment(
+            result = self._mounter.mount_segment(
                 buffer_ptr=self.buffer.pointer, size=self.size, protocol=self.protocol
             )
         except BaseException:
@@ -362,7 +510,7 @@ class StoreHbmLend:
                 status = self.store.close()
             except Exception as error:  # noqa: BLE001 - reported by the caller
                 status = f"{type(error).__name__}: {error}"
-            self.store = None
+            self.store = self._mounter = None
         return status in (0, None), str(status)
 
     def close(self) -> bool:
@@ -382,7 +530,7 @@ class StoreHbmLend:
             try:
                 # No grace period: the master drops the segment and its
                 # replicas before it returns, so no new read can find them.
-                status = self.store.unmount_segment([segment_id], grace_period_seconds=0)
+                status = self._mounter.unmount_segment([segment_id], grace_period_seconds=0)
             except Exception as error:  # noqa: BLE001 - reported, memory retained
                 status = f"{type(error).__name__}: {error}"
             if not _unmounted(status):

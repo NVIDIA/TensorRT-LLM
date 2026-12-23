@@ -73,8 +73,8 @@ encoding, as the manager's own host and disk tiers would. A page is then encoded
 from its GPU slot into registered pinned staging before a put and decoded back
 after a get, so the store never touches the KV pools themselves.
 
-Under ``TLLM_MOONCAKE_STORE_EGM=1`` the store runs over NVLink with EGM
-segments that the store host donor provides (see
+On an NVLink pool (client config ``protocol: nvlink``) the store runs over
+NVLink with EGM segments that the store host donor provides (see
 `MooncakeStoreConnectorConfig.with_store_transport`). Pages then move between
 EGM and the KV pool by NVLink copy, with no registration and no staging. Each
 load groups its copies by source segment, an asynchronous load of at least
@@ -390,7 +390,7 @@ def _agreed_store_transport(
         raise ValueError(
             f"Mooncake store ranks disagree on the store protocol "
             f"({', '.join(sorted(set(protocols)))}); "
-            "set TLLM_MOONCAKE_STORE_EGM the same on every rank"
+            "give every rank the same Mooncake config"
         )
     return resolved
 
@@ -712,8 +712,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         pool = pool_config(llm_args)
         self._run_dir = pool.run_dir if pool is not None else None
         # The pool behind the host tier (see chain.py), and how it treats a pool hit and a full ring.
-        self._host_tier_chain = pool is not None and pool.host_tier_chain
-        self._exclusive_pool = pool is not None and pool.exclusive_pool
+        self._host_tier_chain = self._config.host_tier_chain
+        self._exclusive_pool = self._config.exclusive_pool
         enable_attention_dp = getattr(llm_args, "enable_attention_dp", False) is True
         # A stored page is one attention shard's KV. Every attention-DP owner
         # holds all heads, so all owners key shard 0 of 1 on the shared pool;
@@ -1243,6 +1243,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 chain_manager,
                 layout,
                 exclusive=self._exclusive_pool,
+                delete_delay_s=self._config.exclusive_delete_delay_s,
+                # Grouped puts name one group per key and build their config per call.
+                put_config=None if self._group_blocks else self._put_config,
             )
 
         logger.warning(
@@ -2462,6 +2465,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} load thread {index} loaded "
                     f"{total_pages} pages for parked request {request_id}"
                 )
+                # Exclusive pool, as in `start_load_kv`: the pages are in GPU pages now. A failed load
+                # restarts its request, so only a complete one gives up its pool copies. Read once,
+                # since shutdown drops the chain before it stops this thread.
+                chain = self._chain
+                if chain is not None and chain.exclusive and not transfers.keep_pool_copy:
+                    chain.on_loaded(keys)
         except Exception as exc:
             # The thread boundary: kept for the executor thread to raise.
             failed = True

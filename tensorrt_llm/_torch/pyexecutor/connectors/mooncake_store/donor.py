@@ -34,13 +34,7 @@ from typing import Any, Iterator, Optional
 
 from tensorrt_llm.logger import logger
 
-from ...store_host_donor import (
-    SLAB_BYTES,
-    STORE_EGM_ENV,
-    node_lock,
-    require_shared_node_lock,
-    store_egm_enabled,
-)
+from ...store_host_donor import SLAB_BYTES, node_lock, require_shared_node_lock
 from .config import local_address
 from .ledger import DONOR_ROLE, record_segment
 from .master import (
@@ -126,12 +120,6 @@ def donate_segment(
         raise ValueError(
             f"A donor lends at least one Mooncake slab ({SLAB_BYTES} bytes), the smallest "
             f"segment Mooncake sets up, but segment_size is {segment_size} bytes"
-        )
-    if store_egm_enabled():
-        # Its segment would be plain RDMA memory in a pool that speaks nvlink.
-        raise ValueError(
-            f"mooncake-store: the standalone donor lends RDMA segments, but {STORE_EGM_ENV}=1 "
-            "selects the EGM store; lend through store_host_donor in the servers instead"
         )
     try:
         from mooncake.store import MooncakeDistributedStore

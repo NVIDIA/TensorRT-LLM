@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the store over NVLink with EGM segments (TLLM_MOONCAKE_STORE_EGM).
+"""Unit tests for the store over NVLink with EGM segments (protocol: nvlink).
 
 Runs without Mooncake, a GPU or NUMA hardware: the client is a fake whose
 dictionary setup charges a simulated job cgroup, as EGM does.
@@ -125,7 +125,7 @@ def reset(monkeypatch):
     monkeypatch.setattr(shd, "_ACTIVE", None)
     monkeypatch.setattr(shd, "NODE_LOCK_PATH", None)
     monkeypatch.setitem(shd._EGM_STATE, "clients", 0)
-    for name in (shd.STORE_EGM_ENV, shd.DISABLE_ENV, *shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+    for name in (shd.DISABLE_ENV, *shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
         # setenv first, so teardown restores keys the latch creates.
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
@@ -167,14 +167,7 @@ def make_donor(shares, node, driver=None, *, egm=True, local_rank=0, local_size=
     )
 
 
-# -- switch and environment ---------------------------------------------------
-
-
-def test_switch_values():
-    assert not shd.store_egm_enabled({}) and not shd.store_egm_enabled({shd.STORE_EGM_ENV: "0"})
-    assert shd.store_egm_enabled({shd.STORE_EGM_ENV: "1"})
-    with pytest.raises(ValueError, match=shd.STORE_EGM_ENV):
-        shd.store_egm_enabled({shd.STORE_EGM_ENV: "egm"})
+# -- environment ---------------------------------------------------------------
 
 
 def test_environment_latch_sets_pops_and_refuses_after_a_client():
@@ -386,48 +379,72 @@ def test_a_segment_that_raises_after_registering_counts_as_lent(logs, monkeypatc
     assert donor._egm_stop == "egm_setup_failed"
 
 
-def test_uncharged_segment_stops_lending(logs):
+def test_uncharged_segments_warn_and_a_fixed_late_size_is_lent_in_full(logs, tmp_path):
+    # The job cgroup sees a quarter of each segment, as on a platform where EGM
+    # is not charged to it. Both sockets' fixed late shares are still lent in
+    # full, and no marker stops the server's other ranks on the node.
     node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
+    shares = [shd.DonorShare(0, 8 * GIB, 50 * GIB), shd.DonorShare(1, 8 * GIB, 50 * GIB)]
+    donor = make_donor(shares, node, driver, node_lock=str(tmp_path / "node.lock"))
+    donor.set_egm_scope("server")
+    donor.start_startup()
+    donor.wait_startup()
+    donor.register_late()
+    assert donor._egm_stop is None
+    assert driver.calls == [(0, 8 * GIB), (1, 8 * GIB), (0, 50 * GIB), (1, 50 * GIB)]
+    first, second = records(logs, f"{shd.EGM_TAG}_LATE_LEND")
+    assert first["lent"] == second["lent"] == 50 * GIB and first["short"] == second["short"] == 0
+    uncharged = records(logs, f"{shd.EGM_TAG}_UNCHARGED")
+    assert [record["phase"] for record in uncharged] == ["startup", "startup", "late", "late"]
+    assert not list(tmp_path.glob("egm-uncharged-*"))
+    assert donor.close() and all(store.closed for store in driver.stores)
+
+
+def test_uncharged_segment_stops_an_auto_late_lend(logs):
+    # An AUTO late share is sized from the job cgroup, which misses that memory.
+    node = Node()
+    share = shd.DonorShare(0, 8 * GIB, 0)
     driver = Driver(node, {0: 10**15}, charge=0.25)
-    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], node, driver)
+    donor = make_donor([share], node, driver, late_auto=_late_auto())
     donor.start_startup()
     donor.wait_startup()
     assert donor._egm_stop == "egm_uncharged"
     (record,) = records(logs, f"{shd.EGM_TAG}_UNCHARGED")
     assert record["cgroup_delta"] == 2 * GIB
     # Lending stops; startup does not fail, and no late setup runs.
-    donor.shares = [shd.DonorShare(0, 8 * GIB, 2 * GIB)]
     setups = len(driver.calls)
-    donor.register_late()
+    assert not donor._open_egm_late(shd._Registration("late", share, 2 * GIB), fit=True)
     assert len(driver.calls) == setups
     assert any("lending stopped (egm_uncharged)" in line for line in logs)
 
 
 def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(logs, tmp_path):
     # The ranks of one server share the node lock and the scope they agreed
-    # on; one finds its segment uncharged, so the other's late pass, whenever
-    # it runs, lends nothing.
+    # on; one finds its segment uncharged under an AUTO late size, so the
+    # other's late pass, whenever it runs, lends nothing.
     lock = str(tmp_path / "node.lock")
     node = Node()
+    auto = _late_auto()
     uncharged = Driver(node, {0: 10**15}, charge=0.25)
-    first = make_donor([], node, uncharged, node_lock=lock)
+    first = make_donor([], node, uncharged, node_lock=lock, late_auto=auto)
     first.set_egm_scope("server")
     first._lend_egm_locked("late", 0, 8 * GIB)
     assert first._egm_stop == "egm_uncharged"
+    share = shd.DonorShare(0, 0, 4 * GIB)
     driver = Driver(node, {0: 10**15, 1: 10**15})
-    peer = make_donor([shd.DonorShare(0, 0, 4 * GIB)], node, driver, local_rank=1, node_lock=lock)
+    peer = make_donor([share], node, driver, local_rank=1, node_lock=lock, late_auto=auto)
     peer.set_egm_scope("server")
-    peer.start_startup()
-    peer.wait_startup()
-    peer.register_late()
+    # The late pass would size this zero-budget AUTO share to nothing, so the
+    # share's late lend is driven directly.
+    assert not peer._open_egm_late(shd._Registration("late", share, 4 * GIB), fit=True)
     assert driver.calls == [] and peer._egm_stop == "egm_uncharged"
     # Another server on the node has its own scope, so it still lends.
-    other = make_donor([shd.DonorShare(0, 0, 4 * GIB)], node, local_rank=2, node_lock=lock)
+    other_driver = Driver(node, {0: 10**15, 1: 10**15})
+    other = make_donor([share], node, other_driver, local_rank=2, node_lock=lock, late_auto=auto)
     other.set_egm_scope("another server")
-    other.start_startup()
-    other.wait_startup()
-    other.register_late()
-    assert other._egm_stop is None
+    assert other._open_egm_late(shd._Registration("late", share, 4 * GIB), fit=True)
+    assert other_driver.calls == [(0, 4 * GIB)] and other._egm_stop is None
 
 
 def test_client_cap_stops_late_lends(monkeypatch):
@@ -442,7 +459,11 @@ def test_client_cap_stops_late_lends(monkeypatch):
 def test_adoption_lands_on_the_ranks_socket(logs):
     node = Node()
     driver = Driver(node, {0: 10**15, 1: 10**15})
-    with pytest.raises(RuntimeError, match="runs none"):
+    with pytest.raises(RuntimeError, match=f"runs none.*{shd.DISABLE_ENV}"):
+        shd.adopt_store_segment(GIB, *POOL)
+    # A connector on an NVLink pool beside a donor on RDMA is refused.
+    shd._ACTIVE = make_donor([], node, Driver(node, {0: 10**15, 1: 10**15}), egm=False)
+    with pytest.raises(RuntimeError, match="segment adoption needs protocol 'nvlink'"):
         shd.adopt_store_segment(GIB, *POOL)
     donor = make_donor([], node, driver, local_rank=1, local_size=2)
     shd._ACTIVE = donor
@@ -456,7 +477,7 @@ def test_adoption_lands_on_the_ranks_socket(logs):
         donor.adopt_store_segment(GIB, "10.0.0.9:50051", POOL[1])
 
 
-def test_start_from_config_with_the_switch(logs):
+def test_start_from_config_over_nvlink(logs):
     config = SimpleNamespace(
         numa_nodes=[0, 1],
         startup_size_per_node="2GiB",
@@ -465,7 +486,7 @@ def test_start_from_config_with_the_switch(logs):
         master=MASTER,
         master_timeout=1.0,
         device_name=None,
-        protocol="rdma",
+        protocol="nvlink",
         local_buffer_size="1GiB",
         local_hostname="10.0.0.2",
         late_mode="auto",
@@ -479,7 +500,7 @@ def test_start_from_config_with_the_switch(logs):
         rank=0,
         local_rank=0,
         local_size=2,
-        environ={shd.STORE_EGM_ENV: "1"},
+        environ={},
         store_factory=driver.factory(),
         bind_thread=lambda numa: None,
         meminfo=node.numa,
@@ -511,9 +532,14 @@ def connector_config(**fields):
 def test_connector_transport():
     config = connector_config()
     assert config.with_store_transport(0, environ={}) == (config, 210 * GIB)
-    with pytest.raises(ValueError, match="set both or neither"):
-        connector_config(protocol="nvlink").with_store_transport(0, environ={})
-    egm, store_bytes = config.with_store_transport(3, environ={shd.STORE_EGM_ENV: "1"})
+    # A connector off NVLink beside a donor on it would mix protocols in one store.
+    shd._ACTIVE = SimpleNamespace(egm=True)
+    with pytest.raises(ValueError, match="names protocol .rdma."):
+        config.with_store_transport(0, environ={})
+    shd._ACTIVE = SimpleNamespace(egm=False)
+    assert config.with_store_transport(0, environ={}) == (config, 210 * GIB)
+    shd._ACTIVE = None
+    egm, store_bytes = connector_config(protocol="nvlink").with_store_transport(3, environ={})
     assert store_bytes == 210 * GIB
     assert (egm.protocol, egm.device_name, egm.global_segment_size) == ("nvlink", "", 0)
     assert not egm.stage_through_host and egm.local_buffer_size == config.local_buffer_size
@@ -521,44 +547,6 @@ def test_connector_transport():
     # refused, including one that contributes no segment.
     for segment in (210 * GIB, 0):
         with pytest.raises(ValueError, match="tenant_id"):
-            connector_config(tenant_id="team-a", global_segment_size=segment).with_store_transport(
-                0, environ={shd.STORE_EGM_ENV: "1"}
-            )
-
-
-def test_ranks_must_agree_on_the_transport(monkeypatch):
-    from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator
-
-    class Dist:
-        rank = 0
-
-        def __init__(self, answers):
-            self.answers = list(answers)
-            self.sent = []
-
-        def allgather(self, obj):
-            self.sent.append(obj)
-            return [obj, *self.answers.pop(0)[1:]]
-
-    monkeypatch.setattr(creator, "start_store_host_donor", lambda config, **kw: "donor")
-    monkeypatch.setattr(creator, "mpi_disabled", lambda: False)
-    monkeypatch.setattr(creator, "local_mpi_size", lambda: 1)
-    fixed = SimpleNamespace(numa_nodes=[0, 1])
-    host = creator.platform.node()
-    monkeypatch.setenv(shd.STORE_EGM_ENV, "1")
-    agree = Dist([[None, (host, None, False, True)], [None, None]])
-    assert creator._start_store_host_donor(fixed, agree, 0) == "donor"
-    mixed = Dist([[None, (host, None, False, False)], [None, None]])
-    with pytest.raises(ValueError, match=f"{shd.STORE_EGM_ENV} differs across ranks"):
-        creator._start_store_host_donor(fixed, mixed, 0)
-    # An unreadable switch fails inside the vote, not as EGM off.
-    monkeypatch.setenv(shd.STORE_EGM_ENV, "egm")
-    invalid = Dist([[None, (host, None, False, False)], [None, None]])
-    with pytest.raises(ValueError, match="must be 1/on or 0/off"):
-        creator._start_store_host_donor(fixed, invalid, 0)
-    # The rank still voted, and its failure reached the peers.
-    assert invalid.answers == [] and "must be 1/on or 0/off" in str(invalid.sent[1])
-    monkeypatch.setenv(shd.STORE_EGM_ENV, "1")
-    monkeypatch.setenv(shd.DISABLE_ENV, "1")
-    with pytest.raises(ValueError, match="without memory"):
-        creator._start_store_host_donor(fixed, Dist([[None, (host, None, True, True)]]), 0)
+            connector_config(
+                protocol="nvlink", tenant_id="team-a", global_segment_size=segment
+            ).with_store_transport(0, environ={})

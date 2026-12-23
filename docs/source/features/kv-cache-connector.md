@@ -1202,32 +1202,35 @@ same budget instead (see [Compressed pages](#compressed-pages)).
 ### EGM over NVLink
 
 On systems whose GPUs reach host memory over NVLink (EGM), the store can keep its segments in that
-memory and move pages with NVLink copies instead of RDMA. Set `TLLM_MOONCAKE_STORE_EGM=1` on every
-rank of every server that shares the pool. It needs:
+memory and move pages with NVLink copies instead of RDMA. Set `protocol: nvlink` in the Mooncake
+config of every server that shares the pool, and in its `store_host_donor`. It needs:
 
-- `store_host_donor`, which provides every EGM segment, including this server's own `segment_size`;
+- `store_host_donor` with `protocol: nvlink`, which provides every EGM segment, including this
+  server's own `segment_size`; a connector on another protocol next to such a donor is refused;
 - a Mooncake wheel whose `setup` can allocate the EGM store pool, and whose
   `batch_get_into_multi_buffers` takes the argument that groups copies by segment;
-- the same setting on every rank: the ranks compare it at startup and refuse to start otherwise.
+- the same protocol on every rank: the ranks compare it at startup and refuse to start otherwise.
 
 Under EGM the connector copies pages straight between the store and the KV pools, without
-registering or staging the KV pools; a `host_tier_chain` ring is still registered. It overrides the
-pool's protocol (`nvlink`), `segment_size` (the donor provides the segment), `stage_through_host`
-and the RDMA devices. It refuses `tenant_id` and a cold-page codec. Saves keep the store's
+registering or staging the KV pools; a `host_tier_chain` ring is still registered. It overrides
+`segment_size` (the donor provides the segment), `stage_through_host` and the RDMA devices. It refuses `tenant_id` and a cold-page codec. Saves keep the store's
 placement. Loads group their copies by source segment, and asynchronous loads of 64 pages or more
 are split over two copy streams. The executor runs its loop on a private CUDA stream, so a copy
 does not wait for the forward pass in flight.
 
-The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses to start
-when `TLLM_MOONCAKE_STORE_EGM=1` is set. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
+The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses a pool
+whose manifest names `nvlink`. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
 `MC_*` variables EGM needs for the whole process before its first client. A late share that does not
 fit in one piece is lent as smaller segments, also on the node's other NUMA nodes that the rank can
 bind to. A late setup that fails ends all EGM lending on that rank for the run: its shares stay short
 and nothing is retried. The memory that the failed setup took, at most its size, stays charged to the
-job and is not lent. A segment the job's memory cgroup does not account for, or a segment set up
-without a node reading or a cgroup reading, or while its binding cgroup appeared or changed, also
-stops further lending on that rank. The server keeps the
-capacity it already lent. An uncharged segment also stops the server's other ranks on the node. The
+job and is not lent. Under `late_size_per_node: auto`, whose size comes from the cgroup, a segment the
+job's memory cgroup does not account for also stops further lending on that rank. With a fixed late
+size such a segment is only logged and lending goes on: the room checks read the NUMA node's free
+memory, which does see it. A segment set up without a node reading or a cgroup reading, or while its
+binding cgroup appeared or changed, stops further lending on that rank whatever the late size. The
+server keeps the capacity it already lent. An uncharged segment that stops lending also stops the
+server's other ranks on the node. The
 ranks share a stop found at startup after startup. A stop found later leaves a marker file beside
 the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
 the marker under the node lock before it lends a late share, so the stop also reaches a late pass
@@ -1235,9 +1238,14 @@ that runs at the same time or after a delay.
 
 `store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
 binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned
-`mooncake-transfer-engine-cuda13` release does not have, so startup refuses the setting with that
-release. The KV cache does not plan for the lend: lower `kv_cache_config.free_gpu_memory_fraction`
-to leave it free.
+`mooncake-transfer-engine-cuda13` release does not have, or a native bridge that mounts the buffer
+through the Mooncake client instead: build it once per runtime image with
+`examples/disaggregated/mooncake_gpu_lend/build_bridge.sh`, check it with `check_bridge.py` next to
+it, and point `store_host_donor.hbm_lend_bridge_path` at it. The bridge is bound to the exact
+Mooncake store library it was built against: the lend refuses it unless the record its build wrote
+next to it (`<path>.mooncake_store.sha256`) names the library the server loaded. Without either,
+startup refuses the setting. The KV cache does not plan for the lend: lower
+`kv_cache_config.free_gpu_memory_fraction` to leave it free.
 
 ### Asynchronous loads
 

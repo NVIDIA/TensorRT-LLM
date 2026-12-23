@@ -6280,9 +6280,19 @@
           "title": "Async Load Workers",
           "type": "integer"
         },
+        "exclusive_delete_delay_s": {
+          "default": 12.0,
+          "description": "With exclusive_pool, seconds from a load to the first try at removing the loaded blocks' pool copies. Must exceed the master's --default_kv_lease_ttl, which refuses an earlier removal. A shorter delay keeps fewer blocks in two tiers at once.",
+          "exclusiveMinimum": 0,
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Exclusive Delete Delay S",
+          "type": "number"
+        },
         "exclusive_pool": {
           "default": false,
-          "description": "With host_tier_chain, keep each block in one tier: a pool hit loaded into GPU pages has its pool copy removed 12 s after the load, retried until 16.5 s. A server that finds a block relies on the read lease its lookup takes (the master's --default_kv_lease_ttl, 10 s by default) to keep the block until it loads, and a removal the lease still refuses keeps the copy, so the lease must outlast that lookup-to-load gap and stay below 16.5 s.",
+          "description": "With host_tier_chain, keep each block in one tier: a pool hit loaded into GPU pages has its pool copy removed exclusive_delete_delay_s after the load, retried for 4.5 s more. A server that finds a block relies on the read lease its lookup takes (the master's --default_kv_lease_ttl, 10 s by default) to keep the block until it loads, and a removal the lease still refuses keeps the copy, so the lease must outlast that lookup-to-load gap and stay below exclusive_delete_delay_s.",
           "telemetry": {
             "exclude": true
           },
@@ -8995,7 +9005,7 @@
           }
         }
       ],
-      "description": "Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.\n\nThe worker itself registers the memory with the pool's master, so no KV\nconnector and no helper process is needed; a server that also runs the\n'mooncake-store' connector keeps its connector client separate. Each\nper-node size is split evenly over the node's CPU NUMA nodes and one of\nthis server's ranks per NUMA node registers that share with its memory\nbound there (in a container this needs --cap-add SYS_NICE). Every server\non a node lends the sizes, and in a disaggregated config a top-level\nstore_host_donor is copied into every server section.\nTLLM_DISABLE_STORE_HOST_DONOR=1 turns it off. With\nTLLM_MOONCAKE_STORE_EGM=1, it lends the host memory as EGM over NVLink.",
+      "description": "Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.\n\nThe worker itself registers the memory with the pool's master, so no KV\nconnector and no helper process is needed; a server that also runs the\n'mooncake-store' connector keeps its connector client separate. Each\nper-node size is split evenly over the node's CPU NUMA nodes and one of\nthis server's ranks per NUMA node registers that share with its memory\nbound there (in a container this needs --cap-add SYS_NICE). Every server\non a node lends the sizes, and in a disaggregated config a top-level\nstore_host_donor is copied into every server section.\nTLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.\n\nWith protocol 'nvlink' the pool is an NVLink pool: every share is EGM\n(host memory the GPUs reach over NVLink-C2C and the NVLink fabric) on a\nMooncake client of its own.",
       "properties": {
         "device_name": {
           "anyOf": [
@@ -9014,6 +9024,23 @@
           },
           "title": "Device Name"
         },
+        "hbm_lend_bridge_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A native bridge that mounts the GPU memory lend through the Mooncake client, for a Mooncake binding whose mount_segment cannot take caller memory. Build it for the Mooncake release this process imports with examples/disaggregated/mooncake_gpu_lend/build_bridge.sh; its build record (<path>.mooncake_store.sha256) must name the Mooncake store library this process loads.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Hbm Lend Bridge Path"
+        },
         "hbm_lend_size_per_gpu": {
           "anyOf": [
             {
@@ -9025,7 +9052,7 @@
             }
           ],
           "default": 0,
-          "description": "GPU memory each rank lends to the pool, as a binary size ('64GiB') or a byte count. The rank allocates it after CUDA graph capture, from memory the KV cache leaves free. It needs a Mooncake binding whose mount_segment takes caller memory; startup refuses the setting otherwise.",
+          "description": "GPU memory each rank lends to the pool, as a binary size ('64GiB') or a byte count. The rank allocates it after CUDA graph capture, from memory the KV cache leaves free. It needs a Mooncake binding whose mount_segment takes caller memory, or hbm_lend_bridge_path; startup refuses the setting otherwise.",
           "status": "prototype",
           "telemetry": {
             "exclude": true
@@ -9179,9 +9206,12 @@
           "title": "Numa Nodes"
         },
         "protocol": {
-          "const": "rdma",
           "default": "rdma",
-          "description": "Transport the pool reaches this memory over. Only rdma can be set: the pool commits a tcp segment only when it writes it, so room checks could not hold. TLLM_MOONCAKE_STORE_EGM=1 lends over nvlink instead.",
+          "description": "Transport the pool reaches this memory over; it must match the pool's. 'nvlink' lends EGM segments to an NVLink pool, each on a client of its own, and needs a Mooncake wheel with the EGM store pool. Not tcp: the pool commits a tcp segment only when it writes it, so room checks could not hold.",
+          "enum": [
+            "rdma",
+            "nvlink"
+          ],
           "status": "prototype",
           "telemetry": {
             "exclude": true

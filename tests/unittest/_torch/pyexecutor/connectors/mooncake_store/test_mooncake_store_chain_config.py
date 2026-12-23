@@ -54,8 +54,13 @@ GIB = 1 << 30
     [
         ({"host_tier_chain": True, "exclusive_pool": True}, None),
         ({"exclusive_pool": True}, "exclusive_pool needs host_tier_chain"),
+        (
+            {"host_tier_chain": True, "exclusive_pool": True, "exclusive_delete_delay_s": 3.0},
+            None,
+        ),
+        ({"exclusive_delete_delay_s": 0}, "greater than 0"),
     ],
-    ids=["both", "exclusive_alone"],
+    ids=["both", "exclusive_alone", "delete_delay", "no_delete_delay"],
 )
 def test_chain_fields_of_the_mooncake_store_block(fields, error):
     if error is None:

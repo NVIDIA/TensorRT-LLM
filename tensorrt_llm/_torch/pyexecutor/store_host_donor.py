@@ -36,8 +36,8 @@ cache is registered, so a connector-free server stays connector-free, and a
 server that also runs the ``mooncake-store`` connector keeps its connector
 client separate.
 
-With ``TLLM_MOONCAKE_STORE_EGM=1`` every share is lent as EGM segments over
-NVLink, each its own client (see `latch_egm_environment`). The optional
+With ``protocol: nvlink`` every share is lent as EGM segments over NVLink,
+each its own client (see `latch_egm_environment`). The optional
 ``hbm_lend_size_per_gpu`` also lends GPU memory (see `store_hbm_lend`).
 
 Timing:
@@ -78,11 +78,15 @@ It lives in ``/dev/shm`` by default; donors whose containers do not share
 that mount name a shared directory with ``TLLM_STORE_HOST_DONOR_LOCK_DIR``,
 which a ``late_auto.job_memory_limit`` (a host-wide bound) requires.
 
-``TLLM_MOONCAKE_STORE_EGM=1`` runs the whole store over NVLink with EGM (host
-memory the GPUs reach through NVLink-C2C and the NVLink fabric) instead of
-RDMA. Every share, every late lend and the KV connector's own segment then
+``protocol: nvlink`` runs the whole store over NVLink with EGM (host memory
+the GPUs reach through NVLink-C2C and the NVLink fabric) instead of RDMA.
+Every share, every late lend and the KV connector's own segment then
 becomes a separate Mooncake client that allocates its segment as EGM on one
-NUMA node (``enable_egm_store_pool``); the sizing above is unchanged.
+NUMA node (``enable_egm_store_pool``); the sizing above is unchanged. A
+segment set up without being charged to the job cgroup
+(``STORE_EGM_UNCHARGED``) stops further lending only under
+``late_size_per_node: auto``, whose size comes from that cgroup; a fixed late
+size is lent in full.
 """
 
 import atexit
@@ -127,7 +131,6 @@ __all__ = [
     "EGM_PROTOCOL",
     "EGM_TAG",
     "MASTER_ENV",
-    "STORE_EGM_ENV",
     "DonorShare",
     "LateAuto",
     "StoreHostDonor",
@@ -148,7 +151,6 @@ __all__ = [
     "resolve_master",
     "resolve_pool_settings",
     "start_store_host_donor",
-    "store_egm_enabled",
 ]
 
 #: Set to 1 to ignore ``store_host_donor``.
@@ -777,11 +779,10 @@ def node_obtainable_bytes(info: Dict[str, int]) -> Optional[int]:
 
 
 # --------------------------------------------------------------------------
-# EGM over NVLink (TLLM_MOONCAKE_STORE_EGM)
+# EGM over NVLink (protocol: nvlink)
 # --------------------------------------------------------------------------
 
-#: 1 runs the store over NVLink with EGM segments; unset or 0 keeps RDMA.
-STORE_EGM_ENV = "TLLM_MOONCAKE_STORE_EGM"
+#: The protocol that runs the store over NVLink with EGM segments.
 EGM_PROTOCOL = "nvlink"
 EGM_TAG = "STORE_EGM"
 #: Most EGM clients one process keeps open (each is a transfer engine and a port).
@@ -808,7 +809,7 @@ _EGM_ENV_POP = (
     "MC_TE_FILTERS",
     "MC_ENABLE_DEST_DEVICE_AFFINITY",
 )
-#: Mooncake clients opened in this process under the switch.
+#: Mooncake clients opened in this process over NVLink.
 _EGM_STATE = {"clients": 0}
 _EGM_STATE_LOCK = threading.Lock()
 
@@ -817,28 +818,11 @@ class EgmSetupError(RuntimeError):
     """Mooncake could not set up an EGM client (its ``setup`` returned nonzero)."""
 
 
-def store_egm_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
-    """Whether the store runs over NVLink with EGM segments.
-
-    The only reader of `STORE_EGM_ENV`, so the donor and the KV connector
-    cannot disagree. A value that is neither on nor off raises.
-    """
-    from tensorrt_llm._utils import _ENV_SWITCH_OFF, _ENV_SWITCH_ON
-
-    environ = os.environ if environ is None else environ
-    value = (environ.get(STORE_EGM_ENV) or "").strip().lower()
-    if not value or value in _ENV_SWITCH_OFF:
-        return False
-    if value in _ENV_SWITCH_ON:
-        return True
-    raise ValueError(f"{EGM_TAG}: {STORE_EGM_ENV}={value!r} must be 1/on or 0/off")
-
-
 def latch_egm_environment(environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Fix the process environment the NVLink transport needs. Idempotent.
 
-    Returns what it changed. Raises when a change is needed after a client
-    was already set up under the switch, since that client used the old values.
+    Returns what it changed. Raises when a change is needed after an NVLink
+    client was already set up, since that client used the old values.
     """
     environ = os.environ if environ is None else environ
     changed = {
@@ -906,19 +890,19 @@ def egm_wheel_check(store_type: Any = None) -> None:
             from mooncake.store import MooncakeDistributedStore as store_type
         except ImportError as error:
             raise RuntimeError(
-                f"{EGM_TAG}: {STORE_EGM_ENV}=1 needs the Mooncake Python bindings"
+                f"{EGM_TAG}: protocol {EGM_PROTOCOL!r} needs the Mooncake Python bindings"
             ) from error
     doc = getattr(getattr(store_type, "setup", None), "__doc__", None) or ""
     missing = [key for key in ("enable_egm_store_pool", "egm_numa_nodes") if key not in doc]
     if missing:
         raise RuntimeError(
-            f"{EGM_TAG}: {STORE_EGM_ENV}=1 but this Mooncake wheel cannot allocate EGM "
+            f"{EGM_TAG}: protocol {EGM_PROTOCOL!r}, but this Mooncake wheel cannot allocate EGM "
             f"segments (setup lacks {missing}); there is no RDMA fallback"
         )
     taken = _max_positional_args(getattr(store_type, "batch_get_into_multi_buffers", None))
     if taken is None or taken < 5:
         raise RuntimeError(
-            f"{EGM_TAG}: {STORE_EGM_ENV}=1 but this Mooncake wheel has no "
+            f"{EGM_TAG}: protocol {EGM_PROTOCOL!r}, but this Mooncake wheel has no "
             "batch_get_into_multi_buffers that takes the grouping argument, so every EGM "
             "load would fail; install mooncake-transfer-engine-cuda13 0.3.14 or newer"
         )
@@ -1740,11 +1724,18 @@ class StoreHostDonor:
             and node_taken is not None
             and min(node_taken, reg.bytes) - max(0, cgroup_delta) >= threshold
         ):
-            # Accounting that reads the job cgroup would miss this memory:
-            # stop lending rather than lend into it twice.
-            self._egm_stop = "egm_uncharged"
-            self._mark_uncharged()
-            logger.error(
+            if self.late_auto is None:
+                # A fixed late share is checked against its NUMA node's free
+                # memory, which does see this memory, and memory the job
+                # cgroup does not see cannot get the job OOM-killed: lend on.
+                log = logger.warning
+            else:
+                # An AUTO late share is sized from the job cgroup, which would
+                # miss this memory: stop lending rather than lend into it twice.
+                self._egm_stop = "egm_uncharged"
+                self._mark_uncharged()
+                log = logger.error
+            log(
                 f"{EGM_TAG}_UNCHARGED "
                 + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
             )
@@ -1762,7 +1753,7 @@ class StoreHostDonor:
         connector's pool, which must be the donor's.
         """
         if not self.egm:
-            raise RuntimeError(f"{EGM_TAG}: segment adoption needs {STORE_EGM_ENV}=1")
+            raise RuntimeError(f"{EGM_TAG}: segment adoption needs protocol {EGM_PROTOCOL!r}")
         if (master, metadata_server) != (self.master, self.metadata_server):
             raise RuntimeError(
                 f"{EGM_TAG}: the KV connector uses pool (master={master!r}, "
@@ -2582,14 +2573,15 @@ def adopt_store_segment(
     """Have this process's donor provide the KV connector's segment over EGM.
 
     ``master`` and ``metadata_server`` name the connector's pool. Returns the
-    bytes provided. The connector calls this under
-    ``TLLM_MOONCAKE_STORE_EGM=1`` in place of mounting the segment itself.
+    bytes provided. A connector on an NVLink pool calls this in place of
+    mounting the segment itself.
     """
     donor = active_donor()
     if donor is None:
         raise RuntimeError(
-            f"{EGM_TAG}: {STORE_EGM_ENV}=1 moves the KV connector's {size}-byte segment to "
-            "the store host donor, but this server runs none; set store_host_donor"
+            f"{EGM_TAG}: an {EGM_PROTOCOL} pool moves the KV connector's {size}-byte segment "
+            "to the store host donor, but this server runs none; set store_host_donor "
+            f"with protocol {EGM_PROTOCOL!r} and leave {DISABLE_ENV} unset"
         )
     return donor.adopt_store_segment(size, master, metadata_server, hostname)
 
@@ -2766,9 +2758,9 @@ def _build_donor(
     shares = plan_shares(startup, late, nodes, local_rank, local_size)
     pool = resolve_pool_settings(config.master, environ, timeout=config.master_timeout)
     master = pool.master
-    egm = store_egm_enabled(environ)
+    egm = config.protocol == EGM_PROTOCOL
     if egm:
-        # Under EGM every client speaks nvlink whatever the pool config names.
+        # Over EGM every client speaks nvlink whatever the pool config names.
         donor_kwargs = {"egm": True, **donor_kwargs}
     elif pool.protocol != config.protocol:
         raise ValueError(
@@ -2794,6 +2786,7 @@ def _build_donor(
         hbm_lend_binding_check(
             _store_type(factory),
             EGM_PROTOCOL if egm else config.protocol,
+            bridge=config.hbm_lend_bridge_path is not None,
         )
         if not egm:
             from .connectors.mooncake_store.gpudirect import select_registration_path
@@ -2810,6 +2803,7 @@ def _build_donor(
                 metadata_server=pool.metadata_server,
                 rank=rank,
                 store_factory=donor_kwargs.get("store_factory", _default_store_factory),
+                bridge_path=config.hbm_lend_bridge_path,
             ),
             **donor_kwargs,
         }

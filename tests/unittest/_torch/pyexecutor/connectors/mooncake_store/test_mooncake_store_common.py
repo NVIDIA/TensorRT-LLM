@@ -659,7 +659,10 @@ def test_config_rejects_a_soft_pin_ttl_that_is_not_positive(store_config, ttl):
         resolve_config()
 
 
-@pytest.mark.parametrize("name", ["group_blocks", "stage_through_host", "async_load"])
+@pytest.mark.parametrize(
+    "name",
+    ["group_blocks", "stage_through_host", "async_load", "host_tier_chain", "exclusive_pool"],
+)
 @pytest.mark.parametrize("value", ["yes", "false", 1])
 def test_config_boolean_settings_must_be_json_booleans(store_config, name, value):
     """`bool("false")` is True, so anything but a JSON boolean is refused."""
@@ -720,6 +723,42 @@ def test_config_has_no_environment_override_for_eviction_settings(store_config, 
     assert config.soft_pin_ttl_ms is None
     assert config.group_blocks is False
     assert config.stats_interval is None
+
+
+# ---- host-tier chain settings ----
+
+
+def test_config_chain_settings_default_off_and_read_the_json(store_config):
+    """A launcher that renders the client config itself can turn the chain on there."""
+    config = resolve_config()
+    assert (config.host_tier_chain, config.exclusive_pool) == (False, False)
+    assert config.exclusive_delete_delay_s == 12.0
+
+    set_pool_setting(
+        store_config, host_tier_chain=True, exclusive_pool=True, exclusive_delete_delay_s=3
+    )
+    config = resolve_config()
+    assert (config.host_tier_chain, config.exclusive_pool) == (True, True)
+    assert config.exclusive_delete_delay_s == 3.0
+
+    # An explicit null is the same as leaving the delay out.
+    set_pool_setting(store_config, exclusive_delete_delay_s=None)
+    assert resolve_config().exclusive_delete_delay_s == 12.0
+
+
+def test_config_refuses_an_exclusive_pool_without_the_chain(store_config):
+    set_pool_setting(store_config, exclusive_pool=True)
+    with pytest.raises(ValueError, match="exclusive_pool needs host_tier_chain"):
+        resolve_config()
+
+
+@pytest.mark.parametrize("delay", [0, -1, float("inf"), True, "3"])
+def test_config_rejects_a_delete_delay_that_is_not_a_positive_number(store_config, delay):
+    set_pool_setting(
+        store_config, host_tier_chain=True, exclusive_pool=True, exclusive_delete_delay_s=delay
+    )
+    with pytest.raises(ValueError, match="exclusive_delete_delay_s"):
+        resolve_config()
 
 
 def test_config_async_load_defaults_off_and_reads_the_json(store_config):
@@ -1051,6 +1090,22 @@ def test_client_config_renders_eviction_and_stats_settings(tmp_path):
     assert config.soft_pin_ttl_ms is None
     assert config.group_blocks is False
     assert config.stats_interval is None
+
+
+def test_client_config_renders_the_chain_settings(tmp_path):
+    rendered, config = _rendered_client_config(
+        tmp_path, host_tier_chain=True, exclusive_pool=True, exclusive_delete_delay_s=3
+    )
+    assert rendered["host_tier_chain"] is True
+    assert rendered["exclusive_pool"] is True
+    assert rendered["exclusive_delete_delay_s"] == 3.0
+    assert (config.host_tier_chain, config.exclusive_pool) == (True, True)
+    assert config.exclusive_delete_delay_s == 3.0
+
+    rendered, config = _rendered_client_config(tmp_path)
+    assert (rendered["host_tier_chain"], rendered["exclusive_pool"]) == (False, False)
+    assert (config.host_tier_chain, config.exclusive_pool) == (False, False)
+    assert config.exclusive_delete_delay_s == 12.0
 
 
 # The connector itself, the registry preset that selects it, and the startup

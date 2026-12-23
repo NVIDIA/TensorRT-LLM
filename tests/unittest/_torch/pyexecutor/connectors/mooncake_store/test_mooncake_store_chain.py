@@ -249,11 +249,13 @@ def make_chain():
     """Build chains and stop every thread they started before the test's call phase ends."""
     chains = []
 
-    def build(store=None, impl=None, namespace=None, **options):
+    def build(store=None, impl=None, namespace=None, layout=None, **options):
         store = store or FakeStore()
         impl = impl or FakeManagerImpl()
         manager = SimpleNamespace(impl=impl, kv_cache_map={})
-        chain = HostChain(make_worker(store, namespace), manager, make_layout(), **options)
+        chain = HostChain(
+            make_worker(store, namespace), manager, layout or make_layout(), **options
+        )
         chains.append(chain)
         return chain, store, impl, manager
 
@@ -358,6 +360,75 @@ def test_cold_segments_reject_a_region_past_its_slot():
         _cold_segments(SimpleNamespace(impl=FakeManagerImpl()), bad)
 
 
+@pytest.mark.parametrize(
+    "ranges, joined",
+    [
+        ([(0, 64), (64, 32), (96, 32)], [(0, 128)]),
+        ([(64, 128), (256, 128)], [(64, 128), (256, 128)]),
+        ([(0, 64), (128, 64), (192, 64)], [(0, 64), (128, 128)]),
+        # Touching, but out of order: joining them would reorder the bytes.
+        ([(64, 64), (0, 64)], [(64, 64), (0, 64)]),
+    ],
+    ids=["all", "none", "tail", "reversed"],
+)
+def test_touching_put_ranges_are_joined_into_the_same_bytes(ranges, joined):
+    page = bytes(index % 251 for index in range(512))
+    assert chain_module._coalesce_ranges(ranges) == joined
+    assert b"".join(page[o : o + n] for o, n in joined) == b"".join(
+        page[o : o + n] for o, n in ranges
+    )
+
+
+def whole_slot_layout():
+    """Both pools' whole slots, which lie back to back in the cold page."""
+
+    def region(base, slot_bytes, role):
+        return KvCacheRegion(
+            base=base,
+            size=slot_bytes,
+            stride=slot_bytes,
+            num_slots=4,
+            buffers=(KvCacheBufferRef(layer_id=0, role=role),),
+        )
+
+    return KvCacheLayout(
+        tokens_per_block=TOKENS_PER_BLOCK,
+        groups=(
+            KvCacheLayerGroupLayout(
+                layer_group_id=0,
+                layer_ids=(0,),
+                window_size=None,
+                regions=(
+                    region(POOL0_BASE, POOL0_SLOT, "key"),
+                    region(POOL1_BASE, POOL1_SLOT, "value"),
+                ),
+            ),
+        ),
+    )
+
+
+def test_a_page_whose_regions_touch_is_put_from_one_buffer(make_chain):
+    segments = _cold_segments(SimpleNamespace(impl=FakeManagerImpl()), whole_slot_layout())
+    assert segments == {0: ([(0, COLD_PAGE)], COLD_PAGE)}
+
+    store = FakeStore()
+    buffers = []
+    put = store.batch_put_from_multi_buffers
+
+    def counting_put(keys, addresses, sizes, *options):
+        buffers.extend(len(page) for page in addresses)
+        return put(keys, addresses, sizes, *options)
+
+    store.batch_put_from_multi_buffers = counting_put
+    chain, _, impl, _ = make_chain(store=store, layout=whole_slot_layout())
+    chain.apply_map([(b"radix-a", b"\xaa" * 8)])
+    drop(impl, [(b"radix-a", 0x10, 3)])
+    assert wait_until(lambda: impl.released == [3])
+    make_chain.stop_all()
+    assert buffers == [1]
+    assert store.objects == {"pool/" + (b"\xaa" * 8).hex(): bytes(host_page(0x10))}
+
+
 # ---- hand-off ----
 
 
@@ -373,6 +444,28 @@ def test_ring_records_are_put_from_the_ring_and_their_slots_released(make_chain)
     }
     stats = chain._stats
     assert (stats["drops"], stats["handed"], stats["put_new"]) == (2, 2, 2)
+
+
+@pytest.mark.parametrize(
+    "put_config", [None, SimpleNamespace(soft_pin_ttl_ms=5000)], ids=["none", "soft_pin"]
+)
+def test_every_put_passes_the_put_config(make_chain, put_config):
+    """Pages the chain writes soft-pin as the worker's own puts do; none keeps the plain put."""
+    store = FakeStore()
+    options = []
+    put = store.batch_put_from_multi_buffers
+
+    def recording_put(keys, addresses, sizes, *extra):
+        options.append(extra)
+        return put(keys, addresses, sizes, *extra)
+
+    store.batch_put_from_multi_buffers = recording_put
+    chain, _, impl, _ = make_chain(store=store, put_config=put_config)
+    chain.apply_map([(b"radix-a", b"\xaa" * 8)])
+    drop(impl, [(b"radix-a", 0x10, 3)])
+    assert wait_until(lambda: impl.released == [3])
+    make_chain.stop_all()
+    assert options == [() if put_config is None else (put_config,)]
 
 
 def test_drops_that_cannot_be_named_are_released_unwritten(make_chain):
@@ -527,10 +620,9 @@ def test_a_failed_start_up_that_keeps_the_ring_registered_says_so(monkeypatch, m
 @pytest.fixture
 def exclusive(monkeypatch):
     """Short removal timings; pass the returned options to `make_chain`."""
-    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 0.05)
     monkeypatch.setattr(HostChain, "_DELETE_RETRY_S", 0.05)
     monkeypatch.setattr(HostChain, "_DELETE_TRIES", 3)
-    return {"exclusive": True}
+    return {"exclusive": True, "delete_delay_s": 0.05}
 
 
 def removes(store):
@@ -608,10 +700,9 @@ def test_exclusive_pool_gives_up_after_the_last_try(exclusive, make_chain):
     assert dict(chain._delete_codes) == {-706: 1}
 
 
-def test_exclusive_pool_reeviction_cancels_the_pending_remove(monkeypatch, make_chain):
+def test_exclusive_pool_reeviction_cancels_the_pending_remove(make_chain):
     # Far beyond the test, so only the cancellation decides the outcome.
-    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 600.0)
-    chain, store, impl, _ = make_chain(exclusive=True)
+    chain, store, impl, _ = make_chain(exclusive=True, delete_delay_s=600.0)
     key = "pool/" + (b"\xaa" * 8).hex()
     chain.apply_map([(b"radix-a", b"\xaa" * 8)])
     chain.on_loaded([key])
@@ -628,11 +719,10 @@ def test_exclusive_pool_reeviction_cancels_the_pending_remove(monkeypatch, make_
 
 
 @pytest.mark.parametrize("counter", ["ring_full", "drop_errors"])
-def test_exclusive_pool_keeps_a_copy_after_a_drop_left_no_record(monkeypatch, make_chain, counter):
+def test_exclusive_pool_keeps_a_copy_after_a_drop_left_no_record(make_chain, counter):
     """A drop the poller never saw may have been the block's only copy, so its pool copy stays."""
     # Far beyond the test, so only the steps below remove anything.
-    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 600.0)
-    chain, store, impl, _ = make_chain(exclusive=True)
+    chain, store, impl, _ = make_chain(exclusive=True, delete_delay_s=600.0)
     store.objects["pool/k1"] = b"x"
     chain.on_loaded(["pool/k1"])
     setattr(impl, counter, getattr(impl, counter) + 1)
@@ -719,10 +809,9 @@ def test_shutdown_returns_the_slot_of_a_put_deferred_behind_a_remove(
     assert ("put", key) not in store.events
 
 
-def test_exclusive_pool_runs_a_due_retry_ahead_of_a_later_load(monkeypatch, make_chain):
+def test_exclusive_pool_runs_a_due_retry_ahead_of_a_later_load(make_chain):
     # Far beyond the test, so only the steps below remove anything.
-    monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 10.0)
-    chain, store, _, _ = make_chain(exclusive=True)
+    chain, store, _, _ = make_chain(exclusive=True, delete_delay_s=10.0)
     store.remove_codes["pool/k1"] = [-706]
     start = time.monotonic()
     chain.on_loaded(["pool/k1"])

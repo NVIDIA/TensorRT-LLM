@@ -3904,12 +3904,22 @@ class MooncakeStoreConfig(StrictBaseModel):
         False,
         telemetry=False,
         description="With host_tier_chain, keep each block in one tier: a "
-        "pool hit loaded into GPU pages has its pool copy removed 12 s after "
-        "the load, retried until 16.5 s. A server that finds a block relies on "
-        "the read lease its lookup takes (the master's --default_kv_lease_ttl, "
-        "10 s by default) to keep the block until it loads, and a removal the "
-        "lease still refuses keeps the copy, so the lease must outlast that "
-        "lookup-to-load gap and stay below 16.5 s.")
+        "pool hit loaded into GPU pages has its pool copy removed "
+        "exclusive_delete_delay_s after the load, retried for 4.5 s more. A "
+        "server that finds a block relies on the read lease its lookup takes "
+        "(the master's --default_kv_lease_ttl, 10 s by default) to keep the "
+        "block until it loads, and a removal the lease still refuses keeps the "
+        "copy, so the lease must outlast that lookup-to-load gap and stay "
+        "below exclusive_delete_delay_s.")
+    exclusive_delete_delay_s: float = Field(
+        12.0,
+        gt=0,
+        allow_inf_nan=False,
+        telemetry=False,
+        description="With exclusive_pool, seconds from a load to the first "
+        "try at removing the loaded blocks' pool copies. Must exceed the "
+        "master's --default_kv_lease_ttl, which refuses an earlier removal. "
+        "A shorter delay keeps fewer blocks in two tiers at once.")
 
     local_reuse_backoff: Literal["off", "align"] = Field(
         "off",
@@ -4205,8 +4215,11 @@ class StoreHostDonorConfig(StrictBaseModel):
     bound there (in a container this needs --cap-add SYS_NICE). Every server
     on a node lends the sizes, and in a disaggregated config a top-level
     store_host_donor is copied into every server section.
-    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off. With
-    TLLM_MOONCAKE_STORE_EGM=1, it lends the host memory as EGM over NVLink.
+    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
+
+    With protocol 'nvlink' the pool is an NVLink pool: every share is EGM
+    (host memory the GPUs reach over NVLink-C2C and the NVLink fabric) on a
+    Mooncake client of its own.
     """
     master: Optional[str] = Field(
         None,
@@ -4215,14 +4228,15 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="The pool: a master's 'host:port', or the "
         "'file://<manifest>' a master published (as mooncake_store.pool). "
         "Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.")
-    protocol: Literal["rdma"] = Field(
+    protocol: Literal["rdma", "nvlink"] = Field(
         "rdma",
         status="prototype",
         telemetry=False,
-        description="Transport the pool reaches this memory over. Only rdma "
-        "can be set: the pool commits a tcp segment only when it writes it, so "
-        "room checks could not hold. TLLM_MOONCAKE_STORE_EGM=1 lends over nvlink "
-        "instead.")
+        description="Transport the pool reaches this memory over; it must "
+        "match the pool's. 'nvlink' lends EGM segments to an NVLink pool, "
+        "each on a client of its own, and needs a Mooncake wheel with the EGM "
+        "store pool. Not tcp: the pool commits a tcp segment only when it "
+        "writes it, so room checks could not hold.")
     device_name: Optional[str] = Field(
         None,
         status="prototype",
@@ -4299,8 +4313,19 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="GPU memory each rank lends to the pool, as a binary size "
         "('64GiB') or a byte count. The rank allocates it after CUDA graph "
         "capture, from memory the KV cache leaves free. It needs a Mooncake "
-        "binding whose mount_segment takes caller memory; startup refuses the "
-        "setting otherwise.")
+        "binding whose mount_segment takes caller memory, or "
+        "hbm_lend_bridge_path; startup refuses the setting otherwise.")
+    hbm_lend_bridge_path: Optional[str] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="A native bridge that mounts the GPU memory lend through "
+        "the Mooncake client, for a Mooncake binding whose mount_segment "
+        "cannot take caller memory. Build it for the Mooncake release this "
+        "process imports with "
+        "examples/disaggregated/mooncake_gpu_lend/build_bridge.sh; its build "
+        "record (<path>.mooncake_store.sha256) must name the Mooncake store "
+        "library this process loads.")
 
     @field_validator("startup_size_per_node",
                      "late_size_per_node",

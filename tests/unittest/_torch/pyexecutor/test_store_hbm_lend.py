@@ -15,7 +15,10 @@
 """Unit tests for the GPU memory (HBM) lend of the store host donor."""
 
 import functools
+import hashlib
 import json
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +32,8 @@ pytestmark = pytest.mark.cpu_only
 GIB = 1 << 30
 MASTER = "10.0.0.1:8700"
 POINTER = 0x7F0000000000
+BRIDGE = "/opt/mooncake_gpu_lend/mooncake_gpu_lend_bridge.so"
+SEGMENT_ID = (7, 9)
 
 
 class LendStore:
@@ -82,6 +87,40 @@ class _Returning(LendStore):
         return self.result
 
 
+class BridgeStore(LendStore):
+    """A client whose binding cannot mount caller memory, as in Mooncake 0.3.14."""
+
+    def mount_segment(self, size, protocol="tcp"):
+        """mount_segment(self: Store, size: int, protocol: str = 'tcp') -> int"""
+        raise AssertionError("the bridge mounts the buffer")
+
+    def unmount_segment(self, ids, grace):
+        raise AssertionError("the bridge retires the buffer")
+
+    def _get_pyclient_capsule(self):
+        return "capsule"
+
+
+class Bridge:
+    """The native bridge: mounts and retires through the client's capsule."""
+
+    def __init__(self, journal, *, mount_status=0):
+        self.journal, self.mount_status, self.retire_status = journal, mount_status, 0
+
+    def gpu_lend_mount(self, capsule, pointer, size, protocol, high, low, error, length):
+        assert capsule == "capsule"
+        self.journal.append(("mount", pointer, size, protocol))
+        high._obj.value, low._obj.value = SEGMENT_ID
+        error.value = b"refused" if self.mount_status else b""
+        return self.mount_status
+
+    def gpu_lend_retire(self, capsule, high, low, error, length):
+        assert capsule == "capsule"
+        self.journal.append(("retire", high, low))
+        error.value = b"busy" if self.retire_status else b""
+        return self.retire_status
+
+
 class Buffer:
     def __init__(self, size, device, protocol, journal):
         self.pointer, self.journal = POINTER, journal
@@ -100,7 +139,7 @@ def reset(monkeypatch):
     monkeypatch.setattr(
         shd, "_default_job_memory", lambda: {"limit": None, "nonfile": None, "path": None}
     )
-    for name in (shd.DISABLE_ENV, shd.MASTER_ENV, shd.CONFIG_PATH_ENV, shd.STORE_EGM_ENV):
+    for name in (shd.DISABLE_ENV, shd.MASTER_ENV, shd.CONFIG_PATH_ENV):
         monkeypatch.delenv(name, raising=False)
     yield
     shd._ACTIVE = None
@@ -120,7 +159,7 @@ def tagged(lines, tag):
     return [decode(msg[len(prefix) :])[0] for msg in lines if msg.startswith(prefix)]
 
 
-def make_lend(journal, *, store=None, free=80 * GIB):
+def make_lend(journal, *, store=None, free=80 * GIB, **kwargs):
     return lend_mod.StoreHbmLend(
         size=16 * GIB,
         master=MASTER,
@@ -132,6 +171,21 @@ def make_lend(journal, *, store=None, free=80 * GIB):
         allocate=lambda s, d, p: Buffer(s, d, p, journal),
         free_memory=lambda device: free,
         device=lambda: 1,
+        **kwargs,
+    )
+
+
+def make_bridged_lend(journal, bridge, **kwargs):
+    def load(path, store):
+        journal.append(("bridge", path))
+        return bridge
+
+    return make_lend(
+        journal,
+        store=functools.partial(BridgeStore, journal=journal),
+        bridge_path=BRIDGE,
+        bridge_loader=load,
+        **kwargs,
     )
 
 
@@ -158,6 +212,93 @@ def test_mount_then_retire_in_order(logs):
     assert lend.close()
 
 
+def test_a_bridge_mounts_and_retires_in_order(logs):
+    journal = []
+    bridge = Bridge(journal)
+    lend = make_bridged_lend(journal, bridge)
+    lend.mount("10.0.0.2")
+    # The bridge is checked before the client exists, the buffer mounted last.
+    assert journal == [
+        ("bridge", BRIDGE),
+        ("setup", "10.0.0.2", "P2PHANDSHAKE", 0, 0, "rdma", "mlx5_0", MASTER),
+        ("allocate", 16 * GIB, 1, "rdma"),
+        ("mount", POINTER, 16 * GIB, b"rdma"),
+    ]
+    (record,) = tagged(logs, "MOUNTED")
+    assert record["bytes"] == 16 * GIB and record["segment_ids"] == ["7-9"]
+    # The bridge retires at once, so it refuses a grace period before any retire.
+    journal.clear()
+    with pytest.raises(ValueError, match="grace_period_seconds=5"):
+        lend._mounter.unmount_segment(["7-9"], grace_period_seconds=5)
+    assert journal == []
+    # A failed retire keeps the buffer and the client; a later close retires them.
+    bridge.retire_status = -2
+    assert not lend.close() and lend.buffer is not None
+    (failed,) = tagged(logs, "RETIRE_FAILED")
+    assert failed["status"] == "-2: busy" and failed["segment_ids"] == ["7-9"]
+    bridge.retire_status = 0
+    assert lend.close()
+    # The segment goes before the memory behind it, the client last.
+    assert journal[1:] == [("retire", *SEGMENT_ID), ("free", POINTER), ("close",)]
+    assert lend.close()
+
+
+def test_a_refused_bridge_takes_nothing_and_a_failed_bridge_mount_keeps_the_buffer(logs):
+    journal = []
+
+    def refuse(path, store):
+        raise RuntimeError("built for another Mooncake")
+
+    lend = make_lend(
+        journal,
+        store=functools.partial(BridgeStore, journal=journal),
+        bridge_path=BRIDGE,
+        bridge_loader=refuse,
+    )
+    with pytest.raises(RuntimeError, match="another Mooncake"):
+        lend.mount("10.0.0.2")
+    assert journal == [] and lend.store is None
+    # A failed bridge mount names no segment to retire, as a failed mount of the
+    # binding's own may: the buffer and the client are kept.
+    lend = make_bridged_lend(journal, Bridge(journal, mount_status=-2))
+    with pytest.raises(RuntimeError, match="status -2 without naming its segments"):
+        lend.mount("10.0.0.2")
+    assert ("free", POINTER) not in journal and ("close",) not in journal
+    assert lend.store is not None and lend.buffer is not None and lend.segment_ids == []
+    assert any("status -2: refused" in line for line in logs)
+    assert lend.close() is False
+
+
+def test_the_bridge_must_be_built_for_the_loaded_store(tmp_path, monkeypatch):
+    library = tmp_path / "_store.so"
+    library.write_bytes(b"mooncake store")
+    module = types.ModuleType("fake_mooncake_store")
+    module.__file__ = str(library)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    store = type("MooncakeDistributedStore", (), {"__module__": module.__name__})()
+    bridge = str(tmp_path / "bridge.so")
+    record = tmp_path / ("bridge.so" + lend_mod.STORE_RECORD_SUFFIX)
+    with pytest.raises(RuntimeError, match="is missing"):
+        lend_mod.load_bridge(bridge, store)
+    record.write_text(f"{'0' * 64}  {library}\n")
+    with pytest.raises(RuntimeError, match="was built for"):
+        lend_mod.load_bridge(bridge, store)
+    loaded = []
+
+    def pydll(path):
+        loaded.append(path)
+        return SimpleNamespace(
+            gpu_lend_mount=SimpleNamespace(),
+            gpu_lend_retire=SimpleNamespace(),
+            gpu_lend_endpoint=SimpleNamespace(),
+        )
+
+    monkeypatch.setattr(lend_mod.ctypes, "PyDLL", pydll)
+    record.write_text(f"{hashlib.sha256(b'mooncake store').hexdigest()}  {library}\n")
+    assert lend_mod.load_bridge(bridge, store).gpu_lend_mount.restype is lend_mod.ctypes.c_int
+    assert loaded == [bridge]
+
+
 def test_a_binding_that_cannot_mount_caller_memory_is_refused_at_start(monkeypatch):
     class Old:
         def mount_segment(self, size, protocol="tcp"):
@@ -178,6 +319,8 @@ def test_a_binding_that_cannot_mount_caller_memory_is_refused_at_start(monkeypat
     with pytest.raises(ValueError, match="buffer_ptr"):
         lend_mod.hbm_lend_binding_check(Old)
     lend_mod.hbm_lend_binding_check(LendStore)
+    # A bridge mounts and retires what the binding cannot.
+    lend_mod.hbm_lend_binding_check(Old, bridge=True)
 
     class NoGrace(LendStore):
         def unmount_segment(self, segment_ids):
@@ -339,6 +482,7 @@ def config(**fields):
         late_delay_seconds=0.0,
         late_auto=None,
         hbm_lend_size_per_gpu="16GiB",
+        hbm_lend_bridge_path=None,
     )
     return SimpleNamespace(**{**base, **fields})
 
@@ -362,13 +506,12 @@ def test_the_donor_lends_and_retires_the_gpu_memory(monkeypatch, egm):
     monkeypatch.setattr(
         gpudirect, "select_registration_path", lambda *a, **kw: selected.append((a, kw))
     )
-    environ = {shd.STORE_EGM_ENV: "1"} if egm else {}
     donor = shd.start_store_host_donor(
-        config(),
+        config(protocol="nvlink" if egm else "rdma"),
         rank=0,
         local_rank=0,
         local_size=4,
-        environ=environ,
+        environ={},
         numa_nodes=[0, 1],
         store_factory=LendStore,
         bind_thread=lambda node: None,
@@ -386,3 +529,45 @@ def test_the_donor_lends_and_retires_the_gpu_memory(monkeypatch, egm):
     assert not shd.close_active_donor() and shd.active_donor() is donor
     store.unmount_status = 0
     assert shd.close_active_donor() and journal[-1] == ("free", POINTER)
+
+
+@pytest.mark.parametrize("egm", [False, True])
+def test_the_donor_lends_through_the_bridge(monkeypatch, egm):
+    journal = []
+    bridge = Bridge(journal)
+    loads = []
+
+    def lend(**kwargs):
+        return lend_mod.StoreHbmLend(
+            **kwargs,
+            bridge_loader=lambda path, store: loads.append(path) or bridge,
+            allocate=lambda s, d, p: Buffer(s, d, p, journal),
+            free_memory=lambda device: 80 * GIB,
+            device=lambda: 0,
+        )
+
+    monkeypatch.setattr(shd, "StoreHbmLend", lend)
+    monkeypatch.setattr(shd, "egm_wheel_check", lambda store_type: None)
+    monkeypatch.setattr(shd, "latch_egm_environment", lambda: {})
+    monkeypatch.setattr(gpudirect, "select_registration_path", lambda *a, **kw: None)
+    # The binding cannot mount caller memory: startup accepts it only with a bridge.
+    donor = shd.start_store_host_donor(
+        config(protocol="nvlink" if egm else "rdma", hbm_lend_bridge_path=BRIDGE),
+        rank=0,
+        local_rank=0,
+        local_size=4,
+        environ={},
+        numa_nodes=[0, 1],
+        store_factory=BridgeStore,
+        bind_thread=lambda node: None,
+    )
+    donor.register_late()
+    donor.lend_hbm()
+    protocol = "nvlink" if egm else "rdma"
+    assert loads == [BRIDGE]
+    assert journal == [
+        ("allocate", 16 * GIB, 0, protocol),
+        ("mount", POINTER, 16 * GIB, protocol.encode()),
+    ]
+    assert shd.close_active_donor()
+    assert journal[-2:] == [("retire", *SEGMENT_ID), ("free", POINTER)]

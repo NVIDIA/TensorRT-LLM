@@ -365,8 +365,6 @@ def make_llm_args(
             connector="mooncake-store",
             mooncake_store=SimpleNamespace(
                 run_dir=run_dir,
-                host_tier_chain=False,
-                exclusive_pool=False,
                 local_reuse_backoff=local_reuse_backoff,
             ),
             admission_query=admission_query,
@@ -2933,6 +2931,95 @@ def test_worker_async_load_failure_is_handed_to_the_executor(store_config, fake_
         assert fetched == [namespace.key(present), namespace.key(missing)]
         # Three batches were planned; the stats count the two store calls made.
         assert worker._load_stats.batches == 2
+
+
+@pytest.mark.parametrize("case", ["landed", "keep_pool_copy", "missing_page", "not_exclusive"])
+def test_an_exclusive_pool_removes_what_an_async_load_landed(store_config, fake_store, case):
+    """Asynchronous loads give up their pool copies as synchronous ones do.
+
+    A request that restarts lost its pages, and one whose pages the chain
+    cannot put back keeps them, so neither schedules a removal.
+    """
+    enable_async_load(store_config)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        removed = []
+        worker._chain = SimpleNamespace(
+            exclusive=case != "not_exclusive", on_loaded=removed.extend, shutdown=lambda: True
+        )
+        hashes = [bytes([1]) * 16, bytes([2]) * 16]
+        stored = hashes[:1] if case == "missing_page" else hashes
+        for block_hash in stored:
+            fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        pages = [PageTransfer(block_hash, 0, slot) for slot, block_hash in enumerate(hashes)]
+        queue_async(worker, RequestTransfers(4, pages, keep_pool_copy=case == "keep_pool_copy"))
+        wait_async_idle(worker)
+        keys = [worker._namespaces[0].key(block_hash) for block_hash in hashes]
+        assert worker.get_finished([], [4]) == ([], [4])
+    assert removed == (keys if case == "landed" else [])
+
+
+def _register_with_a_recording_chain(fake_store, monkeypatch):
+    """Register a layout on a chain-mode worker; return it and the options it built its chain with."""
+    built = []
+
+    class RecordingChain:
+        def __init__(self, worker, manager, layout, **options):
+            built.append((manager, options))
+
+        @staticmethod
+        def pinned_bytes():
+            return 0
+
+        def shutdown(self):
+            return True
+
+    manager = object()
+    monkeypatch.setattr(worker_module, "HostChain", RecordingChain)
+    monkeypatch.setattr(
+        MooncakeStoreConnectorWorker, "_chain_manager", lambda self, layout: manager
+    )
+    llm_args = make_llm_args()
+    # Chain mode keeps the host tier, which the node budget counts.
+    llm_args.kv_cache_config.host_cache_size = None
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    try:
+        assert worker.accepts_cache_tiers_below_gpu
+        worker.register_kv_cache_layout(make_layout())
+    finally:
+        worker.shutdown()
+    assert [chain_manager for chain_manager, _ in built] == [manager]
+    return worker, built[0][1]
+
+
+def test_worker_takes_the_chain_from_the_client_config(store_config, fake_store, monkeypatch):
+    """A launcher that renders the client config itself can only state the chain there.
+
+    The block in `make_llm_args` leaves the chain off, so only the client
+    config can have turned it on.
+    """
+    set_pool_setting(
+        store_config, host_tier_chain=True, exclusive_pool=True, exclusive_delete_delay_s=3.0
+    )
+    _, options = _register_with_a_recording_chain(fake_store, monkeypatch)
+    assert options == {"exclusive": True, "delete_delay_s": 3.0, "put_config": None}
+
+
+@pytest.mark.parametrize("group_blocks", [False, True])
+def test_worker_gives_the_chain_its_put_config(store_config, fake_store, monkeypatch, group_blocks):
+    """The chain's puts soft-pin as the worker's own do.
+
+    Grouped puts name one group per key and build their config per call, so
+    the chain, whose puts name none, keeps the store's defaults there.
+    """
+    built = _record_put_configs(monkeypatch)
+    set_pool_setting(
+        store_config, host_tier_chain=True, soft_pin_ttl_ms=5000, group_blocks=group_blocks
+    )
+    worker, options = _register_with_a_recording_chain(fake_store, monkeypatch)
+    assert worker._put_config is built[0]
+    assert built[0].soft_pin_ttl_ms == 5000
+    assert options["put_config"] is (None if group_blocks else built[0])
 
 
 def test_worker_async_load_with_nothing_to_load_completes_at_once(store_config, fake_store):
@@ -5894,11 +5981,11 @@ def test_encoded_key_namespace_adds_the_encoding_last():
 
 
 @pytest.fixture
-def egm_env(monkeypatch):
-    """Turn the EGM store on for this test, from a process with no client yet."""
+def egm_env(store_config, monkeypatch):
+    """Make the pool an NVLink pool of EGM segments, from a process with no client yet."""
     from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
 
-    monkeypatch.setenv(shd.STORE_EGM_ENV, "1")
+    set_pool_setting(store_config, protocol="nvlink")
     for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
         # setenv first, so teardown restores keys the latch creates.
         monkeypatch.setenv(name, "")
@@ -6036,9 +6123,6 @@ def test_worker_over_egm_shares_a_failed_adoption_before_raising(
 def test_a_worker_off_egm_shares_its_setup_outcome_too(store_config, fake_store, monkeypatch):
     # Off EGM a failed setup still joins the exchange, and a healthy rank
     # fails with a peer instead of continuing into later startup collectives.
-    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
-
-    monkeypatch.delenv(shd.STORE_EGM_ENV, raising=False)
     sent = []
     monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
     monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))

@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CLIENT_CONFIG_NAME",
     "CONFIG_PATH_ENV",
+    "DEFAULT_EXCLUSIVE_DELETE_DELAY_S",
     "DEFAULT_STAGING_BUFFER_BYTES",
     "MooncakeStoreConnectorConfig",
     "SEGMENTS_DIR_NAME",
@@ -72,6 +73,10 @@ DEFAULT_LOCAL_BUFFER_SIZE = 1073741824
 #: equal `parse_size` of the `MooncakeStoreConfig.staging_buffer_bytes` default,
 #: so a client config without the key stages exactly what an unset field asks.
 DEFAULT_STAGING_BUFFER_BYTES = 1 << 30
+#: Seconds from a load to the removal of its pool copy under `exclusive_pool`:
+#: past the master's default 10 s read lease, which refuses an earlier removal.
+#: Must equal the `MooncakeStoreConfig.exclusive_delete_delay_s` default.
+DEFAULT_EXCLUSIVE_DELETE_DELAY_S = 12.0
 DEFAULT_NAMESPACE = "trtllm"
 #: Mooncake's peer-to-peer handshake, which keeps a separate metadata process
 #: out of the deployment. An empty connstring is not a form `store.setup`
@@ -383,6 +388,17 @@ class MooncakeStoreConnectorConfig:
     #: Seconds between each rank's prefix-hole and load statistics lines, or
     #: `None` to count nothing.
     stats_interval: Optional[float] = None
+    #: Put the pool behind the KV cache manager's host tier, which then writes
+    #: to the pool only what it drops; see `chain.py`. Ignored unless the role
+    #: writes.
+    host_tier_chain: bool = False
+    #: With `host_tier_chain`, remove the pool copy of a block a load brought
+    #: into GPU pages, so each block lives in one tier; see `chain.py`.
+    exclusive_pool: bool = False
+    #: Seconds from such a load to the first try at removing the pool copy. A
+    #: removal the master's read lease still covers is refused and retried, so
+    #: this should outlast the lease.
+    exclusive_delete_delay_s: float = DEFAULT_EXCLUSIVE_DELETE_DELAY_S
 
     def __post_init__(self) -> None:
         """Reject settings that would fail later, inside a transfer."""
@@ -408,6 +424,13 @@ class MooncakeStoreConnectorConfig:
                 f"stats_interval must be a finite number of seconds > 0, or absent "
                 f"to count nothing; got {self.stats_interval}"
             )
+        if self.exclusive_pool and not self.host_tier_chain:
+            raise ValueError("exclusive_pool needs host_tier_chain: true")
+        if not 0 < self.exclusive_delete_delay_s < math.inf:
+            raise ValueError(
+                f"exclusive_delete_delay_s must be a finite number of seconds > 0; "
+                f"got {self.exclusive_delete_delay_s}"
+            )
 
     @property
     def capacity_only(self) -> bool:
@@ -425,6 +448,7 @@ class MooncakeStoreConnectorConfig:
         except ValueError as exc:
             known = ", ".join(member.value for member in StoreRole)
             raise ValueError(f"role={role!r} in {path} is not one of: {known}") from exc
+        delete_delay_s = _json_number(raw, "exclusive_delete_delay_s", path)
         return MooncakeStoreConnectorConfig(
             master_server_address=raw.get("master_server_address", ""),
             metadata_server=raw.get("metadata_server") or DEFAULT_METADATA_SERVER,
@@ -443,9 +467,9 @@ class MooncakeStoreConnectorConfig:
             model_key=raw.get("model_key") or None,
             transfer_batch_size=int(raw.get("transfer_batch_size", 64)),
             stage_through_host=_json_bool(raw, "stage_through_host", False, path),
-            # A config provisioned for vLLM carries none of the staging and
-            # asynchronous-load settings below, and gets synchronous loads
-            # through 1 GiB of staging.
+            # A config provisioned for vLLM carries none of the staging,
+            # asynchronous-load and chain settings below, and gets synchronous
+            # loads through 1 GiB of staging and no chain.
             staging_buffer_bytes=parse_size(
                 raw.get("staging_buffer_bytes", DEFAULT_STAGING_BUFFER_BYTES), strict_units=True
             ),
@@ -454,6 +478,11 @@ class MooncakeStoreConnectorConfig:
             soft_pin_ttl_ms=_json_int(raw, "soft_pin_ttl_ms", None, path, optional=True),
             group_blocks=_json_bool(raw, "group_blocks", False, path),
             stats_interval=_json_number(raw, "stats_interval", path),
+            host_tier_chain=_json_bool(raw, "host_tier_chain", False, path),
+            exclusive_pool=_json_bool(raw, "exclusive_pool", False, path),
+            exclusive_delete_delay_s=(
+                DEFAULT_EXCLUSIVE_DELETE_DELAY_S if delete_delay_s is None else delete_delay_s
+            ),
         )
 
     @staticmethod
@@ -485,39 +514,33 @@ class MooncakeStoreConnectorConfig:
         """This config as the store's transport needs it, and the store bytes
         this rank stands for.
 
-        Under ``TLLM_MOONCAKE_STORE_EGM=1`` the connector speaks ``nvlink``,
-        mounts no segment of its own (the store host donor provides those bytes
-        as EGM, see `store_host_donor.adopt_store_segment`) and copies pages
-        between EGM and the KV pool directly, with no staging. Every changed
-        key is logged. Otherwise the config comes back unchanged, and one that
-        asks for ``nvlink`` is refused as a half-switched deployment.
+        On an NVLink pool (``protocol: nvlink``) the connector mounts no
+        segment of its own (the store host donor provides those bytes as EGM,
+        see `store_host_donor.adopt_store_segment`) and copies pages between
+        EGM and the KV pool directly, with no staging. Every changed key is
+        logged. Otherwise the config comes back unchanged, unless the store
+        host donor lends over NVLink: a store with mixed protocols places pages
+        where readers cannot reach them.
         """
         from tensorrt_llm.logger import logger
 
-        from ...store_host_donor import (
-            EGM_PROTOCOL,
-            EGM_TAG,
-            STORE_EGM_ENV,
-            latch_egm_environment,
-            store_egm_enabled,
-        )
+        from ...store_host_donor import EGM_PROTOCOL, EGM_TAG, active_donor, latch_egm_environment
 
-        if not store_egm_enabled(environ):
-            if self.protocol == EGM_PROTOCOL:
+        if self.protocol != EGM_PROTOCOL:
+            donor = active_donor()
+            if donor is not None and donor.egm:
                 raise ValueError(
-                    f"The Mooncake config asks for protocol={EGM_PROTOCOL!r} but "
-                    f"{STORE_EGM_ENV} is off; set both or neither, since a store "
-                    "with mixed protocols places pages where readers cannot reach them"
+                    f"store_host_donor lends over {EGM_PROTOCOL} but the Mooncake config "
+                    f"names protocol {self.protocol!r}; set protocol {EGM_PROTOCOL!r} in both"
                 )
             return self, self.global_segment_size
         if self.tenant_id:
             raise ValueError(
-                f"{STORE_EGM_ENV}=1 serves the pool from store host donor clients, "
+                f"An {EGM_PROTOCOL} pool is served from store host donor clients, "
                 "which carry no tenant_id; drop tenant_id"
             )
         latched = latch_egm_environment(None if environ is None else dict(environ))
         overrides = {
-            "protocol": EGM_PROTOCOL,
             "device_name": "",
             # Zero keeps Mooncake off its CPU memcpy path, which a GPU page
             # cannot take.
