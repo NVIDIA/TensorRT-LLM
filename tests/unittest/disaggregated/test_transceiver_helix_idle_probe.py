@@ -165,7 +165,7 @@ def _policy(**mapping) -> bool:
     fields.update(mapping)
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._mapping = SimpleNamespace(**fields)
-    transceiver._dist = SimpleNamespace(allgather=lambda obj: [obj])
+    transceiver._dist = SimpleNamespace(allgather=lambda obj: [obj], tp_allgather=Mock())
     transceiver._init_sync_policy()
     return transceiver._gen_idle_probe
 

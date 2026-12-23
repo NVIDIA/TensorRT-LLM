@@ -22,6 +22,7 @@ from typing import FrozenSet, List, Literal, Optional, Tuple
 import numpy as np
 
 from tensorrt_llm._torch.disaggregation.base import CacheKind
+from tensorrt_llm._torch.disaggregation.resource.placement import Placement
 
 BUFFER_ENTRY_DTYPE = np.dtype(
     [
@@ -49,7 +50,7 @@ class MapperKind(IntEnum):
         per K/V buffer.
     REPLICATED: The pool holds bytes that are identical on every TP rank
         (MiniMax M3 index-key, DSA indexer K). Copied without KV-head
-        remapping using per-layer strides; fan-in routing elects one owning
+        remapping using per-layer strides; the replica election picks one
         sender per destination so each peer receives exactly one copy.
     NHD: Ordinary K/V whose per-buffer storage is token-major
         ``[token, head, dim]``. Heterogeneous-head transfer must select the
@@ -313,12 +314,17 @@ class LayerGroup:
       - pool_group_idx: index into KVCachePageTable.pool_groups
       - local_layers: local ↔ global layer ID mapping
       - pool_views: logical views into pool_groups[pool_group_idx].pools
+      - placement: the part of the group that each rank holds (``resource/placement.py``),
+        or None for the placement that the group's kind implies. Read it through
+        ``RankInfo.placement``, which resolves None. ``RankInfo`` also carries placements
+        on the wire, apart from the page table.
     """
 
     pool_group_idx: int
     kind: CacheKind = CacheKind.PAGED
     local_layers: List[LocalLayer] = field(default_factory=list)
     pool_views: List[PoolView] = field(default_factory=list)
+    placement: Optional[Placement] = None
 
     def to_dict(self) -> dict:
         raise NotImplementedError

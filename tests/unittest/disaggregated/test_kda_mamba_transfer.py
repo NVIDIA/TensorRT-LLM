@@ -39,7 +39,7 @@ Synthetic loopback coverage of the KDA recurrent-state transfer path:
 * ``test_kda_hetero_tp_sharded_accepted`` asserts that peer registration
   accepts heterogeneous ctx/gen TP with attention-DP off for what
   production actually builds (head-sharded per-rank state, so the global
-  TP-aggregated size invariant holds).
+  shard-aggregated size invariant holds).
 """
 
 import uuid
@@ -89,7 +89,7 @@ _NUM_TOTAL_LAYERS = NUM_KDA_LAYERS + 1
 _KDA_MASK = [False] + [True] * NUM_KDA_LAYERS
 _ATTN_MASK = [True] + [False] * NUM_KDA_LAYERS
 
-# Global (TP-aggregated) per-layer slot byte sizes. Per-rank slot bytes are
+# Global (shard-aggregated) per-layer slot byte sizes. Per-rank slot bytes are
 # these divided by tp_size when attention-DP is off (head-sharded state) and
 # equal to these under attention-DP (replicated state).
 CONV_SLOT_BYTES = 3 * KDA_NUM_HEADS * KDA_HEAD_DIM * KDA_CONV_STATE_WIDTH * CONV_DTYPE.itemsize
@@ -395,8 +395,8 @@ def _synthetic_rank_info(tp: int, adp: bool):
         # (tp, adp, slot_scale_denominator). denom == tp models K3's actual
         # head-sharded per-rank slots (slot_bytes = full // tp when ADP off);
         # denom == 1 with tp > 1 and ADP off models a hypothetical model that
-        # keeps a replicated full-size per-rank state while reporting
-        # mamba_tp > 1 — the layout the global-size gate must reject under
+        # keeps a replicated full-size per-rank state while its placement
+        # shards it — the layout the global-size gate must reject under
         # hetero TP (shard offsets would land past the end of the slot).
         ((2, False, 1), (4, False, 1), False),  # replicated slots, hetero TP: reject
         ((4, False, 1), (2, False, 1), False),  # ...both directions
@@ -431,7 +431,7 @@ def test_kda_peer_validation_synthetic_cpu(ctx, gen, ok):
     if ok:
         MambaPolicy.validate_peer_compatible(ctx_ri, gen_ri, ctx_pt, gen_pt)
     else:
-        with pytest.raises(ValueError, match="TP-aggregated"):
+        with pytest.raises(ValueError, match="shard-aggregated"):
             MambaPolicy.validate_peer_compatible(ctx_ri, gen_ri, ctx_pt, gen_pt)
 
 
@@ -470,7 +470,7 @@ def test_kda_peer_validation_allows_pipeline_parallel_layer_split():
     # Size invariants still apply on the overlap: mismatched global state
     # sizes are rejected even when the layer sets differ.
     bad_gen_pt = _synthetic_kda_page_table(full_ssm // 2, full_conv // 2, layer_ids=[3, 4, 5])
-    with pytest.raises(ValueError, match="TP-aggregated"):
+    with pytest.raises(ValueError, match="shard-aggregated"):
         MambaPolicy.validate_peer_compatible(ctx_ri, gen_ri, ctx_pt, bad_gen_pt)
 
 
@@ -651,9 +651,10 @@ def run_kda_transfer_test(ctx_tp: int, gen_tp: int, enable_attention_dp: bool = 
         # Transfer-size metric must include the fixed-size KDA state — the actual
         # transferred bytes must cover the computed payload size: per rank,
         # num_layers * (conv + ssm) per-rank slot bytes on top of any KV bytes.
-        # The transceiver's _kv_size_rank_factor is 1 under attention-DP (the
-        # local slot already holds the full replicated state) and gen_tp
-        # otherwise (the request total is the sum of the per-rank shards).
+        # The request total scales this rank's bytes by its request group size
+        # (transceiver._chunk_bytes): 1 under attention-DP (the local slot already
+        # holds the full replicated state) and gen_tp otherwise (the sum of the
+        # per-rank shards).
         rank_factor = 1 if enable_attention_dp else gen_tp
         kda_bytes_per_rank = NUM_KDA_LAYERS * (CONV_SLOT_BYTES + SSM_SLOT_BYTES) // gen_state_tp
         for req in gen_reqs:

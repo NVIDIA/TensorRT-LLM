@@ -64,6 +64,7 @@ from tensorrt_llm._torch.disaggregation.base.agent import (
     TransferStatus,
     use_pure_python_transfer_agent,
 )
+from tensorrt_llm._torch.disaggregation.base.region import MemRegionGroup, SpecRegion
 from tensorrt_llm._torch.disaggregation.base.transfer import (
     ReceiverBase,
     RxSessionBase,
@@ -93,11 +94,7 @@ from tensorrt_llm._torch.disaggregation.native.messenger import (
     decode_message,
     receive_ready_replies,
 )
-from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
-    AttentionPolicy,
-    RingMapper,
-)
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import RingMapper
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
 )
@@ -110,11 +107,15 @@ from tensorrt_llm._torch.disaggregation.native.ownership import (
 )
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, perf_log_manager
-from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
+from tensorrt_llm._torch.disaggregation.native.rank_info import (
+    RankInfo,
+    transferred_draft_layer_ids,
+)
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
+from tensorrt_llm._torch.disaggregation.resource.placement import pair_pages
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
     get_unique_pool_memory_descs,
@@ -632,6 +633,21 @@ _AGENT_RESULT_BY_CODE = {
     3: AgentResult.FAILED_QUIESCED,
     4: AgentResult.NOT_SUBMITTED,
 }
+
+
+def _at_pages(region: SpecRegion, offsets: np.ndarray, stride: Optional[int]) -> SpecRegion:
+    """Move each slot base to page ``offsets`` of its entry, ``stride`` bytes per page."""
+    if not offsets.any():
+        return region
+    if stride is None:
+        raise ValueError("The mapper copies whole entries, so it cannot copy a page inside one")
+    memory = region.memory
+    return SpecRegion(
+        memory=MemRegionGroup(
+            ptrs=memory.ptrs + offsets * stride, bytes_per_region=memory.bytes_per_region
+        ),
+        spec=region.spec,
+    )
 
 
 def _check_kv_result_report_token(token: bytes) -> bytes:
@@ -2866,59 +2882,23 @@ class Sender(SenderBase):
             )
 
     @staticmethod
-    def _pair_ordinals(
-        src_block_ids: np.ndarray,
-        dst_block_ids: np.ndarray,
-        dst_start_block: int = 0,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Pair src/dst positional block tables ordinal by ordinal.
-
-        Both tables are indexed by block ordinal (see Chunk); an entry is -1
-        where that side has nothing to offer/accept. A block moves only where
-        both sides hold it, so a sender that has not evicted yet, a receiver
-        that already reused a prefix, a receiver with a wider speculative
-        window, or a sender chunk that blanks everything outside its range all
-        fall out of the same intersection without any per-case arithmetic.
-        Ordinals below ``dst_start_block`` are excluded as well.
-        """
-        idx = Sender._paired_ordinals(src_block_ids, dst_block_ids, dst_start_block)
-        return src_block_ids[idx], dst_block_ids[idx]
-
-    @staticmethod
-    def _paired_ordinals(
-        src_block_ids: np.ndarray,
-        dst_block_ids: np.ndarray,
-        dst_start_block: int = 0,
-    ) -> np.ndarray:
-        """Table positions where both sides hold a block (see ``_pair_ordinals``)."""
-        if src_block_ids.size != dst_block_ids.size:
-            raise ValueError(
-                f"positional block tables differ in length: src={src_block_ids.size} "
-                f"dst={dst_block_ids.size}; both sides must span the same prompt"
-            )
-        mask = (src_block_ids >= 0) & (dst_block_ids >= 0)
-        if dst_start_block > 0:
-            mask[:dst_start_block] = False
-        return np.flatnonzero(mask)
-
-    @staticmethod
     def _ring_position_ranges(
-        global_ordinals: np.ndarray,
-        tokens_per_block: int,
+        global_pages: np.ndarray,
+        tokens_per_page: int,
         end_position: int,
         retained_positions: int,
     ) -> list[tuple[int, int]]:
         """Most recent positions each ring page holds at ``end_position``.
 
-        A ring page holds only the positions of its own block, and of those
+        A ring page holds only the positions of its own page, and of those
         only the last ``retained_positions`` before ``end_position`` survive
         in both rings.
         """
         first = max(0, end_position - retained_positions)
         ranges = []
-        for ordinal in global_ordinals:
-            start = max(first, int(ordinal) * tokens_per_block)
-            end = min(end_position, (int(ordinal) + 1) * tokens_per_block)
+        for page in global_pages:
+            start = max(first, int(page) * tokens_per_page)
+            end = min(end_position, (int(page) + 1) * tokens_per_page)
             ranges.append((start, max(start, end)))
         return ranges
 
@@ -2960,12 +2940,18 @@ class Sender(SenderBase):
             peer_ri.instance_name, peer_ri.instance_rank
         )
         pool_mapping = self._registrar.get_pool_mapping(peer_ri)
+        tokens_per_page = self_ri.tokens_per_page
+        first_page = (
+            req_info.dst_start_token // tokens_per_page
+            if req_info.dst_start_token is not None
+            else 0
+        )
         dst_block_ids_per_groups = req_info.block_ids_per_layer_groups
         src_block_ids_per_groups = task._chunk.block_ids_per_layer_groups
 
         # Aggregate fragments from all matching pools using numpy concatenation.
-        # Send ownership is per pool: replicated pools elect one fan-in
-        # owner, sharded pools keep head-duplication routing.
+        # should_send_pool decides per view: page overlap, head overlap, the
+        # head-duplication election and the replica election.
         for (self_lg, self_pi), (peer_lg, peer_pi) in pool_mapping.items():
             if (self_lg, self_pi) in task._chunk.excluded_pool_views:
                 continue
@@ -2976,66 +2962,56 @@ class Sender(SenderBase):
             src_block_ids = src_block_ids_per_groups[self_lg]
             dst_block_ids = dst_block_ids_per_groups[peer_lg]
 
-            ring_blocks = None
             # Extract regions: STATE = per-layer ptrs, PAGED = per-block ptrs
             if lg_info.kind == CacheKind.STATE:
                 if src_block_ids.size == 0 or dst_block_ids.size == 0:
                     continue
-                if not MambaPolicy.is_paired(self._registrar.self_rank_info, peer_ri):
-                    continue
+                mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
                 src_region = extractor.extract_slot(int(src_block_ids[0]), self_lg, self_pi)
                 dst_region = peer_extractor.extract_slot(int(dst_block_ids[0]), peer_lg, peer_pi)
-            else:
-                src_block_ids = np.asarray(src_block_ids, dtype=np.int64)
-                dst_block_ids = np.asarray(dst_block_ids, dtype=np.int64)
-                helix_stride = peer_ri.cp_size > 1 and self_ri.cp_size == 1
-                if helix_stride:
-                    # Helix: the receiver owns global blocks [cp_rank::cp_size]
-                    # (same protocol as partition_context_for_helix), so its
-                    # table is the strided subset of ours; block reuse is
-                    # rejected under helix.
-                    src_block_ids = src_block_ids[peer_ri.cp_rank :: peer_ri.cp_size]
-                tpb = extractor.page_table.tokens_per_block
-                dst_start_block = (
-                    req_info.dst_start_token // tpb if req_info.dst_start_token is not None else 0
-                )
-                # Both tables are positional (index == block ordinal, -1 == not
-                # held), so pairing is a plain intersection: SWA eviction, prefix
-                # reuse, and pipelined chunk bounds are all already encoded as
-                # holes by whichever side owns that state.
-                paired = Sender._paired_ordinals(
-                    src_block_ids, dst_block_ids, dst_start_block=dst_start_block
-                )
-                src_block_ids, dst_block_ids = src_block_ids[paired], dst_block_ids[paired]
-                if src_block_ids.size == 0:
-                    continue
-                src_region = extractor.extract(src_block_ids, self_lg, self_pi)
-                dst_region = peer_extractor.extract(dst_block_ids, peer_lg, peer_pi)
-                ring_blocks = (paired, helix_stride, tpb)
-
-            # Map and collect fragments (same for all layer types)
-            mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
-            if isinstance(mapper, RingMapper):
-                if ring_blocks is None:
-                    raise ValueError("Ring mapping requires a paged cache group")
-                paired, helix_stride, tpb = ring_blocks
-                # A ring holds positions, not a region: move the positions both
-                # rings retain at the end of this piece into each side's slots.
-                global_ordinals = (
-                    paired * peer_ri.cp_size + peer_ri.cp_rank if helix_stride else paired
-                )
-                region_pair = mapper.map_positions(
-                    src_region.memory.ptrs,
-                    dst_region.memory.ptrs,
-                    Sender._ring_position_ranges(
-                        global_ordinals,
-                        tpb,
-                        int(token_range.end),
-                        mapper.retained_positions,
-                    ),
-                )
-            else:
                 region_pair = mapper.map(src_region, dst_region)
+            else:
+                # Both tables are positional, -1 where a side holds nothing, so pairing is an
+                # intersection of global pages: SWA eviction, prefix reuse, pipelined chunk
+                # bounds and pages that other ranks own are holes on the side that has them.
+                src_layout, dst_layout = self._registrar.entry_layouts(peer_ri, self_lg, peer_lg)
+                pairs = pair_pages(
+                    src_block_ids,
+                    src_layout,
+                    dst_block_ids,
+                    dst_layout,
+                    end_page=self_ri.num_pages(int(token_range.end)),
+                    first_page=first_page,
+                )
+                if pairs.global_pages.size == 0:
+                    continue
+                mapper = self._registrar.get_kv_map(peer_ri, (self_lg, self_pi), (peer_lg, peer_pi))
+                src_stride, dst_stride = mapper.page_strides or (None, None)
+                src_region = _at_pages(
+                    extractor.extract(pairs.src_slots, self_lg, self_pi),
+                    pairs.src_offsets,
+                    src_stride,
+                )
+                dst_region = _at_pages(
+                    peer_extractor.extract(pairs.dst_slots, peer_lg, peer_pi),
+                    pairs.dst_offsets,
+                    dst_stride,
+                )
+                if isinstance(mapper, RingMapper):
+                    # A ring holds positions, not a region: move the positions both
+                    # rings retain at the end of this piece into each side's slots.
+                    region_pair = mapper.map_positions(
+                        src_region.memory.ptrs,
+                        dst_region.memory.ptrs,
+                        Sender._ring_position_ranges(
+                            pairs.global_pages,
+                            tokens_per_page,
+                            int(token_range.end),
+                            mapper.retained_positions,
+                        ),
+                    )
+                else:
+                    region_pair = mapper.map(src_region, dst_region)
             region_pairs = region_pair if isinstance(region_pair, list) else [region_pair]
             src_view = lg_info.pool_views[self_pi]
             dst_view = peer_extractor.page_table.layer_groups[peer_lg].pool_views[peer_pi]
@@ -5485,23 +5461,7 @@ class Receiver(ReceiverBase):
         try:
             # from_bytes rejects a peer on another protocol version.
             sender_info = RankInfo.from_bytes(message[0])
-            validate_protocol_version(sender_info)
-            self._registrar.validate_bounded_replay_compatible(sender_info)
-            self._registrar.validate_swa_scale_compatible(sender_info)
-            MambaPolicy.validate_peer_compatible(
-                self._registrar.self_rank_info,
-                sender_info,
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            AttentionPolicy.validate_peer_compatible(
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            self._registrar.validate_draft_layers_compatible(sender_info)
-            self._registrar.validate_view_head_geometry(sender_info)
-            # Replicated views, such as CSA2's SWA rows, which the head geometry check skips.
-            self._registrar.validate_replicated_region_sizes(sender_info)
+            self._registrar.validate_peer(sender_info, as_sender=False)
         except ValueError as e:
             raise _record_incompatible(e) from e
 
@@ -7320,6 +7280,9 @@ class TransferWorker:
             requires_embedded_dspark_kv_match=getattr(
                 type(kvm), "requires_embedded_dspark_kv_match", False
             ),
+            draft_layer_ids=frozenset(
+                kvm.layer_offsets[layer] for layer in transferred_draft_layer_ids(kvm)
+            ),
         )
 
     def _new_agent(self):
@@ -7671,6 +7634,11 @@ class TransferWorker:
     def page_table(self):
         assert self._rank_info is not None
         return self._rank_info.page_table
+
+    @property
+    def rank_info(self) -> RankInfo:
+        assert self._rank_info is not None
+        return self._rank_info
 
     def set_scatter_order_stream(self, stream_handle: int) -> bool:
         """Order the transfer-agent bounce receive scatters on ``stream_handle`` (a cudaStream_t).

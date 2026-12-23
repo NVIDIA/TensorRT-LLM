@@ -78,15 +78,16 @@ def _diagnostic_transceiver() -> KvCacheTransceiverV2:
     transceiver._mapping = SimpleNamespace(rank=4, tp_rank=1, pp_rank=0, cp_rank=0, cp_size=1)
     transceiver._instance_name = "diagnostic-test"
     transceiver._dp_rank = 2
+    transceiver._rank_info = SimpleNamespace(page_table=None)
     transceiver._page_table = None
     return transceiver
 
 
 @pytest.fixture
 def receive_chunk_bytes(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    """Isolate page-table traversal while retaining real request-level byte accounting."""
-    chunk_bytes = Mock(return_value=(64, 0))
-    monkeypatch.setattr(python_transceiver_module, "_chunk_bytes_by_kind", chunk_bytes)
+    """Isolate page-table traversal: this rank receives 64 bytes of a request that moves 128."""
+    chunk_bytes = Mock(return_value=python_transceiver_module.ChunkBytes(64, 128))
+    monkeypatch.setattr(python_transceiver_module, "_chunk_bytes", chunk_bytes)
     return chunk_bytes
 
 
@@ -838,7 +839,6 @@ def test_sync_receive_emits_start_and_terminal_settlement(
     transceiver._recv_reqs = {}
     transceiver._transfer_worker = SimpleNamespace(create_rx_session=Mock(return_value=session))
     transceiver._create_cache_extent = Mock(return_value=_extent(4041))
-    transceiver._kv_size_rank_factor = 2
     transceiver._need_aux_transfer = Mock(return_value=False)
     transceiver._assert_disagg_history_declared = Mock()
 
@@ -880,7 +880,7 @@ def test_sync_receive_emits_start_and_terminal_settlement(
     assert transceiver._recv_reqs == {}
     transceiver._validate_bridge_req.assert_called_once_with(request, synchronous=True)
     receive_chunk_bytes.assert_called_once_with(
-        None, transceiver._create_cache_extent.return_value.local
+        transceiver._rank_info, transceiver._create_cache_extent.return_value.local
     )
     session.wait_complete.assert_called_once_with(blocking=True)
     if wait_result == WaitResult.COMPLETED:
@@ -922,7 +922,6 @@ def test_sync_receive_does_not_report_settlement_while_close_is_refused(
     transceiver._recv_reqs = {}
     transceiver._transfer_worker = SimpleNamespace(create_rx_session=Mock(return_value=session))
     transceiver._create_cache_extent = Mock(return_value=_extent(4044))
-    transceiver._kv_size_rank_factor = 2
 
     emit_event = Mock()
     monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
@@ -966,7 +965,7 @@ def test_sync_receive_disabled_diagnostics_preserves_receive_failure_order(
     transceiver._create_cache_extent.assert_called_once_with(request)
     session.receive.assert_called_once_with(extent.local, expected_write_bytes=64)
     session.fail_admission.assert_called_once()
-    receive_chunk_bytes.assert_called_once_with(None, extent.local)
+    receive_chunk_bytes.assert_called_once_with(transceiver._rank_info, extent.local)
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert transceiver._recv_sessions == {}
     assert transceiver._recv_reqs == {}
@@ -1043,7 +1042,6 @@ def test_fallback_identity_matches_session_without_changing_local_table_keys(
     transceiver._wait_reqs = {}
     transceiver._transfer_worker = SimpleNamespace(create_rx_session=Mock(return_value=session))
     transceiver._create_cache_extent = Mock(return_value=_extent(41))
-    transceiver._kv_size_rank_factor = 2
     transceiver.kv_transfer_timeout_ms = None
     coordinator._transceiver = transceiver
     coordinator._kv_cache_manager = manager

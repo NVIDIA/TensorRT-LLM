@@ -615,15 +615,22 @@ class DisaggTransferCoordinator:
                     for request in deferred_requests:
                         disagg_diagnostics.emit_kv_rollback(request, dist=self._dist, reason=reason)
 
+    def _batch_allgather(self):
+        """Return the allgather over the ranks that decode one generation batch, or None.
+
+        Without attention DP, the TP x CP ranks decode each batch. With attention DP, the CP
+        ranks of one DP group decode it. A batch on one rank needs no allgather.
+        """
+        if not self._enable_attention_dp and self._dist.tp_size > 1:
+            return self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
+        if self._dist.cp_size > 1:
+            return self._dist.cp_allgather
+        return None
+
     def _align_gen_requests(self, requests: List[LlmRequest]) -> List[LlmRequest]:
         """Intersect request IDs over the ranks sharing a generation batch."""
-        if not self._enable_attention_dp and self._dist.tp_size > 1:
-            gather = (
-                self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
-            )
-        elif self._dist.cp_size > 1:
-            gather = self._dist.cp_allgather
-        else:
+        gather = self._batch_allgather()
+        if gather is None:
             return requests
         local_ids = [request.py_request_id for request in requests]
         common_ids = set(local_ids)

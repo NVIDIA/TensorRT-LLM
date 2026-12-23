@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 import numpy as np
 
@@ -30,6 +30,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     MapperKind,
     PoolView,
 )
+from tensorrt_llm._torch.disaggregation.resource.placement import Shard, share_offsets
 from tensorrt_llm._torch.disaggregation.resource.utils import find_role_mismatch_sides
 from tensorrt_llm._utils import nvtx_range
 
@@ -85,8 +86,8 @@ class MambaHeadMismatchMapper(RegionMapperBase):
     """
     ---- mapper_mamba_head_mismatch ----
 
-    Mapper for Mamba SSM states when head counts differ due to different TP sizes.
-    headNum and tp_size are inversely proportional.
+    Mapper for Mamba SSM states when head counts differ due to different shard counts.
+    The head count of a shard is inversely proportional to the shard count.
 
     For SSM State: shape per layer = (nheads, head_dim, d_state)
         - bytes_per_head = head_dim * d_state * element_bytes
@@ -107,10 +108,8 @@ class MambaHeadMismatchMapper(RegionMapperBase):
         bytes_per_head: int,
         self_nheads: int,
         peer_nheads: int,
-        self_tp_per_dp: int,
-        peer_tp_per_dp: int,
-        self_tp_rank: int,
-        peer_tp_rank: int,
+        self_shard: Shard,
+        peer_shard: Shard,
     ):
         self._transfer_layers = transfer_layers
         self._src_layer_off = src_layer_off
@@ -121,13 +120,11 @@ class MambaHeadMismatchMapper(RegionMapperBase):
         self._cont_heads = min(self_nheads, peer_nheads)
         self._bytes_cont_heads = self._cont_heads * bytes_per_head
 
-        # Compute head offsets based on TP ratio
-        self._src_head_off, self._dst_head_off = _compute_tp_offsets(
-            self_tp_per_dp,
-            peer_tp_per_dp,
-            self_tp_rank,
-            peer_tp_rank,
-            self._bytes_cont_heads,
+        self._src_head_off, self._dst_head_off = share_offsets(
+            self_shard,
+            peer_shard,
+            local_units=self_nheads * bytes_per_head,
+            peer_units=peer_nheads * bytes_per_head,
         )
 
     @nvtx_range("MambaHeadMismatchMapper.map")
@@ -163,9 +160,9 @@ class ConvStateMismatchMapper(RegionMapperBase):
     """
     ---- mapper_conv_state_mismatch ----
 
-    Mapper for conv_state when TP sizes differ.
+    Mapper for conv_state when shard counts differ.
     Handles internal sectioned structure: [Section0 | Section1 | Section2]
-    where each section is independently sharded by TP.
+    where each section is independently sharded.
 
     For example:
         Qwen3Next: [Q(ng*ds/tp) | K(ng*ds/tp) | V(d_inner/tp)]
@@ -185,10 +182,8 @@ class ConvStateMismatchMapper(RegionMapperBase):
         dst_layer_off: int,
         self_section_bytes: List[int],
         peer_section_bytes: List[int],
-        self_tp_per_dp: int,
-        peer_tp_per_dp: int,
-        self_tp_rank: int,
-        peer_tp_rank: int,
+        self_shard: Shard,
+        peer_shard: Shard,
     ):
         assert len(self_section_bytes) == len(peer_section_bytes), (
             f"Section count mismatch: self={len(self_section_bytes)}, "
@@ -201,12 +196,7 @@ class ConvStateMismatchMapper(RegionMapperBase):
         # Pre-compute per-section mapping plans:
         # [(src_offset_in_buffer, dst_offset_in_buffer, transfer_bytes), ...]
         self._section_plans = self._compute_section_plans(
-            self_section_bytes,
-            peer_section_bytes,
-            self_tp_per_dp,
-            peer_tp_per_dp,
-            self_tp_rank,
-            peer_tp_rank,
+            self_section_bytes, peer_section_bytes, self_shard, peer_shard
         )
         # Pre-compute offset arrays for vectorized map()
         self._section_src_offs = np.array([p[0] for p in self._section_plans], dtype=np.int64)
@@ -269,17 +259,15 @@ class ConvStateMismatchMapper(RegionMapperBase):
     def _compute_section_plans(
         self_section_bytes: List[int],
         peer_section_bytes: List[int],
-        self_tp_per_dp: int,
-        peer_tp_per_dp: int,
-        self_tp_rank: int,
-        peer_tp_rank: int,
+        self_shard: Shard,
+        peer_shard: Shard,
     ) -> List[tuple]:
         """Compute (src_offset, dst_offset, transfer_bytes) for each section.
 
         Within each section, the mapping logic is analogous to head mismatch:
         - transfer_bytes = min(self_sec_bytes, peer_sec_bytes)
-        - The rank with fewer TP ranks owns a larger chunk; the rank with
-          more TP ranks selects a sub-chunk based on the TP ratio.
+        - The side with fewer shards owns a larger chunk; ``share_offsets``
+          places the chunk of the side with more shards inside it.
         """
         plans = []
         src_section_start = 0
@@ -287,12 +275,8 @@ class ConvStateMismatchMapper(RegionMapperBase):
 
         for self_sec, peer_sec in zip(self_section_bytes, peer_section_bytes):
             transfer_bytes = min(self_sec, peer_sec)
-            src_inner_off, dst_inner_off = _compute_tp_offsets(
-                self_tp_per_dp,
-                peer_tp_per_dp,
-                self_tp_rank,
-                peer_tp_rank,
-                transfer_bytes,
+            src_inner_off, dst_inner_off = share_offsets(
+                self_shard, peer_shard, local_units=self_sec, peer_units=peer_sec
             )
             plans.append(
                 (
@@ -307,32 +291,6 @@ class ConvStateMismatchMapper(RegionMapperBase):
         return plans
 
 
-def _compute_tp_offsets(
-    self_tp_per_dp: int,
-    peer_tp_per_dp: int,
-    self_tp_rank: int,
-    peer_tp_rank: int,
-    transfer_bytes: int,
-) -> tuple:
-    """Shared TP offset logic: the rank with more TP shards is at finer
-    granularity and needs an intra-rank offset."""
-    if self_tp_per_dp == peer_tp_per_dp:
-        return 0, 0
-    larger = max(self_tp_per_dp, peer_tp_per_dp)
-    smaller = min(self_tp_per_dp, peer_tp_per_dp)
-    assert larger % smaller == 0, (
-        f"TP sizes must be divisible: self_tp_per_dp={self_tp_per_dp}, "
-        f"peer_tp_per_dp={peer_tp_per_dp}"
-    )
-    ratio = larger // smaller
-    if self_tp_per_dp < peer_tp_per_dp:
-        # self has fewer ranks -> larger chunk; peer selects sub-chunk
-        return (peer_tp_rank % ratio) * transfer_bytes, 0
-    else:
-        # peer has fewer ranks -> larger chunk; self selects sub-chunk
-        return 0, (self_tp_rank % ratio) * transfer_bytes
-
-
 class MambaPolicy:
     """
     Dispatch mappers and build frags for Mamba state transfer.
@@ -345,22 +303,12 @@ class MambaPolicy:
     def __init__(self, self_rank_info: RankInfo):
         self._ri = self_rank_info
 
-    def should_send(
-        self, peer_overlap, peer_rank_info, *, mapper_kind: Optional[MapperKind] = None
-    ) -> "bool | None":
-        """Mamba TP routing.
-
-        Sharded state (conv/SSM): always send, each rank owns a unique shard.
-        When mamba_tp == 1 (attention_dp) the state is replicated, so return
-        None to signal fan-in election. REPLICATED side state holds identical
-        bytes on every rank regardless of mamba_tp, so it always elects.
-        """
-        if mapper_kind == MapperKind.REPLICATED:
-            return None
-        mamba_tp, _ = MambaPolicy._mamba_tp(self._ri)
-        if mamba_tp == 1:
-            return None  # caller should use fan-in election
-        return True
+    @staticmethod
+    def duplicate_head_factor(
+        self_pv: PoolView, peer_pv: PoolView, self_shards: int, peer_shards: int
+    ) -> int:
+        """Recurrent shards hold disjoint heads, so no two senders hold the same head."""
+        return 1
 
     def build_mapper(
         self,
@@ -377,6 +325,8 @@ class MambaPolicy:
         peer_lg=None,
         self_pv: Optional[PoolView] = None,
         peer_pv: Optional[PoolView] = None,
+        self_head_shard: Shard,
+        peer_head_shard: Shard,
         src_layer_off: int = 0,
         dst_layer_off: int = 0,
     ) -> RegionMapperBase:
@@ -393,16 +343,16 @@ class MambaPolicy:
         overlap they identify which slice of the extraction to transfer.
 
         The ``mapper_kind`` discriminates conv (SECTIONED), ssm (INDEXED) and
-        replicated side state (REPLICATED). TP info comes from ``self._ri``
-        and ``peer_ri``. Per-section / per-head resharding metadata comes
-        from the views themselves (``PoolView.section_bytes`` /
-        ``PoolView.bytes_per_head``).
+        replicated side state (REPLICATED). ``self_head_shard`` and
+        ``peer_head_shard`` are the recurrent shards of the two placements.
+        Per-section / per-head resharding metadata comes from the views
+        themselves (``PoolView.section_bytes`` / ``PoolView.bytes_per_head``).
         """
         transfer_layers = len(self_layer_offsets)
 
         if mapper_kind == MapperKind.REPLICATED:
-            # Identical bytes on every rank: whole per-layer copy, no TP
-            # resharding. Fan-in ownership is decided by should_send.
+            # Identical bytes on every rank: whole per-layer copy, no
+            # resharding. The replica election in should_send_pool picks one sender.
             if self_bytes_per_layer != peer_bytes_per_layer:
                 raise ValueError(
                     "Replicated state size differs between peers: "
@@ -415,11 +365,7 @@ class MambaPolicy:
                 block_bytes_per_layer=self_bytes_per_layer,
             )
 
-        self_mamba_tp, self_mamba_tp_rank = MambaPolicy._mamba_tp(self._ri)
-        peer_mamba_tp, peer_mamba_tp_rank = MambaPolicy._mamba_tp(peer_ri)
-        tp_match = self_mamba_tp == peer_mamba_tp
-
-        if tp_match:
+        if self_head_shard.count == peer_head_shard.count:
             return MambaHeadMatchMapper(
                 transfer_layers=transfer_layers,
                 src_layer_off=src_layer_off,
@@ -442,10 +388,8 @@ class MambaPolicy:
                 dst_layer_off=dst_layer_off,
                 self_section_bytes=self_pv.section_bytes,
                 peer_section_bytes=peer_pv.section_bytes,
-                self_tp_per_dp=self_mamba_tp,
-                peer_tp_per_dp=peer_mamba_tp,
-                self_tp_rank=self_mamba_tp_rank,
-                peer_tp_rank=peer_mamba_tp_rank,
+                self_shard=self_head_shard,
+                peer_shard=peer_head_shard,
             )
 
         # INDEXED state: head-level granularity
@@ -463,10 +407,8 @@ class MambaPolicy:
             bytes_per_head=self_pv.bytes_per_head,
             self_nheads=self_nheads,
             peer_nheads=peer_nheads,
-            self_tp_per_dp=self_mamba_tp,
-            peer_tp_per_dp=peer_mamba_tp,
-            self_tp_rank=self_mamba_tp_rank,
-            peer_tp_rank=peer_mamba_tp_rank,
+            self_shard=self_head_shard,
+            peer_shard=peer_head_shard,
         )
 
     @staticmethod
@@ -499,18 +441,15 @@ class MambaPolicy:
         memory at transfer time. Raises ``ValueError`` naming the mismatched
         field.
 
-        The core invariant checked is *global* (TP-aggregated) state size:
-        for a TP-sharded state, ``per_rank_bytes * mamba_tp`` is
-        TP-invariant, so it must match between peers even when their TP
-        sizes differ. Kimi K3 KDA satisfies it: with attention-DP off the
-        cache manager head-shards the state across tp_size (matching the
-        model's head-sharded KDA compute), so heterogeneous ctx/gen TP
-        passes; under attention-DP the state is replicated and ``_mamba_tp``
-        is 1 on that side. A model that kept a replicated full-size per-rank
-        state while reporting ``mamba_tp > 1`` would violate the invariant
-        under heterogeneous TP — exactly the configuration where the
-        TP-mismatch mappers would compute shard offsets past the end of the
-        slot, silently corrupting the state — and is rejected here.
+        The core invariant checked is *global* (shard-aggregated) state size:
+        for a sharded state, ``per_rank_bytes * shards`` does not depend on the
+        shard count, so it must match between peers even when their shard
+        counts differ. The shard count comes from each side's placement, which
+        the cache manager's own sizing rule (``mamba_effective_tp_size``) sets.
+        A side that replicates the state has one shard. This check rejects a
+        model that keeps a whole state on each rank while its placement shards
+        the state. With different shard counts, the mismatch mappers would
+        compute offsets past the slot end and corrupt the state.
 
         It also rejects any transferable STATE role (after ignored-role
         filtering) declared on only one side for shared global layers, while
@@ -533,20 +472,17 @@ class MambaPolicy:
         # invariants below are per-layer-slot quantities, uniform across a
         # model's recurrent layers, so they apply regardless of which layers
         # overlap.
-        self_tp, _ = MambaPolicy._mamba_tp(self_ri)
-        peer_tp, _ = MambaPolicy._mamba_tp(peer_ri)
+        self_shards = self_ri.placement(self_mlg).heads(self_ri.topology).count
+        peer_shards = peer_ri.placement(peer_mlg).heads(peer_ri.topology).count
 
         def _check_global(field: str, self_bytes: int, peer_bytes: int) -> None:
-            if self_bytes * self_tp != peer_bytes * peer_tp:
+            if self_bytes * self_shards != peer_bytes * peer_shards:
                 raise ValueError(
-                    f"MambaPolicy.validate_peer_compatible: global (TP-aggregated) {field} "
-                    f"differs: local {self_bytes} bytes/rank x mamba_tp={self_tp} vs "
-                    f"peer {peer_bytes} bytes/rank x mamba_tp={peer_tp}. Per-rank state "
-                    "sizes are inconsistent with a TP-sharded layout across the two "
-                    "sides; either the state shape/dtype differs, or the model keeps a "
-                    "replicated (non-TP-sharded) per-rank recurrent state while "
-                    "reporting mamba_tp > 1, which supports heterogeneous ctx/gen TP "
-                    "only with attention-DP enabled on both sides."
+                    f"MambaPolicy.validate_peer_compatible: global (shard-aggregated) {field} "
+                    f"differs: local {self_bytes} bytes/rank x {self_shards} shards vs "
+                    f"peer {peer_bytes} bytes/rank x {peer_shards} shards. Either the state "
+                    "shape/dtype differs, or a side keeps a whole per-rank recurrent state "
+                    "while its placement shards it."
                 )
 
         # Views pair up by pool_role, matching get_pool_mapping. Any role
@@ -629,39 +565,3 @@ class MambaPolicy:
                 "recurrent-state roles (list generation-only buffers in "
                 "get_disagg_ignored_roles())"
             )
-
-    @staticmethod
-    def _mamba_tp(ri: RankInfo) -> Tuple[int, int]:
-        """Return (mamba_effective_tp_size, mamba_effective_tp_rank).
-
-        When attention_dp is enabled, mamba is not TP-sharded, except across
-        a helix CP group at tp_size 1 (config_utils.mamba_effective_tp_size).
-        """
-        attention_dp = bool(ri.attention and ri.attention.enable_attention_dp)
-        if ri.cp_size > 1:
-            if attention_dp:
-                return (ri.cp_size, ri.cp_rank) if ri.tp_size == 1 else (1, 0)
-            # Helix repurposes CP ranks as TP for the mamba layers, so the
-            # shard grid is tp*cp with CP-minor flat rank (matches Mapping).
-            return ri.tp_size * ri.cp_size, ri.tp_rank * ri.cp_size + ri.cp_rank
-        if attention_dp:
-            return 1, 0
-        return ri.tp_size, ri.tp_rank
-
-    @staticmethod
-    def is_paired(self_ri: RankInfo, peer_ri: RankInfo) -> bool:
-        """Check if sender and receiver are paired for mamba state transfer.
-
-        Overlap targets are attention-domain (helix: every ctx rank targets
-        every gen rank) but mamba mappers assume corresponding shards;
-        unpaired senders must send nothing, or they last-writer-win the
-        receiver's slot with the wrong head range.
-        """
-        self_tp, self_rank = MambaPolicy._mamba_tp(self_ri)
-        peer_tp, peer_rank = MambaPolicy._mamba_tp(peer_ri)
-        if self_tp <= peer_tp:
-            ratio = peer_tp // self_tp
-            return (peer_rank // ratio) == self_rank
-        else:
-            ratio = self_tp // peer_tp
-            return (self_rank // ratio) == peer_rank

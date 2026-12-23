@@ -42,6 +42,8 @@ from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
     IntactMapper,
     ReplicatedMapper,
 )
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVRecvTask,
@@ -60,10 +62,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     PoolView,
 )
 from tensorrt_llm._torch.disaggregation.resource.utils import get_layer_byte_ranges
-from tensorrt_llm._torch.disaggregation.transceiver import (
-    KvCacheTransceiverV2,
-    _chunk_bytes_by_kind,
-)
+from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2, _chunk_bytes
 
 pytestmark = pytest.mark.cpu_only
 
@@ -516,8 +515,22 @@ def _ignored_role_page_table() -> KVCachePageTable:
 
 
 def _expected_write_bytes(page_table: KVCachePageTable, chunk: Chunk) -> int:
-    """The receiver-side expectation, exactly as the transceiver computes it."""
-    return sum(_chunk_bytes_by_kind(page_table, chunk))
+    """The receiver-side expectation, exactly as the transceiver computes it on a single rank."""
+    info = RankInfo(
+        instance_name="gen",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+        attention=AttentionInfo(1, page_table.tokens_per_block, 1, 1, False, False),
+        page_table=page_table,
+    )
+    return _chunk_bytes(info, chunk)[0]
 
 
 def _summed_sender_bytes(page_table: KVCachePageTable, chunk: Chunk) -> int:

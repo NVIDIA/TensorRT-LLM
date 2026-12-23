@@ -27,6 +27,7 @@ from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
 )
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+from tensorrt_llm._torch.disaggregation.resource.placement import ATTENTION_PLACEMENT
 
 pytestmark = pytest.mark.cpu_only
 
@@ -173,8 +174,8 @@ def test_head_mismatch_mapper():
     mapper = HNDHeadMismatchMapper(
         src_layer_offsets=[0],
         dst_layer_offsets=[peer_layer_off],
-        self_ri=self_ri,
-        peer_ri=peer_ri,
+        self_head_shard=ATTENTION_PLACEMENT.heads(self_ri.topology),
+        peer_head_shard=ATTENTION_PLACEMENT.heads(peer_ri.topology),
         self_kv_heads=self_ri.attention.kv_heads_per_rank,
         peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
         self_bytes_per_layer=self_bytes_per_layer,
@@ -188,8 +189,8 @@ def test_head_mismatch_mapper():
     assert isinstance(result.dst.memory, MemRegionGroup)
     assert isinstance(result.src.memory.ptrs, np.ndarray)
     assert isinstance(result.dst.memory.ptrs, np.ndarray)
-    # Source head offset for self rank 1 slicing into the peer's 4-head layout:
-    #   (peer_tp_rank * self_kv_heads * self_tp) // peer_tp % self_kv_heads
+    # Source head offset for peer head shard 1 of 4 inside the self shard's 2 heads:
+    #   (peer_heads.index * self_kv_heads * self_heads.count) // peer_heads.count % self_kv_heads
     #   = (1 * 2 * 2) // 4 % 2 = 1 head -> 1 * bytes_per_head. The peer side is
     # the coarser layout, so its head offset is 0.
     src_head_off = 1 * bytes_per_head

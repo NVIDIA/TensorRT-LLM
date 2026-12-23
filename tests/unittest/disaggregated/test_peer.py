@@ -64,21 +64,28 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     PhysicalPoolGroup,
     PoolView,
 )
+from tensorrt_llm._torch.disaggregation.resource.placement import ATTENTION_PLACEMENT, Shard
 
 pytestmark = pytest.mark.cpu_only
 
 
 def make_page_table(
-    pool_ptrs=None, block_bytes=None, global_layer_ids=None, mamba_tp=2, kv_heads=2
+    pool_ptrs=None,
+    block_bytes=None,
+    global_layer_ids=None,
+    mamba_tp=2,
+    kv_heads=2,
+    tokens_per_block=16,
 ):
     """Create a KVCachePageTable for testing.
 
-    ``mamba_tp`` is the TP degree the synthetic recurrent-state group is
-    sharded for: per-rank sizes are the ``mamba_tp`` shard of a fixed global
-    state, so page tables built for different TP degrees stay
-    peer-compatible under MambaPolicy's global (TP-aggregated) size check.
-    Pass the rank's effective mamba TP (``make_rankinfo`` defaults to
-    ``tp_size=2``).
+    ``mamba_tp`` is the shard count of the synthetic recurrent-state group:
+    per-rank sizes are the ``mamba_tp`` shard of a fixed global state, so page
+    tables built for different shard counts stay peer-compatible under
+    MambaPolicy's global (shard-aggregated) size check. Pass the rank's
+    recurrent shard count (``make_rankinfo`` defaults to ``tp_size=2``).
+    ``tokens_per_block`` must equal the rank's attention ``tokens_per_block``,
+    so that each block holds one page.
     """
     if pool_ptrs is None:
         pool_ptrs = [1234]
@@ -161,7 +168,7 @@ def make_page_table(
     ]
 
     return KVCachePageTable(
-        tokens_per_block=16,
+        tokens_per_block=tokens_per_block,
         layer_groups=([attn_lg] if kv_heads else []) + [mamba_lg],
         pool_groups=pool_groups,
     )
@@ -218,8 +225,18 @@ def make_rankinfo(
     )
 
 
+def _head_shard(rank_info: RankInfo) -> Shard:
+    """The heads that a rank holds under the attention placement."""
+    return ATTENTION_PLACEMENT.heads(rank_info.topology)
+
+
 def _make_peer_registrar_and_peer_ri(self_ri, peer_ri):
-    pt = make_page_table(kv_heads=self_ri.attention.kv_heads_per_rank)
+    pt = make_page_table(
+        kv_heads=self_ri.attention.kv_heads_per_rank,
+        tokens_per_block=self_ri.attention.tokens_per_block,
+    )
+    # The registrar reads the layout of its own page table from its RankInfo.
+    self_ri.page_table = pt
     real_kv_extractor = KVRegionExtractorV1(pt)
     reg = PeerRegistrar(self_ri, real_kv_extractor)
     if peer_ri.page_table is None:
@@ -241,7 +258,10 @@ def _make_peer_registrar_and_peer_ri(self_ri, peer_ri):
             is_mla=peer_ri.attention.is_mla,
             enable_attention_dp=peer_ri.attention.enable_attention_dp,
             layer_num_per_pp=peer_ri.layer_num_per_pp,
-            page_table=make_page_table(kv_heads=peer_ri.attention.kv_heads_per_rank),
+            page_table=make_page_table(
+                kv_heads=peer_ri.attention.kv_heads_per_rank,
+                tokens_per_block=peer_ri.attention.tokens_per_block,
+            ),
         )
     return reg, peer_ri
 
@@ -324,12 +344,16 @@ def test_attention_free_stage_has_no_head_duplication(
         layer_num_per_pp=[2],
     )
     reg, peer_ri = _make_peer_registrar_and_peer_ri(self_ri, peer_ri)
+    reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 
     overlap = reg.get_peer_overlap(peer_ri, peer_dp_rank=0)
 
-    assert overlap.duplicate_head_factor == 1
-    assert overlap.peer_duplicate_head_factor == 1
     assert overlap.ranks == [0]
+    # Only the recurrent views pair up, and the rank writes its own shard of each.
+    mapping = reg.get_pool_mapping(peer_ri)
+    groups = reg.self_extractor.page_table.layer_groups
+    assert {groups[lg].kind for lg, _ in mapping} == {CacheKind.STATE}
+    assert all(reg.should_send_pool(overlap, peer_ri, lg, pi) for lg, pi in mapping)
 
 
 def test_pp_ratio_peer_smaller():
@@ -412,18 +436,19 @@ def test_multiple_overlap():
         overlap_pp_size=2,
         overlap_tp_size=2,
         overlap_cp_size=2,
-        duplicate_head_factor=1,
-        peer_duplicate_head_factor=2,
         ranks=[26, 27, 30, 31, 42, 43, 46, 47],
     )
     assert overlap == expected_overlap
 
 
 def _make_peer_registrar(self_rankinfo, *, requires_embedded_dspark_kv_match: bool = False):
-    pt = self_rankinfo.page_table or make_page_table(
-        kv_heads=self_rankinfo.attention.kv_heads_per_rank
-    )
-    real_kv_extractor = KVRegionExtractorV1(pt)
+    if self_rankinfo.page_table is None:
+        # The registrar reads the layout of its own page table from its RankInfo.
+        self_rankinfo.page_table = make_page_table(
+            kv_heads=self_rankinfo.attention.kv_heads_per_rank,
+            tokens_per_block=self_rankinfo.attention.tokens_per_block,
+        )
+    real_kv_extractor = KVRegionExtractorV1(self_rankinfo.page_table)
     reg = PeerRegistrar(
         self_rankinfo,
         real_kv_extractor,
@@ -593,10 +618,15 @@ def test_per_view_head_duplication_elects_senders_independently():
             page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
         )
         reg = _make_peer_registrar(self_ri)
+        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
         overlap = reg.get_peer_overlap(peer_ri, peer_dp_rank=0)
-        assert overlap.duplicate_head_factor == 1
-        assert overlap.duplicate_head_factors_for((0, 0)) == (1, 1)
-        assert overlap.duplicate_head_factors_for((0, 1)) == (2, 1)
+        # Two local ranks hold each head of the two-head view; one rank holds each of the eight.
+        policy = AttentionPolicy(self_ri)
+        shards = (_head_shard(self_ri).count, _head_shard(peer_ri).count)
+        self_views = self_ri.page_table.layer_groups[0].pool_views
+        peer_views = peer_ri.page_table.layer_groups[0].pool_views
+        assert policy.duplicate_head_factor(self_views[0], peer_views[0], *shards) == 1
+        assert policy.duplicate_head_factor(self_views[1], peer_views[1], *shards) == 2
         for view in range(2):
             ownership[view].append(reg.should_send_pool(overlap, peer_ri, 0, view))
 
@@ -1991,8 +2021,9 @@ def test_nhd_head_mismatch_mapper_slices_each_token():
     mapper = NHDHeadMismatchMapper(
         src_layer_offsets=[0],
         dst_layer_offsets=[0],
-        self_ri=self_ri,
-        peer_ri=peer_ri,
+        self_head_shard=_head_shard(self_ri),
+        peer_head_shard=_head_shard(peer_ri),
+        tokens_per_page=self_ri.attention.tokens_per_block,
         self_kv_heads=self_ri.attention.kv_heads_per_rank,
         peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
         self_bytes_per_layer=32,
@@ -2035,8 +2066,9 @@ def test_nhd_head_mismatch_mapper_uses_scale_pool_geometry():
     mapper = NHDHeadMismatchMapper(
         src_layer_offsets=[0],
         dst_layer_offsets=[0],
-        self_ri=self_ri,
-        peer_ri=peer_ri,
+        self_head_shard=_head_shard(self_ri),
+        peer_head_shard=_head_shard(peer_ri),
+        tokens_per_page=self_ri.attention.tokens_per_block,
         self_kv_heads=self_ri.attention.kv_heads_per_rank,
         peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
         self_bytes_per_layer=8,
@@ -2187,40 +2219,12 @@ def test_ring_mapper_splits_positions_where_either_ring_wraps():
         mapper.map(None, None)
 
 
-def test_peer_registrar_tpb_divisible_warns_but_compatible():
-    # local=16, peer=32: 32 % 16 == 0 → compatible with warning, register succeeds
-    self_rankinfo = make_rankinfo(instance_name="local", tokens_per_block=16)
-    reg = _make_peer_registrar(self_rankinfo)
-    peer_ri = make_rankinfo(
-        instance_name="peer",
-        instance_rank=5,
-        tokens_per_block=32,
-        layer_num_per_pp=[2],
-        page_table=make_page_table(),
-    )
-    reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
-    assert reg.get_peer_rank_info(peer_ri.instance_name, peer_ri.instance_rank) is not None
-
-
-def test_peer_registrar_tpb_not_divisible_raises():
-    # local=16, peer=24: 24 % 16 != 0 → incompatible, register raises ValueError
-    self_rankinfo = make_rankinfo(instance_name="local", tokens_per_block=16)
-    reg = _make_peer_registrar(self_rankinfo)
-    peer_ri = make_rankinfo(
-        instance_name="peer",
-        instance_rank=6,
-        tokens_per_block=24,
-        layer_num_per_pp=[2],
-        page_table=make_page_table(),
-    )
-    with pytest.raises(ValueError):
-        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
-
-
-@pytest.mark.parametrize("mapper_kind", [MapperKind.NHD, MapperKind.REPLICATED])
-def test_peer_registrar_exact_tpb_mapper_rejects_divisible_mismatch(mapper_kind):
+@pytest.mark.parametrize("peer_tpb", [32, 24])
+@pytest.mark.parametrize("mapper_kind", [MapperKind.HND, MapperKind.NHD, MapperKind.REPLICATED])
+def test_peer_registrar_rejects_pages_of_another_width(peer_tpb, mapper_kind):
+    """Paged views pair pages only at the same tokens_per_block, divisible or not."""
     self_pt = make_page_table()
-    peer_pt = make_page_table()
+    peer_pt = make_page_table(tokens_per_block=peer_tpb)
     self_pt.layer_groups[0].pool_views[0].mapper_kind = mapper_kind
     peer_pt.layer_groups[0].pool_views[0].mapper_kind = mapper_kind
     self_ri = make_rankinfo(page_table=self_pt, tokens_per_block=16)
@@ -2228,11 +2232,11 @@ def test_peer_registrar_exact_tpb_mapper_rejects_divisible_mismatch(mapper_kind)
         instance_name="peer",
         instance_rank=7,
         page_table=peer_pt,
-        tokens_per_block=32,
+        tokens_per_block=peer_tpb,
     )
     reg = _make_peer_registrar(self_ri)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=f"pages of 16 tokens with pages of {peer_tpb} tokens"):
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 
 
@@ -2318,31 +2322,13 @@ def test_nhd_mapper_rejects_non_divisible_region_geometry():
         NHDHeadMismatchMapper(
             src_layer_offsets=[0],
             dst_layer_offsets=[0],
-            self_ri=self_ri,
-            peer_ri=peer_ri,
+            self_head_shard=_head_shard(self_ri),
+            peer_head_shard=_head_shard(peer_ri),
+            tokens_per_page=self_ri.attention.tokens_per_block,
             self_kv_heads=self_ri.attention.kv_heads_per_rank,
             peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
             self_bytes_per_layer=17,
             peer_bytes_per_layer=32,
-            self_buffers_per_layer=2,
-            peer_buffers_per_layer=2,
-        )
-
-
-def test_nhd_mapper_rejects_tokens_per_block_mismatch():
-    self_ri = make_rankinfo(tokens_per_block=2)
-    peer_ri = make_rankinfo(instance_name="peer", tokens_per_block=4)
-
-    with pytest.raises(ValueError, match="requires equal tokens_per_block"):
-        NHDHeadMismatchMapper(
-            src_layer_offsets=[0],
-            dst_layer_offsets=[0],
-            self_ri=self_ri,
-            peer_ri=peer_ri,
-            self_kv_heads=self_ri.attention.kv_heads_per_rank,
-            peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
-            self_bytes_per_layer=32,
-            peer_bytes_per_layer=64,
             self_buffers_per_layer=2,
             peer_buffers_per_layer=2,
         )
@@ -2425,7 +2411,7 @@ def test_peer_registrar_rejects_misaligned_subbyte_head_mismatch():
         tokens_per_block=1,
         dims_per_head=1,
         tp_size=2,
-        page_table=make_page_table(),
+        page_table=make_page_table(tokens_per_block=1),
     )
     peer_ri = make_rankinfo(
         instance_name="peer",
@@ -2434,11 +2420,11 @@ def test_peer_registrar_rejects_misaligned_subbyte_head_mismatch():
         tokens_per_block=1,
         dims_per_head=1,
         tp_size=1,
-        page_table=make_page_table(block_bytes=[2048], mamba_tp=1, kv_heads=4),
+        page_table=make_page_table(block_bytes=[2048], mamba_tp=1, kv_heads=4, tokens_per_block=1),
     )
     reg = _make_peer_registrar(self_ri)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="sub-byte head slicing is not byte-aligned"):
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 
 
@@ -2558,8 +2544,8 @@ def test_indexed_head_mismatch_subbyte_geometry_is_entries_derived():
     mapper = HNDHeadMismatchMapper(
         src_layer_offsets=[0, 256],  # 2 layers x 256B/layer (kv_factor 2 x 128B)
         dst_layer_offsets=[0, 128],  # 2 layers x 128B/layer (kv_factor 2 x 64B)
-        self_ri=self_ri,
-        peer_ri=peer_ri,
+        self_head_shard=_head_shard(self_ri),
+        peer_head_shard=_head_shard(peer_ri),
         self_kv_heads=self_ri.attention.kv_heads_per_rank,
         peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
         self_bytes_per_layer=256,
@@ -2586,12 +2572,12 @@ def test_indexed_head_mismatch_subbyte_geometry_is_entries_derived():
 def test_indexed_head_mismatch_inconsistent_slot_geometry_raises():
     self_ri = make_rankinfo(tp_size=1, kv_heads_per_rank=2)
     peer_ri = make_rankinfo(instance_name="peer", tp_size=2, kv_heads_per_rank=1)
-    with pytest.raises(ValueError, match="HND bytes per head mismatch"):
+    with pytest.raises(ValueError, match="HND bytes per head and page mismatch"):
         HNDHeadMismatchMapper(
             src_layer_offsets=[0, 256],
             dst_layer_offsets=[0, 256],
-            self_ri=self_ri,
-            peer_ri=peer_ri,
+            self_head_shard=_head_shard(self_ri),
+            peer_head_shard=_head_shard(peer_ri),
             self_kv_heads=self_ri.attention.kv_heads_per_rank,
             peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
             self_bytes_per_layer=256,
