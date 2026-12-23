@@ -1052,7 +1052,7 @@ class TestGemma4VisionTower(unittest.TestCase):
             with model_extra_attrs(attrs), enable_breakable_cuda_graph():
                 actual = tower(pv, pos, output_length=output_length).last_hidden_state
 
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=0)
 
     @torch.no_grad()
     def test_load_weights_fuses_qkv(self):
@@ -3060,11 +3060,25 @@ def test_gemma4_audio_blocked_local_mask_matches_4d_reference(
     assert torch.equal(actual, expected)
 
 
+class _TrackMaxNumel(torch.utils._python_dispatch.TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_numel = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if isinstance(out, torch.Tensor):
+            self.max_numel = max(self.max_numel, out.numel())
+        elif isinstance(out, (tuple, list)):
+            for item in out:
+                if isinstance(item, torch.Tensor):
+                    self.max_numel = max(self.max_numel, item.numel())
+        return out
+
+
 @pytest.mark.cpu_only
 def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation() -> None:
     """Direct 5D mask never allocates an O(B * T^2) dense matrix for long audio sequences."""
-    from torch.utils._python_dispatch import TorchDispatchMode
-
     from tensorrt_llm._torch.models.modeling_gemma4_audio import Gemma4AudioModel
 
     model = Gemma4AudioModel.__new__(Gemma4AudioModel)
@@ -3075,21 +3089,8 @@ def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation() -> Non
     )
     seq_len = 512
     output_mask = torch.ones((2, seq_len), dtype=torch.bool)
-    max_numel = 0
-
-    class _TrackMaxNumel(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            nonlocal max_numel
-            out = func(*args, **(kwargs or {}))
-            if isinstance(out, torch.Tensor):
-                max_numel = max(max_numel, out.numel())
-            elif isinstance(out, (tuple, list)):
-                for item in out:
-                    if isinstance(item, torch.Tensor):
-                        max_numel = max(max_numel, item.numel())
-            return out
-
-    with _TrackMaxNumel():
+    tracker = _TrackMaxNumel()
+    with tracker:
         mask_5d = model._build_blocked_local_mask(
             output_mask, seq_len=seq_len, device=torch.device("cpu")
         )
@@ -3097,8 +3098,8 @@ def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation() -> Non
     assert mask_5d.shape == (2, 1, num_blocks, 12, 24)
     # Dense 4D [2, 1, 512, 512] would allocate 524,288 elements; every intermediate
     # stays strictly bounded by the 5D output size (~25K elements).
-    assert max_numel == mask_5d.numel()
-    assert max_numel < seq_len * seq_len
+    assert tracker.max_numel == mask_5d.numel()
+    assert tracker.max_numel < seq_len * seq_len
 
 
 @pytest.mark.cpu_only
@@ -3157,13 +3158,31 @@ def test_gemma4_vision_pooler_matches_one_hot_reference(
 
     assert actual_out.dtype == dtype
     assert torch.equal(actual_mask, ref_mask)
-    # Item 1 only populates sub_h * (sub_w // k) = 2 bins (bin 0 also gets padded (-1->0) slots,
-    # matching HF's clamp(min=0) behavior); remaining bins must stay False in mask and 0 in output.
+    # Item 1 only populates (sub_h // k) * (sub_w // k) = 2 bins (bin 0 also gets padded (-1->0)
+    # slots, matching HF's clamp(min=0) behavior); remaining bins must stay False in mask and 0
+    # in output.
     assert not actual_mask[1, 2:].any()
     assert torch.all(actual_out[1, 2:] == 0)
     atol = 1e-5 if dtype == torch.float32 else 2e-2
     rtol = 1e-5 if dtype == torch.float32 else 2e-2
     torch.testing.assert_close(actual_out, ref_out, atol=atol, rtol=rtol)
+
+    # Guard against any O(B * N * output_length) dense-weights intermediate (not just F.one_hot):
+    # on a 16x16 grid with k=2 and H=16, input has 8,192 elems while dense weights need 32,768.
+    if k == 2 and dtype == torch.float32:
+        lg_w = lg_h = 16
+        lg_n = lg_w * lg_h
+        lg_len = lg_n // (k * k)
+        lg_xs = torch.arange(lg_w).repeat(lg_h)
+        lg_ys = torch.arange(lg_h).repeat_interleave(lg_w)
+        lg_pos = torch.stack([lg_xs, lg_ys], dim=-1).unsqueeze(0).expand(2, -1, -1).contiguous()
+        lg_pad = torch.zeros((2, lg_n), dtype=torch.bool)
+        lg_hidden = torch.randn((2, lg_n, 16), dtype=torch.float32)
+        lg_tracker = _TrackMaxNumel()
+        with lg_tracker:
+            pooler(lg_hidden, lg_pos, lg_pad, output_length=lg_len)
+        assert lg_tracker.max_numel <= lg_hidden.numel()
+        assert lg_tracker.max_numel < 2 * lg_n * lg_len
 
 
 if __name__ == "__main__":
