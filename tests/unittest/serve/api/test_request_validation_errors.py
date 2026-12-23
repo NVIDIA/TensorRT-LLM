@@ -37,7 +37,7 @@ from test_common.serve.app_factory import AggConfig, DisaggConfig, ServeTestEnv
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve import openai_disagg_server
-from tensorrt_llm.serve.anthropic_protocol import AnthropicThinkingConfig
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicThinkingConfig
 from tensorrt_llm.serve.openai_protocol import TOOL_PARAM_MAX_ENUM_VALUES, ChatCompletionRequest
 from tensorrt_llm.serve.openai_protocol.common import summarize_validation_errors
 
