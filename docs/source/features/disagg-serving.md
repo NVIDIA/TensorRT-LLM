@@ -56,7 +56,11 @@ You can also refer to [this paper](https://arxiv.org/pdf/2506.05508) for more de
 
 ### Multi-backend Support
 
-In TensorRT-LLM, the KV cache exchange is modularly decoupled from the KV cache manager and the underlying communication libraries, as shown in Figure 3. The KV cache exchange module is responsible for efficient transmission and reception of the cache, promptly releasing cache space, and performing cache layout conversions during the exchange process. Use `backend: NIXL`. It transfers over RDMA / NVLink, and a dynamic scaling mechanism—specifically, dynamic node joining and leaving—is being built on top of it. This allows customers to adjust the load based on traffic demands or switch roles between context and generation dynamically.
+The KV cache exchange module transfers the cache between workers and converts
+cache layouts when necessary (Figure 3). With the default KV cache manager V2,
+use the Python transceiver and NIXL on both workers. NIXL can use RDMA or
+NVLink. See [Migrating from V1](kvcache.md#migrating-from-v1) for the worker
+configuration.
 
 <div align="center">
 <figure>
@@ -192,12 +196,29 @@ The sender-future polling interval does not impose an overall deadline. Use a
 finite transfer timeout when a bounded transfer wait is required.
 
 ```{warning}
-The C++ cache transceiver (`transceiver_runtime: CPP`, or `null`) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use the Python transceiver, the default, with `backend: NIXL` and KV cache manager V2 on both the context and the generation worker.
+TensorRT LLM 1.4 (2026-11) deprecated the C++ cache transceiver and KV cache
+manager V1. TensorRT LLM will remove both after the three-month migration
+period. The C++ NIXL transfer agent for the Python transceiver remains supported.
 
-Experimental in-flight cancellation (`TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1`) still requires a supported C++ transceiver configuration. Keep that configuration while the feature is required, or disable the flag when migrating to Python. The existing startup validation remains in effect.
+Experimental in-flight cancellation (`TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL=1`)
+requires a supported C++ transceiver configuration. Disable this flag before
+you migrate to the Python transceiver.
 ```
 
-The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) requires `use_kv_cache_manager_v2: true` in `kv_cache_config` and the NIXL backend. Using it with KV cache manager V1 raises an error during initialization. To use KV cache manager V1, set `use_kv_cache_manager_v2: false` and select `transceiver_runtime: CPP` for a model that supports V1.
+Use matching settings on the context and generation workers. Each worker
+resolves `auto` independently. A mismatch between the transceiver and the
+manager on a worker causes a startup error.
+
+| `transceiver_runtime` | KV cache manager | Backend |
+| --- | --- | --- |
+| `PYTHON` (default) | V2 | `NIXL` with a finite `kv_transfer_timeout_ms` |
+| `CPP` or `null` (deprecated) | V1 on models that support it | Legacy configurations include `MPI`, `UCX`, `MOONCAKE`, and `NIXL` |
+
+With pipelined transfer, `CPP` causes a startup error. A `null` runtime with
+NIXL and pipelined transfer selects Python. Set `PYTHON` explicitly for V2.
+
+Selecting `UCX` as the cache transceiver backend requires the deprecated
+C++ transceiver. NIXL can still use UCX as its transport with V2.
 
 `kv_cache_bounce_size_mb` (default `0`) sets the size, in MiB, of the KV-cache bounce buffer; `0` turns it off. Without the buffer, each KV fragment is a separate descriptor in the NIXL write. With it, the sender gathers an eligible write's fragments into the buffer and sends them in chunks, and the receiver scatters them into its KV cache. This helps when a write consists of many small fragments, which is typical when context and generation split attention heads differently (for example, context TP != generation TP, or attention DP).
 

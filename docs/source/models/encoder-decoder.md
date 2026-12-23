@@ -39,14 +39,15 @@ The following table describes the supported and recommended configurations.
 
 | Feature | Support | Notes |
 | --- | --- | --- |
-| KV cache manager V1 | Yes; recommended | This is the default. It supports greedy decoding, beam search, batching, the overlap scheduler, decoder CUDA graphs, and tensor parallelism. |
-| KV cache manager V2 | Yes | Set `use_kv_cache_manager_v2=True`. It currently requires `max_beam_width=1`, so use greedy or sampling with a single sequence rather than beam search. |
+| KV cache manager V2 | Default | The native V2 manager supports greedy decoding and beam search. |
+| KV cache manager V1 | Deprecated | [Migrate to V2](#configure-the-kv-cache-pools). |
+| KV block reuse across requests | Disabled in V2 | The runtime disables reuse for both the self-attention and cross-attention pools. |
 | Greedy decoding | Yes | Set `temperature=0.0`. |
-| Beam search | Yes with V1 | Configure `max_beam_width` when constructing `LLM`, then set `use_beam_search=True` in `SamplingParams`. |
+| Beam search | Yes | Configure `max_beam_width` when constructing `LLM`. Set `use_beam_search=True` in `SamplingParams`. |
 | Attention backend | `TRTLLM` | Use this backend for encoder-decoder models. It is required when `tensor_parallel_size > 1`. |
-| Decoder CUDA graphs | Yes, except in FP32 | `CudaGraphConfig` captures decoder work. V1 supports greedy and beam search; V2 supports its single-beam path. FP32 encoder-decoder models decline capture at engine init and log a warning instead of failing. |
+| Decoder CUDA graphs | Yes | `CudaGraphConfig` controls decoder capture for greedy decoding and beam search. |
 | Encoder CUDA graphs | Yes | Set `encoder_cuda_graph_config=EncodeCudaGraphConfig(...)` and `encoder_max_batch_size`. Usually set `encoder_max_batch_size` lower than `max_batch_size`. The `TRTLLM` attention backend is required. Text encoders also require `num_tokens` and `seq_lens`; a fixed-shape feature encoder such as Whisper derives both from the model and needs only `batch_sizes`. |
-| Overlap scheduler | Yes | Enabled by default. V1 supports greedy decoding and beam search; V2 remains limited to `max_beam_width=1`. |
+| Overlap scheduler | Yes | The PyTorch backend enables overlap by default. See [Control the overlap scheduler](#control-the-overlap-scheduler). |
 | Tensor parallelism | Yes | Use `tensor_parallel_size > 1` with `attn_backend="TRTLLM"`. Attention head counts must be divisible by the TP size. |
 | Pipeline parallelism | No | Keep `pipeline_parallel_size=1`. |
 | Context parallelism | No | Keep `context_parallel_size=1`. |
@@ -76,8 +77,7 @@ Install TensorRT LLM using the [installation guide](../installation/installation
 and make sure the checkpoint is accessible either from the Hugging Face Hub or
 from a local directory.
 
-The following example uses KV cache manager V1, greedy decoding, and the overlap
-scheduler:
+This example uses the default KV cache manager V2 with greedy decoding and the overlap scheduler.
 
 ```python
 from tensorrt_llm.llmapi import LLM, KvCacheConfig, SamplingParams, SchedulerConfig
@@ -96,7 +96,6 @@ with LLM(
         enable_block_reuse=False,
         free_gpu_memory_fraction=0.8,
         cross_kv_cache_fraction=0.5,
-        use_kv_cache_manager_v2=False,
     ),
     scheduler_config=SchedulerConfig(use_python_scheduler=True),
 ) as llm:
@@ -158,7 +157,7 @@ with LLM(
     attn_backend="TRTLLM",
     dtype="bfloat16",
     enable_chunked_prefill=False,
-    kv_cache_config=KvCacheConfig(cross_kv_cache_fraction=0.5),
+    kv_cache_config=KvCacheConfig(enable_block_reuse=False, cross_kv_cache_fraction=0.5),
 ) as llm:
     result = llm.generate(
         "Şeful ONU spune că nu există o soluţie militară în Siria.",
@@ -304,9 +303,16 @@ for source, result in zip(sources, results):
 `max_num_tokens` must cover the encoder tokens admitted in an iteration as well
 as decoder work. Increase it for larger batches or longer source sequences.
 
-## Choose KV cache manager V1 or V2
+<a id="choose-kv-cache-manager-v1-or-v2"></a>
 
-Encoder-decoder execution uses two KV cache pools:
+## Configure the KV cache pools
+
+KV cache manager V2 is the default. TensorRT LLM 1.4 deprecated V1.
+To migrate, remove `use_kv_cache_manager_v2=False` or set `use_kv_cache_manager_v2=True`.
+The `"auto"` setting can still select V1.
+See [Selecting the KV Cache Manager](../features/kvcache.md#selecting-the-kv-cache-manager).
+
+Encoder-decoder models use the same manager version for both KV cache pools.
 
 - The self-attention pool stores decoder-side KV states.
 - The cross-attention pool stores encoder-derived K/V states used by every
@@ -318,9 +324,10 @@ is a reasonable starting point:
 
 ```python
 kv_cache_config = KvCacheConfig(
+    enable_block_reuse=False,
     free_gpu_memory_fraction=0.8,
     cross_kv_cache_fraction=0.5,
-    use_kv_cache_manager_v2=False,
+    use_kv_cache_manager_v2=True,
 )
 ```
 
@@ -333,33 +340,14 @@ cross-attention pool = total KV cache budget * cross_kv_cache_fraction
 self-attention pool  = total KV cache budget * (1 - cross_kv_cache_fraction)
 ```
 
-V1 is the default and should be the first choice for production deployments.
-To evaluate V2, change only the manager selection and keep beam width equal to
-one:
-
-```python
-kv_cache_config = KvCacheConfig(
-    free_gpu_memory_fraction=0.8,
-    cross_kv_cache_fraction=0.5,
-    use_kv_cache_manager_v2=True,
-)
-
-llm = LLM(
-    model=model,
-    backend="pytorch",
-    attn_backend="TRTLLM",
-    max_beam_width=1,
-    kv_cache_config=kv_cache_config,
-)
-```
-
-KV cache manager V2 is a prototype feature and rejects configurations with a
-maximum beam width greater than one.
+V2 disables block reuse across requests for both pools, even if you set
+`enable_block_reuse=True`. Both pools depend on the full encoder input.
+Decoder token IDs alone cannot identify that input.
 
 ## Use beam search
 
-Beam search requires KV cache manager V1. The maximum beam width is a runtime
-capacity setting and must be specified when constructing `LLM`:
+The native V2 manager shares the cross-attention cache across beams.
+Set `max_beam_width` when you construct `LLM` to reserve decoder capacity.
 
 ```python
 beam_width = 4
@@ -372,9 +360,9 @@ with LLM(
     max_beam_width=beam_width,
     enable_chunked_prefill=False,
     kv_cache_config=KvCacheConfig(
+        enable_block_reuse=False,
         free_gpu_memory_fraction=0.8,
         cross_kv_cache_fraction=0.5,
-        use_kv_cache_manager_v2=False,
     ),
 ) as llm:
     beam_params = SamplingParams(
@@ -430,6 +418,7 @@ llm = LLM(
     ),
     enable_encoder_decoder_mixed_cuda_graph=True,
     kv_cache_config=KvCacheConfig(
+        enable_block_reuse=False,
         free_gpu_memory_fraction=0.8,
         cross_kv_cache_fraction=0.5,
     ),
@@ -510,22 +499,19 @@ unsupported for this model type.
 
 ## Control the overlap scheduler
 
-The PyTorch backend enables the overlap scheduler by default. The examples set
-`disable_overlap_scheduler=False` explicitly to make that choice visible:
+The PyTorch backend enables overlap by default. BART and T5 support overlap
+with both greedy decoding and beam search on V2.
 
 ```python
 llm = LLM(
     model=model,
     backend="pytorch",
     disable_overlap_scheduler=False,
-    kv_cache_config=KvCacheConfig(cross_kv_cache_fraction=0.5),
+    kv_cache_config=KvCacheConfig(enable_block_reuse=False, cross_kv_cache_fraction=0.5),
 )
 ```
 
-Overlap is not restricted to KV cache manager V1. Both V1 and V2 enter the same
-overlap executor loop, and that loop contains V2-specific resource handling.
-V2 remains limited to `max_beam_width=1`. Set
-`disable_overlap_scheduler=True` when debugging.
+Set `disable_overlap_scheduler=True` to disable overlap for debugging.
 
 ## Use tensor parallelism
 
@@ -542,9 +528,9 @@ with LLM(
     enable_attention_dp=False,
     enable_chunked_prefill=False,
     kv_cache_config=KvCacheConfig(
+        enable_block_reuse=False,
         free_gpu_memory_fraction=0.8,
         cross_kv_cache_fraction=0.5,
-        use_kv_cache_manager_v2=False,
     ),
 ) as llm:
     result = llm.generate(source_text, sampling_params=sampling_params)
@@ -589,7 +575,7 @@ kv_cache_config:
   enable_block_reuse: false
   free_gpu_memory_fraction: 0.8
   cross_kv_cache_fraction: 0.5
-  use_kv_cache_manager_v2: false
+  use_kv_cache_manager_v2: true
 scheduler_config:
   use_python_scheduler: true
 ```
@@ -615,9 +601,8 @@ curl http://localhost:8000/v1/completions \
     }'
 ```
 
-To serve beam search, use KV cache manager V1, restart the server with
-`max_beam_width` set to the desired maximum, and add the following request
-fields:
+For beam search with four beams, set `max_beam_width: 4` in the server configuration.
+Restart the server. Add these fields to the request.
 
 ```json
 {
@@ -686,10 +671,12 @@ The checkpoint must define `decoder_start_token_id` or `bos_token_id` in its
 Hugging Face model or generation configuration. Use a checkpoint with a complete
 `config.json` and, when applicable, `generation_config.json`.
 
-### KV cache manager V2 fails with beam search
+<a id="kv-cache-manager-v2-fails-with-beam-search"></a>
 
-V2 currently requires `max_beam_width=1`. Select V1 by setting
-`use_kv_cache_manager_v2=False` before enabling beam search.
+### The requested beam width exceeds the configured maximum
+
+Set `max_beam_width` to at least the largest `best_of` value you plan to request.
+Restart the server or recreate the `LLM` instance with the new limit.
 
 ### Tensor parallel initialization is rejected
 

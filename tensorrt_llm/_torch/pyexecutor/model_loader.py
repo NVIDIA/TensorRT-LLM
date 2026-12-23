@@ -431,10 +431,9 @@ def validate_encoder_decoder_kv_cache_config(model_config: ModelConfig,
                                              kv_cache_config) -> None:
     """Validate encoder-decoder KV-cache requirements for the PyTorch runtime.
 
-    Both V1 (``KVCacheManager``, default and production target) and V2
-    (``KVCacheManagerV2``, additive secondary path) are supported for
-    encoder-decoder models.  Both paths require ``cross_kv_cache_fraction``
-    so the cross-attention pool can be sized.
+    The default V2 manager and the deprecated V1 manager both require
+    ``cross_kv_cache_fraction`` to size the cross-attention pool.
+    V2 disables block reuse for both pools.
     """
     if model_config.is_encoder_decoder:
         if kv_cache_config.cross_kv_cache_fraction is None:

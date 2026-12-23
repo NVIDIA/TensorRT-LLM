@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 (support-matrix)=
 # Supported Models
 
@@ -173,18 +178,20 @@ statuses for the same architecture in the two matrices.
 The following capabilities apply to the supported encoder-decoder architectures. For configuration guidance and
 limitations, see [Use encoder-decoder models with the PyTorch backend](./encoder-decoder.md).
 
-| Model Architecture/Feature | Overlap Scheduler | Decoder CUDA Graph | Encoder CUDA Graph | KV Cache Manager V1 | KV Cache Manager V2 | Beam Search | Tensor Parallelism | Pipeline Parallelism | Chunked Prefill |
+| Model Architecture/Feature | Overlap Scheduler | Decoder CUDA Graph | Encoder CUDA Graph | KV Cache Manager V2 (default) | KV Cache Manager V1 (deprecated) | Beam Search | Tensor Parallelism | Pipeline Parallelism | Chunked Prefill |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `BartForConditionalGeneration` | Yes | Yes (except FP32) | Yes | Yes | Yes (single beam) | Yes (V1 only) | Yes | No | No (encoder phase) |
-| `MBartForConditionalGeneration` | Yes | Yes (except FP32) | Yes | Yes | Yes (single beam) | Yes (V1 only) | Yes | No | No (encoder phase) |
-| `T5ForConditionalGeneration` | Yes | Yes (except FP32) | Yes | Yes | Yes (single beam) | Yes (V1 only) | Yes | No | No (encoder phase) |
-| `WhisperForConditionalGeneration` | Yes | Yes (except FP32) | No (feature inputs) | Yes | Yes (single beam) | Yes (V1 only) | Yes | No | No (encoder phase) |
+| `BartForConditionalGeneration` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No (encoder phase) |
+| `MBartForConditionalGeneration` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No (encoder phase) |
+| `T5ForConditionalGeneration` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No (encoder phase) |
+| `WhisperForConditionalGeneration` | Yes | Yes | Yes (fixed-length audio) | Yes | Yes | Yes | Yes | No | No (encoder phase) |
 
-Decoder CUDA graphs support greedy and beam-search decoding with KV cache manager V1 and single-beam decoding with
-V2. Encoder CUDA graphs support the token-input BART, mBART, and T5 families; Whisper's feature-driven audio encoder
-runs eagerly. Use the `TRTLLM` attention backend for encoder-decoder models; tensor parallelism also requires attention
-head counts divisible by the tensor parallel size. Chunked prefill is not supported for the encoder phase, so the
-complete encoder input must fit in the iteration token budget.
+The native V2 manager supports greedy decoding and beam search with decoder CUDA graphs.
+V2 disables KV block reuse across requests for both self-attention and cross-attention.
+See [Configure the KV cache pools](./encoder-decoder.md#configure-the-kv-cache-pools).
+
+Use the `TRTLLM` attention backend for encoder-decoder models.
+For tensor parallelism, the tensor parallel size must divide the attention head counts.
+The complete encoder input must fit in the iteration token budget.
 
 # Multimodal Feature Support Matrix (PyTorch Backend)
 

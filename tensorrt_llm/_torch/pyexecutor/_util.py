@@ -1423,8 +1423,7 @@ class KvCacheCreator:
                     f"KVCacheManagerV2, got {self._kv_cache_manager_cls.__name__}: "
                     "only V2 sizes prefill KV in global ledger blocks shared "
                     "by every CP rank. Set "
-                    "kv_cache_config.use_kv_cache_manager_v2=True and disable "
-                    "features that fall back to V1.")
+                    "kv_cache_config.use_kv_cache_manager_v2=True.")
             # Read from the engine rather than llm_args: an SM-version fallback
             # may have turned chunked prefill off after the args were parsed.
             if not model_engine.attn_runtime_features.chunked_prefill:
@@ -1472,8 +1471,7 @@ class KvCacheCreator:
                 raise ValueError(
                     f"kv_cache_config.{field} requires KVCacheManagerV2, but "
                     f"{self._kv_cache_manager_cls.__name__} was selected. Set "
-                    "kv_cache_config.use_kv_cache_manager_v2=True and disable "
-                    "features that fall back to V1.")
+                    "kv_cache_config.use_kv_cache_manager_v2=True.")
         # TorchLlmArgs rejects the same at parse time; this sees the resolved values.
         if kv_cache_config.defer_generation_only_release and (
                 llm_args.disable_overlap_scheduler or mapping.pp_size > 1):
@@ -4789,10 +4787,9 @@ class KvCacheCreator:
         decoder generation step. It uses ``CacheType.CROSS`` with decoder
         layer count but encoder-side KV geometry.
 
-        The manager class mirrors the self pool (``KVCacheManager`` for V1,
-        ``KVCacheManagerV2`` for V2) so that both pools share the same
-        runtime ABI and scheduler integration. V1 is the default and the
-        production target for encoder-decoder models.
+        The self-attention and cross-attention pools use the same manager
+        class to share the runtime ABI and scheduler integration. Both use
+        ``KVCacheManagerV2`` by default.
 
         CrossAttention writes model-dtype K/V, regardless of the self-attention
         KV quantization. Use the same unquantized config as the cost estimate.
