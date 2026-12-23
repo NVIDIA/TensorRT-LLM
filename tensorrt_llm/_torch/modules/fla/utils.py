@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Adapt from https://github.com/fla-org/flash-linear-attention/blob/main/fla/utils.py
 # Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/fla/utils.py
 # -*- coding: utf-8 -*-
@@ -10,11 +12,15 @@ import os
 import sys
 from enum import Enum
 from functools import lru_cache
-from typing import Any, Callable, Dict, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import torch
 import triton
 from packaging import version
+
+if TYPE_CHECKING:
+    from triton.backends.amd.driver import HIPDriver
+    from triton.backends.nvidia.driver import CudaDriver
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +111,7 @@ def tensor_cache(
             A wrapped version of the input function with single-entry caching.
     """
 
-    cache_entries: Tuple[Optional[Tuple], Optional[Dict], Any] = []
+    cache_entries: list[tuple[tuple[Any, ...], dict[str, Any], Any]] = []
     cache_size = 4
 
     @functools.wraps(fn)
@@ -254,11 +260,15 @@ def _cpu_device_warning():
         stacklevel=1)
 
 
+def _device_properties(tensor_idx: int) -> dict[str, int]:
+    driver: CudaDriver | HIPDriver = triton.runtime.driver.active
+    return driver.utils.get_device_properties(tensor_idx)
+
+
 @lru_cache(maxsize=None)
 def get_multiprocessor_count(tensor_idx: int = 0) -> int:
     try:
-        return triton.runtime.driver.active.utils.get_device_properties(
-            tensor_idx)["multiprocessor_count"]
+        return _device_properties(tensor_idx)["multiprocessor_count"]
     except BaseException:
         _cpu_device_warning()
         return -1
@@ -307,11 +317,11 @@ is_tf32_supported = is_nvidia and torch.cuda.get_device_capability(0)[0] >= 8
 is_gather_supported = hasattr(triton.language, "gather")
 
 
-def get_all_max_shared_mem():
+def get_all_max_shared_mem() -> list[int]:
     try:
         return [
-            triton.runtime.driver.active.utils.get_device_properties(i)
-            ["max_shared_mem"] for i in range(device_torch_lib.device_count())
+            _device_properties(i)["max_shared_mem"]
+            for i in range(device_torch_lib.device_count())
         ]
     except BaseException:
         _cpu_device_warning()

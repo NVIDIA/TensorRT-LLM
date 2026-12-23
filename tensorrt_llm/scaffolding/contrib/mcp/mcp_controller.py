@@ -1,8 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import copy
 from enum import Enum
 from typing import List
 
-from tensorrt_llm.scaffolding import Controller, Task
+from tensorrt_llm.scaffolding import Controller, GenerationTask
 
 from .chat_task import ChatTask
 from .mcp_task import MCPCallTask, MCPListTask
@@ -19,7 +21,7 @@ class MCPController(Controller):
         self.custom_sampling_params = copy.deepcopy(
             custom_sampling_params) if custom_sampling_params else None
 
-    def process(self, tasks: List[Task], **kwargs):
+    def process(self, tasks: List[GenerationTask], **kwargs):
         list_task = MCPListTask.create_mcptask()
         list_task.worker_tag = MCPController.WorkerTag.MCP
         yield [list_task]

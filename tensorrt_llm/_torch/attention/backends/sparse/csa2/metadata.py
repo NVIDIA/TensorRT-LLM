@@ -39,11 +39,39 @@ from .params import (
 )
 
 if TYPE_CHECKING:
+    from typing import TypedDict
+
+    from typing_extensions import NotRequired
+
     from tensorrt_llm._torch.memory_buffer_utils import Buffers
 
     from .....pyexecutor.llm_request import LlmRequest
     from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
+
+    class _IndexerWorkspace(TypedDict):
+        page_capacity: int
+        block_table: torch.Tensor
+        masked_block_table: torch.Tensor
+        context_lengths: torch.Tensor
+        visible_lengths: torch.Tensor
+        request_context: torch.Tensor
+        valid_pages: torch.Tensor
+        radix_indices: torch.Tensor
+        radix_logits: torch.Tensor
+        schedules: dict[tuple[int, bool], torch.Tensor]
+        schedule_serials: dict[tuple[int, bool], tuple[int, int, int, int, bool, bool]]
+        holder: NotRequired[tuple[tuple, tuple]]
+
+    class _IndexerPrior(TypedDict):
+        prior: torch.Tensor
+        published: torch.Tensor
+        published_valid: torch.Tensor
+        keys: tuple[tuple[int, int, int, int] | None, ...]
+        serial: int
+        count: NotRequired[int]
+        decode_identities: NotRequired[tuple[tuple[int, int, int], ...]]
+
 
 # Compressed prefix size and query count that amortize fused selection on SM103.
 FULL_PREFILL_MIN_KEYS = 32768
@@ -422,6 +450,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     Source causality, request isolation and windows are encoded in selections.
     """
 
+    kv_cache_manager: CSA2CacheManager | None
     _native_host_lengths: ClassVar[bool] = True
     graph_temporary_attrs: ClassVar[frozenset[str]] = frozenset({"_csa2_upload_slab"})
     indexer_max_chunk_size: int = 32768
@@ -3884,7 +3913,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             else (device, request_count, count, manager.layout.index_topk, False)
         )
         if not hasattr(self, "_csa2_indexer_workspaces"):
-            self._csa2_indexer_workspaces = {}
+            self._csa2_indexer_workspaces: dict[tuple, _IndexerWorkspace] = {}
         if not self.is_cuda_graph:
             # Runtime metadata survives many batch geometries. Retain just
             # the latest eager arena per device; active descriptors still own
@@ -3893,7 +3922,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             for previous_key in tuple(self._csa2_indexer_workspaces):
                 if previous_key[0] == device and not previous_key[-1] and previous_key != key:
                     del self._csa2_indexer_workspaces[previous_key]
-        scratch = self._csa2_indexer_workspaces.get(key)
+        scratch: _IndexerWorkspace | None = self._csa2_indexer_workspaces.get(key)
         if scratch is None or scratch["page_capacity"] < required_pages:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 paged indexer metadata before graph capture")
@@ -4568,9 +4597,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
     def prepare_indexer_prior(self, layer_idx: int, topk: int) -> torch.Tensor:
         if not hasattr(self, "_csa2_priors"):
-            self._csa2_priors = {}
+            self._csa2_priors: dict[int, _IndexerPrior] = {}
             self.csa2_indexer_prior_capacity = {}
-        record = self._csa2_priors.get(layer_idx)
+        record: _IndexerPrior | None = self._csa2_priors.get(layer_idx)
         if record is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 temporal priors before graph capture")

@@ -31,6 +31,8 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, BaseQuantAttentionConf
 from .interface import AttentionBackend
 
 if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
+
     from .cudnn import CuDNNAttention
     from .cute_dsl import CuTeDSLAttention, DeCoAttention
     from .flash_attn4 import FlashAttn4Attention
@@ -306,7 +308,8 @@ def create_attention(
     elif is_sol and kwargs.get("sparse_params") is None:
         # The attention module lowers the config once per layer; callers that
         # construct a backend directly get the same lowering here.
-        kwargs["sparse_params"] = sparse_config.to_sparse_params()
+        sol_config: "SolAttentionConfig" = sparse_config
+        kwargs["sparse_params"] = sol_config.to_sparse_params()
 
     # Forward the validated quantization recipe to TRTLLM, cuDNN, FlashInfer, or the dense CuTe DSL
     # FMHA or DeCo-Attention backend.

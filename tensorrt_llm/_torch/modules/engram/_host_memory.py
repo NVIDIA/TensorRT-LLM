@@ -161,7 +161,7 @@ class HostNumaMem:
             self._handle = handle
             finalizer = weakref.finalize(self, _release, device, self.address, self.size, handle)
             # Process exit reclaims the mapping; releasing it then would race driver teardown.
-            finalizer.atexit = False
+            setattr(finalizer, "atexit", False)
             cleanup.pop_all()
 
     def export_fd(self) -> int:
@@ -278,7 +278,7 @@ class ImportedHostMem:
                 "cuMemSetAccess",
             )
             finalizer = weakref.finalize(self, _release, device, self.address, size, handle)
-            finalizer.atexit = False
+            setattr(finalizer, "atexit", False)
             cleanup.pop_all()
 
 
@@ -361,7 +361,7 @@ class HostRegisteredMem:
             finalizer = weakref.finalize(
                 self, _release_registered, device, mapping, addresses, self._fd
             )
-            finalizer.atexit = False
+            setattr(finalizer, "atexit", False)
             cleanup.pop_all()
 
     def export_fd(self) -> int:

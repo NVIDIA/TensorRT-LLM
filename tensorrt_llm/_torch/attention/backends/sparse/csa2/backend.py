@@ -8,7 +8,7 @@ import functools
 import math
 import os
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 import torch.nn.functional as F
@@ -114,6 +114,8 @@ def _csa2_parent_quant_config(quant_config, native_fp8: bool):
 
 class CSA2TrtllmAttention(TrtllmAttention):
     """CSA2 sparse prediction with the inherited native trtllm-gen forward."""
+
+    sparse_params: CSA2Params
 
     Metadata = CSA2TrtllmMetadata
     compute_backend = "trtllm"
@@ -1020,8 +1022,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if main_indices is not None and mapping is None:
             main_indices = main_indices.int()
         table, page_size, max_positions, requests, visible = mapping or (None, 0, 0, None, None)
-        if forward_args.sparse_backend_args.query_ready is not None:
-            forward_args.sparse_backend_args.query_ready.wait()
+        original_inputs = cast(CSA2BackendForwardArgs, forward_args.sparse_backend_args)
+        if original_inputs.query_ready is not None:
+            original_inputs.query_ready.wait()
         if inputs.state.decode_start is not None:
             inputs.state.decode_start.record()
         quant_q = inputs.projected_quant_q
@@ -1047,7 +1050,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if mxfp8 is not None:
             # The module reads the flag on the state it passed in; publishing the rows can
             # replace ``inputs.state`` with a copy that holds the packed index queries.
-            forward_args.sparse_backend_args.state.output_mxfp8_written = True
+            original_inputs.state.output_mxfp8_written = True
 
     def _native_slot_mapping(self, logical: torch.Tensor) -> bool:
         """Logical main selections may stay logical when native staging maps them."""
