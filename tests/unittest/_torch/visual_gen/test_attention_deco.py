@@ -43,7 +43,7 @@ from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.co
     hot_views,
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.runtime import num_sms
-from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
+from tensorrt_llm._torch.visual_gen.utils import Modality, kernel_tags, modality_tags
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     BaseQuantAttentionConfig,
@@ -2198,22 +2198,23 @@ def test_deco_key_padding_mask_attends_the_tokens(
     lengths = torch.tensor([seq_len, 300], dtype=torch.int32, device=device)
     key_mask = torch.arange(seq_len, device=device) < lengths[:, None]
     key_tags = (torch.arange(seq_len, device=device) < 128).int()
-    out = attn.forward(
-        q, k, v, key_padding_mask=key_mask, token_tags=Modality.VISUAL, kv_token_tags=key_tags
-    )
-    assert torch.equal(kernel_inputs[-1][1], lengths)
-    delegated = attn.forward(
-        q.half(),
-        k.half(),
-        v.half(),
-        key_padding_mask=key_mask,
-        token_tags=Modality.VISUAL,
-        kv_token_tags=key_tags,
-    )
-    for sample, n in enumerate(lengths.tolist()):
-        one = slice(sample, sample + 1)
-        _assert_follows_the_scores(out[one], q[one], k[one, :n], v[one, :n])
-        _assert_follows_the_scores(delegated[one], q[one], k[one, :n], v[one, :n])
+    for kv_tags in (key_tags, Modality.TEXT):
+        out = attn.forward(
+            q, k, v, key_padding_mask=key_mask, token_tags=Modality.VISUAL, kv_token_tags=kv_tags
+        )
+        assert torch.equal(kernel_inputs[-1][1], lengths)
+        delegated = attn.forward(
+            q.half(),
+            k.half(),
+            v.half(),
+            key_padding_mask=key_mask,
+            token_tags=Modality.VISUAL,
+            kv_token_tags=kv_tags,
+        )
+        for sample, n in enumerate(lengths.tolist()):
+            one = slice(sample, sample + 1)
+            _assert_follows_the_scores(out[one], q[one], k[one, :n], v[one, :n])
+            _assert_follows_the_scores(delegated[one], q[one], k[one, :n], v[one, :n])
 
 
 def _all_rows_modality_grams(
@@ -3266,3 +3267,44 @@ def test_modality_tags_cache_per_gpu() -> None:
             tags = modality_tags((Modality.VISUAL, 5), device="cuda")
         assert tags.device == torch.device("cuda", index)
         assert tags is modality_tags((Modality.VISUAL, 5), device=tags.device)
+
+
+@pytest.mark.cpu_only
+def test_kernel_tags_and_modality_tags_validation() -> None:
+    cpu = torch.device("cpu")
+    tags4 = modality_tags((Modality.TEXT, 1), (Modality.VISUAL, 3), device=cpu)
+    tags6 = modality_tags((Modality.TEXT, 2), (Modality.VISUAL, 4), device=cpu)
+
+    # Valid resolutions.
+    assert kernel_tags(Modality.VISUAL, None, 4, 4, cpu, cross_attention=False) == (None, None)
+    assert kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 6, cpu, cross_attention=False) == (
+        None,
+        None,
+    )
+    assert kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 4, cpu, cross_attention=True) == (
+        None,
+        None,
+    )
+    # Equal-length non-cross-attention with scalar kv_token_tags preserves key-only masking.
+    q_t, kv_t = kernel_tags(Modality.VISUAL, Modality.TEXT, 4, 4, cpu, cross_attention=False)
+    assert q_t is not None and kv_t is not None and q_t.shape == kv_t.shape == (4,)
+    assert kernel_tags(tags4, None, 4, 4, cpu, cross_attention=False) == (tags4, None)
+    q_t, kv_t = kernel_tags(Modality.VISUAL, tags6, 4, 6, cpu, cross_attention=True)
+    assert q_t is not None and q_t.tolist() == [0, 0, 0, 0] and kv_t is tags6
+
+    # Reject invalid tags and run counts.
+    for args, cross, match in (
+        ((None, None, 4, 4), False, "requires token_tags"),
+        ((Modality.VISUAL, None, 4, 4), True, "requires kv_token_tags"),
+        ((Modality.NONE, None, 4, 4), False, "cannot be Modality.NONE"),
+        ((Modality.VISUAL, Modality.NONE, 4, 4), True, "cannot be Modality.NONE"),
+        ((tags4, None, 4, 6), False, "different lengths need kv_token_tags"),
+        ((tags4, None, 5, 5), False, "token_tags must hold 5 tags"),
+        ((Modality.VISUAL, tags6, 4, 5), True, "kv_token_tags must hold 5 tags"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            kernel_tags(*args, cpu, cross_attention=cross)
+
+    for bad_count in (-1, True, 1.5, "4"):
+        with pytest.raises(ValueError, match="nonnegative integer row count"):
+            modality_tags((Modality.VISUAL, bad_count), device=cpu)  # type: ignore[arg-type]

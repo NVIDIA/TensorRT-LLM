@@ -27,8 +27,6 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
-
 from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
 from .runtime import Basis, not_under_capture
@@ -807,53 +805,6 @@ def modality_grams_and_k_mean(
         grams = _launch_modality_grams(q, k, *selections, q_rows, k_rows, visual_weight)
         k_mean = _launch_modality_k_mean(k, selections[1], k_rows, visual_weight, heads)
         return grams, k_mean
-
-
-def kernel_tags(
-    token_tags: Modality | torch.Tensor | None,
-    kv_token_tags: Modality | torch.Tensor | None,
-    seq_len: int,
-    seq_len_kv: int,
-    device: torch.device,
-    *,
-    cross_attention: bool,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Check the tags of a DeCo-Attention call. Return the kernel tags for Q and K/V.
-
-    Return ``(None, None)`` when each side has one modality.
-    """
-    if not isinstance(token_tags, (Modality, torch.Tensor)):
-        raise ValueError(f"DeCo-Attention requires token_tags. Got {token_tags!r}.")
-    if (cross_attention or kv_token_tags is not None) and not isinstance(
-        kv_token_tags, (Modality, torch.Tensor)
-    ):
-        raise ValueError(
-            f"DeCo-Attention requires kv_token_tags as a Modality or a tensor. Got {kv_token_tags!r}."
-        )
-    _check_tags("token_tags", token_tags, seq_len)
-    if kv_token_tags is None:
-        if isinstance(token_tags, Modality):
-            return None, None
-        if seq_len != seq_len_kv:
-            raise ValueError("Q and K/V of different lengths need kv_token_tags.")
-        return token_tags, None
-    _check_tags("kv_token_tags", kv_token_tags, seq_len_kv)
-    if isinstance(token_tags, Modality) and isinstance(kv_token_tags, Modality):
-        return None, None
-    return _tag_tensor(token_tags, seq_len, device), _tag_tensor(kv_token_tags, seq_len_kv, device)
-
-
-def _check_tags(name: str, tags: Modality | torch.Tensor, length: int) -> None:
-    if tags is Modality.NONE:
-        raise ValueError(f"{name} cannot be Modality.NONE.")
-    if isinstance(tags, torch.Tensor) and tags.shape != (length,):
-        raise ValueError(f"{name} must hold {length} tags. Got shape {tuple(tags.shape)}.")
-
-
-def _tag_tensor(tags: Modality | torch.Tensor, length: int, device: torch.device) -> torch.Tensor:
-    if isinstance(tags, Modality):
-        return modality_tags((Modality.VISUAL, length), device=device)
-    return tags
 
 
 def smoothing_basis_inputs(

@@ -11,7 +11,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
 from tensorrt_llm.logger import logger
 
-from ....utils import Modality
+from ....utils import Modality, kernel_tags
 from ._key_padding import AttentionOpWrapper, KeyPadding
 
 if TYPE_CHECKING:
@@ -192,17 +192,17 @@ class DeCoAttention(AttentionOpWrapper):
         v: torch.Tensor,
         *,
         recipe: "DeCoQuantAttentionConfig",
+        token_tags: torch.Tensor | Modality,
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | Modality | None = None,
     ) -> torch.Tensor:
         if not q.shape == k.shape == v.shape:
             raise ValueError("DeCo-Attention takes self-attention: q, k and v of one shape.")
-        token_tags, _ = _kernels().kernel_tags(
+        resolved_tags, _ = kernel_tags(
             token_tags, None, q.shape[1], k.shape[1], q.device, cross_attention=False
         )
         reason = deco_attention_ineligible_reason(q, k, v)
         if reason is None:
-            return _launch(q, k, v, recipe, key_padding_mask, token_tags)
+            return _launch(q, k, v, recipe, key_padding_mask, resolved_tags)
         if (
             q.is_cuda
             and not torch.compiler.is_compiling()
@@ -249,8 +249,8 @@ class DeCoAttention(AttentionOpWrapper):
         v: torch.Tensor,
         *,
         recipe: "DeCoQuantAttentionConfig",
+        token_tags: torch.Tensor | Modality,
         key_padding_mask: torch.Tensor | None = None,
-        token_tags: torch.Tensor | Modality | None = None,
     ) -> None:
         assert q.ndim == 4 and q.shape == k.shape == v.shape
         if deco_attention_ineligible_reason(q, k, v) is None:
@@ -262,7 +262,9 @@ class DeCoAttention(AttentionOpWrapper):
             positions = torch.arange(q.shape[1], device=mask.device)
             # Interior padding would be attended as if the tokens came first.
             assert torch.equal(mask, positions[None] < counts[:, None])
-        assert isinstance(token_tags, Modality) or token_tags.shape == (q.shape[1],)
+        assert (isinstance(token_tags, Modality) and token_tags is not Modality.NONE) or (
+            isinstance(token_tags, torch.Tensor) and token_tags.shape == (q.shape[1],)
+        )
 
 
 deco_attention = DeCoAttention()

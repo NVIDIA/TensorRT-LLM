@@ -22,9 +22,9 @@ grouped K/V heads passes its K/V heads as they are: the kernels read the K/V hea
 Q head in place.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
-and those of all valid text/audio rows by the remaining weight. A single valid group gets
-full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
-CUDA graph capture.
+and those of all other valid rows pooled together by the remaining weight. A single valid
+group gets full weight. Scalar ``Modality`` tags represent one modality and sample uniformly.
+Warm up each kernel configuration before CUDA graph capture.
 """
 
 from typing import Any
@@ -32,6 +32,7 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import _deco_eligibility
+from tensorrt_llm._torch.visual_gen.utils import kernel_tags
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
@@ -152,7 +153,7 @@ class DeCoAttention(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Return attention over Q [B, SQ, H, D] and K/V [B, SK, Hkv, D] in [B, SQ, H, D] layout."""
-        token_tags, kv_token_tags = deco_attention.kernel_tags(
+        token_tags, kv_token_tags = kernel_tags(
             kwargs.get("token_tags"),
             kwargs.get("kv_token_tags"),
             q.shape[1],
@@ -180,7 +181,7 @@ class DeCoAttention(AttentionBackend):
         return self._delegate(q, k, v, **kwargs)
 
     def _shares_qk_sequence(
-        self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: torch.Tensor | None
+        self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: object
     ) -> bool:
         """Only rows of the same sequence share modality tags and padding."""
         return not self.is_cross_attention and q.shape[1] == k.shape[1] and kv_token_tags is None

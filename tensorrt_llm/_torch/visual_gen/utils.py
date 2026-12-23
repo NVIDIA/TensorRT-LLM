@@ -86,6 +86,61 @@ def _cached_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device) -
     return tags
 
 
+def kernel_tags(
+    token_tags: Modality | torch.Tensor | None,
+    kv_token_tags: Modality | torch.Tensor | None,
+    seq_len: int,
+    seq_len_kv: int,
+    device: torch.device,
+    *,
+    cross_attention: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Validate modality tags for a DeCo-Attention call and return ``(q_tags, kv_tags)``.
+
+    * ``(None, None)``: each side has one modality (sampled uniformly).
+    * ``(tags, None)``: shared self-attention tags for equal-length Q and K/V.
+    * ``(q_tags, kv_tags)``: separate Q and K/V tag tensors when at least one side is a tensor;
+      a scalar ``Modality`` on the other side becomes all-``VISUAL`` (zero) tags so that side is
+      sampled uniformly as a single modality.
+    """
+    if not isinstance(token_tags, (Modality, torch.Tensor)):
+        raise ValueError(f"DeCo-Attention requires token_tags. Got {token_tags!r}.")
+    if (cross_attention or kv_token_tags is not None) and not isinstance(
+        kv_token_tags, (Modality, torch.Tensor)
+    ):
+        raise ValueError(
+            f"DeCo-Attention requires kv_token_tags as a Modality or a tensor. Got {kv_token_tags!r}."
+        )
+    _check_tags("token_tags", token_tags, seq_len)
+    if kv_token_tags is None:
+        if isinstance(token_tags, Modality):
+            return None, None
+        if seq_len != seq_len_kv:
+            raise ValueError("Q and K/V of different lengths need kv_token_tags.")
+        return token_tags, None
+    _check_tags("kv_token_tags", kv_token_tags, seq_len_kv)
+    if (
+        isinstance(token_tags, Modality)
+        and isinstance(kv_token_tags, Modality)
+        and (cross_attention or seq_len != seq_len_kv)
+    ):
+        return None, None
+    return _tag_tensor(token_tags, seq_len, device), _tag_tensor(kv_token_tags, seq_len_kv, device)
+
+
+def _check_tags(name: str, tags: Modality | torch.Tensor, length: int) -> None:
+    if tags is Modality.NONE:
+        raise ValueError(f"{name} cannot be Modality.NONE.")
+    if isinstance(tags, torch.Tensor) and tags.shape != (length,):
+        raise ValueError(f"{name} must hold {length} tags. Got shape {tuple(tags.shape)}.")
+
+
+def _tag_tensor(tags: Modality | torch.Tensor, length: int, device: torch.device) -> torch.Tensor:
+    if isinstance(tags, Modality):
+        return modality_tags((Modality.VISUAL, length), device=device)
+    return tags
+
+
 def make_noise_generator(seed: int, device: torch.device | str) -> torch.Generator:
     """Create the RNG used to sample a pipeline's initial noise.
 
