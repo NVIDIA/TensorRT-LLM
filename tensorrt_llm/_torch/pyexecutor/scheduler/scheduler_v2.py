@@ -3761,6 +3761,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             kv_cache = cross_kv_cache_manager._create_kv_cache(
                 req.py_request_id, req.lora_task_id, input_tokens, cache_salt=req.cache_salt
             )
+            if kv_cache is None:
+                return False
             kv_cache.cuda_stream = cross_kv_cache_manager._stream.cuda_stream
 
         if not cross_kv_cache_manager.enable_block_reuse:

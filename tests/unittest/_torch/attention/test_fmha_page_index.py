@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
+from fmha_test_utils import FakeAttention
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla import CuteDslMlaFmha
@@ -49,11 +52,8 @@ def test_phased_fmha_uses_v2_page_index_upper_bound(per_layer: bool, expansion: 
         get_page_stride=lambda *args: 1,
         get_page_index_converter=lambda *_: SimpleNamespace(layer_offset=4, expansion=expansion),
     )
-    fmha = object.__new__(TrtllmGenFmha)
-    fmha.kv_factor = 2
-    fmha._v1_total_num_blocks_cache = None
-    attn = SimpleNamespace(local_layer_idx=7)
-    fmha._attn_ref = lambda: attn
+    attn = FakeAttention(local_layer_idx=7)
+    fmha = TrtllmGenFmha(attn)
     metadata = SimpleNamespace(
         kv_cache_manager=manager,
         host_kv_cache_pool_mapping=None,
@@ -85,11 +85,9 @@ def test_phased_fmha_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> N
     )
     manager = object.__new__(KVCacheManager)
     manager.impl = SimpleNamespace(get_primary_pool_data=get_primary_pool_data)
-    fmha = object.__new__(TrtllmGenFmha)
+    attn = FakeAttention(local_layer_idx=4)
+    fmha = TrtllmGenFmha(attn)
     fmha.kv_factor = kv_factor
-    fmha._v1_total_num_blocks_cache = None
-    attn = SimpleNamespace(local_layer_idx=4)
-    fmha._attn_ref = lambda: attn
     metadata = SimpleNamespace(
         kv_cache_manager=manager,
         host_kv_cache_pool_mapping=pool_mapping,
@@ -102,10 +100,8 @@ def test_phased_fmha_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> N
 
 
 def test_phased_fmha_rejects_unknown_kv_cache_manager_type() -> None:
-    fmha = object.__new__(TrtllmGenFmha)
-    fmha.kv_factor = 2
-    fmha._v1_total_num_blocks_cache = None
-    fmha._attn_ref = lambda: SimpleNamespace(local_layer_idx=0)
+    attn = FakeAttention()
+    fmha = TrtllmGenFmha(attn)
     metadata = SimpleNamespace(kv_cache_manager=SimpleNamespace())
 
     with pytest.raises(TypeError, match="Unsupported KV cache manager: SimpleNamespace"):
@@ -153,8 +149,20 @@ def test_cute_dsl_mla_v2_per_layer_indices_read_correct_pages(
     # retain the full pool's storage and let an incorrect rebase hide the bug.
     layer_buffer = physical_pool[local_layer_idx:].clone()
 
-    def get_buffers(requested_layer_idx: int) -> torch.Tensor:
-        assert requested_layer_idx == layer_idx
+    expected_layer_idx = layer_idx
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2.get_buffers",
+        bound=True,
+    )
+    def get_buffers(
+        layer_idx: int,
+        kv_layout: str = "NHD",
+        *,
+        mixed_precision_pool: Literal["low", "high"] = "low",
+    ) -> torch.Tensor:
+        assert layer_idx == expected_layer_idx
+        assert kv_layout == "NHD"
         return layer_buffer
 
     def get_page_index_converter(requested_local_idx: int, role: object) -> SimpleNamespace:
@@ -176,7 +184,10 @@ def test_cute_dsl_mla_v2_per_layer_indices_read_correct_pages(
     )
     attn = SimpleNamespace(
         layer_idx=layer_idx,
-        get_local_layer_idx=lambda meta: meta.kv_cache_manager.layer_offsets[layer_idx],
+        get_local_layer_idx=mock_target(
+            "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention.get_local_layer_idx",
+            bound=True,
+        )(lambda metadata: metadata.kv_cache_manager.layer_offsets[layer_idx]),
         num_heads=1,
         kv_lora_rank=latent_dim,
         qk_rope_head_dim=rope_dim,

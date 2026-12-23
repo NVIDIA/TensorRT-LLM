@@ -21,6 +21,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.pyexecutor import scheduled_encoder_executor
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
@@ -183,7 +184,15 @@ class _Harness:
                 scheduler_config=scheduler_config or SchedulerConfig(),
             ),
             mapping=Mapping(),
-            dist=SimpleNamespace(rank=0, world_size=1, has_pp=False, barrier=lambda: None),
+            dist=SimpleNamespace(
+                rank=0,
+                world_size=1,
+                has_pp=False,
+                barrier=mock_target(
+                    "tensorrt_llm._torch.distributed.communicator:Distributed.barrier",
+                    bound=True,
+                )(lambda: None),
+            ),
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
             max_seq_len=max_seq_len,
@@ -692,7 +701,10 @@ def test_only_rank_0_of_a_multimodal_encoder_exports(monkeypatch, rank, exports)
             rank=rank,
             world_size=2,
             has_pp=False,
-            barrier=lambda: None,
+            barrier=mock_target(
+                "tensorrt_llm._torch.distributed.communicator:Distributed.barrier",
+                bound=True,
+            )(lambda: None),
             allgather=Mock(),
         ),
     )
