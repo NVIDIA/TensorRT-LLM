@@ -939,7 +939,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             declared_names = {spec.name for spec in runner.extra_input_specs}
             # Check configured fields even on a capture miss or a batch-indexed call.
             # Unrelated kwargs still pass through to the eager scorer.
-            can_replay = bool(runner.config.multi_item_seq_lens)
+            can_replay = runner.enabled and bool(runner.config.multi_item_seq_lens)
             if can_replay and declared_names:
                 can_replay = self._check_cuda_graph_model_inputs(
                     {name: model_inputs[name] for name in declared_names if name in model_inputs},
