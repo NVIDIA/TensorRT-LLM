@@ -472,30 +472,13 @@ def _collect_sampler_runtime_pointers(
         if isinstance(batch_meta, torch.Tensor):
             _append_storage_span(found, batch_meta, label, device_index=device_index)
 
-    store = getattr(sampler, "store", None)
-    beam_store = getattr(store, "beam_search_store", None) if store is not None else None
-    cba = getattr(beam_store, "cba", None) if beam_store is not None else None
-    if cba is not None:
-        for attr in (
-            "cba_tokens",
-            "cba_cum_log_probs",
-            "cba_normed_scores",
-            "cba_lengths",
-            "cba_caps",
-            "original_log_probs",
-            "cba_log_probs",
-        ):
-            val = getattr(cba, attr, None)
-            if isinstance(val, torch.Tensor):
-                _append_storage_span(found, val, label, device_index=device_index)
-
 
 def claim_sampler_runtime(sampler: object) -> bool:
     """Attribute lazily-allocated CUDA tensors owned by ``sampler`` to ``"sampler"``.
 
     Covers serving-time lazy allocations created after startup tag freezing
-    (``PenaltyStore`` occurrence workspaces, ``EmbeddingBiasCache`` packed bias
-    buffers, and ``BeamSearchStore.cba`` candidate-beam tensors).
+    (``PenaltyStore`` occurrence workspaces and ``EmbeddingBiasCache`` packed
+    bias buffers).
 
     Args:
         sampler: Sampler instance whose lazy CUDA tensors should be attributed

@@ -63,10 +63,8 @@ from tensorrt_llm._torch.pyexecutor._util import (
     KvCacheCreator,
     compute_max_num_sequences,
     create_torch_sampler_args,
-    get_beam_search_store,
     get_overlap_headroom_penalty_workspace_bytes,
     get_penalty_store,
-    get_unmaterialized_beam_cba_bytes,
     is_disagg_enabled,
     kv_cache_manager_v2_incompatible_features,
     resolve_max_num_sequences,
@@ -81,7 +79,6 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_RE
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.model_engine import resolve_mrope_position_deltas_cache
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
-from tensorrt_llm._torch.pyexecutor.sampler.beam_search import BeamSearchStore
 from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyStore
 from tensorrt_llm._torch.pyexecutor.seq_slot_manager import SeqSlotManager
 from tensorrt_llm.llmapi.llm_args import (
@@ -843,8 +840,13 @@ def test_sampler_args_require_the_resolved_pool():
     assert "max_batch_size" not in params
 
 
-@pytest.mark.parametrize("pp_size, share_beam_state", [(1, False), (2, True)])
-def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_state: bool) -> None:
+@pytest.mark.parametrize(
+    "pp_size, rank, share_beam_state, is_sampling_rank",
+    [(1, 0, False, True), (2, 0, True, False), (2, 1, True, True)],
+)
+def test_instantiate_sampler_shares_beam_state_for_pp(
+    pp_size: int, rank: int, share_beam_state: bool, is_sampling_rank: bool
+) -> None:
     engine = SimpleNamespace(
         max_seq_len=16,
         spec_config=None,
@@ -856,7 +858,7 @@ def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_s
         enable_speculative_beam_history_d2h=False,
         load_format=util_module.LoadFormat.AUTO,
     )
-    mapping = Mapping(world_size=pp_size, tp_size=1, pp_size=pp_size)
+    mapping = Mapping(world_size=pp_size, rank=rank, tp_size=1, pp_size=pp_size)
     with patch.object(util_module.TorchSampler, "__init__", return_value=None) as initialize:
         sampler = util_module.instantiate_sampler(
             engine,
@@ -869,6 +871,7 @@ def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_s
         )
     sampler_args = initialize.call_args.args[0]
     assert sampler_args.share_beam_search_state is share_beam_state
+    assert sampler_args.is_sampling_rank is is_sampling_rank
     assert sampler.fail_nonfinite_logits is True
 
 
@@ -1161,67 +1164,53 @@ def test_kv_estimation_reserves_the_headroom_penalty_workspace(enable_overlap_he
     assert creator._get_penalty_workspace_reserve(Mock()) == 0
 
 
-def test_kv_estimation_reserves_unmaterialized_beam_cba_and_skips_when_materialized():
-    """Unmaterialized BeamSearchStore.cba bytes are reserved and drop to 0 once allocated."""
-    max_batch_size, max_beam_width, max_seq_len, vocab_size = 8, 4, 32, 1000
-    beam_store = BeamSearchStore.create(
-        cache_indirection_shape=(max_batch_size, max_beam_width, max_seq_len),
-        max_num_sequences=max_batch_size,
-        max_beam_width=max_beam_width,
-        device="cpu",
-    )
-    sampler = SimpleNamespace(
-        _penalty_handler=SimpleNamespace(store=_penalty_store(max_batch_size, max_beam_width)),
-        store=SimpleNamespace(beam_search_store=beam_store),
-    )
-    assert get_beam_search_store(sampler) is beam_store
-    assert get_beam_search_store(SimpleNamespace()) is None
-    assert get_beam_search_store(Mock()) is None
+def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypatch):
+    """BeamSearchStore.cba is eagerly allocated on the sampling rank and omitted on non-last PP ranks."""
+    import torch
 
-    creator = _new_cache_creator()
-    creator._mapping = Mapping(world_size=1, tp_size=1, pp_size=1)
-    creator._max_batch_size = max_batch_size
-    creator._llm_args = SimpleNamespace(disable_overlap_scheduler=False)
-    creator._model_engine = SimpleNamespace(
-        model=SimpleNamespace(
-            model_config=SimpleNamespace(pretrained_config=SimpleNamespace(vocab_size=vocab_size))
+    from tensorrt_llm._torch.pyexecutor.sampler import sampler as sampler_mod
+    from tensorrt_llm._torch.pyexecutor.sampler.beam_search import BeamSearchStore
+
+    orig_empty = torch.empty
+    orig_create = BeamSearchStore.create
+
+    def _cpu_empty(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return orig_empty(*args, **kwargs)
+
+    def _cpu_int_tensor(shape, device="cuda"):
+        return torch.empty(shape, device="cpu", dtype=torch.int32)
+
+    def _cpu_beam_create(
+        *, cache_indirection_shape, max_num_sequences, max_beam_width, device="cuda"
+    ):
+        return orig_create(
+            cache_indirection_shape=cache_indirection_shape,
+            max_num_sequences=max_num_sequences,
+            max_beam_width=max_beam_width,
+            device="cpu",
         )
-    )
-    py_executor = SimpleNamespace(sampler=sampler)
 
-    expected_cba = (
-        max_batch_size * max_beam_width * max_seq_len * 12
-        + max_batch_size * max_beam_width * 12
-        + max_batch_size * 4
-    )
-    assert get_unmaterialized_beam_cba_bytes(beam_store) == expected_cba
-    assert creator._get_penalty_workspace_reserve(py_executor) == expected_cba
+    monkeypatch.setattr(sampler_mod.torch, "empty", _cpu_empty)
+    monkeypatch.setattr(sampler_mod, "int_tensor", _cpu_int_tensor)
+    monkeypatch.setattr(BeamSearchStore, "create", staticmethod(_cpu_beam_create))
 
-    # Once ensure_cba() runs, the real tensors are already counted in peak memory -> reserve 0.
-    cba = beam_store.ensure_cba()
-    actual_bytes = sum(
-        t.numel() * t.element_size()
-        for t in (
-            cba.cba_tokens,
-            cba.cba_cum_log_probs,
-            cba.cba_normed_scores,
-            cba.cba_lengths,
-            cba.cba_caps,
-            cba.original_log_probs,
-            cba.cba_log_probs,
-        )
-    )
-    assert actual_bytes == expected_cba
-    assert get_unmaterialized_beam_cba_bytes(beam_store) == 0
-    assert creator._get_penalty_workspace_reserve(py_executor) == 0
-
-    # Similarly, once PenaltyStore.counts_cuda is already materialized, do not double-reserve.
-    seats_with_headroom = 2 * max_batch_size
-    pstore = _penalty_store(seats_with_headroom, max_beam_width)
-    p_exec = SimpleNamespace(sampler=_sampler_with(pstore))
-    assert creator._get_penalty_workspace_reserve(p_exec) > 0
-    pstore.ensure_workspace(vocab_size=vocab_size, needs_prefix=False)
-    assert creator._get_penalty_workspace_reserve(p_exec) == 0
+    for is_sampling_rank in (True, False):
+        dummy = object.__new__(sampler_mod.TorchSampler)
+        dummy.max_beam_width = 4
+        dummy.max_num_sequences = 2
+        dummy.NEW_TOKENS_SHAPE = (1, 3, 4)
+        dummy.LOGPROBS_SHAPE = (2, 1, 4)
+        dummy.CACHE_INDIRECTION_SHAPE = (2, 4, 16)
+        dummy._log_probs = SimpleNamespace(TOPK_LOGPROBS_SHAPE=(2, 0))
+        dummy._is_sampling_rank = is_sampling_rank
+        store = dummy._create_store()
+        assert store.beam_search_store is not None
+        if is_sampling_rank:
+            assert store.beam_search_store.cba is not None
+            assert store.beam_search_store.cba.cba_tokens.shape == (2, 4, 16)
+        else:
+            assert store.beam_search_store.cba is None
 
 
 def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):

@@ -1145,39 +1145,38 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     ]
     assert not claims_mod._claimed_owners
 
-    # 9. Sampler lazy serving-time buffers (PenaltyStore, EmbeddingBiasCache, BeamSearchStore.cba)
-    #    are weakly attributed under Category.SAMPLER ("sampler") without keeping the sampler alive.
-    from tensorrt_llm._torch.memory.monitor.claims import claim_sampler_runtime
+    # 9. Sampler lazy serving-time buffers (PenaltyStore, EmbeddingBiasCache) are weakly
+    #    attributed under Category.SAMPLER ("sampler") without keeping the sampler alive.
+    from tensorrt_llm._torch.memory.monitor.claims import (
+        _collect_sampler_runtime_pointers,
+        claim_sampler_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyStore
+    from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import (
+        EmbeddingBiasCache,
+        _SparseBiasAllocation,
+    )
 
     p_counts_addr = 0x7600_0000
     p_prefix_addr = 0x7700_0000
     bias_shared_addr = 0x7800_0000
     bias_meta_addr = 0x7900_0000
-    cba_tok_addr = 0x7A00_0000
-    cba_lp_addr = 0x7B00_0000
     shared_bias_tensor = _fake_cuda(bias_shared_addr)
+    real_penalty_store = PenaltyStore.create(max_num_sequences=2, max_beam_width=1, device="cpu")
+    real_penalty_store.ensure_workspace(vocab_size=8, needs_prefix=True)
+    real_penalty_store.counts_cuda = _fake_cuda(p_counts_addr)
+    real_penalty_store.presence_prefix_cuda = _fake_cuda(p_prefix_addr)
+    real_bias_cache = EmbeddingBiasCache(vocab_size=8, device=torch.device("cpu"))
+    shared_alloc = _SparseBiasAllocation(
+        tensor=shared_bias_tensor, data_ptr=bias_shared_addr, count=4
+    )
+    real_bias_cache._slot_allocations[0] = shared_alloc
+    real_bias_cache._slot_allocations[1] = shared_alloc
+    real_bias_cache._cached_batch_meta = _fake_cuda(bias_meta_addr)
+
     fake_sampler = _WeakObj(
-        _penalty_handler=SimpleNamespace(
-            store=SimpleNamespace(
-                counts_cuda=_fake_cuda(p_counts_addr),
-                presence_prefix_cuda=_fake_cuda(p_prefix_addr),
-            )
-        ),
-        _embedding_bias_cache=SimpleNamespace(
-            _slot_allocations={
-                0: SimpleNamespace(tensor=shared_bias_tensor),
-                1: SimpleNamespace(tensor=shared_bias_tensor),
-            },
-            _cached_batch_meta=_fake_cuda(bias_meta_addr),
-        ),
-        store=SimpleNamespace(
-            beam_search_store=SimpleNamespace(
-                cba=SimpleNamespace(
-                    cba_tokens=_fake_cuda(cba_tok_addr),
-                    cba_log_probs=_fake_cuda(cba_lp_addr),
-                )
-            )
-        ),
+        _penalty_handler=SimpleNamespace(store=real_penalty_store),
+        _embedding_bias_cache=real_bias_cache,
     )
     assert claim_sampler_runtime(fake_sampler) is True
     sampler_claims = claimed_runtime_storages(device_index=0)
@@ -1186,21 +1185,55 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
         p_prefix_addr,
         bias_shared_addr,
         bias_meta_addr,
-        cba_tok_addr,
-        cba_lp_addr,
     ):
         assert (addr, "sampler") in sampler_claims
     # Deduplicated bias tensor shared across two slots must only be claimed once.
     assert sampler_claims.count((bias_shared_addr, "sampler")) == 1
+
+    # Also check real CPU PenaltyStore + EmbeddingBiasCache instances directly against
+    # _collect_sampler_runtime_pointers so field renames in production classes break this test.
+    cpu_pstore = PenaltyStore.create(max_num_sequences=2, max_beam_width=1, device="cpu")
+    cpu_pstore.ensure_workspace(vocab_size=8, needs_prefix=True)
+    cpu_bias_cache = EmbeddingBiasCache(vocab_size=8, device=torch.device("cpu"))
+    cpu_bias_tensor = torch.zeros(4, dtype=torch.float32)
+    cpu_bias_meta = torch.zeros(3, dtype=torch.int64)
+    cpu_bias_cache._slot_allocations[0] = _SparseBiasAllocation(
+        tensor=cpu_bias_tensor, data_ptr=cpu_bias_tensor.data_ptr(), count=4
+    )
+    cpu_bias_cache._cached_batch_meta = cpu_bias_meta
+    visited_tensors: list[torch.Tensor] = []
+    with monkeypatch.context() as mp_collect:
+        mp_collect.setattr(
+            claims_mod,
+            "_append_storage_span",
+            lambda _found, tensor, _label, device_index=None: visited_tensors.append(tensor),
+        )
+        _collect_sampler_runtime_pointers(
+            SimpleNamespace(
+                _penalty_handler=SimpleNamespace(store=cpu_pstore),
+                _embedding_bias_cache=cpu_bias_cache,
+            ),
+            [],
+            "sampler",
+            None,
+        )
+    for expected_tensor in (
+        cpu_pstore.counts_cuda,
+        cpu_pstore.presence_prefix_cuda,
+        cpu_bias_tensor,
+        cpu_bias_meta,
+    ):
+        assert any(t is expected_tensor for t in visited_tensors)
+
     sampler_by_tag, _ = live_attribution(
         TagSnapshot(supported=True),
-        [{"segment_pool_id": (0, 0), "blocks": [_blk(p_counts_addr), _blk(cba_tok_addr)]}],
+        [{"segment_pool_id": (0, 0), "blocks": [_blk(p_counts_addr), _blk(bias_shared_addr)]}],
         device_index=0,
     )
     assert sampler_by_tag.get("sampler") == 2 * size
     sampler_entries = [e for e in _tag_entries(sampler_by_tag) if e.category is Category.SAMPLER]
     assert len(sampler_entries) == 1 and sampler_entries[0].size_bytes == 2 * size
-    del fake_sampler, shared_bias_tensor
+    del fake_sampler, shared_bias_tensor, real_penalty_store, real_bias_cache, shared_alloc
     gc.collect()
     assert not [
         p
@@ -1211,8 +1244,6 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
             p_prefix_addr,
             bias_shared_addr,
             bias_meta_addr,
-            cba_tok_addr,
-            cba_lp_addr,
         )
     ]
     assert not claims_mod._claimed_owners
