@@ -8119,6 +8119,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         4,
         1, true
     )
+    // Qwen4-35B-A3B NVFP4 modeling_v2 AgentX con352 single-server component cases
+    // (ctx_only and gen_only_no_context): one case per split, each case every 4 post-merge builds.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-AgentX-Qwen4-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_qwen4_agentx",
+        2,
+        4,
+        1, true
+    )
     fullSet += SBSASlurmTestConfigs.keySet()
     SBSASlurmTestConfigs = cbtsResizeSplits(SBSASlurmTestConfigs)
 

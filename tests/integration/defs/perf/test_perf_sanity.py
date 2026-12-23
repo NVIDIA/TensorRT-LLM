@@ -4882,11 +4882,11 @@ class AggrGenOnlyNoContextCmds(NamedTuple):
         )
         return server_logs
 
-    def _write_proxy_config(self, server_idx: int, gen_urls: List[str]) -> str:
+    def _write_proxy_config(self, server_idx: int, gen_urls: List[str], port: int = 0) -> str:
         """Write the proxy's config: zero context servers, one generation server."""
         server_config = {
             "hostname": "localhost",
-            "port": 0,
+            "port": port,
             "backend": "pytorch",
             "internal_request_auth_key": self.internal_request_auth_key,
             "context_servers": {
@@ -4916,6 +4916,18 @@ class AggrGenOnlyNoContextCmds(NamedTuple):
                     f"server_config_extra may not override harness-owned keys {clobbered}: "
                     "the port is kernel-assigned and reported back via --report_addr, and "
                     "the server urls are discovered at runtime."
+                )
+            if self.server_config_extra.get("disagg_coordinator_url"):
+                raise RuntimeError(
+                    "server_config_extra sets disagg_coordinator_url, which delegates to a "
+                    "coordinator perf-sanity does not start. Remove the key; num_workers > 1 "
+                    "uses the coordinator trtllm-serve spawns with the fleet."
+                )
+            if disagg_server_num_workers(self.server_config_extra) > 1 and port == 0:
+                raise RuntimeError(
+                    "server_config_extra sets num_workers > 1, which selects a disaggregated "
+                    "server fleet; trtllm-serve refuses port 0 for a fleet. Callers must reserve "
+                    "the public port and pass it via port=."
                 )
             server_config.update(copy.deepcopy(self.server_config_extra))
         if self.perf_metrics_output_dir:
@@ -4988,19 +5000,32 @@ class AggrGenOnlyNoContextCmds(NamedTuple):
                     )
                 gen_host, gen_port = wait_for_reported_addr(gen_addr_path, self.timeout, gen_proc)
 
-                self._write_proxy_config(server_idx, [f"{gen_host}:{gen_port}"])
                 proxy_addr_path = os.path.join(
                     self.test_output_dir, f"DISAGG_SERVER.{server_idx}.addr"
                 )
                 if os.path.exists(proxy_addr_path):
                     os.remove(proxy_addr_path)
-                proxy_cmd = disagg_cmd + ["--report_addr", proxy_addr_path]
-                print_info(f"Starting disagg proxy. cmd is {proxy_cmd}")
-                proxy_log_path = os.path.join(self.test_output_dir, "disagg_server.log")
                 proxy_env = copy.deepcopy(os.environ)
                 if disagg_cfg is not None:
                     proxy_env.update(to_env_dict(disagg_cfg.server_env_var))
                 proxy_env[GEN_ONLY_NO_CONTEXT_ENV] = "1"
+                if disagg_server_num_workers(self.server_config_extra) > 1:
+                    # A fleet's workers share one public port and its coordinator listens on a
+                    # second one; trtllm-serve refuses port 0 / --report_addr for a fleet.
+                    fleet_port = reserve_multi_frontend_port("localhost")
+                    proxy_env["TRTLLM_DISAGG_COORDINATOR_PORT"] = str(
+                        reserve_mpi_worker_port("localhost", purpose="disagg coordinator")
+                    )
+                    self._write_proxy_config(
+                        server_idx, [f"{gen_host}:{gen_port}"], port=fleet_port
+                    )
+                    publish_addr_file(proxy_addr_path, "localhost", fleet_port)
+                    proxy_cmd = disagg_cmd
+                else:
+                    self._write_proxy_config(server_idx, [f"{gen_host}:{gen_port}"])
+                    proxy_cmd = disagg_cmd + ["--report_addr", proxy_addr_path]
+                print_info(f"Starting disagg proxy. cmd is {proxy_cmd}")
+                proxy_log_path = os.path.join(self.test_output_dir, "disagg_server.log")
                 with open(proxy_log_path, "w") as proxy_ctx:
                     proxy_proc = subprocess.Popen(
                         proxy_cmd,
@@ -6649,27 +6674,6 @@ def get_aggr_test_cases() -> List[str]:
     return test_cases
 
 
-def offers_gen_only_no_context(config_path: str) -> bool:
-    """Whether a disagg config can run as gen_only_no_context.
-
-    That launch starts its proxy on port 0 with --report_addr, which trtllm-serve
-    refuses for a fleet of disaggregated server workers, so a config that asks
-    for one offers no gen_only_no_context id. A file that cannot be read or
-    parsed, or whose num_workers is not a number, offers the id anyway: ids are
-    generated at import time, and the run of that id reports the error.
-    """
-    try:
-        with open(config_path, "r") as f:
-            text = f.read()
-        # Only a config that names the key can ask for a fleet; skipping the rest
-        # keeps import-time collection from parsing every disagg config.
-        config = yaml.safe_load(text) if "num_workers" in text else None
-        extra = config.get("server_config_extra") if isinstance(config, dict) else None
-        return not isinstance(extra, dict) or disagg_server_num_workers(extra) <= 1
-    except (OSError, yaml.YAMLError, TypeError, ValueError):
-        return True
-
-
 def get_disagg_test_cases() -> List[str]:
     """Generate disagg test cases with benchmark modes."""
     disagg_config_dir = DISAGG_CONFIG_FOLDER
@@ -6705,13 +6709,9 @@ def get_disagg_test_cases() -> List[str]:
                 test_cases.append(f"{test_type}-{label}-{config_yml}")
 
         # ctx_only and gen_only_no_context test cases (use aggr prefix)
-        with_gen_only_no_context = offers_gen_only_no_context(
-            os.path.join(disagg_config_dir, f"{config_yml}.yaml")
-        )
         for test_type in AGG_TEST_TYPES:
             test_cases.append(f"{test_type}-ctx_only-{config_yml}")
-            if with_gen_only_no_context:
-                test_cases.append(f"{test_type}-{GEN_ONLY_NO_CONTEXT_MODE}-{config_yml}")
+            test_cases.append(f"{test_type}-{GEN_ONLY_NO_CONTEXT_MODE}-{config_yml}")
             # Allowlisted, for the same reason the e2e ids are.
             if config_yml in CTX_ONLY_TIME_BREAKDOWN_CONFIGS:
                 label = format_test_label("ctx_only", time_breakdown=True)
