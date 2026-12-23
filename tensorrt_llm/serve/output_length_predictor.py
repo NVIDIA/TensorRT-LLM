@@ -65,7 +65,17 @@ import time
 from array import array
 from bisect import bisect_left, insort
 from collections import OrderedDict, deque
-from typing import TYPE_CHECKING, Any, AsyncIterator, List, Optional, Protocol, Tuple, get_args
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    TypeGuard,
+    get_args,
+)
 
 from tensorrt_llm.llmapi.disagg_utils import OutputLengthPredictorName as PredictorName
 from tensorrt_llm.logger import logger
@@ -80,7 +90,14 @@ if TYPE_CHECKING:
     )
 
     # A request the orchestrator sends to a generation server.
-    GenerationRequest = CompletionRequest | ChatCompletionRequest | ResponsesRequest
+    PriorityRequest = CompletionRequest | ChatCompletionRequest
+    GenerationRequest = PriorityRequest | ResponsesRequest
+
+
+def has_request_priority(request: GenerationRequest) -> TypeGuard[PriorityRequest]:
+    """Check the declared request fields. Extra fields do not enable priority routing."""
+    return "priority" in getattr(type(request), "model_fields", {})
+
 
 PREDICTORS = get_args(PredictorName)
 
@@ -967,7 +984,7 @@ class OutputLengthPriority:
         Never raises: without a prediction (no prompt tokens, a coordinator error or timeout) the
         request gets the prior's priority.
         """
-        if "priority" not in getattr(type(gen_req), "model_fields", {}):
+        if not has_request_priority(gen_req):
             return None
         conv_id, isl = request_inputs(gen_req)
         if isl is None:
@@ -997,11 +1014,11 @@ class OutputLengthPriority:
 
     def assign_prior(self, gen_req: GenerationRequest) -> None:
         """Give a request served without a context phase the prior's priority (nothing is learned)."""
-        if "priority" in getattr(type(gen_req), "model_fields", {}):
+        if has_request_priority(gen_req):
             gen_req.priority = self.prior_priority
 
     @staticmethod
-    def _request_usage(gen_req: GenerationRequest, ticket: _Ticket) -> None:
+    def _request_usage(gen_req: PriorityRequest, ticket: _Ticket) -> None:
         if not getattr(gen_req, "stream", False):
             return
         options = getattr(gen_req, "stream_options", None)
@@ -1028,7 +1045,7 @@ class OutputLengthPriority:
         self.assigned += 1
         self._maybe_log_stats()
 
-    def _miss(self, gen_req: GenerationRequest, reason: str) -> None:
+    def _miss(self, gen_req: PriorityRequest, reason: str) -> None:
         self.missing += 1
         gen_req.priority = self.prior_priority
         if throttled(self.missing):

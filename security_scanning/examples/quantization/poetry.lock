@@ -473,18 +473,18 @@ files = [
 
 [[package]]
 name = "boto3"
-version = "1.45.6"
+version = "1.45.7"
 description = "The AWS SDK for Python (Boto3)"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "boto3-1.45.6-py3-none-any.whl", hash = "sha256:c74d218881508c21cd38632e5dad9e916b5c6a85527d210fdf8450cc9e399faf"},
-    {file = "boto3-1.45.6.tar.gz", hash = "sha256:273fbfef97ca968fbe2accbaab1ca59ae5a367083ef3ac6d5bd5721e01e4ca14"},
+    {file = "boto3-1.45.7-py3-none-any.whl", hash = "sha256:b9d0a13ee218f57a56d29d179af3d1f32b44ee60780cab62594648bb99a881eb"},
+    {file = "boto3-1.45.7.tar.gz", hash = "sha256:dca529420c690925ab33b4ff2e1e73902800ffd2dc97a2306f9c00685d14b2cd"},
 ]
 
 [package.dependencies]
-botocore = ">=1.45.6,<1.46.0"
+botocore = ">=1.45.7,<1.46.0"
 jmespath = ">=0.7.1,<2.0.0"
 s3transfer = ">=0.19.0,<0.20.0"
 
@@ -493,14 +493,14 @@ crt = ["botocore[crt] (>=1.21.0,<2.0a0)"]
 
 [[package]]
 name = "botocore"
-version = "1.45.6"
+version = "1.45.7"
 description = "Low-level, data-driven core of boto 3."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "botocore-1.45.6-py3-none-any.whl", hash = "sha256:60cb9947081ac55aff1c9a8de6adfb5e54a3684d927719c76ced6a3112d9c846"},
-    {file = "botocore-1.45.6.tar.gz", hash = "sha256:9f5d6e7e005b4823eecaf7473332bcf6807c7894f76a69d5c022719c21d7718d"},
+    {file = "botocore-1.45.7-py3-none-any.whl", hash = "sha256:dd1e5b2b43fa5025d6e6ad326cec4abe18b5513e34716a41ae540597afaf6d75"},
+    {file = "botocore-1.45.7.tar.gz", hash = "sha256:792a8b1e0bb8b8468be4f75520410ab484f39d17a735eff4ea3a1c84388da3e6"},
 ]
 
 [package.dependencies]
@@ -1031,14 +1031,14 @@ all = ["cuda-toolkit (==13.*)", "cuda-toolkit[cufile] (==13.*) ; sys_platform ==
 
 [[package]]
 name = "cuda-pathfinder"
-version = "1.10.1"
+version = "1.10.2"
 description = "Pathfinder for CUDA components"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 markers = "platform_system == \"Linux\""
 files = [
-    {file = "cuda_pathfinder-1.10.1-py3-none-any.whl", hash = "sha256:54c5ae13b720864004609693c8db3f239e64ff16639a47a183ca85796e94605e"},
+    {file = "cuda_pathfinder-1.10.2-py3-none-any.whl", hash = "sha256:8852df4715c81592b3eda8aa51dc5c1303116507eda5f4e0250305628ae8c8af"},
 ]
 
 [[package]]
@@ -2090,14 +2090,14 @@ numpy = ">=1.13.1"
 
 [[package]]
 name = "gdown"
-version = "7.0.0"
+version = "7.0.1"
 description = "Google Drive Public File/Folder Downloader"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "gdown-7.0.0-py3-none-any.whl", hash = "sha256:6559a0a326f4903183d00469ce1eebf14d4880e28200f6ddb1ff4f6f1a2ec04a"},
-    {file = "gdown-7.0.0.tar.gz", hash = "sha256:6e6d45ae0258049735a3d18c25cb1de4add9bf672e0c4bb11c53cd0cc9a270c4"},
+    {file = "gdown-7.0.1-py3-none-any.whl", hash = "sha256:4810e3a622595d8a3885e599a6f5538f6cd7fa92e91258e7d2f47bacac45e650"},
+    {file = "gdown-7.0.1.tar.gz", hash = "sha256:c47e37cb7dbeec4f98af17591eded9526b3b725941f726bf90df69d481e15125"},
 ]
 
 [package.dependencies]
@@ -6359,14 +6359,14 @@ files = [
 
 [[package]]
 name = "pygments"
-version = "2.21.0"
+version = "2.21.1"
 description = "Pygments is a syntax highlighting package written in Python."
 optional = false
 python-versions = ">=3.9"
 groups = ["main"]
 files = [
-    {file = "pygments-2.21.0-py3-none-any.whl", hash = "sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"},
-    {file = "pygments-2.21.0.tar.gz", hash = "sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c"},
+    {file = "pygments-2.21.1-py3-none-any.whl", hash = "sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6"},
+    {file = "pygments-2.21.1.tar.gz", hash = "sha256:53c6f74de0141a082ac434e208b3f467b4698804b75b40e5e1570f331b04243d"},
 ]
 
 [package.extras]

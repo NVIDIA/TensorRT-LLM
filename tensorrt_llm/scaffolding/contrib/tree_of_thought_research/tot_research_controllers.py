@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
 import json
@@ -18,10 +20,10 @@ from tensorrt_llm.scaffolding.scaffolding_llm import ScaffoldingLlm
 from tensorrt_llm.scaffolding.task import (
     AssistantMessage,
     ChatTask,
+    GenerationTask,
     MCPCallTask,
     OpenAIToolDescription,
     SystemMessage,
-    Task,
     UserMessage,
 )
 from tensorrt_llm.scaffolding.task_collection import (
@@ -139,7 +141,7 @@ class TOTResearchController(Controller):
             complete_score_threshold=self.complete_score_threshold,
         )
 
-    def process(self, tasks: list[Task], **kwargs):
+    def process(self, tasks: list[GenerationTask], **kwargs):
         assert len(tasks) == 1, "TOTResearchController only supports one task"
         question = getattr(tasks[0], "input_str", None) or str(tasks[0])
         root = _TOTBranch(
@@ -159,6 +161,7 @@ class TOTResearchController(Controller):
                 [[task] for task, _, _ in expansion_tasks],
                 [{} for _ in expansion_tasks],
                 branch_paths=[branch_path for _, _, branch_path in expansion_tasks],
+                publish_output=False,
             )
 
             candidates: list[_TOTBranch] = []
@@ -169,6 +172,7 @@ class TOTResearchController(Controller):
                 yield ParallelProcess.from_generators(
                     [self._run_tool(candidate, question)],
                     branch_paths=[candidate.branch_path],
+                    publish_output=False,
                 )
                 candidate.observation = _truncate_text(
                     candidate.observation,
@@ -189,6 +193,7 @@ class TOTResearchController(Controller):
                 [[task] for task in eval_tasks],
                 [{} for _ in eval_tasks],
                 branch_paths=[branch.branch_path for branch in candidates],
+                publish_output=False,
             )
             for branch, eval_task in zip(candidates, eval_tasks):
                 branch.evaluation = eval_task.last_assistant_content()

@@ -665,13 +665,13 @@ minimal-sysctk13 = ["cuda-bindings (>=13.5.0,<14)"]
 
 [[package]]
 name = "cuda-pathfinder"
-version = "1.10.1"
+version = "1.10.2"
 description = "Pathfinder for CUDA components"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "cuda_pathfinder-1.10.1-py3-none-any.whl", hash = "sha256:54c5ae13b720864004609693c8db3f239e64ff16639a47a183ca85796e94605e"},
+    {file = "cuda_pathfinder-1.10.2-py3-none-any.whl", hash = "sha256:8852df4715c81592b3eda8aa51dc5c1303116507eda5f4e0250305628ae8c8af"},
 ]
 
 [[package]]
@@ -2498,22 +2498,20 @@ files = [
 
 [[package]]
 name = "protobuf"
-version = "6.33.6"
+version = "7.37.1"
 description = ""
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "protobuf-6.33.6-cp310-abi3-win32.whl", hash = "sha256:7d29d9b65f8afef196f8334e80d6bc1d5d4adedb449971fefd3723824e6e77d3"},
-    {file = "protobuf-6.33.6-cp310-abi3-win_amd64.whl", hash = "sha256:0cd27b587afca21b7cfa59a74dcbd48a50f0a6400cfb59391340ad729d91d326"},
-    {file = "protobuf-6.33.6-cp39-abi3-macosx_10_9_universal2.whl", hash = "sha256:9720e6961b251bde64edfdab7d500725a2af5280f3f4c87e57c0208376aa8c3a"},
-    {file = "protobuf-6.33.6-cp39-abi3-manylinux2014_aarch64.whl", hash = "sha256:e2afbae9b8e1825e3529f88d514754e094278bb95eadc0e199751cdd9a2e82a2"},
-    {file = "protobuf-6.33.6-cp39-abi3-manylinux2014_s390x.whl", hash = "sha256:c96c37eec15086b79762ed265d59ab204dabc53056e3443e702d2681f4b39ce3"},
-    {file = "protobuf-6.33.6-cp39-abi3-manylinux2014_x86_64.whl", hash = "sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593"},
-    {file = "protobuf-6.33.6-cp39-cp39-win32.whl", hash = "sha256:bd56799fb262994b2c2faa1799693c95cc2e22c62f56fb43af311cae45d26f0e"},
-    {file = "protobuf-6.33.6-cp39-cp39-win_amd64.whl", hash = "sha256:f443a394af5ed23672bc6c486be138628fbe5c651ccbc536873d7da23d1868cf"},
-    {file = "protobuf-6.33.6-py3-none-any.whl", hash = "sha256:77179e006c476e69bf8e8ce866640091ec42e1beb80b213c3900006ecfba6901"},
-    {file = "protobuf-6.33.6.tar.gz", hash = "sha256:a6768d25248312c297558af96a9f9c929e8c4cee0659cb07e780731095f38135"},
+    {file = "protobuf-7.37.1-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:e68478a816f168492354ee05fea56fd114ecf3d19014a9e8bd2afb15ecb82713"},
+    {file = "protobuf-7.37.1-cp310-abi3-manylinux2014_aarch64.whl", hash = "sha256:c494ba8431716cae99d878cf5c7bacb778e4037b0da3c9b060e93e799705801b"},
+    {file = "protobuf-7.37.1-cp310-abi3-manylinux2014_s390x.whl", hash = "sha256:df4e4918134e239a426cc4299403cb00c1ea09675929037f54b7505728307b9e"},
+    {file = "protobuf-7.37.1-cp310-abi3-manylinux2014_x86_64.whl", hash = "sha256:bd78ca54d30a0569dafd4230d20891906145c06a98343e83bf71b186fca81417"},
+    {file = "protobuf-7.37.1-cp310-abi3-win32.whl", hash = "sha256:f2451de396a6af66a83f30ee5fdbbe45bd3d1e85f5c3b56b30715140560e5a5e"},
+    {file = "protobuf-7.37.1-cp310-abi3-win_amd64.whl", hash = "sha256:95e9203bdda228df098d4edee78602d00d31939189cddebd488e2c3990834cc8"},
+    {file = "protobuf-7.37.1-py3-none-any.whl", hash = "sha256:4bd055200f6efc2ce1a7bdfc73c9849092b2c12b3a3f6be4d39cc1d1c4a7331d"},
+    {file = "protobuf-7.37.1.tar.gz", hash = "sha256:31850dc4fd9169be656bcf8f02821cf58f952e50470e5d528490e07d0cdf6019"},
 ]
 
 [[package]]
@@ -2706,14 +2704,14 @@ typing-extensions = ">=4.16.0"
 
 [[package]]
 name = "pygments"
-version = "2.21.0"
+version = "2.21.1"
 description = "Pygments is a syntax highlighting package written in Python."
 optional = false
 python-versions = ">=3.9"
 groups = ["main"]
 files = [
-    {file = "pygments-2.21.0-py3-none-any.whl", hash = "sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"},
-    {file = "pygments-2.21.0.tar.gz", hash = "sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c"},
+    {file = "pygments-2.21.1-py3-none-any.whl", hash = "sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6"},
+    {file = "pygments-2.21.1.tar.gz", hash = "sha256:53c6f74de0141a082ac434e208b3f467b4698804b75b40e5e1570f331b04243d"},
 ]
 
 [package.extras]
@@ -3416,13 +3414,13 @@ files = [
 
 [[package]]
 name = "tritonclient"
-version = "2.75.0"
+version = "2.76.0"
 description = "Python client library and utilities for communicating with Triton Inference Server"
 optional = false
 python-versions = ">=3.9"
 groups = ["main"]
 files = [
-    {file = "tritonclient-2.75.0-py3-none-any.whl", hash = "sha256:ccd947c1b9972b845db3e482d5f884fb60b2b2cef66e1c1933962a1f985ca008"},
+    {file = "tritonclient-2.76.0-py3-none-any.whl", hash = "sha256:a12a09f9fcf520f751a7f2f30e519ad9bc47c731d597451969f56fa39dcb783d"},
 ]
 
 [package.dependencies]
@@ -3430,19 +3428,19 @@ aiohttp = {version = ">=3.8.1,<4.0.0", optional = true, markers = "extra == \"al
 cuda-python = {version = "*", optional = true, markers = "extra == \"all\""}
 geventhttpclient = {version = ">=2.3.3", optional = true, markers = "extra == \"all\""}
 greenlet = {version = "<3.4.0", optional = true, markers = "extra == \"all\""}
-grpcio = {version = ">=1.81.1", optional = true, markers = "extra == \"all\""}
+grpcio = {version = ">=1.86.0", optional = true, markers = "extra == \"all\""}
 ml-dtypes = "<=0.5.4"
 numpy = ">=1.19.1"
 packaging = {version = ">=14.1", optional = true, markers = "extra == \"all\""}
 perf-analyzer = {version = "*", optional = true, markers = "extra == \"all\""}
-protobuf = {version = ">=6.30.0,<7.0", optional = true, markers = "extra == \"all\""}
+protobuf = {version = ">=7.35.1,<8.0", optional = true, markers = "extra == \"all\""}
 python-rapidjson = ">=0.9.1"
 urllib3 = ">=2.0.7"
 
 [package.extras]
-all = ["aiohttp (>=3.8.1,<4.0.0)", "cuda-python", "geventhttpclient (>=2.3.3)", "greenlet (<3.4.0)", "grpcio (>=1.81.1)", "numpy (>=1.19.1)", "packaging (>=14.1)", "perf-analyzer", "protobuf (>=6.30.0,<7.0)", "python-rapidjson (>=0.9.1)"]
+all = ["aiohttp (>=3.8.1,<4.0.0)", "cuda-python", "geventhttpclient (>=2.3.3)", "greenlet (<3.4.0)", "grpcio (>=1.86.0)", "numpy (>=1.19.1)", "packaging (>=14.1)", "perf-analyzer", "protobuf (>=7.35.1,<8.0)", "python-rapidjson (>=0.9.1)"]
 cuda = ["cuda-python"]
-grpc = ["grpcio (>=1.81.1)", "numpy (>=1.19.1)", "packaging (>=14.1)", "protobuf (>=6.30.0,<7.0)", "python-rapidjson (>=0.9.1)"]
+grpc = ["grpcio (>=1.86.0)", "numpy (>=1.19.1)", "packaging (>=14.1)", "protobuf (>=7.35.1,<8.0)", "python-rapidjson (>=0.9.1)"]
 http = ["aiohttp (>=3.8.1,<4.0.0)", "geventhttpclient (>=2.3.3)", "greenlet (<3.4.0)", "numpy (>=1.19.1)", "python-rapidjson (>=0.9.1)"]
 perf-analyzer = ["perf-analyzer"]
 
@@ -3759,4 +3757,4 @@ testing = ["coverage[toml]", "zope.event", "zope.testing"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "3accc5a2b1f1e83f59f87bab2565902d2839713febc2b4330bdc5f5053d5883f"
+content-hash = "b0cd858c8ef01ce3fd78283071b6a9ec5184f35108604abd13be8cc04ad1e348"

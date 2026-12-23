@@ -11,7 +11,8 @@ import uuid
 from collections.abc import AsyncGenerator, Mapping
 from copy import copy
 from dataclasses import dataclass
-from typing import Any, List, Literal, Optional, OrderedDict, Tuple, Union
+from typing import (TYPE_CHECKING, Any, List, Literal, Optional, OrderedDict,
+                    Protocol, Tuple, TypeGuard, Union)
 
 from openai.types.responses import (ResponseContentPartAddedEvent,
                                     ResponseContentPartDoneEvent,
@@ -53,6 +54,7 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
+from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
 from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.llmapi.reasoning import (BaseReasoningParser,
                                            ReasoningParserFactory,
@@ -70,10 +72,9 @@ from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
 from tensorrt_llm.serve.disagg_auth import is_context_only_disagg_params
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
-    InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
-    OutputTokensDetails, ReasoningAssistantMessage, ResponseInputOutputItem,
-    ResponsesRequest, ResponsesResponse, ResponseUsage,
-    StreamingResponsesResponse,
+    InputTokensDetails, NamespacedFunctionToolParam, OutputTokensDetails,
+    ReasoningAssistantMessage, ResponseInputOutputItem, ResponsesRequest,
+    ResponsesResponse, ResponseUsage, StreamingResponsesResponse,
     _response_format_text_config_to_guided_decoding_params,
     to_disaggregated_params)
 from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
@@ -91,6 +92,9 @@ from tensorrt_llm.serve.serving_extensions import (
 from tensorrt_llm.serve.web_search import load_web_search_config
 
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
+
+if TYPE_CHECKING:
+    from openai.types.responses import ResponseStreamEvent
 
 # yapf: enable
 
@@ -443,10 +447,10 @@ class ConversationHistoryStore:
 
         is_harmony_conversation = isinstance(conversation[0], Message)
 
-        def get_first_conversation_range_harmony():
+        def get_first_conversation_range_harmony(messages: list[Message]):
             start_index = 0
             end_index = 0
-            for i, msg in enumerate(conversation):
+            for i, msg in enumerate(messages):
                 if msg.author.role == Role.USER:
                     start_index = i
                 elif msg.channel == "final":
@@ -455,10 +459,11 @@ class ConversationHistoryStore:
 
             return start_index, end_index
 
-        def get_first_conversation_range():
+        def get_first_conversation_range(
+                messages: list[ChatCompletionMessageParam]):
             start_index = 0
             end_index = 0
-            for i, msg in enumerate(conversation):
+            for i, msg in enumerate(messages):
                 if msg.get("role", "") == "user":
                     start_index = i
                 elif msg.get("role", "") == "assistant":
@@ -469,9 +474,10 @@ class ConversationHistoryStore:
 
         start_index, end_index = 0, 0
         if is_harmony_conversation:
-            start_index, end_index = get_first_conversation_range_harmony()
+            start_index, end_index = get_first_conversation_range_harmony(
+                conversation)
         else:
-            start_index, end_index = get_first_conversation_range()
+            start_index, end_index = get_first_conversation_range(conversation)
 
         del conversation[start_index:end_index + 1]
 
@@ -626,6 +632,7 @@ def _parse_output_message_harmony(message: Message) -> list[ResponseOutputItem]:
         return []
 
     output_items: list[ResponseOutputItem] = []
+    content: TextContent
     recipient = message.recipient
     if recipient is not None and recipient.startswith("browser."):
         if len(message.content) != 1:
@@ -1267,6 +1274,19 @@ def _custom_tool_parameters() -> dict[str, Any]:
     }
 
 
+class _NamedTool(Protocol):
+    """Fields common to function, custom and namespace tools across SDK versions."""
+
+    name: str
+    description: Optional[str]
+
+
+def _is_named_tool(
+        tool: Tool, kind: Literal["function", "custom",
+                                  "namespace"]) -> TypeGuard[_NamedTool]:
+    return getattr(tool, "type", None) == kind
+
+
 def _get_chat_completion_function_tools(
         tools: Optional[list[Tool]]) -> list[ChatCompletionToolsParam]:
     function_tools: list[ChatCompletionToolsParam] = []
@@ -1293,11 +1313,10 @@ def _get_chat_completion_function_tools(
                                             name, description, parameters))
 
     for tool in tools:
-        tool_type = getattr(tool, "type", None)
         if isinstance(tool, FunctionTool):
             function_tools.append(
                 as_function(tool.name, tool.description, tool.parameters))
-        elif tool_type == "namespace":
+        elif _is_named_tool(tool, "namespace"):
             # A namespace groups several function/custom tools under one name.
             # Skipping it drops every tool inside, which is most of an agentic
             # client's toolset: the model then has nothing to call, announces
@@ -1332,7 +1351,7 @@ def _get_chat_completion_function_tools(
                         declared_name=inner_name,
                         declared_description=inner_description,
                     ))
-        elif tool_type in ("custom", ):
+        elif _is_named_tool(tool, "custom"):
             function_tools.append(
                 as_function(tool.name, getattr(tool, "description", None),
                             _custom_tool_parameters()))
@@ -1443,14 +1462,13 @@ def _native_tools_for_chat_template(tools: list[Tool]) -> list[dict[str, Any]]:
     """
     native: list[dict[str, Any]] = []
     for tool in tools:
-        tool_type = getattr(tool, "type", None)
-        if isinstance(tool, FunctionTool) or tool_type == "function":
+        if isinstance(tool, FunctionTool) or _is_named_tool(tool, "function"):
             native.append(
                 _native_function_tool_dict(tool.name,
                                            getattr(tool, "description", None),
                                            getattr(tool, "parameters", None),
                                            _explicit_defer_flag(tool)))
-        elif tool_type == "namespace":
+        elif _is_named_tool(tool, "namespace"):
             members: list[dict[str, Any]] = []
             for inner in getattr(tool, "tools", None) or []:
                 inner_name = getattr(inner, "name", None)
@@ -1486,7 +1504,7 @@ def _native_tools_for_chat_template(tools: list[Tool]) -> list[dict[str, Any]]:
             if ns_flag is not None:
                 entry["defer_loading"] = ns_flag
             native.append(entry)
-        elif tool_type in ("custom", ):
+        elif _is_named_tool(tool, "custom"):
             native.append(
                 _native_function_tool_dict(tool.name,
                                            getattr(tool, "description", None),
@@ -1916,7 +1934,7 @@ def _apply_reasoning_parser(
 
 
 def _whole_text_tool_calls(
-    output: RequestOutput,
+    output: CompletionOutput,
     request: ResponsesRequest,
     helper: "ResponsesStreamingEventsHelper",
     reasoning_parser_id: Optional[str],
@@ -2957,7 +2975,7 @@ def _close_open_item(helper):
 
 
 def _generate_streaming_event(
-    output: RequestOutput,
+    output: CompletionOutput,
     request: ResponsesRequest,
     finished_generation: bool,
     streaming_events_helper: ResponsesStreamingEventsHelper,
@@ -3096,7 +3114,7 @@ def _generate_streaming_event(
 def _generate_streaming_event_harmony(
     harmony_adapter: HarmonyAdapter,
     stream_request_id: str,
-    output: RequestOutput,
+    output: CompletionOutput,
     request: ResponsesRequest,
     streaming_events_helper: ResponsesStreamingEventsHelper,
 ):
@@ -3116,11 +3134,12 @@ def _generate_streaming_event_harmony(
                 # Deal with tool call here
                 pass
             elif previous_item.channel == "analysis":
+                reasoning: TextContent = previous_item.content[0]
                 reasoning_item = ResponseReasoningItem(
                     type="reasoning",
                     content=[
                         Content(
-                            text=previous_item.content[0].text,
+                            text=reasoning.text,
                             type="reasoning_text",
                         ),
                     ],
@@ -3129,14 +3148,15 @@ def _generate_streaming_event_harmony(
                     summary=[],
                 )
                 yield streaming_events_helper.get_reasoning_text_done_event(
-                    previous_item.content[0].text)
+                    reasoning.text)
                 yield streaming_events_helper.get_output_item_done_event(
                     reasoning_item)
 
             elif previous_item.channel == "final":
+                final_text: TextContent = previous_item.content[0]
                 text_content = ResponseOutputText(
                     type="output_text",
-                    text=previous_item.content[0].text,
+                    text=final_text.text,
                     annotations=[],
                 )
 
@@ -3149,7 +3169,7 @@ def _generate_streaming_event_harmony(
                 )
 
                 yield streaming_events_helper.get_text_done_event(
-                    previous_item.content[0].text, [])
+                    final_text.text, [])
                 yield streaming_events_helper.get_content_part_done_event(
                     text_content)
                 yield streaming_events_helper.get_output_item_done_event(
@@ -3243,7 +3263,7 @@ class ResponsesStreamingProcessor:
         self.reasoning_parser = reasoning_parser
         self.tool_parser = tool_parser
 
-    def _send_event(self, event: OpenAIBaseModel):
+    def _send_event(self, event: "ResponseStreamEvent"):
         if hasattr(event, 'sequence_number'):
             event.sequence_number = self.sequence_number
         self.sequence_number += 1

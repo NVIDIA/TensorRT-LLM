@@ -71,7 +71,8 @@ from tensorrt_llm.llmapi.thinking_bad_words import add_thinking_bad_words
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.logger import logger
-from tensorrt_llm.metrics.collector import MetricsCollector
+from tensorrt_llm.metrics.collector import (MetricsCollector,
+                                            speculative_config_info)
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
                                              _start_input_processing,
@@ -893,16 +894,16 @@ class OpenAIServer:
             raise ValueError(
                 "runtime_control_api_key is required when runtime control "
                 "endpoints are enabled")
-        if enable_runtime_control_endpoints and not isinstance(generator, LLM):
-            raise ValueError("Runtime control endpoints require LLM")
-        if (enable_runtime_control_endpoints
-                and generator.args.sleep_config is None):
-            raise ValueError("Runtime control endpoints require sleep_config")
-        if (enable_runtime_control_endpoints
-                and generator.args.num_serve_frontends > 1):
-            raise ValueError(
-                "Runtime control endpoints require num_serve_frontends=1 "
-                "because replay protection is local to each frontend.")
+        if enable_runtime_control_endpoints:
+            if not isinstance(generator, LLM):
+                raise ValueError("Runtime control endpoints require LLM")
+            if generator.args.sleep_config is None:
+                raise ValueError(
+                    "Runtime control endpoints require sleep_config")
+            if generator.args.num_serve_frontends > 1:
+                raise ValueError(
+                    "Runtime control endpoints require num_serve_frontends=1 "
+                    "because replay protection is local to each frontend.")
 
         # A broken built-in extension module must fail the server start, not
         # the first request that consults it.
@@ -1049,7 +1050,11 @@ class OpenAIServer:
             self._launcher_forwarder = LauncherForwarder(
                 multi_frontend_serving.launcher_uds)
             self._launcher_watchdog = AttachedFrontendWatchdog(
-                self._launcher_forwarder, launcher_pid, self._on_launcher_lost)
+                self._launcher_forwarder,
+                launcher_pid,
+                self._on_launcher_lost,
+                health_failures=None if self._is_external_grpc_engine() else 3,
+            )
         self._tokenization_owners: Optional[
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,
@@ -1238,7 +1243,8 @@ class OpenAIServer:
         self.app.state.ops_serving_system = SystemServing(
             model=self.model,
             health_probe=self._health_probe,
-            readiness_probe=self._frontend_is_ready)
+            readiness_probe=self._frontend_is_ready,
+            model_metadata=self._get_model_metadata)
         attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
 
         if self.server_role is ServerRole.MM_ENCODER:
@@ -2306,6 +2312,12 @@ class OpenAIServer:
             return Response(status_code=500,
                             content=f"Generation health check failed: {str(e)}")
 
+    def _get_model_metadata(self) -> Optional[Dict[str, Any]]:
+        args = getattr(self.generator, "args", None)
+        if args is None:
+            return None
+        return {"speculative_config": speculative_config_info(args)}
+
     async def get_iteration_stats(self) -> JSONResponse:
         # Without iteration stats the engine produces none, so there is
         # nothing to wait for.
@@ -2425,8 +2437,18 @@ class OpenAIServer:
                                            "server_first_token_time", None):
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
+            engine_clock_cal = None
+            if self._is_external_grpc_engine():
+                executor = getattr(self.generator, "_executor", None)
+                cal_getter = getattr(executor, "clock_calibration_info", None)
+                if callable(cal_getter):
+                    engine_clock_cal = cal_getter()
             record = build_request_metrics_record(
-                res, raw_request, adjusted_clock=self._adjusted_steady_clock)
+                res,
+                raw_request,
+                adjusted_clock=self._adjusted_steady_clock,
+                engine_clock_calibration=engine_clock_cal,
+            )
             if record is not None and raw_request is not None:
                 raw_request.state.perf_metrics_records.append(record)
         if self.metrics_collector:
@@ -4271,9 +4293,8 @@ class OpenAIServer:
 
         async def create_response(
                 promise: RequestOutput,
-                postproc_params: PostprocParams) -> ResponsesResponse:
+                args: ResponsesAPIPostprocArgs) -> ResponsesResponse:
             await promise.aresult()
-            args = postproc_params.postproc_args
             response = await self._postproc.apply_async(
                 promise,
                 lambda: responses_api_create_response(
@@ -4302,10 +4323,9 @@ class OpenAIServer:
             await self._extract_metrics(promise, raw_request)
             return response
 
-        async def create_streaming_generator(promise: RequestOutput,
-                                             postproc_params: PostprocParams):
-            args = postproc_params.postproc_args
-            streaming_processor = args.streaming_processor
+        async def create_streaming_generator(
+                promise: RequestOutput, postproc_params: PostprocParams,
+                streaming_processor: ResponsesStreamingProcessor):
             initial_responses = streaming_processor.get_initial_responses()
             for initial_response in initial_responses:
                 yield initial_response
@@ -4553,13 +4573,13 @@ class OpenAIServer:
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
-                            create_streaming_generator(promise,
-                                                       postproc_params),
+                            create_streaming_generator(promise, postproc_params,
+                                                       streaming_processor),
                             streaming_processor.get_stream_failed_events,
                         )),
                     media_type="text/event-stream")
             else:
-                response = await create_response(promise, postproc_params)
+                response = await create_response(promise, postproc_args)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
                 if relays_b64 and response.prompt_token_ids is not None:

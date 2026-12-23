@@ -689,6 +689,22 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
 
+* `TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC` defaults to `0`. Only `1` enables it.
+  Dedicated context workers can skip generation admission, receive and cancellation collectives.
+  The executor rejects each generation-only request before scheduling. Other requests continue.
+  Use identical settings on every rank. Set `TRTLLM_DISAGG_ROLE=context` on each executor rank.
+  This role also activates other context-worker behavior. For MPI workers, set both variables in the worker configuration.
+
+  ```yaml
+  context_servers:
+    env_overrides:
+      TRTLLM_DISAGG_ROLE: context
+      TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC: "1"
+  ```
+
+  If you already use top-level `env_overrides`, move the shared settings into both server sections.
+  Leave this switch off for workers that serve both request types.
+
 * `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
   (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their
   KV transfers are complete. The first decode batch can still be partial. A schedule `C1,C2,...`
@@ -780,7 +796,7 @@ measured zero overhead. Diagnostics do not change admission or timeout policy.
 
 *Q. What are the limitations of disaggregated serving in TRT-LLM?*
 
-A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ, and TRT-LLM will handle the heterogeneity of KV cache.
+A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ. TensorRT LLM handles the heterogeneity of the KV cache. Both phases of a request must use the same `schedule_style`. The Python transceiver refuses either mismatched pairing. An unset `schedule_style` counts as `context_first`. On a refusal it writes no KV and fails the transfer and the generation request.
 
 *Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?*
 

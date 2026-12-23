@@ -6,7 +6,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator
-from typing import Any, Callable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
 
 import anyio
 from fastapi.responses import StreamingResponse
@@ -19,9 +19,10 @@ from openai.types.responses import (ResponseCompletedEvent,
 from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
-from tensorrt_llm.serve.openai_protocol import (OpenAIBaseModel,
-                                                ResponsesResponse,
-                                                StreamingResponsesResponse)
+from tensorrt_llm.serve.openai_protocol import ResponsesResponse
+
+if TYPE_CHECKING:
+    from openai.types.responses import ResponseStreamEvent
 
 
 def _stream_terminal_event(
@@ -315,10 +316,10 @@ class ClosingStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            with anyio.CancelScope(shield=True):
-                # Callers supply an async generator, which Starlette stores directly.
-                # pyrefly: ignore [missing-attribute]
-                await self.body_iterator.aclose()
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                with anyio.CancelScope(shield=True):
+                    await close()
 
 
 async def keep_responses_stream_alive(
@@ -373,13 +374,13 @@ async def keep_responses_stream_alive(
         await items.aclose()
 
 
-def _format_sse_event(event: OpenAIBaseModel) -> str:
+def _format_sse_event(event: "ResponseStreamEvent") -> str:
     # by_alias: fields such as text.format.schema go out under their wire name.
     return (f"event: {getattr(event, 'type', 'unknown')}\n"
             f"data: {event.model_dump_json(indent=None, by_alias=True)}\n\n")
 
 
-def _sse_event(event: StreamingResponsesResponse) -> bytes:
+def _sse_event(event: "ResponseStreamEvent") -> bytes:
     return _format_sse_event(event).encode("utf-8")
 
 

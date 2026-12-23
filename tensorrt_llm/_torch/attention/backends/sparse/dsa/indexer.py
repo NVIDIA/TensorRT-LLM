@@ -143,7 +143,12 @@ def _run_mqa_logits(
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
+    from ..deepseek_v4.cache_manager import DeepseekV4CacheManager
+    from .backend import _PageIndexProvider
+    from .cache_manager import DSACacheManager, DSACacheManagerV2
     from .metadata import DSAtrtllmAttentionMetadata
+
+    _IndexerCache = DSACacheManager | DSACacheManagerV2 | DeepseekV4CacheManager
 
 # Optional import: fast-hadamard-transform causes CI build issues (requires wheel+torch pre-installed)
 try:
@@ -271,7 +276,7 @@ def _compute_slot_mappings(
     tokens_per_block: int,
     quant_block_size: int,
     data_bytes_per_token: Optional[int] = None,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute flat byte indices for FP8/FP4 data and scales from global token positions.
 
     Shared by Indexer.prepare() (CPU) and on_update_kv_lens() (GPU) to avoid
@@ -373,9 +378,8 @@ def transform_local_topk_and_prepare_pool_view(
     assert topk_indices.dtype == torch.int32
 
     attn_metadata._ensure_pool_view_cached(local_layer_idx=layer_idx)
-    page_index_scale, layer_offset = (
-        attn_metadata.kv_cache_manager.get_primary_pool_page_index_params(layer_idx)
-    )
+    manager: "_PageIndexProvider" = attn_metadata.kv_cache_manager
+    page_index_scale, layer_offset = manager.get_primary_pool_page_index_params(layer_idx)
 
     if is_generation:
         block_table = attn_metadata._cached_block_table_gen
@@ -1670,7 +1674,8 @@ class Indexer(nn.Module):
         if metadata.kv_cache_manager is None or metadata.slot_mapping_fp8 is None:
             return
 
-        k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+        manager: _IndexerCache = metadata.kv_cache_manager
+        k_cache = manager.get_indexer_k_cache_buffers(self.layer_idx)
 
         num_tokens = k_fp8.shape[0]
 
@@ -1712,7 +1717,8 @@ class Indexer(nn.Module):
             "_gather_k_cache_for_chunk requires extended slot mappings (only available with cached tokens)"
         )
 
-        k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+        manager: _IndexerCache = metadata.kv_cache_manager
+        k_cache = manager.get_indexer_k_cache_buffers(self.layer_idx)
 
         head_dim = self.head_dim // 2 if self.use_fp4 else self.head_dim
         scale_size = 4  # float32 = 4 bytes
@@ -2103,12 +2109,9 @@ class Indexer(nn.Module):
         # 128 (FP8 path) or 32 (MXFP4 path); both round-trip to the same
         # 4-byte scale word per token at index_head_dim=128, so the slot
         # mapping arithmetic is unchanged in either mode.
-        assert metadata.kv_cache_manager is None or metadata.kv_cache_manager.quant_block_size in (
-            32,
-            128,
-        ), (
-            "Unexpected quant_block_size "
-            f"{metadata.kv_cache_manager.quant_block_size if metadata.kv_cache_manager else 'N/A'}"
+        manager: _IndexerCache | None = metadata.kv_cache_manager
+        assert manager is None or manager.quant_block_size in (32, 128), (
+            f"Unexpected quant_block_size {manager.quant_block_size}"
         )
         num_contexts = metadata.num_contexts
         num_generations = metadata.num_generations
@@ -2154,7 +2157,8 @@ class Indexer(nn.Module):
                 # Chunks planned for this rank's share of the queries only are
                 # never split again; their top-k rows are gathered after the loop.
                 batch_q_split = metadata.indexer_prefill_q_split
-                k_cache_4d = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+                prefill_manager: _IndexerCache = metadata.kv_cache_manager
+                k_cache_4d = prefill_manager.get_indexer_k_cache_buffers(self.layer_idx)
                 # FP4 packs two codes per byte so the gathered row holds half
                 # as many bytes as in the FP8 path. The scale (4 bytes) is the
                 # same in both modes because FP4 packs four UE8M0 exponents
@@ -2392,7 +2396,8 @@ class Indexer(nn.Module):
             # Get k cache and call fp8_paged_mqa_logits / fp8_fp4_paged_mqa_logits
             # with prepared decode metadata.
             # [num_blocks, tokens_per_block, 1, head_dim + scale_size]
-            k_cache = metadata.kv_cache_manager.get_indexer_k_cache_buffers(self.layer_idx)
+            decode_manager: _IndexerCache = metadata.kv_cache_manager
+            k_cache = decode_manager.get_indexer_k_cache_buffers(self.layer_idx)
             indexer_max_seq_len = metadata.get_indexer_max_seq_len()
 
             if self.use_cute_dsl_paged_mqa_logits and not metadata.is_ragged_verify:
