@@ -3886,7 +3886,8 @@ def _runtime_t336_producer_tile_v23(
                 scope=prims.MemScope.CLUSTER,
                 relaxed=True,
             )
-        if warp_rebase:
+        # Warp 0 observes each completed PV phase even when no row needs rescaling.
+        if warp_rebase | (warp_idx == ctm.Int32(0)):
             pv_done_li_idx = stream_li_idx - ctm.Int32(1)
             pv_done_slot = pv_done_li_idx % ctm.Int32(SMEM_P4_QK_PIPELINE_SLOTS)
             pv_done_phase = (
@@ -3899,6 +3900,7 @@ def _runtime_t336_producer_tile_v23(
             ):
                 pass
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+        if warp_rebase:
             current_old_scale = _compute_smem_p4_lazy_rebase_scale(lane_rebase, anchor_delta_log2)
             _rescale_smem_p4_resident_o_in_tmem(corr_o_acc_tmem, current_old_scale)
             if prims.elect_sync():
