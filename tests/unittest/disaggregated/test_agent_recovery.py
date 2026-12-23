@@ -1630,6 +1630,7 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
             kv_cache_size_bytes=0,
             _receiver=receiver,
             _sender_endpoints={"ctx", "ctx-unused"} if silent_candidate else {"ctx"},
+            _cancelled_sender_endpoints=set(),
             _sleep_sender_info=None,
             _retirement=None,
             _logical_outcomes=transfer._LogicalOutcomes(),

@@ -315,12 +315,25 @@ class SleepWriterTracker:
             except zmq.ZMQError as error:
                 logger.warning(f"Failed to close retired KV dealer at {dealer.endpoint}: {error}")
 
-    def update_live_cancels(self, session: RxSession, targets: set[str], sent: set[str]) -> None:
-        """A live receive may need its cancellation delivered before close can succeed."""
+    def notify_live_locked(self, session: RxSession, targets: set[str]) -> None:
+        """Queue each live cancel once under the session lock, independently of drain proof."""
+        if session._closed:
+            return
+        targets = targets - session._cancelled_sender_endpoints
+        if not targets:
+            return
+        rid = session.disagg_request_id
+        receiver = session._receiver
+        rank = receiver._registrar.self_rank_info
+        # Pass the identity directly so the nonblocking send needs no session lookup.
+        sent = receiver.send_cancel_to_senders(
+            rid,
+            targets,
+            nonblocking=True,
+            receiver_identity=(rank.instance_name, rank.instance_rank),
+        )
+        session._cancelled_sender_endpoints.update(sent)
         with self._changed:
-            if session._closed:
-                return
-            rid = session.disagg_request_id
             remaining = (self._live_cancels.get(rid, set()) | targets) - sent
             if remaining:
                 self._live_cancels[rid] = remaining
@@ -345,8 +358,9 @@ class SleepWriterTracker:
                 batch.append((key, endpoints, self.pending[key].receiver_identity))
         for rid, endpoints in live:
             session = receiver._get_session(rid)
-            if session is not None and not session._closed:
-                receiver.send_cancel_to_senders(rid, endpoints, nonblocking=True)
+            if session is not None:
+                with session.lock:
+                    self.notify_live_locked(session, endpoints)
         for key, endpoints, identity in batch:
             sent = receiver.send_cancel_to_senders(
                 key[0], endpoints, nonblocking=True, receiver_identity=identity

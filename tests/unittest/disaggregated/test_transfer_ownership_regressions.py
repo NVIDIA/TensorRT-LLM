@@ -3645,7 +3645,14 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
     executor.kv_cache_transceiver = gen
     executor.active_requests = [request]
     executor.canceled_req_ids = []
-    executor.dist = SimpleNamespace(cp_size=1, world_size=1)
+    # The peer completed, but this rank must retain its destination until AUX drains.
+    executor.dist = SimpleNamespace(
+        tp_size=2,
+        cp_size=1,
+        pp_size=1,
+        world_size=2,
+        tp_allgather=Mock(return_value=[([rid], []), ([], [])]),
+    )
     executor.enable_attention_dp = False
     executor._fatal_error = None
     executor._pending_transfer_responses = []
@@ -3683,6 +3690,7 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
 
     gen._open_peer_source = Mock(return_value=SimpleNamespace(session=session, fetch=fetch))
     executor.disagg.receive_gen_init([request])
+    executor.dist.tp_allgather.assert_called_once_with(([rid], []), small_payload=True)
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     executor.disagg.poll_gen_transfers()
     assert gen.has_inflight_transfer(request)
@@ -5931,14 +5939,21 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
         assert KvCacheTransceiverV2._retirement_blocked(session) == (not first)
         if not first:
             # Keep the live session open until its only published writer responds.
-            cancel = receiver._dealers["ctx0"].try_send
-            cancel.reset_mock()
-            cancel.side_effect = [False, True]
-            session.notify_cancel()
-            receiver.drain_rank_info_replies()
-            assert cancel.call_count == 2
-            cancel.assert_called_with([MessageType.CANCEL_SESSION, b"152", b"gen", b"0"])
-            assert not receiver._sleep_tracker._live_cancels
+            with ZMQMessenger("DEALER", "inproc://delayed-writer") as writer:
+                receiver._dealers["ctx0"] = writer
+                receiver._get_or_connect_dealer = receiver._dealers.__getitem__
+                # Leave exactly two slots for one cancel and the next request.
+                for _ in range(writer._socket.getsockopt(transfer_mod.zmq.SNDHWM) - 2):
+                    assert writer.try_send([b"queued"])
+                with writer._lock:
+                    session.notify_cancel()
+                assert receiver._sleep_tracker._live_cancels == {rid: {"ctx0"}}
+                receiver.drain_rank_info_replies()
+                assert not receiver._sleep_tracker._live_cancels
+                session.notify_cancel()
+                assert KvCacheTransceiverV2._retirement_blocked(session)
+                receiver._request_sender_data("ctx0", b"next", b"token", writer=("ctx", 0))
+                assert not writer._socket.poll(0, transfer_mod.zmq.POLLOUT)
     elif backpressure:
         session.cancel_local()
         assert session.resources_drained() == first

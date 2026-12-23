@@ -5981,8 +5981,6 @@ class Receiver(ReceiverBase):
                 sent.add(endpoint)
             except Exception as e:
                 logger.warning(f"send_cancel_to_senders: failed for rid={unique_rid}: {e}")
-        if self._sleep_tracker is not None and session is not None:
-            self._sleep_tracker.update_live_cancels(session, sender_endpoints, sent)
         return sent
 
     def run_without_live_sessions(self, action: Callable[[], None]) -> bool:
@@ -7108,6 +7106,12 @@ class RxSession(RxSessionBase):
                 sender_endpoints = self.capture_cancel_targets()
             with self.lock:
                 self._cancel_notification_started = True
+                if (
+                    isinstance(self._receiver, Receiver)
+                    and self._receiver._sleep_tracker is not None
+                ):
+                    self._receiver._sleep_tracker.notify_live_locked(self, sender_endpoints)
+                    return
             if self._enforce_physical_ownership:
                 sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
             if nonblocking:
@@ -7312,11 +7316,13 @@ class RxSession(RxSessionBase):
                 )
                 pending = tracker.track_closed_session(self) if tracker is not None else ()
                 self._closed = True
-            if tracker is not None and pending and self._sender_endpoints:
-                sent = self._receiver.send_cancel_to_senders(
-                    self.disagg_request_id, self._sender_endpoints, nonblocking=True
-                )
-                tracker.defer_unsent(pending, self._sender_endpoints - sent)
+            if tracker is not None and pending:
+                unsent = self._sender_endpoints - self._cancelled_sender_endpoints
+                if unsent:
+                    sent = self._receiver.send_cancel_to_senders(
+                        self.disagg_request_id, unsent, nonblocking=True
+                    )
+                    tracker.defer_unsent(pending, unsent - sent)
         if self._aux_buffer is not None and self.aux_slot is not None:
             if getattr(self, "_aux_slot_quarantined", False):
                 # The receive retires without a silent writer's auxiliary result, but

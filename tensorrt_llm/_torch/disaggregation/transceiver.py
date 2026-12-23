@@ -2105,8 +2105,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             result = session.wait_complete(blocking=True)
 
             if result == WaitResult.COMPLETED:
-                # Verified-range reuse admission (local verdict; this
-                # blocking path has no cross-rank outcome consensus).
+                # Write coverage is local even when the coordinator aligns receive failures.
                 req.py_kv_transfer_verified = session.kv_write_verified()
                 # KV-transfer timing setters deferred to #15871 (clock-source consistency); size only.
                 req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
