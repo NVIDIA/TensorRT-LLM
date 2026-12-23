@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 class RecoveryWindowPages:
     """Project a private noncommitting ring; its owner zeros it before the first attention use."""
 
-    def __init__(self, admission: WindowAdmission, scratch: _KVCache) -> None:
+    def __init__(
+        self, admission: WindowAdmission, scratch: _KVCache, ring: NDArray[np.int32]
+    ) -> None:
         claim = admission.claim
         cache = claim.cache
         plan = claim.selection.recovery
@@ -34,12 +36,11 @@ class RecoveryWindowPages:
             or scratch.beam_width != 1
             or scratch.num_committed_tokens != 0
             or scratch.history_length != 0
-            or scratch.num_blocks != plan.ring_capacity
+            or scratch.num_blocks
             or cache.num_committed_tokens != claim.matched
         ):
             raise ValueError("Expected the admitted cache and its separate fresh scratch ring")
         group = claim.target_group
-        ring = np.asarray(scratch.get_base_page_indices(group))
         if (
             ring.dtype != np.int32
             or ring.shape != (plan.ring_capacity,)
