@@ -24,11 +24,8 @@ from tensorrt_llm.inputs.qwen4_thinking import (
     normalize_qwen4_reasoning_effort,
 )
 from tensorrt_llm.inputs.utils import apply_chat_template
-from tensorrt_llm.llmapi.reasoning_parser import (
-    Qwen4ReasoningParser,
-    ReasoningParserFactory,
-    detect_auto_reasoning_parser,
-)
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory, detect_auto_reasoning_parser
+from tensorrt_llm.llmapi.reasoning.qwen4 import Qwen4ReasoningParser
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.extensions.qwen4 import Qwen4ServingExtension
 from tensorrt_llm.serve.openai_protocol import (
@@ -40,17 +37,14 @@ from tensorrt_llm.serve.openai_protocol import (
     _response_format_to_guided_decoding_params,
 )
 from tensorrt_llm.serve.openai_server import _configure_parser_special_token_decoding
-from tensorrt_llm.serve.render import RenderResources, prepare_chat_request
-from tensorrt_llm.serve.resource_governor import _chat_route_request
-from tensorrt_llm.serve.serving_extensions import (
-    get_serving_extension,
-    structured_output_format_for,
-)
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import Qwen3CoderToolParser, Qwen4ToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import (
     ToolParserFactory,
     resolve_auto_tool_parser,
 )
+from tensorrt_llm.serve.render import RenderResources, prepare_chat_request
+from tensorrt_llm.serve.resource_governor import _chat_route_request
+from tensorrt_llm.serve.serving_extensions import get_serving_extension
 
 pytestmark = pytest.mark.cpu_only
 
@@ -317,11 +311,11 @@ def test_qwen4_parsers(tmp_path) -> None:
         "The answer is 391.",
     )
 
-    assert structured_output_format_for("qwen4") is not None
+    assert ReasoningParserFactory.structured_output_format("qwen4")({}, None) is not None
     for off_kwargs in (_OFF, {"thinking": False}, {"reasoning_effort": "none"}):
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="qwen4",
+            structured_output_format=ReasoningParserFactory.structured_output_format("qwen4"),
             chat_template_kwargs=off_kwargs,
         )
         assert params.structural_tag is None
@@ -330,7 +324,7 @@ def test_qwen4_parsers(tmp_path) -> None:
     for on_kwargs in (None, {"enable_thinking": True}, {"reasoning_effort": "high"}):
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="qwen4",
+            structured_output_format=ReasoningParserFactory.structured_output_format("qwen4"),
             chat_template_kwargs=on_kwargs,
         )
         fmt = json.loads(params.structural_tag)["format"]

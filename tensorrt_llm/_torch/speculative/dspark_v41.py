@@ -61,6 +61,44 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._draft_updates_device = None
         self._draft_indices_device = None
 
+    def prepare_vocab_sharded_sampling(self, lm_head: torch.nn.Module) -> None:
+        """Prepare native greedy keys for a replicated or group-sharded V4.1 target head.
+
+        Args:
+            lm_head: Loaded target projection with a BF16 [vocab, hidden] weight.
+        """
+        from ..modules.bf16_argmax_head import prepare_bf16_head
+
+        super().prepare_vocab_sharded_sampling(lm_head)
+        if not self._supports_replicated_bf16_head(lm_head):
+            return
+        group = self.group_verify
+        if group is not None:
+            group.sm103_argmax_rows = prepare_bf16_head(
+                group.weight, group.local_vocab, group.vocab_offset, group_size=group.group_size
+            )
+        else:
+            self._sm103_argmax_rows = prepare_bf16_head(lm_head.weight, lm_head.num_embeddings)
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear managed draft page/residency caches alongside base DSpark rolling state."""
+        super().reset_forward_hot_reload_state()
+        self._draft_page_versions.clear()
+        self._draft_page_indices.clear()
+        self._draft_prepared_batch = None
+        self._managed_residency.clear()
+        self._chunking_ids.clear()
+        self._private_context_history.clear()
+        self._table_slots = None
+        if self._draft_table_storage is not None:
+            self._draft_table_storage.fill_(BAD_PAGE_INDEX)
+        if self._draft_capacities is not None:
+            self._draft_capacities.zero_()
+        if self._slot_upload is not None:
+            self._slot_upload.invalidate()
+        if self._capacity_upload is not None:
+            self._capacity_upload.invalidate()
+
     def _allocate_context_storage(self, rows: int, stages: int, window: int, head_dim: int) -> None:
         return None
 
@@ -189,9 +227,22 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             tp_heads=tp_heads,
         )
 
-    def _page_indices(self, cache, is_context: bool) -> tuple[int, tuple[int, ...]]:
+    def _cache_history_length(self, rid: int, cache) -> int:
         manager = self._draft_kv_manager
-        first = max(0, cache.history_length - self._win) // manager.tokens_per_block
+        getter = getattr(manager, "get_history_length_by_id", None)
+        if getter is not None:
+            history = getter(rid)
+            if isinstance(history, int):
+                return history
+        return cache.history_length
+
+    def _page_indices(
+        self, cache, is_context: bool, history_length: int | None = None
+    ) -> tuple[int, tuple[int, ...]]:
+        manager = self._draft_kv_manager
+        if history_length is None:
+            history_length = cache.history_length
+        first = max(0, history_length - self._win) // manager.tokens_per_block
         count = cache.num_blocks
         if count > manager.max_blocks_per_seq:
             raise ValueError("DSpark page table exceeds its allocated width")
@@ -308,6 +359,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 previous = self._draft_page_versions.get(slot)
                 page_indices = self._draft_page_indices.get(slot)
                 page_version = cache.page_storage_version
+                cache_hist: int | None = None
                 # A page-sized window moves only at a history-block boundary,
                 # which the native storage version tracks alongside page changes.
                 if (
@@ -319,11 +371,12 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 ):
                     version = previous
                 else:
-                    first = max(0, cache.history_length - self._win) // manager.tokens_per_block
+                    cache_hist = self._cache_history_length(rid, cache)
+                    first = max(0, cache_hist - self._win) // manager.tokens_per_block
                     version = (cache, page_version, first, cache.num_blocks, row < num_contexts)
                 if previous != version:
                     old_indices = page_indices
-                    page_indices = self._page_indices(cache, row < num_contexts)
+                    page_indices = self._page_indices(cache, row < num_contexts, cache_hist)
                     if old_indices != page_indices:
                         first, indices = page_indices
                         if old_indices is not None:
@@ -355,11 +408,11 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                 first, indices = page_indices
                 capacities[row] = (first + len(indices)) * manager.tokens_per_block
             if self._managed_residency.get(rid) is not cache:
+                position = self._cache_history_length(rid, cache)
                 if managed:
                     # Validate a new/resumed cache once. Later page changes are
                     # published by the same native batch conversion as target KV.
-                    self._page_indices(cache, False)
-                position = cache.history_length
+                    self._page_indices(cache, False, position)
                 length = min(position, self._win)
                 if row < num_contexts and self._draft_reuse_policy == ReusePolicy.PRIVATE:
                     length = history.get(rid, (cache, 0))[1]

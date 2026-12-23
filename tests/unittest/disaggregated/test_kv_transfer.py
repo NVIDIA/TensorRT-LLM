@@ -60,6 +60,7 @@ from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.transfer import TransferWorker, TransferWorkerConfig
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
@@ -121,6 +122,11 @@ class KvCacheConfigV2:
     # Mirrors KvCacheConfig.remote_cache_config; read by KVCacheManagerV2.__init__.
     remote_cache_config: Optional[RemoteCacheConfig] = None
     enable_kv_pool_rebalance: bool = False
+    # Stand-in for KvCacheConfig.enable_disagg_completion_reservation, which
+    # KVCacheManagerV2.__init__() reads.
+    enable_disagg_completion_reservation: bool = False
+    # Mirror the KvCacheConfig fields that KVCacheManagerV2.__init__ reads.
+    disagg_gen_prealloc_tokens: int = 0
 
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -2009,7 +2015,7 @@ def test_incompatible_peer_fails_only_affected_requests(
 
     try:
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", staticmethod(raiser))
+            mp.setattr(MambaPolicy, "validate_peer_compatible", staticmethod(raiser))
 
             # (a) First request to the incompatible peer: receive() must not
             # raise; the session fails with the diagnostic preserved.
@@ -2291,7 +2297,7 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         instance_rank=cp_rank,
         self_endpoint="gen-endpoint",
     )
-    self_ri = SimpleNamespace(cp_size=1, cp_rank=0)
+    self_ri = SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1)
 
     class _BlockExtractor:
         def __init__(self, kind):
@@ -2337,9 +2343,9 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         unique_rid=task._unique_rid,
         slice_id=0,
     )
-    meta = transfer_mod.Sender._build_kv_write_meta(
-        SimpleNamespace(_registrar=registrar), task, req_info
-    )
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    meta = sender._build_kv_write_meta(task, req_info)
     return list(zip(meta.src_ptrs.tolist(), meta.dst_ptrs.tolist()))
 
 
@@ -2404,7 +2410,7 @@ def _helix_ring_write_meta(
             return SimpleNamespace(memory=SimpleNamespace(ptrs=ptrs))
 
     registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0),
+        self_rank_info=SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1),
         self_extractor=_PtrExtractor(src_base),
         get_peer_rank_info=lambda name, rank: peer_ri,
         get_peer_overlap=lambda ri, dp_rank: SimpleNamespace(ranks=[0]),
@@ -2433,9 +2439,9 @@ def _helix_ring_write_meta(
         unique_rid=task._unique_rid,
         slice_id=0,
     )
-    return transfer_mod.Sender._build_kv_write_meta(
-        SimpleNamespace(_registrar=registrar), task, req_info
-    )
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    return sender._build_kv_write_meta(task, req_info)
 
 
 @pytest.mark.cpu_only

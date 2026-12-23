@@ -24,8 +24,10 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Seque
 if TYPE_CHECKING:
     import torch
 
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    from .resource_manager import KVCacheCompressionManager
     from .step_inputs import StepInputPack
 
 
@@ -199,18 +201,41 @@ class SparseAttentionClasses:
 
 
 @dataclass(frozen=True)
+class QsaRuntimePolicy:
+    """QSA sparse-attention metadata preparation a model may opt into.
+
+    Every option changes how a decode step's page and row tables reach the device, not their values.
+    """
+
+    # A steady one-model MTP decode step (steady_spec_prepare.py) advances the QSA metadata with
+    # QSAAttentionMetadata.prepare_steady_decode_step instead of its full prepare(): the KV lengths from the
+    # staging kernel, and the block offsets copied and unscaled only for a KV cache manager whose
+    # batch_block_table_key changed.
+    steady_decode: bool = False
+    # With steady_decode, on a CUDA-graph decode step under the overlap scheduler: the step does not launch
+    # the QSA row mapping, which the forward rewrites before any reader (the KV-length correction's
+    # on_update_kv_lens, or a decode prologue that writes the mapping), and a changed block table is copied
+    # and unscaled in one launch (triton_qsa_copy_block_offsets) where the manager's copy is the plain one.
+    steady_replay_gap: bool = False
+
+
+@dataclass(frozen=True)
 class DFlashRuntimePolicy:
-    """DFlash capabilities declared by the target."""
+    """DFlash capabilities that the target declares.
+
+    Before model construction, the loader reads only class attributes.
+    Targets with an instance property use the default policy at that stage.
+    """
 
     # Whether the standalone MLA drafter stores context in KV pages for this mapping and disaggregation mode.
     uses_paged_context: Optional[Callable[[Mapping, bool], bool]] = None
     # The target worker can do rejection sampling over the flattened Helix TP group.
     supports_helix_rejection_sampling: bool = False
-    # The target keeps a standalone DSpark drafter's context in its worker's buffers or in the target KV cache
-    # manager's draft layers, so the engine builds no separate draft KV cache manager for it. The model loader
-    # reads this off the routed target class before the model is built, so it takes effect only where
-    # ``runtime_hooks`` is a class attribute.
+    # The target stores the standalone DSpark context in worker buffers or draft layers.
+    # The engine skips the separate draft KV cache manager.
     standalone_dspark_owns_context: bool = False
+    # A standalone DSpark context drafter projects captures and transfers its draft pages.
+    supports_context_kv_only: bool = False
 
 
 class KvBalancedAdmissionPlanner(Protocol):
@@ -305,6 +330,16 @@ class RuntimeHooks:
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
     )
+    # Off by default. When enabled, pinned host buffers prefer the GPU's NUMA node.
+    # This covers stock copy packs, steady MTP staging and standard V2 KV block tables
+    # for the target and separate draft. Custom packs and cross-attention tables keep
+    # their own allocators. DeepSeek V4, CSA2 and the FP4 MLA layout allocate their
+    # own block tables.
+    # Placement requires managed worker affinity and a compatible launcher memory policy.
+    # Small buffers share up to 32 MiB of retained VMM mappings per device and NUMA node.
+    # Larger buffers and VMM misses use registered host pages. If placement fails,
+    # the executor falls back to the usual PyTorch allocator.
+    numa_local_pinned_buffers: bool = field(default=False, kw_only=True)
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
     # Skip host-to-device metadata copies whose values the destination already holds.
@@ -328,11 +363,18 @@ class RuntimeHooks:
     # Under multi-rank MPI attention DP, rank 0 sends each admitted request's prompt only to the rank
     # that owns it instead of broadcasting every prompt to every rank (RequestBroadcaster).
     prompts_to_owners: bool = False
+    # With TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS=1, Helix generation can replace prompt IDs with zeros.
+    # The forward pass, prepare_disagg_generation_request and any embedded drafter must ignore those IDs.
+    # A separate draft model must make the same guarantee.
+    supports_disagg_gen_skip_prompt_tokens: bool = field(default=False, kw_only=True)
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
-    # Opt into one-model MTP staging with graph padding and admissions.
+    # Stage one-model MTP batches with padding, admissions and same-bucket request changes.
     steady_decode_prepare: bool = False
+    # None skips the multi-step protocol. Participating models report their
+    # local opt-in so TP ranks can agree before graph capture and scheduling.
+    multistep_decode_graph: Optional[bool] = None
     # Streaming: also emit a response on decoding iterations 2..N, so the first
     # counted text reaches the client one step after the first token instead of
     # one stream interval later (a reasoning parser holds a leading reasoning
@@ -402,6 +444,8 @@ class RuntimeHooks:
     dspark_ancestral_override: bool = False
     # MiniMax-M3 MSA metadata preparation.
     msa: MsaRuntimePolicy = MsaRuntimePolicy()
+    # QSA sparse-attention metadata preparation.
+    qsa: QsaRuntimePolicy = QsaRuntimePolicy()
     # Device memory, in bytes, the executor leaves outside the PyTorch cap for driver allocations made after
     # setup (streams, events, copy launches of the KV cache manager and transfer agents, CUDA IPC mappings of
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
@@ -424,6 +468,11 @@ class RuntimeHooks:
     # built by the attention-only or MLA branch of `_create_kv_cache_manager`; the recurrent-state
     # developer guide says what it then handles itself. None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
+    # The model's own cold-page codec for its KV cache when no kv_cache_compression_config is set:
+    # called once, with the KV cache config, before the KV cache manager is built; returns a
+    # KVCacheCompressionManager that provides a cold-page codec (`provides_cold_page_codec`), or
+    # None. None keeps the default (no codec: pages leave the GPU as they are).
+    cold_page_codec: Optional[Callable[[KvCacheConfig], Optional[KVCacheCompressionManager]]] = None
     # The model's own sparse attention warmup steps (None: the engine's).
     # MV2-EXCEPTION(modelcore): engine executor warmup - sparse_attention (warmup_scope, indexer_prewarm): the model's
     # MSA indexer prewarm and phase scope run inside DecoderRunner.warmup, which the engine owns; the backend / KV-
@@ -498,6 +547,10 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
     # page counts are unchanged; admission retries are the scheduler's.
     ctx_oop_retry_gate: bool = False
+    # TLLM_V2_GEN_HOST_CPP overrides the model default at scheduler construction.
+    # MV2-EXCEPTION(modelcore): engine scheduler - native_generation_admission: the V2 scheduler
+    # admits a prefix of single-beam generation requests within its token and request budgets.
+    native_generation_admission: bool = field(default=False, kw_only=True)
     # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
     # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
     # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.
@@ -580,11 +633,18 @@ class RuntimeHooks:
         return (
             self.skip_unchanged_h2d
             or self.msa.skip_unchanged_block_offsets
+            or self.qsa.steady_decode
             or self.skip_unchanged_draft_block_offsets
         )
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()
+
+
+def class_runtime_hooks(target: Optional[type]) -> RuntimeHooks:
+    """Return the hooks available before the loader creates a target instance."""
+    hooks = getattr(target, "runtime_hooks", None)
+    return hooks if isinstance(hooks, RuntimeHooks) else DEFAULT_RUNTIME_HOOKS
 
 
 def runtime_hooks_of(model: object) -> RuntimeHooks:

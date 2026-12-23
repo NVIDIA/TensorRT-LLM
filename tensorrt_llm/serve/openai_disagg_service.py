@@ -217,6 +217,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         # context workers round-robin rather than going through the router,
         # which would charge the pick against KV-cache-aware load accounting.
         self._count_tokens_rr_counter = 0
+        self._models_rr_counter = 0
 
         match self._config.schedule_style:
             case "generation_first":
@@ -278,10 +279,15 @@ class OpenAIDisaggregatedService(OpenAIService):
         return server
 
     async def get_model(self) -> ModelList:
-        """Report the model as a worker serves it; the proxy holds none."""
-        return await self._ctx_client.get_json(
-            "v1/models", ModelList, await self._next_ctx_server()
-        )
+        """Report a generation worker's model and speculative decoding metadata."""
+        if not await self.is_ready():
+            raise RuntimeError("Cluster is not ready")
+        servers = self._gen_router.servers
+        if not servers:
+            raise RuntimeError("No generation servers are available")
+        server = servers[self._models_rr_counter % len(servers)]
+        self._models_rr_counter += 1
+        return await self._gen_client.get_json("v1/models", ModelList, server)
 
     async def anthropic_count_tokens(
         self, request: AnthropicCountTokensRequest
@@ -350,6 +356,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         # so its coordinator-side load is released under the original key.
         gen_reservation_id = disagg_request_id if gen_server else None
         gen_reservation_owned = bool(gen_server)
+        gen_reservation_req = request
         gen_renew_task = (
             self._gen_client.start_reservation_renewal(
                 request, gen_reservation_id, started_at=gen_placement_started_at
@@ -401,7 +408,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                             )
                         finally:
                             await self._gen_router.finish_request(
-                                request, success=False, req_id=gen_reservation_id
+                                gen_reservation_req, success=False, req_id=gen_reservation_id
                             )
                         gen_renew_task = None
                     raise
@@ -410,7 +417,9 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # must not see client-supplied disaggregated handoff params. The
                 # benchmark-only path above is the only trusted source here.
                 if not benchmark_gen_only:
-                    gen_req = request.model_copy(update={"disaggregated_params": None})
+                    # Conditional routing already reserved this object. The
+                    # HTTP client finishes by its identity, including on cancellation.
+                    gen_req.disaggregated_params = None
                 if self._output_length_priority is not None:
                     # No context phase, so no prompt length to predict from; a priority the
                     # client sent must not go ahead of the predicted ones.
@@ -429,6 +438,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                             gen_req, exclude_server=ctx_server, req_id=disagg_request_id
                         )
                         gen_reservation_id = disagg_request_id
+                        gen_reservation_req = gen_req
                         gen_reservation_owned = True
                         if gen_req.stream:
                             gen_renew_task = self._gen_client.start_reservation_renewal(
@@ -463,7 +473,9 @@ class OpenAIDisaggregatedService(OpenAIService):
                             gen_reservation_id, gen_renew_task
                         )
                     finally:
-                        await self._gen_router.finish_request(request, req_id=gen_reservation_id)
+                        await self._gen_router.finish_request(
+                            gen_reservation_req, req_id=gen_reservation_id
+                        )
                     gen_renew_task = None
                 if hooks:
                     hooks.on_resp_done("", request, ctx_response)
@@ -484,7 +496,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                     )
                 finally:
                     await self._gen_router.finish_request(
-                        request, success=False, req_id=gen_reservation_id
+                        gen_reservation_req, success=False, req_id=gen_reservation_id
                     )
             raise
 
@@ -560,8 +572,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # Relay the base64 token-id string verbatim (no int-list
                 # materialization on the orchestrator loop), else the int array.
                 if ctx_response.prompt_token_ids_b64 is not None:
+                    request.prompt_token_ids = None
                     request.prompt_token_ids_b64 = ctx_response.prompt_token_ids_b64
                 else:
+                    request.prompt_token_ids_b64 = None
                     request.prompt_token_ids = ctx_response.prompt_token_ids
                 # Opt-in: drop conversation history so the gen worker doesn't
                 # re-parse the full conversation JSON (dominates its GIL at high
@@ -732,17 +746,33 @@ class OpenAIDisaggregatedService(OpenAIService):
             # arrival->here = pre-ctx wait in the orchestrator/fleet.
             if hooks:
                 hooks.on_ctx_dispatch(request)
-            ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
-                request, req_id=disagg_request_id
-            )
             ctx_req = self._get_ctx_request(request, disagg_request_id)
-        gen_req = self._get_gen_request(
-            request,
-            ctx_response=None,
-            disagg_request_id=disagg_request_id,
-            ctx_server_info=ctx_server_info,
-        )
-        self._strip_gen_subagent_affinity(gen_req)
+            ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
+                ctx_req, req_id=disagg_request_id
+            )
+        try:
+            # Routing can tokenize the prompt. Forward only the prompt fields,
+            # keeping GEN streaming, affinity and disaggregation settings separate.
+            if isinstance(ctx_req, CompletionRequest):
+                assert isinstance(request, CompletionRequest)
+                request.prompt = ctx_req.prompt
+            elif ctx_req is not None:
+                assert isinstance(request, (ChatCompletionRequest, ResponsesRequest))
+                request.prompt_token_ids = ctx_req.prompt_token_ids
+                request.prompt_token_ids_b64 = ctx_req.prompt_token_ids_b64
+            gen_req = self._get_gen_request(
+                request,
+                ctx_response=None,
+                disagg_request_id=disagg_request_id,
+                ctx_server_info=ctx_server_info,
+            )
+            self._strip_gen_subagent_affinity(gen_req)
+        except (Exception, asyncio.CancelledError):
+            if ctx_req is not None:
+                await self._ctx_router.finish_request(
+                    ctx_req, success=False, req_id=disagg_request_id
+                )
+            raise
         # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
 
         if not need_ctx:
@@ -768,7 +798,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # No context task owns the context reservation yet (e.g. a pooled
                 # generation router found no seat): release it here.
                 await self._ctx_router.finish_request(
-                    request, success=False, req_id=disagg_request_id
+                    ctx_req, success=False, req_id=disagg_request_id
                 )
                 raise
 

@@ -42,7 +42,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -478,6 +481,89 @@ def test_receiver_transfer_must_stay_within_its_manifest(
             assert_transfer_within_manifests(_case(), receiver_log, manifests)
 
 
+class _TiedLmHeadModule(nn.Module):
+    """Minimal model matching the `model.embed_tokens.weight` / `lm_head.weight` FQN contract."""
+
+    def __init__(self, *, mode: str) -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(4, 4, dtype=torch.bfloat16)
+        self.lm_head = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        if mode == "tied":
+            self.lm_head.weight = self.model.embed_tokens.weight
+        elif mode == "untied":
+            pass
+        elif mode == "disjoint-offset":
+            backing = torch.zeros(32, dtype=torch.bfloat16)
+            self.model.embed_tokens.weight = nn.Parameter(backing[:16].view(4, 4))
+            self.lm_head.weight = nn.Parameter(backing[16:].view(4, 4))
+        elif mode == "transposed-view":
+            backing = torch.zeros(16, dtype=torch.bfloat16)
+            self.model.embed_tokens.weight = nn.Parameter(backing.view(4, 4))
+            self.lm_head.weight = nn.Parameter(backing.view(4, 4).t())
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+
+
+@pytest.mark.parametrize(
+    "model_env, rank_modes, should_pass",
+    [
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL", ("tied", "tied"), True, id="tied-row-all-ranks-tied"
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL", ("untied", "untied"), False, id="tied-row-untied-input"
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL", ("tied", "untied"), False, id="tied-row-rank1-untied"
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL",
+            ("disjoint-offset", "disjoint-offset"),
+            False,
+            id="tied-row-disjoint-offset",
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_TIED_MODEL",
+            ("transposed-view", "transposed-view"),
+            False,
+            id="tied-row-transposed-view",
+        ),
+        pytest.param(
+            "TRTLLM_MX_QWEN3_MODEL", ("untied", "untied"), True, id="untied-row-untied-input"
+        ),
+    ],
+)
+def test_tied_row_requires_aliased_lm_head_and_embedding(
+    tmp_path: Path, model_env: str, rank_modes: tuple[str, str], should_pass: bool
+) -> None:
+    case = MxE2ECase(
+        model_env=model_env,
+        default_model_subdir="tiny",
+        repository_cache_prefix="models--trtllm-mx-unit--tp2",
+        tp_size=len(rank_modes),
+    )
+    manifests = {
+        ("transfer", "receiver", rank): build_weight_manifest(_TiedLmHeadModule(mode=mode))
+        for rank, mode in enumerate(rank_modes)
+    }
+    receiver_log = tmp_path / "receiver.log"
+    receiver_log.write_text(
+        "".join(
+            f"[Worker {rank}] INFO: [TIMING] RDMA transfer complete: "
+            f"{mx_transfer_upper_bound(manifests[('transfer', 'receiver', rank)])[0]} "
+            "tensors, 0.00 GB, 1.0s\n"
+            for rank in range(len(rank_modes))
+        )
+    )
+
+    if should_pass:
+        assert_transfer_within_manifests(case, receiver_log, manifests)
+    else:
+        with pytest.raises(pytest.fail.Exception, match="tied LM head"):
+            assert_transfer_within_manifests(case, receiver_log, manifests)
+
+
 def _image_probe_case() -> MxE2ECase:
     """Return a unit-test row that requests the image probe."""
     return MxE2ECase(
@@ -595,6 +681,56 @@ def test_worker_image_probe_sizes_every_role_alike() -> None:
         assert role_kwargs["max_batch_size"] == 2 * len(mx_e2e_worker._IMAGE_PROBE_QUESTIONS)
         for key in ("max_batch_size", "max_num_tokens", "max_seq_len"):
             assert role_kwargs[key] == kwargs["baseline"][key]
+
+
+@pytest.mark.parametrize("exact_comparison", [False, True], ids=["batched", "exact"])
+def test_worker_preserves_probe_request_shapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exact_comparison: bool
+) -> None:
+    """Exercise the worker entry point with batch-sensitive model output."""
+    output = tmp_path / "probe.json"
+    monkeypatch.setattr(mx_e2e_worker, "_PROMPT_TOKEN_IDS", ((11, 12), (21, 22, 23)))
+    monkeypatch.setattr(mx_e2e_worker, "_MAX_NEW_TOKENS", 3)
+    command = [
+        "mx_e2e_worker.py",
+        "--role",
+        "baseline",
+        "--model",
+        "unit-model",
+        "--tp-size",
+        "1",
+        "--output",
+        str(output),
+    ]
+    if exact_comparison:
+        command.append("--exact-token-comparison")
+    monkeypatch.setattr(sys, "argv", command)
+
+    def generate_batch(
+        batch: list[list[int]], sampling_params: mx_e2e_worker.SamplingParams
+    ) -> list[SimpleNamespace]:
+        output_length = sampling_params.max_tokens
+        assert output_length is not None
+        token_offset = 100 if len(batch) > 1 else 0
+        return [
+            SimpleNamespace(
+                prompt_token_ids=prompt,
+                outputs=[SimpleNamespace(token_ids=[prompt[0] + token_offset] * output_length)],
+            )
+            for prompt in batch
+        ]
+
+    with patch.object(mx_e2e_worker, "LLM", autospec=True) as model_class:
+        model = model_class.return_value
+        model.__enter__.return_value = model
+        model.generate.side_effect = generate_batch
+        mx_e2e_worker.main()
+
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    expected_offset = 0 if exact_comparison else 100
+    assert payload["prompt_count"] == 2
+    assert payload["prompt_lengths"] == [2, 3]
+    assert payload["token_ids"] == [[11 + expected_offset] * 3, [21 + expected_offset] * 3]
 
 
 # A three-layer checkpoint in four shards: layer 0 shares a shard with the

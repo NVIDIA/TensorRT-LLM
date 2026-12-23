@@ -364,6 +364,61 @@ class TestQwenImageTeacacheTable:
         assert pipeline.model_config.teacache.coefficients == [1.0, 2.0, 3.0]
 
 
+@torch.no_grad()
+def test_wan_timestep_construction_preserves_default_dtype() -> None:
+    """Timestep construction keeps FP32 weights without changing the caller's default dtype."""
+    from diffusers.models.embeddings import TimestepEmbedding
+    from transformers.modeling_utils import local_torch_dtype
+
+    from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTimeTextImageEmbedding
+
+    class BF16ModelConfig(DiffusionModelConfig):
+        @property
+        def torch_dtype(self) -> torch.dtype:
+            return torch.bfloat16
+
+    registered_dtypes: list[torch.dtype] = []
+
+    def record_default_dtype(
+        _module: torch.nn.Module, _name: str, _parameter: torch.nn.Parameter | None
+    ) -> None:
+        registered_dtypes.append(torch.get_default_dtype())
+
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        with local_torch_dtype(torch.float32):
+            reference = TimestepEmbedding(in_channels=8, time_embed_dim=16).eval()
+        sample = torch.linspace(-1, 1, 24, dtype=torch.float32).reshape(3, 8)
+
+        with local_torch_dtype(torch.bfloat16):
+            handle = torch.nn.modules.module.register_module_parameter_registration_hook(
+                record_default_dtype
+            )
+            try:
+                with MetaInitMode():
+                    embedder = WanTimeTextImageEmbedding(
+                        dim=16,
+                        time_freq_dim=8,
+                        time_proj_dim=96,
+                        text_embed_dim=8,
+                        model_config=BF16ModelConfig(
+                            device="cpu", skip_create_weights_in_init=True
+                        ),
+                    )
+            finally:
+                handle.remove()
+
+            assert registered_dtypes
+            assert all(dtype == torch.bfloat16 for dtype in registered_dtypes)
+            assert torch.get_default_dtype() == torch.bfloat16
+            assert all(p.dtype == torch.float32 for p in embedder.time_embedder.parameters())
+            embedder.time_embedder.to_empty(device="cpu")
+            embedder.time_embedder.load_state_dict(reference.state_dict())
+            torch.testing.assert_close(
+                embedder.time_embedder(sample), reference(sample), rtol=0, atol=0
+            )
+
+
 @pytest.mark.parametrize("per_token", [False, True], ids=["t2v", "i2v"])
 @pytest.mark.parametrize("use_ret_steps", [False, True], ids=["standard", "ret_steps"])
 @torch.no_grad()
@@ -410,6 +465,7 @@ def test_wan_teacache_timestep_embedding_matches_condition_embedder(
         pipeline,
         SimpleNamespace(condition_embedder=condition_embedder),
         timestep=raw_timestep / 1000,
+        encoder_hidden_states=encoder_hidden_states,
     )
     temb, temb_proj, _, _ = condition_embedder(
         raw_timestep.flatten(),
@@ -435,6 +491,50 @@ def test_wan_teacache_timestep_embedding_matches_condition_embedder(
     )
     print(diagnostic)
     assert relative_l2 <= 1e-2 and cosine >= 0.9999 and max_abs <= 1e-3, diagnostic
+
+
+@pytest.mark.parametrize("pipeline_name", ["t2v", "i2v"])
+@torch.no_grad()
+def test_wan_teacache_bf16_standard_embedding_matches_forward(pipeline_name: str) -> None:
+    """Both extractors return the same BF16-rounded embedding as the normal forward path."""
+    from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan import WanPipeline
+    from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan_i2v import WanImageToVideoPipeline
+    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTimeTextImageEmbedding
+
+    class BF16ModelConfig(DiffusionModelConfig):
+        @property
+        def torch_dtype(self) -> torch.dtype:
+            return torch.bfloat16
+
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.random.default_generator.manual_seed(123)
+        embedder = WanTimeTextImageEmbedding(
+            dim=8,
+            time_freq_dim=8,
+            time_proj_dim=48,
+            text_embed_dim=8,
+            model_config=BF16ModelConfig(device="cpu"),
+        ).eval()
+        assert all(p.dtype == torch.float32 for p in embedder.time_embedder.parameters())
+        embedder.text_embedder.to(torch.bfloat16)
+        torch.nn.init.normal_(embedder.time_proj.weight, std=0.1)
+        torch.nn.init.normal_(embedder.time_proj.bias, std=0.1)
+        encoder_hidden_states = torch.randn(2, 2, 8, dtype=torch.bfloat16)
+        raw_timestep = torch.tensor([750.0, 250.0], dtype=torch.float32)
+        expected = embedder(raw_timestep, encoder_hidden_states)[0].float()
+
+    pipeline = SimpleNamespace(
+        scheduler=SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000)),
+        pipeline_config=SimpleNamespace(teacache=TeaCacheConfig(use_ret_steps=False)),
+    )
+    pipeline_cls = {"t2v": WanPipeline, "i2v": WanImageToVideoPipeline}[pipeline_name]
+    actual = pipeline_cls._compute_wan_timestep_embedding(
+        pipeline,
+        SimpleNamespace(condition_embedder=embedder),
+        timestep=raw_timestep / 1000,
+        encoder_hidden_states=encoder_hidden_states,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class _TupleTransformer(torch.nn.Module):

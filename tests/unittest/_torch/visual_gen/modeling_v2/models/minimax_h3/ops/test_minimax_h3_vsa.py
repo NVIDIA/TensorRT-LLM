@@ -57,7 +57,6 @@ def test_h3_vsa_backends_masked_reference(sparsity, batch, segments):
         num_heads=2,
         num_kv_heads=2,
         head_dim=128,
-        attention_metadata_state={},
     )
     cute_adapter = H3BlockSparseAttention(num_heads=2, head_dim=128)
     reference = []

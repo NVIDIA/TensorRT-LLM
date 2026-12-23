@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from ..files import write_text_atomic
+
 #: What a job's shell holds that every rank of its steps needs.
 HANDED_ON: tuple[str, ...] = (
     "PYTHONPATH",
@@ -149,5 +151,5 @@ def servers_script(
         'exit "$rc"',
     ]
     script = directory / "servers.sh"
-    script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_text_atomic(script, "\n".join(lines) + "\n")
     return script

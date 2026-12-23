@@ -755,25 +755,29 @@ class TestServingChatTemplateGather:
 
         import tensorrt_llm.serve.resource_governor as rg
 
+        server_config = object()
+        input_processor = object()
         governor = rg.ResourceGovernor(
-            resource_governor_queue=None, tokenizer=Mock(), model_config=Mock()
+            resource_governor_queue=None,
+            tokenizer=Mock(),
+            model_config=Mock(),
+            input_processor=input_processor,
+            multimodal_server_config=server_config,
         )
+        parsed_with = []
 
         async def fake_mm_coroutine():
             # parse_chat_messages_coroutines' coroutine yields
             # (mm_data, mm_embeddings).
             return ({"image": ["data"]}, None)
 
-        monkeypatch.setattr(
-            rg,
-            "parse_chat_messages_coroutines",
-            lambda messages, model_config, multimodal_server_config, *, processor: (
-                [],
-                fake_mm_coroutine(),
-                [{}],
-                None,
-            ),
-        )
+        def fake_parse(
+            messages: list, model_config: object, multimodal_server_config: object, *, processor
+        ) -> tuple:
+            parsed_with.append((multimodal_server_config, processor))
+            return [], fake_mm_coroutine(), [{}], None
+
+        monkeypatch.setattr(rg, "parse_chat_messages_coroutines", fake_parse)
         # Must resolve the top-level model type, matching the serving call
         # sites (not the raw model_config.model_type).
         monkeypatch.setattr(rg, "resolve_top_level_model_type", lambda cfg: "resolved-model-type")
@@ -802,6 +806,9 @@ class TestServingChatTemplateGather:
         # Uses the top-level resolver and forwards the real placeholder counts.
         assert captured["model_type"] == "resolved-model-type"
         assert captured["mm_placeholder_counts"] == [{}]
+        # The server's embeddings limit and the model's input processor (its
+        # video frame plan) reach the parser.
+        assert parsed_with == [(server_config, input_processor)]
 
     @staticmethod
     def _stub_responses_rendering(monkeypatch, conversation, mm_result, item_order=None):
@@ -848,6 +855,7 @@ class TestServingChatTemplateGather:
 
         request = Mock()
         request.tools = None
+        request.instructions = None
         request.store = False
         request.disaggregated_params = disaggregated_params
         if tokenizer is None:
@@ -911,7 +919,7 @@ class TestServingChatTemplateGather:
         """Raw-media Responses requests use native IDs only when prefers_native_mm_token_ids."""
         from types import SimpleNamespace
 
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         class _NativeTokenizer:
             chat_template = None
@@ -932,6 +940,7 @@ class TestServingChatTemplateGather:
         tok = _NativeTokenizer()
         req = SimpleNamespace(
             tools=None,
+            instructions=None,
             store=False,
             disaggregated_params=None,
             reasoning=None,
