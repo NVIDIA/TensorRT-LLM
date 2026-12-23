@@ -348,6 +348,10 @@ def get_kv_cache_bounce_reserve_bytes(
         cache_transceiver_config)
     if (backend, runtime) != ("NIXL", "PYTHON"):
         return 0
+    from ..disaggregation.base.agent import use_pure_python_transfer_agent
+
+    if use_pure_python_transfer_agent():
+        return 0
     from ..disaggregation.nixl.bounce_knobs import estimate_bounce_device_bytes
 
     bounce_params = getattr(cache_transceiver_config, "agent_bounce_params",
