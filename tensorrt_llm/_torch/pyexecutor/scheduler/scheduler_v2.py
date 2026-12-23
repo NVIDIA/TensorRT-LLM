@@ -1026,6 +1026,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self._gen_init_pause_after_release
 
     @property
+    def reserves_handoff_seat(self) -> bool:
+        return self._gen_handoff_seat
+
+    @property
     def tracks_completed_prefills(self) -> bool:
         return self._ctx_prompt_records is not None
 

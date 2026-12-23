@@ -208,6 +208,7 @@ def _manager(request_ids=(), is_draft=False, cls=KVCacheManagerV2):
     caches = {rid: Mock(beam_width=1, locality_domain_id=0) for rid in request_ids}
     manager.kv_cache_map = dict(caches)
     manager.impl = Mock(num_locality_domains=1)
+    manager.impl.init_config.layers = []
     manager.index_mapper = Mock()
     manager.index_mapper.num_free_slots.return_value = 8
     manager.num_pools = 1
@@ -444,6 +445,9 @@ def _context_request(request_id, num_tokens=16):
 
 
 def test_committed_prompt_depth() -> None:
+    mixed, _ = _manager()
+    mixed.impl.init_config.layers = [Mock(sliding_window_size=None), Mock(sliding_window_size=16)]
+    assert mixed.committed_prompt_depth(10) == 0
     manager, _ = _manager()  # tokens_per_block 4
     assert manager.committed_prompt_depth(10) == 8
     manager._can_publish_block_reuse = False

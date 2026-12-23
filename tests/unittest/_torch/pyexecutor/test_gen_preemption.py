@@ -562,6 +562,38 @@ def test_kv_block_keeps_draft_state_without_charging_a_policy_pause(preemption):
     assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
 
 
+@pytest.mark.parametrize("preemption", [False, True])
+def test_kv_block_recovered_decode_takes_the_only_handoff_forward_seat(preemption):
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    p = policy() if preemption else None
+    reqs = [request(i) for i in range(1, 7)]
+    scheduler = Mock()
+    ex = executor_for_preemption(p, reqs, scheduler)
+    ex._retain_handoff_drafts = True
+    ex._kv_blocked_drafts = {}
+    ex.inflight_req_ids = {3}
+    ex.canceled_req_ids = [4]
+    reqs[4].py_request_termination_requested = True
+    if p is not None:
+        p.observe(reqs, 100.0)
+        p._pause(reqs[0])
+        p.step(reqs, 108.0, 1, len(reqs), queue())
+        assert p.forced_resumed_ids == {1}
+
+    # Decode 2 has never been KV blocked. Decode 1 has just taken its seat.
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], reqs[:1], [], [], 1, failed_requests=[reqs[5]]
+    )
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert scheduled.paused_in_place_ids == {2}
+    assert not ex._kv_blocked_drafts
+    if p is not None:
+        assert p.paused_ids == {2}
+        assert reqs[1].py_batch_idx is None
+
+
 def test_kv_block_recycled_id_does_not_inherit_a_policy_pause():
     p = policy()
     req = request(1)

@@ -13789,11 +13789,7 @@ class KVCacheManagerV2(BaseResourceManager):
             or self._sparse_kv_offload is not None
         ):
             return 0
-        windows = getattr(self, "max_attention_window_vec", None)
-        max_seq_len = getattr(self, "max_seq_len", None)
-        if windows and any(
-            w is not None and (max_seq_len is None or w < max_seq_len) for w in windows
-        ):
+        if self._has_windowed_layer_groups:
             return 0
         return prompt_len // self.tokens_per_block * self.tokens_per_block
 
@@ -13880,6 +13876,8 @@ class KVCacheManagerV2(BaseResourceManager):
         """Copy borrowed text token views into an owning buffer before handing off to the helper."""
         if isinstance(tokens, np.ndarray):
             return tokens.copy(order="C")
+        # Multimodal TokenIdExt values need an owning list. The helper
+        # converts each element under the GIL before releasing it for the transfer.
         return list(tokens)
 
     def offer_context_prefetch(self, requests: Iterable[LlmRequest]) -> int:

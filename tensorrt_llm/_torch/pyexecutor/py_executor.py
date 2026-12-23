@@ -1611,6 +1611,10 @@ class PyExecutor:
         self.speculation_permanently_disabled = False
         self.speculation_gate = None
         spec_config = self.model_engine.spec_config
+        self._retain_handoff_drafts = (
+            v2 is not None and v2.reserves_handoff_seat
+            and spec_config is not None
+            and spec_config.spec_dec_mode.use_one_engine())
         if spec_config is not None:
             window = getattr(spec_config, 'acceptance_rate_window_size', None)
             threshold = getattr(spec_config, 'acceptance_rate_threshold', None)
@@ -13640,13 +13644,16 @@ class PyExecutor:
         # draft state without turning that absence into another KV stall.
         blocked = scheduler_output.kv_blocked_ids
         previous = getattr(self, "_kv_blocked_drafts", None)
-        if blocked or previous:
+        retain_seat = getattr(self, "_retain_handoff_drafts", False)
+        seat_skips = set() if retain_seat else None
+        if blocked or previous or retain_seat:
             # An ADP veto can prevent a scheduled request from entering forward.
             # Retain its draft only while the same request owns it.
             owners = {}
             for req in self.active_requests:
                 rid = req.py_request_id
-                if rid not in blocked and not (previous and rid in previous):
+                was_blocked = rid in blocked or (previous and rid in previous)
+                if not was_blocked and not retain_seat:
                     continue
                 if (rid in excluded_model_ids or rid in self.canceled_req_ids
                         or req.py_request_termination_requested
@@ -13654,15 +13661,27 @@ class PyExecutor:
                             LlmRequestState.GENERATION_IN_PROGRESS,
                             LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE)):
                     continue
-                token = request_lifetime(req)
-                if rid in blocked or previous.get(rid) is token:
-                    owners[rid] = token
+                if was_blocked:
+                    token = request_lifetime(req)
+                    if rid in blocked or (previous
+                                          and previous.get(rid) is token):
+                        owners[rid] = token
+                if (seat_skips is not None
+                        and req.state == LlmRequestState.GENERATION_IN_PROGRESS
+                        and rid not in self.inflight_req_ids):
+                    seat_skips.add(rid)
             for group in (scheduler_output.paused_requests,
                           scheduler_output.recompute_paused_requests,
                           scheduler_output.failed_requests):
                 for req in group:
                     owners.pop(req.py_request_id, None)
+                    if seat_skips is not None:
+                        seat_skips.discard(req.py_request_id)
             self._kv_blocked_drafts = owners
+            if seat_skips:
+                seat_skips.difference_update(
+                    req.py_request_id
+                    for req in scheduled_requests.generation_requests)
             blocked = frozenset(owners).difference(
                 req.py_request_id
                 for req in scheduled_requests.generation_requests)
@@ -13695,6 +13714,10 @@ class PyExecutor:
                     retained_ids.add(req.py_request_id)
                     num_displaced -= 1
             scheduled_requests.paused_in_place_ids = frozenset(retained_ids)
+        if seat_skips:
+            # A missing forward seat preserves the draft but must not mask
+            # displacement by a forced resume in the policy accounting above.
+            scheduled_requests.paused_in_place_ids |= seat_skips
         scheduled_requests.failed_requests = scheduler_output.failed_requests
 
         self._maybe_record_hang_diagnostic_phase("scheduled",

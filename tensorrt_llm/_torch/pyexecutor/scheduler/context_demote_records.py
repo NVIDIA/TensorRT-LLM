@@ -48,6 +48,10 @@ class _Record:
 
     __slots__ = ("request_id", "owner", "tokens", "depth", "time", "version")
 
+    @property
+    def nbytes(self) -> int:
+        return self.tokens.nbytes if self.tokens is not None else 0
+
     def __init__(self) -> None:
         self.version = object()
         self.request_id = -1
@@ -65,6 +69,8 @@ class ConversationPromptRecords:
 
     #: Conversations kept (least recently used dropped first).
     MAX_CONVERSATIONS = 1024
+    #: Per-rank limit on the retained int32 buffers, including append capacity.
+    MAX_BYTES = 256 * 1024 * 1024
     SLOTS = 3
     #: A record older than this is not trusted, and is dropped as others are written: the
     #: cache tiers drop idle conversations first.
@@ -82,6 +88,7 @@ class ConversationPromptRecords:
         # Keep only a version token. A pending reader must not retain an evicted prompt.
         self._proofs: dict[int, tuple[object, object]] = {}
         self.stats: Counter = Counter()
+        self._buffer_bytes = 0
 
     def __len__(self) -> int:
         return len(self._records)
@@ -136,7 +143,8 @@ class ConversationPromptRecords:
         saved = self._proofs.pop(rid, None)
         proof = saved[1] if saved and saved[0] is owner else None
         key = request_conversation_key(req)
-        if key is None or depth <= 0:
+        capacity = depth + min(depth // 4, self.HEADROOM)
+        if key is None or depth <= 0 or capacity * np.dtype(np.int32).itemsize > self.MAX_BYTES:
             return
         slots = self._records.get(key)
         if slots is None:
@@ -154,9 +162,10 @@ class ConversationPromptRecords:
         start = record.depth if extend else 0
         prompt = np.asarray(tokens, dtype=np.int32)
         if record.tokens is None or record.tokens.size < depth:
-            buffer = np.empty(depth + min(depth // 4, self.HEADROOM), dtype=np.int32)
+            buffer = np.empty(capacity, dtype=np.int32)
             if start:
                 buffer[:start] = record.tokens[:start]
+            self._buffer_bytes += buffer.nbytes - record.nbytes
             record.tokens = buffer
         # A proved continuation adds its tail only; anything else is copied whole.
         record.tokens[start:depth] = prompt[start:depth]
@@ -169,14 +178,19 @@ class ConversationPromptRecords:
         # Records too old to answer only hold memory: this conversation's other slots, then
         # whole conversations from the least recently used end.
         if len(slots) > 1:
-            slots[:] = [r for r in slots if now - r.time <= self.MAX_AGE_S]
-        while len(self._records) > 1:
+            for stale in [r for r in slots if now - r.time > self.MAX_AGE_S]:
+                self._buffer_bytes -= stale.nbytes
+                slots.remove(stale)
+        while self._records:
             oldest = next(iter(self._records.values()))
-            if len(self._records) <= self.MAX_CONVERSATIONS and any(
-                now - r.time <= self.MAX_AGE_S for r in oldest
+            if (
+                self._buffer_bytes <= self.MAX_BYTES
+                and len(self._records) <= self.MAX_CONVERSATIONS
+                and any(now - r.time <= self.MAX_AGE_S for r in oldest)
             ):
                 break
             self._records.popitem(last=False)
+            self._buffer_bytes -= sum(r.nbytes for r in oldest)
 
     def prune_proofs(self, live_ids: Collection[int]) -> None:
         """Drop cached proof handles for requests that have left the active set."""
@@ -187,4 +201,5 @@ class ConversationPromptRecords:
     def clear(self) -> None:
         """Drop all stored conversation prompt records and pending proofs."""
         self._records.clear()
+        self._buffer_bytes = 0
         self._proofs.clear()

@@ -9094,6 +9094,26 @@ class TestConversationPromptRecords:
         assert records.stats["records_written"] == 2
         assert records.proven_depth(self._req(1), [4, 5, 6, 7], lambda rid: False) == 3
 
+    def test_byte_limit_counts_spare_capacity_and_releases_expired_slots(self):
+        now = [0.0]
+        records = self._records(now)
+        records.MAX_BYTES = 36
+        records.record(self._req(0), [1] * 4, 4)
+        records.record(self._req(1, "next"), [2] * 4, 4)
+        # Both prefixes fit by depth, but not with their spare capacity.
+        assert records._buffer_bytes == 20
+        assert records.proven_depth(self._req(2), [1] * 5, lambda rid: False) is None
+        continuation = self._req(3, "next")
+        assert records.proven_depth(continuation, [2] * 6, lambda rid: False) == 4
+        records.record(continuation, [2] * 6, 6)
+        assert records._buffer_bytes == 28
+        now[0] += records.MAX_AGE_S + 1
+        records.record(self._req(4, "next"), [3], 1)
+        records.record(self._req(5), [4] * 10, 10)
+        assert records._buffer_bytes == 4
+        records.clear()
+        assert records._buffer_bytes == 0
+
     def test_reader_proof_does_not_retain_evicted_prompt(self):
         import weakref
 
