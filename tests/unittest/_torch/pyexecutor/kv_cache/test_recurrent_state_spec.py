@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
     Glm5NextCacheManager,
     get_glm5_next_cache_params,
@@ -37,6 +38,7 @@ from tensorrt_llm._torch.modules.mamba.cache_manager import (
     NemotronHybridCacheManager,
     get_nemotron_cache_params,
 )
+from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
     NemotronShortcutCacheManager,
     get_nemotron_shortcut_cache_params,
@@ -60,7 +62,10 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    MambaAcceptanceBatch,
+    MambaLayerCache,
     MambaRole,
+    MambaStateLayout,
     resolve_mamba_base_geometry,
     resolve_mamba_layer_masks,
     resolve_mamba_state_layout,
@@ -72,7 +77,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
     Sectioned,
 )
 from tensorrt_llm._torch.pyexecutor.model_loader import _validate_and_adjust_mamba_snapshot_config
-from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    CacheTypeCpp,
+    DataType,
+    SpeculativeAcceptance,
+    SpeculativeAcceptancePhase,
+)
 from tensorrt_llm._torch.recurrent_state_spec import (
     LayerKind,
     LayerStateSpec,
@@ -82,7 +92,13 @@ from tensorrt_llm._torch.recurrent_state_spec import (
     mamba_params_from_recurrent_state_spec,
     recurrent_state_spec_from_mamba_params,
 )
-from tensorrt_llm.llmapi.llm_args import BlockReuseConfig, KvCacheConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (
+    BlockReuseConfig,
+    CacheTransceiverConfig,
+    KvCacheConfig,
+    MTPDecodingConfig,
+    TorchLlmArgs,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -1005,6 +1021,25 @@ def test_v2_selection_returns_the_cache_manager_the_model_class_declares(
     )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_v2", [True, False], ids=["v2", "v1"])
+def test_kimi_wrapper_rejects_cpp_state_transfer(
+    clear_mamba_manager_env: None, use_v2: bool
+) -> None:
+    wrapper = _wrapper_config("KimiK3ForConditionalGeneration", mirrored=True)
+    del wrapper.model_type
+    config = ModelConfig(pretrained_config=wrapper)
+    with pytest.raises(ValueError, match="Kimi K3 disaggregated serving requires"):
+        get_kv_cache_manager_cls(
+            config,
+            KvCacheConfig(use_kv_cache_manager_v2=use_v2, enable_block_reuse=False),
+            is_disagg=True,
+            cache_transceiver_config=CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="CPP"
+            ),
+        )
+
+
 def _kv_cache_config() -> KvCacheConfig:
     return KvCacheConfig(
         use_kv_cache_manager_v2=True, enable_block_reuse=False, max_tokens=256, tokens_per_block=64
@@ -1022,7 +1057,7 @@ def _create_manager(model_config: ModelConfig, manager_cls: type):
         tokens_per_block=kv_cache_config.tokens_per_block,
         max_seq_len=2048,
         max_batch_size=4,
-        spec_config=None,
+        spec_config=model_config.spec_config,
         sparse_attention_config=model_config.sparse_attention_config,
         max_num_tokens=256,
         max_beam_width=1,
@@ -1142,6 +1177,145 @@ def test_manager_state_buffers_match_declaration(
             )
     finally:
         manager.shutdown()
+
+
+class _ToyState:
+    """Store the accepted draft position in the first element of each request's state."""
+
+    intermediate_indices = intermediate_ssm = intermediate_conv = None
+
+    def bind(
+        self,
+        context: MambaStateLayout,
+        ssm_states: list[torch.Tensor],
+        conv_states: list[torch.Tensor],
+    ) -> None:
+        self.layout = context
+        self.positions = ssm_states[0][:, 0, 0, 0]
+
+    def reset_slots(self, slots: torch.Tensor, host_slots: list[int]) -> None:
+        self.positions[slots] = -1
+
+    def make_layer_cache(
+        self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
+    ) -> MambaLayerCache:
+        return MambaLayerCache(conv=conv, temporal=temporal)
+
+    def update(self, batch: MambaAcceptanceBatch) -> None:
+        self.positions[batch.destination_state_indices] = batch.accepted_positions.float()
+
+    def shutdown(self) -> None:
+        del self.positions
+
+
+class _ToyManager(MambaHybridCacheManagerV2):
+    auxiliary: SpeculativeAcceptance | None = None
+
+    def _initialize_spec_state(self) -> _ToyState:
+        return _ToyState()
+
+    def _commit_auxiliary_speculative_state(self, acceptance: SpeculativeAcceptance) -> None:
+        self.auxiliary = acceptance
+
+
+class _ToyModel:
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: object, *, quant_config: object = None
+    ) -> RecurrentStateSpec:
+        conv = StatePlaneSpec(
+            MambaRole.CONV_STATE, (64, 3), torch.bfloat16, PlaneShard(0, (32, 16, 16))
+        )
+        ssm = StatePlaneSpec(MambaRole.SSM_STATE, (4, 8, 8), torch.float32, PlaneShard(0))
+        return RecurrentStateSpec(
+            (LayerStateSpec(LayerKind.RECURRENT, (conv, ssm)), LayerStateSpec(LayerKind.ATTENTION))
+        )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: object) -> type:
+        return _ToyManager
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: object) -> bool:
+        return True
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_toy_recurrent_family_end_to_end(
+    clear_mamba_manager_env: None, monkeypatch: pytest.MonkeyPatch, tp_size: int
+) -> None:
+    """A new family needs only a model declaration, a manager and its state."""
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "ToyForCausalLM", _ToyModel)
+    mapping = Mapping(world_size=tp_size, tp_size=tp_size)
+    config = ModelConfig(
+        pretrained_config=SimpleNamespace(
+            architectures=["ToyForCausalLM"],
+            model_type="toy",
+            vocab_size=128,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            num_hidden_layers=2,
+            dtype=torch.bfloat16,
+        ),
+        mapping=mapping,
+        quant_config=QuantConfig(),
+        spec_config=MTPDecodingConfig(max_draft_len=2),
+    )
+    kv = _kv_cache_config()
+    manager_cls = get_kv_cache_manager_cls(config, kv)
+    assert manager_cls is _ToyManager
+    with pytest.raises(ValueError, match="requires KV cache manager V2"):
+        get_kv_cache_manager_cls(config, KvCacheConfig(use_kv_cache_manager_v2=False))
+
+    spec = config.get_recurrent_state_spec()
+    assert spec is not None
+    conv, ssm = _base_planes(spec.layers[0])
+    with ExitStack() as cleanup:
+        manager = _create_manager(config, manager_cls)
+        cleanup.callback(manager.shutdown)
+        assert isinstance(manager, _ToyManager)
+        state = manager._speculative_state
+        assert isinstance(state, _ToyState)
+        layer = manager.mamba_layer_cache(0)
+        assert layer.conv.shape[1:] == state.layout.conv_state_shape == conv.local_shape(tp_size)
+        assert layer.temporal.shape[1:] == state.layout.ssm_state_shape == ssm.local_shape(tp_size)
+        assert manager.ssm_bytes == _num_bytes(ssm, tp_size)
+        assert manager.conv_bytes == _num_bytes(conv, tp_size)
+        page_spec = manager.page_table_spec()
+        for plane in (conv, ssm):
+            assert page_spec.layout_of(str(plane.role)) == _expected_role_layout_from_state_plane(
+                plane, tp_size
+            )
+
+        requests = manager.add_dummy_requests([10, 20])
+        assert requests
+        for request in requests:
+            cleanup.callback(manager.free_resources, request)
+        manager.prepare_expect_snapshot_points(requests)
+        slots = manager.get_state_indices([10, 20])
+        assert state.positions[slots].tolist() == [-1, -1]
+
+        # Reverse the batch so acceptance must use the slots from the forward's metadata.
+        metadata = AttentionMetadata(
+            max_num_requests=4,
+            max_num_tokens=8,
+            kv_cache_manager=manager,
+            request_ids=[20, 10],
+            seq_lens=torch.tensor([3, 3], dtype=torch.int32),
+            num_contexts=0,
+        )
+        metadata.prepare()
+        assert isinstance(metadata.mamba_metadata, Mamba2Metadata)
+        assert metadata.mamba_metadata.state_indices[:2].tolist() == slots[::-1]
+        accepted = torch.tensor([2, 3], device="cuda", dtype=torch.int32)
+        event = SpeculativeAcceptance(metadata, accepted, num_contexts=0, num_gens=2)
+        manager.on_speculative_acceptance(event, SpeculativeAcceptancePhase.BASE_STATE)
+        assert layer.temporal[slots, 0, 0, 0].tolist() == [2, 1]
+        assert manager.auxiliary is None
+        manager.on_speculative_acceptance(event, SpeculativeAcceptancePhase.AUXILIARY_STATE)
+        assert manager.auxiliary is event
 
 
 @pytest.mark.cpu_only

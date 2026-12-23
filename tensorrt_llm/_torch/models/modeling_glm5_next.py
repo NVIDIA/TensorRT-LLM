@@ -642,6 +642,11 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         return True
 
     @staticmethod
+    def allows_separate_draft_kv_cache(pretrained_config: Any) -> bool:
+        """The target and draft share glm_kpool slot tables in the recurrent metadata."""
+        return False
+
+    @staticmethod
     def get_attention_backend_cls(
         pretrained_config: Any,
         attn_backend: str = "TRTLLM",

@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
     from .kda_2fp4 import ReplayHistory
 
@@ -2106,6 +2107,7 @@ else:
 class KDAReplayHost(_KDAReplayHostBase):
     """Shared KDA replay lifecycle, region hooks, and variant-mode queries."""
 
+    supports_kda_2fp4_replay = True
     spec_config: object | None = None
     kda_context_only = False
     _kda_replay: KDAReplayState | None = None
@@ -2115,6 +2117,46 @@ class KDAReplayHost(_KDAReplayHostBase):
     _requested_num_spec: int | None = None
     _mamba_ssm_stochastic_rounding: bool = False
     _requested_draft_records: bool = False
+
+    @staticmethod
+    def kda_2fp4_replay_options(
+        model_config: ModelConfig,
+        model: torch.nn.Module | None,
+        spec_config: DecodingBaseConfig | None,
+        state_layout: MambaStateLayout,
+    ) -> dict[str, bool]:
+        """Validate the packed replay kernels and select their cache options."""
+        from tensorrt_llm._utils import is_blackwell_datacenter
+
+        from .kda_2fp4 import validate_speculative_config
+
+        validate_speculative_config(spec_config)
+        if not is_blackwell_datacenter():
+            raise ValueError("Native KDA 2FP4 replay requires Blackwell SM100/SM103.")
+        if spec_config is not None and model is not None:
+            # DSpark's inverse decay can overflow for larger gate magnitudes.
+            from .kimi_kda_mixer import KimiKDALinearAttention
+
+            bounds = {
+                module.gate_lower_bound
+                for module in model.modules()
+                if isinstance(module, KimiKDALinearAttention)
+            }
+            if bounds - {-5.0}:
+                raise ValueError(
+                    "KDA 2FP4 DSpark verification requires the -5 KDA "
+                    f"gate lower bound, got {sorted(map(str, bounds))}."
+                )
+        if getattr(model_config.quant_config, "mamba_ssm_stochastic_rounding", False):
+            raise ValueError("KDA 2FP4 replay uses round-to-nearest-even, not stochastic rounding.")
+        if state_layout.mamba_pp_layers:
+            if state_layout.ssm_state_shape[1:] != (128, 128):
+                raise ValueError("KDA 2FP4 replay requires K=V=128.")
+            if state_layout.conv_state_dtype != torch.bfloat16:
+                raise ValueError("KDA 2FP4 replay requires BF16 activations.")
+            if state_layout.conv_state_shape[-1] != 3:
+                raise ValueError("KDA 2FP4 replay requires Conv4.")
+        return dict(kda_2fp4_replay=True, kda_draft_records=False, kda_mtp_replay=False)
 
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         if self._kda_2fp4:
@@ -2652,6 +2694,20 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
 
     # Draft-owned attention layers kept after the target layers (layer_specs).
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
+
+    @staticmethod
+    def validate_recurrent_transfer(backend: str | None, runtime: str | None) -> None:
+        """Only Python NIXL transfers the KDA recurrent state."""
+        if runtime != "PYTHON" or backend != "NIXL":
+            raise ValueError(
+                "Kimi K3 disaggregated serving requires the Python "
+                "transceiver: set cache_transceiver_config "
+                "backend='NIXL' with transceiver_runtime='PYTHON' (or "
+                "leave transceiver_runtime='auto' with the NIXL "
+                "backend). The C++ transceiver cannot transfer KDA "
+                f"recurrent state (got backend={backend!r}, "
+                f"transceiver_runtime={runtime!r})."
+            )
 
     @property
     @override
