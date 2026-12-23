@@ -707,10 +707,9 @@ def clock_sync_from_headers(
 ) -> tuple[AdjustedSteadyClock, Optional[float]]:
     """Parse ``X-TRTLLM-Clock-Sync`` once into ``(adjusted_clock, error_bound_s)``.
 
-    Assumes equal steady-clock rates across the orchestrator and worker. When the
-    worker dwell exceeds the client elapsed time (indicating differing clock rates
-    or a worker clock-offset step during the request), the midpoint offset clock is
-    still returned while the error bound is reported as ``None``.
+    Assumes equal steady-clock rates across the orchestrator and worker. If worker
+    dwell exceeds client elapsed time, returns the midpoint offset clock and sets
+    ``error_bound_s`` to ``None``.
     """
     parsed = _parse_clock_sync_timestamps(headers, originate_time, destination_time)
     if parsed is None:

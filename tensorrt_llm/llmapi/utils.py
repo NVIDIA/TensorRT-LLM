@@ -473,7 +473,7 @@ class AsyncQueue:
     def put_nowait(self, item) -> None:
         self._q.append(item)
 
-    def put_front_nowait(self, item) -> None:
+    def put_front_nowait(self, item: object) -> None:
         self._q.appendleft(item)
 
     def notify(self) -> None:
@@ -551,12 +551,12 @@ class _SyncQueue:
         """ Put item without notify the event. """
         self._aq.put_nowait(item)
 
-    def put_front(self, item) -> None:
+    def put_front(self, item: object) -> None:
         """Enqueue ``item`` at the head of the queue and notify the loop."""
         self._aq.put_front_nowait(item)
         self._notify()
 
-    def put_front_nowait(self, item) -> None:
+    def put_front_nowait(self, item: object) -> None:
         """Enqueue ``item`` at the head of the queue without notifying the loop."""
         self._aq.put_front_nowait(item)
 

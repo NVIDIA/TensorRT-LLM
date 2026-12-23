@@ -132,7 +132,7 @@ _MAX_UINT32 = (1 << 32) - 1
 
 def _preview_repr(value: object, limit: int = 32) -> str:
     if isinstance(value, str):
-        return repr(f"{value[:limit]}... (len={len(value)})") if len(value) > limit else repr(value)
+        return f"{value[:limit]!r}... (len={len(value)})" if len(value) > limit else repr(value)
     if isinstance(value, (bytes, bytearray)):
         return (
             f"{type(value).__name__}({bytes(value[:limit])!r}..., len={len(value)})"
@@ -151,6 +151,7 @@ def _parse_strict_int(
     *,
     minimum: int | None = None,
     maximum: int | None = None,
+    float_hint: str = "",
 ) -> int:
     """Parse an integer from a protobuf Struct number/int without truncating floats or bools."""
     if isinstance(value, bool):
@@ -161,7 +162,7 @@ def _parse_strict_int(
         if not value.is_integer() or abs(value) >= _MAX_EXACT_FLOAT64_INT:
             raise ValueError(
                 f"{field_name} float exceeds exact 53-bit precision or is non-integer, "
-                f"got {_preview_repr(value)}"
+                f"got {_preview_repr(value)}{float_hint}"
             )
         parsed = int(value)
     else:
@@ -194,7 +195,11 @@ def _parse_disagg_id(value: object, field_name: str, *, minimum: int = 0) -> int
             )
         parsed = int(stripped)
     else:
-        parsed = _parse_strict_int(value, field_name)
+        parsed = _parse_strict_int(
+            value,
+            field_name,
+            float_hint=" (pass 64-bit IDs as a decimal string)",
+        )
     if parsed < minimum or parsed > _MAX_GLOBAL_DISAGG_ID:
         raise ValueError(
             f"{field_name} must be in [{minimum}, {_MAX_GLOBAL_DISAGG_ID}], got {parsed}"

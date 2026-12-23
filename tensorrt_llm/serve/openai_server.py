@@ -18,7 +18,6 @@ import time
 import traceback
 import uuid
 from collections import deque
-from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import copy_context
@@ -2440,30 +2439,12 @@ class OpenAIServer:
                     self._adjusted_steady_clock.now())
             engine_clock_cal = None
             if self._is_external_grpc_engine():
-                res_cal = res.__dict__.get("_grpc_clock_calibration")
-                if isinstance(res_cal, Mapping) and res_cal:
-                    out_seq_idx = 0
-                    outputs = getattr(res, "outputs", None)
-                    if isinstance(outputs, Sequence) and outputs:
-                        out0 = outputs[0]
-                        raw_outputs = getattr(res, "_outputs", None)
-                        if isinstance(raw_outputs, Sequence):
-                            for idx, candidate in enumerate(raw_outputs):
-                                if candidate is out0:
-                                    out_seq_idx = idx
-                                    break
-                            else:
-                                out_seq_idx = getattr(out0, "index", 0)
-                        else:
-                            out_seq_idx = getattr(out0, "index", 0)
-                    matched_cal = res_cal.get(out_seq_idx)
-                    if isinstance(matched_cal, Mapping) and matched_cal:
-                        engine_clock_cal = matched_cal
-                if engine_clock_cal is None:
-                    executor = getattr(self.generator, "_executor", None)
-                    cal_getter = getattr(executor, "clock_calibration_info",
-                                         None)
-                    if callable(cal_getter):
+                executor = getattr(self.generator, "_executor", None)
+                cal_getter = getattr(executor, "clock_calibration_info", None)
+                if callable(cal_getter):
+                    try:
+                        engine_clock_cal = cal_getter(res)
+                    except TypeError:
                         engine_clock_cal = cal_getter()
             record = build_request_metrics_record(
                 res,

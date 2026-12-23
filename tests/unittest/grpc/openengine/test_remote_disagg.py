@@ -879,6 +879,15 @@ async def test_openengine_generation_only_strict_attr_validation_and_dp_unavaila
         with pytest.raises(ValueError, match=field_name):
             disaggregated_params_from_request(bad_req)
 
+    # Float disagg_request_id error retains the decimal-string encoding hint.
+    float_id_req = generation_pb2.GenerateRequest(request_id="gen-float-id", model="m", prompt="hi")
+    float_id_req.kv.session.session_id = "12"
+    float_id_req.kv.session.attributes_struct.update(
+        {"opaque_state": "AQ==", "disagg_request_id": float(1 << 54)}
+    )
+    with pytest.raises(ValueError, match="decimal string"):
+        disaggregated_params_from_request(float_id_req)
+
     # Huge invalid strings and containers are summarized in O(1) without reflecting payload bytes.
     for huge_val, expected_fragment in (
         ("x" * 4096, "len=4096"),
@@ -949,3 +958,8 @@ async def test_openengine_generation_only_strict_attr_validation_and_dp_unavaila
         await control.GetServerInfo(server_pb2.GetServerInfoRequest(), ctx)
     assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
     assert "Per-rank KV capacity is unavailable" in exc_info.value.details
+
+    with pytest.raises(AbortError) as load_exc_info:
+        await control.GetLoad(server_pb2.GetLoadRequest(), FakeServicerContext())
+    assert load_exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert "per-rank load rows are unavailable" in load_exc_info.value.details

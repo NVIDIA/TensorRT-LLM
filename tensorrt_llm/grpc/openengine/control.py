@@ -434,10 +434,12 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
     ) -> server_pb2.LoadInfo:
         snapshot = await self._get_kv_cache_load() if self._load_reporting_enabled else {}
         if self._load_reporting_enabled and not snapshot.get("ranks"):
-            await context.abort(
-                grpc.StatusCode.UNAVAILABLE,
-                "KV occupancy is enabled but no load snapshot is available",
+            detail = (
+                "KV occupancy is enabled but per-rank load rows are unavailable"
+                if snapshot
+                else "KV occupancy is enabled but no load snapshot is available"
             )
+            await context.abort(grpc.StatusCode.UNAVAILABLE, detail)
         try:
             facts_for_load = resolve_engine_facts(self._llm)
             is_remote = facts_for_load.remote is not None

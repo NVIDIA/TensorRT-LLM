@@ -502,12 +502,19 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
                         "queuedRequests": 3,
                     },
                 ]
-                # Multi-DP targeting with empty per_dp_rank must leave ranks=[] instead of
-                # fabricating a single aggregate rank=0 entry.
+                # DP targeting with unknown attention_dp_size (no parallel capability) and empty
+                # per_dp_rank retains the single aggregate rank=0 row for backward compatibility.
+                st.per_dp_rank = []
+                unknown_dp_load = proxy.get_kv_cache_load()
+                assert len(unknown_dp_load["ranks"]) == 1
+                assert unknown_dp_load["ranks"][0]["rank"] == 0
+                assert unknown_dp_load["ranks"][0]["totalKvBlocks"] == 64
+
+                # Multi-DP targeting with known attention_dp_size > 1 and empty per_dp_rank must
+                # leave ranks=[] instead of fabricating a single aggregate rank=0 entry.
                 dp_caps.parallel.attention_dp_enabled = True
                 dp_caps.parallel.attention_dp_size = 2
                 proxy._capabilities.update(dp_caps)
-                st.per_dp_rank = []
                 missing_rank_load = proxy.get_kv_cache_load()
                 assert missing_rank_load["totalKvBlocks"] == 64
                 assert missing_rank_load["ranks"] == []
@@ -1035,6 +1042,7 @@ def test_grpc_proxy_postproc_pool_backpressure_and_front_of_queue_overflow() -> 
         PostprocWorkerConfig(num_postprocess_workers=1),
         tokenizer=_MockTok(),
     )
+    orig_creator = pool._shards[0].processor._record_creator
     pool._shards[0].processor._record_creator = _blocking_creator
 
     try:
@@ -1143,6 +1151,29 @@ def test_grpc_proxy_postproc_pool_backpressure_and_front_of_queue_overflow() -> 
                     await asyncio.gather(waiter, return_exceptions=True)
 
         asyncio.run(_verify_sync_queue_front())
+
+        # 3. Verify normal non-final delivery decrements _pending_counts so a stream longer than
+        # _max_queued_responses (2) completes without false ERROR_CODE_SLOW_CONSUMER aborts.
+        from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResult
+        from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
+
+        pool._shards[0].processor._record_creator = orig_creator
+        gate.set()
+        q_ok: Queue[object] = Queue()
+        res_ok = _FakeResult(11, q_ok)
+        proxy._results[11] = res_ok  # type: ignore[assignment]
+        for tok_id in (10, 11, 12):
+            real_step = ZmqStepResponse(
+                client_id=11,
+                request_id=11,
+                result=ZmqStepResult(is_final=False, output_token_ids=[[tok_id]]),
+            )
+            proxy._deliver_responses([real_step])
+            got_step = q_ok.get(timeout=5.0)
+            assert isinstance(got_step, PostprocWorker.Output)
+        # buffered_count acquires pool._lock, synchronizing past the worker's finally decrement.
+        assert pool.buffered_count(res_ok, lambda _q: q_ok.qsize()) == 0  # type: ignore[arg-type]
+        assert pool.pending_count(res_ok) == 0  # type: ignore[arg-type]
     finally:
         gate.set()
         pool.shutdown(timeout=5.0)
@@ -1230,28 +1261,23 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
     assert cal_underflow["calibrated"] is False
     assert cal_underflow["error_bound_ms"] is None
 
-    # A late frame arriving after early frontend termination (RequestOutput._done=True +
-    # abort_request, where shallow-copied gen_zero._done stays False) must not overwrite calibration.
-    proxy._results = {1: gen_zero}
-    proxy._client_to_handle = {}
-    proxy._client_session_gen = {}
-    proxy._handoff_tracker = lambda: SimpleNamespace(on_abort=lambda _rid: None)  # type: ignore[method-assign,assignment]
-    req_out_zero._done = True
-    proxy.abort_request(1)
-    assert gen_zero._done is False
+    # Any subsequent row for sequence 0 (including frames decoded ahead of a frontend stop-string
+    # abort before abort_request() runs, or late CANCELLED rows) reuses the pinned anchor and must
+    # not overwrite sequence 0's calibration snapshot.
+    late_timing = {"host_accept_ns": 2_000_005_000_000}
     late_step = ZmqStepResponse(
         client_id=1,
         request_id=1,
-        result=SimpleNamespace(
-            sequence_index=0, request_perf_metrics={"host_accept_ns": 2_000_005_000_000}
-        ),
+        result=SimpleNamespace(sequence_index=0, request_perf_metrics=late_timing),
     )
     proxy._anchor_step_timing_to_frontend_clock(
         [late_step],
         {1: gen_zero},
         snap,
     )
+    assert late_timing["host_accept_ns"] == int(round(50.0 * 1e9))
     assert req_out_zero.__dict__["_grpc_clock_calibration"][0] is cal_zero
+    assert proxy.clock_calibration_info(req_out_zero)["calibrated"] is False
 
     # OpenAIServer._extract_metrics must see calibrated=False for outputs[0] (sequence 0) even
     # though sequence 1 and the proxy-wide clock_calibration_info() are calibrated=True.
@@ -1349,7 +1375,10 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
 
     valid_headers = {CLOCK_SYNC_HEADER: build_clock_sync_header(100.01, 100.03)}
     clk2, bound2 = clock_sync_from_headers(valid_headers, 50.0, 50.04)
-    assert clk2.to_reference_time(100.01) == pytest.approx(
-        adjusted_clock_from_headers(valid_headers, 50.0, 50.04).to_reference_time(100.01)
-    )
-    assert bound2 == pytest.approx(clock_sync_error_bound_from_headers(valid_headers, 50.0, 50.04))
+    # offset = ((100.01 - 50.0) + (100.03 - 50.04)) / 2 = 50.0; excess = 0.04 - 0.02 = 0.02.
+    assert clk2.to_reference_time(100.01) == pytest.approx(50.01)
+    assert bound2 == pytest.approx(0.01)
+    assert adjusted_clock_from_headers(valid_headers, 50.0, 50.04).to_reference_time(
+        100.01
+    ) == pytest.approx(50.01)
+    assert clock_sync_error_bound_from_headers(valid_headers, 50.0, 50.04) == pytest.approx(0.01)

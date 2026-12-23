@@ -513,13 +513,18 @@ class Router(ABC):
             raise RuntimeError(
                 f"Failed to fetch server info for server {server}") from e
 
+    def _accept_server_info(self, server: str, server_info: dict) -> None:
+        """Validate ``/server_info`` before marking ``server`` prepared and ready."""
+        del server, server_info
+
     async def _prepare_server(self, server: str):
         if server in self._prepared_ready_servers:
             return
         token = self._server_reg_tokens.get(server)
         if token is None:
             # Overlapping prepares of one registration share its token;
-            # only the removal paths (or the last failing unstaged prepare) drop it.
+            # removal paths or the last failing prepare for a server not in
+            # self._servers drop it.
             self._next_server_reg_token += 1
             token = self._next_server_reg_token
             self._server_reg_tokens[server] = token
@@ -527,20 +532,23 @@ class Router(ABC):
         self._active_prepares[prep_key] = self._active_prepares.get(
             prep_key, 0) + 1
         try:
-            if self._server_preparation_func:
-                await self._server_preparation_func(server)
-            server_info = await self._fetch_server_info(
-                server, self._health_check_timeout)
+            try:
+                if self._server_preparation_func:
+                    await self._server_preparation_func(server)
+                server_info = await self._fetch_server_info(
+                    server, self._health_check_timeout)
+            except RuntimeError as e:
+                # swallow the error, if the server becomes ready or is added later, it will be prepared again
+                logger.warning(f"Error preparing server {server}: {e}")
+                return
             if (self._server_reg_tokens.get(server) != token
                     or server in self._prepared_ready_servers):
                 return
+            self._accept_server_info(server, server_info)
             self._server_info[server] = server_info
             logger.info(
                 f"server is ready with info: {self._server_info[server]}")
             self._prepared_ready_servers.add(server)
-        except RuntimeError as e:
-            # swallow the error, if the server becomes ready or is added later, it will be prepared again
-            logger.warning(f"Error preparing server {server}: {e}")
         finally:
             remaining = self._active_prepares.get(prep_key, 1) - 1
             if remaining <= 0:
@@ -619,6 +627,13 @@ class Router(ABC):
     def _unstage_server(self, server: str) -> None:
         pass
 
+    def _unstage_if_idle(self, server: str) -> None:
+        token = self._server_reg_tokens.get(server)
+        if (server not in self._servers
+                and server not in self._prepared_ready_servers and
+            (token is None or (server, token) not in self._active_prepares)):
+            self._unstage_server(server)
+
     async def add_server(self, server: str) -> bool:
         if server in self._servers:
             logger.warning(f"Server {server} already exists")
@@ -627,13 +642,16 @@ class Router(ABC):
             self._stage_server(server)
         try:
             await self._prepare_server(server)
+        except asyncio.CancelledError:
+            self._unstage_if_idle(server)
+            raise
         except Exception:
             async with self._lock:
-                self._unstage_server(server)
+                self._unstage_if_idle(server)
             raise
         if server not in self._prepared_ready_servers:
             async with self._lock:
-                self._unstage_server(server)
+                self._unstage_if_idle(server)
             logger.warning(
                 f"Server {server} was not added because preparation failed")
             return False
@@ -1622,21 +1640,8 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         worker_tpb = self._server_info.get(server, {}).get("tokens_per_block")
         return worker_tpb is None or worker_tpb == self._tokens_per_block
 
-    def _reject_prepared_server(self, server: str) -> None:
-        self._prepared_ready_servers.discard(server)
-        self._server_info.pop(server, None)
-        if server not in self._servers:
-            token = self._server_reg_tokens.get(server)
-            if token is not None and (server,
-                                      token) not in self._active_prepares:
-                self._server_reg_tokens.pop(server, None)
-
-    async def _prepare_server(self, server: str):
-        await super()._prepare_server(server)
-        if server not in self._prepared_ready_servers:
-            return
-        info = self._server_info.get(server, {})
-        worker_tpb = info.get("tokens_per_block")
+    def _accept_server_info(self, server: str, server_info: dict) -> None:
+        worker_tpb = server_info.get("tokens_per_block")
         if worker_tpb is not None and getattr(self, "_tpb_auto", False):
             if worker_tpb != self._tokens_per_block:
                 logger.info(
@@ -1648,7 +1653,6 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             larger = max(worker_tpb, self._tokens_per_block)
             smaller = min(worker_tpb, self._tokens_per_block)
             if larger % smaller != 0:
-                self._reject_prepared_server(server)
                 raise RuntimeError(
                     f"tokens_per_block mismatch on {server}: "
                     f"router={self._tokens_per_block} worker={worker_tpb} are not divisible. "
@@ -1659,7 +1663,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 "KV events from worker cannot align with router block hashes; "
                 "skipping event polling and relying on routed-block tracking "
                 "for hit rate.", server, self._tokens_per_block, worker_tpb)
-        worker_algo = info.get("kv_cache_hash_algo")
+        worker_algo = server_info.get("kv_cache_hash_algo")
         known_algos = {
             KV_CACHE_HASH_ALGO_V1,
             KV_CACHE_HASH_ALGO_V2,
@@ -1671,7 +1675,6 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 f"{server} did not expose kv_cache_hash_algo in /server_info; "
                 f"router will assume {KV_CACHE_HASH_ALGO_DEFAULT}.")
         elif worker_algo not in known_algos:
-            self._reject_prepared_server(server)
             raise RuntimeError(
                 f"Unknown kv_cache_hash_algo on {server}: {worker_algo!r}. "
                 f"Router supports {sorted(known_algos)}.")
@@ -3802,6 +3805,12 @@ def _validate_custom_router_cls(router_cls: object, name: str) -> type[Router]:
         raise ValueError(
             f"Custom router {name!r} must be a concrete subclass of Router, "
             f"got {router_cls!r}")
+    if router_cls.__module__ == __name__:
+        raise ValueError(
+            f"Built-in router class {router_cls.__name__!r} cannot be "
+            "registered or loaded as a custom router; use one of "
+            f"{sorted(BUILTIN_ROUTER_TYPES)} instead (use 'load_balancing' "
+            "with max_requests_per_server for pooled routing)")
     return router_cls
 
 
@@ -3882,7 +3891,9 @@ def _load_router_plugin(spec: str) -> type[Router]:
     if module_path == __name__:
         raise ValueError(
             f"Built-in router module {module_path!r} cannot be loaded as a "
-            "custom router plugin; use a built-in router type name instead")
+            f"custom router plugin; use one of {sorted(BUILTIN_ROUTER_TYPES)} "
+            "instead (use 'load_balancing' with max_requests_per_server for "
+            "pooled routing)")
     try:
         module = importlib.import_module(module_path)
     except Exception as exc:
@@ -3893,13 +3904,7 @@ def _load_router_plugin(spec: str) -> type[Router]:
         raise ValueError(
             f"Custom router class {class_name!r} not found in module "
             f"{module_path!r}")
-    validated = _validate_custom_router_cls(getattr(module, class_name), spec)
-    if validated.__module__ == __name__:
-        raise ValueError(
-            f"Built-in router class {validated.__name__!r} cannot be loaded "
-            "via a custom router plugin spec; use a built-in router type name "
-            "instead")
-    return validated
+    return _validate_custom_router_cls(getattr(module, class_name), spec)
 
 
 def create_router(
@@ -3920,7 +3925,8 @@ def create_router(
         metadata_server_cfg: Optional metadata server configuration.
         metadata_server: Optional initialized metadata server mapping.
         server_preparation_func: Optional async preparation hook per server.
-        disagg_node_id: Disaggregated orchestrator node index.
+        disagg_node_id: Disaggregated orchestrator node index; forwarded when
+            the router constructor accepts ``disagg_node_id`` or ``**kwargs``.
 
     Returns:
         Router: An instance of the requested router type.
@@ -3961,6 +3967,10 @@ def create_router(
         router_class = PooledLoadBalancingRouter
     if _accepts_kwarg(router_class, "disagg_node_id"):
         extra_args["disagg_node_id"] = disagg_node_id
+    elif disagg_node_id != 0 and issubclass(router_class, ConversationRouter):
+        logger.warning(
+            "Custom ConversationRouter %s does not accept disagg_node_id; "
+            "ignoring disagg_node_id=%d", router_class.__name__, disagg_node_id)
 
     return router_class(router_config.server_role if router_config else None,
                         servers,

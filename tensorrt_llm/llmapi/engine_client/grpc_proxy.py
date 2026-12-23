@@ -19,7 +19,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
@@ -1133,8 +1132,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             hf_model_dir: Local model directory used as the tokenizer source for the CAP-02
                 fingerprint check.
             tokenizer_dir: Local tokenizer directory when it differs from the model's.
-            postproc_worker_config: Must not enable postprocess workers; detokenization
-                runs inline.
+            postproc_worker_config: Frontend postprocessing worker configuration; when
+                ``num_postprocess_workers > 0``, responses run through ``FrontendPostprocPool``
+                instead of inline detokenization.
             is_llm_executor: Forwarded to ``GenerationExecutor``.
             ready_timeout: Seconds to wait for the engine to become ready; defaults to
                 ``TLLM_ENGINE_READY_TIMEOUT`` or 1800.
@@ -1154,8 +1154,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             wait_ready: Block until the engine is ready before returning.
             start_health_watcher: Start the background health watch.
             on_engine_lost: Called once when the engine is declared lost.
-            max_queued_responses: Unread responses a request may queue before it is
-                cancelled as a slow consumer.
+            max_queued_responses: Maximum buffered responses per request (unread in
+                ``result.queue`` plus waiting in ``FrontendPostprocPool``) before the proxy
+                cancels the request as a slow consumer.
         """
         # Initialize minimal teardown attributes before validation so __del__ -> shutdown()
         # is safe even when __init__ raises early.
@@ -1355,8 +1356,31 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def clock_calibration(self) -> ClockCalibration:
         return self._calibrator().snapshot()
 
-    def clock_calibration_info(self) -> dict[str, object]:
-        """Return a JSON-safe snapshot of the frontend-to-engine clock calibration."""
+    def clock_calibration_info(self, result: object = None) -> dict[str, object]:
+        """Return a JSON-safe snapshot of the frontend-to-engine clock calibration.
+
+        When ``result`` carries per-sequence calibration snapshots recorded during
+        response anchoring, return the entry matching ``result.outputs[0]`` before
+        falling back to the proxy-wide snapshot.
+        """
+        if result is not None:
+            res_cal = result.__dict__.get("_grpc_clock_calibration")
+            if isinstance(res_cal, Mapping) and res_cal:
+                out_seq_idx = 0
+                outputs = getattr(result, "outputs", None)
+                if isinstance(outputs, Sequence) and outputs:
+                    out0 = outputs[0]
+                    raw_outputs = getattr(result, "_outputs", None)
+                    if isinstance(raw_outputs, Sequence):
+                        out_seq_idx = next(
+                            (i for i, cand in enumerate(raw_outputs) if cand is out0),
+                            getattr(out0, "index", 0),
+                        )
+                    else:
+                        out_seq_idx = getattr(out0, "index", 0)
+                matched = res_cal.get(out_seq_idx)
+                if isinstance(matched, Mapping) and matched:
+                    return dict(matched)
         return self._calibrator().snapshot().to_dict()
 
     def _cleanup_multi_frontend_ipc_dir(self) -> None:
@@ -2426,42 +2450,45 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 queue = result.queue
                 if not is_terminal:
+                    batch_pending = batch_postproc_counts.get(client_id, 0)
                     if pool is not None:
-                        buffered = pool.buffered_count(
-                            result, _queue_depth
-                        ) + batch_postproc_counts.get(client_id, 0)
+                        # Lock-free upper bound: pending is monotonically non-increasing
+                        # between reads here, so pending(t1) + queue_depth(t2) >= exact(t2).
+                        # Acquire pool._lock only when the bound is reached.
+                        buffered = pool.pending_count(result) + _queue_depth(queue) + batch_pending
+                        if buffered >= self._max_queued_responses:
+                            buffered = pool.buffered_count(result, _queue_depth) + batch_pending
                     else:
                         buffered = _queue_depth(queue)
-                else:
-                    buffered = 0
-                if not is_terminal and buffered >= self._max_queued_responses:
-                    tracker = self._handoff_tracker()
-                    req_phase = tracker.phase_for(client_id)
-                    ho_key = tracker.claim_release(client_id)
-                    cleared = self._clear_client_state_locked(client_id)
-                    if cleared is not None:
-                        overflow_handles_to_abort.append(cleared)
-                    if ho_key is not None:
-                        handoffs_to_release.append(ho_key)
-                    overflow_err = ErrorResponse(
-                        client_id,
-                        EngineRequestError(
-                            pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
-                            f"Slow consumer queue overflow: {self._max_queued_responses} "
-                            "unread responses buffered",
-                            retry_scope=retry_scope_for_phase(req_phase),
-                        ),
-                        client_id,
-                    )
-                    if pool is not None:
-                        postproc_failures.append((result, overflow_err))
-                    else:
-                        # The request is failed, so deliver the error ahead of the backlog.
-                        put_queue_front(queue, overflow_err, notify=False)
-                        _mark_postproc_terminal_published(result)
-                        if isinstance(queue, _SyncQueue):
-                            async_queues_by_loop.setdefault(queue.loop, []).append(queue)
-                    continue
+                    if buffered >= self._max_queued_responses:
+                        tracker = self._handoff_tracker()
+                        req_phase = tracker.phase_for(client_id)
+                        ho_key = tracker.claim_release(client_id)
+                        cleared = self._clear_client_state_locked(client_id)
+                        if cleared is not None:
+                            overflow_handles_to_abort.append(cleared)
+                        if ho_key is not None:
+                            handoffs_to_release.append(ho_key)
+                        overflow_err = ErrorResponse(
+                            client_id,
+                            EngineRequestError(
+                                pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
+                                f"Slow consumer queue overflow: {buffered} responses buffered "
+                                "(unread or waiting for frontend postprocessing; "
+                                f"limit {self._max_queued_responses})",
+                                retry_scope=retry_scope_for_phase(req_phase),
+                            ),
+                            client_id,
+                        )
+                        if pool is not None:
+                            postproc_failures.append((result, overflow_err))
+                        else:
+                            # The request is failed, so deliver the error ahead of the backlog.
+                            put_queue_front(queue, overflow_err, notify=False)
+                            _mark_postproc_terminal_published(result)
+                            if isinstance(queue, _SyncQueue):
+                                async_queues_by_loop.setdefault(queue.loop, []).append(queue)
+                        continue
 
                 if is_terminal and (pool is None or not self._closing):
                     self._clear_client_state_locked(client_id)
@@ -2964,16 +2991,16 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         """Rewrite each decoded ``host_accept_ns`` into the frontend steady-clock domain.
 
         Calibrated remote engines translate ``host_accept_ns`` with the calibrated offset;
-        uncalibrated remote engines (or engines leaving ``host_accept_ns`` at 0, or a
-        non-positive translated timestamp) anchor engine-relative milestones at the request's
-        frontend arrival/submit time so engine durations remain intact while
-        ``clock_sync.calibrated=False`` still marks cross-host ordering as unknown.
+        uncalibrated remote engines (or rows with ``host_accept_ns=0`` or a non-positive
+        translated timestamp) anchor engine milestones at the frontend arrival/submit time
+        and mark ``calibrated=False``. Each sequence pins its anchor and per-sequence
+        calibration snapshot on its first timing row so later rows (including frames
+        decoded ahead of an early stop or ``CANCELLED`` rows) cannot overwrite delivered
+        metrics.
         """
         is_local = clock_snap is None or clock_snap.is_local
         calibrated = True if clock_snap is None else clock_snap.calibrated
         offset_ns = 0 if (clock_snap is None or is_local) else clock_snap.offset_ns
-        pool = getattr(self, "_frontend_postproc_pool", None)
-        cal_updates: list[tuple[GenerationResult, int, dict[str, object]]] = []
         for sr in step_rsps:
             if sr.has_error() or sr.result is None:
                 continue
@@ -2982,6 +3009,16 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if not isinstance(timing_dict, dict):
                 continue
             gen_res = results_snapshot.get(sr.client_id)
+            seq_idx = int(getattr(res, "sequence_index", 0) or 0)
+            anchors = (
+                gen_res.__dict__.setdefault("_grpc_clock_anchors", {})
+                if gen_res is not None
+                else None
+            )
+            pinned = anchors.get(seq_idx) if isinstance(anchors, dict) else None
+            if pinned is not None:
+                timing_dict["host_accept_ns"] = pinned
+                continue
             raw_accept_ns = int(timing_dict.get("host_accept_ns", 0) or 0)
             cal_info: dict[str, object] | None
             if is_local and raw_accept_ns > 0:
@@ -3002,24 +3039,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     "error_bound_ms": None,
                     "sample_count": clock_snap.sample_count if clock_snap is not None else 0,
                 }
+            if isinstance(anchors, dict):
+                anchors[seq_idx] = timing_dict["host_accept_ns"]
             if gen_res is not None and cal_info is not None:
-                seq_idx = int(getattr(res, "sequence_index", 0) or 0)
-                cal_updates.append((gen_res, seq_idx, cal_info))
-        if cal_updates:
-            lock = getattr(self, "_results_lock", None)
-            with lock if lock is not None else nullcontext():
-                for gen_res, seq_idx, cal_info in cal_updates:
-                    if (
-                        getattr(gen_res, "_done", False)
-                        or gen_res.__dict__.get("_grpc_cal_frozen", False)
-                        or (pool is not None and pool.is_finished(gen_res))
-                    ):
-                        continue
-                    shared_cal = gen_res.__dict__.get("_grpc_clock_calibration")
-                    if isinstance(shared_cal, dict):
-                        shared_cal[seq_idx] = cal_info
-                    else:
-                        gen_res.__dict__["_grpc_clock_calibration"] = {seq_idx: cal_info}
+                shared_cal = gen_res.__dict__.get("_grpc_clock_calibration")
+                if isinstance(shared_cal, dict):
+                    shared_cal[seq_idx] = cal_info
 
     def _attach_frontend_perf_metrics(
         self,
@@ -3472,8 +3497,6 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         """Send a CancelBatch for ``request_id`` with stop-string or disconnect reason."""
         with self._results_lock:
             result = self._results.get(request_id)
-            if result is not None:
-                result.__dict__["_grpc_cal_frozen"] = True
             handle = self._client_to_handle.get(request_id)
             session_gen = self._client_session_gen.get(request_id)
             ho_key = self._handoff_tracker().on_abort(request_id)
@@ -4135,9 +4158,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     }
                     for item in per_rank
                 ]
-            elif parallelism.dp_targeting and (
-                parallelism.attention_dp_size is None or parallelism.attention_dp_size > 1
-            ):
+            elif parallelism.supports_dp_targeting and (parallelism.attention_dp_size or 0) > 1:
                 ranks = []
             else:
                 ranks = [

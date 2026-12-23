@@ -321,16 +321,19 @@ class FrontendPostprocPool:
             return result in self._finished
 
     def pending_count(self, result: GenerationResult) -> int:
-        """Return the number of queued or in-flight responses buffered for ``result``."""
-        with self._lock:
-            return self._pending_counts.get(result, 0)
+        """Return a lock-free snapshot of queued or in-flight responses for ``result``."""
+        return self._pending_counts.get(result, 0)
 
     def buffered_count(
         self,
         result: GenerationResult,
         queue_depth: Callable[[object], int],
     ) -> int:
-        """Return exact buffered depth across ``result.queue`` and pending shard work."""
+        """Return exact buffered depth across ``result.queue`` and pending shard work.
+
+        ``_process`` publishes to ``result.queue`` and decrements ``_pending_counts``
+        under ``self._lock``, so reading both under the same lock yields an exact sum.
+        """
         with self._lock:
             return queue_depth(result.queue) + self._pending_counts.get(result, 0)
 
@@ -478,7 +481,11 @@ class FrontendPostprocPool:
         reason: str = "error",
         front: bool = False,
     ) -> None:
-        """Deliver a terminal error even when this request's formatter is blocked."""
+        """Deliver a terminal error even when this request's formatter is blocked.
+
+        When ``front`` is True, enqueue ``error`` ahead of unread items in
+        ``result.queue`` so slow consumers see the abort without draining backlog.
+        """
         shard = self._shards[result.request_id % len(self._shards)]
         with self._lock:
             was_pending = result in self._pending

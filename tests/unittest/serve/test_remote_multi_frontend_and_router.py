@@ -714,6 +714,10 @@ def test_router_plugin_rejects_builtin_module_and_handles_explicit_init(
         with pytest.raises(ValueError, match="Built-in router class"):
             create_router(RouterConfig(type=spec), ["http://ctx0:8000"])
 
+    # register_router enforces the same built-in class guard.
+    with pytest.raises(ValueError, match="Built-in router class"):
+        register_router("alias_pooled_unit_test", PooledLoadBalancingRouter)
+
     # Custom router plugin with explicit __init__ (no **kwargs and no disagg_node_id) works cleanly.
     class _StrictInitRouter(Router):
         def __init__(
@@ -866,11 +870,12 @@ async def test_router_add_server_failure_cleans_reg_tokens(
             raise
     assert kv_router._server_reg_tokens == {}
     assert kv_router._active_prepares == {}
+    assert kv_router._server_state == {}
     assert "http://kv-bad:8000" not in kv_router.prepared_servers
     assert "http://kv-bad:8000" not in kv_router.server_infos()
     assert "http://kv-bad:8000" not in kv_router.servers
 
-    # Unknown kv_cache_hash_algo rejection must also run _reject_prepared_server cleanup.
+    # Unknown kv_cache_hash_algo rejection must also clean up via _accept_server_info.
     kv_algo_router = KvCacheAwareRouter(ServerRole.CONTEXT, [], tokens_per_block=32)
 
     async def _unknown_algo_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
@@ -884,3 +889,66 @@ async def test_router_add_server_failure_cleans_reg_tokens(
     assert kv_algo_router._server_info == {}
     assert kv_algo_router._server_reg_tokens == {}
     assert kv_algo_router._active_prepares == {}
+    assert kv_algo_router._server_state == {}
+
+    # Cancelling an in-flight add_server must also unstage _server_state.
+    kv_cancel_router = KvCacheAwareRouter(ServerRole.CONTEXT, [], tokens_per_block=32)
+    cancel_started = asyncio.Event()
+
+    async def _cancel_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        del server, timeout
+        cancel_started.set()
+        await asyncio.Event().wait()
+        return {}
+
+    monkeypatch.setattr(kv_cancel_router, "_fetch_server_info", _cancel_fetch)
+    cancel_task = asyncio.create_task(kv_cancel_router.add_server("http://kv-cancel:8000"))
+    await asyncio.wait_for(cancel_started.wait(), timeout=2.0)
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+    assert kv_cancel_router._server_reg_tokens == {}
+    assert kv_cancel_router._active_prepares == {}
+    assert kv_cancel_router._server_state == {}
+
+    # Same-generation overlapping add_server on KvCacheAwareRouter: a failing second attempt must
+    # preserve both the shared registration token and staged _server_state for the in-flight first.
+    router_same = KvCacheAwareRouter(ServerRole.CONTEXT, [], tokens_per_block=32)
+    same_started = asyncio.Event()
+    release_same = asyncio.Event()
+    same_attempt = 0
+
+    async def _same_gen_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal same_attempt
+        del timeout
+        same_attempt += 1
+        if same_attempt == 1:
+            same_started.set()
+            await release_same.wait()
+            return {
+                "tokens_per_block": 32,
+                "kv_cache_hash_algo": "v2_sha256",
+                "disaggregated_params": {"ticket": "ok"},
+            }
+        raise RuntimeError(f"transient failure for {server}")
+
+    monkeypatch.setattr(router_same, "_fetch_server_info", _same_gen_fetch)
+    first_add = asyncio.create_task(router_same.add_server("http://ctx-same:8000"))
+    try:
+        await asyncio.wait_for(same_started.wait(), timeout=2.0)
+        assert await router_same.add_server("http://ctx-same:8000") is False
+        assert "http://ctx-same:8000" in router_same._server_reg_tokens
+        assert "http://ctx-same:8000" in router_same._server_state
+    finally:
+        release_same.set()
+        try:
+            first_result = await asyncio.wait_for(first_add, timeout=2.0)
+        except asyncio.TimeoutError:
+            first_add.cancel()
+            await asyncio.gather(first_add, return_exceptions=True)
+            raise
+    assert first_result is True
+    assert "http://ctx-same:8000" in router_same.servers
+    assert "http://ctx-same:8000" in router_same.prepared_servers
+    assert await router_same._server_state["http://ctx-same:8000"].get_hash_algo() == "v2_sha256"
+    assert router_same._active_prepares == {}
