@@ -58,6 +58,8 @@ MPI.pickle.__init__(
     pickle.HIGHEST_PROTOCOL,
 )
 
+pytestmark = pytest.mark.no_xdist
+
 
 # Values inspired by a small LLaMA-like model.
 @dataclass(kw_only=True, frozen=True)
