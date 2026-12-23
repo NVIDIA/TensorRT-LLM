@@ -140,9 +140,16 @@ class GenerationExecutor(ABC):
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
         prompt_embeds: Optional[PromptEmbeds] = None,
+        keep_prompt_int32: bool = False,
     ) -> GenerationResult:
         """Generate output for the given prompt token ids in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
+
+        ``keep_prompt_int32`` is internal. trtllm-serve sets it for a
+        context-only base64 relay. The request then holds its prompt as int32
+        bytes, 4 bytes per token, from submission until it is freed. Like any
+        request, it keeps the caller's list too, which must not be edited in
+        place once submitted.
 
         ``prompt_adapter_request`` is deprecated. Prompt adapters are unsupported;
         omit this argument or pass None.
@@ -177,7 +184,8 @@ class GenerationExecutor(ABC):
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
             kv_hints=kv_hints,
-            prompt_embeds=prompt_embeds)
+            prompt_embeds=prompt_embeds,
+            keep_prompt_int32=keep_prompt_int32)
         result = self.submit(request)
         # release memory in time
         if hasattr(request, "multimodal_params"):

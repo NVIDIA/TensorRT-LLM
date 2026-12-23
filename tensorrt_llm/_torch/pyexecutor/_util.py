@@ -1452,6 +1452,8 @@ class KvCacheCreator:
             kv_cache_config.remote_cache_config is not None,
             "defer_generation_only_release":
             kv_cache_config.defer_generation_only_release,
+            "disagg_gen_prealloc_tokens":
+            kv_cache_config.disagg_gen_prealloc_tokens > 0,
         }
         for field, is_set in used_fields.items():
             if is_set and not self._is_kv_cache_manager_v2:
@@ -1473,6 +1475,12 @@ class KvCacheCreator:
                 "without a cache transceiver: only the generation-only "
                 "requests of a disaggregated generation server are released "
                 "late.")
+        if (kv_cache_config.disagg_gen_prealloc_tokens > 0
+                and not self._is_disagg):
+            logger.warning(
+                "kv_cache_config.disagg_gen_prealloc_tokens has no effect "
+                "without a cache transceiver: only disaggregated generation "
+                "servers preallocate tokens on admission.")
 
     @property
     def _is_agg_helix(self) -> bool:
@@ -5081,6 +5089,13 @@ class KvCacheCreator:
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
             return
+        from .kv_cache.kv_cache_manager_v2 import (_donor_ranks,
+                                                   _donor_skipped_for_rank)
+        if _donor_skipped_for_rank(self._mapping, remote_config):
+            logger.info(f"KVCM2 remote donor: skipping early donation on rank "
+                        f"{self._mapping.rank} (not in donor.ranks="
+                        f"{sorted(_donor_ranks(remote_config) or ())})")
+            return
         from .kv_cache.remote_donor import start_donation
         kv_config = self._kv_cache_config
         strict_host_tier = (kv_config.host_cache_bind_to_gpu_numa_node
@@ -6432,6 +6447,12 @@ def create_py_executor_resources(
         enable_prefix_aware_scheduling = (
             scheduler_config.enable_prefix_aware_scheduling
             if scheduler_config is not None else True)
+        # Admission-time connector queries, or None when off. The executor
+        # checks the connector, the overlap scheduler and attention DP once the
+        # connector is bound.
+        kv_connector_config = getattr(llm_args, "kv_connector_config", None)
+        admission = (kv_connector_config.admission_query
+                     if kv_connector_config is not None else None)
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
@@ -6476,6 +6497,7 @@ def create_py_executor_resources(
             context_demotion_probe=(is_disagg
                                     and _disagg_role(llm_args) == "context"
                                     and not mapping.enable_attention_dp),
+            connector_admission=admission,
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
@@ -6739,6 +6761,7 @@ def create_torch_sampler_args(
     enable_async_worker: bool,
     enable_speculative_beam_history_d2h: bool,
     max_num_sequences: int,
+    share_beam_search_state: bool,
     watermark_config=None,
 ):
     # The sampler's per-slot state is indexed by sequence slots, so it must
@@ -6758,6 +6781,7 @@ def create_torch_sampler_args(
         enable_async_worker=enable_async_worker,
         enable_speculative_beam_history_d2h=enable_speculative_beam_history_d2h,
         watermark_config=watermark_config,
+        share_beam_search_state=share_beam_search_state,
     )
 
 
@@ -6791,6 +6815,9 @@ def instantiate_sampler(
         enable_speculative_beam_history_d2h,
         max_num_sequences=max_num_sequences,
         watermark_config=getattr(llm_args, "watermark_config", None),
+        # Only the last pipeline-parallel rank samples; the others need its
+        # beam-search state.
+        share_beam_search_state=mapping.pp_size > 1,
     )
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):

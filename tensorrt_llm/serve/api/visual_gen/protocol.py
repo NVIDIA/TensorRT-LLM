@@ -25,14 +25,18 @@ import time
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import UploadFile
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
+                      field_validator, model_validator)
 
 from tensorrt_llm.media.encoding import X264Preset
-from tensorrt_llm.serve.openai_protocol.common import OpenAIBaseModel
 from tensorrt_llm.visual_gen.params import MediaRole
 
 
-class ImageGenerationRequest(OpenAIBaseModel):
+class _VisualGenBaseModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class ImageGenerationRequest(_VisualGenBaseModel):
     """OpenAI-compatible image generation request.
 
     Universal per-request fields map 1:1 to :class:`VisualGenParams`.
@@ -110,7 +114,7 @@ class ImageGenerationRequest(OpenAIBaseModel):
         return self
 
 
-class ImageEditRequest(OpenAIBaseModel):
+class ImageEditRequest(_VisualGenBaseModel):
     """OpenAI-compatible image editing request.
 
     The server accepts the OpenAI multipart shape and a JSON/base64
@@ -175,7 +179,7 @@ class ImageEditRequest(OpenAIBaseModel):
         return self
 
 
-class ImageObject(OpenAIBaseModel):
+class ImageObject(_VisualGenBaseModel):
     """Generated image object in the response."""
     b64_json: Optional[str] = None
     url: Optional[str] = None
@@ -183,7 +187,7 @@ class ImageObject(OpenAIBaseModel):
     revised_prompt: Optional[str] = None
 
 
-class ImageGenerationResponse(OpenAIBaseModel):
+class ImageGenerationResponse(_VisualGenBaseModel):
     """Response from image generation endpoint.
 
     ``output_format`` reports the encoding actually applied to the
@@ -199,7 +203,7 @@ class ImageGenerationResponse(OpenAIBaseModel):
     size: Optional[str] = None
 
 
-class MediaReferenceItem(OpenAIBaseModel):
+class MediaReferenceItem(_VisualGenBaseModel):
     """One media reference (image / video / audio) for conditioning (mirrors ``MediaRef``).
 
     ``format`` declares how to read ``content``; it is required, so no wire form
@@ -230,7 +234,7 @@ class MediaReferenceItem(OpenAIBaseModel):
     )
 
 
-class VideoGenerationRequest(OpenAIBaseModel):
+class VideoGenerationRequest(_VisualGenBaseModel):
     """Video generation request (extended API).
 
     Universal per-request fields map 1:1 to :class:`VisualGenParams`.
@@ -387,7 +391,7 @@ class VideoGenerationRequest(OpenAIBaseModel):
         return value
 
 
-class VideoJob(OpenAIBaseModel):
+class VideoJob(_VisualGenBaseModel):
     """Metadata for an asynchronous video generation job.
 
     Follows the OpenAI Videos API specification:
@@ -459,7 +463,7 @@ class VideoJob(OpenAIBaseModel):
     )
 
 
-class VideoJobList(OpenAIBaseModel):
+class VideoJobList(_VisualGenBaseModel):
     """Response from listing video jobs endpoint."""
     data: List[VideoJob] = Field(description="List of video jobs")
     object: str = Field(default="list", description="Object type")

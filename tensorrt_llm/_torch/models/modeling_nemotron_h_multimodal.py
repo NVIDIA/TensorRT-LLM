@@ -1101,19 +1101,24 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
     def __init__(self, model_config: ModelConfig[transformers.PretrainedConfig], *args, **kwargs):
         super().__init__(model_config)
 
+    @staticmethod
+    def validate_multimodal_request_data(mm_data: Dict[str, Any]) -> None:
+        """Reject audio payloads before the executor schedules the request."""
+        if mm_data.get("audio") is not None:
+            # EPD encoder-only handoff does not own the audio encoder.
+            raise ValueError(
+                "NemotronHMultimodalEncoder currently supports image/video inputs, not audio."
+            )
+        video = mm_data.get("video")
+        if isinstance(video, dict) and video.get("audio") is not None:
+            # TODO(TRTLLM-13129): Add audio support for encoder handoff.
+            raise ValueError(
+                "NemotronHMultimodalEncoder does not yet encode audio extracted from video."
+            )
+
     def forward(self, multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
         for param in multimodal_params:
-            if param.multimodal_data.get("audio") is not None:
-                # EPD encoder-only handoff does not own the audio encoder.
-                raise NotImplementedError(
-                    "NemotronHMultimodalEncoder currently supports image/video inputs, not audio."
-                )
-            video = param.multimodal_data.get("video")
-            if video is not None and video.get("audio") is not None:
-                # TODO(TRTLLM-13129): Add audio support for encoder handoff.
-                raise NotImplementedError(
-                    "NemotronHMultimodalEncoder does not yet encode audio extracted from video."
-                )
+            self.validate_multimodal_request_data(param.multimodal_data)
 
         # One `EncoderGroup` per modality — matches how the parent's
         # forward emits one row block per param and lets the framework
@@ -1165,7 +1170,9 @@ class NemotronHMultimodalInputProcessor(
     @property
     def supported_modalities(self) -> frozenset[str]:
         modalities = super().supported_modalities
-        if getattr(self, "_audio_extractor", None) is None:
+        if getattr(self, "_audio_extractor", None) is None or getattr(
+            self, "_mm_encoder_only", False
+        ):
             return modalities - {"audio"}
         return modalities
 
@@ -2486,6 +2493,20 @@ class NemotronHMultimodalInputProcessor(
         images = mm_data.get("image", None)
         videos = mm_data.get("video", None)
         audios = mm_data.get("audio", None)
+
+        if getattr(self, "_mm_encoder_only", False):
+            if audios is not None:
+                raise ValueError(
+                    "NemotronHMultimodalEncoder currently supports image/video inputs, not audio."
+                )
+            if (
+                videos is not None
+                and self._audio_extractor is not None
+                and any(getattr(v, "audio", None) is not None for v in videos)
+            ):
+                raise ValueError(
+                    "NemotronHMultimodalEncoder does not yet encode audio extracted from video."
+                )
 
         multimodal_data: Dict[str, Any] = {}
         prompt = text_prompt

@@ -48,29 +48,31 @@ _DROPPED_PREFIXES = ("PMIX_", "PMI_", "OMPI_", "SLURM_", "PRTE_")
 # Spawns 4 rank processes over the visible devices. Under xdist several
 # workers would fight for the same GPUs, so this must run alone, like the
 # other collective entries.
-def _sm103_devices() -> int:
-    """How many of the devices the job would claim are sm_103."""
+def _supported_devices() -> int:
+    """How many of the devices the job would claim are sm_103 or sm_107."""
     if not torch.cuda.is_available():
         return 0
     claimed = range(min(torch.cuda.device_count(), _rank_job.WORLD_SIZE))
-    return sum(torch.cuda.get_device_capability(i) == (10, 3) for i in claimed)
+    return sum(torch.cuda.get_device_capability(i) in ((10, 3), (10, 7)) for i in claimed)
 
 
 @pytest.mark.no_xdist
 def test_cute_dsl_allreduce_add_rmsnorm_op_matrix() -> None:
-    if _sm103_devices() < _rank_job.WORLD_SIZE:
-        pytest.skip(f"the Lamport all-reduce entry runs on {_rank_job.WORLD_SIZE} sm_103 GPUs")
+    if _supported_devices() < _rank_job.WORLD_SIZE:
+        pytest.skip(
+            f"the Lamport all-reduce entries run on {_rank_job.WORLD_SIZE} sm_103/sm_107 GPUs"
+        )
     _rank_job.run("cute_dsl_allreduce_add_rmsnorm", directory=_HERE)
 
 
 @pytest.mark.no_xdist
-def test_cute_dsl_allreduce_add_rmsnorm_world8_mpi_ranks() -> None:
-    """The world-8 cells: the matrix's MPI job, under the environment's launcher."""
+def test_cute_dsl_allreduce_add_rmsnorm_multinode_mpi_ranks() -> None:
+    """The world-8 and world-16 cells: the matrix's MPI job, under the environment's launcher."""
     launch = os.environ.get(_LAUNCH_ENV, "").strip()
     if not launch:
         pytest.skip(
-            f"the world-8 cells need 8 ranks over two nodes, which this process cannot "
-            f"start; set {_LAUNCH_ENV} to a launcher that starts them"
+            f"the multi-node cells need 8 or 16 ranks over multiple nodes; "
+            f"set {_LAUNCH_ENV} to a launcher that starts them"
         )
     constants = _rank_job._load_launcher_constants(_MATRIX)
     # tests/unittest/_torch/modeling_v2/models/mistral_large4/ops/comm -> repo root.
