@@ -1248,9 +1248,12 @@ def _moe_finalizes_in_boundary(mlp: nn.Module) -> bool:
 
 
 class DSparkDeferredMoe(NamedTuple):
-    """A draft stage's MoE output whose all-reduce and post-mapping the next boundary applies."""
+    """Draft MoE output and post-mapping gates for the next boundary.
 
-    # [rows, hidden] this rank's MoE partial sum (routed + shared), or its rows before the sum
+    TP carries a partial sum or expert rows for all-reduce. Attention DP
+    carries a dense local result or borrowed expert rows for a split entry.
+    """
+
     x: torch.Tensor | MoeUnfinalized | MoeSharedAdd | MoeCombinePlane
     post_mix: torch.Tensor  # the stage's FFN-boundary post gates
     comb_mix: torch.Tensor  # the stage's FFN-boundary comb mix
@@ -3627,6 +3630,7 @@ class DSv4DSparkDraftModel(nn.Module):
         tp_step: Optional[DSparkTPAttentionStep] = None,
         deferred_in: Optional[DSparkDeferredMoe] = None,
         defer_out: bool = False,
+        next_split: bool = False,
         ring_attention_metadata: Optional[
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = None,
@@ -3662,12 +3666,11 @@ class DSv4DSparkDraftModel(nn.Module):
         FFN boundary when that boundary is split (else by the output projection's
         all-reduce).
 
-        ``deferred_in`` is the previous stage's un-reduced MoE output: the entry boundary then
-        all-reduces it and applies its post-mapping to ``h`` in the same launch. ``defer_out``
-        returns this stage's MoE output the same way (``(residual, ffn_pre, deferred)``) instead
-        of post-mapping it here. TP requires split boundaries. Attention DP can
-        defer the local post update to a split boundary, a single-pass boundary
-        or the final draft head.
+        ``deferred_in`` supplies the previous stage's MoE output for the entry post update.
+        TP also all-reduces this output and requires split boundaries. Attention DP
+        consumes a dense local tensor except at split entries, which can fold expert rows.
+        With ``defer_out``, return ``(residual, ffn_pre, deferred)``. Only request
+        borrowed MoE rows when ``next_split`` identifies a split consumer.
 
         ``stage0``: stage 0's ``(q, draft_block, coeffs)`` from the stage-0 token table (``coeffs``
         None: computed here); ``main_kv_written``: see :meth:`forward_batched`.
@@ -3732,8 +3735,7 @@ class DSv4DSparkDraftModel(nn.Module):
             if deferred_in.coeff_event is not None:
                 torch.cuda.current_stream().wait_event(deferred_in.coeff_event)
             prev = deferred_in.x
-            if not isinstance(prev, torch.Tensor):
-                prev = prev.finalize()
+            assert isinstance(prev, torch.Tensor)
             residual, attn_pre, post_mix, comb_mix, layer_input = stage.hc_attn.fused_hc_lagged(
                 prev.reshape(T, block, hidden),
                 residual,
@@ -3906,8 +3908,10 @@ class DSv4DSparkDraftModel(nn.Module):
             not self.model_config.mapping.enable_attention_dp
             and self.model_config.mapping.tp_size > 1
         )
-        local_fold = defer_out and self.model_config.mapping.enable_attention_dp
-        unfinalized = defer_out and not local_fold and _moe_finalizes_in_boundary(stage.mlp)
+        local = defer_out and self.model_config.mapping.enable_attention_dp
+        # A non-split entry or final head needs the backend's fused top-k reduction.
+        local_fold = local and split and next_split
+        unfinalized = defer_out and not local and _moe_finalizes_in_boundary(stage.mlp)
         moe_out = stage.mlp(
             layer_input.reshape(num_tokens, hidden),
             input_ids=moe_input_ids,
@@ -4184,7 +4188,8 @@ class DSv4DSparkDraftModel(nn.Module):
             tp_step = self._tp_attention_step(rope_metadata, rope_table)
         defer_stages = not return_confidence and self._fuses_moe_boundary(rows)
         defer_head = defer_stages
-        if not return_confidence and self._fuses_local_moe_boundary(x, rows):
+        local_boundary = not return_confidence and self._fuses_local_moe_boundary(x, rows)
+        if local_boundary:
             from ..kernels.blackwell.mhc.mhc_boundary import POST_UPDATE_MAX_TOKENS
 
             # Above the single-pass limit a fused post update would change
@@ -4224,6 +4229,12 @@ class DSv4DSparkDraftModel(nn.Module):
                 tp_step=tp_step,
                 deferred_in=deferred,
                 defer_out=defer,
+                next_split=(
+                    local_boundary
+                    and defer
+                    and s + 1 < len(self.mtp_layers)
+                    and self.mtp_layers[s + 1]._mhc_split(rows)
+                ),
                 ring_attention_metadata=ring_attention_metadata,
                 windows_ready=windows_ready if s == 0 else None,
                 main_kv_written=main_kv_written,
@@ -4362,9 +4373,9 @@ class DSv4DSparkDraftModel(nn.Module):
         ``block_hidden`` is the last stage's mHC residual ``[*, block, hc_mult, hidden]``.
         Returns (draft_tokens [*, block], confidence [*, block] or None); with ``return_logits``
         also returns the per-position draft logits [*, block, vocab].
-        ``deferred``: the last stage's un-reduced MoE output; its all-reduce, post-mapping,
-        the collapse and the final norm then run as one boundary launch (only the normalized
-        hidden is formed, so neither the confidence head nor the Markov head may read the hidden).
+        ``deferred`` supplies the last MoE result for post-mapping, collapse and RMSNorm.
+        TP reduces its partial output here. Attention DP supplies a dense local output.
+        Only the normalized hidden is available to the head.
         ``all_rank_num_tokens``: every attention-DP rank's draft tokens, for the group's split head.
         ``next_tokens``: see :meth:`forward_batched`.
         """
@@ -4392,21 +4403,15 @@ class DSv4DSparkDraftModel(nn.Module):
                     dspark_head_post_norm,
                 )
 
-                x = deferred.x
-                addend = None
-                if isinstance(x, MoeSharedAdd):
-                    x, addend = x.routed, x.shared
-                elif not isinstance(x, torch.Tensor):
-                    x = x.finalize()
+                assert isinstance(deferred.x, torch.Tensor)
                 normalized = dspark_head_post_norm(
-                    x,
+                    deferred.x,
                     block_hidden.reshape(rows, hc, hidden),
                     deferred.post_mix,
                     deferred.comb_mix,
                     pre_mix,
                     last.norm.weight,
                     last.norm.variance_epsilon,
-                    addend=addend,
                 )
             else:
                 assert isinstance(deferred.x, (torch.Tensor, MoeUnfinalized))
@@ -4419,6 +4424,7 @@ class DSv4DSparkDraftModel(nn.Module):
                     last.norm.weight,
                     last.norm.variance_epsilon,
                     deferred.allreduce,
+                    # Only the normalized output is used at this boundary.
                     store_residual=get_sm_version() != 103,
                 )
             h = normalized = normalized.view(*lead, hidden)

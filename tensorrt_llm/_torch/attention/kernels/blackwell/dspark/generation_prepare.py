@@ -1129,11 +1129,14 @@ def dspark_accept_prepare(
 ) -> tuple[torch.Tensor, ...]:
     """Fuse ``dspark_strict_accept`` and ``dspark_generation_prepare`` for real requests.
 
-    Accepted tokens and counts come first. Padding rows sharing the scratch slot
+    Accepted tokens and counts come first. With ``warmup_force=True``, compile
+    the requested forced specialization but run natural acceptance without
+    advancing the RNG counter. Padding rows sharing the scratch slot
     can differ from the two-launch path. The multi-CTA kernel returns each
     padding row's own valid length and leaves the shared scratch state cleared.
     """
     num_gens, draft_len = draft.shape
+    # Limit automatic dispatch to the measured SM103 draft lengths.
     multi_cta = (
         num_gens >= 64
         and draft_len in (1, 3)

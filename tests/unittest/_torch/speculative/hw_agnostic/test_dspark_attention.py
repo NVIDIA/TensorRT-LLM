@@ -1434,6 +1434,7 @@ def test_forward_batched_reuses_ring_attention_metadata(monkeypatch, with_valid_
         _dspark_freqs_table=Mock(return_value=precompute_dspark_freqs_cis(2, 256)),
         _tp_attention_ready=False,
         _fuses_moe_boundary=Mock(return_value=False),
+        _fuses_local_moe_boundary=Mock(return_value=False),
         _initial_pre_mix=Mock(return_value=None),
         _forward_stage=stage_call,
         uses_lagged_pre=False,

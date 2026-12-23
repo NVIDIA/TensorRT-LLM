@@ -1401,9 +1401,6 @@ def _compile_bf16_head(
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Compile the BF16 fused argmax GEMM before CUDA graph capture")
         _, _, tiler, cluster, use_2cta, mslots, _ = key
-        PersistentDenseGemmKernel.kernel.set_name_prefix(
-            PersistentDenseGemmKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-        )
         gemm = PersistentDenseGemmKernel(
             cutlass.Float32,
             use_2cta,

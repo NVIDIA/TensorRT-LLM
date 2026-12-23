@@ -3,8 +3,9 @@
 """Fuse the draft head post update, collapse and RMSNorm on SM103."""
 
 import functools
-from typing import Optional
+from collections.abc import Callable
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -38,7 +39,7 @@ VEC = 8
 class DSparkHeadPostNormKernel:
     """Fuse the last post update, collapse and RMSNorm without storing the four residual streams."""
 
-    def __init__(self, hidden: int, threads_per_row: int, has_addend: bool, use_pdl: bool):
+    def __init__(self, hidden: int, threads_per_row: int, use_pdl: bool) -> None:
         if hidden % (VEC * threads_per_row) != 0:
             raise ValueError(
                 f"DSparkHeadPostNormKernel requires hidden ({hidden}) divisible by "
@@ -48,14 +49,12 @@ class DSparkHeadPostNormKernel:
         self.tpr = threads_per_row
         self.wpr = max(threads_per_row // 32, 1)
         self.nvb = hidden // (VEC * threads_per_row)
-        self.has_addend = has_addend
         self.use_pdl = use_pdl
 
     @cute.jit
     def __call__(
         self,
         mX: cute.Tensor,
-        mAddend: Optional[cute.Tensor],
         mRes: cute.Tensor,
         mPost: cute.Tensor,
         mComb: cute.Tensor,
@@ -64,9 +63,9 @@ class DSparkHeadPostNormKernel:
         mOut: cute.Tensor,
         M: Int64,
         eps: Float32,
-        stream,
-    ):
-        self.kernel(mX, mAddend, mRes, mPost, mComb, mPre, mW, mOut, M, eps).launch(
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(mX, mRes, mPost, mComb, mPre, mW, mOut, eps).launch(
             grid=[Int32(M), 1, 1],
             block=[self.tpr, 1, 1],
             smem=(self.wpr + 4) * 4,
@@ -78,16 +77,14 @@ class DSparkHeadPostNormKernel:
     def kernel(
         self,
         mX: cute.Tensor,
-        mAddend: Optional[cute.Tensor],
         mRes: cute.Tensor,
         mPost: cute.Tensor,
         mComb: cute.Tensor,
         mPre: cute.Tensor,
         mW: cute.Tensor,
         mOut: cute.Tensor,
-        M: Int64,
         eps: Float32,
-    ):
+    ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         tok, _, _ = cute.arch.block_idx()
 
@@ -112,25 +109,11 @@ class DSparkHeadPostNormKernel:
         frag = cute.make_rmem_tensor(cute.make_layout((VEC, NVB), stride=(1, VEC)), BFloat16)
         res_row = mRes.iterator.toint() + tok64 * (HC * H) * 2
         x_row = mX.iterator.toint() + tok64 * H * 2
-        add_row = (
-            mAddend.iterator.toint() + tok64 * H * 2 if const_expr(self.has_addend) else Int64(0)
-        )
 
         for b in cutlass.range_constexpr(NVB):
             col_bytes = Int64(b * TPR + tidx) * (VEC * 2)
             r_k = [_ldg_v4_u32_ordered(res_row + k * H * 2 + col_bytes) for k in range(HC)]
             x_w = _ldg_v4_u32_ordered(x_row + col_bytes)
-            if const_expr(self.has_addend):
-                a_w = _ldg_v4_u32_ordered(add_row + col_bytes)
-                xw_sum = []
-                for p in cutlass.range_constexpr(VEC // 2):
-                    xw_sum.append(
-                        pack_bf16x2(
-                            _add(bf16x2_lo(a_w[p]), bf16x2_lo(x_w[p])),
-                            _add(bf16x2_hi(a_w[p]), bf16x2_hi(x_w[p])),
-                        )
-                    )
-                x_w = xw_sum
 
             rf = [[bf16x2_lo(r_k[k][p]) for p in range(VEC // 2)] for k in range(HC)]
             rh = [[bf16x2_hi(r_k[k][p]) for p in range(VEC // 2)] for k in range(HC)]
@@ -193,11 +176,11 @@ DSparkHeadPostNormKernel.kernel.set_name_prefix(
 
 
 @functools.cache
-def _compile_head_post_norm(hidden: int, has_addend: bool, use_pdl: bool):
+def _compile_head_post_norm(hidden: int, use_pdl: bool) -> Callable[..., None]:
     m_sym = cute.sym_int()
-    k = DSparkHeadPostNormKernel(hidden, 64, has_addend, use_pdl)
+    k = DSparkHeadPostNormKernel(hidden, 64, use_pdl)
 
-    def matrix(dtype, cols):
+    def matrix(dtype: type, cols: int) -> cute.Tensor:
         return cute.runtime.make_fake_compact_tensor(
             dtype, (m_sym, cols), stride_order=(1, 0), assumed_align=16
         )
@@ -205,7 +188,6 @@ def _compile_head_post_norm(hidden: int, has_addend: bool, use_pdl: bool):
     return cute.compile(
         k,
         matrix(BFloat16, hidden),
-        matrix(BFloat16, hidden) if has_addend else None,
         matrix(BFloat16, HC * hidden),
         matrix(Float32, HC),
         matrix(Float32, HC * HC),
@@ -229,20 +211,26 @@ def dspark_head_post_norm(
     pre_mix: torch.Tensor,
     norm_weight: torch.Tensor,
     norm_eps: float,
-    *,
-    addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Preserve BF16 rounding at the shared add, post update and collapse boundaries."""
+    """Return BF16 normalized rows [M, H] with H divisible by 512.
+
+    Args:
+        x: Dense BF16 MoE output [M, H].
+        residual: BF16 residual streams [M, 4, H].
+        post_mix: Post-update gates reshaped to [M, 4].
+        comb_mix: Mixing coefficients reshaped to [M, 4, 4].
+        pre_mix: Collapse gates reshaped to [M, 4].
+        norm_weight: BF16 RMSNorm weight [H].
+        norm_eps: RMSNorm epsilon.
+    """
     m, mult, hidden = residual.shape
     assert mult == HC and residual.dtype == x.dtype == norm_weight.dtype == torch.bfloat16
-    assert addend is None or addend.dtype == torch.bfloat16
     out = torch.empty_like(x.reshape(m, hidden), memory_format=torch.contiguous_format)
     if m == 0:
         return out
-    fn = _compile_head_post_norm(hidden, addend is not None, get_env_enable_pdl())
+    fn = _compile_head_post_norm(hidden, get_env_enable_pdl())
     fn(
         x.reshape(m, hidden).contiguous(),
-        None if addend is None else addend.reshape(m, hidden).contiguous(),
         residual.reshape(m, HC * hidden).contiguous(),
         post_mix.reshape(m, HC).to(torch.float32).contiguous(),
         comb_mix.reshape(m, HC * HC).to(torch.float32).contiguous(),

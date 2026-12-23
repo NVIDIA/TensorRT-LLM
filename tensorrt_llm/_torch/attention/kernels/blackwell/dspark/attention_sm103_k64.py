@@ -32,11 +32,14 @@ from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.kernel import (
     tree_max,
 )
 from tensorrt_llm._torch.attention.kernels.blackwell.sparse_mla.kernel_gb300 import (
+    _EVICT_FIRST,
+    _tma_load_tile_evict_first,
     bf16_round,
     keep_branch,
     ld_shared_v2_f32x2,
     mbar_wait,
     stmatrix_x4_trans,
+    tmem_ld_16x256b_x8_pair,
     tmem_ld_32x32b_x8_x4,
     tmem_ld_red_16x32bx2_x32,
     tmem_st_32x32b_x8_x4,
@@ -58,7 +61,6 @@ DIM_CHUNKS = DIM // 64  # 8
 LOG2E = 1.4426950408889634074
 Q_BYTES = HEADS * DIM * 2  # 65536 B (64 KB)
 OBUF_BYTES = HEADS * 64 * 2  # 8192 B (8 KB)
-EVICT_FIRST_HINT = 0x12F0000000000000
 
 O_SLOTS = 7
 O_COL0 = 512 - 64 * O_SLOTS  # 64
@@ -73,25 +75,7 @@ CO_BAR = 1
 
 
 @dsl_user_op
-def tmem_ld_16x256b_x8(addr, *, loc=None, ip=None):
-    f32 = T.f32()
-    regs = ", ".join(f"${k}" for k in range(32))
-    text = (
-        f"tcgen05.ld.sync.aligned.16x256b.x8.b32 {{{regs}}}, [$32];\ntcgen05.wait::ld.sync.aligned;"
-    )
-    res = _asm(
-        [Int32(addr).ir_value(loc=loc, ip=ip)],
-        text,
-        ",".join(["=f"] * 32 + ["r"]),
-        result=llvm.StructType.get_literal([f32] * 32),
-        loc=loc,
-        ip=ip,
-    )
-    return [Float32(llvm.extractvalue(f32, res, [k], loc=loc, ip=ip)) for k in range(32)]
-
-
-@dsl_user_op
-def tmem_ld_16x32bx2_x8(taddr, *, loc=None, ip=None):
+def tmem_ld_16x32bx2_x8(taddr: Int32, *, loc=None, ip=None) -> list[Float32]:
     f32 = T.f32()
     regs = ", ".join(f"${k}" for k in range(8))
     text = f"tcgen05.ld.sync.aligned.16x32bx2.x8.b32 {{{regs}}}, [$8], 8;\ntcgen05.wait::ld.sync.aligned;"
@@ -107,7 +91,7 @@ def tmem_ld_16x32bx2_x8(taddr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def pack_bf16x2_f32(a, b, *, loc=None, ip=None) -> Int32:
+def pack_bf16x2_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Int32:
     return Int32(
         _asm(
             [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
@@ -122,7 +106,7 @@ def pack_bf16x2_f32(a, b, *, loc=None, ip=None) -> Int32:
 
 
 @dsl_user_op
-def exp2_f32_fma(s, scale, neg_m, *, loc=None, ip=None) -> Float32:
+def exp2_f32_fma(s: Float32, scale: Float32, neg_m: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         _asm(
             [
@@ -141,26 +125,17 @@ def exp2_f32_fma(s, scale, neg_m, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def tma_load_2d_ef(atom, dst, mbar, col, row, *, loc=None, ip=None):
-    _asm(
-        [
-            Int32(dst).ir_value(loc=loc, ip=ip),
-            _tma_desc(atom, loc, ip),
-            Int32(mbar).ir_value(loc=loc, ip=ip),
-            Int32(col).ir_value(loc=loc, ip=ip),
-            Int32(row).ir_value(loc=loc, ip=ip),
-            Int64(EVICT_FIRST_HINT).ir_value(loc=loc, ip=ip),
-        ],
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
-        "[$0], [$1, {$3, $4}], [$2], $5;",
-        "r, l, r, r, r, l",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def tma_load_3d_ef(atom, dst, mbar, c0, c1, c2, *, loc=None, ip=None):
+def tma_load_3d_ef(
+    atom: cute.CopyAtom,
+    dst: Int32,
+    mbar: Int32,
+    c0: Int32,
+    c1: Int32,
+    c2: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
     _asm(
         [
             Int32(dst).ir_value(loc=loc, ip=ip),
@@ -169,7 +144,7 @@ def tma_load_3d_ef(atom, dst, mbar, c0, c1, c2, *, loc=None, ip=None):
             Int32(c0).ir_value(loc=loc, ip=ip),
             Int32(c1).ir_value(loc=loc, ip=ip),
             Int32(c2).ir_value(loc=loc, ip=ip),
-            Int64(EVICT_FIRST_HINT).ir_value(loc=loc, ip=ip),
+            Int64(_EVICT_FIRST).ir_value(loc=loc, ip=ip),
         ],
         "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
         "[$0], [$1, {$3, $4, $5}], [$2], $6;",
@@ -180,14 +155,16 @@ def tma_load_3d_ef(atom, dst, mbar, c0, c1, c2, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def tma_store_2d_ef(atom, src, col, row, *, loc=None, ip=None):
+def tma_store_2d_ef(
+    atom: cute.CopyAtom, src: Int32, col: Int32, row: Int32, *, loc=None, ip=None
+) -> None:
     _asm(
         [
             _tma_desc(atom, loc, ip),
             Int32(src).ir_value(loc=loc, ip=ip),
             Int32(col).ir_value(loc=loc, ip=ip),
             Int32(row).ir_value(loc=loc, ip=ip),
-            Int64(EVICT_FIRST_HINT).ir_value(loc=loc, ip=ip),
+            Int64(_EVICT_FIRST).ir_value(loc=loc, ip=ip),
         ],
         "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group.L2::cache_hint [$0, {$2, $3}], [$1], $4;",
         "l, r, r, r, l",
@@ -200,7 +177,6 @@ K64_KEYS = 64
 K64_DRAFT_KEYS = 16
 K64_WIN_BYTES = K64_KEYS * DIM * 2  # 65536
 K64_DRAFT_BYTES = K64_DRAFT_KEYS * DIM * 2  # 16384
-K64_P_BYTES = HEADS * K64_KEYS * 2  # 8192
 
 K64_KV_FULL0 = 0
 K64_KV_FULL1 = 1
@@ -228,7 +204,8 @@ K64_NUM_BARS = 36
 class DSparkAttentionSM103K64:
     """SM103 BF16 attention with FP32 accumulators and a 128-token window."""
 
-    def __init__(self, pdl: bool) -> None:
+    def __init__(self, pdl: bool, num_ctas: int) -> None:
+        self.num_ctas = num_ctas
         self.pdl = pdl
         self.arch = "sm_103"
         self.history_tiles = (1, 4, 16, 64)
@@ -253,7 +230,7 @@ class DSparkAttentionSM103K64:
         o_tensor: cute.Tensor,
         softmax_scale: Float32,
         stream: cuda.CUstream,
-    ):
+    ) -> None:
         total_q_rows = batch_size * HEADS
         q = cute.make_tensor(q_ptr, cute.make_layout((total_q_rows, DIM), stride=(DIM, 1)))
         q_box = cute.tile_to_shape(
@@ -337,7 +314,7 @@ class DSparkAttentionSM103K64:
             batch_size,
             table_stride,
             scale_log2,
-        ).launch(grid=[152, 1, 1], block=[THREADS, 1, 1], stream=stream, use_pdl=self.pdl)
+        ).launch(grid=[self.num_ctas, 1, 1], block=[THREADS, 1, 1], stream=stream, use_pdl=self.pdl)
 
     @cute.kernel
     def kernel(
@@ -358,7 +335,7 @@ class DSparkAttentionSM103K64:
         batch_size: Int32,
         table_stride: Int64,
         scale_log2: Float32,
-    ):
+    ) -> None:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
 
@@ -536,11 +513,11 @@ class DSparkAttentionSM103K64:
             griddepcontrol_launch_dependents()
 
     @cute.jit
-    def wait(self, bar, phase):
+    def wait(self, bar: cute.Pointer, phase: Int32) -> None:
         mbar_wait(bar.toint(), phase)
 
     @cute.jit
-    def warp_arrive(self, bar):
+    def warp_arrive(self, bar: cute.Pointer) -> None:
         cute.arch.sync_warp()
         if cute.arch.lane_idx() == 0:
             cute.arch.mbarrier_arrive(bar)
@@ -599,20 +576,20 @@ class DSparkAttentionSM103K64:
     @cute.jit
     def load_tma(
         self,
-        q_atom,
-        win_atom,
-        draft_atom,
-        sQ,
-        sKW,
-        sKD,
-        bars,
-        page_table_ptr,
-        table_stride,
-        cache_seqs_ptr,
-        valid_len_ptr,
-        capacities_ptr,
-        total_work,
-    ):
+        q_atom: cute.CopyAtom,
+        win_atom: tuple,
+        draft_atom: cute.CopyAtom,
+        sQ: cute.Tensor,
+        sKW: cute.Tensor,
+        sKD: cute.Tensor,
+        bars: cute.Pointer,
+        page_table_ptr: cute.Pointer,
+        table_stride: Int64,
+        cache_seqs_ptr: cute.Pointer,
+        valid_len_ptr: cute.Pointer,
+        capacities_ptr: cute.Pointer,
+        total_work: Int32,
+    ) -> None:
         lane = cute.arch.lane_idx()
         bid, _, _ = cute.arch.block_idx()
         nblk, _, _ = cute.arch.grid_dim()
@@ -647,7 +624,7 @@ class DSparkAttentionSM103K64:
                 cute.arch.mbarrier_arrive_and_expect_tx(bars + K64_Q_FULL, Q_BYTES)
                 q_row0 = b * HEADS
                 for c in cutlass.range_constexpr(DIM_CHUNKS):
-                    tma_load_2d_ef(
+                    _tma_load_tile_evict_first(
                         q_atom,
                         q_base + c * (HEADS * 64 * 2),
                         (bars + K64_Q_FULL).toint(),
@@ -684,18 +661,18 @@ class DSparkAttentionSM103K64:
     @cute.jit
     def mma_qk(
         self,
-        qk_mma,
-        qk_draft_mma,
-        tCrQ,
-        tCrKW,
-        tCrQD,
-        tCrKD,
-        tmem_ptr,
-        tS_layout,
-        tSD_layout,
-        bars,
-        total_work,
-    ):
+        qk_mma: cute.TiledMma,
+        qk_draft_mma: cute.TiledMma,
+        tCrQ: cute.Tensor,
+        tCrKW: cute.Tensor,
+        tCrQD: cute.Tensor,
+        tCrKD: cute.Tensor,
+        tmem_ptr: cute.Pointer,
+        tS_layout: cute.Layout,
+        tSD_layout: cute.Layout,
+        bars: cute.Pointer,
+        total_work: Int32,
+    ) -> None:
         bid, _, _ = cute.arch.block_idx()
         nblk, _, _ = cute.arch.grid_dim()
         wi = Int32(0)
@@ -750,8 +727,18 @@ class DSparkAttentionSM103K64:
 
     @cute.jit
     def mma_pv(
-        self, pv_mma, tCrVtW, tCrPt, tCrVtD, tCrPtD, tmem_ptr, tO_layout, cflag, bars, total_work
-    ):
+        self,
+        pv_mma: cute.TiledMma,
+        tCrVtW: cute.Tensor,
+        tCrPt: cute.Tensor,
+        tCrVtD: cute.Tensor,
+        tCrPtD: cute.Tensor,
+        tmem_ptr: cute.Pointer,
+        tO_layout: cute.Layout,
+        cflag: cute.Pointer,
+        bars: cute.Pointer,
+        total_work: Int32,
+    ) -> None:
         bid, _, _ = cute.arch.block_idx()
         nblk, _, _ = cute.arch.grid_dim()
         flags = cute.make_tensor(cflag, cute.make_layout(4 * 4))
@@ -843,19 +830,19 @@ class DSparkAttentionSM103K64:
     @cute.jit
     def softmax(
         self,
-        tmem_base,
-        sP,
-        cfac,
-        cflag,
-        estat,
-        bars,
-        cache_seqs_ptr,
-        valid_len_ptr,
-        capacities_ptr,
-        attn_sink_ptr,
-        scale_log2,
-        total_work,
-    ):
+        tmem_base: Int32,
+        sP: cute.Tensor,
+        cfac: cute.Pointer,
+        cflag: cute.Pointer,
+        estat: cute.Pointer,
+        bars: cute.Pointer,
+        cache_seqs_ptr: cute.Pointer,
+        valid_len_ptr: cute.Pointer,
+        capacities_ptr: cute.Pointer,
+        attn_sink_ptr: cute.Pointer,
+        scale_log2: Float32,
+        total_work: Int32,
+    ) -> None:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
         bid, _, _ = cute.arch.block_idx()
@@ -1049,18 +1036,18 @@ class DSparkAttentionSM103K64:
     @cute.jit
     def correction(
         self,
-        tmem_base,
-        cfac,
-        cflag,
-        estat,
-        einv,
-        ecs,
-        sO,
-        o_atom,
-        bars,
-        inverse_rope_freqs_ptr,
-        total_work,
-    ):
+        tmem_base: Int32,
+        cfac: cute.Pointer,
+        cflag: cute.Pointer,
+        estat: cute.Pointer,
+        einv: cute.Pointer,
+        ecs: cute.Pointer,
+        sO: cute.Pointer,
+        o_atom: cute.CopyAtom,
+        bars: cute.Pointer,
+        inverse_rope_freqs_ptr: cute.Pointer,
+        total_work: Int32,
+    ) -> None:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
         bid, _, _ = cute.arch.block_idx()
@@ -1160,8 +1147,9 @@ class DSparkAttentionSM103K64:
             for c in cutlass.range_constexpr(4):
                 slot = (tok_it * 4 + c) % O_SLOTS
                 col = O_COL0 + 64 * slot
-                v0 = tmem_ld_16x256b_x8(tmem_base + col + lane_addr)
-                v1 = tmem_ld_16x256b_x8(tmem_base + col + lane_addr + (16 << 16))
+                addr = tmem_base + col + lane_addr
+                values = tmem_ld_16x256b_x8_pair(addr, addr + (16 << 16))
+                v0, v1 = values[:32], values[32:]
                 tcgen05_before_thread_sync()
                 self.warp_arrive(bars + K64_O_FREE + slot)
 
