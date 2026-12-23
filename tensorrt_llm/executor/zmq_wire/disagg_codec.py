@@ -161,22 +161,24 @@ def unsupported_request_reason(req: object) -> Optional[str]:
     """Return why a GenerationRequest cannot be encoded, or None if it can."""
     dp = getattr(req, "disaggregated_params", None)
     request_type = getattr(dp, "request_type", None)
-    if getattr(req, "_prompt_tail_tokens", 0) and str(request_type).lower() != "generation_only":
+    req_type_lower = str(request_type).lower() if request_type is not None else None
+    if getattr(req, "_prompt_tail_tokens", 0) and req_type_lower != "generation_only":
         return "its prompt-tail transport requires a generation-only request"
     if dp is None:
         return None
-    if request_type is not None and str(request_type).lower() not in REQUEST_TYPE_TO_PHASE:
+    if req_type_lower is not None and req_type_lower not in REQUEST_TYPE_TO_PHASE:
         return f"its disaggregated request_type {request_type!r} is unknown"
-    if getattr(dp, "prompt_embeds", None) is not None:
-        return "its disaggregated_params.prompt_embeds has no serve_engine.v1 field"
+    dp_pe = getattr(dp, "prompt_embeds", None)
+    if dp_pe is not None and req_type_lower != "generation_only":
+        return (
+            "its disaggregated_params.prompt_embeds is only supported on generation_only requests"
+        )
     signed_handoff = getattr(dp, "signed_handoff", None)
     signed_reason = _signed_handoff_unsupported_reason(signed_handoff)
     if signed_reason is not None:
         return signed_reason
-    if (
-        request_type is not None
-        and str(request_type).lower() == "generation_only"
-        and not isinstance(signed_handoff, pb.disagg_pb2.SignedHandoff)
+    if req_type_lower == "generation_only" and not isinstance(
+        signed_handoff, pb.disagg_pb2.SignedHandoff
     ):
         lp_reason = _first_token_logprobs_unsupported_reason(
             getattr(dp, "first_gen_log_probs", None),
@@ -813,7 +815,24 @@ def _handoff_from_params(
         None,
         None,
     )
+    dp_prompt_embeds = getattr(dp, "prompt_embeds", None)
+    if (
+        dp_prompt_embeds is not None
+        and msg.schedule_style != pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+    ):
+        from .prompt_embeds_codec import (
+            encode_prompt_embeds_identity,
+            validate_native_prompt_embeds,
+        )
+
+        validated = validate_native_prompt_embeds(dp_prompt_embeds, require_identity_only=True)
+        handoff.prompt_embeds.CopyFrom(encode_prompt_embeds_identity(validated))
     return handoff
+
+
+def signed_handoff_has_prompt_embeds(signed: pb.disagg_pb2.SignedHandoff) -> bool:
+    """Return True if an unsigned SignedHandoff carries KvHandoff.prompt_embeds (v1.5+)."""
+    return _unpack_unsigned(signed).HasField("prompt_embeds")
 
 
 def queue_age_us_from_params(dp: object) -> Optional[int]:
@@ -829,6 +848,10 @@ def decode_handoff(
 ) -> dict[str, object]:
     """Decode an unsigned SignedHandoff into a dict of its KvHandoff fields."""
     handoff = _unpack_unsigned(signed)
+    if handoff.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST and handoff.HasField(
+        "prompt_embeds"
+    ):
+        raise ValueError("GENERATION_FIRST KvHandoff must not carry prompt_embeds")
     multimodal = None
     if handoff.HasField("multimodal"):
         mm = handoff.multimodal
@@ -846,6 +869,11 @@ def decode_handoff(
                 else None
             ),
         }
+    prompt_embeds = None
+    if handoff.HasField("prompt_embeds"):
+        from .prompt_embeds_codec import decode_prompt_embeds_identity
+
+        prompt_embeds = decode_prompt_embeds_identity(handoff.prompt_embeds)
     return {
         "disagg_request_id": int(handoff.disagg_request_id),
         "ctx_instance_id": handoff.ctx_instance_id,
@@ -869,6 +897,7 @@ def decode_handoff(
             int(handoff.remote_tail_start) if handoff.HasField("remote_tail_start") else None
         ),
         "multimodal": multimodal,
+        "prompt_embeds": prompt_embeds,
     }
 
 
@@ -929,6 +958,7 @@ def decode_request_disagg(
             remote_tail_start=ho["remote_tail_start"],
             multimodal_positions=mm.get("positions") or None,
             multimodal_lengths=mm.get("lengths") or None,
+            prompt_embeds=ho["prompt_embeds"],
         )
     params.update(multimodal)
     if req.HasField("queue_age_us"):
@@ -951,6 +981,7 @@ class ZmqContextPhaseParams:
     draft_tokens: Optional[list[int]] = None
     ctx_dp_rank: Optional[int] = None
     disagg_info_endpoint: Optional[str] = None
+    prompt_embeds: Optional[object] = None
 
 
 def result_has_handoff(res: object) -> bool:
@@ -967,17 +998,45 @@ def result_has_handoff(res: object) -> bool:
 
 
 def encode_result_handoff(
-    res: object, handle: int, row_logprobs: Sequence[object] | None = None
+    res: object,
+    handle: int,
+    row_logprobs: Sequence[object] | None = None,
+    *,
+    prompt_embeds: object = None,
 ) -> pb.disagg_pb2.SignedHandoff:
     """Encode the context phase's handoff state of an engine result as an unsigned SignedHandoff.
 
     ``row_logprobs`` is the row's per-token logprobs; its first entry becomes the first-token
     logprob when the result carries no ``first_gen_log_probs``.
     """
+    cpp = getattr(res, "context_phase_params", None)
+    pe = prompt_embeds
+    if pe is None:
+        pe = getattr(cpp, "prompt_embeds", None)
     signed = getattr(res, "signed_handoff", None)
     if isinstance(signed, pb.disagg_pb2.SignedHandoff):
-        return signed
-    cpp = getattr(res, "context_phase_params", None)
+        if pe is None:
+            return signed
+        handoff = _unpack_unsigned(signed)
+        if handoff.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST:
+            raise ValueError("GENERATION_FIRST KvHandoff must not carry prompt_embeds")
+        from .prompt_embeds_codec import (
+            decode_prompt_embeds_identity,
+            encode_prompt_embeds_identity,
+            prompt_embeds_identity_equal,
+            validate_native_prompt_embeds,
+        )
+
+        validated_pe = validate_native_prompt_embeds(pe)
+        if handoff.HasField("prompt_embeds"):
+            existing_pe = decode_prompt_embeds_identity(handoff.prompt_embeds)
+            if not prompt_embeds_identity_equal(existing_pe, validated_pe):
+                raise ValueError(
+                    "Existing SignedHandoff prompt_embeds identity does not match result prompt_embeds"
+                )
+            return signed
+        handoff.prompt_embeds.CopyFrom(encode_prompt_embeds_identity(validated_pe))
+        return _sign_unsigned(handoff)
     req_id = getattr(cpp, "req_id", None)
     req_id = int(handle) if req_id is None else int(req_id)
     handoff = pb.disagg_pb2.KvHandoff(
@@ -1016,6 +1075,10 @@ def encode_result_handoff(
         getattr(res, "mrope_position_ids", None),
         getattr(res, "mrope_position_deltas", None),
     )
+    if pe is not None:
+        from .prompt_embeds_codec import encode_prompt_embeds_identity
+
+        handoff.prompt_embeds.CopyFrom(encode_prompt_embeds_identity(pe))
     return _sign_unsigned(handoff)
 
 
@@ -1040,6 +1103,7 @@ def apply_result_handoff(
         draft_tokens=list(ho["draft_tokens"]) if ho["draft_tokens"] else None,
         ctx_dp_rank=ho["ctx_dp_rank"],
         disagg_info_endpoint=ho["ctx_endpoint"],
+        prompt_embeds=ho["prompt_embeds"],
     )
     res.remote_tail_start = ho["remote_tail_start"]
     first_lps = list(ho["first_gen_logprobs"]) if ho["first_gen_logprobs"] else None

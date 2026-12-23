@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import pickle  # nosec B403
+import secrets
 import shutil
 import sys
 import tempfile
@@ -519,6 +520,8 @@ class GenerationExecutorProxy(GenerationExecutor):
     _engine_cp_size: int = 1
     _engine_max_seq_len_counts_whole_sequence: bool = False
     _FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 5.0
+    _ITERATION_STATS_PAGE_SIZE = 512
+    _ITERATION_STATS_RPC_HEADROOM_S = 1.0
 
     def __init__(
         self,
@@ -538,6 +541,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._rank0_process_dead: bool = False
         self._wire_decode_logged_handles: set[int] = set()
         self._shutdown_sentinel_error: Optional[BaseException] = None
+        self._control_stats_lock = threading.Lock()
         proxy_start = time.perf_counter()
         logger.info(f"[startup][pid={os.getpid()}] executor_proxy: start")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
@@ -784,6 +788,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         from ...executor.zmq_wire.transport import ServeEngineZmqError
 
         self._proto_control_client = ZmqControlClient(addr, hmac_key)
+        self._control_stats_lock = threading.Lock()
+        self._inflight_stats_page: Optional[tuple[int, int]] = None
         # Without a confirmed handshake, restrict requests to the baseline.
         self.peer_protocol_minor = 1
         try:
@@ -2539,6 +2545,61 @@ class GenerationExecutorProxy(GenerationExecutor):
                     begin_suppress_token_ids=sp._begin_suppress_token_ids)
             ]
             sp._begin_suppress_token_ids = ()
+        if isinstance(request, GenerationRequest):
+            dp = getattr(request, "disaggregated_params", None)
+            req_pe = getattr(request, "prompt_embeds", None)
+            dp_pe = getattr(dp, "prompt_embeds",
+                            None) if dp is not None else None
+            signed_ho = getattr(dp, "signed_handoff",
+                                None) if dp is not None else None
+            handoff_pe = None
+            if signed_ho is not None:
+                from ...contracts.engine.v1 import bindings as engine_pb
+                if isinstance(signed_ho, engine_pb.disagg_pb2.SignedHandoff):
+                    from ...executor.zmq_wire import disagg_codec
+                    handoff_pe = disagg_codec.decode_handoff(
+                        signed_ho)["prompt_embeds"]
+            if dp_pe is not None or handoff_pe is not None:
+                from ...executor.zmq_wire.prompt_embeds_codec import (
+                    prompt_embeds_identity_equal, validate_native_prompt_embeds)
+                valid_req_pe = (validate_native_prompt_embeds(req_pe)
+                                if req_pe is not None else None)
+                valid_dp_pe = (validate_native_prompt_embeds(
+                    dp_pe, require_identity_only=True)
+                               if dp_pe is not None else None)
+                if (valid_req_pe is not None and valid_dp_pe is not None
+                        and not prompt_embeds_identity_equal(
+                            valid_req_pe, valid_dp_pe)):
+                    raise ValueError(
+                        "Request.prompt_embeds does not match disaggregated_params.prompt_embeds"
+                    )
+                if handoff_pe is not None:
+                    if (valid_req_pe is not None
+                            and not prompt_embeds_identity_equal(
+                                valid_req_pe, handoff_pe)):
+                        raise ValueError(
+                            "Request.prompt_embeds does not match SignedHandoff"
+                        )
+                    if (valid_dp_pe is not None
+                            and not prompt_embeds_identity_equal(
+                                valid_dp_pe, handoff_pe)):
+                        raise ValueError(
+                            "disaggregated_params.prompt_embeds does not match SignedHandoff"
+                        )
+                effective_pe = (
+                    valid_req_pe if valid_req_pe is not None else
+                    valid_dp_pe if valid_dp_pe is not None else handoff_pe)
+                need_req = req_pe is None and effective_pe is not None
+                need_dp = (dp is not None and dp_pe is None
+                           and handoff_pe is not None)
+                if need_req or need_dp:
+                    request = copy(request)
+                    if need_req:
+                        request.prompt_embeds = effective_pe
+                    if need_dp:
+                        dp_copy = copy(dp)
+                        dp_copy.prompt_embeds = handoff_pe
+                        request.disaggregated_params = dp_copy
         if self._request_sender is None:
             self.request_queue.put(request)
             return True
@@ -3204,28 +3265,114 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         client = self._proto_control_client
         assert client is not None
-        deadline = time.monotonic() + (timeout or 0)
-        while True:
-            call_timeout = max(1.0, deadline - time.monotonic())
-            if kv_events:
+        if kv_events:
+            deadline = time.monotonic() + (timeout or 0)
+            while True:
+                call_timeout = max(
+                    0.0, deadline -
+                    time.monotonic()) + self._ITERATION_STATS_RPC_HEADROOM_S
                 response = client.call(ControlMethod.GET_KV_EVENTS,
                                        control_pb2.GetKvEventsRequest(),
                                        timeout=call_timeout)
                 assert isinstance(response, stats_pb2.KvEventBatch)
                 rows = [kv_event_to_native(event) for event in response.events]
-            else:
-                response = client.call(
-                    ControlMethod.GET_ITERATION_STATS,
-                    control_pb2.GetIterationStatsRequest(consume=True),
-                    timeout=call_timeout)
+                remaining = deadline - time.monotonic()
+                if rows or remaining <= 0:
+                    return rows
+                time.sleep(min(0.1, remaining))
+
+        lock = getattr(self, "_control_stats_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._control_stats_lock = lock
+        peer_minor = getattr(self, "peer_protocol_minor", None)
+        use_pagination = peer_minor is None or peer_minor >= 5
+        page_size = self._ITERATION_STATS_PAGE_SIZE
+
+        wait_budget = max(0.0, float(timeout)) if timeout is not None else 0.0
+        poll_deadline = time.monotonic() + wait_budget
+        rpc_deadline = poll_deadline + self._ITERATION_STATS_RPC_HEADROOM_S
+
+        while True:
+            lock_timeout = (self._ITERATION_STATS_RPC_HEADROOM_S if timeout
+                            is None else max(0.0, poll_deadline -
+                                             time.monotonic()))
+            if not lock.acquire(timeout=lock_timeout):
+                return []
+            try:
+                inflight = getattr(self, "_inflight_stats_page", None)
+                call_timeout = rpc_deadline - time.monotonic()
+                if call_timeout <= 0.0:
+                    raise TimeoutError(
+                        "Control RPC GET_ITERATION_STATS timed out")
+                if use_pagination:
+                    if inflight is not None:
+                        first_token, first_count = inflight
+                    else:
+                        first_token = secrets.randbits(64) or 1
+                        first_count = page_size
+                    request = control_pb2.GetIterationStatsRequest(
+                        consume=True,
+                        max_count=first_count,
+                        consume_token=first_token)
+                else:
+                    first_token = None
+                    first_count = 0
+                    request = control_pb2.GetIterationStatsRequest(consume=True)
+                try:
+                    response = client.call(ControlMethod.GET_ITERATION_STATS,
+                                           request,
+                                           timeout=call_timeout)
+                except Exception:
+                    if use_pagination and first_token is not None:
+                        self._inflight_stats_page = (first_token, first_count)
+                    raise
+                if use_pagination:
+                    self._inflight_stats_page = None
                 assert isinstance(response,
                                   control_pb2.GetIterationStatsResponse)
                 rows = [
                     iteration_stats_to_native(stat) for stat in response.stats
                 ]
-            remaining = deadline - time.monotonic()
-            if rows or remaining <= 0:
-                return rows
+                if rows:
+                    if use_pagination and response.HasField("remaining_count"):
+                        remaining_rows = int(response.remaining_count)
+                        while remaining_rows > 0:
+                            page_timeout = rpc_deadline - time.monotonic()
+                            if page_timeout <= 0.0:
+                                break
+                            count = min(page_size, remaining_rows)
+                            page_token = secrets.randbits(64) or 1
+                            try:
+                                page = client.call(
+                                    ControlMethod.GET_ITERATION_STATS,
+                                    control_pb2.GetIterationStatsRequest(
+                                        consume=True,
+                                        max_count=count,
+                                        consume_token=page_token),
+                                    timeout=page_timeout)
+                            except Exception:
+                                # Deliver already-received pages immediately and keep only the
+                                # failed page's token so the next poll replays it without
+                                # buffering unbounded rows on the proxy.
+                                self._inflight_stats_page = (page_token, count)
+                                return rows
+                            assert isinstance(
+                                page, control_pb2.GetIterationStatsResponse)
+                            if not page.stats:
+                                break
+                            rows.extend(
+                                iteration_stats_to_native(stat)
+                                for stat in page.stats)
+                            remaining_rows -= len(page.stats)
+                            if len(page.stats) < count:
+                                break
+                    return rows
+            finally:
+                lock.release()
+            remaining = poll_deadline - time.monotonic()
+            if remaining <= 0:
+                return []
             time.sleep(min(0.1, remaining))
 
     def get_stats(self, timeout: float) -> List[dict]:

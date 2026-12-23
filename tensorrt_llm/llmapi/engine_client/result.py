@@ -862,6 +862,21 @@ class GenerationResultBase:
                                             "remote_tail_start", None)
                 # Use `replace` to preserve things like `mrope_position_ids_handle` and
                 # `mrope_position_deltas_handle`. However, explicitly set
+                local_prompt_embeds = (
+                    getattr(getattr(self, "_generation_request", None),
+                            "prompt_embeds", None)
+                    or getattr(existing_disagg_params, "prompt_embeds", None))
+                wire_prompt_embeds = getattr(context_phase_params,
+                                             "prompt_embeds", None)
+                if (local_prompt_embeds is not None
+                        and wire_prompt_embeds is not None):
+                    from ...executor.zmq_wire.prompt_embeds_codec import \
+                        prompt_embeds_identity_equal
+                    if not prompt_embeds_identity_equal(local_prompt_embeds,
+                                                        wire_prompt_embeds):
+                        raise ValueError(
+                            "Context handoff prompt_embeds identity does not "
+                            "match the submitted request's prompt_embeds.")
                 # `multimodal_embedding_handles=None` since they should no longer be needed.
                 self._disaggregated_params = dataclasses.replace(
                     existing_disagg_params or DisaggregatedParams(),
@@ -877,10 +892,8 @@ class GenerationResultBase:
                     remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
                     multimodal_input_layout=None,
-                    prompt_embeds=getattr(
-                        getattr(self, "_generation_request", None),
-                        "prompt_embeds", None)
-                    or getattr(existing_disagg_params, "prompt_embeds", None),
+                    prompt_embeds=(local_prompt_embeds if local_prompt_embeds
+                                   is not None else wire_prompt_embeds),
                 )
 
             finish_reasons = response_result.finish_reasons
