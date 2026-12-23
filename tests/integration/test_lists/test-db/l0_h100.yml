@@ -283,13 +283,14 @@ l0_h100:
   - llmapi/test_llm_api_pytorch_t5.py::test_t5_pytorch_continuous_admission_replays_encoder_and_mixed_cuda_graphs
   - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_steps_take_requests_in_arrival_order[kv-v1-python-scheduler]
   - llmapi/test_llm_api_pytorch_t5.py::test_t5_encoder_steps_take_requests_in_arrival_order[kv-v1-cpp-scheduler]
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_data_serialization
-  - unittest/disaggregated/test_extractor.py -m "post_merge"
-  - unittest/_torch/multimodal/test_mm_encoder_standalone.py -m "post_merge"
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_beam_search[fp32-kv-v2-graphs-off-beam2]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_feature_combinations[fp32-kv-v2-graphs-off-greedy]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_feature_combinations[fp32-kv-v2-graphs-requested-greedy]
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_feature_combinations[fp16-kv-v2-graphs-off-greedy]
+  - unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_data_serialization
+  - unittest/disaggregated/test_extractor.py -m "post_merge"
+  - unittest/_torch/multimodal/test_mm_encoder_standalone.py -m "post_merge"
+  - unittest/_torch/attention/test_attention_backends.py -k "phi3_mha_hd96 and v1"
   - kv_cache/test_final_single_token_context_cuda_graph.py::test_zero_runtime_draft_speculation_after_final_token_reuse[v2]
   - test_e2e.py::test_openai_spec_dec_logprobs
   - test_e2e.py::test_openai_chat_harmony

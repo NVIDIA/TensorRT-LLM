@@ -18,7 +18,7 @@ import os
 import re
 import tempfile
 import time
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, Optional, TypeVar
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -105,16 +105,23 @@ def _parse_prometheus_sample(data: str, metric_name: str) -> float | None:
         The float value of the first matching sample, or None if not found.
     """
 
+    match = _sample_pattern(metric_name).search(data)
+    return float(match.group(1)) if match else None
+
+
+def _sample_pattern(metric_name: str) -> re.Pattern[str]:
+    """Return a pattern that matches each sample line of ``metric_name``.
+
+    The pattern accepts any label set and captures the sample value.
+    """
     # '^'  # anchor to start of line
     # r'(?:\{[^}]*\})?' for  optional {label="value",...} block (non-capturing)
     # r'\s+' for whitespace separating metric name from value
     # r'(\S+)' for capture the numeric sample value
     # re.MULTILINE so '^' matches each line start, not just the start of `data`
-    pattern = re.compile(
+    return re.compile(
         r'^' + re.escape(metric_name) + r'(?:\{[^}]*\})?' + r'\s+' + r'(\S+)',
         re.MULTILINE)
-    match = pattern.search(data)
-    return float(match.group(1)) if match else None
 
 
 def _parse_all_kv_metrics(data: str, prefix: str) -> Dict[str, float | None]:
@@ -397,10 +404,73 @@ def test_new_metrics_exposed(server: RemoteOpenAIServer):
 _RESPONSES_TERMINAL_EVENT = re.compile(
     r"^event: response\.(completed|incomplete)$", re.MULTILINE)
 
+T = TypeVar("T")
+
+
+def _settled(read: Callable[[], T],
+             quiet: float = 1.0,
+             timeout: float = 30.0) -> T:
+    """Return ``read()`` once its value has not changed for ``quiet`` seconds.
+
+    The server writes the JSONL record of a request and updates its counters
+    after the response. A test reads its baselines only when the values of
+    earlier requests stop changing.
+    """
+    deadline = time.monotonic() + timeout
+    value = read()
+    stable_since = time.monotonic()
+    while time.monotonic() - stable_since < quiet:
+        assert time.monotonic() < deadline, f"Value did not settle: {value}"
+        time.sleep(0.1)
+        current = read()
+        if current != value:
+            value, stable_since = current, time.monotonic()
+    return value
+
+
+def _new_records(output_dir, num_existing: int,
+                 num_new: int) -> list[dict[str, Any]]:
+    """Wait for ``num_new`` JSONL records after the first ``num_existing``.
+
+    Returns only the new records and fails when more records arrive.
+    """
+    expected_count = num_existing + num_new
+    records = wait_for_perf_metrics_jsonl(output_dir,
+                                          expected_count=expected_count)
+    assert len(records) == expected_count
+    return records[num_existing:]
+
+
+def _check_perf_metrics(response: requests.Response,
+                        record: dict[str, Any]) -> dict[str, Any]:
+    """Check the metrics headers and the JSONL record of one request.
+
+    Returns the ``perf_metrics`` of the record for endpoint-specific checks.
+    """
+    for header in (
+            perf_metrics.SERVER_TIMING_HEADER,
+            perf_metrics.START_END_TIME_HEADER,
+            perf_metrics.STEP_METRICS_HEADER,
+            perf_metrics.CTX_CHUNK_METRICS_HEADER,
+    ):
+        assert response.headers.get(header)
+
+    assert record["status"] == "complete"
+    request_metrics = record["perf_metrics"]
+    assert request_metrics["first_iter"] <= request_metrics["last_iter"]
+
+    timing_metrics = request_metrics["timing_metrics"]
+    assert timing_metrics["arrival_time"] < timing_metrics[
+        "first_scheduled_time"]
+    assert timing_metrics["first_token_time"] <= timing_metrics[
+        "last_token_time"]
+    return request_metrics
+
 
 def test_return_perf_metrics_and_jsonl_dump(server: RemoteOpenAIServer,
                                             perf_metrics_output_dir):
-    num_existing_records = len(read_perf_metrics_jsonl(perf_metrics_output_dir))
+    num_existing_records = _settled(
+        lambda: len(read_perf_metrics_jsonl(perf_metrics_output_dir)))
     response = requests.post(
         f"{server.url_root}/v1/completions",
         headers={perf_metrics.RETURN_METRICS_HEADER: "1"},
@@ -413,36 +483,18 @@ def test_return_perf_metrics_and_jsonl_dump(server: RemoteOpenAIServer,
     )
     assert response.status_code == 200
 
-    for header in (
-            perf_metrics.SERVER_TIMING_HEADER,
-            perf_metrics.START_END_TIME_HEADER,
-            perf_metrics.STEP_METRICS_HEADER,
-            perf_metrics.CTX_CHUNK_METRICS_HEADER,
-    ):
-        assert response.headers.get(header)
-
-    records = wait_for_perf_metrics_jsonl(perf_metrics_output_dir,
-                                          expected_count=num_existing_records +
-                                          1)
-    data = records[-1]
-    assert data["status"] == "complete"
+    data, = _new_records(perf_metrics_output_dir, num_existing_records, 1)
     assert set(data) == {
         "request_id",
         "perf_metrics",
         "time_breakdown_metrics",
         "status",
     }
-
-    request_metrics = data["perf_metrics"]
-    assert request_metrics["first_iter"] <= request_metrics["last_iter"]
+    request_metrics = _check_perf_metrics(response, data)
 
     timing_metrics = request_metrics["timing_metrics"]
-    assert timing_metrics["arrival_time"] < timing_metrics[
-        "first_scheduled_time"]
     assert timing_metrics["first_scheduled_time"] < timing_metrics[
         "first_token_time"]
-    assert timing_metrics["first_token_time"] <= timing_metrics[
-        "last_token_time"]
 
     kv_cache_metrics = request_metrics["kv_cache_metrics"]
     assert kv_cache_metrics["num_new_allocated_blocks"] <= kv_cache_metrics[
@@ -478,15 +530,12 @@ def test_streaming_metrics_require_request_opt_in(server: RemoteOpenAIServer):
     assert f"event: {perf_metrics.SSE_METRICS_EVENT}" in response.text
 
 
-_REQUEST_SUCCESS_TOTAL = re.compile(
-    r"^trtllm_request_success_total(?:\{[^}]*\})?\s+(\S+)", re.MULTILINE)
-
-
 def _request_success_total(server: RemoteOpenAIServer) -> float:
     """Sum every ``trtllm_request_success_total`` sample (all label sets)."""
     response = requests.get(f"{server.url_root}/prometheus/metrics", timeout=30)
     assert response.status_code == 200
-    return sum(float(v) for v in _REQUEST_SUCCESS_TOTAL.findall(response.text))
+    pattern = _sample_pattern("trtllm_request_success_total")
+    return sum(float(v) for v in pattern.findall(response.text))
 
 
 def _wait_for_request_success_total(server: RemoteOpenAIServer,
@@ -509,8 +558,10 @@ def test_responses_return_perf_metrics_and_jsonl_dump(
     same pipeline as /v1/completions and /v1/chat/completions, i.e. the
     metrics headers, the JSONL record and the Prometheus request counter.
     """
-    num_existing_records = len(read_perf_metrics_jsonl(perf_metrics_output_dir))
-    success_total_before = _request_success_total(server)
+    num_existing_records, success_total_before = _settled(lambda: (
+        len(read_perf_metrics_jsonl(perf_metrics_output_dir)),
+        _request_success_total(server),
+    ))
 
     response = requests.post(
         f"{server.url_root}/v1/responses",
@@ -524,28 +575,8 @@ def test_responses_return_perf_metrics_and_jsonl_dump(
     )
     assert response.status_code == 200
 
-    for header in (
-            perf_metrics.SERVER_TIMING_HEADER,
-            perf_metrics.START_END_TIME_HEADER,
-            perf_metrics.STEP_METRICS_HEADER,
-            perf_metrics.CTX_CHUNK_METRICS_HEADER,
-    ):
-        assert response.headers.get(header)
-
-    expected_count = num_existing_records + 1
-    records = wait_for_perf_metrics_jsonl(perf_metrics_output_dir,
-                                          expected_count=expected_count)
-    data = records[-1]
-    assert data["status"] == "complete"
-
-    request_metrics = data["perf_metrics"]
-    assert request_metrics["first_iter"] <= request_metrics["last_iter"]
-
-    timing_metrics = request_metrics["timing_metrics"]
-    assert timing_metrics["arrival_time"] < timing_metrics[
-        "first_scheduled_time"]
-    assert timing_metrics["first_token_time"] <= timing_metrics[
-        "last_token_time"]
+    data, = _new_records(perf_metrics_output_dir, num_existing_records, 1)
+    _check_perf_metrics(response, data)
 
     success_total_after = _wait_for_request_success_total(
         server, expected=success_total_before + 1)
@@ -560,8 +591,10 @@ def test_responses_streaming_metrics_require_request_opt_in(
     the ``trtllm.perf_metrics`` SSE event is only emitted when the request
     opts in through the return-metrics header.
     """
-    num_existing_records = len(read_perf_metrics_jsonl(perf_metrics_output_dir))
-    success_total_before = _request_success_total(server)
+    num_existing_records, success_total_before = _settled(lambda: (
+        len(read_perf_metrics_jsonl(perf_metrics_output_dir)),
+        _request_success_total(server),
+    ))
     payload = {
         "model": "Server",
         "input": "Hello, my name is",
@@ -574,8 +607,7 @@ def test_responses_streaming_metrics_require_request_opt_in(
     assert response.status_code == 200
     assert _RESPONSES_TERMINAL_EVENT.search(response.text)
     assert f"event: {perf_metrics.SSE_METRICS_EVENT}" not in response.text
-    wait_for_perf_metrics_jsonl(perf_metrics_output_dir,
-                                expected_count=num_existing_records + 1)
+    _new_records(perf_metrics_output_dir, num_existing_records, 1)
 
     response = requests.post(
         f"{server.url_root}/v1/responses",
@@ -586,11 +618,8 @@ def test_responses_streaming_metrics_require_request_opt_in(
     assert response.status_code == 200
     assert _RESPONSES_TERMINAL_EVENT.search(response.text)
     assert f"event: {perf_metrics.SSE_METRICS_EVENT}" in response.text
-    expected_count = num_existing_records + 2
-    records = wait_for_perf_metrics_jsonl(perf_metrics_output_dir,
-                                          expected_count=expected_count)
-    assert all(record["status"] == "complete"
-               for record in records[num_existing_records:])
+    records = _new_records(perf_metrics_output_dir, num_existing_records, 2)
+    assert all(record["status"] == "complete" for record in records)
 
     success_total_after = _wait_for_request_success_total(
         server, expected=success_total_before + 2)

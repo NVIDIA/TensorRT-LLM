@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 import json
 
 import openai
@@ -292,11 +294,13 @@ async def test_streaming_tool_call(client: openai.AsyncOpenAI, model: str):
 
 
 @pytest.fixture(scope="module")
-def entrypoint_client(client: openai.AsyncOpenAI, model: str,
-                      num_postprocess_workers: int) -> openai.AsyncOpenAI:
+def response_store_client(client: openai.AsyncOpenAI, model: str,
+                          num_postprocess_workers: int) -> openai.AsyncOpenAI:
     """Return the client of the Qwen3 server without postprocess workers.
 
-    The GET and DELETE route tests run against this one server only.
+    The GET and DELETE routes read the response store. The server turns the
+    store off when it runs postprocess workers, so these tests use this one
+    server only.
     """
     if not model.startswith("Qwen3") or num_postprocess_workers != 0:
         pytest.skip("The GET and DELETE route tests use the Qwen3 server "
@@ -305,53 +309,54 @@ def entrypoint_client(client: openai.AsyncOpenAI, model: str,
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_get(entrypoint_client: openai.AsyncOpenAI, model: str):
-    response = await entrypoint_client.responses.create(
+async def test_get(response_store_client: openai.AsyncOpenAI, model: str):
+    response = await response_store_client.responses.create(
         model=model,
         input="Which one is larger as numeric, 9.9 or 9.11?",
         max_output_tokens=1024)
 
-    response_get = await entrypoint_client.responses.retrieve(response.id)
+    response_get = await response_store_client.responses.retrieve(response.id)
     assert response_get.id == response.id
     assert response_get.model_dump() == response.model_dump()
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_get_invalid_response_id(entrypoint_client: openai.AsyncOpenAI):
+async def test_get_invalid_response_id(
+        response_store_client: openai.AsyncOpenAI):
     with pytest.raises(openai.BadRequestError):
-        await entrypoint_client.responses.retrieve("invalid_response_id")
+        await response_store_client.responses.retrieve("invalid_response_id")
 
 
 @pytest.mark.asyncio(loop_scope="module")
 async def test_get_non_existent_response_id(
-        entrypoint_client: openai.AsyncOpenAI):
+        response_store_client: openai.AsyncOpenAI):
     with pytest.raises(openai.NotFoundError):
-        await entrypoint_client.responses.retrieve(
+        await response_store_client.responses.retrieve(
             "resp_non_existent_response_id")
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_delete(entrypoint_client: openai.AsyncOpenAI, model: str):
-    response = await entrypoint_client.responses.create(
+async def test_delete(response_store_client: openai.AsyncOpenAI, model: str):
+    response = await response_store_client.responses.create(
         model=model,
         input="Which one is larger as numeric, 9.9 or 9.11?",
         max_output_tokens=1024)
 
-    await entrypoint_client.responses.delete(response.id)
+    await response_store_client.responses.delete(response.id)
     with pytest.raises(openai.NotFoundError):
-        await entrypoint_client.responses.retrieve(response.id)
+        await response_store_client.responses.retrieve(response.id)
 
 
 @pytest.mark.asyncio(loop_scope="module")
 async def test_delete_invalid_response_id(
-        entrypoint_client: openai.AsyncOpenAI):
+        response_store_client: openai.AsyncOpenAI):
     with pytest.raises(openai.BadRequestError):
-        await entrypoint_client.responses.delete("invalid_response_id")
+        await response_store_client.responses.delete("invalid_response_id")
 
 
 @pytest.mark.asyncio(loop_scope="module")
 async def test_delete_non_existent_response_id(
-        entrypoint_client: openai.AsyncOpenAI):
+        response_store_client: openai.AsyncOpenAI):
     with pytest.raises(openai.NotFoundError):
-        await entrypoint_client.responses.delete("resp_non_existent_response_id"
-                                                 )
+        await response_store_client.responses.delete(
+            "resp_non_existent_response_id")

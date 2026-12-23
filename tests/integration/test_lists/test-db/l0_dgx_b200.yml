@@ -126,6 +126,8 @@ l0_dgx_b200:
   # Exercise VisualGen worker-failure containment with live CUDA allocations
   # spread across four local processes.
   - unittest/_torch/visual_gen/test_executor_lifecycle_multi_gpu.py::test_sigkill_one_worker_contains_real_multi_gpu_group
+  # ------------- NVBug 6025177: trtllm-serve cross-request KV contamination (OpenAI) ---------------
+  - test_e2e.py::test_openai_kv_cache_contamination TIMEOUT (120)
 - condition:
     ranges:
       system_gpu_count:
@@ -325,7 +327,6 @@ l0_dgx_b200:
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[2] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[4] TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_ulysses_parallel_vae_lpips[4-3-VANILLA] TIMEOUT (30)
-  - test_e2e.py::test_openai_kv_cache_contamination TIMEOUT (120)
 - condition:
     ranges:
       system_gpu_count:

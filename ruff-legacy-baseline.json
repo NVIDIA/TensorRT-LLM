@@ -2,7 +2,7 @@
   "_meta": {
     "generated_by": "scripts/legacy_utils.py lint-update-violations",
     "total_files": 214,
-    "total_violations": 1842
+    "total_violations": 1820
   },
   ".github/scripts/label_community_user.py": {
     "D212": 1
@@ -775,8 +775,8 @@
     "E722": 2
   },
   "tests/integration/defs/test_e2e.py": {
-    "D200": 5,
-    "D415": 6,
+    "D200": 1,
+    "D415": 1,
     "F811": 1
   },
   "tests/integration/defs/test_list_parser.py": {
@@ -865,9 +865,6 @@
     "D205": 1,
     "D212": 1
   },
-  "tests/unittest/llmapi/_run_multi_llm_tasks.py": {
-    "E402": 4
-  },
   "tests/unittest/llmapi/apps/_test_disagg_serving_multi_nodes.py": {
     "F811": 2
   },
@@ -877,18 +874,14 @@
   "tests/unittest/llmapi/apps/_test_openai_chat_multimodal.py": {
     "E402": 4
   },
-  "tests/unittest/llmapi/apps/_test_openai_completions.py": {
-    "F811": 1
-  },
   "tests/unittest/llmapi/apps/test_tool_parsers.py": {
     "D202": 18
   },
   "tests/unittest/llmapi/apps/utils.py": {
     "D202": 1,
-    "D205": 2,
+    "D205": 1,
     "D212": 1,
-    "D300": 5,
-    "D415": 1
+    "D300": 3
   },
   "tests/unittest/llmapi/lora_test_utils.py": {
     "D202": 1
@@ -906,10 +899,6 @@
   "tests/unittest/llmapi/test_llm_args.py": {
     "D200": 1,
     "E712": 17
-  },
-  "tests/unittest/llmapi/test_llm_pytorch.py": {
-    "F811": 1,
-    "F821": 3
   },
   "tests/unittest/llmapi/test_llm_quant.py": {
     "D205": 1,

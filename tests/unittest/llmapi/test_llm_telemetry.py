@@ -24,6 +24,7 @@ import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -77,7 +78,7 @@ def _make_spy():
 
 
 @pytest.fixture(scope="module")
-def default_report_usage_kwargs():
+def default_report_usage_kwargs() -> dict[str, Any]:
     """Build the LLM once with the default arguments and return the kwargs of report_usage.
 
     The tests that only read those kwargs share this build.
@@ -213,7 +214,6 @@ class TestProcessLifecycleCounters:
         with patch.object(BaseLLM, "_shutdown_resources"):
             llm.shutdown()
 
-    @pytest.mark.cpu_only
     @pytest.mark.parametrize(
         "telemetry_config", [{}, {"usage_context": "cli_bench"}, {"disabled": True}]
     )
@@ -594,10 +594,12 @@ class TestFeatureTrackingIntegration:
         llm_args = captured.get("llm_args")
         features = json.loads(usage_lib._collect_features(llm_args))
 
-        # Qwen3-0.6B loaded with defaults: no LoRA, no spec dec, no chunked prefill
+        # Qwen3-0.6B loaded with defaults: no LoRA, no spec dec, no chunked
+        # prefill, prefix caching on
         assert features["lora"] is False
         assert features["speculative_decoding"] is False
         assert features["chunked_context"] is False
+        assert features["prefix_caching"] is True
         assert features["data_parallel_size"] == 1
 
     def test_features_json_chunked_prefill_pytorch(self):
@@ -621,8 +623,6 @@ class TestFeatureTrackingIntegration:
     @pytest.mark.parametrize(
         ("extra_kwargs", "key", "expected"),
         [
-            ({}, "lora", False),
-            ({}, "prefix_caching", True),
             ({"enable_lora": True}, "lora", True),
             (
                 {
@@ -633,14 +633,10 @@ class TestFeatureTrackingIntegration:
                 "prefix_caching",
                 False,
             ),
-            ({"enable_chunked_prefill": True}, "chunked_context", True),
         ],
         ids=[
-            "default-lora",
-            "default-prefix",
             "lora-enabled",
             "prefix-disabled",
-            "chunked-enabled",
         ],
     )
     def test_feature_detection_pytorch(self, extra_kwargs, key, expected):
