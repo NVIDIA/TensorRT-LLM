@@ -626,7 +626,9 @@ class RuntimeHooks:
     adp_fetch_after_launch: bool = False
     # A disaggregated worker counts its in-flight KV sends and buffered transfer-failure responses as live work in
     # the idle vote (see py_executor._num_inflight_kv_sends), and reaps finished sends before the transfer timeout
-    # check. Read by this model's executor at construction.
+    # check. Read by this model's executor at construction. Limit: with synchronous transfers on more than one rank
+    # (TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP=1), that reap does nothing, so a send that finished during a batch wait
+    # can still be counted as a context transfer timeout; KV delivery is unaffected.
     # MV2-EXCEPTION(modelcore): engine executor loop - kv_send_reap: in-flight KV sends count as live work in the idle
     # vote and are reaped before the timeout check; both are the executor's.
     kv_send_reap: bool = False
