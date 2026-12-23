@@ -10800,17 +10800,18 @@ class PyExecutor:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
 
-                if defer_kv_close and (
-                        helper is None
-                        or not self.kv_cache_manager._helper_releases or
-                        helper.num_pending(RELEASE) > helper_release_backlog or
-                    (not can_queue and (self.previous_batch is None
-                                        or not should_process_previous_batch))):
-                    # Closes left by the previous iteration's terminations; the
-                    # host helper runs them in the GPU waits instead. When no
-                    # forward is queued and no previous-batch wait will open a
-                    # helper window, drain even a single queued close here.
-                    self.kv_cache_manager.flush_deferred_closes()
+                if defer_kv_close:
+                    # Closes left by the previous iteration's terminations.
+                    # Drain even a single close if the helper has no GPU wait
+                    # in which to release it.
+                    has_helper_window = can_queue or (
+                        self.previous_batch is not None
+                        and should_process_previous_batch)
+                    if (not has_helper_window or helper is None
+                            or not self.kv_cache_manager._helper_releases
+                            or helper.num_pending(RELEASE)
+                            > helper_release_backlog):
+                        self.kv_cache_manager.flush_deferred_closes()
 
                 if io_gate is not None:
                     io_gate.resume()
