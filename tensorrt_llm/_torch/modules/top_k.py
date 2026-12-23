@@ -159,10 +159,12 @@ class TopK(nn.Module):
                 ``[num_requests, top_k]`` on ``scores.device``. The
                 self-sampling engine does not consume this state.
                 ``gvr_row_order`` is an optional int32 request ordering with
-                shape ``[num_requests]`` on the same device. ``gvr_pdl``,
-                ``gvr_r_cap``, ``gvr_finalize``, and ``gvr_remap`` (each sets
-                ``done`` when the kernel runs it) are self-sampling decode
-                options for ``run_varlen``.
+                shape ``[num_requests]`` on the same device. Self-sampling
+                decode accepts the scalar options ``gvr_pdl`` and ``gvr_r_cap``.
+                The ``gvr_finalize`` and ``gvr_remap`` descriptors report completion
+                through ``done``. Ascending order applies to local indices before
+                remap. A fused-only request keeps local indices and reports
+                ``done=False`` if the kernel cannot convert them.
             radix_aux_indices: Caller-owned int32 workspace for native CUDA
                 Radix split work.
             radix_aux_logits: Caller-owned float32 workspace for native CUDA

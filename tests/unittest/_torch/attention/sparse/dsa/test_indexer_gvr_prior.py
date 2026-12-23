@@ -447,7 +447,7 @@ def test_dsa_predict_fuses_gvr_remap_and_guards_unsafe_paths(case: str) -> None:
         assert rm["layer_id"] == 2
         assert rm["fused_only"] is True
         assert metadata._ensure_pool_view_cached.call_count == 1
-        assert kv_manager.get_primary_pool_page_index_params.call_count == 1
+        kv_manager.get_primary_pool_page_index_params.assert_called_once_with(5)
         legacy_transform.assert_not_called()
         if case == "fused_done":
             native_convert.assert_not_called()
@@ -495,6 +495,7 @@ def test_dsa_predict_fuses_gvr_remap_and_guards_unsafe_paths(case: str) -> None:
             assert remap_calls[0].kwargs["remap_block_size"] == 64
         else:
             assert len(remap_calls) == 0
+        assert warmup_varlen.call_count == len(remap_calls) + 1
         # <= 256K never opts into adaptive_split.
         assert all("adaptive_split" not in c.kwargs for c in warmup_varlen.call_args_list)
 
@@ -624,6 +625,7 @@ def test_indexer_forward_from_projected_csa2_and_dsa_fused_remap() -> None:
     assert seen_desc[0]["req_id"] is req_idx_gen
     assert seen_desc[0]["block_table"] is block_table_gen
     assert seen_desc[0]["done"] is True
+    kv_manager.get_primary_pool_page_index_params.assert_called_once_with(5)
     backend._remap_topk_to_global.assert_not_called()
 
     # >256K warmup passes explicit adaptive_split=True.

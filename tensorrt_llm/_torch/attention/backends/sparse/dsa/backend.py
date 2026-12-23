@@ -196,7 +196,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 and metadata.kv_cache_manager is not None
                 and metadata.num_generations > 0
                 and phase_end > phase_start
-                and not getattr(self.sparse_params, "enable_kv_cache_offload", False)
+                and not self.sparse_params.enable_kv_cache_offload
                 and not metadata.has_mixed_precision_high_rows
                 and not metadata.is_ragged_verify
                 and not metadata.skip_indexer_for_gen_reqs

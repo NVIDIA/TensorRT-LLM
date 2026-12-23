@@ -1324,9 +1324,9 @@ def test_gvr_v2_decode_forwards_remap_and_capture_fallback(monkeypatch) -> None:
     monkeypatch.setattr(TopK, "_decode_capturing", staticmethod(lambda s: True))
     ready_calls: list[dict] = []
 
-    def _ready_fused(_scores, _out, **kw):
+    def _ready_fused(_scores: torch.Tensor, _out: torch.Tensor, **kw: int | bool) -> bool:
         ready_calls.append(kw)
-        return kw.get("remap_block_size", 0) == 64 and kw.get("remap_sort", False)
+        return kw.get("remap_block_size") == 64 and kw.get("remap_sort") is True
 
     fake.selfsampling_topk_varlen_ready = _ready_fused
     runner.reset_mock()
@@ -1346,9 +1346,17 @@ def test_gvr_v2_decode_forwards_remap_and_capture_fallback(monkeypatch) -> None:
     assert runner.call_args.kwargs["remap"] is remap
     assert runner.call_args.kwargs["workspace"] is priv_ws
     assert runner.call_args.kwargs["adaptive_split"] is True
-    assert ready_calls[-1]["remap_block_size"] == 64
-    assert ready_calls[-1]["remap_sort"] is True
-    assert ready_calls[-1]["adaptive_split"] is True
+    assert ready_calls == [
+        {
+            "next_n": 1,
+            "compress_ratio": 1,
+            "max_seq_len": 16,
+            "deterministic": True,
+            "remap_block_size": 64,
+            "remap_sort": True,
+            "adaptive_split": True,
+        }
+    ]
 
     # Capture with only bare launcher ready drops remap and resets a reused done=True flag.
     fake.selfsampling_topk_varlen_ready = lambda _s, _o, **kw: kw.get("remap_block_size", 0) == 0

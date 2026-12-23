@@ -2542,6 +2542,10 @@ class GvrTallWsKernel(GvrMainKernel):
         )
 
 
+GvrTallWsKernel.kern_ws.set_name_prefix(
+    GvrTallWsKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
 _TALLWS_CACHE = {}
 
 

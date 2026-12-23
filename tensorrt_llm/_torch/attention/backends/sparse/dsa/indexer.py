@@ -2845,7 +2845,9 @@ class Indexer(nn.Module):
 
         Projected inputs cover the full batch. Phase-specific prediction slices
         Q-side inputs here while retaining the full-batch K inputs needed by
-        context prediction.
+        context prediction. For eligible decode rows, ``gvr_remap`` supplies
+        the request IDs and page table for KV-pool conversion. Its ``done``
+        flag tells the backend whether it still needs to convert local indices.
         """
         if is_generation is None:
             phase_start = 0

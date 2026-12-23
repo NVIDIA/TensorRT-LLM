@@ -49,6 +49,7 @@ import operator
 import struct
 import threading
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -2091,9 +2092,24 @@ def _remap_bs_shift(block_size: int) -> int:
     return bs.bit_length() - 1 if (bs & (bs - 1)) == 0 else 0
 
 
-def _parse_remap(
-    remap: dict, num_rows: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, int, int, int, int, int, int, int]:
+def _check_remap_width(k: int, deterministic: bool) -> None:
+    # The deterministic main kernel can use a bitonic network to order local indices.
+    if deterministic and (k < 1 or k & (k - 1)):
+        raise RuntimeError("deterministic remap requires a power-of-two top_k")
+
+
+class _Remap(NamedTuple):
+    req_id: torch.Tensor
+    block_table: torch.Tensor
+    table_stride: int
+    max_blocks: int
+    block_size: int
+    stride_factor: int
+    layer_offset: int
+    bs_shift: int
+
+
+def _parse_remap(remap: dict, num_rows: int, device: torch.device) -> _Remap:
     req_id = remap["req_id"]
     block_table = remap["block_table"]
     block_size = _index(remap["block_size"])
@@ -2122,30 +2138,22 @@ def _parse_remap(
         int(block_table.stride(0)) if block_table.shape[0] > 1 else int(block_table.shape[1])
     )
     max_blocks = int(block_table.shape[1])
-    layer_off = layer_id * block_size
-    return (
+    return _Remap(
         req_id,
         block_table,
         bt_stride0,
         max_blocks,
         block_size,
         stride_factor,
-        layer_off,
+        layer_id * block_size,
         bs_shift,
-        layer_id,
     )
 
 
-def _apply_remap_fallback(
-    idx: torch.Tensor,
-    req_id: torch.Tensor,
-    block_table: torch.Tensor,
-    block_size: int,
-    stride_factor: int,
-    layer_id: int,
-) -> None:
-    num_rows, _ = idx.shape
-    req = req_id[:num_rows]
+def _apply_remap_fallback(idx: torch.Tensor, remap: _Remap) -> None:
+    req = remap.req_id[: idx.shape[0]]
+    block_table = remap.block_table
+    block_size = remap.block_size
     if block_table.shape[0] == 0 or block_table.shape[1] == 0:
         idx.fill_(-1)
         return
@@ -2156,7 +2164,7 @@ def _apply_remap_fallback(
     safe_req = req.clamp(0, block_table.shape[0] - 1).to(torch.int64)
     safe_blk = block_id.clamp(0, block_table.shape[1] - 1).to(torch.int64)
     base = block_table[safe_req.unsqueeze(1), safe_blk]
-    out = base * stride_factor + inblock + layer_id * block_size
+    out = base * remap.stride_factor + inblock + remap.layer_offset
     idx.copy_(torch.where(valid_tok & (base >= 0), out.to(_I32), -1))
 
 
@@ -4539,10 +4547,15 @@ def run_varlen(
     every row (requires deterministic). The default path is the original kernel, unchanged.
     ``wide_cta_rows=True`` opts non-split gvr_main plans of ``_WIDE_CTA_ROWS``-row batches into
     1,024-thread CTAs; Rubin retains the sampling slab for envelopes <= 16K at K <= 1,024.
-    FP32 only: ``pdl`` (see ``_varlen_launcher``), ``r_cap`` (see ``route``), ``finalize``
-    (CSA2's paged finalize, run by a clus launch that then sets ``finalize["done"]``), and
-    ``remap`` (optional dict with ``req_id``, ``block_table``, ``block_size``, ``stride_factor``,
-    and ``layer_id`` to convert request-local indices to global KV-pool indices in the epilogue).
+    FP32 supports ``pdl``, ``r_cap`` and the CSA2 paged ``finalize`` descriptor.
+    The cluster kernel sets ``finalize["done"]`` when it runs this operation.
+
+    ``remap`` uses ``req_id``, ``block_table``, ``block_size``, ``stride_factor`` and ``layer_id``
+    to convert local token indices to global KV-pool indices. It excludes ``values`` and
+    ``finalize``. Deterministic remap requires a power-of-two K. Ascending order applies
+    to the local indices before conversion. ``remap["done"]`` records completion, including
+    separate FP16 and BF16 conversion. With ``fused_only=True``, a non-fused launch returns
+    local indices and leaves ``done=False``.
 
     Row semantics (mirror of ``heuristicTopKDecode.cu`` and the in-tree
     ``cute_dsl_gvr_topk_decode`` runner):
@@ -4585,6 +4598,8 @@ def run_varlen(
         remap["done"] = False
         if values is not None:
             raise RuntimeError("values cannot be combined with remap")
+        if finalize is not None:
+            raise RuntimeError("finalize cannot be combined with remap")
     if adaptive_split and workspace is None:
         raise RuntimeError("adaptive_split requires a caller-provided private workspace")
     if logits.dtype is not torch.float32:
@@ -4609,14 +4624,7 @@ def run_varlen(
             if remap is not None and logits.shape[0] == 0:
                 remap["done"] = True
             elif remap_parsed is not None and not remap.get("fused_only", False):
-                _apply_remap_fallback(
-                    indices,
-                    remap_parsed[0],
-                    remap_parsed[1],
-                    remap_parsed[4],
-                    remap_parsed[5],
-                    remap_parsed[8],
-                )
+                _apply_remap_fallback(indices, remap_parsed)
                 remap["done"] = True
             return
         raise RuntimeError(f"logits must be float32, bfloat16 or float16 (got {logits.dtype})")
@@ -4723,9 +4731,11 @@ def run_varlen(
         n_env = 1 << max(n_env - 1, 1).bit_length()
     n_env = min(max(n_env, 1), npad)
     det = _check_det_args(deterministic, sorting)
+    if remap is not None:
+        _check_remap_width(k, det)
     remap_parsed = _parse_remap(remap, num_rows, logits.device) if remap is not None else None
     fuse_remap = remap_parsed is not None
-    remap_bs_shift = remap_parsed[7] if remap_parsed is not None else 0
+    remap_bs_shift = remap_parsed.bs_shift if remap_parsed is not None else 0
     remap_sort = bool(det and sorting == "ascending") if fuse_remap else False
     pdl = bool(pdl) and not det
     r_cap = max(0, int(r_cap))
@@ -4822,13 +4832,13 @@ def run_varlen(
             *pre,
             kv_lens,
             *tail,
-            remap_parsed[0],
-            remap_parsed[1],
-            remap_parsed[2],
-            remap_parsed[3],
-            remap_parsed[4],
-            remap_parsed[5],
-            remap_parsed[6],
+            remap_parsed.req_id,
+            remap_parsed.block_table,
+            remap_parsed.table_stride,
+            remap_parsed.max_blocks,
+            remap_parsed.block_size,
+            remap_parsed.stride_factor,
+            remap_parsed.layer_offset,
         )
         did_fused_remap = True
         remap["done"] = True
@@ -4838,14 +4848,7 @@ def run_varlen(
     if sorting == "ascending" and not (did_fused_remap and remap_sort):
         _sort_rows(idx)
     if remap_parsed is not None and not did_fused_remap and not remap.get("fused_only", False):
-        _apply_remap_fallback(
-            idx,
-            remap_parsed[0],
-            remap_parsed[1],
-            remap_parsed[4],
-            remap_parsed[5],
-            remap_parsed[8],
-        )
+        _apply_remap_fallback(idx, remap_parsed)
         remap["done"] = True
     if vals is not None:
         idx64 = idx.to(torch.int64)
@@ -5177,8 +5180,13 @@ def varlen_ready(
     False, the device's default workspace exists, so a caller can route around the engine under
     CUDA graph capture. Host-only. Without ``max_seq_len`` run_varlen reads ``kv_lens.max()`` on
     the host, so the answer is False."""
+    remap_block_size = operator.index(remap_block_size)
+    fuse_remap = remap_block_size != 0
+    bs_shift = _remap_bs_shift(remap_block_size) if fuse_remap else 0
     if logits.dim() != 2 or indices.dim() != 2:
         return False
+    if fuse_remap:
+        _check_remap_width(indices.shape[1], deterministic)
     num_rows = logits.shape[0]
     if num_rows == 0:
         return True
@@ -5197,8 +5205,6 @@ def varlen_ready(
     if low:
         key = (num_rows, npad, k, n_env, nn, cr, d, profile)
     else:
-        fuse_remap = int(remap_block_size) > 0
-        bs_shift = _remap_bs_shift(remap_block_size) if fuse_remap else 0
         rm_sort = bool(deterministic and remap_sort) if fuse_remap else False
         key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
             deterministic,
@@ -5288,6 +5294,11 @@ def warmup_varlen(
     dtypes launch every requested row count (no band enumeration), need a row stride that is
     a multiple of 8 and reject ``deterministic``.
     """
+    remap_block_size = operator.index(remap_block_size)
+    fuse_remap = remap_block_size != 0
+    bs_shift = _remap_bs_shift(remap_block_size) if fuse_remap else 0
+    if fuse_remap:
+        _check_remap_width(operator.index(top_k), deterministic)
     if dtype not in _DTYPE_TAG:
         raise RuntimeError(f"decode warmup requires float32, bfloat16 or float16, got {dtype}")
     low = dtype in _DTYPES_16BIT
@@ -5408,8 +5419,6 @@ def warmup_varlen(
                 raise RuntimeError(
                     f"row_stride must be a float4-multiple >= n_env={n_env}, got {row_stride}"
                 )
-        fuse_remap = int(remap_block_size) > 0
-        bs_shift = _remap_bs_shift(remap_block_size) if fuse_remap else 0
         rm_sort = bool(deterministic and remap_sort) if fuse_remap else False
         key = (
             dev,
@@ -5486,10 +5495,15 @@ def warmup_varlen(
     # Band launches compile every FP32 engine. Populate exact requested rows
     # without additional launches so subsequent capture finds each cache key.
     n_env_l = min(max(int(max_seq_len) >> (0 if int(compress_ratio) == 1 else 2), 1), npad)
-    for r in req_rows:
+    # A single cropped row is contiguous. Its launcher uses the logical width
+    # even when the producer reserves a padded row stride.
+    launch_shapes = [(r, npad) for r in req_rows]
+    if 1 in req_rows and n_env_l != npad and n_env_l % 4 == 0:
+        launch_shapes.append((1, n_env_l))
+    for r, stride in launch_shapes:
         _varlen_launcher(
             r,
-            npad,
+            stride,
             int(top_k),
             n_env_l,
             nn,

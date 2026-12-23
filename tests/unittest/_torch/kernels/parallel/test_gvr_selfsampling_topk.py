@@ -5590,9 +5590,8 @@ def test_selfsampling_topk_varlen_adversarial_distributions(
     deterministic: bool,
     pattern: str,
 ) -> None:
-    """Adaptive key-space sample refinement, stratified jitter sampling, and capacity-driven
-    tie handling must keep every streaming/clustered/tall-WS family bit-exact across extreme
-    outliers, periodic aliasing, medium/heavy tie plateaus, and local high-score bursts."""
+    """Check exact selection across the streaming, clustered and tall-WS kernels.
+    Exercise extreme outliers, periodic inputs, tie plateaus and local score bursts."""
     npad = (n_valid + 63) // 64 * 64
     row_lens = [n_valid - (r % 8) for r in range(rows)]
     logits = _fill_adversarial_logits(
@@ -6273,7 +6272,7 @@ def test_selfsampling_topk_par_tie_large_k_bypass(
     _check_varlen_rows_exact(logits, out, [n_valid] * rows, [0, rows - 1], deterministic)
 
 
-def test_selfsampling_topk_fused_page_table_remap() -> None:
+def test_selfsampling_topk_fused_page_table_remap(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify compile-time fused global page-table remap epilogue, host fallback, CUDA Graph
     replay, warmup/ready queries, and edge-case bounds clamping."""
     batch, next_n, top_k = 12, 8, 2048
@@ -6354,10 +6353,7 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             # all 96 rows (including tie rows) are verified by inverse page-table mapping below.
             assert bool((glob[3] == -1).all()) and bool((glob[rows - 2] == -1).all())
             short_rows = [r for r in range(rows) if r not in (3, rows - 2) and row_lens[r] <= top_k]
-            assert torch.equal(
-                torch.sort(glob[short_rows], dim=1).values,
-                torch.sort(ref[short_rows], dim=1).values,
-            )
+            assert torch.equal(glob[short_rows], ref[short_rows])
         assert ss_host.varlen_ready(
             logits,
             glob,
@@ -6568,7 +6564,9 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
         else:
             assert torch.equal(torch.sort(s_fo_out, dim=1).values, torch.sort(s_loc, dim=1).values)
 
-    # warmup_varlen with remap options populates a previously uncached launcher key.
+    # Isolate both caches so another test cannot prime the launcher.
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", set())
     w_lg = torch.empty((12, 4096), dtype=torch.float32, device=_DEV)
     w_out = torch.empty((12, 128), dtype=torch.int32, device=_DEV)
     assert not ss_host.varlen_ready(
@@ -6599,6 +6597,27 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
         remap_block_size=32,
         remap_sort=True,
     )
+
+    # The bitonic store cannot handle a non-power-of-two width.
+    with pytest.raises(RuntimeError, match="power-of-two"):
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            torch.empty((rows, 768), dtype=torch.int32, device=_DEV),
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=True,
+            sorting="ascending",
+            remap=remap_cfg,
+        )
+    assert remap_cfg["done"] is False
+    with pytest.raises(RuntimeError, match="finalize cannot be combined with remap"):
+        ss_host.run_varlen(logits, kv_lens, glob, next_n=next_n, finalize={}, remap=remap_cfg)
+    for invalid, error in ((-1, RuntimeError), (1.5, TypeError)):
+        with pytest.raises(error):
+            ss_host.varlen_ready(w_lg, w_out, max_seq_len=4096, remap_block_size=invalid)
+        with pytest.raises(error):
+            ss_host.warmup_varlen(128, 4096, remap_block_size=invalid)
 
     # Validation errors: bad block_size and values+remap conflict.
     with pytest.raises(RuntimeError, match="block_size must be positive"):
@@ -6653,3 +6672,18 @@ def test_selfsampling_topk_empty_remap(dtype: torch.dtype) -> None:
     with pytest.raises(RuntimeError, match="values cannot be combined with remap"):
         ss_host.run_varlen(logits, kv_lens, indices, values=values, max_seq_len=64, remap=remap)
     assert remap["done"] is False
+
+
+def test_selfsampling_topk_remap_warmup_cropped_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Warm both singleton keys before capture with a padded paged-MQA arena."""
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", set())
+    width, stride, top_k = 180228, 180480, 2048
+    arena = torch.empty((1, stride), dtype=torch.float32, device=_DEV)
+    out = torch.empty((1, top_k), dtype=torch.int32, device=_DEV)
+    options = dict(max_seq_len=width, remap_block_size=64, deterministic=True, remap_sort=True)
+    assert not ss_host.varlen_ready(arena[:, :width], out, **options)
+    ss_host.warmup_varlen(top_k, row_stride=stride, num_rows_list=[1], **options)
+    assert ss_host.varlen_ready(arena[:, :width], out, **options)
+    assert ss_host.varlen_ready(arena, out, **options)
+    assert {launcher[0] for launcher in ss_host._VARLEN_CACHE.values()} == {"main_remap"}
