@@ -7,14 +7,12 @@ import asyncio
 import base64
 import copy
 import functools
-import importlib
 import json
 import os
 import re
 import signal
 import socket
 import stat as stat_module
-import sys
 import threading
 import time
 import traceback
@@ -26,9 +24,8 @@ from contextvars import copy_context
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
-                    AsyncIterator, Callable, Dict, List, Optional, Tuple,
-                    TypeVar, Union, cast)
+from typing import (Annotated, Any, AsyncGenerator, AsyncIterator, Callable,
+                    Dict, List, Optional, Tuple, TypeVar, Union)
 
 import torch
 import uvicorn
@@ -38,7 +35,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.routing import Mount
 from transformers import AutoProcessor
-from typing_extensions import TypeIs
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -75,7 +71,8 @@ from tensorrt_llm.llmapi.thinking_bad_words import add_thinking_bad_words
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.logger import logger
-from tensorrt_llm.metrics.collector import MetricsCollector
+from tensorrt_llm.metrics.collector import (MetricsCollector,
+                                            speculative_config_info)
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
                                              _start_input_processing,
@@ -204,9 +201,6 @@ from .._utils import (AdjustedSteadyClock,
 from ._telemetry import create_uvicorn_server, serve_uvicorn
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
-if TYPE_CHECKING:
-    from tensorrt_llm.visual_gen import VisualGen
-
 
 def _log_request_error(e: Exception) -> None:
     """Log a failed request once, from inside its ``except`` block.
@@ -241,19 +235,57 @@ def _prompt_token_count(promise: Any) -> int:
     return len(promise.prompt_token_ids)
 
 
-def _is_visual_gen_instance(obj: object) -> TypeIs["VisualGen"]:
-    """isinstance(obj, VisualGen) without importing the visual_gen tree.
+def _relays_prompt_token_ids_b64(
+        request: ChatCompletionRequest | ResponsesRequest) -> bool:
+    """Whether this request's response returns its prompt as base64 int32 bytes.
 
-    Probes the module that defines the class, not the (lazily loaded)
-    package: a process that only imported config leaves like
-    tensorrt_llm.visual_gen.args has the package in sys.modules, but
-    reading VisualGen off it would import the whole runtime tree via
-    __getattr__. If the defining module was never imported, obj cannot
-    be a VisualGen instance, so the LLM serving path never pays the
-    visual_gen import cost.
+    The disaggregated orchestrator asks a context server for that encoding
+    (``return_prompt_token_ids_b64``). Only a context-only response carries the
+    prompt, and only a non-streamed one carries it as base64. Both chat paths
+    (with and without harmony) and Responses decide this once each, for the
+    request's keep flag and for the relay. /v1/completions does not read the
+    flag; it returns the prompt as a ``prompt_token_ids`` list.
     """
-    visual_gen = sys.modules.get("tensorrt_llm.visual_gen.visual_gen")
-    return visual_gen is not None and isinstance(obj, visual_gen.VisualGen)
+    params = request.disaggregated_params
+    return bool(
+        is_context_only_disagg_params(params)
+        and params.return_prompt_token_ids_b64 and not request.stream)
+
+
+def _encode_prompt_token_ids_b64(promise: RequestOutput,
+                                 prompt_token_ids: list[int]) -> str:
+    """Base64 of the prompt as int32 bytes, for the disaggregated orchestrator.
+
+    Sends the bytes the request kept when it was built with
+    ``keep_prompt_int32``. On the pickle transport its worker received these
+    same bytes, so a context server converts its prompt from Python ints once;
+    the proto/ZMQ transport encodes the prompt again, for its own wire. The kept
+    bytes stay the prompt's: a new prompt goes through the setter, which drops
+    them, and no code edits a prompt list in place (a test pins that). Without
+    them, or when they hold a different number of ids, converts
+    ``prompt_token_ids``.
+    """
+    gen_req = getattr(promise, "_generation_request", None)
+    raw = None if gen_req is None else gen_req._prompt_int32_bytes()
+    if raw is None or len(raw) != 4 * len(prompt_token_ids):
+        import numpy as np
+        raw = np.asarray(prompt_token_ids, dtype=np.int32).tobytes()
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _relayed_prompt_token_ids(request: ChatCompletionRequest) -> Any:
+    """The prompt the orchestrator relayed from a context server, if any.
+
+    Both chat paths read it so. ``prompt_token_ids_b64`` decodes to an int32
+    array, which the engine takes as is; ``prompt_token_ids`` is a list.
+    """
+    if request.prompt_token_ids is not None:
+        return request.prompt_token_ids
+    if not request.prompt_token_ids_b64:
+        return None
+    import numpy as np
+    return np.frombuffer(base64.b64decode(request.prompt_token_ids_b64),
+                         dtype=np.int32).copy()
 
 # yapf: enable
 
@@ -793,7 +825,7 @@ class OpenAIServer:
 
     def __init__(
             self,
-            generator: Union[LLM, MultimodalEncoder, "VisualGen"],
+            generator: Union[LLM, MultimodalEncoder],
             model: str,
             tool_parser: Optional[str],
             server_role: Optional[ServerRole],
@@ -815,6 +847,10 @@ class OpenAIServer:
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
             enable_prompt_embeds: bool = False) -> None:
+        if server_role is ServerRole.VISUAL_GEN:
+            raise ValueError(
+                "ServerRole.VISUAL_GEN is served by VisualGenServer, "
+                "not OpenAIServer.")
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -858,22 +894,21 @@ class OpenAIServer:
             raise ValueError(
                 "runtime_control_api_key is required when runtime control "
                 "endpoints are enabled")
-        if enable_runtime_control_endpoints and not isinstance(generator, LLM):
-            raise ValueError("Runtime control endpoints require LLM")
-        if (enable_runtime_control_endpoints
-                and generator.args.sleep_config is None):
-            raise ValueError("Runtime control endpoints require sleep_config")
-        if (enable_runtime_control_endpoints
-                and generator.args.num_serve_frontends > 1):
-            raise ValueError(
-                "Runtime control endpoints require num_serve_frontends=1 "
-                "because replay protection is local to each frontend.")
+        if enable_runtime_control_endpoints:
+            if not isinstance(generator, LLM):
+                raise ValueError("Runtime control endpoints require LLM")
+            if generator.args.sleep_config is None:
+                raise ValueError(
+                    "Runtime control endpoints require sleep_config")
+            if generator.args.num_serve_frontends > 1:
+                raise ValueError(
+                    "Runtime control endpoints require num_serve_frontends=1 "
+                    "because replay protection is local to each frontend.")
 
         # A broken built-in extension module must fail the server start, not
         # the first request that consults it.
         load_builtin_extensions()
         self.generator = generator
-        self._is_visual_gen = _is_visual_gen_instance(generator)
         # Keep the established embedding_* constructor keywords for API
         # compatibility; the underlying batcher is shared by encode-only roles.
         self._encode_max_queue_delay = embedding_max_queue_delay
@@ -903,10 +938,6 @@ class OpenAIServer:
                 for modality, kw in (cfg.media_io_kwargs or {}).items():
                     merged.setdefault(modality, {}).update(kw)
                 cfg.media_io_kwargs = merged
-        if server_role is ServerRole.VISUAL_GEN and self._is_visual_gen:
-            from tensorrt_llm.serve.api.visual_gen.utils import \
-                check_path_response_policy
-            check_path_response_policy()
 
         self.allow_request_chat_template = allow_request_chat_template
         # Clients may send tensor payloads (prompt_embeds) only when enabled.
@@ -1019,7 +1050,11 @@ class OpenAIServer:
             self._launcher_forwarder = LauncherForwarder(
                 multi_frontend_serving.launcher_uds)
             self._launcher_watchdog = AttachedFrontendWatchdog(
-                self._launcher_forwarder, launcher_pid, self._on_launcher_lost)
+                self._launcher_forwarder,
+                launcher_pid,
+                self._on_launcher_lost,
+                health_failures=None if self._is_external_grpc_engine() else 3,
+            )
         self._tokenization_owners: Optional[
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,
@@ -1052,12 +1087,7 @@ class OpenAIServer:
         self._registration_task: Optional[asyncio.Task] = None
         self.resource_governor = None
 
-        # Skip loading AutoProcessor and model_config for VISUAL_GEN models
-        # These are LLM-specific and can cause unnecessary memory usage
-        if self._is_visual_gen:
-            self._init_visual_gen()
-        else:
-            self._init_llm(chat_template)
+        self._init_llm(chat_template)
         self._postproc = select_postproc_strategy(self.postproc_worker_enabled)
 
         @asynccontextmanager
@@ -1065,54 +1095,51 @@ class OpenAIServer:
             await self._perf_metrics_writer.start()
             self._register_server()
 
-            # VisualGen has no args
-            if not self._is_visual_gen:
-                # Start energy monitoring if enabled
-                if getattr(self.generator.args, "enable_energy_metrics", False):
-                    try:
-                        world_size = self.generator.args.parallel_config.world_size
-                        self.energy_monitor = EnergyMonitor(world_size)
-                        logger.info("Initialized GPU energy monitoring")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to initialize GPU energy monitoring: {e}")
-                        self.energy_monitor = None
+            # Start energy monitoring if enabled
+            if getattr(self.generator.args, "enable_energy_metrics", False):
+                try:
+                    world_size = self.generator.args.parallel_config.world_size
+                    self.energy_monitor = EnergyMonitor(world_size)
+                    logger.info("Initialized GPU energy monitoring")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to initialize GPU energy monitoring: {e}")
+                    self.energy_monitor = None
 
-                # Start background iteration stats collector if metrics are enabled
-                # The PyTorch backend args include `enable_iter_perf_stats`.
-                # Attached frontends leave the engine queue to the launcher.
-                if self._launcher_watchdog is not None:
-                    self._launcher_watchdog_task = asyncio.create_task(
-                        self._launcher_watchdog.run())
-                    self._clock_offset_task = asyncio.create_task(
-                        follow_clock_offset(self._shared_clock_offset,
-                                            self._apply_shared_clock_offset))
-                    logger.info(
-                        "Attached frontend: forwarding launcher-owned routes "
-                        f"to {self._multi_frontend.launcher_uds}")
-                elif self.metrics_collector and getattr(
-                        self.generator.args, "enable_iter_perf_stats", True):
-                    # The background loop becomes the sole consumer of the
-                    # engine stats queue; /metrics reads from a tee buffer
-                    # bounded by iter_stats_max_iterations to avoid racing
-                    # the loop for the queue (nvbug 6102381).
-                    # One shared buffer is sufficient while this collector task
-                    # is the only consumer of the engine iteration-stats queue.
-                    # Other consumers can read it through get_iteration_stats(),
-                    # which clears the buffer. Adding another queue consumer
-                    # requires revisiting the buffering and clearing ownership.
-                    max_buf = self._iteration_stats_buffer_maxlen(
-                        getattr(self.generator.args,
-                                "iter_stats_max_iterations", 1000))
-                    self._iteration_stats_buffer = deque(maxlen=max_buf)
-                    self._iteration_stats_collector_task = asyncio.create_task(
-                        self._iteration_stats_collector_loop())
-                    # Wake up the collector immediately so it processes the
-                    # initial stats emitted by the executor at startup (e.g.
-                    # cache_config_info).
-                    self._iteration_stats_wakeup_event.set()
-                    logger.info(
-                        "Started background iteration stats collector task")
+            # Start background iteration stats collector if metrics are enabled
+            # The PyTorch backend args include `enable_iter_perf_stats`.
+            # Attached frontends leave the engine queue to the launcher.
+            if self._launcher_watchdog is not None:
+                self._launcher_watchdog_task = asyncio.create_task(
+                    self._launcher_watchdog.run())
+                self._clock_offset_task = asyncio.create_task(
+                    follow_clock_offset(self._shared_clock_offset,
+                                        self._apply_shared_clock_offset))
+                logger.info(
+                    "Attached frontend: forwarding launcher-owned routes "
+                    f"to {self._multi_frontend.launcher_uds}")
+            elif self.metrics_collector and getattr(
+                    self.generator.args, "enable_iter_perf_stats", True):
+                # The background loop becomes the sole consumer of the
+                # engine stats queue; /metrics reads from a tee buffer
+                # bounded by iter_stats_max_iterations to avoid racing
+                # the loop for the queue (nvbug 6102381).
+                # One shared buffer is sufficient while this collector task
+                # is the only consumer of the engine iteration-stats queue.
+                # Other consumers can read it through get_iteration_stats(),
+                # which clears the buffer. Adding another queue consumer
+                # requires revisiting the buffering and clearing ownership.
+                max_buf = self._iteration_stats_buffer_maxlen(
+                    getattr(self.generator.args, "iter_stats_max_iterations",
+                            1000))
+                self._iteration_stats_buffer = deque(maxlen=max_buf)
+                self._iteration_stats_collector_task = asyncio.create_task(
+                    self._iteration_stats_collector_loop())
+                # Wake up the collector immediately so it processes the
+                # initial stats emitted by the executor at startup (e.g.
+                # cache_config_info).
+                self._iteration_stats_wakeup_event.set()
+                logger.info("Started background iteration stats collector task")
 
             # The encode batcher must start inside the running event loop,
             # hence here rather than __init__.
@@ -1154,9 +1181,6 @@ class OpenAIServer:
             await self._deregister_server()
             if self.resource_governor is not None:
                 self.resource_governor.close()
-            if self.server_role is ServerRole.VISUAL_GEN:
-                images = app.state.visual_gen_serving_images
-                await images._shutdown_image_edit_tasks()
             self.generator.shutdown()
             # A stats read still in flight fails fast now that the executor is
             # down; the /metrics handler already treats that as no stats.
@@ -1195,13 +1219,9 @@ class OpenAIServer:
                     self.metrics_collector.log_request_error(http_code=400)
                 return anthropic_error_response(redact_validation_error(exc),
                                                 "invalid_request_error", 400)
-            if self.server_role is ServerRole.VISUAL_GEN:
-                return self._visual_gen_api.render_visual_gen_validation_error(
-                    exc, self.create_error_response)
-            # Non-visual-gen roles keep the shared 400 + ``{"error": ...}``
-            # response shape that integration tests (e.g.
-            # ``test_malformed_json_request``) and existing clients
-            # expect.
+            # Keep the shared 400 + ``{"error": ...}`` response shape that
+            # integration tests (e.g. ``test_malformed_json_request``) and
+            # existing clients expect.
             if self.metrics_collector:
                 self.metrics_collector.log_request_error(http_code=400)
             # pydantic echoes each failing input verbatim, which can be
@@ -1223,19 +1243,11 @@ class OpenAIServer:
         self.app.state.ops_serving_system = SystemServing(
             model=self.model,
             health_probe=self._health_probe,
-            readiness_probe=self._frontend_is_ready)
-        if self.server_role is ServerRole.VISUAL_GEN:
-            assert self._is_visual_gen, \
-                "generator must be a VisualGen for VISUAL_GEN server"
-            self._init_visual_gen_serving()
+            readiness_probe=self._frontend_is_ready,
+            model_metadata=self._get_model_metadata)
         attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
 
-        if self.server_role is ServerRole.VISUAL_GEN:
-            self.app.add_api_route("/metrics",
-                                   self.get_iteration_stats,
-                                   methods=["GET"])
-            self._register_memory_report_route()
-        elif self.server_role is ServerRole.MM_ENCODER:
+        if self.server_role is ServerRole.MM_ENCODER:
             assert isinstance(
                 self.generator, MultimodalEncoder
             ), "generator must be a MultimodalEncoder for multimodal encoder"
@@ -1273,22 +1285,6 @@ class OpenAIServer:
     @property
     def _media_processor(self) -> Any:
         return getattr(self.generator, "input_processor", None)
-
-    def _init_visual_gen(self):
-        self.processor = None
-        self.model_config = None
-
-    def _init_visual_gen_serving(self) -> None:
-        """Create the serving state required by the VisualGen router."""
-        self._visual_gen_api = importlib.import_module(
-            "tensorrt_llm.serve.api.visual_gen.api_router")
-        self.media_storage_path = self._visual_gen_api.init_serving_state(
-            self.app.state,
-            generator=self.generator,
-            model=self.model,
-            adjusted_clock=self._adjusted_steady_clock,
-            media_load_executor=self._media_load_executor)
-        logger.info(f"VisualGen media storage path: {self.media_storage_path}")
 
     def _init_llm(self, chat_template: Optional[str] = None):
         self.tokenizer = self.generator.tokenizer
@@ -1522,18 +1518,8 @@ class OpenAIServer:
                 f"{raw_request.client} is disconnected, abort {promise.request_id}"
             )
 
-    @functools.cached_property
-    def _is_visual_gen(self) -> bool:
-        # __init__ pre-caches this (so a probe patched during construction
-        # sticks); computing on demand keeps instances built without
-        # __init__ (unit tests use OpenAIServer.__new__) working.
-        return _is_visual_gen_instance(self.generator)
-
     @property
     def postproc_worker_enabled(self) -> bool:
-        if self._is_visual_gen:
-            return False
-
         return True if self.generator.args.num_postprocess_workers > 0 else False
 
     @functools.cached_property
@@ -1624,12 +1610,7 @@ class OpenAIServer:
         batcher = self.encode_batcher
         if batcher is not None and not batcher.is_alive():
             return False
-        if self._is_visual_gen:
-            # VisualGen has no check_health(), so its /health always
-            # answers 200.
-            return True
-        return cast(Union[LLM, MultimodalEncoder],
-                    self.generator).check_health()
+        return self.generator.check_health()
 
     def register_routes(self):
         self.app.add_api_route("/health_generate",
@@ -1852,9 +1833,8 @@ class OpenAIServer:
         stack mode, source paths, and each request makes every rank build a
         report next to its executor loop. The route therefore takes the
         runtime-control request signing, like ``/memory_status``, and exists
-        only when full mode is requested (for LLM, via
-        ``memory_monitor_config``, which folds ``TLLM_MEM_MONITOR`` into it;
-        for VisualGen, via ``TLLM_MEM_MONITOR``) and a runtime-control key is
+        only when full mode is requested (via ``memory_monitor_config``, which
+        folds ``TLLM_MEM_MONITOR`` into it) and a runtime-control key is
         set. Sleep mode is not needed. The key is the server's
         ``runtime_control_api_key`` or, failing that,
         ``TRTLLM_RUNTIME_CONTROL_API_KEY``. With several frontends the route
@@ -1862,25 +1842,18 @@ class OpenAIServer:
         frontend is rank 0 and serves every rank's report, so
         ``TLLM_MEM_MONITOR_RANKS`` does not decide whether it exists.
         """
-        from tensorrt_llm._torch.memory.monitor.settings import (
-            full_mode_in, full_mode_requested)
+        from tensorrt_llm._torch.memory.monitor.settings import full_mode_in
 
         args = getattr(self.generator, "args", None)
-        is_visual_gen = getattr(self, "_is_visual_gen", False)
-        if is_visual_gen:
-            if not full_mode_requested():
-                return
-        elif not full_mode_in(getattr(args, "memory_monitor_config", None)):
+        if not full_mode_in(getattr(args, "memory_monitor_config", None)):
             return
         api_key = (self._runtime_control_api_key
                    or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         if not api_key:
-            api_name = ("VisualGen.get_memory_report()"
-                        if is_visual_gen else "LLM.get_memory_report()")
             logger.info(
                 "GET /memory_report is not served: set "
                 "TRTLLM_RUNTIME_CONTROL_API_KEY to serve it with signed "
-                f"requests. {api_name} returns the same reports.")
+                "requests. LLM.get_memory_report() returns the same reports.")
             return
         if getattr(args, "num_serve_frontends", 1) > 1:
             logger.info(
@@ -2283,10 +2256,8 @@ class OpenAIServer:
             # its graceful shutdown sequence.  _signal_shutdown_once ensures we
             # only send SIGINT once across repeated health probes and concurrent
             # engine/launcher-loss callbacks.
-            generator = None if self._is_visual_gen else cast(
-                Union[LLM, MultimodalEncoder], self.generator)
-            fatal_error = (None if generator is None else generator.fatal_error)
-            if fatal_error is not None and generator is not None and not generator.shutdown_started:
+            fatal_error = self.generator.fatal_error
+            if fatal_error is not None and not self.generator.shutdown_started:
                 self._signal_shutdown_once(
                     "Health check detected fatal engine error, initiating "
                     f"server shutdown: {fatal_error}")
@@ -2341,20 +2312,13 @@ class OpenAIServer:
             return Response(status_code=500,
                             content=f"Generation health check failed: {str(e)}")
 
-    async def get_iteration_stats(self) -> JSONResponse:
-        # Visual-gen deployments use a separate iteration-stats producer
-        # (see ``DiffusionRemoteClient._iter_stats``).  The LLM PyExecutor
-        # stats queue is empty in visual-gen mode, so route /metrics to the
-        # visual-gen-shaped producer instead. Each snapshot mirrors LLM
-        # field names where it makes sense (numActiveRequests,
-        # numQueuedRequests) so downstream consumers that already parse the
-        # LLM /metrics shape work for visual-gen with minimal changes.
-        if self._is_visual_gen:
-            stats = []
-            async for stat in self.generator.get_stats_async(timeout=None):
-                stats.append(stat)
-            return JSONResponse(content=stats)
+    def _get_model_metadata(self) -> Optional[Dict[str, Any]]:
+        args = getattr(self.generator, "args", None)
+        if args is None:
+            return None
+        return {"speculative_config": speculative_config_info(args)}
 
+    async def get_iteration_stats(self) -> JSONResponse:
         # Without iteration stats the engine produces none, so there is
         # nothing to wait for.
         if not getattr(self.generator.args, "enable_iter_perf_stats", True):
@@ -2473,8 +2437,18 @@ class OpenAIServer:
                                            "server_first_token_time", None):
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
+            engine_clock_cal = None
+            if self._is_external_grpc_engine():
+                executor = getattr(self.generator, "_executor", None)
+                cal_getter = getattr(executor, "clock_calibration_info", None)
+                if callable(cal_getter):
+                    engine_clock_cal = cal_getter()
             record = build_request_metrics_record(
-                res, raw_request, adjusted_clock=self._adjusted_steady_clock)
+                res,
+                raw_request,
+                adjusted_clock=self._adjusted_steady_clock,
+                engine_clock_calibration=engine_clock_cal,
+            )
             if record is not None and raw_request is not None:
                 raw_request.state.perf_metrics_records.append(record)
         if self.metrics_collector:
@@ -2688,7 +2662,6 @@ class OpenAIServer:
 
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
-        assert not _is_visual_gen_instance(self.generator)
 
         def get_role() -> str:
             if request.add_generation_prompt:
@@ -3093,13 +3066,7 @@ class OpenAIServer:
                     await mm_coroutines
                     raise
 
-            # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
-            pre_tokenized_prompt: Any = request.prompt_token_ids
-            if pre_tokenized_prompt is None and request.prompt_token_ids_b64:
-                import numpy as np
-                pre_tokenized_prompt = np.frombuffer(base64.b64decode(
-                    request.prompt_token_ids_b64),
-                                                     dtype=np.int32).copy()
+            pre_tokenized_prompt: Any = _relayed_prompt_token_ids(request)
 
             rendered_prompt = None
             mm_data: Any = None
@@ -3315,6 +3282,7 @@ class OpenAIServer:
                         or get_request_conversation_id(request), preprocess)
                 generate_inputs = await self._run_input_processor(preprocess)
 
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=generate_inputs,
                 sampling_params=sampling_params,
@@ -3329,6 +3297,7 @@ class OpenAIServer:
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3359,13 +3328,9 @@ class OpenAIServer:
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
                 # runs here on the context worker (1-of-N), not the orchestrator.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 return JSONResponse(content=response.model_dump())
         except CppExecutorError:
@@ -4171,9 +4136,11 @@ class OpenAIServer:
             # Reuse pre-tokenized harmony tokens when forwarded by an upstream
             # context worker (disaggregated serving). Otherwise, run the
             # Harmony adapter on the request messages.
+            harmony_tokens = _relayed_prompt_token_ids(request)
             try:
-                harmony_tokens = tokenize_harmony_chat_request(
-                    request, harmony_adapter=self.harmony_adapter)
+                if harmony_tokens is None:
+                    harmony_tokens = tokenize_harmony_chat_request(
+                        request, harmony_adapter=self.harmony_adapter)
             except Exception:
                 logger.error("messages_dict: %s", request.messages)
                 logger.error("tools: %s", request.tools)
@@ -4231,8 +4198,11 @@ class OpenAIServer:
                 request, raw_request)
 
             # Generate
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
-                inputs=harmony_tokens,
+                # An int32 array, decoded from base64, goes in as token ids.
+                inputs=harmony_tokens if isinstance(harmony_tokens, list) else
+                {"prompt_token_ids": harmony_tokens},
                 sampling_params=sampling_params,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
@@ -4244,6 +4214,7 @@ class OpenAIServer:
                 trace_headers=trace_headers,
                 kv_hints=request.kv_hints,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4262,6 +4233,11 @@ class OpenAIServer:
             else:
                 response = await self._create_chat_response(
                     promise, postproc_params, raw_request, disaggregated_params)
+                # Context-only: the same base64 relay as the chat path.
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
+                    response.prompt_token_ids = None
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
@@ -4317,9 +4293,8 @@ class OpenAIServer:
 
         async def create_response(
                 promise: RequestOutput,
-                postproc_params: PostprocParams) -> ResponsesResponse:
+                args: ResponsesAPIPostprocArgs) -> ResponsesResponse:
             await promise.aresult()
-            args = postproc_params.postproc_args
             response = await self._postproc.apply_async(
                 promise,
                 lambda: responses_api_create_response(
@@ -4340,9 +4315,7 @@ class OpenAIServer:
             # A postprocessing worker's result has no prompt token ids, and the
             # context-only handoff needs them, so take them from the promise as
             # the chat path does.
-            if (request.disaggregated_params is not None
-                    and request.disaggregated_params.request_type
-                    == "context_only"):
+            if is_context_only_disagg_params(request.disaggregated_params):
                 response.prompt_token_ids = promise.prompt_token_ids
             if not is_context_only_disagg_params(request.disaggregated_params):
                 response = redact_response_opaque_state(response)
@@ -4350,10 +4323,9 @@ class OpenAIServer:
             await self._extract_metrics(promise, raw_request)
             return response
 
-        async def create_streaming_generator(promise: RequestOutput,
-                                             postproc_params: PostprocParams):
-            args = postproc_params.postproc_args
-            streaming_processor = args.streaming_processor
+        async def create_streaming_generator(
+                promise: RequestOutput, postproc_params: PostprocParams,
+                streaming_processor: ResponsesStreamingProcessor):
             initial_responses = streaming_processor.get_initial_responses()
             for initial_response in initial_responses:
                 yield initial_response
@@ -4377,6 +4349,8 @@ class OpenAIServer:
 
         input_started = _start_input_processing()
         try:
+            ensure_request_chat_template_allowed(
+                request, self.allow_request_chat_template)
             if request.background:
                 logger.warning(
                     "Request.background is not supported yet, will fallback to foreground processing."
@@ -4569,6 +4543,7 @@ class OpenAIServer:
                 request.disaggregated_params)
             conversation_params = to_llm_conversation_params(
                 request.conversation_params)
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=input_tokens,
                 sampling_params=sampling_params,
@@ -4578,6 +4553,7 @@ class OpenAIServer:
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4597,22 +4573,18 @@ class OpenAIServer:
                 return ClosingStreamingResponse(
                     content=keep_responses_stream_alive(
                         guard_responses_stream(
-                            create_streaming_generator(promise,
-                                                       postproc_params),
+                            create_streaming_generator(promise, postproc_params,
+                                                       streaming_processor),
                             streaming_processor.get_stream_failed_events,
                         )),
                     media_type="text/event-stream")
             else:
-                response = await create_response(promise, postproc_params)
+                response = await create_response(promise, postproc_args)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 # by_alias: e.g. text.format.schema goes out under its wire name.
                 return JSONResponse(content=response.model_dump(by_alias=True))

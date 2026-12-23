@@ -7475,6 +7475,92 @@ class TestLongContextDemotion:
         req.py_uncached_prefill_tokens = estimate
         return req
 
+    def test_demote_above_threshold_for_exactly_24_passes(self) -> None:
+        scheduler = make_scheduler(
+            make_kv_cache_manager(),
+            ctx_chunk_config=(None, 64),
+            context_demote_uncached_tokens=24_576,
+            context_demote_max_iters=24,
+        )
+        long = self._req(0, 24_577, estimate=24_577)
+        boundary = self._req(1, 24_576, estimate=24_576)
+        for _ in range(24):
+            assert ids(scheduler.schedule_request([long, boundary], set()).context_requests) == [1]
+        assert ids(scheduler.schedule_request([long, boundary], set()).context_requests) == [0]
+
+    @pytest.mark.parametrize("via_env", [False, True])
+    def test_disaggregated_prefills_finish_with_limited_pages(
+        self, monkeypatch: pytest.MonkeyPatch, via_env: bool
+    ) -> None:
+        monkeypatch.setenv("TLLM_V2_CTX_ONLY_PREEMPTION", "0")
+        monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "24576" if via_env else "0")
+        monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "24" if via_env else "0")
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        held: dict[int, int] = {}
+
+        def resize(req: LlmRequest, num_tokens: int) -> bool:
+            if sum(held.values()) + num_tokens > 33_792:
+                return False
+            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
+            return True
+
+        mgr.resize_context.side_effect = resize
+        scheduler = make_scheduler(
+            mgr,
+            max_num_tokens=512,
+            ctx_chunk_config=(None, 64),
+            enable_recompute_pause=False,
+            context_demote_uncached_tokens=None if via_env else 24_576,
+            context_demote_max_iters=None if via_env else 24,
+        )
+        assert scheduler.ctx_demote_uncached_tokens == 24_576
+        assert scheduler._ctx_demote_max_iters == 24
+        # Neither prefill can finish if the newer one overtakes the older one
+        # until it ages out. Each alone fits in the pool.
+        active = [self._req(0, 32_768, estimate=32_768)]
+        for step in range(112):
+            if step == 1:
+                active.append(self._req(1, 24_576, estimate=24_576))
+            for req in active:
+                req.is_last_context_chunk = req.context_remaining_length <= 512
+            out = scheduler.schedule_request(list(active), set())
+            assert ids(out.context_requests) == [0 if step < 64 else 1]
+            req = out.context_requests[0]
+            req.context_current_position += req.context_chunk_size
+            req.context_remaining_length -= req.context_chunk_size
+            req.is_first_context_chunk = False
+            if not req.context_remaining_length:
+                active.remove(req)
+                held.pop(req.py_request_id, None)
+                mgr.kv_cache_map.pop(req.py_request_id, None)
+        assert not active
+
+    @pytest.mark.parametrize("preempt", [False, True])
+    def test_disagg_demotion_protects_started_work_without_preemption(
+        self, monkeypatch: pytest.MonkeyPatch, preempt: bool
+    ) -> None:
+        monkeypatch.delenv("TLLM_V2_CTX_ONLY_PREEMPTION", raising=False)
+        scheduler = make_scheduler(
+            make_kv_cache_manager(),
+            ctx_chunk_config=(None, 64),
+            enable_recompute_pause=False,
+            enable_context_only_preemption=preempt,
+            context_demote_uncached_tokens=1024,
+            context_demote_max_iters=1,
+        )
+        long = self._req(0, 8192, estimate=8192)
+        short = self._req(1, 512, estimate=512)
+        assert ids(scheduler._defer_long_context([long, short])[0]) == [1, 0]
+        started = self._req(2, 4096, estimate=8192, kv_start=4096)
+        assert ids(scheduler._defer_long_context([started, short])[0]) == (
+            [1, 2] if preempt else [2, 1]
+        )
+        # An older request aging out must not park the younger started prefill either.
+        scheduler._ctx_demote_skips[0] = 1
+        assert ids(scheduler._defer_long_context([long, started])[0]) == (
+            [0, 2] if preempt else [2, 0]
+        )
+
     def test_disabled_without_env(self):
         long_req, short = self._req(0, 10_000, estimate=10_000), self._req(1, 256, estimate=256)
         out = self._make().schedule_request([long_req, short], set())

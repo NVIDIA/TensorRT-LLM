@@ -18,7 +18,7 @@ import enum
 import os
 import time
 from collections import Counter
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.llmapi.llm_args import (
@@ -55,6 +55,9 @@ from .scheduler import (
     _is_forced_context_chunk_boundary,
     drop_decoder_context_requests_waiting_for_encoder_output,
 )
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotHost
 
 # ---- Out-of-pages context retry gate ----
 # With the KV pool full, every pass re-runs the reuse probe and claim (prepare_context) and the
@@ -676,6 +679,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         if context_demote_max_iters is None:
             context_demote_max_iters = int(os.environ.get("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "0"))
         self._ctx_demote_max_iters = max(0, context_demote_max_iters)
+        # A younger prefill can overtake a started one, then lose the budget
+        # when the older request ages out. Without a way to free either
+        # request's pages, the pool can fill before either prefill finishes.
+        self._ctx_demote_before_start_only = not (
+            self.enable_recompute_pause or self._ctx_only_preempt or self._guarantees_completion
+        )
         self._ctx_demote_skips: dict[int, int] = {}
         # Requests let through; they keep their estimate for plan_context_pass
         # and the router's least_prefill load.
@@ -699,14 +708,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         if self._ctx_demote_uncached_tokens:
             logger.info(
-                f"KVCacheV2Scheduler: demoting context requests with more than "
-                f"{self._ctx_demote_uncached_tokens} uncached tokens left "
+                f"KVCacheV2Scheduler: context demotion requires an estimate above "
+                f"{self._ctx_demote_uncached_tokens} uncached tokens "
                 f"(max iterations demoted: {self._ctx_demote_max_iters or 'unbounded'}, "
-                f"exact: {self._ctx_demote_exact}, probe: {self._ctx_demote_probe})"
+                f"exact: {self._ctx_demote_exact}, probe: {self._ctx_demote_probe}, "
+                f"before start only: {self._ctx_demote_before_start_only})"
             )
         elif demote_uncached:
             logger.warning(
-                "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS needs chunked prefill; context demotion is off"
+                "Context demotion (scheduler_config.context_demote_uncached_tokens or "
+                "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS) requires chunked prefill."
             )
 
         # Shortest-uncached-first: context requests with the fewest uncached prompt
@@ -1075,8 +1086,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             and req.py_csa2_remote_tail_mode is None
         ]
         if self._ctx_demote_uncached_tokens:
-            kept, demoted = [], []
+            started, kept, demoted = [], [], []
             for req in candidates:
+                if self._ctx_demote_before_start_only and self._started_context(req):
+                    started.append(req)
+                    continue
                 demote = (
                     req.py_request_id not in self._ctx_demote_released
                     and self._is_long_context(req)
@@ -1087,7 +1101,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     )
                 )
                 (demoted if demote else kept).append(req)
-            candidates = kept + demoted
+            candidates = started + kept + demoted
         budget = self.max_num_tokens if self.max_num_tokens is not None else 1 << 62
         unit = self.chunk_unit_size
         plan = ctx_decoder_batch.ContextPassPlan()
@@ -1181,8 +1195,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self.no_schedule_until_state, self.no_schedule_after_state
 
     def schedule_request(
-        self, active_requests: RequestList, inflight_request_ids: set[int]
+        self,
+        active_requests: RequestList,
+        inflight_request_ids: set[int],
+        *,
+        pending_multistep_request_id: int | None = None,
     ) -> SchedulerOutput:
+        """Schedule the next batch. Only single-request decode can have a pending multi-step group."""
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self.kv_cache_manager.begin_completion_admission(active_requests)
         if not self._adp_prefill_hold:
@@ -1228,7 +1247,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             disagg_candidates,
             has_chunking,
         ) = self._schedule_loop(
-            active_requests, inflight_request_ids, transfer_held_requests=held_requests
+            active_requests,
+            inflight_request_ids,
+            transfer_held_requests=held_requests,
+            pending_multistep_request_id=pending_multistep_request_id,
         )
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
@@ -1382,6 +1404,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         defer_remote_tail_context=False,
         transfer_held_requests=(),
         prefix_waits=None,
+        pending_multistep_request_id: int | None = None,
     ):
         scheduled_ctx: RequestList = []
         scheduled_remote_mode = None
@@ -1670,6 +1693,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     recompute_paused,
                     inflight_request_ids,
                     scheduled_beam_width,
+                    pending_multistep_request_id=pending_multistep_request_id,
                 )
                 if action is ScheduleAction.STOP:
                     break
@@ -2159,10 +2183,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         records which requests were kept on the estimate alone (see
         _try_schedule_context_chunked).
         """
+        protected: RequestList = []
         keep: RequestList = []
         deferred: RequestList = []
         self._ctx_unverified_short = set()
         for req in pending_ctx:
+            if self._ctx_demote_before_start_only and self._started_context(req):
+                protected.append(req)
+                continue
             rid = req.py_request_id
             if rid not in self._ctx_demote_released and self._is_long_context(req):
                 aged_out = (
@@ -2188,6 +2216,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._ctx_unverified_short.add(req.py_request_id)
             keep.append(req)
         demoted = {req.py_request_id for req in deferred}
+        if self._ctx_demote_before_start_only:
+            return protected + keep + deferred, demoted
         # A request without an estimate is of unknown length. Ahead of a
         # demoted prefill that has started, it could start a prefill of any
         # size; once the started one aged out and took the budget back, it
@@ -3283,7 +3313,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         (the GDN cache manager's in-forward snapshots), which saves the extra
         context iteration of the short tail [P, prompt end).
         """
-        manager = self.kv_cache_manager
+        manager: "InforwardSnapshotHost" = self.kv_cache_manager
         pos = req.context_current_position
         point = pos + chunk_size
         end = req.prompt_len
@@ -3776,6 +3806,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         inflight_request_ids: set[int],
         scheduled_beam_width: int,
         failed_allocation_tokens: int | None = None,
+        *,
+        pending_multistep_request_id: int | None = None,
     ) -> tuple[ScheduleAction, int, int, int]:
         """Try to schedule a generation request.
 
@@ -3818,6 +3850,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             if self._lost_kv_error is not None:
                 lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
                 return lost, 0, scheduled_beam_width, req_it_end
+
+        if not success and req.py_request_id == pending_multistep_request_id:
+            # The executor must harvest the completed graph while its cache is active.
+            # Retry ordinary allocation on the next pass, after it reclaims unused slots.
+            return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
 
         if not success and self._guarantees_completion:
             # The ledger left room for this step, so no request is suspended or

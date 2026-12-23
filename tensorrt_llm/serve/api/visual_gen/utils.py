@@ -9,7 +9,6 @@ import binascii
 from collections.abc import Mapping
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, Generic, List, Optional, TypeVar
-from urllib.parse import urlparse
 
 from PIL import Image, UnidentifiedImageError
 
@@ -168,7 +167,9 @@ def check_path_response_policy() -> None:
         logger.info("response_format='path' is disabled (%s=1).", _PATH_RESPONSE_DISABLED_ENV)
 
 
-def _reference_transport(ref: Any) -> tuple[Any, str, Optional[str]]:
+def _reference_transport(
+    ref: Any, *, max_bytes: Optional[int] = None
+) -> tuple[Any, str, Optional[str]]:
     """Extract ``(content, format, role)`` from one raw HTTP reference.
 
     ``ref`` is a multipart ``UploadFile`` (has ``.file``) or a
@@ -177,8 +178,8 @@ def _reference_transport(ref: Any) -> tuple[Any, str, Optional[str]]:
     rather than declared by the client. A ``path`` reference names a file on
     the server, so it is read to ``bytes`` here as well, under the request
     local media policy (`read_allowed_local_media`): only a regular file inside
-    ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR`` is read. ``url`` and ``base64`` pass
-    through for the engine to resolve.
+    ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR`` is read (bounded by ``max_bytes`` when
+    given). ``url`` and ``base64`` pass through for the engine to resolve.
     """
     if hasattr(ref, "file"):  # multipart UploadFile
         return ref.file.read(), "bytes", getattr(ref, "role", None)
@@ -187,7 +188,7 @@ def _reference_transport(ref: Any) -> tuple[Any, str, Optional[str]]:
         raise ValueError("reference item must carry a 'content' string.")
     if ref.format == "path":
         try:
-            data = read_allowed_local_media(content)
+            data = read_allowed_local_media(content, max_bytes=max_bytes)
         except ValueError as exc:
             raise ValueError(f"reference format='path': {exc}") from exc
         return data, "bytes", getattr(ref, "role", None)
@@ -210,28 +211,31 @@ def request_reads_files(
     return False
 
 
+def _validate_reference_slot_count(field: str, count: int, generator: VisualGen) -> None:
+    """Reject an unsupported or oversized reference slot before reading files."""
+    specs = getattr(getattr(generator, "executor", None), "ref_slot_specs", None)
+    if specs is None or not count:
+        return
+    spec = specs.get(field)
+    if spec is None:
+        raise ValueError(f"'{field}' is not accepted by the loaded pipeline.")
+    maxima = [role.max for role in spec.roles]
+    if all(maximum is not None for maximum in maxima):
+        limit = sum(maxima)
+        if count > limit:
+            raise ValueError(f"'{field}' accepts at most {limit} references, got {count}.")
+
+
 def _validate_video_reference_counts(request: VideoGenerationRequest, generator: VisualGen) -> None:
     """Reject unsupported or oversized explicit slots before reading uploads.
 
     The aggregate maximum is a necessary upper bound derived from pipeline
     metadata. Role inference and per-role minima/maxima remain engine-owned.
     """
-    specs = getattr(getattr(generator, "executor", None), "ref_slot_specs", None)
-    if specs is None:
-        return
     for field in ("image_reference", "video_reference", "audio_reference"):
         value = getattr(request, field)
         count = len(value) if isinstance(value, list) else int(value is not None)
-        if not count:
-            continue
-        spec = specs.get(field)
-        if spec is None:
-            raise ValueError(f"'{field}' is not accepted by the loaded pipeline.")
-        maxima = [role.max for role in spec.roles]
-        if all(maximum is not None for maximum in maxima):
-            limit = sum(maxima)
-            if count > limit:
-                raise ValueError(f"'{field}' accepts at most {limit} references, got {count}.")
+        _validate_reference_slot_count(field, count, generator)
 
 
 def _build_reference_lists(request: VideoGenerationRequest) -> Dict[str, List[MediaRef]]:
@@ -295,46 +299,58 @@ def _read_image_edit_upload(value: Any) -> bytes:
 
 
 def _decode_image_edit_string(value: str) -> bytes:
-    """Decode one base64 image-edit input, refusing paths and URLs.
+    """Decode one base64 image-edit input.
 
-    OpenAI's ``image`` field is base64 or an upload. A path or URL there would
-    ask the server to fetch on the client's behalf, which this endpoint has
-    never offered.
+    OpenAI's ``image`` field takes base64 strings or multipart uploads; a local
+    path goes in ``image_reference`` with ``format='path'``.
     """
     decoded = _decode_base64_media(value)
     if decoded is not None:
         return decoded
-    if urlparse(value).scheme in ("file", "http", "https"):
-        raise ValueError(
-            "Image edit inputs must be uploaded files or base64-encoded images; "
-            "local paths and URLs are not supported."
-        )
-    raise ValueError("String image edit inputs must be base64-encoded image data.")
+    raise ValueError(
+        "String image edit inputs must be base64-encoded image data; send a local path "
+        "in 'image_reference' with format 'path'."
+    )
 
 
-def _build_image_edit_reference_list(value: Any) -> Optional[list]:
-    """Build references from an image-edit request's OpenAI-shaped ``image``.
+def _image_edit_inputs(request: ImageEditRequest) -> list:
+    """Return the input images of an edit request from ``image`` or ``image_reference``."""
+    value = request.image if request.image is not None else request.image_reference
+    return value if isinstance(value, list) else [value]
 
-    That field follows OpenAI's schema, which has no place to declare a wire
-    form, so each entry is decoded here — the same read a multipart upload
-    already gets — and carried on as ``bytes``. The size and PNG/JPEG checks
-    stay at the boundary because only this endpoint imposes them.
+
+def _build_image_edit_reference_list(inputs: list) -> list:
+    """Build references from an image-edit request's input images.
+
+    Every input is resolved to ``bytes`` here so the edit byte caps and
+    PNG/JPEG check cover each form. OpenAI's ``image`` strings are decoded as
+    base64. An ``image_reference`` item carries ``format='path'`` (read under
+    ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR``) or ``format='base64'``;
+    ``format='url'`` is rejected.
     """
-    if value is None:
-        return None
     from tensorrt_llm.visual_gen.params import MediaRef
 
     refs = []
     total_bytes = 0
-    for item in value if isinstance(value, list) else [value]:
+    for item in inputs:
+        role = getattr(item, "role", None)
         if hasattr(item, "file"):  # multipart UploadFile
             payload = _read_image_edit_upload(item)
         elif isinstance(item, str):
             payload = _decode_image_edit_string(item)
+        elif item.format == "path":
+            payload = _reference_transport(item, max_bytes=IMAGE_EDIT_MAX_IMAGE_BYTES)[0]
+        elif item.format == "base64":
+            payload = _decode_image_edit_base64_reference(item.content)
+        elif item.format == "url":
+            raise ValueError(
+                "Image edit 'image_reference' does not support format='url'; "
+                "use format='path' or format='base64'."
+            )
         else:
             raise ValueError(
-                "Image edit inputs must be base64-encoded images or uploaded files, "
-                f"got {type(item).__name__}."
+                "Image edit inputs must be base64-encoded images, uploaded files, "
+                f"or path/base64 image_reference items, got {type(item).__name__}."
             )
         if len(payload) > IMAGE_EDIT_MAX_IMAGE_BYTES:
             raise ValueError(
@@ -348,7 +364,7 @@ def _build_image_edit_reference_list(value: Any) -> Optional[list]:
                 "Image edit inputs exceed the total byte limit "
                 f"({total_bytes} > {IMAGE_EDIT_MAX_TOTAL_IMAGE_BYTES})."
             )
-        refs.append(MediaRef(content=payload, format="bytes"))
+        refs.append(MediaRef(content=payload, format="bytes", role=role))
     return refs
 
 
@@ -385,12 +401,7 @@ def _b64(key: str, value: str) -> bytes:
         ) from exc
 
 
-def _decode_base64_media(value: str) -> Optional[bytes]:
-    payload = value
-    if value.startswith("data:"):
-        _, sep, payload = value.partition(",")
-        if not sep:
-            return None
+def _decode_bounded_base64(payload: str) -> Optional[bytes]:
     if len(payload) > ((IMAGE_EDIT_MAX_IMAGE_BYTES + 2) // 3) * 4:
         raise ValueError(
             "Image edit input exceeds the per-image byte limit "
@@ -400,6 +411,30 @@ def _decode_base64_media(value: str) -> Optional[bytes]:
         return base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
         return None
+
+
+def _decode_base64_media(value: str) -> Optional[bytes]:
+    payload = value
+    if value.startswith("data:"):
+        _, sep, payload = value.partition(",")
+        if not sep:
+            return None
+    return _decode_bounded_base64(payload)
+
+
+def _decode_image_edit_base64_reference(value: str) -> bytes:
+    """Decode one ``format='base64'`` image-edit reference within the edit byte limit."""
+    payload = value
+    if value.startswith("data:"):
+        header, sep, payload = value.partition(",")
+        if not sep:
+            raise ValueError("reference data: URI is malformed (missing comma).")
+        if "base64" not in header.split(";")[1:]:
+            raise ValueError("only base64 data: URIs are supported for references.")
+    decoded = _decode_bounded_base64(payload)
+    if decoded is None:
+        raise ValueError("reference is not valid base64 data.")
+    return decoded
 
 
 def _validate_png_jpeg_image(value: bytes) -> None:
@@ -444,11 +479,19 @@ def _validate_image_edit_request_limits(
     request: ImageEditRequest,
     generator: VisualGen,
 ) -> int:
-    image_count = len(request.image) if isinstance(request.image, list) else 1
+    inputs = _image_edit_inputs(request)
+    image_count = len(inputs)
     if image_count > IMAGE_EDIT_MAX_IMAGES:
         raise ValueError(
             f"Image edit accepts at most {IMAGE_EDIT_MAX_IMAGES} input images, got {image_count}."
         )
+    _validate_reference_slot_count("image_reference", image_count, generator)
+    for item in inputs:
+        if getattr(item, "format", None) == "url":
+            raise ValueError(
+                "Image edit 'image_reference' does not support format='url'; "
+                "use format='path' or format='base64'."
+            )
 
     output_count = (request.n or 1) * _resolve_image_edit_layer_multiplier(request, generator)
     if output_count > IMAGE_EDIT_MAX_OUTPUT_IMAGES:
@@ -554,7 +597,7 @@ def parse_visual_gen_params(
         if request.n is not None:
             params.num_images_per_prompt = request.n
         _validate_image_edit_request_limits(request, generator)
-        params.image_reference = _build_image_edit_reference_list(request.image)
+        params.image_reference = _build_image_edit_reference_list(_image_edit_inputs(request))
 
     elif isinstance(request, VideoGenerationRequest):
         _validate_video_reference_counts(request, generator)

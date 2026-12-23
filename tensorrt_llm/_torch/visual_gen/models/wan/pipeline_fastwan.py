@@ -133,6 +133,7 @@ class WanDMDPipeline(WanPipeline):
             latents = fixed_latent.to(device=self.device, dtype=self.dtype)
         else:
             latents = self._prepare_latents(batch_size, height, width, num_frames, generator)
+        self._validate_decode_latent_resolution(latents, fixed_latent=fixed_latent is not None)
 
         timer.mark_denoise_start()
         latents = self._denoise(latents, prompt_embeds, generator)

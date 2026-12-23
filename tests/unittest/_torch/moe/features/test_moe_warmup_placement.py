@@ -13,6 +13,7 @@ every per-slot tensor moves. After every round the eager outputs and those of CU
 bitwise the one-copy identity placement's; after the last one the counters stop.
 """
 
+import collections
 import functools
 import math
 import pickle
@@ -272,6 +273,8 @@ def _run_placement(gens: int, draft_len: int) -> None:
             start_step=0,
             interval_steps=1,
             max_migrations=_PHASES,
+            planner="lpt" if gens == 25 else "cost",
+            cost_min_batch_size_per_rank=None if gens == 25 else gens,
             min_rows=1,
             min_pos=2,
             decay=0.5,
@@ -673,6 +676,181 @@ def test_megamoe_placement(gens: int, draft_len: int) -> None:
 
 
 @pytest.mark.cpu_only
+def test_expected_tiles() -> None:
+    assert mwp._expected_tiles(np.empty(0), 256, 0.15).size == 0
+    lam = np.array([[-1, 0, 1], [255, 256, 257]])
+    tiles = mwp._expected_tiles(lam, 256, 0.15)
+    np.testing.assert_allclose(tiles[0], [0, 0, 1 - math.exp(-1)])
+    assert tiles[1, 0] < 1.5 < tiles[1, 2]
+    assert tiles[1, 1] == pytest.approx(1.5)
+    assert mwp._expected_tiles(np.array(512), 256, 0.0) == pytest.approx(2.5)
+
+    # With EP32, batch 512 and draft length 3, a hot expert can see all 65,536 rows.
+    hot = np.array([0.0, 256.0, 65536.0, 131072.0])
+    np.testing.assert_allclose(mwp._expected_tiles(hot, 256, 0.15), [0, 1.5, 256.5, 512.5])
+    # Narrow distributions still need the boundary probability above 64 tiles.
+    mean = 256 * 80 + 64
+    expected = 1 + sum(
+        0.5 * math.erfc((k * 256 - mean) / math.sqrt(2 * mean)) for k in range(1, 100)
+    )
+    assert mwp._expected_tiles(np.array(mean), 256, 0.0) == pytest.approx(expected)
+    max_rows = (2**31 - 1) * 4 * 32
+    assert mwp._expected_tiles(np.array(max_rows), 256, 0.15) == max_rows / 256 + 0.5
+
+
+@pytest.mark.cpu_only
+def test_tile_cost_planning(monkeypatch: pytest.MonkeyPatch) -> None:
+    load = np.array([450, 200, 150, 100, 90, 34])
+    a, b = mwp.cost_coeffs(2)
+    assert mwp._tile_cost_params(100, 512)[0] == 0
+    assert mwp._tile_cost_params(103, 511.99)[0] == 0
+    assert mwp._tile_cost_params(103, 512) == (256, 5.0, 0.014, 0.15)
+
+    # A single SM lookup selects both models with the minimum unset.
+    settings = MoeWarmupPlacementConfig(start_step=0, interval_steps=1, planner="cost")
+    ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=2)
+    ctrl._comm = MPI.COMM_SELF
+    ctrl._counting_since = 0
+    ctrl._live_rows[0].append(1024)
+    ctrl._live_rows[1] = collections.deque([512])
+    devices = iter([103])
+    monkeypatch.setattr(mwp, "get_sm_version", lambda: next(devices))
+    cost = ctrl._cost_inputs(1, load)
+    assert cost[0].tile_n == 256 and cost[1].tile_n == 0
+    small, linear, tiled = mwp._replica_inputs(load, 1, cost[1])
+    assert not tiled
+    np.testing.assert_allclose(linear(small), a * -np.expm1(-small) + b * small)
+    lam, weight, tiled = mwp._replica_inputs(load, 1, cost[0])
+    assert tiled
+    expected = 5 * mwp._expected_tiles(load, 256, 0.15) + 0.014 * load
+    np.testing.assert_allclose(mwp.expert_cost(load, 1, cost[0]), expected)
+    np.testing.assert_allclose(weight(lam), expected)
+
+    old = [0, 1, 2, 3, 4, 5, 1, 2]
+    new, moves = mwp.plan_layer_copy_moves(lam, old, 4, weight, 1, tile_aware=tiled)
+    assert moves == 1 and new == [0, 1, 2, 3, 4, 5, 1, 0]
+    assert mwp.is_replicated_cover(new, 6, 4, 2)
+    assert mwp._replica_excess(lam, new, 4, weight) < mwp._replica_excess(lam, old, 4, weight)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "minimum, rounds, done, readapts, draft_len, expected",
+    [
+        (None, 1, 0, 0, 1, 2),
+        (512, 1, 0, 0, 0, 1024),
+        (512, 2, 0, 0, 1, 2),
+        (512, 2, 1, 0, 1, 2048),
+        (256, 2, 1, 0, 3, 2048),
+        (256, 2, 1, 1, 3, 4),
+    ],
+)
+def test_cost_min_batch_size_per_rank(
+    minimum: Optional[int], rounds: int, done: int, readapts: int, draft_len: int, expected: int
+) -> None:
+    settings = MoeWarmupPlacementConfig(
+        start_step=0,
+        interval_steps=1,
+        planner="cost",
+        max_migrations=rounds,
+        cost_min_batch_size_per_rank=minimum,
+    )
+    ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=2)
+    # COMM_SELF models one rank with traffic and one idle rank.
+    ctrl._comm = MPI.COMM_SELF
+    ctrl._hist = torch.zeros((1, 2), dtype=torch.int32)
+    ctrl._flag = torch.zeros(1, dtype=torch.int32)
+    ctrl._bounds = [torch.zeros(1, dtype=torch.int32)]
+    ctrl._finalized = True
+    ctrl.migrations_done = done
+    ctrl._readapt_count = readapts
+    ctrl.on_step(0)
+    reqs = SimpleNamespace(
+        context_requests=[], generation_requests=[SimpleNamespace(is_dummy=False)]
+    )
+    ctrl.set_live_rows(reqs, draft_len)
+    assert ctrl._cost_inputs(1, ctrl._hist.numpy())[0].rows == expected
+    assert list(ctrl._live_rows[0]) == [1 + draft_len]
+    assert ctrl._bounds[0].item() == 1 + draft_len
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "done, readapts, fresh, expected",
+    [(0, 0, 1, [4]), (1, 0, 1, [2048]), (1, 1, 1, [4]), (1, 0, 0, [])],
+)
+def test_cost_min_batch_deadline(
+    monkeypatch: pytest.MonkeyPatch, done: int, readapts: int, fresh: int, expected: list[int]
+) -> None:
+    settings = MoeWarmupPlacementConfig(
+        start_step=0,
+        interval_steps=4,
+        deadline_step=2,
+        max_migrations=2,
+        planner="cost",
+        cost_min_batch_size_per_rank=256,
+        count_every_steps=2,
+    )
+    ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=2)
+    ctrl._comm = MPI.COMM_SELF
+    ctrl._hist = torch.tensor([[fresh, 0]], dtype=torch.int32)
+    ctrl._flag = torch.zeros(1, dtype=torch.int32)
+    ctrl._bounds = [torch.zeros(1, dtype=torch.int32)]
+    ctrl._finalized = True
+    ctrl.layers = [mwp._Layer(0, 2, 1, 1, weakref.ref(ctrl), None, [0, 1], movable=False)]
+    ctrl.migrations_done = done
+    ctrl._readapt_count = readapts
+    if readapts:
+        ctrl._readapt_deadline = 2
+    seen: list[float] = []
+    cost_inputs = ctrl._cost_inputs
+
+    def record(step: int, glob: np.ndarray) -> mwp._CostInputs:
+        costs = cost_inputs(step, glob)
+        seen.append(costs[0].rows)
+        return costs
+
+    monkeypatch.setattr(ctrl, "_cost_inputs", record)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    reqs = SimpleNamespace(
+        context_requests=[], generation_requests=[SimpleNamespace(is_dummy=False)]
+    )
+    ctrl.on_step(0)
+    ctrl.set_live_rows(reqs, draft_len=3)
+    ctrl.on_step(1)
+    ctrl.set_live_rows(reqs, draft_len=0)  # This forward does not contribute to the estimate.
+    ctrl.on_step(2)
+    assert ctrl.frozen
+    assert seen == expected
+
+
+@pytest.mark.cpu_only
+def test_cost_min_batch_passes_and_min_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = MoeWarmupPlacementConfig(start_step=0, interval_steps=1, planner="cost", min_rows=4)
+    assert settings.cost_min_batch_size_per_rank is None
+    ctrl = mwp.WarmupPlacementController(
+        settings.model_copy(update={"cost_min_batch_size_per_rank": 256}), ep_rank=0, ep_size=2
+    )
+    ctrl._comm = MPI.COMM_SELF
+    ctrl._counting_since = 0
+    ctrl._rows_per_request[1] = 3
+    ctrl._live_rows[1] = collections.deque([12])
+    ctrl._hist = torch.tensor([[2, 1]], dtype=torch.int32)
+    ctrl.layers = [mwp._Layer(0, 2, 1, 1, weakref.ref(ctrl), None, [0, 1])]
+    glob = ctrl._hist.numpy()
+    cost = ctrl._cost_inputs(1, glob)
+    assert (cost[0].rows, cost[1].rows) == (512, 1536)
+    ctrl._live_rows[0].append(3000)
+    cost = ctrl._cost_inputs(1, glob)
+    assert (cost[0].rows, cost[1].rows) == (3000, 1536)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    ctrl._round(1)
+    assert ctrl.migrations_done == 0
+    assert ctrl._rows_at_last_round == 0
+    np.testing.assert_array_equal(glob, [[2, 1]])
+
+
+@pytest.mark.cpu_only
 def test_online_drift_rebalance_bijection_and_determinism() -> None:
     """Verify drift extrapolation improvement, EMA immutability under lpt replicated planning,
     exact swap parity on min_gain=0 floating-point ties, bijection/cover invariants, and
@@ -714,9 +892,9 @@ def test_online_drift_rebalance_bijection_and_determinism() -> None:
             assign, _ = mwp.plan_layer_swaps(load[assign], assign, spr, max_swaps, min_gain=0.0)
             assert mwp.is_bijective_placement(assign, num_experts)
 
-            lam, weight = mwp._replica_inputs(load, top_k=6, cost=None, row_space=0)
+            lam, weight, tiled = mwp._replica_inputs(load, top_k=6, cost=None)
             chosen, moves = mwp.plan_layer_copy_moves(
-                lam, rep_assign, spr_rep, weight, 2 * max_swaps
+                lam, rep_assign, spr_rep, weight, 2 * max_swaps, tile_aware=tiled
             )
             copies = np.bincount(chosen, minlength=num_experts)
             slot_w = weight(lam[chosen] / copies[chosen])
@@ -777,8 +955,10 @@ def test_online_drift_rebalance_bijection_and_determinism() -> None:
     before_ema = ema_tracker._ema.copy()
     load_lpt, _ = ema_tracker.layer_load(0, 8, skew)
     assert not np.shares_memory(load_lpt, ema_tracker._ema)
-    lam_lpt, w_lpt = mwp._replica_inputs(load_lpt, top_k=2, cost=None, row_space=0)
-    mwp.plan_layer_copy_moves(lam_lpt, list(range(8)) + list(range(4)), 3, w_lpt, max_moves=4)
+    lam_lpt, w_lpt, tiled = mwp._replica_inputs(load_lpt, top_k=2, cost=None)
+    mwp.plan_layer_copy_moves(
+        lam_lpt, list(range(8)) + list(range(4)), 3, w_lpt, max_moves=4, tile_aware=tiled
+    )
     np.testing.assert_array_equal(ema_tracker._ema, before_ema)
 
     # Regression (P1): plan_layer_swaps at min_gain=0 must reject exact rank-load exchanges and

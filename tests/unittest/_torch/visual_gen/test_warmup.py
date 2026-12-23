@@ -269,6 +269,60 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
 
 
 @pytest.mark.cpu_only
+def test_cleanup_releases_async_ulysses_ops_after_graph_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.attention.backends import parallel as parallel_module
+
+    events: list[str] = []
+    fake_pg_1 = object()
+    fake_pg_2 = object()
+
+    fake_backend_1 = object.__new__(parallel_module.UlyssesAttention)
+    fake_backend_1._pg_boxed = fake_pg_1
+
+    fake_backend_2 = object.__new__(parallel_module.UlyssesAttention)
+    fake_backend_2._pg_boxed = fake_pg_2
+
+    class _Block(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._attn = fake_backend_1
+            self._attn_stage2 = fake_backend_2
+
+    class _FakeGraph:
+        def reset(self) -> None:
+            events.append("reset_graph")
+
+    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    runner.graphs = {"step": _FakeGraph()}
+
+    pipeline = object.__new__(BasePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.block = _Block()
+    pipeline._device = torch.device("cuda", 0)
+    pipeline._profiler = MagicMock()
+    pipeline.offloader = MagicMock()
+    pipeline._cuda_graph_runners = {"transformer": runner}
+    pipeline._ulysses_ce_context = None
+
+    released: list[object] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: events.append("sync_device"))
+    monkeypatch.setattr(
+        parallel_module,
+        "release_async_ulysses_op",
+        lambda pg: (events.append("release_op"), released.append(pg)),
+    )
+
+    pipeline.cleanup()
+
+    assert released == [fake_pg_1, fake_pg_2]
+    assert events[0] == "reset_graph"
+    assert events.index("sync_device") < events.index("release_op")
+
+
+@pytest.mark.cpu_only
 def test_ce_context_reuses_one_exchange_per_group_and_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

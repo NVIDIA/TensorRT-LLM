@@ -45,7 +45,11 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
-from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    DisaggDraftLayout,
+    MapperKind,
+    RoleLayout,
+)
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig as ModelConfigPython
@@ -2867,6 +2871,14 @@ def resolve_fork_join_attn(
     )
 
 
+@dataclass(slots=True)
+class _BlockOffsetPatch:
+    staging: torch.Tensor
+    image: np.ndarray
+    event: torch.cuda.Event
+    pending: bool = False
+
+
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
@@ -3137,7 +3149,7 @@ class KVCacheManagerV2(BaseResourceManager):
     patch_unchanged_draft_block_offsets: bool = False
     BLOCK_OFFSET_PATCH_MAX = 64
     BLOCK_OFFSET_PATCH_SLOTS = 8
-    _block_offset_patch_ring: Optional[list] = None
+    _block_offset_patch_ring: Optional[list[_BlockOffsetPatch | None]] = None
     _block_offset_images: Optional[dict] = None
     block_offset_patches: int = 0
     # On the class for instances built without running __init__.
@@ -4190,10 +4202,11 @@ class KVCacheManagerV2(BaseResourceManager):
             )
 
         candidate: Optional[KVCacheManagerPy] = None
+        event_manager = self.event_manager
         event_sink = (
-            self.event_manager.event_sink
-            if isinstance(self.event_manager, StreamingKVCacheEventManager)
-            else self.event_manager
+            event_manager.event_sink
+            if isinstance(event_manager, StreamingKVCacheEventManager)
+            else event_manager
         )
         # All pipeline stages must enter the same collective. Only some stages
         # may have independent draft layers to validate.
@@ -4576,8 +4589,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # above has passed. Constructing the manager is side-effect free, so a failure
         # anywhere earlier -- including the rank-coordinated aborts, where this rank
         # raises because a peer failed -- leaves nothing bound to clean up.
-        if isinstance(self.event_manager, StreamingKVCacheEventManager):
-            self.event_manager.start()
+        if isinstance(event_manager, StreamingKVCacheEventManager):
+            event_manager.start()
             logger.info("Streaming KV event fast path reuses V2 radix block hashes")
 
     def _measure_disagg_completion_capacity(self) -> None:
@@ -7585,6 +7598,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 layer_ids[int(layer)] = (int(global_layer), int(model_layer))
         return layer_ids
 
+    def get_disagg_head_tp(self) -> tuple[int, int] | None:
+        """Return the size and rank of the request group that owns draft heads."""
+        return None
+
+    def get_disagg_draft_layout(self) -> DisaggDraftLayout | None:
+        """Describe standalone draft KV. Shared draft layers follow the target layout."""
+        return None
+
+    # Map a local draft layer and its ledger slots to physical page indices. Preserve holes.
+    get_draft_page_indices: Callable[[int, list[int]], list[int]] | None = None
+
     def get_disagg_role_mapper_kinds(self) -> dict[DataRole, MapperKind]:
         """Map native cache roles to disaggregation mapper kinds.
 
@@ -8954,6 +8978,56 @@ class KVCacheManagerV2(BaseResourceManager):
             req.py_helix_decode_group_index += 1
         self._record_gen_draft_slots(request_id, draft_slots)
         return True
+
+    def reserve_generation_tokens(self, req: LlmRequest, extra_tokens: int) -> bool:
+        """Extend the ordinary allocation for follow-up steps of a single-request batch."""
+        request_id = req.py_request_id
+        cache = self.kv_cache_map.get(request_id)
+        if (
+            extra_tokens <= 0
+            or self.is_draft
+            or self._has_cp_helix
+            or self._sharing is not None
+            or self.kv_compression_manages_history
+            or self._keep_growth_block
+            or cache is None
+            or not cache.is_active
+            or not self._inflight_draft_lens.get(request_id)
+            or request_id in self._retained_generation_allocations
+        ):
+            return False
+        capacity = cache.capacity
+        try:
+            if not cache.resize(capacity + extra_tokens):
+                return False
+            self._fill_fresh_kv_pages(request_id)
+        except RuntimeError:
+            try:
+                if cache.capacity != capacity:
+                    if not cache.resize(capacity):
+                        raise RuntimeError("The cache rejected its previous capacity")
+                    self._after_shrink(request_id, cache)
+            except RuntimeError as error:
+                raise AssertionError(
+                    f"Could not restore multi-step KV capacity after reservation for request {request_id}"
+                ) from error
+            raise
+        return True
+
+    def release_generation_tokens(self, req: LlmRequest, unused_tokens: int) -> None:
+        """Reclaim unused prefix slots for one request. update_resources handles the last step."""
+        if unused_tokens == 0:
+            return
+        cache = self.kv_cache_map.get(req.py_request_id)
+        if cache is None:
+            return
+        if unused_tokens < 0 or not cache.resize(cache.capacity - unused_tokens):
+            raise RuntimeError(
+                f"Failed to release {unused_tokens} of the generation graph's KV slots "
+                f"for request {req.py_request_id}"
+            )
+
+        self._after_shrink(req.py_request_id, cache)
 
     def _undo_generation_step(self, req: LlmRequest) -> None:
         """Unwind per-step state a subclass keeps for `req`'s skipped generation step.
@@ -13621,6 +13695,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
         kv_cache.discard_pending_stats()
+        if isinstance(self._deferred_closes, tuple):
+            self._deferred_closes = deque()
         self._deferred_closes.append((request_id, kv_cache))
         return True
 
@@ -15274,25 +15350,25 @@ class KVCacheManagerV2(BaseResourceManager):
         if ring is None:
             ring = self._block_offset_patch_ring = [None] * self.BLOCK_OFFSET_PATCH_SLOTS
         entry = ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS]
-        if entry is None or entry[0].shape != (pools, rows, 2, width):
+        if entry is None or entry.staging.shape != (pools, rows, 2, width):
             staging = torch.empty(
                 (pools, rows, 2, width), dtype=torch.int32, pin_memory=prefer_pinned()
             )
-            entry = [staging, staging.numpy(), torch.cuda.Event(), False]
+            entry = _BlockOffsetPatch(staging, staging.numpy(), torch.cuda.Event())
             ring[self.block_offset_patches % self.BLOCK_OFFSET_PATCH_SLOTS] = entry
-        elif entry[3]:
-            entry[2].synchronize()
-        np.copyto(entry[1], image)
+        elif entry.pending:
+            entry.event.synchronize()
+        np.copyto(entry.image, image)
         stream = self._stream
         if stream == torch.cuda.current_stream():
             for p in range(pools):
-                dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
+                dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
         else:
             with torch.cuda.stream(stream):
                 for p in range(pools):
-                    dst_tensor[p, :rows].copy_(entry[0][p], non_blocking=True)
-        entry[2].record(stream)
-        entry[3] = True
+                    dst_tensor[p, :rows].copy_(entry.staging[p], non_blocking=True)
+        entry.event.record(stream)
+        entry.pending = True
         return True
 
     # Trailing blocks of a request that a decode step can change at an unchanged block count: a step appends at
