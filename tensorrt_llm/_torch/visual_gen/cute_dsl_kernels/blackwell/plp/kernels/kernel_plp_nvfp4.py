@@ -91,7 +91,6 @@ of a stage hold its query codes for all key tiles, and the probabilities go to t
 shared memory.
 """
 
-import math
 from typing import Tuple
 
 import cuda.bindings.driver as cuda
@@ -112,7 +111,6 @@ from ..constants import (
     E2M1_MAX,
     E4M3_EXPONENT_BIAS,
     HEAD_DIM,
-    ORIG_PITCH,
     PACKED_K_BYTES,
     PACKED_K_SCALES_BYTES,
     PACKED_KV_SLOT,
@@ -120,10 +118,7 @@ from ..constants import (
     PACKED_V_OFFSET,
     PARTIAL_ROW_PITCH,
     SCORE_STEPS,
-    SEED_WIDTH,
-    SF_UNIT,
     NVFP4_SF_VEC,
-    SUM_ROWS,
     TILE,
 )
 from . import tile_scheduler
@@ -143,9 +138,6 @@ from .common import (
 )
 from .tail_plan import TailLimits
 
-LOG2_E = math.log2(math.e)
-# Stored scale factor = true scale factor * SF_UNIT, so each NVFP4 product carries its square.
-MMA_UNIT = SF_UNIT * SF_UNIT
 # Probabilities without an exponential: a row's tensor-core score times its integer multiplier is the
 # score in steps of 1 / SCORE_STEPS of a factor of two of the probability. STEP is one step as an
 # FP32 subnormal, where a number of steps is its own bit pattern.
@@ -169,13 +161,6 @@ LOG2_P8_SCALE_SPLIT = 8.75
 #   4.0 = 0 1001 000 = 72
 # The softmax path that writes the codes directly calculates the code as a linear function of
 # the score.
-# The 32-bit words of one group of 64 contracted elements of a scale-factor tile in shared
-# memory (128 rows of 4 scales).
-SF_WORDS_PER_GROUP = 128
-# Rows of the scale-factor table the kernel uses: the non-negative E4M3 bytes.
-SF_TABLE_ROWS = 128
-# Stages of the k_bias blocks in shared memory. No warp loads them.
-KB_STAGES = 4
 # Sleep (ns) between polls of the correction warps' wait for the end of a work tile.
 EPILOG_POLL_NS = 256
 # The same for the warp that loads the K and V tiles, which runs a few tiles ahead.
@@ -560,9 +545,6 @@ class BlackwellPlpAttentionForward:
         self.full_query_tiles = remainder == 0 or (
             pack_query_tail and remainder == PACKED_QUERY_ROWS_PER_HEAD
         )
-        # Tiles of original key rows in shared memory at a time.
-        self.orig_stages = 1
-        self.bias_tiler = (TILE, TILE, SEED_WIDTH)
         self.is_persistent = is_persistent
         self.head_dim = 128
         self.acc_dtype = Float32
@@ -656,21 +638,10 @@ class BlackwellPlpAttentionForward:
     def __call__(
         self,
         q4_tensor: cute.Tensor,
-        k4_tensor: cute.Tensor,
         q_sf_tensor: cute.Tensor,
-        k_sf_tensor: cute.Tensor,
-        v4_tensor: cute.Tensor,
-        v_sf_tensor: cute.Tensor,
         q_tensor: cute.Tensor,
-        k_tensor: cute.Tensor,
-        v_tensor: cute.Tensor,
         q_mult_tensor: cute.Tensor,
-        q_shift_tensor: cute.Tensor,
-        k_bias_tensor: cute.Tensor,
-        q_seed_tensor: cute.Tensor,
-        k_bias16_tensor: cute.Tensor,
         v_scale_tensor: cute.Tensor,
-        sf_table_tensor: cute.Tensor,
         o_tensor: cute.Tensor,
         packed_kv: cute.Tensor,
         ksf_bounds: cute.Tensor,
@@ -701,7 +672,8 @@ class BlackwellPlpAttentionForward:
         :param packed_q4: and packed_qsf: the packed query tail (`launch_pack_query_tail`),
             read with `pack_query_tail` only
 
-        The kernel does not read the other tensors or `scale`.
+        The kernel takes the shape of the head and batch modes from `q_tensor` and does not
+        read its elements. It does not read `scale`.
         """
         b, s_q, s_k, h_q, h_k = self.problem_size
         if cutlass.const_expr(s_q == 1):
@@ -709,7 +681,6 @@ class BlackwellPlpAttentionForward:
             s_q = Int32(s_q)
         h_r = h_q // h_k
         d = self.head_dim
-        s_kp = (s_k + TILE - 1) // TILE * TILE
         self.o_dtype = o_tensor.element_type
         self.tma_output = self.full_query_tiles and self.o_dtype == cutlass.BFloat16
         if cutlass.const_expr(q4_tensor.element_type != self.fp4_dtype):
@@ -723,39 +694,8 @@ class BlackwellPlpAttentionForward:
             q4_tensor.iterator,
             cute.make_layout((s_q, w, heads), stride=(w * h_q, 1, ((w, w * h_r), w * h_q * s_q))),
         )
-        k4 = cute.make_tensor(
-            k4_tensor.iterator,
-            cute.make_layout((s_k, w, heads), stride=(w * h_k, 1, ((0, w), w * h_k * s_k))),
-        )
         q_sf = cute.make_tensor(
             q_sf_tensor.iterator, blockscaled_utils.tile_atom_to_shape_SF(q4.shape, NVFP4_SF_VEC)
-        )
-        k_sf = cute.make_tensor(
-            k_sf_tensor.iterator,
-            blockscaled_utils.tile_atom_to_shape_SF((s_k, w, (h_k, b)), NVFP4_SF_VEC),
-        )
-        # Codes per value channel: pv_width per 128-key tile.
-        s_v = s_kp * self.blocks
-        v4 = cute.make_tensor(
-            v4_tensor.iterator,
-            cute.make_layout((d, s_v, heads), stride=(s_v, 1, ((0, d * s_v), d * s_v * h_k))),
-        )
-        # FP8 values in their natural (key, KV head, channel) order.
-        v4 = cute.make_tensor(
-            v4_tensor.iterator,
-            cute.make_layout((d, s_k, heads), stride=(1, d * h_k, ((0, d), d * h_k * s_k))),
-        )
-        # Per KV head the value channels and the sum rows, each over the padded keys.
-        rows = d + SUM_ROWS
-        v4 = cute.make_tensor(
-            v4_tensor.iterator,
-            cute.make_layout(
-                (rows, s_k, heads), stride=(s_kp, 1, ((0, rows * s_kp), rows * s_kp * h_k))
-            ),
-        )
-        v_sf = cute.make_tensor(
-            v_sf_tensor.iterator,
-            blockscaled_utils.tile_atom_to_shape_SF((d, s_v, (h_k, b)), NVFP4_SF_VEC),
         )
         o = cute.make_tensor(
             o_tensor.iterator,
@@ -773,40 +713,10 @@ class BlackwellPlpAttentionForward:
                 cute.nvgpu.cpasync.CopyBulkTensorTileS2GOp(), o, layout, tile
             )
             output_tma = (tensor, atom, layout)
-        pitch = ORIG_PITCH
-        mK = cute.make_tensor(
-            k_tensor.iterator,
-            cute.make_layout(
-                (s_k, pitch, heads), stride=(pitch * h_k, 1, ((0, pitch), pitch * h_k * s_k))
-            ),
-        )
-        mV = cute.make_tensor(v_tensor.iterator, mK.layout)
         per_query = cute.make_layout((s_q, heads), stride=(h_q, ((1, h_r), h_q * s_q)))
         mQMult = cute.make_tensor(q_mult_tensor.iterator, per_query)
-        mQShift = cute.make_tensor(q_shift_tensor.iterator, per_query)
-        mKBias = cute.make_tensor(
-            k_bias_tensor.iterator,
-            cute.make_layout((s_kp, heads), stride=(1, ((s_kp, s_kp * h_r), s_kp * h_q))),
-        )
-        sw_ = SEED_WIDTH
-        mQSeed = cute.make_tensor(
-            q_seed_tensor.iterator,
-            cute.make_layout(
-                (s_q, sw_, heads), stride=(sw_ * h_q, 1, ((sw_, sw_ * h_r), sw_ * h_q * s_q))
-            ),
-        )
-        mKBias16 = cute.make_tensor(
-            k_bias16_tensor.iterator,
-            cute.make_layout(
-                (s_kp, sw_, heads),
-                stride=(sw_, 1, ((sw_ * s_kp, sw_ * s_kp * h_r), sw_ * s_kp * h_q)),
-            ),
-        )
         per_channel = cute.make_layout((d, heads), stride=(1, ((0, d), d * h_k)))
         mVScale = cute.make_tensor(v_scale_tensor.iterator, per_channel)
-        mSfTable = cute.make_tensor(
-            sf_table_tensor.iterator, cute.make_layout((4, 256), stride=(1, 4))
-        )
 
         scheduled_queries = s_q
         packed_tail = None
@@ -837,18 +747,6 @@ class BlackwellPlpAttentionForward:
             cta_group,
             self.qk_mma_tiler[:2],
         )
-        pv_sf_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.fp4_dtype,
-            self.fp4_dtype,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-            self.sf_dtype,
-            NVFP4_SF_VEC,
-            cta_group,
-            self.pv_mma_tiler[:2],
-            tcgen05.OperandSource.TMEM,
-        )
-        pv_tiled_mma = pv_sf_mma
         v_major_mode = OperandMajorMode.K
         pv_tiled_mma = sm100_utils.make_trivial_tiled_mma(
             self.p_dtype,
@@ -860,10 +758,6 @@ class BlackwellPlpAttentionForward:
             self.pv_mma_tiler[:2],
             tcgen05.OperandSource.TMEM,
         )
-
-        # Elements of the shared-memory block sOnes. The kernel allocates it and does not use it.
-        self.ones_elems = 128
-        ones_elems = self.ones_elems
 
         self.cluster_shape_mnk = (*self.cluster_shape_mn, 1)
         self.cluster_layout_vmnk = cute.tiled_divide(
@@ -885,9 +779,6 @@ class BlackwellPlpAttentionForward:
         k_smem_layout_staged = tcgen05.tile_to_mma_shape(
             qk_swizzle, cute.append(k_shape, self.kv_stage), order=(1, 2, 3)
         )
-        v_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            pv_tiled_mma, self.pv_mma_tiler, self.p_dtype, self.kv_stage
-        )
         # Rows of 128 keys, 128-byte swizzled in groups of eight rows: the B operand of a
         # product that is wider than the helpers above build.
         v_smem_layout_staged = cute.tile_to_shape(
@@ -901,19 +792,11 @@ class BlackwellPlpAttentionForward:
         k_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
             qk_tiled_mma, self.qk_mma_tiler, NVFP4_SF_VEC, self.kv_stage
         )
-        v_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
-            pv_sf_mma, self.pv_mma_tiler, NVFP4_SF_VEC, self.kv_stage
-        )
-        # One stage per softmax warpgroup.
-        p_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
-            pv_sf_mma, self.pv_mma_tiler, NVFP4_SF_VEC, 2
-        )
         p_tmem_layout_staged = sm100_utils.make_smem_layout_a(
             pv_tiled_mma, self.pv_mma_tiler, self.p_dtype, 1
         )
         # The K and V tiles of a stage are one packed slot: the stages are PACKED_KV_SLOT bytes
         # apart.
-        k_buffer_size = cute.cosize(k_smem_layout_staged)
         k_smem_layout_staged = cute.append(
             cute.select(k_smem_layout_staged, mode=[0, 1, 2]),
             cute.make_layout(self.kv_stage, stride=PACKED_KV_SLOT * 2),
@@ -926,7 +809,6 @@ class BlackwellPlpAttentionForward:
             cute.select(k_sf_smem_layout_staged, mode=[0, 1, 2]),
             cute.make_layout(self.kv_stage, stride=PACKED_KV_SLOT),
         )
-        k_buffer_size = 0
 
         tma_load_op = cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(cta_group)
         cluster_shape = self.cluster_layout_vmnk.shape
@@ -973,90 +855,9 @@ class BlackwellPlpAttentionForward:
                 internal_type=cutlass.Int16,
             )
             query_tail_atoms = (tail_atom_q, tail_tensor_q, tail_atom_sf, tail_tensor_sf)
-        k_smem_layout = cute.select(k_smem_layout_staged, mode=[0, 1, 2])
-        tma_atom_k, tma_tensor_k = cute.nvgpu.make_tiled_tma_atom_B(
-            tma_load_op, k4, k_smem_layout, self.qk_mma_tiler, qk_tiled_mma, cluster_shape
-        )
-        k_sf_smem_layout = cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0))
-        tma_atom_k_sf, tma_tensor_k_sf = cute.nvgpu.make_tiled_tma_atom_B(
-            tma_load_op,
-            k_sf,
-            k_sf_smem_layout,
-            self.qk_mma_tiler,
-            qk_tiled_mma,
-            cluster_shape,
-            internal_type=cutlass.Int16,
-        )
-        v_smem_layout = cute.select(v_smem_layout_staged, mode=[0, 1, 2])
-        tma_atom_v, tma_tensor_v = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), v4, v_smem_layout, (self.v_rows, TILE)
-        )
-        v_sf_smem_layout = cute.slice_(v_sf_smem_layout_staged, (None, None, None, 0))
-        tma_atom_v_sf, tma_tensor_v_sf = cute.nvgpu.make_tiled_tma_atom_B(
-            tma_load_op,
-            v_sf,
-            v_sf_smem_layout,
-            self.pv_mma_tiler,
-            pv_sf_mma,
-            cluster_shape,
-            internal_type=cutlass.Int16,
-        )
-        # Original BF16 K and V tiles: rows contiguous, one stage. No warp loads through these
-        # atoms.
-        orig_tile = (TILE, pitch)
-        orig_smem_layout = cute.make_layout(orig_tile, stride=(pitch, 1))
-        tma_atom_ko, tma_tensor_ko = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), mK, orig_smem_layout, orig_tile
-        )
-        tma_atom_vo, tma_tensor_vo = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), mV, orig_smem_layout, orig_tile
-        )
-        self.tma_copy_orig_bytes = cute.size_in_bytes(cutlass.BFloat16, orig_smem_layout)
-        kb_smem_layout = cute.make_layout(TILE)
-        tma_atom_kb, tma_tensor_kb = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(), mKBias, kb_smem_layout, (TILE,)
-        )
-        self.tma_copy_kb_bytes = cute.size_in_bytes(Float32, kb_smem_layout)
-        # A BF16 product of per-row seeds (A) and a bias tile (B). The kernel issues no such
-        # product.
-        bf16 = cutlass.BFloat16
-        bias_mma = sm100_utils.make_trivial_tiled_mma(
-            bf16,
-            bf16,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-            self.acc_dtype,
-            cta_group,
-            self.bias_tiler[:2],
-            tcgen05.OperandSource.SMEM,
-        )
-        seed_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            bias_mma, self.bias_tiler, bf16, self.q_stage
-        )
-        kb16_smem_layout_staged = sm100_utils.make_smem_layout_b(
-            bias_mma, self.bias_tiler, bf16, KB_STAGES
-        )
-        seed_smem_layout = cute.select(seed_smem_layout_staged, mode=[0, 1, 2])
-        kb16_smem_layout = cute.select(kb16_smem_layout_staged, mode=[0, 1, 2])
-        tma_atom_seed, tma_tensor_seed = cute.nvgpu.make_tiled_tma_atom_A(
-            tma_load_op, mQSeed, seed_smem_layout, self.bias_tiler, bias_mma, cluster_shape
-        )
-        tma_atom_kb16, tma_tensor_kb16 = cute.nvgpu.make_tiled_tma_atom_B(
-            tma_load_op, mKBias16, kb16_smem_layout, self.bias_tiler, bias_mma, cluster_shape
-        )
-        seed_elems = SEED_WIDTH
-        kb16_elems = SEED_WIDTH
-        seed_tile_bytes = cute.size_in_bytes(bf16, seed_smem_layout)
-        orig_rows = 1
-        vo_rows = 1
-
         self.tma_copy_q_bytes = cute.size_in_bytes(
             self.fp4_dtype, q_smem_layout
         ) + cute.size_in_bytes(self.sf_dtype, q_sf_smem_layout)
-        self.tma_copy_k_bytes = cute.size_in_bytes(
-            self.fp4_dtype, k_smem_layout
-        ) + cute.size_in_bytes(self.sf_dtype, k_sf_smem_layout)
-        self.tma_copy_v_bytes = cute.size_in_bytes(self.p_dtype, v_smem_layout)
 
         # The value scales of every (batch, KV head) are kept in shared memory when they fit there;
         # otherwise each correction warp keeps those of the work tile at hand.
@@ -1074,18 +875,9 @@ class BlackwellPlpAttentionForward:
                 p1_mma_mbar_ptr: cute.struct.MemRange[Int64, 2]
                 s0_corr_mbar_ptr: cute.struct.MemRange[Int64, 2]
                 s1_corr_mbar_ptr: cute.struct.MemRange[Int64, 2]
-                o0_ready_mbar_ptr: cute.struct.MemRange[Int64, 2]
-                o1_ready_mbar_ptr: cute.struct.MemRange[Int64, 2]
-                load_orig_mbar_ptr: cute.struct.MemRange[Int64, 2 * self.orig_stages]
-                load_vorig_mbar_ptr: cute.struct.MemRange[Int64, 2]
-                load_kb_mbar_ptr: cute.struct.MemRange[Int64, KB_STAGES * 2]
                 mma_corr_mbar_ptr: cute.struct.MemRange[Int64, 2 * 2]
-                s0_p1_inplace_barrier_ptr: cute.struct.MemRange[Int64, 2]
-                s1_p0_inplace_barrier_ptr: cute.struct.MemRange[Int64, 2]
                 qk_sf_inplace_0_barrier_ptr: cute.struct.MemRange[Int64, 2]
                 qk_sf_inplace_1_barrier_ptr: cute.struct.MemRange[Int64, 2]
-                sf_ready_0_mbar_ptr: cute.struct.MemRange[Int64, 2 * self.qk_sf_chunks]
-                sf_ready_1_mbar_ptr: cute.struct.MemRange[Int64, 2 * self.qk_sf_chunks]
                 tmem_holding_buf: Int32
                 key_rank: cute.struct.MemRange[Int32, b * h_k]
                 key_priority: cute.struct.MemRange[Int32, b * h_k * self.priority_tiles]
@@ -1096,31 +888,6 @@ class BlackwellPlpAttentionForward:
                     cute.struct.MemRange[cutlass.BFloat16, 4 * 32 * 64],
                     1024 if self.tma_output else 128,
                 ]
-                sKBias: cute.struct.Align[
-                    cute.struct.MemRange[Float32, KB_STAGES * TILE], self.buffer_align_bytes
-                ]
-                sSeed: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.BFloat16, seed_elems], self.buffer_align_bytes
-                ]
-                sKBias16: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.BFloat16, kb16_elems], self.buffer_align_bytes
-                ]
-                # The scale-factor table, one copy per softmax warpgroup.
-                sSfTable: cute.struct.Align[
-                    cute.struct.MemRange[Float32, 2 * 4 * SF_TABLE_ROWS], self.buffer_align_bytes
-                ]
-                # Blocks of one or two original rows. The kernel does not use them.
-                sQO: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.BFloat16, 2 * orig_rows * pitch],
-                    self.buffer_align_bytes,
-                ]
-                sKO: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.BFloat16, self.orig_stages * orig_rows * pitch],
-                    self.buffer_align_bytes,
-                ]
-                sVO: cute.struct.Align[
-                    cute.struct.MemRange[cutlass.BFloat16, vo_rows * pitch], self.buffer_align_bytes
-                ]
                 sQ: cute.struct.Align[
                     cute.struct.MemRange[self.fp4_dtype, cute.cosize(q_smem_layout_staged)],
                     self.buffer_align_bytes,
@@ -1129,24 +896,8 @@ class BlackwellPlpAttentionForward:
                     cute.struct.MemRange[self.sf_dtype, cute.cosize(q_sf_smem_layout_staged)],
                     self.buffer_align_bytes,
                 ]
-                sK: cute.struct.Align[
-                    cute.struct.MemRange[self.fp4_dtype, k_buffer_size],
-                    self.buffer_align_bytes,
-                ]
                 sPackedKV: cute.struct.Align[
                     cute.struct.MemRange[cutlass.Uint8, self.kv_stage * PACKED_KV_SLOT],
-                    self.buffer_align_bytes,
-                ]
-                sKSF: cute.struct.Align[
-                    cute.struct.MemRange[self.sf_dtype, 0],
-                    self.buffer_align_bytes,
-                ]
-                # The kernel does not use this block.
-                sOnes: cute.struct.Align[
-                    cute.struct.MemRange[self.p_dtype, ones_elems], self.buffer_align_bytes
-                ]
-                sPSF: cute.struct.Align[
-                    cute.struct.MemRange[self.sf_dtype, cute.cosize(p_sf_smem_layout_staged)],
                     self.buffer_align_bytes,
                 ]
 
@@ -1164,40 +915,16 @@ class BlackwellPlpAttentionForward:
         self.kernel(
             qk_tiled_mma,
             pv_tiled_mma,
-            pv_sf_mma,
             tma_atom_q,
             tma_tensor_q,
             tma_atom_q_sf,
             tma_tensor_q_sf,
             query_tail_atoms,
-            tma_atom_k,
-            tma_tensor_k,
-            tma_atom_k_sf,
-            tma_tensor_k_sf,
-            tma_atom_v,
-            tma_tensor_v,
-            tma_atom_v_sf,
-            tma_tensor_v_sf,
-            tma_atom_kb,
-            tma_tensor_kb,
-            tma_atom_seed,
-            tma_tensor_seed,
-            tma_atom_kb16,
-            tma_tensor_kb16,
-            bias_mma,
-            seed_smem_layout_staged,
-            kb16_smem_layout_staged,
-            tma_atom_ko,
-            tma_tensor_ko,
-            tma_atom_vo,
-            tma_tensor_vo,
             o,
             output_tma,
             mQ,
             mQMult,
-            mQShift,
             mVScale,
-            mSfTable,
             packed_kv,
             q_sf_tensor,
             ksf_bounds,
@@ -1210,8 +937,6 @@ class BlackwellPlpAttentionForward:
             v_smem_layout_staged,
             q_sf_smem_layout_staged,
             k_sf_smem_layout_staged,
-            v_sf_smem_layout_staged,
-            p_sf_smem_layout_staged,
             p_tmem_layout_staged,
             self.tile_sched_params,
         ).launch(
@@ -1228,40 +953,16 @@ class BlackwellPlpAttentionForward:
         self,
         qk_tiled_mma: cute.TiledMma,
         pv_tiled_mma: cute.TiledMma,
-        pv_sf_mma: cute.TiledMma,
         tma_atom_q: cute.CopyAtom,
         mQ4: cute.Tensor,
         tma_atom_q_sf: cute.CopyAtom,
         mQSF: cute.Tensor,
         query_tail_atoms: Tuple,
-        tma_atom_k: cute.CopyAtom,
-        mK4: cute.Tensor,
-        tma_atom_k_sf: cute.CopyAtom,
-        mKSF: cute.Tensor,
-        tma_atom_v: cute.CopyAtom,
-        mV4: cute.Tensor,
-        tma_atom_v_sf: cute.CopyAtom,
-        mVSF: cute.Tensor,
-        tma_atom_kb: cute.CopyAtom,
-        mKBias: cute.Tensor,
-        tma_atom_seed: cute.CopyAtom,
-        mQSeed: cute.Tensor,
-        tma_atom_kb16: cute.CopyAtom,
-        mKBias16: cute.Tensor,
-        bias_tiled_mma: cute.TiledMma,
-        seed_smem_layout_staged: cute.ComposedLayout,
-        kb16_smem_layout_staged: cute.ComposedLayout,
-        tma_atom_ko: cute.CopyAtom,
-        mKO: cute.Tensor,
-        tma_atom_vo: cute.CopyAtom,
-        mVO: cute.Tensor,
         mO: cute.Tensor,
         output_tma,
         mQ: cute.Tensor,
         mQMult: cute.Tensor,
-        mQShift: cute.Tensor,
         mVScale: cute.Tensor,
-        mSfTable: cute.Tensor,
         packed_kv: cute.Tensor,
         q_sf_tensor: cute.Tensor,
         ksf_bounds: cute.Tensor,
@@ -1274,8 +975,6 @@ class BlackwellPlpAttentionForward:
         v_smem_layout_staged: cute.ComposedLayout,
         q_sf_smem_layout_staged: cute.Layout,
         k_sf_smem_layout_staged: cute.Layout,
-        v_sf_smem_layout_staged: cute.Layout,
-        p_sf_smem_layout_staged: cute.Layout,
         p_tmem_layout_staged: cute.ComposedLayout,
         tile_sched_params: tile_scheduler.PlpTileSchedulerParams,
     ):
@@ -1304,7 +1003,6 @@ class BlackwellPlpAttentionForward:
 
         warp_threads = self.threads_per_warp
         softmax_threads = warp_threads * len(self.softmax0_warp_ids)
-        p_tail_base = None
         corr_threads = warp_threads * len(self.correction_warp_ids)
         mma_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
 
@@ -1329,23 +1027,6 @@ class BlackwellPlpAttentionForward:
         load_kv_producer, load_kv_consumer = load_kv_pipe.make_participants()
         _, load_q_consumer_b = load_q_pipe.make_participants()
         _, load_kv_consumer_b = load_kv_pipe.make_participants()
-        # No warp uses these participants and pipelines.
-        _, sf_q_consumer = load_q_pipe.make_participants()
-        _, sf_kv_consumer = load_kv_pipe.make_participants()
-        sf_ready_0_producer, sf_ready_0_consumer = pipeline.PipelineUmmaAsync.create(
-            num_stages=self.qk_sf_chunks,
-            producer_group=mma_group,
-            consumer_group=mma_group,
-            barrier_storage=storage.sf_ready_0_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
-        sf_ready_1_producer, sf_ready_1_consumer = pipeline.PipelineUmmaAsync.create(
-            num_stages=self.qk_sf_chunks,
-            producer_group=mma_group,
-            consumer_group=mma_group,
-            barrier_storage=storage.sf_ready_1_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
         load_kv_full_mbar_ptr = storage.load_kv_mbar_ptr.data_ptr()
         load_kv_empty_mbar_ptr = load_kv_full_mbar_ptr + self.kv_stage
         mma_s0_pipe = pipeline.PipelineUmmaAsync.create(
@@ -1402,26 +1083,6 @@ class BlackwellPlpAttentionForward:
             defer_sync=True,
         )
         s1_corr_producer, s1_corr_consumer = s1_corr_pipe.make_participants()
-        o0_ready_producer = None
-        o0_ready_consumer = None
-        o1_ready_producer = None
-        o1_ready_consumer = None
-        load_orig_full_mbar_ptr = storage.load_orig_mbar_ptr.data_ptr()
-        load_orig_empty_mbar_ptr = load_orig_full_mbar_ptr + self.orig_stages
-        load_vorig_full_mbar_ptr = storage.load_vorig_mbar_ptr.data_ptr()
-        load_kb_producer = None
-        load_kb_consumer = None
-        # No warp loads or reads through this pipeline.
-        load_kb_producer, load_kb_consumer = pipeline.PipelineTmaUmma.create(
-            num_stages=KB_STAGES,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-            consumer_group=mma_group,
-            tx_count=self.tma_copy_kb_bytes,
-            barrier_storage=storage.load_kb_mbar_ptr.data_ptr(),
-            defer_sync=True,
-        ).make_participants()
-        load_kb_full_mbar_ptr = storage.load_kb_mbar_ptr.data_ptr()
-        load_kb_empty_mbar_ptr = load_kb_full_mbar_ptr + KB_STAGES
         mma_corr_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=2,
             producer_group=mma_group,
@@ -1464,15 +1125,11 @@ class BlackwellPlpAttentionForward:
         si_corr_producer, _ = select_pipeline(
             softmax_stage, s0_corr_pipe, s1_corr_pipe
         ).make_participants()
-        si_inplace_producer = None
-        si_inplace_consumer = None
         si_qk_sf_inplace_producer, _ = select_pipeline(
             softmax_stage, qk_sf_inplace_1_pipe, qk_sf_inplace_0_pipe
         ).make_participants()
         qk_gate_0 = qk_sf_inplace_0_consumer
         qk_gate_1 = qk_sf_inplace_1_consumer
-        qk_gate_0 = sf_ready_0_consumer
-        qk_gate_1 = sf_ready_1_consumer
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=self.tmem_alloc_barrier,
@@ -1498,23 +1155,6 @@ class BlackwellPlpAttentionForward:
             ),
             v_smem_layout_staged.outer,
         )
-        sVSF = cute.make_tensor(
-            cute.recast_ptr(kv_base, dtype=self.sf_dtype), v_sf_smem_layout_staged
-        )
-        sPSF = storage.sPSF.get_tensor(p_sf_smem_layout_staged)
-        d = self.head_dim
-        orig_rows = 1
-        vo_rows = 1
-        pitch = ORIG_PITCH
-        orig_layout = cute.make_layout((orig_rows, pitch, 1), stride=(pitch, 1, orig_rows * pitch))
-        sKO = storage.sKO.get_tensor(
-            cute.make_layout(
-                (orig_rows, pitch, self.orig_stages), stride=(pitch, 1, orig_rows * pitch)
-            )
-        )
-        sVO = storage.sVO.get_tensor(orig_layout)
-        sQO = storage.sQO.get_tensor(cute.make_layout(2 * orig_rows * pitch))
-        sKBias = storage.sKBias.get_tensor(cute.make_layout((TILE, KB_STAGES), stride=(1, TILE)))
         # Row vectors of both stages, one slot of vec_cols words per row.
         sVec = storage.sVec.get_tensor(cute.make_layout(2 * TILE * self.vec_cols))
         # The value-scale rows are shared by every work tile in the CTA.
@@ -1526,19 +1166,6 @@ class BlackwellPlpAttentionForward:
             sVScale = storage.sVScale.get_tensor(all_scales_layout)
             for index in cutlass.range(tidx, cute.size(all_scales_layout), self.threads_per_cta):
                 sVScale[index] = gVScale[index]
-        bias_thr_mma = bias_tiled_mma.get_slice(0)
-        tSrSeed = None
-        tSrBias = None
-        sSfTable = storage.sSfTable.get_tensor(cute.make_layout(2 * 4 * SF_TABLE_ROWS))
-        # Word view of the P scale factors: stage, group of 64 codes, row % 32, row // 32.
-        psf_groups = self.pv_width // 64
-        sPSF_words = cute.make_tensor(
-            cute.recast_ptr(sPSF.iterator, dtype=Int32),
-            cute.make_layout(
-                (4, 32, psf_groups, 2),
-                stride=(1, 4, SF_WORDS_PER_GROUP, SF_WORDS_PER_GROUP * psf_groups),
-            ),
-        )
 
         qk_thr_mma = qk_tiled_mma.get_slice(0)
         pv_thr_mma = pv_tiled_mma.get_slice(0)
@@ -1549,12 +1176,6 @@ class BlackwellPlpAttentionForward:
         else:
             tSrQ = qk_thr_mma.make_fragment_A(sQ)
             tSrK = qk_thr_mma.make_fragment_B(sK)
-        tOrV = None
-        # Word view of sOnes.
-        ones_words = cute.make_tensor(
-            cute.recast_ptr(storage.sOnes.data_ptr(), dtype=Int32),
-            cute.make_layout(self.ones_elems // 4),
-        )
 
         def make_tmem_tensors(self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr):
             qk_acc_shape = qk_thr_mma.partition_shape_C(self.qk_mma_tiler[:2])
@@ -1638,7 +1259,7 @@ class BlackwellPlpAttentionForward:
                     mQ4.shape[2],
                     stride=((1, mQ4.shape[2][0][0]), cute.size(mQ4.shape[2][0])),
                 )(curr_block_coord[2])
-                sf_l_k = cute.make_layout(mK4.shape[2], stride=((0, 1), mK4.shape[2][0][1]))(
+                sf_l_k = cute.make_layout(mQ4.shape[2], stride=((0, 1), mQ4.shape[2][0][1]))(
                     curr_block_coord[2]
                 )
                 tQgQSF = tQgQSF_all[None, None, 0, sf_l_q]
@@ -1729,7 +1350,6 @@ class BlackwellPlpAttentionForward:
                 tmem_base + self.tmem_o0_offset,
                 qk_code_bases[0] if self.wide_qk else tmem_base + self.tmem_p0_offset,
                 Int32((kv_base + PACKED_V_OFFSET).toint()),
-                p_tail_base,
                 Int32(10),
             )
             self.issue_mma(
@@ -1737,16 +1357,12 @@ class BlackwellPlpAttentionForward:
                 (
                     qk_tiled_mma,
                     pv_tiled_mma,
-                    bias_tiled_mma,
                     pv_addrs0,
                     qk_code_bases,
                 ),
                 (
                     tSrQ,
                     tSrK,
-                    tSrSeed,
-                    tSrBias,
-                    tOrV,
                     (tCtQSF0, own_copy_q, own_sq, own_dq),
                     (tCtKSF0, own_copy_k, own_sk, own_dk),
                     tStS0,
@@ -1804,7 +1420,6 @@ class BlackwellPlpAttentionForward:
                 if self.wide_qk
                 else tmem_base + self.tmem_p1_offset,
                 Int32((kv_base + PACKED_V_OFFSET).toint()),
-                None,
                 Int32(11),
             )
             self.issue_mma(
@@ -1812,16 +1427,12 @@ class BlackwellPlpAttentionForward:
                 (
                     qk_tiled_mma,
                     pv_tiled_mma,
-                    bias_tiled_mma,
                     pv_addrs1,
                     qk_code_bases,
                 ),
                 (
                     tSrQ,
                     tSrK,
-                    tSrSeed,
-                    tSrBias,
-                    tOrV,
                     (tCtQSF1, own_copy_q, own_sq, own_dq),
                     (tCtKSF1, own_copy_k, own_sk, own_dk),
                     tStS1,
@@ -1851,37 +1462,21 @@ class BlackwellPlpAttentionForward:
             )
             self.softmax(
                 softmax_stage,
-                None,
                 qk_thr_mma,
                 (
                     tStS,
-                    sPSF_words,
                     mQMult,
-                    sKBias,
-                    mSfTable,
-                    sSfTable,
                     sVec,
                     mQ,
-                    mQShift,
-                    sQO,
-                    sKO,
                     pv_thr_mma,
                     tOtO0,
                     q_sf_tensor,
                     head_bounds,
                     cute.recast_ptr(storage.sQ.data_ptr(), dtype=cutlass.Uint8),
                 ),
-                (mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer),
-                (si_inplace_producer, si_inplace_consumer),
+                (mma_si_consumer, si_corr_producer, pi_mma_producer),
                 si_qk_sf_inplace_producer,
-                (
-                    seqlen_q,
-                    seqlen_k,
-                    all_kv_tiles,
-                    scale,
-                    load_orig_full_mbar_ptr,
-                    load_orig_empty_mbar_ptr,
-                ),
+                (seqlen_q, seqlen_k, all_kv_tiles, scale),
                 (tile_sched, work_tile),
             )
 
@@ -1910,7 +1505,6 @@ class BlackwellPlpAttentionForward:
             tTMEM_LOAD_VECtS1 = thr_tmem_load_vec.partition_S(tStS_vec1)
             tTMEM_LOAD_VECcS = thr_tmem_load_vec.partition_D(tScS_vec)
             lane = tTMEM_LOAD_VECcS[0][0]
-            smem_args = (sQO, sKO, sVO)
             sVecRow0 = cute.make_tensor(
                 sVec.iterator + lane * self.vec_cols, cute.make_layout(self.vec_cols)
             )
@@ -1927,8 +1521,6 @@ class BlackwellPlpAttentionForward:
             tSumO1 = None
             tSumO0 = cute.make_tensor(tmem_ptr + self.tmem_sum0_offset, tOtO0.layout)
             tSumO1 = cute.make_tensor(tmem_ptr + self.tmem_sum1_offset, tOtO0.layout)
-            # No statement reads this value.
-            orig_phase = Int32(0)
             while work_tile.is_valid_tile:
                 curr_block_coord = work_tile.tile_idx
                 head_coord = curr_block_coord[2]
@@ -1953,8 +1545,6 @@ class BlackwellPlpAttentionForward:
                     clamp1 = select_ternary(valid1, 0, row1 - seqlen_q + 1, Int32)
                     row0 = select_ternary(valid0, row0, seqlen_q - 1, Int32)
                     row1 = select_ternary(valid1, row1, seqlen_q - 1, Int32)
-                q_shift0 = Float32(0.0)
-                q_shift1 = Float32(0.0)
                 scale_head = head_coord[1] * heads_k + head_coord[0] // (query_heads // heads_k)
                 work_scales = cute.make_tensor(
                     sVScale.iterator + scale_head * self.head_dim,
@@ -1970,61 +1560,6 @@ class BlackwellPlpAttentionForward:
                         work_scales[thread_idx % 32 * 4 + i] = sVScale[
                             scale_head * self.head_dim + thread_idx % 32 * 4 + i
                         ]
-                s0_corr_consumer, mma_corr_consumer, o0_ready_producer, den0 = self.correction_step(
-                    0,
-                    True,
-                    pv_thr_mma,
-                    tiled_tmem_load_vec,
-                    (tOtO0, sVecRow0, tTMEM_LOAD_VECcS, tSumO0),
-                    smem_args,
-                    (s0_corr_consumer, mma_corr_consumer, o0_ready_producer),
-                    (lane, q_shift0, scale, None),
-                    Float32(0.0),
-                )
-                s1_corr_consumer, mma_corr_consumer, o1_ready_producer, den1 = self.correction_step(
-                    1,
-                    True,
-                    pv_thr_mma,
-                    tiled_tmem_load_vec,
-                    (tOtO1, sVecRow1, tTMEM_LOAD_VECcS, tSumO1),
-                    smem_args,
-                    (s1_corr_consumer, mma_corr_consumer, o1_ready_producer),
-                    (lane, q_shift1, scale, None),
-                    Float32(0.0),
-                )
-                for i in cutlass.range(1, 1, 1, unroll=1):
-                    (
-                        s0_corr_consumer,
-                        mma_corr_consumer,
-                        o0_ready_producer,
-                        den0,
-                    ) = self.correction_step(
-                        0,
-                        False,
-                        pv_thr_mma,
-                        tiled_tmem_load_vec,
-                        (tOtO0, sVecRow0, tTMEM_LOAD_VECcS, tSumO0),
-                        smem_args,
-                        (s0_corr_consumer, mma_corr_consumer, o0_ready_producer),
-                        (lane, q_shift0, scale, None),
-                        den0,
-                    )
-                    (
-                        s1_corr_consumer,
-                        mma_corr_consumer,
-                        o1_ready_producer,
-                        den1,
-                    ) = self.correction_step(
-                        1,
-                        False,
-                        pv_thr_mma,
-                        tiled_tmem_load_vec,
-                        (tOtO1, sVecRow1, tTMEM_LOAD_VECcS, tSumO1),
-                        smem_args,
-                        (s1_corr_consumer, mma_corr_consumer, o1_ready_producer),
-                        (lane, q_shift1, scale, None),
-                        den1,
-                    )
                 s0_corr_consumer, s1_corr_consumer, mma_corr_consumer = self.finish_tile(
                     pv_thr_mma,
                     tiled_tmem_load_vec,
@@ -2036,7 +1571,7 @@ class BlackwellPlpAttentionForward:
                         self.query_output_row(mO, row1, head1),
                         o_row_stride,
                     ),
-                    (valid0, valid1, den0, den1, clamp0, clamp1),
+                    (valid0, valid1, clamp0, clamp1),
                     (partials, curr_block_coord[1][0], lane),
                     tma_info,
                 )
@@ -2254,11 +1789,10 @@ class BlackwellPlpAttentionForward:
         (
             qk_tiled_mma,
             pv_tiled_mma,
-            bias_tiled_mma,
             pv_addrs,
             qk_code_bases,
         ) = mma_args
-        tSrQ, tSrK, tSrSeed, tSrBias, tOrV, tCtQSF, tCtKSF, tStSi, tOtOi, tOrPi = tensor_args
+        tSrQ, tSrK, tCtQSF, tCtKSF, tStSi, tOtOi, tOrPi = tensor_args
         (
             load_q_consumer,
             load_kv_consumer,
@@ -2286,7 +1820,6 @@ class BlackwellPlpAttentionForward:
                 load_q_consumer.advance()
                 q_handle = load_q_consumer.wait_and_advance()
             tSrQi = tSrQ[None, None, None, q_handle.index] if not self.wide_qk else None
-            tSrSeedi = None
             k_handle = load_kv_consumer.wait_and_advance()
             mma_s_producer, qk_gate, other_done = self.mma_qk_stage(
                 stage,
@@ -2296,9 +1829,6 @@ class BlackwellPlpAttentionForward:
                     tSrQi,
                     tSrK[None, None, None, k_handle.index] if not self.wide_qk else None,
                     tStSi,
-                    tSrSeedi,
-                    None,
-                    bias_tiled_mma,
                 ),
                 (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                 (mma_s_producer, qk_gate, other_done),
@@ -2315,9 +1845,6 @@ class BlackwellPlpAttentionForward:
                         tSrQi,
                         tSrK[None, None, None, k_handle.index] if not self.wide_qk else None,
                         tStSi,
-                        tSrSeedi,
-                        None,
-                        bias_tiled_mma,
                     ),
                     (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                     (mma_s_producer, qk_gate, other_done),
@@ -2333,7 +1860,6 @@ class BlackwellPlpAttentionForward:
                     i > 1,
                     (
                         tOrPi,
-                        None,
                         tOtOi,
                     ),
                     (mma_corr_producer, p_mma_consumer),
@@ -2349,9 +1875,6 @@ class BlackwellPlpAttentionForward:
                         tSrQi,
                         tSrK[None, None, None, k_handle.index] if not self.wide_qk else None,
                         tStSi,
-                        tSrSeedi,
-                        None,
-                        bias_tiled_mma,
                     ),
                     (tCtQSF, tCtKSF, q_handle.index, k_handle.index),
                     (mma_s_producer, qk_gate, other_done),
@@ -2366,7 +1889,6 @@ class BlackwellPlpAttentionForward:
                     kv_tiles > 2,
                     (
                         tOrPi,
-                        None,
                         tOtOi,
                     ),
                     (mma_corr_producer, p_mma_consumer),
@@ -2384,7 +1906,6 @@ class BlackwellPlpAttentionForward:
                 kv_tiles > 1,
                 (
                     tOrPi,
-                    None,
                     tOtOi,
                 ),
                 (mma_corr_producer, p_mma_consumer),
@@ -2417,16 +1938,12 @@ class BlackwellPlpAttentionForward:
         """The QK product of one key tile of one stage: one product per scale-factor chunk, or
         the three products of `wide_qk`. Each stage copies its Q scale factors to tensor memory
         on its first key tile; stage 0 copies the K scale factors of every key tile."""
-        tSrQi, tSrK, tStSi, tSrSeedi, tSrBias, bias_tiled_mma = tensor_args
+        tSrQi, tSrK, tStSi = tensor_args
         (tCtQSF, copy_q, sq, dq), (tCtKSF, copy_k, sk, dk), q_index, k_index = scale_args
         mma_si_producer, qk_gate, other_done = pipeline_args
         qk_tiled_mma = cutlass.new_from_mlir_values(
             tiled_mma, cutlass.extract_mlir_values(tiled_mma)
         )
-        bias_mma = cutlass.new_from_mlir_values(
-            bias_tiled_mma, cutlass.extract_mlir_values(bias_tiled_mma)
-        )
-        bias_mma.set(tcgen05.Field.ACCUMULATE, False)
         # The scale-factor columns are free once the other stage's product is complete,
         # the score tile once that stage's softmax warpgroup has read its scores.
         if cutlass.const_expr(first_k_tile):
@@ -2483,19 +2000,19 @@ class BlackwellPlpAttentionForward:
         """The PV product of one key tile of one stage. The rows of the value tile behind the
         value channels leave the weighted row sums of P in the columns behind the stage's
         accumulator."""
-        tOrPi, tOrVi, tOtOi = tensor_args
+        tOrPi, tOtOi = tensor_args
         mma_corr_producer, pi_mma_consumer = pipeline_args
         pv_tiled_mma = cutlass.new_from_mlir_values(
             tiled_mma, cutlass.extract_mlir_values(tiled_mma)
         )
         if cutlass.const_expr(self.wide_qk):
-            cute.arch.inline_ptx("barrier.cta.sync {$r0}, 160;", read_only_args=[raw_args[0][4]])
+            cute.arch.inline_ptx("barrier.cta.sync {$r0}, 160;", read_only_args=[raw_args[0][3]])
             pi_handle = pi_mma_consumer.wait_and_advance(cutlass.Boolean(True))
         else:
             pi_handle = pi_mma_consumer.wait_and_advance()
         _tmem_acquire()
         num_kphases = cute.size(tOrPi, mode=[2])
-        (o_addr, p_addr, stages_addr, p_tail_barrier, _), v_index = raw_args
+        (o_addr, p_addr, stages_addr, _), v_index = raw_args
         keys = TILE // num_kphases
         # FP32 accumulator, E4M3 operands, both K-major, N, M.
         idesc = (
@@ -2562,9 +2079,6 @@ class BlackwellPlpAttentionForward:
             mma_si_consumer,
             si_corr_producer,
             pi_mma_producer,
-            inplace_producer,
-            inplace_consumer,
-            load_kb_consumer,
             qk_sf_inplace_producer,
         ) = pipeline_args
         (
@@ -2576,17 +2090,7 @@ class BlackwellPlpAttentionForward:
             p_shape,
             carry_copies,
         ) = atom_args
-        (
-            tTMEM_LOADtS,
-            sVecRow,
-            tTMEM_STOREtP,
-            sKBias,
-            sf_table,
-            sPSF_words,
-            rP_kept,
-            p_tail_barrier,
-            p_smem,
-        ) = tensor_args
+        tTMEM_LOADtS, sVecRow, tTMEM_STOREtP, p_smem = tensor_args
         neg_inf = -Float32.inf
 
         mma_si_consumer.wait_and_advance(si_peek_status)
@@ -2630,17 +2134,7 @@ class BlackwellPlpAttentionForward:
                         idx < last_valid_keys, rS[idx], Float32(-3.402823466e38), Float32
                     )
 
-        mult = Float32(LOG2_E)
-        mult = q_mult * Float32(LOG2_E)
-
-        rVec = cute.make_rmem_tensor(vec_shape, self.acc_dtype)
-        rVec_i32 = cute.recast_tensor(rVec, dtype=Int32)
-        for c in cutlass.range_constexpr(self.vec_cols):
-            rVec_i32[c] = Int32(0)
-        lite_max = neg_inf
-
         # The largest score of the tile.
-        tile_max = lite_max * q_mult
         if cutlass.const_expr(self.wide_qk and prepared_step == 1):
             tile_max = reduced_score_max
         else:
@@ -2665,7 +2159,6 @@ class BlackwellPlpAttentionForward:
                 Float32((LOG2_P8_SCALE_SPLIT + E4M3_EXPONENT_BIAS) * E4M3_CODES_PER_OCTAVE)
                 - row_max * direct_mult
             )
-            new_row_max = Float32(0.0)
         else:
             delta_raw = row_peak - row_max
             if cutlass.const_expr(prepared_step == 0):
@@ -2701,16 +2194,9 @@ class BlackwellPlpAttentionForward:
                 offset = select_ternary(
                     relative, _reference_top(raw_headroom, code_mult), offset, Float32
                 )
-            new_row_max = Float32(0.0)
 
-        minus_max = (0.0 - new_row_max) * LOG2_E
-
-        rP = rP_kept
         rP = cute.make_rmem_tensor(p_shape, self.acc_dtype)
         rP_i32 = cute.recast_tensor(rP, dtype=Int32)
-        # No statement reads these values.
-        sf_bytes = Int64(0)
-        sf2_bytes = Int64(0)
         if cutlass.const_expr(not range_path):
             for index in range(0, TILE, 4):
                 low = cute.arch.fma_packed_f32x2(
@@ -2725,7 +2211,7 @@ class BlackwellPlpAttentionForward:
                 )
                 rP_i32[index // 4] = _pack_float8_codes(low, high)
         else:
-            row_sum = self.pack_fp8(rS, minus_max, rP_i32, row_sum, code_mult, offset)
+            row_sum = self.pack_fp8(rS, rP_i32, row_sum, code_mult, offset)
 
         pi_handle = pi_mma_producer.acquire_and_advance()
         _tmem_acquire()
@@ -2767,14 +2253,11 @@ class BlackwellPlpAttentionForward:
             mma_si_consumer,
             si_corr_producer,
             pi_mma_producer,
-            inplace_producer,
-            inplace_consumer,
-            load_kb_consumer,
             qk_sf_inplace_producer,
         )
         return stats_args, pipeline_args
 
-    def pack_fp8(self, rS, minus_max, rP_i32, row_sum, mult, offset):
+    def pack_fp8(self, rS, rP_i32, row_sum, mult, offset):
         """P of one tile as E4M3 bytes, four keys per word. Returns `row_sum` as it is: the
         tensor core sums the probabilities.
 
@@ -2842,36 +2325,26 @@ class BlackwellPlpAttentionForward:
     def softmax(
         self,
         stage: Int32,
-        p_tail_barrier: cute.Pointer,
         qk_thr_mma: cute.ThrMma,
         tensor_args: Tuple,
         pipeline_args: Tuple,
-        inplace_args: Tuple,
         qk_sf_inplace_producer: pipeline.PipelineProducer,
         value_args: Tuple,
         sched_args: Tuple,
     ):
         (
             tStS,
-            sPSF_words,
             mQMult,
-            sKBias,
-            mSfTable,
-            sSfTable,
             sVec,
             mQ,
-            mQShift,
-            sQO,
-            sKO,
             pv_thr_mma,
             tOtO0,
             q_sf_tensor,
             ksf_bounds,
             q_codes_smem,
         ) = tensor_args
-        mma_si_consumer, si_corr_producer, pi_mma_producer, load_kb_consumer = pipeline_args
-        inplace_producer, inplace_consumer = inplace_args
-        seqlen_q, seqlen_k, all_kv_tiles, scale, orig_full_ptr, orig_empty_ptr = value_args
+        mma_si_consumer, si_corr_producer, pi_mma_producer = pipeline_args
+        seqlen_q, seqlen_k, all_kv_tiles, scale = value_args
         tile_sched, work_tile = sched_args
         global_last_keys = seqlen_k - (all_kv_tiles - 1) * TILE
         p_smem = q_codes_smem + stage * PACKED_K_BYTES
@@ -2910,37 +2383,12 @@ class BlackwellPlpAttentionForward:
         )
         tScS_P = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, p_layout))
 
-        tmem_load_atom = cute.make_copy_atom(
-            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), self.acc_dtype
-        )
         full_score_atom = cute.make_copy_atom(
             tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(64)), self.acc_dtype
         )
         tiled_tmem_load = tcgen05.make_tmem_copy(full_score_atom, tStSi)
         thr_tmem_load = tiled_tmem_load.get_slice(thread_idx)
         tTMEM_LOADtS = thr_tmem_load.partition_S(tStSi)
-        # The same scores as two loads: the last 32 columns and the 96 before them. No statement
-        # issues these loads.
-        tail_layout = cute.make_layout((TILE, 32))
-        head_layout = cute.make_layout((TILE, 96))
-        tStS_tail = cute.make_tensor(
-            tStSi.iterator + 96, cute.composition(tStSi.layout, tail_layout)
-        )
-        tScS_tail = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, tail_layout))
-        tStS_head = cute.make_tensor(tStSi.iterator, cute.composition(tStSi.layout, head_layout))
-        tScS_head = cute.make_tensor(tScS.iterator, cute.composition(tScS.layout, head_layout))
-        load_tail = tcgen05.make_tmem_copy(tmem_load_atom, tStS_tail)
-        thr_load_tail = load_tail.get_slice(thread_idx)
-        load_head = tcgen05.make_tmem_copy(tmem_load_atom, tStS_head)
-        thr_load_head = load_head.get_slice(thread_idx)
-        split_load = (
-            load_tail,
-            thr_load_tail.partition_S(tStS_tail),
-            thr_load_tail.partition_D(tScS_tail).shape,
-            load_head,
-            thr_load_head.partition_S(tStS_head),
-            thr_load_head.partition_D(tScS_head).shape,
-        )
         half_layout = cute.make_layout((TILE, 64))
         half_score_layout = cute.composition(tStSi.layout, half_layout)
         lo_score = cute.make_tensor(tStSi.iterator, half_score_layout)
@@ -2982,18 +2430,10 @@ class BlackwellPlpAttentionForward:
             sVec.iterator + (stage * TILE + lane) * self.vec_cols, cute.make_layout(self.vec_cols)
         )
 
-        # The warpgroup's part of the scale-factor table in shared memory.
-        sf_table = cute.make_tensor(
-            sSfTable.iterator + stage * 4 * SF_TABLE_ROWS,
-            cute.make_layout((4, SF_TABLE_ROWS), stride=(1, 4)),
-        )
         # The first QK product of stage 0 waits for softmax1's signal that it has read its scores;
         # nothing was produced yet, so softmax1 signals once up front.
         if stage == 1:
             self.signal_score_read(stage, qk_sf_inplace_producer)
-        rP_kept = None
-        # Key tiles this CTA has gone through. No statement reads the count.
-        orig_base = Int32(0)
         while work_tile.is_valid_tile:
             curr_block_coord = work_tile.tile_idx
             first_kv, kv_tiles = self.key_tile_range(curr_block_coord[1][0], all_kv_tiles)
@@ -3016,7 +2456,6 @@ class BlackwellPlpAttentionForward:
                 + Float32(lane % ROW_REFERENCE_PHASES) * Float32(SCORE_STEPS / 8.0)
             ) / row_mult
             code_mult = Float32(0.0)
-            q_mult = row_mult * Float32(1.0 / MMA_UNIT)
             # The row multiplier in steps: score * q_mult is a number of steps.
             q_mult, code_mult = cute.arch.mul_packed_f32x2(
                 (row_mult, row_mult), (Float32(STEP), Float32(2.0 * STEP))
@@ -3040,17 +2479,7 @@ class BlackwellPlpAttentionForward:
                 tTMEM_STOREcP.shape,
                 carry_copies,
             )
-            tensor_args_ = (
-                tTMEM_LOADtS,
-                sVecRow,
-                tTMEM_STOREtP,
-                sKBias,
-                sf_table,
-                sPSF_words,
-                rP_kept,
-                p_tail_barrier,
-                p_smem,
-            )
+            tensor_args_ = (tTMEM_LOADtS, sVecRow, tTMEM_STOREtP, p_smem)
             stats_args = (Float32(0.0), -Float32.inf, Float32(0.0), -Float32.inf)
             reference_scale = Float32(0.125)
             si_peek_status = mma_si_consumer.try_wait()
@@ -3059,9 +2488,6 @@ class BlackwellPlpAttentionForward:
                 mma_si_consumer,
                 si_corr_producer,
                 pi_mma_producer,
-                inplace_producer,
-                inplace_consumer,
-                load_kb_consumer,
                 qk_sf_inplace_producer,
             )
             reference_scale = octave_mult
@@ -3102,9 +2528,6 @@ class BlackwellPlpAttentionForward:
                 mma_si_consumer,
                 si_corr_producer,
                 pi_mma_producer,
-                inplace_producer,
-                inplace_consumer,
-                load_kb_consumer,
                 qk_sf_inplace_producer,
             ) = pipeline_args_
             if cutlass.const_expr(self.tail_config is not None):
@@ -3112,7 +2535,6 @@ class BlackwellPlpAttentionForward:
                     si_corr_producer = self.publish_tail_reference(
                         si_corr_producer, sVecRow, stats_args[1], reference_scale
                     )
-            orig_base = orig_base + kv_tiles
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
 
@@ -3177,32 +2599,13 @@ class BlackwellPlpAttentionForward:
         cute.copy(store_sums, sums, sum_dst)
 
     @cute.jit
-    def correction_step(
-        self,
-        stage: int,
-        is_first: bool,
-        thr_mma: cute.ThrMma,
-        tiled_tmem_load_vec: cute.TiledCopy,
-        tensor_args: Tuple,
-        smem_args: Tuple,
-        pipeline_args: Tuple,
-        value_args: Tuple,
-        den_exact: Float32,
-    ):
-        """Return the pipeline ends and `den_exact` as they are. The softmax warps bring the PV
-        accumulator to each new row reference themselves."""
-        tOtO, sVecRow, tTMEM_LOAD_VECcS, sum_base = tensor_args
-        si_corr_consumer, mma_corr_consumer, o_ready_producer = pipeline_args
-        return si_corr_consumer, mma_corr_consumer, o_ready_producer, den_exact
-
-    @cute.jit
     def finish_tile(
         self, thr_mma, load_vec, accumulators, shared, states, output, rows, tail, tma_info=None
     ):
         partials, slot, lane = tail
         if cutlass.const_expr(self.tail_config is not None):
             if slot > 0:
-                valid0, valid1, den0, den1, _, _ = rows
+                valid0, valid1, _, _ = rows
                 partial_index = slot - 1
                 partial_offset = (partial_index * (2 * TILE) + lane) * PARTIAL_ROW_PITCH
                 base = partials.iterator + cute.assume(partial_offset, divby=8)
@@ -3217,7 +2620,7 @@ class BlackwellPlpAttentionForward:
                     shared,
                     states,
                     (gO0, gO1, PARTIAL_ROW_PITCH),
-                    (valid0, valid1, den0, den1, Int32(0), Int32(0)),
+                    (valid0, valid1, Int32(0), Int32(0)),
                     True,
                 )
             else:
@@ -3247,14 +2650,13 @@ class BlackwellPlpAttentionForward:
         sVecRow0, sVecRow1, coords, sVScale, stage_rows = shared
         s0_corr_consumer, s1_corr_consumer, mma_corr_consumer = states
         gO0, gO1, o_row_stride = output
-        valid0, valid1, den0, den1, clamp0, clamp1 = rows
+        valid0, valid1, clamp0, clamp1 = rows
         s0_corr_consumer, mma_corr_consumer = self.correction_epilog(
             thr_mma,
             load_vec,
             (tOtO0, sVecRow0, coords, gO0, sVScale),
             (s0_corr_consumer, mma_corr_consumer),
             valid0,
-            den0,
             tSumO0,
             stage_rows,
             o_row_stride,
@@ -3268,7 +2670,6 @@ class BlackwellPlpAttentionForward:
             (tOtO1, sVecRow1, coords, gO1, sVScale),
             (s1_corr_consumer, mma_corr_consumer),
             valid1,
-            den1,
             tSumO1,
             stage_rows,
             o_row_stride,
@@ -3306,7 +2707,6 @@ class BlackwellPlpAttentionForward:
         tensor_args: Tuple,
         pipeline_args: Tuple,
         row_valid,
-        den_exact: Float32,
         sum_base=None,
         stage_rows=None,
         row_stride=None,

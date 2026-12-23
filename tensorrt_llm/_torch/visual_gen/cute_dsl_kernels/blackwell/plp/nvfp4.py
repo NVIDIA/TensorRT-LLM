@@ -47,7 +47,6 @@ from .constants import (
     PACKED_QUERY_ROWS_PER_HEAD,
     PARTIAL_ROW_PITCH,
     SEED_WIDTH,
-    SF_UNIT,
     TILE,
     V8_SCALE,
 )
@@ -110,37 +109,31 @@ class PlpInputs:
     q:   (B, S_q, H_q, D) BF16 originals; H_q = H_k * h_r, query head h reads KV head h // h_r
     v_scale: (B, H_k, D) FP32;  scale: softmax scale of the original scores
 
-    The kernel takes the other fields as launch arguments and does not read them: v_sf (a
-    one-byte placeholder), the original rows k and v_unit ((B, S_k, H_k, D) BF16), q_shift,
-    k_bias ((B, H_q, S_kp) FP32) and the operands of a bias product, q_seed and k_bias16
-    ((SEED_WIDTH) BF16). The launcher takes the numbers of keys and of KV heads from the shape
-    of k.
+    The kernel does not read the elements of q, and it does not read scale.
+    k: (B, S_k, H_k, D) BF16 originals. The launcher takes the numbers of keys and of KV heads
+        from its shape. The kernel does not get k.
+    v_sf: one byte. It stands in for packed_q4 and packed_qsf when the query tail is not packed.
+    q_seed: (SEED_WIDTH) BF16. It stands in for the partial rows when the last wave of work
+        tiles is not split.
 
     packed_kv and kv_bound (from `plp_prepare`): per (batch, KV head, 128-key tile) a slot of
     PACKED_KV_SLOT bytes with that tile's K codes, K scales and value rows, and the key bound
     word of the slot (int32). The slots of a KV head hold its keys in
     groups of decreasing weight factor (group edges KEY_GROUP_OCTAVES of the preparation
     kernels), each group in key order: the kernel takes the keys with the largest weight
-    factors first. It reads K and V from the slots only: k4, k_sf and v4 are one-byte
-    placeholders. `wide_qk` says the K codes of the slots are 128-byte swizzled rows, which the
+    factors first. It reads K and V from the slots only.
+    `wide_qk` says the K codes of the slots are 128-byte swizzled rows, which the
     kernel built with wide_qk reads, instead of 32-byte swizzled panels. packed_q4 and
     packed_qsf hold the packed query tail (`_pack_query_tail`), or None.
     """
 
     q: torch.Tensor
     k: torch.Tensor
-    v_unit: torch.Tensor
     q4: torch.Tensor
     q_sf: torch.Tensor
-    k4: torch.Tensor
-    k_sf: torch.Tensor
-    v4: torch.Tensor
     v_sf: torch.Tensor
     q_mult: torch.Tensor
-    q_shift: torch.Tensor
-    k_bias: torch.Tensor
     q_seed: torch.Tensor
-    k_bias16: torch.Tensor
     v_scale: torch.Tensor
     scale: float
     packed_kv: torch.Tensor | None = None
@@ -163,7 +156,6 @@ class _CacheKey(NamedTuple):
 
 
 _COMPILE_CACHE: dict = {}
-_SF_TABLES: dict = {}
 _PARTIAL_ROWS: dict = {}
 
 
@@ -176,28 +168,6 @@ def _partial_rows(device: torch.device, size: int) -> torch.Tensor:
         rows = torch.empty(size, dtype=torch.bfloat16, device=device)
         _PARTIAL_ROWS[(device, size)] = rows
     return rows
-
-
-def _sf_table(device: torch.device) -> torch.Tensor:
-    """Per non-negative E4M3 byte with value s: log2(SF_UNIT / s), s / SF_UNIT, SF_UNIT / s
-    and an unused column."""
-    table = _SF_TABLES.get(device)
-    if table is None:
-        values = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).double()
-        usable = torch.isfinite(values) & (values > 0)
-        values = torch.where(usable, values, torch.ones_like(values))
-        table = torch.stack(
-            (
-                (SF_UNIT / values).log2(),
-                values / SF_UNIT,
-                SF_UNIT / values,
-                torch.zeros_like(values),
-            ),
-            dim=1,
-        )
-        table = (table * usable[:, None]).float().to(device).contiguous()
-        _SF_TABLES[device] = table
-    return table
 
 
 _MAX_VIEW_ELEMENTS = 2**31 - 16
@@ -293,21 +263,10 @@ def cute_dsl_fmha_plp_fwd(
     e4m3 = cutlass.Float8E4M3FN
     operands = (
         view(inputs.q4, fp4),
-        view(inputs.k4, fp4),
         view(inputs.q_sf, e4m3),
-        view(inputs.k_sf, e4m3),
-        view(inputs.v4, e4m3),
-        view(inputs.v_sf, e4m3),
         view(inputs.q),
-        view(inputs.k),
-        view(inputs.v_unit),
         view(inputs.q_mult),
-        view(inputs.q_shift),
-        view(inputs.k_bias),
-        view(inputs.q_seed),
-        view(inputs.k_bias16),
         view(inputs.v_scale),
-        view(_sf_table(o.device)),
         view(o),
     )
     scale = cute_typing.Float32(inputs.scale)
@@ -489,10 +448,8 @@ def plp_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
     """Operands of the kernel from (B, S, H, D) BF16 queries, keys and values, produced by GPU
     kernels.
 
-    `q`, `k` and `v` are kept by reference in the fields of the result for the original rows;
-    the attention kernel does not read those of `k` and `v`. K and V are written straight into
-    the slots the kernel reads (`packed_kv`, `kv_bound`), and `k4`, `k_sf` and `v4` are
-    one-byte placeholders.
+    `q` and `k` are kept by reference in the fields of the result. K and V are written
+    straight into the slots the kernel reads (`packed_kv`, `kv_bound`).
 
     A batch of more than one entry needs S_q x H_q to be a multiple of 4; another batch raises
     NotImplementedError.
@@ -528,8 +485,6 @@ def plp_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
     q4 = empty((batch, num_queries, heads_q, HEAD_DIM), torch.uint8)
     q_sf = empty((batch, heads_q, queries_padded * 2 * HEAD_DIM // NVFP4_SF_VEC), torch.uint8)
     q_mult = empty((batch, num_queries, heads_q), torch.float32)
-    # The kernel reads K and V from the packed slots.
-    k4 = k_sf = v4 = empty((1,), torch.uint8)
     v_scale = empty((batch, heads_k, HEAD_DIM), torch.float32)
     q_row_max = empty((heads_q,), torch.float32)
     k_row_max = empty((heads_k,), torch.float32)
@@ -769,22 +724,14 @@ def plp_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
                 # second stream's kernels go first: the queries' grid would take every SM.
                 side.wait_stream(main_stream)
             kernels[name](*args)
-    unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
     prepared = PlpInputs(
         q=q,
         k=k,
-        v_unit=v,
         q4=q4,
         q_sf=q_sf,
-        k4=k4,
-        k_sf=k_sf,
-        v4=v4,
         v_sf=empty((1,), torch.uint8),
         q_mult=q_mult,
-        q_shift=q_mult,
-        k_bias=unused_bias,
         q_seed=unused_rows,
-        k_bias16=unused_rows,
         v_scale=v_scale,
         scale=HEAD_DIM**-0.5,
     )
