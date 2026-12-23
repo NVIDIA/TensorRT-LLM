@@ -109,8 +109,8 @@ def _build(spec, seed):
 def _build_join(spec, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
     t, h, dtype = spec["tokens"], spec["hidden"], spec["dtype"]
-    # One message of 2 T rows, as the all-reduce returns it: the routed sums, then the shared rows.
-    message = _rows(g, 2 * t, h, dtype)
+    paired = spec.get("paired", False)
+    message = _rows(g, (3 if paired else 2) * t, h, dtype)
     residual = _rows(g, t, h)
     shared_weight, norm_weight, next_weight = _weight(g, h), _weight(g, h), _weight(g, h)
     branch_coeff, residual_coeff = gate_coefficients(
@@ -118,7 +118,7 @@ def _build_join(spec, seed):
     )
     return (
         message[:t],
-        message[t:],
+        message[t:].view(2, t, h) if paired else message[t:],
         shared_weight,
         residual,
         norm_weight,

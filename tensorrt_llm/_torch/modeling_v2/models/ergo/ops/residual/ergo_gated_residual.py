@@ -118,6 +118,7 @@ def _gated_residual_kernel(
     expert_scales,
     WRITE_MXFP8: tl.constexpr,
     USE_PDL: tl.constexpr,
+    shared_peer_ptr,
 ):
     """One residual join and the pre-norm that follows it, for one row.
 
@@ -137,6 +138,10 @@ def _gated_residual_kernel(
     branch = raw.to(tl.float32)
     if HAS_SHARED:
         shared = tl.load(shared_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        if shared_peer_ptr is not None:
+            peer = tl.load(shared_peer_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            # Preserve the BF16 rounding between the FP32 sum and the shared RMSNorm.
+            shared = (shared + peer).to(raw.dtype).to(tl.float32)
         shared_ms = tl.sum(shared * shared, axis=0) / HIDDEN
         shared_weight = tl.load(shared_weight_ptr + offs, mask=mask, other=0.0)
         shared = shared * tl.rsqrt(shared_ms + eps) * shared_weight
@@ -283,6 +288,7 @@ def _launch_gated_residual(
             *operands,
             expert_data=data,
             expert_scales=scales,
+            shared_peer_ptr=shared[1] if has_shared and shared.ndim == 3 else None,
             WRITE_MXFP8=expert_input is not None,
             USE_PDL=enable_pdl,
             launch_pdl=enable_pdl,
@@ -553,6 +559,10 @@ class ErgoFeedForwardJoin(OpWrapper):
             spec=dict(tokens=257, hidden=8192, dtype=torch.bfloat16),
         ),
         Cell(
+            why="two shared expert partials before normalization",
+            spec=dict(tokens=72, hidden=8192, dtype=torch.bfloat16, paired=True),
+        ),
+        Cell(
             why="one decode token",
             spec=dict(tokens=1, hidden=8192, dtype=torch.bfloat16),
         ),
@@ -560,7 +570,8 @@ class ErgoFeedForwardJoin(OpWrapper):
 
     note = """
     Under attention TP `routed` and `shared` are the two row ranges of one all-reduced message;
-    under attention DP `routed` is the reduce-scatter's output and `shared` the rank's own.
+    under attention DP `shared` can also be the two BF16 contributions [2, T, H] to this
+    rank's rows. The join adds them in FP32 and rounds to BF16 before normalization.
     Neither is copied before the kernel reads it. The branch is rounded to the activation dtype before its
     norm, as the feed-forward's output is; a sum that sits on a rounding boundary can land one
     unit away from the composition's, which moves that element of the stream by the same unit
@@ -619,6 +630,8 @@ class ErgoFeedForwardJoin(OpWrapper):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """fp64 throughout, rounded at the composition's three rounding points: the branch to
         the activation dtype, the stream to fp32, the pre-norm to the activation dtype."""
+        if shared.ndim == 3:
+            shared = shared.sum(0, dtype=torch.float32).to(shared.dtype)
         branch = (routed.double() + _rmsnorm_fp64(shared, shared_weight, eps)).to(routed.dtype)
         n = _rmsnorm_fp64(branch, norm_weight, eps)
         stream = (branch_coeff.double() * n + residual_coeff.double() * residual.double()).float()
@@ -646,7 +659,12 @@ class ErgoFeedForwardJoin(OpWrapper):
             "routed and shared arrive in the activation dtype: the kernel rounds their sum to "
             "the dtype it reads `routed` in"
         )
-        assert routed.shape == residual.shape and shared.shape == residual.shape
+        assert routed.shape == residual.shape
+        if shared.ndim == 3:
+            assert shared.shape == (2, *residual.shape) and shared.dtype == torch.bfloat16
+            assert prefill_sms == 0
+        else:
+            assert shared.shape == residual.shape
         assert routed.is_contiguous() and shared.is_contiguous(), (
             "each is a contiguous row range: the kernel indexes it by row"
         )

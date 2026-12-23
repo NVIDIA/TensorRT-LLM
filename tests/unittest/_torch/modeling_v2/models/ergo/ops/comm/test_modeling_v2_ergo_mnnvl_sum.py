@@ -71,10 +71,11 @@ def test_reduce_scatter_accumulates_bf16_parts_in_fp32(cell, monkeypatch):
         return parts.narrow(1, sum(splits[:rank]), splits[rank]).contiguous()
 
     monkeypatch.setattr(torch.ops.trtllm, "alltoallv_tokens", exchange, raising=False)
+    defer_sum = cell.spec.get("defer_sum", False)
     for rank, block in enumerate(parts.split(counts, dim=1)):
-        ergo_reduce_scatter.is_valid(x, sizes, group, rank)
-        result = ergo_reduce_scatter(x, sizes, group, rank)
-        expected = ergo_reduce_scatter.reference(block.unbind())
+        ergo_reduce_scatter.is_valid(x, sizes, group, rank, defer_sum=defer_sum)
+        result = ergo_reduce_scatter(x, sizes, group, rank, defer_sum=defer_sum)
+        expected = ergo_reduce_scatter.reference(block.unbind(), defer_sum=defer_sum)
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 

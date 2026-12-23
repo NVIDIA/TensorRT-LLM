@@ -687,6 +687,7 @@ class LayerTarget:
     _use_prefill_experts = False
     _use_row_join = False
     _pdl_join_rows = range(0)
+    _paired_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
 
@@ -1286,7 +1287,13 @@ class LayerTarget:
                 )
             elif group is not None:
                 partial = cublas_mm(up, L.shared_down)
-                shared = ergo_reduce_scatter(partial, sizes, group, core.rank - group[0])
+                shared = ergo_reduce_scatter(
+                    partial,
+                    sizes,
+                    group,
+                    core.rank - group[0],
+                    defer_sum=side is not None and num_tokens in self._paired_join_rows,
+                )
                 del partial
             else:
                 shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
