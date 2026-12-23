@@ -75,6 +75,7 @@ server_config_extra:
 worker_config:
   gen:
     modeling_v2: require
+    disable_mm_encoder: true
     trust_remote_code: true
     tensor_parallel_size: 1
     moe_expert_parallel_size: 1
@@ -91,8 +92,6 @@ worker_config:
     cuda_graph_config:
       enable_padding: true
       batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 104, 112, 120, 128, 136, 144, 152, 160]
-    prefill_cuda_graph_backend: breakable
-    prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192]
     scheduler_config:
       max_gen_init_admissions_per_pass: 1
     moe_config:
@@ -121,6 +120,7 @@ worker_config:
       draft_lm_head_dtype: mxfp8
   ctx:
     modeling_v2: require
+    disable_mm_encoder: true
     trust_remote_code: true
     tensor_parallel_size: 1
     moe_expert_parallel_size: 1
