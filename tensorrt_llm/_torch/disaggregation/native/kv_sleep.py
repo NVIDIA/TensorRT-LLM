@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING, Literal
 
 import zmq
 
+from tensorrt_llm.logger import logger
+
 from .registration import kv_probe_capacity
 
 if TYPE_CHECKING:
@@ -161,11 +163,13 @@ class SleepWriterTracker:
         self.pending: dict[tuple[int, int], _UnprovenWriter] = {}
         self._overflowed = False
         self._unsent: OrderedDict[tuple[int, int], set[str]] = OrderedDict()
+        self._live_cancels: OrderedDict[int, set[str]] = OrderedDict()
         self._next_service_retry = 0.0
         self._changed = threading.Condition()
         self._next_retry = 0.0
         self._probe: threading.Thread | None = None
         self._probe_offset = 0
+        self._reap_at: float | None = None
 
     def __bool__(self) -> bool:
         with self._changed:
@@ -183,6 +187,8 @@ class SleepWriterTracker:
         """Keep unproven publications after logical failure, under the session lock."""
         from .transfer import SessionStatus, WriteMetaType
 
+        with self._changed:
+            self._live_cancels.pop(session.disagg_request_id, None)
         if session.status == SessionStatus.TRANSFERRED or session._uses_legacy_bounce:
             return ()
         pending: dict[tuple[int, int], set[tuple[WriteMetaType, bytes]]] = {}
@@ -277,16 +283,70 @@ class SleepWriterTracker:
                 if record is not None and (missing := record.endpoints & endpoints):
                     self._unsent[key] = missing
 
+    def routes_changed(self) -> None:
+        """Schedule cleanup on the executor after a mapping is removed or replaced."""
+        self._reap_at = 0.0
+
+    def reap_dealers(self, receiver: Receiver, *, force: bool = False) -> None:
+        """Close superseded request sockets on the executor thread after their last user."""
+        due = self._reap_at
+        if due is None or (not force and time.monotonic() < due):
+            return
+        # The probe thread can invalidate a mapping, but only the executor closes sockets.
+        with receiver._sessions_lock, self._changed:
+            unused = set(receiver._dealers)
+            for peer in receiver._sender_ep_instance_map.values():
+                unused.difference_update(peer.sender_endpoints)
+            unmapped = len(unused)
+            if unused:
+                for rid, entry in receiver._sessions.items():
+                    session = receiver._resolve_session_entry(rid, entry)
+                    if session is not None:
+                        unused.difference_update(session._sender_endpoints)
+                for record in self.pending.values():
+                    unused.difference_update(record.endpoints)
+            self._reap_at = (
+                time.monotonic() + self._WAIT_SECONDS if len(unused) < unmapped else None
+            )
+            retired = [receiver._dealers.pop(endpoint) for endpoint in unused]
+        for dealer in retired:
+            try:
+                dealer.stop()
+            except zmq.ZMQError as error:
+                logger.warning(f"Failed to close retired KV dealer at {dealer.endpoint}: {error}")
+
+    def update_live_cancels(self, session: RxSession, targets: set[str], sent: set[str]) -> None:
+        """A live receive may need its cancellation delivered before close can succeed."""
+        with self._changed:
+            if session._closed:
+                return
+            rid = session.disagg_request_id
+            remaining = (self._live_cancels.get(rid, set()) | targets) - sent
+            if remaining:
+                self._live_cancels[rid] = remaining
+            else:
+                self._live_cancels.pop(rid, None)
+
     def retry_unsent(self, receiver: Receiver) -> None:
         """Retry only backpressured cancels during serving, without filling a dead peer's queue."""
-        if not self._unsent or time.monotonic() < self._next_service_retry:
+        if not self._unsent and not self._live_cancels:
+            return
+        if time.monotonic() < self._next_service_retry:
             return
         with self._changed:
             self._next_service_retry = time.monotonic() + self._WAIT_SECONDS
+            live = [
+                self._live_cancels.popitem(last=False)
+                for _ in range(min(16, len(self._live_cancels)))
+            ]
             batch = []
             for _ in range(min(16, len(self._unsent))):
                 key, endpoints = self._unsent.popitem(last=False)
                 batch.append((key, endpoints, self.pending[key].receiver_identity))
+        for rid, endpoints in live:
+            session = receiver._get_session(rid)
+            if session is not None and not session._closed:
+                receiver.send_cancel_to_senders(rid, endpoints, nonblocking=True)
         for key, endpoints, identity in batch:
             sent = receiver.send_cancel_to_senders(
                 key[0], endpoints, nonblocking=True, receiver_identity=identity
@@ -379,6 +439,7 @@ class SleepWriterTracker:
                                 and endpoint in peer.sender_endpoints
                             ):
                                 del receiver._sender_ep_instance_map[bootstrap]
+                                self.routes_changed()
                         self.quiesced(*key)
         except (TimeoutError, zmq.ZMQError):
             # Silence is not proof of retirement.

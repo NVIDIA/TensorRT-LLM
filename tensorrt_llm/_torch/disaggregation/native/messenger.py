@@ -147,11 +147,12 @@ class ZMQMessenger(MessengerInterface):
                     return
             self._stop_event.wait(0.001)
 
-    def try_send(self, messages: list[bytes]) -> bool:
+    def try_send(self, messages: list[bytes], *, wait_for_lock: bool = False) -> bool:
         """Queue one DEALER message without waiting for transport capacity.
 
         Args:
             messages: Complete multipart message to queue.
+            wait_for_lock: Serialize with another local send without waiting for peer capacity.
 
         Returns:
             False on backpressure; the caller retains responsibility for retry.
@@ -161,9 +162,11 @@ class ZMQMessenger(MessengerInterface):
         """
         if self._mode != "DEALER":
             raise ValueError("try_send requires a DEALER socket")
-        if not self._lock.acquire(blocking=False):
+        if not self._lock.acquire(blocking=wait_for_lock):
             return False
         try:
+            if self._closed:
+                return False
             try:
                 self._socket.send_multipart(messages, flags=zmq.DONTWAIT)
             except zmq.Again:

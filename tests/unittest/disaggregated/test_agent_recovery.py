@@ -320,6 +320,8 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     receiver._registrations = {}
     receiver._rank_info_timeout_s = 10
     receiver._rank_info_auth_key = sender._rank_info_auth_key
+    receiver._dealers = {}
+    receiver._sessions = {}
     info = SimpleNamespace(instance_name="ctx", sender_endpoints=["ctx0"])
     sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
 
@@ -439,6 +441,8 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     assert info.shared_ucx_progress
 
     receiver._refresh_registrations = {"ctx-info"}
+    old_route = Mock()
+    receiver._dealers["ctx0"] = old_route
     old_ack = deliver(frames[-1])
     with monkeypatch.context() as patch:
         patch.setattr(
@@ -449,10 +453,40 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         patch.setattr(transfer, "receive_ready_replies", Mock(side_effect=TimeoutError))
         with pytest.raises(transfer.PeerRegistrationError, match="timed out"):
             receiver._get_sender_info(params)
-    info = SimpleNamespace(instance_name="replacement", sender_endpoints=["ctx-new"])
-    sender._messenger.endpoint = "ctx-new"
-    assert receiver._get_sender_info(params) is info
-    connect.assert_called_with(mode="DEALER", endpoint="ctx-new")
+    assert receiver._dealers == {"ctx0": old_route}
+    old_route.stop.assert_not_called()
+    # An old port remains usable for cleanup until the last session or writer retires.
+    receiver._sessions[73] = SimpleNamespace(_sender_endpoints={"ctx0"})
+    tracker = receiver._sleep_tracker
+    tracker.track({(74, 0): {(transfer.WriteMetaType.KV, b"token")}}, ("decode", 11), {"ctx0"})
+    for endpoint in ("ctx-new", "ctx-next"):
+        receiver._refresh_registrations = {"ctx-info"}
+        info = SimpleNamespace(instance_name="replacement", sender_endpoints=[endpoint])
+        sender._messenger.endpoint = endpoint
+        assert receiver._get_sender_info(params) is info
+        connect.assert_called_with(mode="DEALER", endpoint=endpoint)
+        assert set(receiver._dealers) == {"ctx0"}
+        receiver._dealers[endpoint] = Mock()
+    if late:
+        receiver.clear_session(73)
+    else:
+        tracker.quiesced(74, 0)
+    tracker.reap_dealers(receiver, force=True)
+    old_route.stop.assert_not_called()
+    if late:
+        tracker.quiesced(74, 0)
+    else:
+        receiver.clear_session(73)
+    receiver._sender_ep_instance_map["shared"] = SimpleNamespace(sender_endpoints=["ctx0"])
+    tracker.reap_dealers(receiver, force=True)
+    old_route.stop.assert_not_called()
+    del receiver._sender_ep_instance_map["shared"]
+    tracker.routes_changed()
+    receiver.drain_rank_info_replies()
+    old_route.stop.assert_called_once()
+    assert set(receiver._dealers) == {"ctx-next"}
+    assert not receiver.send_cancel_to_senders(73, {"ctx0"})
+    assert set(receiver._dealers) == {"ctx-next"}
     sender._messenger.endpoint = "ctx0"
 
     sender._agent_failed = True
@@ -1571,9 +1605,10 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
                 instance_name="gen-original", instance_rank=3, fabric_export=None
             )
         )
-        receiver._get_or_connect_dealer = Mock(
-            return_value=SimpleNamespace(try_send=Mock(return_value=initial_cancel_queued))
-        )
+        receiver._dealers = {
+            endpoint: SimpleNamespace(try_send=Mock(return_value=initial_cancel_queued))
+            for endpoint in ("ctx", "ctx-unused")
+        }
         receiver.send_cancel_to_senders = Mock(wraps=receiver.send_cancel_to_senders)
         rx = object.__new__(transfer.RxSession)
         rx.__dict__.update(
@@ -1623,7 +1658,7 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     receiver = unproven_rx._receiver
     receiver.send_cancel_to_senders.assert_called_once_with(601, {"ctx"}, nonblocking=True)
     receiver._registrations = {}
-    receiver._get_or_connect_dealer.return_value.try_send.return_value = True
+    receiver._dealers["ctx"].try_send.return_value = True
     receiver.drain_rank_info_replies()
     receiver._sleep_tracker._next_service_retry = 0
     receiver.drain_rank_info_replies()
@@ -1696,9 +1731,8 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
         delivered.append((endpoint, tuple(message)))
         return True
 
-    receiver._get_or_connect_dealer = lambda endpoint: SimpleNamespace(
-        try_send=lambda message: try_cancel(endpoint, message)
-    )
+    for endpoint, dealer in receiver._dealers.items():
+        dealer.try_send.side_effect = lambda message, ep=endpoint: try_cancel(ep, message)
     sender = SimpleNamespace(
         _loaded_remote_agents_lock=threading.Lock(),
         _sessions_lock=threading.Lock(),

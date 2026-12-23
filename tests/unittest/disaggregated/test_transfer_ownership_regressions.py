@@ -2576,6 +2576,7 @@ def test_failed_legacy_bounce_receive_keeps_waiting_after_session_ack() -> None:
     assert KvCacheTransceiverV2._retirement_blocked(session)
     dealer = Mock()
     listener = SimpleNamespace(
+        _sleep_tracker=None,
         _get_session=lambda _: session,
         _get_or_connect_dealer=lambda _: dealer,
         _registrar=SimpleNamespace(
@@ -5814,12 +5815,41 @@ def test_bounce_writer_settles_a_transfer_whose_creation_failed_before_posting(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["send", "connect", "full_first", "full_second"])
+def test_sleep_rollback_cannot_block_publication_on_a_full_dealer():
+    receiver = _make_owned_receiver()
+    receiver._shutdown = True
+    tracker = receiver._sleep_tracker = SleepWriterTracker()
+    # An unbound inproc peer cannot drain the queue or reconnect during the test.
+    with ZMQMessenger("DEALER", "inproc://disconnected-writer") as dealer:
+        receiver._dealers = {dealer.endpoint: dealer}
+        socket = dealer._socket
+        # Bound the regression itself if a blocking send is reintroduced.
+        socket.setsockopt(transfer_mod.zmq.SNDTIMEO, 1000)
+        tracker.track(
+            {(42, 0): {(transfer_mod.WriteMetaType.KV, b"token")}}, ("gen", 0), {dealer.endpoint}
+        )
+        for _ in range(socket.getsockopt(transfer_mod.zmq.SNDHWM)):
+            tracker.retry(receiver, force=True)
+        assert not socket.poll(0, transfer_mod.zmq.POLLOUT)
+        with pytest.raises(RuntimeError, match="retirement unconfirmed"):
+            tracker.wait_for_retirement(receiver, time.monotonic())
+        with pytest.raises(transfer_mod._RequestNotSent, match="queue full or busy"):
+            receiver._request_sender_data(dealer.endpoint, b"request", b"token", writer=("ctx", 0))
+        assert not receiver.send_cancel_to_senders(43, {dealer.endpoint})
+        assert set(tracker.pending) == {(42, 0)}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "failure", ["send", "connect", "full_first", "full_second", "sleep_first", "sleep_second"]
+)
 def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure):
     rid = 152
     receiver = _make_owned_receiver()
     receiver._enforce_physical_ownership = False
-    backpressure = failure.startswith("full")
+    sleep = failure.startswith("sleep")
+    backpressure = sleep or failure.startswith("full")
+    first = failure.endswith("_first")
     receiver._agent = SimpleNamespace(bounce_enabled=not backpressure)
     receiver._build_recv_req_info = Mock(
         return_value=SimpleNamespace(unique_rid=rid, slice_id=0, to_bytes=Mock(return_value=b""))
@@ -5829,7 +5859,9 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
         self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0),
     )
     receiver._get_sender_info = Mock(
-        return_value=SimpleNamespace(sender_endpoints=["ctx0", "ctx1", "ctx2"], dp_size=1)
+        return_value=SimpleNamespace(
+            instance_name="ctx", sender_endpoints=["ctx0", "ctx1", "ctx2"], dp_size=1
+        )
     )
     asked = []
 
@@ -5841,12 +5873,16 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
             raise RuntimeError("REQUEST_DATA send interrupted")
 
     if backpressure:
+        receiver._sleep_tracker = SleepWriterTracker() if sleep else None
+        receiver._dealers = {}
+        receiver._registrations = {}
 
         def dealer(endpoint):
             asked.append(endpoint)
-            messenger = Mock()
-            if endpoint == ("ctx0" if failure == "full_first" else "ctx1"):
+            messenger = receiver._dealers[endpoint] = Mock()
+            if endpoint == ("ctx0" if first else "ctx1"):
                 messenger.send.side_effect = transfer_mod.zmq.Again()
+                messenger.try_send.return_value = False
             return messenger
 
         receiver._get_or_connect_dealer = dealer
@@ -5863,23 +5899,40 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
     ) as raised:
         session.receive(_sole_piece())
     session.fail_admission(raised.value)
-    if backpressure:
+    if sleep:
+        assert session.capture_cancel_targets() == (set() if first else {"ctx0"})
+        assert KvCacheTransceiverV2._retirement_blocked(session) == (not first)
+        if not first:
+            # Keep the live session open until its only published writer responds.
+            cancel = receiver._dealers["ctx0"].try_send
+            cancel.reset_mock()
+            cancel.side_effect = [False, True]
+            session.notify_cancel()
+            receiver.drain_rank_info_replies()
+            assert cancel.call_count == 2
+            cancel.assert_called_with([MessageType.CANCEL_SESSION, b"152", b"gen", b"0"])
+            assert not receiver._sleep_tracker._live_cancels
+    elif backpressure:
         session.cancel_local()
-        assert session.resources_drained() == (failure == "full_first")
-        assert session.failed_receive_awaits_writers() == (failure == "full_second")
+        assert session.resources_drained() == first
+        assert session.failed_receive_awaits_writers() == (not first)
 
-    assert asked == (["ctx0"] if failure == "full_first" else ["ctx0", "ctx1"])
+    assert asked == (["ctx0"] if first else ["ctx0", "ctx1"])
     tokens = session._kv_tasks[0]._kv_result_report_tokens
     # Rank 1's request may have been queued before its send raised; a failed
     # connection proves it was never asked.
-    awaited = {"send": (0, 1), "full_first": ()}.get(failure, (0,))
+    awaited = () if first else (0, 1) if failure == "send" else (0,)
     assert set(tokens) == set(awaited)
     slot = _OneSlotAllocator(rid)
     for rank in awaited:
-        slot.apply_reuse_decision(session.close())
+        slot.apply_reuse_decision(
+            not KvCacheTransceiverV2._retirement_blocked(session) if sleep else session.close()
+        )
         assert not slot.is_reusable
         session.process_kv_agent_result(rank, 0, True, AgentResult.SUCCESS, tokens[rank])
-    if backpressure:
+    if sleep:
+        assert not KvCacheTransceiverV2._retirement_blocked(session)
+    elif backpressure:
         assert session.resources_drained()
         assert not session.failed_receive_awaits_writers()
     slot.apply_reuse_decision(session.close())

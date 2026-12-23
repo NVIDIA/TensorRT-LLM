@@ -5432,8 +5432,9 @@ class Receiver(ReceiverBase):
                     session._sleep_sender_info = sender
                 if not session.mark_transferring(task.slice_id):
                     return
-                # Cache sender endpoints so cancel() can send CANCEL_SESSION to them.
-                session._sender_endpoints.update(sender_endpoints)
+                # Sleep cancellations must only target writers whose publication may have escaped.
+                if self._sleep_tracker is None:
+                    session._sender_endpoints.update(sender_endpoints)
                 ranks = list(peer_overlap.ranks)
                 for index, rank in enumerate(ranks):
                     if task._perf_timer is not None:
@@ -5454,6 +5455,7 @@ class Receiver(ReceiverBase):
                                 token,
                                 writer=(peer_infos.instance_name, rank),
                             )
+                            session._sender_endpoints.add(endpoint)
                     except (LookupError, _RequestNotSent) as error:
                         # Raised before any send, so this rank was never asked either.
                         session.withdraw_unasked_writers(task, ranks[index:], error)
@@ -5461,6 +5463,7 @@ class Receiver(ReceiverBase):
                     except Exception as error:
                         # A failed send may still have queued this rank's request.
                         # Later ranks were never asked, so none can return a token.
+                        session._sender_endpoints.add(peer_infos.sender_endpoints[rank])
                         session.withdraw_unasked_writers(task, ranks[index + 1 :], error)
                         raise
                     if send_timestamp is not None:
@@ -5591,6 +5594,7 @@ class Receiver(ReceiverBase):
         """Progress abandoned registrations on the executor thread, without admission votes."""
         if self._sleep_tracker is not None:
             self._sleep_tracker.retry_unsent(self)
+            self._sleep_tracker.reap_dealers(self)
         if self._registrations:
             for registration in list(self._registrations.values()):
                 registration.drain()
@@ -5622,6 +5626,8 @@ class Receiver(ReceiverBase):
             self._incompatible_peers[info_endpoint] = (recheck_at, msg)
             return PeerIncompatibleError(msg)
 
+        if self._sleep_tracker is not None:
+            self._sleep_tracker.reap_dealers(self, force=True)
         # A restart can keep the bootstrap address while changing any sender port.
         # Rediscover on each sleep refresh, including retries after a timeout.
         sender_info = (
@@ -5780,10 +5786,14 @@ class Receiver(ReceiverBase):
                             "KV refresh requires shared UCX progress on all context ranks"
                         )
                     sender_info.shared_ucx_progress = shared_progress
+                    if info_endpoint in self._sender_ep_instance_map:
+                        self._sleep_tracker.routes_changed()
                 self._sender_ep_instance_map[info_endpoint] = sender_info
                 if getattr(self, "_refresh_registrations", None):
                     self._refresh_registrations.discard(info_endpoint)
-                return sender_info
+            if self._sleep_tracker is not None:
+                self._sleep_tracker.reap_dealers(self, force=True)
+            return sender_info
 
     def _fetch_sender_info(
         self,
@@ -5889,7 +5899,8 @@ class Receiver(ReceiverBase):
         if not sender_endpoints:
             return set()
         message = [MessageType.CANCEL_SESSION, str(unique_rid).encode("ascii")]
-        if receiver_identity is None and self._get_session(unique_rid) is not None:
+        session = self._get_session(unique_rid) if receiver_identity is None else None
+        if session is not None:
             rank_info = self._registrar.self_rank_info
             receiver_identity = (rank_info.instance_name, rank_info.instance_rank)
         if receiver_identity is not None:
@@ -5898,15 +5909,23 @@ class Receiver(ReceiverBase):
         sent = set()
         for endpoint in sender_endpoints:
             try:
-                dealer = self._get_or_connect_dealer(endpoint)
-                if nonblocking:
-                    if not dealer.try_send(message):
+                if self._sleep_tracker is not None:
+                    # Only publication opens a route. A late cancel must never recreate it.
+                    dealer = self._dealers.get(endpoint)
+                    if dealer is None or not dealer.try_send(message):
                         continue
                 else:
-                    dealer.send(message)
+                    dealer = self._get_or_connect_dealer(endpoint)
+                    if nonblocking:
+                        if not dealer.try_send(message):
+                            continue
+                    else:
+                        dealer.send(message)
                 sent.add(endpoint)
             except Exception as e:
                 logger.warning(f"send_cancel_to_senders: failed for rid={unique_rid}: {e}")
+        if self._sleep_tracker is not None and session is not None:
+            self._sleep_tracker.update_live_cancels(session, sender_endpoints, sent)
         return sent
 
     def run_without_live_sessions(self, action: Callable[[], None]) -> bool:
@@ -6158,7 +6177,12 @@ class Receiver(ReceiverBase):
             message = [MessageType.REQUEST_DATA, receiver_info_bytes, kv_result_report_token]
             if writer is not None:
                 message.append(msgpack.packb(writer))
-            messenger.send(message)
+            # A refused sleep can leave this same DEALER full of cancellations.
+            if self._sleep_tracker is not None:
+                if not messenger.try_send(message, wait_for_lock=True):
+                    raise _RequestNotSent(f"KV sender queue full or busy at {endpoint!r}")
+            else:
+                messenger.send(message)
         except zmq.Again as error:
             raise _RequestNotSent(f"KV sender queue full at {endpoint!r}") from error
 
@@ -7600,6 +7624,7 @@ class TransferWorker:
         if tracker is None:
             raise RuntimeError("KV sleep was not enabled for this transfer worker")
         tracker.check_overflow()
+        tracker.reap_dealers(self._receiver, force=True)
         with self._receiver._sessions_lock:
             peers = self._receiver._sender_ep_instance_map.values()
             fanout = max((len(peer.sender_endpoints) for peer in peers), default=0)
@@ -7654,6 +7679,7 @@ class TransferWorker:
                 raise RuntimeError("KV transfer worker has unretired transfer handles")
             if tracker:
                 tracker.wait_for_retirement(self._receiver, deadline)
+                tracker.reap_dealers(self._receiver, force=True)
             with self._receiver._sessions_lock:
                 if tracker:
                     raise RuntimeError("KV writer retirement unconfirmed during sleep preparation")
@@ -8171,6 +8197,8 @@ class TransferWorker:
                 # The next receive must publish the replacement's descriptor
                 # before requesting any writes into its registered regions.
                 receiver._sender_ep_instance_map.clear()
+                if getattr(receiver, "_sleep_tracker", None) is not None:
+                    receiver._sleep_tracker.routes_changed()
                 receiver._refresh_registrations = set()
                 if receiver._kv_binding_version:
                     receiver._kv_binding_version += 1
