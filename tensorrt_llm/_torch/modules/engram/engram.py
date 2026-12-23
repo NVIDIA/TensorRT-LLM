@@ -38,7 +38,6 @@ import torch
 from cuda.bindings import runtime as cudart
 from tokenizers import Regex, normalizers
 from torch import nn
-from transformers import AutoTokenizer
 
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.kernels.blackwell.engram.decode_hash import (
@@ -53,6 +52,7 @@ from tensorrt_llm._torch.kernels.blackwell.engram.lookup import (
 )
 from tensorrt_llm._utils import CUASSERT, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.logger import logger
+from tensorrt_llm.tokenizer import TransformersTokenizer
 
 from ._host_memory import (
     HostNumaMem,
@@ -175,9 +175,9 @@ class CompressedTokenizer:
             self.num_new_token = num_new_token
             return
 
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        self.tokenizer = TransformersTokenizer.from_pretrained(
             tokenizer_name_or_path, trust_remote_code=True
-        )
+        ).tokenizer
 
         SENTINEL = "\ue000"
         self.normalizer = normalizers.Sequence(

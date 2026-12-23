@@ -31,6 +31,7 @@ from tensorrt_llm import LLM
 from tensorrt_llm.executor import GenerationExecutor, GenerationResult
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SchedulerConfig
 from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.tokenizer import TransformersTokenizer
 
 from .mcp_client import open_mcp_session
 from .result import ScaffoldingOutput
@@ -563,14 +564,14 @@ class TRTLLMWorker(Worker):
         kv_cache_config = KvCacheConfig(
             free_gpu_memory_fraction=kv_cache_free_gpu_memory_fraction, )
 
-        tokenizer = AutoTokenizer.from_pretrained(
+        tokenizer = TransformersTokenizer.from_pretrained(
             model_dir,
             legacy=False,
             padding_side='left',
             truncation_side='left',
             trust_remote_code=False,
             use_fast=True,
-        )
+        ).tokenizer
 
         llm = LLM(model_dir,
                   tokenizer=tokenizer,

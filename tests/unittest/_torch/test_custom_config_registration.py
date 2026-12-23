@@ -29,6 +29,7 @@ from tensorrt_llm._torch.configs import (
     Cosmos3EdgeTextConfig,
     Cosmos3EdgeVisionConfig,
     DeepseekV3Config,
+    DeepseekV4Config,
     DeepseekV41Config,
     DeepseekV41TextConfig,
     DeepseekV41VisionConfig,
@@ -310,6 +311,7 @@ def _verify_autoconfig_from_pretrained(cfg, model_type: str, config_cls) -> None
         ("cosmos3_edge_vision", Cosmos3EdgeVisionConfig),
         ("cosmos3_edge_projector", Cosmos3EdgeProjectorConfig),
         ("deepseek_v32", DeepseekV3Config),
+        ("deepseek_v4", DeepseekV4Config),
         ("kimi_k2", DeepseekV3Config),
         # The composite is covered by from_pretrained below; check subtypes directly.
         ("deepseek_v41_text", DeepseekV41TextConfig),
@@ -331,6 +333,7 @@ def test_custom_model_type_registered_with_autoconfig(model_type, config_cls):
         ("cosmos3", Cosmos3Config, _COSMOS3_MIN_CONFIG),
         ("cosmos3_edge", Cosmos3EdgeConfig, _COSMOS3_EDGE_MIN_CONFIG),
         ("deepseek_v32", DeepseekV3Config, _deepseek_min_config("deepseek_v32")),
+        ("deepseek_v4", DeepseekV4Config, _deepseek_min_config("deepseek_v4")),
         ("kimi_k2", DeepseekV3Config, _deepseek_min_config("kimi_k2")),
         ("deepseek_v41", DeepseekV41Config, _DEEPSEEK_V41_MIN_CONFIG),
         ("inkling2", Inkling2Config, _INKLING2_MIN_CONFIG),
@@ -798,6 +801,110 @@ assert tokenizer.encode("hello") == [1]
         timeout=120,
     )
 
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "loader",
+    [
+        "model_loader",
+        "transformers_tokenizer",
+        "scaffolding_worker",
+        "dynasor_controller",
+        "prepare_dataset_fallback",
+        "engram_compressed_tokenizer",
+    ],
+)
+def test_deepseek_v4_loaders_in_clean_process(tmp_path, loader: str):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    config_dict = {
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "max_position_embeddings": 1048576,
+        "sliding_window": 128,
+        "rope_theta": 10000,
+        "rope_scaling": {
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "factor": 16,
+            "original_max_position_embeddings": 65536,
+            "type": "yarn",
+        },
+        "tokenizer_class": "PreTrainedTokenizerFast",
+    }
+    model_dir = Path(_write_config(tmp_path, f"deepseek_v4_{loader}", config_dict))
+    backend = Tokenizer(WordLevel({"<unk>": 0, "hello": 1}, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    backend.save(str(model_dir / "tokenizer.json"))
+
+    script = """
+import sys
+import types
+from unittest import mock
+
+model_dir, loader = sys.argv[1], sys.argv[2]
+assert "tensorrt_llm._torch.configs" not in sys.modules
+
+if loader == "model_loader":
+    from tensorrt_llm.llmapi.llm_utils import ModelLoader
+
+    cfg = ModelLoader.load_hf_model_config(model_dir)
+    assert cfg is not None
+    assert type(cfg).__name__ == "DeepseekV4Config", type(cfg)
+    assert cfg.max_position_embeddings == 1048576
+    assert cfg.window_size == 128
+elif loader == "transformers_tokenizer":
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    tok = TransformersTokenizer.from_pretrained(model_dir)
+    assert tok.encode("hello", add_special_tokens=False) == [1]
+elif loader == "scaffolding_worker":
+    import tensorrt_llm.scaffolding.worker as worker_mod
+
+    with mock.patch.object(worker_mod, "LLM", return_value=mock.MagicMock()) as llm_mock:
+        worker = worker_mod.TRTLLMWorker.init_with_new_llm(model_dir)
+    assert llm_mock.called
+    assert worker.tokenizer.encode("hello", add_special_tokens=False) == [1]
+elif loader == "dynasor_controller":
+    eval_stub = types.ModuleType("tensorrt_llm.scaffolding.contrib.Dynasor.evaluator")
+    eval_stub.equal_group = lambda *args, **kwargs: []
+    sys.modules["tensorrt_llm.scaffolding.contrib.Dynasor.evaluator"] = eval_stub
+    from tensorrt_llm.scaffolding.contrib.Dynasor.dynasor_controller import (
+        DynasorGenerationController,
+    )
+
+    controller = DynasorGenerationController(generation_dir=model_dir)
+    assert controller.tokenizer.encode("hello", add_special_tokens=False) == [1]
+elif loader == "prepare_dataset_fallback":
+    import tensorrt_llm.bench.dataset.prepare_dataset as pd_mod
+
+    with mock.patch.object(
+        pd_mod,
+        "PreTrainedTokenizerFast",
+        mock.MagicMock(from_pretrained=mock.MagicMock(side_effect=OSError("forced"))),
+    ):
+        args = pd_mod.RootArgs(
+            tokenizer=model_dir, output=None, random_seed=0, task_id=0, rand_task_id=None
+        )
+    assert args.tokenizer.encode("hello", add_special_tokens=False) == [1]
+elif loader == "engram_compressed_tokenizer":
+    from tensorrt_llm._torch.modules.engram.engram import CompressedTokenizer
+
+    ct = CompressedTokenizer(model_dir)
+    assert ct.tokenizer.encode("hello", add_special_tokens=False) == [1]
+else:
+    raise AssertionError(f"Unknown loader: {loader}")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(model_dir), loader],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     assert result.returncode == 0, result.stderr
 
 

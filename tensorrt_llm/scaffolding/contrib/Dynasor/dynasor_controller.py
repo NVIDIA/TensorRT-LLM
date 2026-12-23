@@ -1,9 +1,8 @@
 from enum import Enum
 from typing import List
 
-from transformers import AutoTokenizer
-
 from tensorrt_llm.scaffolding import Controller, GenerationTask
+from tensorrt_llm.tokenizer import TransformersTokenizer
 
 from .evaluator import equal_group
 
@@ -41,14 +40,14 @@ class DynasorGenerationController(Controller):
         self.probe_suffix = "... Oh, I suddenly got the answer to the whole problem, **Final Answer**\n\n\\[ \\boxed{"
         self.answer_suffix = "\n\n... Oh, I have got the answer to the whole problem\n**Final Answer:**\n\\[\n \\boxed{"
         self.answer_suffix_with_marker = "\n\n...</think>\n Oh, I have got the answer to the whole problem\n**Final Answer:**\n\\[\n \\boxed{"
-        self.tokenizer = AutoTokenizer.from_pretrained(
+        self.tokenizer = TransformersTokenizer.from_pretrained(
             self.generation_dir,
             legacy=False,
             padding_side='left',
             truncation_side='left',
             trust_remote_code=False,
             use_fast=True,
-        )
+        ).tokenizer
         self.streaming = streaming
 
     def process(self, tasks: List[GenerationTask], **kwargs):
