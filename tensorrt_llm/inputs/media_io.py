@@ -1737,12 +1737,13 @@ _DESCRIPTOR_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir
 _FD_LINK_DIR = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else None
 
 
-def open_allowed_local_media(url: str) -> int:
+def open_allowed_local_media(url: str, *, max_bytes: Optional[int] = None) -> int:
     """Open a request-supplied local media reference; return its read-only descriptor.
 
     Raises ``ValueError`` unless ``TRTLLM_MEDIA_ALLOWED_INPUT_DIR`` names a
     directory, the reference resolves (symlinks and ``..`` included) to a path
-    inside it, and that path is a regular file within the media size limit. A
+    inside it, and that path is a regular file within the media size limit
+    (``max_bytes`` when set, capped at ``_MAX_RESPONSE_BYTES``). A
     reference refused for its location gets the same message whether or not it
     exists, and so does one refused because the variable does not name a
     directory; that misconfiguration is logged on the server.
@@ -1756,6 +1757,7 @@ def open_allowed_local_media(url: str) -> int:
     is refused too. The caller owns the descriptor and closes it. Blocking;
     call it on an executor.
     """
+    limit = _MAX_RESPONSE_BYTES if max_bytes is None else min(max_bytes, _MAX_RESPONSE_BYTES)
     refused = ValueError(
         "Local media paths are not accepted by this server. Send the media as "
         "an http(s) or base64 data URL, or start the server with "
@@ -1802,7 +1804,7 @@ def open_allowed_local_media(url: str) -> int:
                 raise refused
         if not S_ISREG(stat.st_mode):
             raise ValueError(f"Local media path is not a regular file: {url!r}")
-        _check_media_size(stat.st_size, _MAX_RESPONSE_BYTES)
+        _check_media_size(stat.st_size, limit)
     except OSError as exc:
         os.close(fd)
         raise ValueError(f"Local media file could not be read: {url!r}") from exc
@@ -1812,12 +1814,13 @@ def open_allowed_local_media(url: str) -> int:
     return fd
 
 
-def _read_open_media(fd: int, url: str) -> bytes:
+def _read_open_media(fd: int, url: str, *, max_bytes: Optional[int] = None) -> bytes:
     """Read the regular file behind ``fd`` from the start, bounded by the media size limit."""
+    limit = _MAX_RESPONSE_BYTES if max_bytes is None else min(max_bytes, _MAX_RESPONSE_BYTES)
     try:
         # Read the reported size plus one byte, so a file that grew since the
         # fstat is noticed; only then spend the remaining budget on it.
-        budget = _MAX_RESPONSE_BYTES + 1
+        budget = limit + 1
         chunk_size = os.fstat(fd).st_size + 1
         chunks: list[bytes] = []
         while budget > 0:
@@ -1830,20 +1833,25 @@ def _read_open_media(fd: int, url: str) -> bytes:
     except OSError as exc:
         raise ValueError(f"Local media file could not be read: {url!r}") from exc
     data = b"".join(chunks)
-    _check_media_size(len(data), _MAX_RESPONSE_BYTES)
+    _check_media_size(len(data), limit)
     return data
 
 
-def read_allowed_local_media(url: str) -> bytes:
+def read_allowed_local_media(url: str, *, max_bytes: Optional[int] = None) -> bytes:
     """Read a request-supplied local media file under the allowed-directory policy.
 
     `open_allowed_local_media` followed by a bounded read of the open file, for
-    a caller that wants the bytes rather than a decoded object. Blocking; call
-    it on an executor.
+    a caller that wants the bytes rather than a decoded object. Pass
+    ``max_bytes`` to tighten the per-file size limit below
+    ``_MAX_RESPONSE_BYTES``. Blocking; call it on an executor.
     """
-    fd = open_allowed_local_media(url)
+    fd = (
+        open_allowed_local_media(url)
+        if max_bytes is None
+        else open_allowed_local_media(url, max_bytes=max_bytes)
+    )
     try:
-        return _read_open_media(fd, url)
+        return _read_open_media(fd, url, max_bytes=max_bytes)
     finally:
         os.close(fd)
 

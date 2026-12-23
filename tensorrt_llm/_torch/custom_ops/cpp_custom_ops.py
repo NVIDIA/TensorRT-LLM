@@ -613,7 +613,11 @@ def _register_fake():
           token_mask: Optional[torch.Tensor] = None,
           engram_eps: float = 1e-5,
           norm_eps: float = 1e-6,
-          valid_rows: int = -1) -> None:
+          valid_rows: int = -1,
+          packed: Optional[torch.Tensor] = None,
+          scales: Optional[torch.Tensor] = None,
+          experts: Optional[torch.Tensor] = None,
+          num_experts: int = 0) -> None:
         return None
 
     @torch.library.register_fake("trtllm::engram_gate_sm103")

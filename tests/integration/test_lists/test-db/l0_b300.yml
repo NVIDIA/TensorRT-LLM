@@ -20,6 +20,7 @@ l0_b300:
   tests:
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
+  - unittest/_torch/modules/test_engram_sm103.py
   - unittest/_torch/speculative/hw_agnostic/test_dspark_v41.py
   - unittest/_torch/speculative/test_dspark_stage0_table.py
   - unittest/_torch/speculative/test_dspark_decode_graph.py
@@ -74,9 +75,10 @@ l0_b300:
   # ------------- FLUX 3 (sm103): Prims-TS GEMMs, fused per-token AdaLN ---------------
   - unittest/_torch/visual_gen/test_pertoken_adaln.py
   - unittest/_torch/visual_gen/test_flux3_quantization.py -k "prims_ts"
-  # ------------- MiniMax-H3 QKV kernels: exact against the unfused path (sm103) ---------------
+  # ------------- MiniMax-H3 QKV and attention kernels (sm103) ---------------
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py::test_h3_qkv_qk_norm_rope_exact_kernel_is_byte_identical_to_unfused_path
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py::test_h3_qkv_push_stores_the_local_kernel_bits_into_each_owner
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_dit_attn_cute.py
   # unittest/_torch/pyexecutor runs before merge on H100 (l0_h100) and post-merge in l0_dgx_b300 and
   # l0_gb300_multi_gpus. Here only the files with cases H100 skips: Blackwell-only paths and
   # GPUDirect RDMA. l0_b200 lists the other Blackwell-only files.
