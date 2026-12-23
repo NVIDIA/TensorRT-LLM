@@ -176,6 +176,9 @@ def _make_executor(
 
     # Previous batch (overlap loop).
     exe.previous_batch = previous_batch
+    exe._commit_overlap_samples = MethodType(PyExecutor._commit_overlap_samples, exe)
+    if previous_batch is not None:
+        previous_batch.multistep_prefix = ()
 
     return exe
 

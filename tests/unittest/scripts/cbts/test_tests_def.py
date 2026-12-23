@@ -879,6 +879,25 @@ def test_shared_test_module_selects_b200_tp1_importer(
     assert (shared in rendered) is register_shared_module
 
 
+def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
+    vg = "unittest/_torch/visual_gen"
+    components = f"{vg}/modeling_v2/models/minimax_h3/components"
+    h3 = f"{components}/test_distributed_transformer_and_vae.py"
+    consumers = {
+        f"{vg}/multi_gpu/test_ring_attention.py",
+        f'{h3} -k "test_h3_ulysses_and_parallel_vae"',
+        f"{h3}::test_h3_partial_vae_groups",
+    }
+    entries = consumers | {f"{components}/test_unrelated.py"}
+    wino = f"{vg}/test_wino_vae_kernels.py"
+    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries, "l0_b200": {wino}})
+
+    result = rule.apply(PRInputs(changed_files=[f"tests/{vg}/multi_gpu/_worker_pool.py"], diffs={}))
+
+    assert result is not None
+    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers, ("l0_b200", 0): {wino}}
+
+
 def _m3_target(tp_size: int, sm: int = 107) -> str:
     return f"{_COHORT_M3}/minimax_m3_nvfp4__sm_{sm}__tp{tp_size}"
 

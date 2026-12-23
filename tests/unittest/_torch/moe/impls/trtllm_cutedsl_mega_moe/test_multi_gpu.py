@@ -108,6 +108,7 @@ def _run_quantized_combine() -> None:
         mapping=mapping,
         quant_config=quant_config,
         moe_backend="MEGAMOE_CUTEDSL",
+        use_low_precision_moe_combine=True,
         max_num_tokens=max_rung,
         moe_max_num_tokens=max_rung,
     )
@@ -116,7 +117,7 @@ def _run_quantized_combine() -> None:
         torch.inference_mode(),
         pytest.MonkeyPatch.context() as env,
     ):
-        env.setenv("MEGAMOE_COMBINE_FORMAT", "16e2m1xbf16")
+        env.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
         torch.manual_seed(1701)
         quantizer = NVFP4QuantizeUtil(
             num_experts=_NUM_EXPERTS,

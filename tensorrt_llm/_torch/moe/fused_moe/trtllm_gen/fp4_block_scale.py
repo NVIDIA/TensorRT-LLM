@@ -68,6 +68,9 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
     #: pre-routed entry point).
     supports_prerouted_routing: bool = False
 
+    #: Enabled only on the DSpark V4.1 MXFP4 draft leaf.
+    sm103_draft_moe: bool = False
+
     #: The decode MoE engine's call state where the model declares its decode kernels (``decode_tuning``),
     #: created with the weights (``cache_derived_state``).
     decode_engine_state: torch.Tensor | None = None
@@ -326,6 +329,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             cute_fc2_rows=self.cute_fc2_rows,
             sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
             dynamic_experts=dynamic_experts,
+            sm103_draft_moe=self.sm103_draft_moe,
         )
 
         if not k.do_finalize:
