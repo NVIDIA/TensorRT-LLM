@@ -403,16 +403,22 @@ def test_finish_first_delivers_staged_responses_before_launch(monkeypatch, has_p
     executor._forward_step = forward
     PyExecutor._executor_loop_overlap(executor)
 
-    early = [first_token] if has_previous else []
-    assert events[:6] == [
-        ("gather", early),
-        ("gather", [before]),
-        ("terminate", 10),
-        ("deliver", early + [before]),
-        ("forward", 5),
-        ("gather", [after]),
-    ]
-    assert events[6] == ("terminate", 11)
+    expected = (
+        [("gather", [first_token]), ("deliver", [first_token])]
+        if has_previous
+        else [("gather", [])]
+    )
+    expected.extend(
+        [
+            ("gather", [before]),
+            ("terminate", 10),
+            ("deliver", [before]),
+            ("forward", 5),
+            ("gather", [after]),
+            ("terminate", 11),
+        ]
+    )
+    assert events[: len(expected)] == expected
 
 
 @pytest.mark.parametrize("finish_first", [False, True], ids=["default", "finish-first"])
