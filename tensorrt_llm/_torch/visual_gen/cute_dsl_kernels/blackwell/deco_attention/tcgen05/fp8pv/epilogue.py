@@ -27,7 +27,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
-from ...common.mem import gptr, load_vector, sptr, store_vector
+from ...common.mem import gptr, load_vector, row_addr, sptr, store_vector
 from ...common.state import State
 from ...constants import HEAD_DIM, LSE_LANDING_BIAS_LOG2
 from ..ptx import div_rn_normal, ld_global_nc_f32, opaque_i32
@@ -369,15 +369,15 @@ class EpilogueRole:
     def _store_lse(
         self, lse_args, score_scale, stage: int, thread_idx, row_max, row_sum, live_rows
     ):
-        """Store the log2 LSE of this thread's row of O tile `stage` into FP32 [B, SQ, H] (lse_args: the LSE address
-        of the work tile's first row, its rows below the padded query length and the row stride in elements).
+        """Store this thread's log2 LSE for O tile `stage` into FP32 [B, SQ, H].
 
-        row_max is the anchor (a raw score) and row_sum the sum of the landed P, which puts the anchor's weight on
-        2^p_prescale_log2. The log2 LSE of the scaled scores is then score_scale row_max + log2 row_sum -
-        p_prescale_log2, less the landing bias (constants.LSE_LANDING_BIAS_LOG2). A row without valid keys, or from
-        live_rows on, gets -inf: its weights are all zero.
+        lse_args holds the tile's first-row LSE address, rows below the padded query length, and
+        the row stride in elements. row_max is the raw-score anchor, and row_sum is the landed P
+        sum putting the anchor's weight on 2^p_prescale_log2. The log2 LSE is
+        score_scale * row_max + log2(row_sum) - p_prescale_log2 - LSE_LANDING_BIAS_LOG2. A query
+        row past live_rows, or a row without valid keys, gets -inf.
         """
-        row_addr, rows, heads = lse_args[:3]
+        lse_row0, rows, heads = lse_args[:3]
         tile_row = stage * self.pv_mma_tiler[0] + thread_idx
         if tile_row < rows:
             lse = score_scale * row_max + cute.math.log2(row_sum, fastmath=True)
@@ -386,7 +386,7 @@ class EpilogueRole:
             if cutlass.const_expr(live_rows is not None):
                 empty = empty | (tile_row >= live_rows)
             lse = cutlass.select_(empty, -Float32.inf, lse)
-            dst = row_addr + Int64(tile_row) * Int64(heads) * 4
+            dst = lse_row0 + Int64(tile_row) * Int64(heads) * 4
             cute.arch.store(gptr(Float32, dst), Float32(lse))
 
     @cute.jit
@@ -479,9 +479,7 @@ class EpilogueRole:
                     dst = base + Int64(c >> 4) * row_bytes + Int64((c & 15) * 16)
                     store_vector(gptr(Int32, dst, 16), (z, z, z, z))
                 if cutlass.const_expr(self.lse):
-                    lse_row0 = Int64(lse_addr) + (
-                        (Int64(b) * Int64(seqlen_q) + Int64(row0)) * Int64(heads) + Int64(h)
-                    ) * Int64(4)
+                    lse_row0 = row_addr(Int64(lse_addr), b, row0, h, seqlen_q, heads, 4)
                     for r in cutlass.range(lane, rows, self.threads_per_warp, unroll=1):
                         dst = lse_row0 + Int64(r) * Int64(heads) * Int64(4)
                         cute.arch.store(gptr(Float32, dst), -Float32.inf)

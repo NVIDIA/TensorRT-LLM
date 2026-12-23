@@ -23,7 +23,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
 from ..constants import HEAD_DIM, KEY_TILE
-from .expmath import u2f
+from .expmath import bf16_f32, u2f
 from .mem import gptr, load_invariant, load_vector, sptr, store_vector
 
 HOT_KEYS = KEY_TILE
@@ -31,7 +31,7 @@ HOT_KEYS = KEY_TILE
 SCORE_PARTS = 64
 # most Q heads per K/V head whose mean rows the score launch keeps in registers, and in all
 REG_GROUPS = 8
-# unroll of the head loop of the score launch for groups that are not a power of two up to 16
+# unroll of the head-outer loop of the score launch when HEAD_GROUPS > REG_GROUPS and _transposed_max is false
 HEAD_UNROLL = 2
 MAX_GROUPS = 64
 # largest batch: the batch is a grid coordinate of the hot launches
@@ -338,7 +338,7 @@ def k_score_kernel(
                     )
                     row = []
                     for e in cutlass.range_constexpr(4):
-                        row += [u2f(w[e] << Uint32(16)), u2f(w[e] & Uint32(0xFFFF0000))]
+                        row += [bf16_f32(w[e], 0), bf16_f32(w[e], 1)]
                     kv.append(row)
                 best = [Float32(-3.0e38) for _ in range(BATCH)]
                 for i in cutlass.range(HEAD_GROUPS, unroll=HEAD_UNROLL):

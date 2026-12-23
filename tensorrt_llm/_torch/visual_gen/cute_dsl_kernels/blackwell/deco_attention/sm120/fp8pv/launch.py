@@ -14,7 +14,8 @@
 # limitations under the License.
 """Host entry of the sm_120 FP8-PV attention: the launch plan of a call, its scratch and the compile cache.
 
-Launches of a call, on the current stream; each compiles once per process, device and presence of valid lengths:
+Launches of a call, on the current stream; each compiles once per process, device, presence of valid lengths, and
+presence of an LSE output:
     * The attention kernel (kernel.py) over the whole units (query tile, head, batch), then the key-range pieces of
       the split tail; its host function builds the TMA atoms of K', V, the K' scales and v_mean. It also compiles
       once per rescale threshold.

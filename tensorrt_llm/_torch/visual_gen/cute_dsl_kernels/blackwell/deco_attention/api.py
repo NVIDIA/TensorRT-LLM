@@ -62,7 +62,8 @@ LSE (attention: lse):
       over its valid keys, s = q k^T / sqrt(128). Ring and Attention2D parallelism merge partial outputs with it.
     * It is that of the weights the output was normalized with (the P of the kernel), less the mean landing bias of
       the kernel (constants.LSE_LANDING_BIAS_LOG2, LSE_LANDING_BIAS_LOG2_NVFP4). A merge through it is exact for the
-      kernel's own output. A row without a valid key gets -inf.
+      kernel's own output. A query row past the valid query length, or a row without a valid key, gets -inf; its
+      output is zero.
     * With qk_smoothing the scores are those of K - Operands.k_mean: add log2(e) q k_mean^T / sqrt(128) for the LSE
       of q k^T.
 

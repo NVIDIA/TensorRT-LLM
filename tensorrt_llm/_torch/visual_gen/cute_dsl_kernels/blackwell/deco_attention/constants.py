@@ -159,9 +159,9 @@ RESCALE_THRESHOLDS = {
 }
 
 
-# The log2 of the mean bias of the P encoding of the FP8-PV kernels. Their LSE stores subtract it.
+# Mean bias (in log2) of the FP8-PV P landing: log2(1 / (2 ln^2 2)). Their LSE stores subtract it.
 LSE_LANDING_BIAS_LOG2 = -math.log2(2.0 * math.log(2.0) ** 2)
-# The log2 of the mean bias of the P encoding of the NVFP4-PV kernel. Its LSE store subtracts it.
+# Mean bias (in log2) of the NVFP4-PV P landing: FP8 bias plus log2(sqrt(2) / 1.5). Its LSE store subtracts it.
 LSE_LANDING_BIAS_LOG2_NVFP4 = LSE_LANDING_BIAS_LOG2 + 0.5 - math.log2(1.5)
 
 

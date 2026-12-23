@@ -55,7 +55,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
-from ...common.mem import load_invariant
+from ...common.mem import load_invariant, row_addr
 from ...common.state import State
 from ...constants import HEAD_DIM, Lens, p_prescale_log2
 from .. import qk
@@ -850,11 +850,10 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             lse_addr=lse_addr,
         )
 
-        # The four role warps form one warpgroup, which hands its registers to the softmax warpgroups with one
-        # setmaxnreg that all its warps execute (the instruction is warpgroup-uniform). The idle warp does nothing
-        # else, save the zero rows of a padded call. With an LSE output, the epilogue warpgroup and the other warps
-        # take exclusive branches: the values that only one side reads then do not stay live through the code of the
-        # other side and its register limit.
+        # The four role warps form one warpgroup that hands registers to the softmax warpgroups
+        # via a single warpgroup-uniform setmaxnreg. The idle warp only zeroes padded rows. With
+        # an LSE output, epilogue and other warps take exclusive branches so one side's live
+        # values do not consume registers on the other side.
         role_args = (
             st,
             warp_idx,
@@ -1221,8 +1220,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         row0 = work_tile.tile_idx[0] * self.cta_tiler[0]
         heads = cute.size(st.mQ_qdl.shape[2][0])
         return (
-            st.lse_addr
-            + ((Int64(b) * Int64(st.seqlen_q) + Int64(row0)) * Int64(heads) + Int64(h)) * 4,
+            row_addr(st.lse_addr, b, row0, h, st.seqlen_q, heads, 4),
             st.seqlen_q - row0,
             heads,
             score_scale,

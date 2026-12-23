@@ -29,7 +29,7 @@ import cutlass.cute as cute
 from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 
 from ...common.expmath import RN, quad_sum
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.mem import gptr, load_invariant, load_vector, row_addr, sptr, store_vector
 from ...constants import LSE_LANDING_BIAS_LOG2
 from ..valid_len import live_rows, valid_len
 from .layout import EP, NTHR, QT
@@ -56,7 +56,7 @@ def store_lse(lse_ptr, anc0, anc1, l0, l1, pre, g, q, warp, qt, bb, hh, SQ, H, n
             if cutlass.const_expr(nv is not None):
                 empty = empty | (oq >= nv)
             if oq < SQ:
-                dst = lse_ptr.toint() + Int64((bb * SQ + oq) * H + hh) * 4
+                dst = row_addr(lse_ptr.toint(), bb, oq, hh, SQ, H, 4)
                 cute.arch.store(
                     gptr(Float32, dst), Float32(cutlass.select_(empty, -Float32.inf, lse))
                 )
@@ -69,7 +69,7 @@ def store_empty_lse(lse_ptr, lane, warp, qt, bb, hh, SQ, H):
         oq = qt * QT + warp * 16 + lane
         if oq < SQ:
             cute.arch.store(
-                gptr(Float32, lse_ptr.toint() + Int64((bb * SQ + oq) * H + hh) * 4), -Float32.inf
+                gptr(Float32, row_addr(lse_ptr.toint(), bb, oq, hh, SQ, H, 4)), -Float32.inf
             )
 
 

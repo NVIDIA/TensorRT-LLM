@@ -50,7 +50,7 @@ import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
 from ...common.expmath import bf16x2, f2u, quad_sum, subnormal_scale, u2f
-from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
+from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, row_addr, sptr, store_vector
 from ...common.state import State
 from ...constants import E2M1_MAX, E4M3_MAX, LSE_LANDING_BIAS_LOG2_NVFP4
 from ..ptx.nvfp4pv import (
@@ -637,7 +637,7 @@ def store_lse(st, anchors, sums):
             )
             empty = (sums[rr] == Float32(0.0)) | (rows[rr] >= st.nq)
             if rows[rr] < st.SQ:
-                dst = st.lse_base + Int64((st.bb * st.SQ + rows[rr]) * st.H + st.hh) * 4
+                dst = row_addr(st.lse_base, st.bb, rows[rr], st.hh, st.SQ, st.H, 4)
                 cute.arch.store(
                     gptr(Float32, dst), Float32(cutlass.select_(empty, -Float32.inf, lse))
                 )
