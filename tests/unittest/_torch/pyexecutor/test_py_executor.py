@@ -2236,6 +2236,25 @@ def test_pre_forward_stage_disk_error_sync_aligns_schedule_and_carried_errors(
     assert ex_pre._responses_enqueued_this_step is True
     assert "pre-response" in str(ex_pre._pending_disk_error)
 
+    # Stand-in objects without _has_stage_disk_poison_sync or the disk-poison
+    # helper keep the default no-disk path untouched (no AttributeError and no
+    # extra _responses_enqueued_this_step attribute write).
+    standin_events: list[tuple[str, object]] = []
+    ns = types.SimpleNamespace(
+        _merged_transfer_flush=([(4, "transfer")], ["merged_req"]),
+        _gather_and_publish_responses=lambda r: standin_events.append(("gather", list(r))),
+        _terminate_request=lambda req: standin_events.append(("term", req)),
+        _terminate_requests=lambda reqs: standin_events.append(("terms", list(reqs))),
+    )
+    ns._enqueue_responses = types.MethodType(PyExecutor._enqueue_responses, ns)
+    PyExecutor._publish_responses_and_terminate(ns, [(5, "batch")], ["batch_req"])
+    assert standin_events == [
+        ("gather", [(4, "transfer"), (5, "batch")]),
+        ("term", "merged_req"),
+        ("terms", ["batch_req"]),
+    ]
+    assert not hasattr(ns, "_responses_enqueued_this_step")
+
 
 def test_pp_disk_poison_settles_across_all_stages_before_publish(monkeypatch) -> None:
     """PP>1 aggregates disk KV poison 0 -> ... -> L-1 and returns it before pp_rank 0 publishes."""
