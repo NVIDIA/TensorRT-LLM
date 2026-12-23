@@ -6532,9 +6532,7 @@ def create_py_executor_resources(
             if scheduler_config is not None else None,
             # Ranks that schedule the same requests in lock step cannot recover
             # a remote cache level failure that only some of them saw.
-            recover_lost_kv_per_rank=not (
-                mapping.has_pp() or mapping.has_cp() or
-                (mapping.has_tp() and mapping.tp_group_shares_requests)),
+            recover_lost_kv_per_rank=not lockstep_ranks,
             max_gen_init_admissions_per_pass=(
                 scheduler_config.max_gen_init_admissions_per_pass
                 if scheduler_config is not None else None),

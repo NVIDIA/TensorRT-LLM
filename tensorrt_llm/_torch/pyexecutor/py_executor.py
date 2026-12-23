@@ -10545,9 +10545,8 @@ class PyExecutor:
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         if self._executor_events is not None:
             self._executor_events.before_overlap_loop()
-        # A finished generation-only request's KV cache close (a host-side page
-        # release) runs after the next forward is queued instead of before the
-        # next batch's preparation.
+        # The manager selects completed context or generation requests for
+        # deferred close. Queue the next forward before flushing their pages.
         defer_kv_close = self._defer_generation_only_release
         io_gate = self._r0_io_gate
         # Deferred closes the helper has not started by the end of a forward run
@@ -15380,9 +15379,8 @@ class PyExecutor:
             self._kv_host_helper = None
             return None
         mapping = self.dist.mapping
-        if (releases or prefetch_blocks) and (
-                mapping.has_cp() or
-            (mapping.has_tp() and mapping.tp_group_shares_requests)):
+        if mapping.has_cp() or (mapping.has_tp()
+                                and mapping.tp_group_shares_requests):
             # Ranks that schedule the same requests in lock step need the same
             # free pages and reuse matches at every pass. The helper's timing
             # differs between ranks, so their schedules could diverge.

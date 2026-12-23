@@ -28,8 +28,8 @@ outside the windows. :meth:`drain` runs the queued releases on the calling threa
 
 KVCacheManagerV2 serializes its own state with an API lock and supports building a cache on one
 thread and handing it to another (``cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/AGENTS.md``,
-"Using KVCM2 from more than one thread"). Every Python-side structure of the manager stays on the
-executor thread: the helper runs only the closures it is given.
+"Using KVCM2 from more than one thread"). The helper consumes deferred closes and queues
+prefetch refunds. The executor owns the request map and applies those refunds.
 """
 
 from __future__ import annotations

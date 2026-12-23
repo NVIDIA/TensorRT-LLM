@@ -204,6 +204,11 @@ class BudgetTracker:
         self._seen_peft_task_ids.add(lora_task_id)
 
 
+def _uncached_remainder(remaining: int, position: int, reusable: int) -> int:
+    """Discount only the reusable tokens after the current prompt position."""
+    return remaining - min(max(reusable - position, 0), remaining)
+
+
 def _env_switch(name: str, default: bool) -> bool:
     """An on/off knob: ``name`` set on or off (``env_switch``) decides, else ``default`` (a model's
     opt-in, for example)."""
@@ -1241,8 +1246,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         reusable = self._probe_claimable_reuse(req)
         if reusable is None:
             return remaining
-        claimed = min(max(reusable - req.context_current_position, 0), remaining)
-        return remaining - claimed
+        return _uncached_remainder(remaining, req.context_current_position, reusable)
 
     def _ctx_decoder_hold_chunk(self, req: LlmRequest, chunk_size: int) -> int:
         """The chunk of a hold pass: unchanged, cut back to the final window, or 0 (held whole)."""
@@ -2784,14 +2788,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             return
         logger.warning(f"scheduler_config.context_prefetch_hold is ignored: it needs {why}")
 
-    def _prefetch_blocks_for(self, req: LlmRequest) -> int:
-        blocks_for = getattr(self.kv_cache_manager, "context_prefetch_blocks_for", None)
-        if callable(blocks_for):
-            blocks = blocks_for(req)
-            if isinstance(blocks, int):
-                return blocks
-        return int(req.prompt_len) // self.tokens_per_block
-
     def _prefetch_estimate(self, req: LlmRequest) -> int:
         """Charge the full remainder unless admission can discount a known prefix."""
         remaining = req.context_remaining_length
@@ -2800,7 +2796,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         rid = req.py_request_id
         reusable = self._reuse_probes.get(rid)
         if reusable is not None:
-            return remaining - min(max(reusable - req.context_current_position, 0), remaining)
+            return _uncached_remainder(remaining, req.context_current_position, reusable)
         estimate = req.py_uncached_prefill_tokens
         return estimate if estimate is not None else remaining
 
@@ -2864,7 +2860,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         left -= req.context_remaining_length
                     continue
                 if not manager.has_context_prefetch(rid):
-                    req_blocks = self._prefetch_blocks_for(req)
+                    req_blocks = manager.context_prefetch_blocks_for(req)
                     if req_blocks <= 0:
                         counters["unclaimable"] += 1
                     elif req_blocks > room:
@@ -2905,7 +2901,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self._ctx_demote_probe or self._ctx_shortest_first:
             logger.warning(
                 "scheduler_config.context_demote_no_walk is ignored: it needs "
-                "long-prefill demotion probing and the FCFS context order"
+                "a context worker with TP, CP and PP sizes of 1, no attention DP, "
+                "FCFS order and chunked prefill with TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0"
             )
             return
         if self.kv_cache_manager.committed_prompt_depth(64 * self.tokens_per_block) == 0:
@@ -2962,7 +2959,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if limit is not None:
                     depth = min(depth, limit)
                 remaining = req.context_remaining_length
-                uncached = remaining - min(max(depth - req.context_current_position, 0), remaining)
+                uncached = _uncached_remainder(remaining, req.context_current_position, depth)
                 if uncached <= self._ctx_demote_uncached_tokens:
                     records.stats["no_walk"] += 1
                     return uncached
@@ -3026,7 +3023,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 reusable = store_end
         if reusable is None:
             return remaining
-        return remaining - min(max(reusable - req.context_current_position, 0), remaining)
+        return _uncached_remainder(remaining, req.context_current_position, reusable)
 
     def _store_prefix_end(self, req: LlmRequest, local_reusable: Optional[int]) -> Optional[int]:
         """End of the prompt prefix the KV connector can load for *req*, or None.

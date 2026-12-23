@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Sub-agent Routing
 
 Sub-agent routing lets a sub-agent reuse its parent's placement when conversation-aware
@@ -118,14 +121,15 @@ their cache pages.
 On disaggregated context workers, `scheduler_config.context_demote_no_walk: true` skips
 that probe for a request whose conversation's earlier prompt, as the scheduler
 recorded it, already proves it short. The scheduler verifies the remaining work
-when it prepares the request. This optimization requires FCFS order, independent
-ranks and dense full attention with zero reuse backoff. Sliding windows, sparse
+when it prepares the request. Use FCFS order and dense full attention with zero
+reuse backoff. Set TP, CP, and PP sizes to 1 and disable attention DP. Sliding windows, sparse
 offload, recurrent snapshots, shared draft blocks and draft lookahead use live probes.
 
 On a context server, set `kv_cache_config.context_prefetch_blocks` to bound the
-number of unclaimed blocks the host helper can prefetch to the GPU. This needs
-V2 block reuse, a lower cache tier, the overlap scheduler and independent ranks
-without pipeline parallelism. Compiled forwards (`torch.compile`) disable prefetch
+number of unclaimed blocks a background thread can prefetch to the GPU.
+Use V2 block reuse, a lower cache tier and the overlap scheduler.
+Disable pipeline and context parallelism. If TP ranks share requests, they
+must schedule together and cannot use this background thread. Compiled forwards (`torch.compile`) disable prefetch
 and candidate selection. With FCFS and chunked long-prefill demotion,
 `scheduler_config.context_prefetch_hold: true` limits background GPU-tier
 prefetches to waiting first chunks that the next pass is expected to admit,

@@ -649,13 +649,16 @@ It needs V2, block reuse, overlap and eager context forwards. A prefix whose
 whole charge exceeds the remaining budget is skipped. Check the number of
 restored and subsequently used blocks before increasing this budget.
 
-* With FCFS and long-prefill demotion, `scheduler_config.context_prefetch_hold`
-  selects waiting prompts likely to run on the next pass. The periodic
-  candidate log distinguishes token and seat limits from block budget misses.
-* With `context_demotion_probe` enabled, `scheduler_config.context_demote_no_walk`
-  can estimate a short continuation from the conversation's previous prompts.
-  Prompt buffers retain at most 256 MiB per rank. This changes scheduling order
-  only. Admission still verifies the actual reusable prefix.
+Both scheduler options below require FCFS order, chunked prefill, and
+`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` greater than zero.
+
+* `scheduler_config.context_prefetch_hold` selects waiting prompts likely to run
+  on the next pass. It requires an active `context_prefetch_blocks` budget.
+  The periodic candidate log distinguishes token and slot limits from block budget misses.
+* `scheduler_config.context_demote_no_walk` lets a context worker estimate a short
+  continuation from earlier prompts in the same conversation. Set TP, CP, and PP
+  sizes to 1 and disable attention DP. Prompt buffers retain at most 256 MiB per rank.
+  The estimate affects the scheduling order. Admission still checks the reusable prefix.
 
 ### Bounding the graceful stop of a server
 

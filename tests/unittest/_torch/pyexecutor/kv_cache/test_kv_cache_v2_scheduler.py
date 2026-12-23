@@ -9033,6 +9033,9 @@ class TestContextPrefetchHold:
     def _make(self, hold=True, room=32, prefetched=(), max_num_tokens=1024, **demote):
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
         mgr.context_prefetch_block_limit = 32
+        mgr.context_prefetch_blocks_for.side_effect = (
+            lambda req: req.prompt_len // mgr.tokens_per_block
+        )
         self.room = [room]
         mgr.context_prefetch_block_room.side_effect = lambda: self.room[0]
         mgr.has_context_prefetch.side_effect = lambda rid: rid in prefetched
@@ -9137,8 +9140,9 @@ class TestContextPrefetchHold:
         assert not active
 
     def test_candidates_respect_helper_block_room(self):
-        # Each 200-token request uses 200 // 64 = 3 blocks; room=4 fits only the first waiting one.
-        sched, _ = self._make(room=4, max_num_tokens=1024)
+        # The manager can limit reuse to fewer blocks than the full prompt contains.
+        sched, mgr = self._make(room=2, max_num_tokens=1024)
+        mgr.context_prefetch_blocks_for.side_effect = lambda req: 1 if req.py_request_id == 2 else 2
         long_req = self._req(0, 10_000)
         running = self._req(1, 1024)
         older, newer = self._req(2, 200), self._req(3, 200)

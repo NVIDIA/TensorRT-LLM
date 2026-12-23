@@ -13740,7 +13740,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             prefetch_blocks = 0
         if releases and self._sharing is not None:
-            reasons.append("deferred closes notify a cache lender on the executor thread")
+            reasons.append("an attached KV cache lender keeps deferred closes on the executor")
             releases = False
         if reasons:
             logger.warning(f"KV cache host helper: {'; '.join(reasons)}")
@@ -16259,9 +16259,8 @@ class KVCacheManagerV2(BaseResourceManager):
         *,
         on_cleared: Optional[Callable[[], None]] = None,
     ):
-        # A deferred close commits its pages for reuse, which must not outlive the clear, and a
-        # parked claim ahead holds an open cache, which the native clear refuses. Its request is
-        # not given up and may be claimed again.
+        # A deferred close can publish pages for reuse. Drain it and any prefetch before
+        # clearing the tree. A failed close can leave a cache open and must abort the reset.
         self.drain_host_helper_work()
         try:
             self.impl.clear_reusable_blocks()
