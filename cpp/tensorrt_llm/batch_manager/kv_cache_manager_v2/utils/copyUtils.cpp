@@ -1263,16 +1263,23 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                 else if (singleFd)
                 {
                     bool const instTracks = canInstanceStage(cache.lastInst);
-                    if (!isBackground && instTracks && wb.tryReserveStaging(cache.lastInst, totalBytes))
+                    if (!isBackground && instTracks)
                     {
-                        transfer->staged = true;
-                        transfer->stagedInstance = cache.lastInst;
-                        transfer->unconsumedStagingBytes.store(totalBytes, std::memory_order_relaxed);
+                        size_t const stagedPages
+                            = wb.tryReserveStagingPages(cache.lastInst, static_cast<size_t>(numBytes), tasks.size());
+                        if (stagedPages > 0)
+                        {
+                            transfer->stagedTaskCount = stagedPages;
+                            transfer->stagedInstance = cache.lastInst;
+                            transfer->unconsumedStagingBytes.store(
+                                stagedPages * static_cast<size_t>(numBytes), std::memory_order_relaxed);
+                        }
                     }
-                    bool const requireSlot = transfer->staged || instTracks || forceSlot;
+                    bool const requireSlot = transfer->hasStagedTasks() || instTracks || forceSlot;
                     preparedSlots.reserve(tasks.size());
-                    for (auto const& task : tasks)
+                    for (size_t i = 0; i < tasks.size(); ++i)
                     {
+                        auto const& task = tasks[i];
                         uint64_t writeSeq = 0;
                         auto slot = wb.prepareWriteSlotResolved(
                             task.dst.fd, task.dst.pos, requireSlot, cache.lastGen, cache.lastInst, &writeSeq);
@@ -1282,6 +1289,14 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                         }
                         else
                         {
+                            if (i < transfer->stagedTaskCount)
+                            {
+                                size_t const droppedBytes
+                                    = (transfer->stagedTaskCount - i) * static_cast<size_t>(numBytes);
+                                transfer->stagedTaskCount = i;
+                                transfer->unconsumedStagingBytes.fetch_sub(droppedBytes, std::memory_order_acq_rel);
+                                wb.unreserveStaging(transfer->stagedInstance, droppedBytes);
+                            }
                             appendDistinctHandle(untrackedHandles, task.dst.fd, cache.lastHandle);
                         }
                         transfer->writes.push_back(
@@ -1332,11 +1347,17 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                     }
                     else
                     {
-                        if (stagingEligible && wb.tryReserveStaging(commonInst, totalBytes))
+                        if (stagingEligible)
                         {
-                            transfer->staged = true;
-                            transfer->stagedInstance = commonInst;
-                            transfer->unconsumedStagingBytes.store(totalBytes, std::memory_order_relaxed);
+                            size_t const stagedPages
+                                = wb.tryReserveStagingPages(commonInst, static_cast<size_t>(numBytes), tasks.size());
+                            if (stagedPages > 0)
+                            {
+                                transfer->stagedTaskCount = stagedPages;
+                                transfer->stagedInstance = commonInst;
+                                transfer->unconsumedStagingBytes.store(
+                                    stagedPages * static_cast<size_t>(numBytes), std::memory_order_relaxed);
+                            }
                         }
                         preparedSlots.reserve(tasks.size());
                         for (size_t i = 0; i < tasks.size(); ++i)
@@ -1350,7 +1371,7 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                                 continue;
                             }
                             bool const instTracks = canInstanceStage(insts[i]);
-                            bool const requireSlot = transfer->staged || instTracks || forceSlot;
+                            bool const requireSlot = (i < transfer->stagedTaskCount) || instTracks || forceSlot;
                             uint64_t writeSeq = 0;
                             auto slot = wb.prepareWriteSlotResolved(
                                 tasks[i].dst.fd, tasks[i].dst.pos, requireSlot, fileGens[i], insts[i], &writeSeq);
@@ -1360,6 +1381,14 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                             }
                             else
                             {
+                                if (i < transfer->stagedTaskCount)
+                                {
+                                    size_t const droppedBytes
+                                        = (transfer->stagedTaskCount - i) * static_cast<size_t>(numBytes);
+                                    transfer->stagedTaskCount = i;
+                                    transfer->unconsumedStagingBytes.fetch_sub(droppedBytes, std::memory_order_acq_rel);
+                                    wb.unreserveStaging(transfer->stagedInstance, droppedBytes);
+                                }
                                 appendDistinctHandle(untrackedHandles, tasks[i].dst.fd, handles[i]);
                             }
                             transfer->writes.push_back(DiskIoWriteTask{tasks[i].dst.fd, tasks[i].dst.pos,

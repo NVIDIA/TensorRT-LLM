@@ -833,6 +833,35 @@ bool DiskWriteBehindCore::tryReserveStaging(
     return true;
 }
 
+size_t DiskWriteBehindCore::tryReserveStagingPages(
+    std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t pageBytes, size_t maxPages) noexcept
+{
+    if (pageBytes == 0 || maxPages == 0 || instance == nullptr)
+    {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mQuotaMutex);
+    if (!instance->active)
+    {
+        return 0;
+    }
+    size_t const effectiveLimit = std::min(instance->effectiveLimit, mCapacity);
+    if (effectiveLimit == 0 || instance->logicalReserved >= effectiveLimit || mLogicalReservedTotal >= mCapacity)
+    {
+        return 0;
+    }
+    size_t const avail = std::min(effectiveLimit - instance->logicalReserved, mCapacity - mLogicalReservedTotal);
+    size_t const pages = std::min(maxPages, avail / pageBytes);
+    if (pages == 0)
+    {
+        return 0;
+    }
+    size_t const bytes = pages * pageBytes;
+    instance->logicalReserved += bytes;
+    mLogicalReservedTotal += bytes;
+    return pages;
+}
+
 void DiskWriteBehindCore::unreserveStaging(
     std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept
 {
@@ -3531,8 +3560,9 @@ void DiskIoPoolCore::waitFileIdle(std::shared_ptr<DiskFileHandle> const& handle)
     handle->waitOpsIdle();
 }
 
-void DiskIoPoolCore::injectQueuePushFailuresForTesting(uint64_t count) noexcept
+void DiskIoPoolCore::injectQueuePushFailuresForTesting(uint64_t count, uint64_t skip) noexcept
 {
+    mInjectedQueuePushSkips.store(skip, std::memory_order_relaxed);
     mInjectedQueuePushFailures.store(count, std::memory_order_relaxed);
 }
 
@@ -3546,6 +3576,14 @@ void DiskIoPoolCore::setFlushRetryPolicyForTesting(
 
 void DiskIoPoolCore::maybeInjectQueueFailure()
 {
+    uint64_t skip = mInjectedQueuePushSkips.load(std::memory_order_relaxed);
+    while (skip > 0)
+    {
+        if (mInjectedQueuePushSkips.compare_exchange_weak(skip, skip - 1, std::memory_order_relaxed))
+        {
+            return;
+        }
+    }
     uint64_t inject = mInjectedQueuePushFailures.load(std::memory_order_relaxed);
     while (inject > 0)
     {
@@ -3622,24 +3660,51 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
         return;
     }
 
-    if (transfer->staged && !transfer->isRead && mWriteBehind != nullptr)
+    size_t const stagedTasks
+        = (!transfer->isRead && mWriteBehind != nullptr) ? std::min(transfer->stagedTaskCount, tasks) : 0;
+    if (stagedTasks > 0)
     {
+        size_t const directTasks = tasks - stagedTasks;
+        ssize_t const chunk = mChunkBytes;
+        size_t const piecesPerDirectTask
+            = directTasks > 0 ? static_cast<size_t>((transfer->numBytes + chunk - 1) / chunk) : 0;
+        size_t const numPieces = stagedTasks + directTasks * piecesPerDirectTask;
+
         transfer->completed.store(false, std::memory_order_relaxed);
-        transfer->remaining.store(tasks, std::memory_order_release);
-        for (auto& w : transfer->writes)
+        transfer->remaining.store(numPieces, std::memory_order_release);
+
+        for (size_t task = 0; task < stagedTasks; ++task)
         {
+            auto& w = transfer->writes[task];
             assert(w.slot != nullptr);
             w.writeSeq = mWriteBehind->activateStagedWrite(w.slot, w.writeSeq);
         }
+        if (directTasks > 0)
+        {
+            if (transfer->submitOrder == 0)
+            {
+                transfer->submitOrder = mWriteBehind->nextOrderSeq();
+            }
+            for (size_t task = stagedTasks; task < tasks; ++task)
+            {
+                auto& w = transfer->writes[task];
+                if (w.slot != nullptr)
+                {
+                    w.writeSeq = mWriteBehind->activateDirectWrite(w.slot, piecesPerDirectTask, w.writeSeq);
+                }
+            }
+        }
 
         size_t queuedPieces = 0;
-        size_t nextTask = 0;
+        size_t failedStageTask = stagedTasks;
+        size_t failedDirectTask = tasks;
+        ssize_t failedDirectOffset = 0;
         bool enqueueFailed = false;
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            mInFlight += tasks;
+            mInFlight += numPieces;
             auto const queued = std::chrono::steady_clock::now();
-            for (size_t task = 0; task < tasks; ++task)
+            for (size_t task = 0; task < stagedTasks; ++task)
             {
                 try
                 {
@@ -3656,9 +3721,57 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
                 }
                 catch (std::exception const&)
                 {
-                    nextTask = task;
+                    failedStageTask = task;
+                    failedDirectTask = stagedTasks;
+                    failedDirectOffset = 0;
                     enqueueFailed = true;
                     break;
+                }
+            }
+            if (!enqueueFailed && directTasks > 0)
+            {
+                bool urgentBackground = false;
+                if (transfer->isBackground && !transfer->promoted)
+                {
+                    for (size_t task = stagedTasks; task < tasks; ++task)
+                    {
+                        auto const& w = transfer->writes[task];
+                        if (w.slot != nullptr && w.slot->urgentReaders.load(std::memory_order_acquire) > 0)
+                        {
+                            urgentBackground = true;
+                            break;
+                        }
+                    }
+                }
+                QueueKind const directKind = (transfer->isBackground && !transfer->promoted && !urgentBackground)
+                    ? QueueKind::kBackground
+                    : QueueKind::kWrite;
+                auto& queue = queueForKindLocked(directKind);
+                for (size_t task = stagedTasks; task < tasks && !enqueueFailed; ++task)
+                {
+                    for (ssize_t offset = 0; offset < transfer->numBytes; offset += chunk)
+                    {
+                        try
+                        {
+                            maybeInjectQueueFailure();
+                            Piece p;
+                            p.kind = directKind;
+                            p.transfer = transfer;
+                            p.task = task;
+                            p.offset = offset;
+                            p.length = std::min(chunk, transfer->numBytes - offset);
+                            p.queued = queued;
+                            queue.push_back(std::move(p));
+                            ++queuedPieces;
+                        }
+                        catch (std::exception const&)
+                        {
+                            failedDirectTask = task;
+                            failedDirectOffset = offset;
+                            enqueueFailed = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -3670,9 +3783,17 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
         {
             return;
         }
-        for (size_t task = nextTask; task < tasks; ++task)
+        for (size_t task = failedStageTask; task < stagedTasks; ++task)
         {
             runStageTaskInline(transfer, task);
+        }
+        for (size_t task = failedDirectTask; task < tasks; ++task)
+        {
+            ssize_t const startOffset = (task == failedDirectTask) ? failedDirectOffset : 0;
+            for (ssize_t offset = startOffset; offset < transfer->numBytes; offset += chunk)
+            {
+                runDirectWriteInline(transfer, task, offset, std::min(chunk, transfer->numBytes - offset));
+            }
         }
         return;
     }

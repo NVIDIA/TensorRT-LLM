@@ -563,7 +563,7 @@ std::shared_ptr<DiskIoTransfer> makeTrackedWriteTransfer(DiskWriteBehindCore& wb
 
     if (tryStage && !isBackground && wb.tryReserveStaging(inst, static_cast<size_t>(numBytes)))
     {
-        transfer->staged = true;
+        transfer->stagedTaskCount = transfer->writes.size();
         transfer->stagedInstance = inst;
         transfer->unconsumedStagingBytes.store(static_cast<size_t>(numBytes), std::memory_order_release);
     }
@@ -603,14 +603,14 @@ TEST(DiskIoCoreTest, WriteBehindDoubleFailureNeverServesStaleBytes)
     // Saturate the 1-page staging pool with a delayed flush on slot 1 so W2 on slot 0 falls back to direct write.
     pool.delayFlushes(std::chrono::seconds(5));
     auto filler = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes, fillerBytes.data(), kTestPageBytes, true);
-    ASSERT_TRUE(filler->staged);
+    ASSERT_TRUE(filler->hasStagedTasks());
     pool.submit(filler);
     filler->wait();
 
     // W2 cannot stage (pool full) and its direct write fails (double failure).
     setInjectedDiskWriteFailures(1);
     auto w2 = makeTrackedWriteTransfer(wb, file.fd(), 0, newBytes.data(), kTestPageBytes, true);
-    ASSERT_FALSE(w2->staged);
+    ASSERT_FALSE(w2->hasStagedTasks());
     pool.submit(w2);
     w2->wait();
     EXPECT_FALSE(w2->ok.load());
@@ -703,7 +703,7 @@ TEST(DiskIoCoreTest, QueuedReaderPreflightBlocksOnUnsettledWriteAndRejectsFailur
     //    the 10s disk flush) and serves new bytes from staging.
     pool.delayFlushes(std::chrono::seconds(10));
     auto w3 = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes, w3Bytes.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(w3->staged);
+    ASSERT_TRUE(w3->hasStagedTasks());
 
     std::promise<bool> stagedPreflight;
     auto stagedFuture = stagedPreflight.get_future();
@@ -906,7 +906,7 @@ TEST(DiskIoCoreTest, FlushPermanentFailurePreservesValidStagedCopy)
     pool.setFlushRetryPolicyForTesting(/*maxAttempts=*/3, std::chrono::milliseconds(5));
     setInjectedDiskWriteFailures(5);
     auto w2 = makeTrackedWriteTransfer(wb, file.fd(), 0, newBytes.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(w2->staged);
+    ASSERT_TRUE(w2->hasStagedTasks());
     pool.submit(w2);
     w2->wait();
     pool.waitIdle();
@@ -991,7 +991,7 @@ TEST(DiskIoCoreTest, BufferPoolReusesWithoutChurnAndRespectsProcessCap)
     for (int round = 0; round < 20; ++round)
     {
         auto w = makeTrackedWriteTransfer(wb, file.fd(), 0, p1.data(), kTestPageBytes, true, true);
-        ASSERT_TRUE(w->staged);
+        ASSERT_TRUE(w->hasStagedTasks());
         pool.submit(w);
         w->wait();
         pool.waitIdle();
@@ -1008,7 +1008,7 @@ TEST(DiskIoCoreTest, BufferPoolReusesWithoutChurnAndRespectsProcessCap)
     // Switching to a 2x page size under the same 2-page cap must evict idle 1-page buffers so physical total stays <=
     // C.
     auto wBig = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes * 2, p2.data(), kTestPageBytes * 2, true, true);
-    ASSERT_TRUE(wBig->staged);
+    ASSERT_TRUE(wBig->hasStagedTasks());
     pool.submit(wBig);
     wBig->wait();
     pool.waitIdle();
@@ -1051,7 +1051,7 @@ TEST(DiskIoCoreTest, MultiInstanceProcessCapZeroQuotaIsolationAndExitTrim)
 
     // Instance C strictly bypasses staging even when A and B leave the pool completely free.
     auto wC = makeTrackedWriteTransfer(wb, fileC.fd(), 0, dataC.data(), kTestPageBytes, /*requireSlot=*/false, true);
-    EXPECT_FALSE(wC->staged);
+    EXPECT_FALSE(wC->hasStagedTasks());
     EXPECT_EQ(wC->writes[0].slot, nullptr);
     pool.submit(wC);
     wC->wait();
@@ -1065,9 +1065,9 @@ TEST(DiskIoCoreTest, MultiInstanceProcessCapZeroQuotaIsolationAndExitTrim)
     auto wA0 = makeTrackedWriteTransfer(wb, fileA.fd(), 0, dataA.data(), kTestPageBytes, true, true);
     auto wB0 = makeTrackedWriteTransfer(wb, fileB.fd(), 0, dataB.data(), kTestPageBytes, true, true);
     auto wB1 = makeTrackedWriteTransfer(wb, fileB.fd(), kTestPageBytes, dataB.data(), kTestPageBytes, true, true);
-    EXPECT_TRUE(wA0->staged);
-    EXPECT_TRUE(wB0->staged);
-    EXPECT_FALSE(wB1->staged);
+    EXPECT_TRUE(wA0->hasStagedTasks());
+    EXPECT_TRUE(wB0->hasStagedTasks());
+    EXPECT_FALSE(wB1->hasStagedTasks());
 
     pool.submit(wA0);
     pool.submit(wB0);
@@ -1121,7 +1121,7 @@ TEST(DiskIoCoreTest, DiscardPagesDrainsAndShrinkRetiresStagedFlushesAndFdReuse)
 
     pool.delayFlushes(std::chrono::seconds(5));
     auto w = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes, data.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(w->staged);
+    ASSERT_TRUE(w->hasStagedTasks());
     pool.submit(w);
     w->wait();
     EXPECT_EQ(wb.stagedPageCount(), 1u);
@@ -1175,7 +1175,7 @@ TEST(DiskIoCoreTest, StagingWorkerSpliceAndInlineQueueOomAccountingSafe)
     // failure during inline flush push -> triggers runFlushInline without leaking logical bytes or blocking workers.
     pool.injectQueuePushFailuresForTesting(2);
     auto w0 = makeTrackedWriteTransfer(wb, file.fd(), 0, p0.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(w0->staged);
+    ASSERT_TRUE(w0->hasStagedTasks());
     pool.submit(w0);
     w0->wait();
     EXPECT_TRUE(w0->ok.load());
@@ -1224,7 +1224,7 @@ TEST(DiskIoCoreTest, ZeroQuotaFastPathAndResolvedHelpersSixteenThreadBatch)
     pool.delayFlushes(std::chrono::hours(1));
     auto const posData = makePattern(kTestPageBytes, 201);
     auto posWrite = makeTrackedWriteTransfer(wb, posFile.fd(), 0, posData.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(posWrite->staged);
+    ASSERT_TRUE(posWrite->hasStagedTasks());
     pool.submit(posWrite);
     posWrite->wait();
     ASSERT_TRUE(posWrite->ok.load());
@@ -1470,7 +1470,7 @@ TEST(DiskIoCoreTest, OverdueFlushSharesRequiredWritePriority)
     // so observing stagedPageCount() == 0 proves flush0 completed before readTransfer was dequeued.
     pool.delayFlushes(std::chrono::seconds(5));
     auto stage0 = makeTrackedWriteTransfer(wb, file.fd(), 0, flush0Data.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(stage0->staged);
+    ASSERT_TRUE(stage0->hasStagedTasks());
     pool.submit(stage0);
     stage0->wait();
 
@@ -1506,7 +1506,7 @@ TEST(DiskIoCoreTest, OverdueFlushSharesRequiredWritePriority)
     pool.delayFlushes(std::chrono::seconds(5));
     auto stage1
         = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes * 3, flush1Data.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(stage1->staged);
+    ASSERT_TRUE(stage1->hasStagedTasks());
     pool.submit(stage1);
     stage1->wait();
 
@@ -1550,7 +1550,7 @@ TEST(DiskIoCoreTest, OverdueFlushSharesRequiredWritePriority)
     pool.injectQueuePushFailuresForTesting(1);
     auto stage2
         = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes * 5, flush2Data.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(stage2->staged);
+    ASSERT_TRUE(stage2->hasStagedTasks());
     pool.submit(stage2);
     stage2->wait();
     ASSERT_EQ(wb.stagedPageCount(), 1u);
@@ -1576,7 +1576,7 @@ TEST(DiskIoCoreTest, OverdueFlushSharesRequiredWritePriority)
     ASSERT_EQ(capPool.start(2, /*maxWriters=*/1, /*detach=*/false), 2u);
     capPool.delayFlushes(std::chrono::seconds(5));
     auto stage3 = makeTrackedWriteTransfer(wb, file.fd(), 0, flush0Data.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(stage3->staged);
+    ASSERT_TRUE(stage3->hasStagedTasks());
     capPool.submit(stage3);
     stage3->wait();
 
@@ -1628,7 +1628,7 @@ TEST(DiskIoCoreTest, FlushRetryBackoffDoesNotBlockFreshFlushes)
     // Fail attempt 0 on slot 0 so it sits at mFlush.front() with an 800ms retry backoff.
     setInjectedDiskWriteFailures(1);
     auto stage0 = makeTrackedWriteTransfer(wb, file.fd(), 0, data0.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(stage0->staged);
+    ASSERT_TRUE(stage0->hasStagedTasks());
     pool.submit(stage0);
     stage0->wait();
 
@@ -1638,7 +1638,7 @@ TEST(DiskIoCoreTest, FlushRetryBackoffDoesNotBlockFreshFlushes)
 
     // Queue a healthy flush on slot 1 behind slot 0; it must flush immediately while slot 0 is still in retry backoff.
     auto stage1 = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes, data1.data(), kTestPageBytes, true, true);
-    ASSERT_TRUE(stage1->staged);
+    ASSERT_TRUE(stage1->hasStagedTasks());
     pool.submit(stage1);
     stage1->wait();
 
@@ -2200,7 +2200,7 @@ TEST(DiskIoCoreTest, ConcurrentDiscardPagesAndPurgeRetiredFlushes)
             ASSERT_NE(slot, nullptr);
             ASSERT_TRUE(wb.tryReserveStaging(resolved, static_cast<size_t>(kPageBytes)));
             auto t = std::make_shared<DiskIoTransfer>();
-            t->staged = true;
+            t->stagedTaskCount = 1;
             t->stagedInstance = resolved;
             t->writeBehind = &wb;
             t->unconsumedStagingBytes.store(static_cast<size_t>(kPageBytes), std::memory_order_release);
@@ -2261,7 +2261,7 @@ TEST(DiskIoCoreTest, DiscardPagesZeroMinPosKeepsLiveFileReusable)
 
     pool.delayFlushes(std::chrono::seconds(2));
     auto w1 = makeTrackedWriteTransfer(wb, ownedFd, 0, firstBytes.data(), kPageBytes, true, true);
-    ASSERT_TRUE(w1->staged);
+    ASSERT_TRUE(w1->hasStagedTasks());
     pool.submit(w1);
     w1->wait();
     ASSERT_TRUE(w1->ok.load());
@@ -2273,7 +2273,7 @@ TEST(DiskIoCoreTest, DiscardPagesZeroMinPosKeepsLiveFileReusable)
 
     auto w2 = makeTrackedWriteTransfer(wb, ownedFd, 0, secondBytes.data(), kPageBytes, true, true);
     ASSERT_NE(w2, nullptr);
-    ASSERT_TRUE(w2->staged);
+    ASSERT_TRUE(w2->hasStagedTasks());
     pool.submit(w2);
     w2->wait();
     ASSERT_TRUE(w2->ok.load());
@@ -2389,7 +2389,7 @@ TEST(DiskIoCoreTest, RetireFileStopsQueuedFlushesWithoutRetryAndFailsPendingRead
 
     pool.delayFlushes(std::chrono::seconds(2));
     auto w1 = makeTrackedWriteTransfer(wb, ownedFd, 0, data.data(), kPageBytes, true, true);
-    ASSERT_TRUE(w1->staged);
+    ASSERT_TRUE(w1->hasStagedTasks());
     pool.submit(w1);
     w1->wait();
     ASSERT_TRUE(w1->ok.load());

@@ -539,6 +539,11 @@ public:
     [[nodiscard]] bool tryReserveStaging(
         std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept;
 
+    //! Reserve up to \p maxPages whole pages of \p pageBytes each from \p instance's logical write-behind quota.
+    //! Returns the number of pages actually reserved (0..maxPages).
+    [[nodiscard]] size_t tryReserveStagingPages(
+        std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t pageBytes, size_t maxPages) noexcept;
+
     //! Release logical staging bytes previously reserved.
     void unreserveStaging(std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept;
 
@@ -866,7 +871,9 @@ struct DiskIoTransfer
     bool isRead = false;
     bool isBackground = false;
     bool promoted = false;
-    bool staged = false;
+    //! Number of leading write tasks [0, stagedTaskCount) routed through write-behind staging;
+    //! remaining write tasks [stagedTaskCount, writes.size()) execute as direct writes.
+    size_t stagedTaskCount = 0;
     size_t backgroundBytes = 0;
     std::shared_ptr<DiskWriteBehindInstance> stagedInstance;
     std::atomic<size_t> unconsumedStagingBytes{0};
@@ -892,6 +899,12 @@ struct DiskIoTransfer
     bool fileOpsAcquired = false;
 
     [[nodiscard]] size_t numTasks() const noexcept;
+
+    [[nodiscard]] bool hasStagedTasks() const noexcept
+    {
+        return stagedTaskCount > 0;
+    }
+
     void unlinkInFlightUntracked(bool notifyWaiters = true) noexcept;
     [[nodiscard]] bool acquireFileOps() noexcept;
     void releaseFileOps() noexcept;
@@ -931,8 +944,9 @@ public:
     void waitIdle() noexcept;
     void waitFileIdle(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
 
-    //! Testing only: make the next \p count queue push operations throw std::bad_alloc to exercise inline fallback.
-    void injectQueuePushFailuresForTesting(uint64_t count) noexcept;
+    //! Testing only: after skipping \p skip pushes, make the next \p count queue push operations throw std::bad_alloc
+    //! to exercise inline fallback.
+    void injectQueuePushFailuresForTesting(uint64_t count, uint64_t skip = 0) noexcept;
 
     //! Testing only: override flush retry count and retry delay.
     void setFlushRetryPolicyForTesting(uint32_t maxAttempts, std::chrono::steady_clock::duration retryDelay) noexcept;
@@ -1059,6 +1073,7 @@ private:
 
     std::vector<std::thread> mWorkers;
     std::atomic<uint64_t> mInjectedQueuePushFailures{0};
+    std::atomic<uint64_t> mInjectedQueuePushSkips{0};
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
