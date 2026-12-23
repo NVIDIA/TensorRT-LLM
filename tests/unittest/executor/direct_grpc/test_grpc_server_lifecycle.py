@@ -135,6 +135,8 @@ def test_direct_server_config_validation_and_field_parity(svc_mod: ModuleType) -
     assert native_default.egress_ring_capacity == 8192
     assert native_default.session_soft_unconsumed_bytes == 16 * 1024 * 1024
     assert native_default.session_hard_unconsumed_bytes == 64 * 1024 * 1024
+    assert native_default.max_concurrent_control_rpcs == 64
+    assert native_default.control_rpc_timeout_ms == 5000
 
     py_field_names = {
         ("bind_address" if f.name == "endpoint" else f.name)
@@ -768,11 +770,105 @@ async def test_cancel_during_finishing_drain_forces_immediate_close(
             assert srv.active_session_count == 1
 
             # OnCancel() must set forceImmediateClose=true even when finishing=true so the session
-            # tears down promptly instead of waiting for session_stall_timeout_ms or stop().
+            # tears down promptly instead of waiting for stop().
             stream.cancel()
             deadline = asyncio.get_running_loop().time() + 2.0
             while srv.get_session_outbox(sid) is not None:
                 assert asyncio.get_running_loop().time() < deadline
                 await asyncio.sleep(0.01)
+    finally:
+        srv.stop(500)
+
+
+@pytest.mark.asyncio
+async def test_unary_control_unknown_method_truncation_and_oversized_payload_rejected(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """UnaryControlReactor rejects unknown methods before reading and caps control payloads at 4 KiB."""
+    _rm, sm = native_mods
+    cfg = sm.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    srv = sm.DirectGrpcServer(cfg)
+    srv.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
+    srv.start()
+    srv.set_health_state(sm.ServerHealthState.SERVING)
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            long_method = "/trtllm.engine.v1.ControlService/" + ("X" * 300)
+            unknown_call = ch.unary_unary(
+                long_method,
+                request_serializer=lambda x: x,
+                response_deserializer=lambda x: x,
+            )
+            with pytest.raises(grpc.aio.AioRpcError) as exc_unknown:
+                await unknown_call(b"A" * 16384, timeout=5.0)
+            assert exc_unknown.value.code() == grpc.StatusCode.UNIMPLEMENTED
+            details = exc_unknown.value.details() or ""
+            assert details.endswith("...")
+            assert len(details) < 200
+
+            oversized_health = ch.unary_unary(
+                "/trtllm.engine.v1.ControlService/Health",
+                request_serializer=lambda x: x,
+                response_deserializer=lambda x: x,
+            )
+            with pytest.raises(grpc.aio.AioRpcError) as exc_big:
+                await oversized_health(b"B" * 4097, timeout=5.0)
+            assert exc_big.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+            assert "4096" in (exc_big.value.details() or "")
+    finally:
+        srv.stop(500)
+
+
+@pytest.mark.asyncio
+async def test_unary_control_concurrency_cap_and_watchdog_timeout_recovery(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Stalled control streams trigger RESOURCE_EXHAUSTED at cap and are reclaimed by watchdog."""
+    _rm, sm = native_mods
+    cfg = sm.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    cfg.max_concurrent_control_rpcs = 1
+    cfg.control_rpc_timeout_ms = 500
+    srv = sm.DirectGrpcServer(cfg)
+    srv.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
+    srv.start()
+    srv.set_health_state(sm.ServerHealthState.SERVING)
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            await ch.channel_ready()
+            # Open a control stream sending HEADERS only (no DATA) so StartRead stalls on server.
+            raw_health_stream = ch.stream_stream(
+                "/trtllm.engine.v1.ControlService/Health",
+                request_serializer=lambda x: x,
+                response_deserializer=lambda x: x,
+            )
+            stalled = raw_health_stream()
+            stalled_reader = asyncio.create_task(stalled.read())
+            await asyncio.sleep(0.05)
+
+            ctrl = grpc_stubs.ControlServiceStub(ch)
+            saw_exhausted = False
+            deadline = asyncio.get_running_loop().time() + 1.5
+            while asyncio.get_running_loop().time() < deadline:
+                try:
+                    await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=1.0)
+                except grpc.aio.AioRpcError as exc:
+                    if exc.code() == grpc.StatusCode.RESOURCE_EXHAUSTED:
+                        saw_exhausted = True
+                        break
+                await asyncio.sleep(0.01)
+            assert saw_exhausted, "expected RESOURCE_EXHAUSTED while control slot is held"
+
+            # Watchdog must cancel the stalled control RPC and free the concurrency slot.
+            with pytest.raises(grpc.aio.AioRpcError) as exc_stalled:
+                await asyncio.wait_for(stalled_reader, timeout=3.0)
+            assert exc_stalled.value.code() in (
+                grpc.StatusCode.CANCELLED,
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+            )
+
+            resp = await ctrl.Health(pb.control_pb2.HealthRequest(), timeout=2.0)
+            assert resp.state == pb.control_pb2.HEALTH_STATE_SERVING
     finally:
         srv.stop(500)

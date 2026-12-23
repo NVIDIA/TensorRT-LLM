@@ -13,6 +13,13 @@ from typing import Protocol, cast
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.worker_capabilities import (
+    apply_one_model_spec_dec_restrictions,
+    populate_worker_model_metadata,
+    populate_worker_parallel_and_kv,
+    resolve_worker_vocab_size,
+)
+from tensorrt_llm.executor.worker_metrics import read_kv_capacity_proto
 from tensorrt_llm.logger import logger
 from tensorrt_llm.version import __version__
 
@@ -115,6 +122,10 @@ class DirectGrpcServerConfig:
         session_handshake_timeout_ms: Handshake deadline in milliseconds;
             ``0`` disables the handshake timeout.
         max_sessions: Maximum concurrent sessions accepted; ``0`` means unlimited.
+        max_concurrent_control_rpcs: Maximum concurrent unary ``ControlService`` RPCs;
+            ``0`` falls back to C++ default ``64``.
+        control_rpc_timeout_ms: Watchdog timeout in milliseconds for unary
+            ``ControlService`` RPCs; ``0`` disables the timeout watchdog.
         session_blob_quota_bytes: Per-session blob quota advertised in ``SessionLimits``.
         max_receive_message_bytes: gRPC maximum inbound message size in bytes.
         max_send_message_bytes: gRPC maximum outbound message size in bytes.
@@ -142,6 +153,8 @@ class DirectGrpcServerConfig:
     session_stall_timeout_ms: int | None = None
     session_handshake_timeout_ms: int | None = None
     max_sessions: int | None = None
+    max_concurrent_control_rpcs: int | None = None
+    control_rpc_timeout_ms: int | None = None
     session_blob_quota_bytes: int | None = None
     max_receive_message_bytes: int | None = None
     max_send_message_bytes: int | None = None
@@ -227,7 +240,7 @@ def build_default_capabilities(
             top_p_reset_ids=any_i32,
             min_p=any_float,
             seed=any_u64,
-            seed_scope=pb.capabilities_pb2.SEED_SCOPE_PER_REQUEST,
+            seed_scope=pb.capabilities_pb2.SEED_SCOPE_BATCH_DEPENDENT,
             repetition_penalty=any_float,
             presence_penalty=any_float,
             frequency_penalty=any_float,
@@ -300,7 +313,7 @@ def _apply_worker_capabilities(
     worker: object,
     capabilities: pb.capabilities_pb2.Capabilities,
 ) -> pb.capabilities_pb2.Capabilities:
-    """Copy ``capabilities`` and overlay the worker's real model, beam, and prefill limits."""
+    """Copy ``capabilities`` and overlay the worker's real model, parallel, KV, and sampler limits."""
     out = pb.capabilities_pb2.Capabilities()
     out.CopyFrom(capabilities)
 
@@ -309,11 +322,7 @@ def _apply_worker_capabilities(
     model_engine = getattr(engine, "model_engine", None)
     model = getattr(model_engine, "model", None)
 
-    worker_vocab = (
-        _pos_int(getattr(engine, "_num_embeddings", None))
-        or _pos_int(getattr(model, "embedding_bias_vocab_size", None))
-        or _pos_int(getattr(worker, "vocab_size", None))
-    )
+    worker_vocab = resolve_worker_vocab_size(worker) or 0
     out.model.vocab_size = _merge_limit(int(out.model.vocab_size), worker_vocab)
 
     worker_max_seq_len = _pos_int(getattr(worker, "max_seq_len", None))
@@ -325,10 +334,23 @@ def _apply_worker_capabilities(
     worker_max_batch_size = _pos_int(getattr(llm_args, "max_batch_size", None))
     out.model.max_batch_size = _merge_limit(int(out.model.max_batch_size), worker_max_batch_size)
 
-    attn_features = getattr(model_engine, "attn_runtime_features", None)
-    engine_chunked = getattr(attn_features, "chunked_prefill", None)
-    if isinstance(engine_chunked, bool):
-        out.model.chunked_prefill = engine_chunked
+    try:
+        populate_worker_model_metadata(worker, model, out, preserve_existing=True)
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        logger.warning(f"Cannot overlay worker model metadata onto direct capabilities: {exc}")
+
+    worker_max_active = _pos_int(getattr(engine, "max_num_active_requests", None))
+    if worker_max_active > 0:
+        out.sampling.max_num_sequences = _merge_limit(
+            int(out.sampling.max_num_sequences), worker_max_active
+        )
+
+    capacity: pb.control_pb2.KvCapacityResponse | None = None
+    try:
+        capacity = read_kv_capacity_proto(worker)
+    except (AttributeError, ImportError, RuntimeError, TypeError, ValueError) as exc:
+        logger.warning(f"Cannot read worker KV capacity for direct capabilities: {exc}")
+    populate_worker_parallel_and_kv(worker, out, capacity=capacity, preserve_existing=True)
 
     worker_beam_width = _pos_int(getattr(llm_args, "max_beam_width", None))
     eff_beam_width = _merge_limit(int(out.beam.max_beam_width), worker_beam_width)
@@ -348,6 +370,8 @@ def _apply_worker_capabilities(
                 kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED,
             )
         )
+
+    apply_one_model_spec_dec_restrictions(worker, out)
     return out
 
 
@@ -419,6 +443,7 @@ class DirectGrpcEngineServer:
             adapter=self._adapter,
             config=self._config.runtime_config,
             egress_ring_capacity=effective_egress_cap,
+            vocab_size=(int(merged_caps.model.vocab_size) or None),
         )
         self._started = False
         self._draining = False
@@ -458,6 +483,7 @@ class DirectGrpcEngineServer:
     def update_capabilities(self, capabilities: pb.capabilities_pb2.Capabilities) -> None:
         merged = _apply_worker_capabilities(self._worker, capabilities)
         self._native.update_capabilities_bytes(merged.SerializeToString())
+        self._runtime.set_vocab_size(int(merged.model.vocab_size) or None)
 
     def update_kv_capacity(self, response: pb.control_pb2.KvCapacityResponse) -> None:
         self._native.update_kv_capacity_bytes(response.SerializeToString())
@@ -518,6 +544,13 @@ class DirectGrpcEngineServer:
 
         Args:
             grace_ms: Total drain and shutdown grace budget in milliseconds.
+                The budget is partitioned into a graceful drain window of
+                ``grace_ms - flush_slice_ms`` and a post-cancel flush slice of
+                ``flush_slice_ms = min(1000, max(1, grace_ms // 2))`` (for the
+                default ``grace_ms=2000``: up to 1000 ms for in-flight requests
+                to finish naturally, followed by ``cancel_all_sessions`` with up
+                to 800 ms waiting for cancelled requests to emit final rows and
+                at least 200 ms reserved for native transport teardown).
             runtime_timeout_s: Maximum seconds to wait for the Python runtime
                 thread to join after stopping the native transport.
         """
@@ -580,6 +613,7 @@ def make_direct_leader_runner(
     *,
     capabilities: pb.capabilities_pb2.Capabilities | None = None,
     stop_event: threading.Event | None = None,
+    stop_grace_ms: int = 2000,
     on_ready: Callable[[DirectGrpcEngineServer], None] | None = None,
     ring_module: object | None = None,
     service_module: object | None = None,
@@ -591,6 +625,12 @@ def make_direct_leader_runner(
         capabilities: Optional ``trtllm.engine.v1.Capabilities`` snapshot; when
             ``None``, defaults are merged with the worker's model limits.
         stop_event: Optional event signalling the leader runner to drain and exit.
+            When set, ``server.stop(grace_ms=stop_grace_ms)`` splits the grace
+            budget between graceful drain and post-cancel flush (with default
+            ``stop_grace_ms=2000``: 1000 ms drain, up to 800 ms post-cancel wait,
+            and at least 200 ms native teardown).
+        stop_grace_ms: Total shutdown grace budget in milliseconds passed to
+            ``DirectGrpcEngineServer.stop(grace_ms=...)``.
         on_ready: Optional callback invoked with the started server once serving.
         ring_module: Optional preloaded ``_direct_ring`` extension module.
         service_module: Optional preloaded ``_direct_engine_service`` module.
@@ -629,6 +669,6 @@ def make_direct_leader_runner(
         finally:
             if server.is_running and server.native_server.health_state != dead_state:
                 server.enter_draining("rank-0 leader shutting down")
-            server.stop()
+            server.stop(grace_ms=stop_grace_ms)
 
     return _leader_runner
