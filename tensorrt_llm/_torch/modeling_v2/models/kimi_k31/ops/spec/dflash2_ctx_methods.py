@@ -9,7 +9,7 @@ from collections import deque
 import torch
 import torch.nn as nn
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.resource_manager import BaseResourceManager
 from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata, dflash_position_ceiling
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
@@ -338,6 +338,7 @@ def _lazy_init_ctx_buffers(
     self._ctx_len_host = [0] * num_slots
     self._batch_to_slot_buffer = DeviceCopyBuffer(
         torch.zeros(max_batch, dtype=torch.long, device="cuda"),
+        site=CopySite.DFLASH_BATCH_TO_SLOT,
         pin_memory=prefer_pinned(),
     )
     self._managed_snapshot_slots = (

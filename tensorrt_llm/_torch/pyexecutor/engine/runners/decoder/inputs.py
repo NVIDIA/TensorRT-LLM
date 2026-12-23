@@ -15,7 +15,6 @@ import numpy as np
 import torch
 from torch.utils._pytree import tree_flatten
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._profiler import record_workflow_scope
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
@@ -39,7 +38,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     DSparkCUDAGraphRunner,
     get_mrope_dummy_seq_slot,
 )
-from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -554,7 +553,9 @@ class DecoderInputPreparer:
         self._prepare_inputs_event: torch.cuda.Event | None = None
         is_spec_decode = config is not None and config.is_spec_decode
         self._gather_ids_buffer = (
-            DeviceCopyBuffer(buffers.gather_ids_cuda, pin_memory=prefer_pinned())
+            DeviceCopyBuffer(
+                buffers.gather_ids_cuda, site=CopySite.INPUT_GATHER_IDS, pin_memory=prefer_pinned()
+            )
             if is_spec_decode
             else None
         )

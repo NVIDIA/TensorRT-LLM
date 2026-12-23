@@ -57,9 +57,8 @@ until every model has moved.
 merged destination before its flush, and an ``unchanged`` copy or fill (including every copy a ``DeviceCopyBuffer``
 skips) whose destination does not hold the values. A read of a merged destination before its barrier is caught only
 where the reader asserts it with ``expect_landed`` under ``if device_copy.CHECK_MODE:``; elsewhere an early reader sees
-the poison bytes instead and fails downstream. It is read once at import from ``TLLM_DEVICE_COPY_CHECK=1``, or from
-``TLLM_DEBUG_MODE=1``, which turned on the verification of ``DeviceCopyBuffer``'s skipped copies before the two were
-one switch.
+the poison bytes instead and fails downstream. Either ``TLLM_DEVICE_COPY_CHECK=1`` or ``TLLM_DEBUG_MODE=1`` enables
+the checks at import time, including skipped uploads when no copier is active.
 
 Each engine with a plan owns one ``DeviceCopier`` and makes it the active one for its forward (``active``); the module
 functions act on the calling context's copier, so engines on other threads or devices never share one. The attention
@@ -114,8 +113,9 @@ class CopySite(CopySiteEnum):
     # CUDAGraphRunner.replay: the step's input ids / position ids into the graph's static inputs.
     GRAPH_INPUT_IDS = ("graph.input_ids", Direction.D2D)
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
-    # Decoder inputs: host position ids.
+    # Decoder inputs.
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
+    INPUT_GATHER_IDS = ("inputs.gather_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds
     # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
     PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
@@ -140,6 +140,12 @@ class CopySite(CopySiteEnum):
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
+    # Speculative sampling and draft metadata.
+    SPEC_SLOT_TABLE = ("spec.slot_table", Direction.H2D)
+    EAGLE3_BATCH_INDICES = ("eagle3.batch_indices", Direction.H2D)
+    EAGLE3_SLOT_IDS = ("eagle3.slot_ids", Direction.H2D)
+    DFLASH_BATCH_INDICES = ("dflash.batch_indices", Direction.H2D)
+    DFLASH_BATCH_TO_SLOT = ("dflash.batch_to_slot", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
     # LogitEditState: which slots' edited target logits are shifted by their row maximum.
@@ -1183,7 +1189,8 @@ class DeviceCopyBuffer:
         self._tensor = tensor
         self._site = site
         self._pin_memory = pin_memory
-        self._snapshot = self._stage if snapshot else None
+        # Storing the bound _stage method here would keep the tensor alive until cyclic GC.
+        self._snapshot = snapshot
         self._last_host_values = None
         self._last_host_shape: torch.Size | None = None
         self._copy_key: object = None
@@ -1307,8 +1314,10 @@ class DeviceCopyBuffer:
         if view is None:
             src = host if host.ndim == 1 else host.reshape(-1)
             dst = self._tensor
-            if dst.ndim != 1 or dst.numel() != src.numel():
-                dst = dst.view(-1)[: src.numel()]
+            if dst.ndim != 1:
+                dst = dst.view(-1)
+            if dst.numel() != src.numel():
+                dst = dst[: src.numel()]
             key, exact = None, False
             if self._tail is not None and src.numel() > self._tail[1]:
                 self._tail = None
@@ -1318,7 +1327,7 @@ class DeviceCopyBuffer:
             self._tail = None
         if _capturing(dst):
             self.invalidate()
-            return copy(site, dst, src, snapshot=self._snapshot)
+            return copy(site, dst, src, snapshot=self._stage if self._snapshot else None)
         if not force and self.matches(host, key=key, exact=exact):
             return copy(site, dst, src, unchanged=True)
         # Dropped while the copy is issued, then recorded on top of what the buffer held (a longer recorded run
@@ -1333,7 +1342,13 @@ class DeviceCopyBuffer:
         if old is not None and self._copy_changed_span(site, dst, src, *old):
             issued = True
         else:
-            issued = copy(site, dst, src, on_drop=self.invalidate, snapshot=self._snapshot)
+            issued = copy(
+                site,
+                dst,
+                src,
+                on_drop=self.invalidate,
+                snapshot=self._stage if self._snapshot else None,
+            )
         self._last_host_values, self._last_host_shape, self._copy_key = previous
         self.record(host, key=key)
         return issued

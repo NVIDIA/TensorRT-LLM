@@ -36,9 +36,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.dspark.drafter import K3DSparkPath
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.dspark.worker import K3DFlashWorker
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.speculative import DFlashSpecMetadata
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -79,7 +79,9 @@ def _worker():
         _ctx_len=torch.tensor(lengths, dtype=torch.long, device="cuda"),
         _ctx_len_host=list(lengths),
         _batch_to_slot_buffer=DeviceCopyBuffer(
-            torch.zeros(NUM_SLOTS, dtype=torch.long, device="cuda"), pin_memory=True
+            torch.zeros(NUM_SLOTS, dtype=torch.long, device="cuda"),
+            site=CopySite.DFLASH_BATCH_TO_SLOT,
+            pin_memory=True,
         ),
     )
     _bind(
@@ -98,7 +100,9 @@ def _prepare(worker, request_ids, first_positions, *, is_cuda_graph=False, is_wa
         is_cuda_graph=is_cuda_graph,
         is_warmup=is_warmup,
         _batch_indices_buffer=DeviceCopyBuffer(
-            torch.zeros(NUM_SLOTS, dtype=torch.int, device="cuda"), pin_memory=True
+            torch.zeros(NUM_SLOTS, dtype=torch.int, device="cuda"),
+            site=CopySite.DFLASH_BATCH_INDICES,
+            pin_memory=True,
         ),
         _dflash_worker=worker,
     )
