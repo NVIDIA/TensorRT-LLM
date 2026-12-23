@@ -923,6 +923,7 @@ def test_graph_overlap_offset_zeroing_preserves_ragged_bucket_padding(trims: boo
         ),
         previous_batch_tokens_per_request=lengths if trims else None,
         previous_batch_token_start=0,
+        ctx_slot=None,
     )
     decoder._copy_token_ids_to_device(
         host,

@@ -31,7 +31,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     _build_request_multimodal_input,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
+from tensorrt_llm._torch.pyexecutor import device_copy, numa_pinned, step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
@@ -100,7 +100,7 @@ from tensorrt_llm.mapping import CpType, Mapping
 
 from ...input_buffers import InputBuffers
 from ...lora import LoraParamBuilder
-from ...multimodal import MultimodalItemScheduler, slice_attached_embedding
+from ...multimodal import MultimodalItemScheduler, mm_encoder_disabled, slice_attached_embedding
 from ..common import (
     apply_position_id_offset,
     get_all_rank_num_tokens,
@@ -343,7 +343,7 @@ class HostLists:
     away from the pass.
     """
 
-    # if new_tensors_device exist, input_ids will only contain new context tokens
+    # Host token IDs that are not already in the context slot or a device tensor.
     input_ids: list[int] = field(default_factory=list)  # per sequence
     sequence_lengths: list[int] = field(default_factory=list)  # per sequence
     prompt_lengths: list[int] = field(default_factory=list)  # per sequence
@@ -399,6 +399,32 @@ class HostLists:
         )
 
 
+class _ContextSlot:
+    """Reusable host storage for token IDs and positions of one text batch."""
+
+    def __init__(
+        self, capacity: int, *, device: torch.device | None = None, numa_local: bool = False
+    ) -> None:
+        self.ids, self.positions = numa_pinned.numa_pinned_empty(
+            2, capacity, dtype=torch.int32, device=device, enabled=numa_local
+        ).unbind()
+        self.ids_np = self.ids.numpy()
+        self.positions_np = self.positions.numpy()
+        self.uploaded: torch.cuda.Event | None = None
+
+    def acquire(self) -> "_ContextSlot":
+        if self.uploaded is not None:
+            self.uploaded.synchronize()
+        return self
+
+    def record(self, destination: torch.Tensor) -> None:
+        # Deferred packs take a host snapshot. Only eager copies still read this slot.
+        if destination.is_cuda:
+            if self.uploaded is None:
+                self.uploaded = torch.cuda.Event()
+            self.uploaded.record(current_cuda_stream(destination.device.index))
+
+
 @dataclass(slots=True)
 class HostInputs:
     """Host-side inputs of one full prepare pass, built up stage by stage.
@@ -446,6 +472,8 @@ class HostInputs:
     previous_batch_len: int = 0
     runtime_draft_len: int = 0
     previous_batch_token_start: int | None = None
+    # With a slot, the input_ids and position_ids lists start at row num_ctx_tokens.
+    ctx_slot: _ContextSlot | None = None
     previous_batch_tokens_per_request: list[int] | None = None
     host_position_ids: torch.Tensor | None = None
     num_cached_tokens_snapshot: list[int] | None = None
@@ -479,6 +507,7 @@ class DecoderInputPreparer:
     # The model's decode prologue (RuntimeHooks.decode_prologue), set by the runner.
     decode_prologue: DecodePrologue | None = None
     _spec_overlap_staging = False
+    _sm103 = False
     # Whether the token count exchange also carries every rank's context requests (set by the
     # runner for an aggregated server's adaptive EPLB), and those of the step prepared last.
     gathers_step_contexts = False
@@ -521,6 +550,15 @@ class DecoderInputPreparer:
         self.dist = dist
         self.model = model
         self.runtime_hooks = runtime_hooks_of(model)
+        ids = getattr(buffers, "input_ids_cuda", None)
+        device = ids.device if isinstance(ids, torch.Tensor) and ids.is_cuda else None
+        self._sm103 = device is not None and torch.cuda.get_device_capability(device) == (10, 3)
+        # Allocate the two slots lazily on the first eligible batches.
+        numa_local = self.runtime_hooks.numa_local_pinned_buffers
+        self._ctx_slots = itertools.cycle(
+            _ContextSlot(config.max_num_tokens, device=device, numa_local=numa_local)
+            for _ in range(2)
+        )
         self.get_runtime_tokens_per_gen_step = get_runtime_tokens_per_gen_step
         self.iter_states = iter_states
         self._lora = lora
@@ -1810,6 +1848,45 @@ class DecoderInputPreparer:
                         sa_manager.add_request(request.py_request_id, request.get_tokens(0))
                         sa_manager._initialized_requests.add(request.py_request_id)
 
+    def _check_token_capacity(self, total_num_tokens: int) -> None:
+        limit = self._config.max_num_tokens
+        assert total_num_tokens <= limit, (
+            f"total_num_tokens ({total_num_tokens}) should be less than or equal to max_num_tokens ({limit})"
+        )
+
+    def _can_fast_pack_context(self, host: HostInputs, scheduled: ScheduledRequests) -> bool:
+        if (
+            not self._sm103
+            or not scheduled.num_context_requests
+            or host.use_mrope
+            # Text-only deployments can retain the multimodal model wrapper.
+            or (self._config.is_multimodal and not mm_encoder_disabled(self.model))
+            or self.mapping.has_cp_helix()
+            or scheduled.is_attention_dp_phase_idle
+            or (scheduled.num_generation_requests and self._config.is_spec_decode)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+
+        def plain_text(req: LlmRequest) -> bool:
+            return (
+                getattr(req, "py_multimodal_params", None) is None
+                and getattr(req, "py_multimodal_data", None) is None
+                and getattr(req, "multimodal_hashes", None) is None
+                and getattr(req, "multimodal_positions", None) is None
+                and getattr(req, "py_mm_encoder_event", None) is None
+                and getattr(req, "py_mm_encoder_state", None) is None
+                and getattr(req, "py_prompt_embeds", None) is None
+            )
+
+        return all(
+            callable(getattr(req, "get_tokens_view", None)) and plain_text(req)
+            for req in scheduled.context_requests
+        ) and not any(
+            req.py_draft_tokens or req.py_multimodal_data is not None
+            for req in scheduled.generation_requests
+        )
+
     def _pack_context_requests(
         self, host: HostInputs, scheduled_requests: ScheduledRequests
     ) -> None:
@@ -1833,6 +1910,12 @@ class DecoderInputPreparer:
                 sorted(scheduled_requests.context_requests, key=lambda r: r.py_locality_domain_id)
             )
 
+        slot = None
+        offset = 0
+        if self._can_fast_pack_context(host, scheduled_requests):
+            slot = host.ctx_slot = next(self._ctx_slots).acquire()
+            offset = get_position_id_offset(self.model)
+        num_ctx_tokens = 0
         for request in scheduled_requests.context_requests:
             request_ids.append(request.py_request_id)
             draft_lens.append(0)
@@ -1855,47 +1938,60 @@ class DecoderInputPreparer:
             if getattr(request, "py_ctx_num_chunks", 0) == 0:
                 request.py_ctx_first_begin = begin_compute
             request.py_ctx_num_chunks = getattr(request, "py_ctx_num_chunks", 0) + 1
-            # Fetch only the current chunk. get_tokens(0) marshals the whole
-            # O(seq_len) VecTokens into a Python list of boxed ints; chunked
-            # prefill re-enters this loop for every chunk of the same prompt, so
-            # that is O(L) per chunk = O(L^2/chunk) over the prefill.
-            # get_tokens_range copies only [begin, end) -> O(chunk).
-            prompt_tokens = request.get_tokens_range(0, begin_compute, end_compute)
-            position_ids.extend(range(begin_compute, begin_compute + len(prompt_tokens)))
-
-            # Start offset of this request's (current-chunk) tokens within the
-            # flattened input_ids. Recorded on multimodal_params below so models
-            # that rewrite token IDs in place write into the request's own span
-            # rather than assuming a contiguous multimodal prefix.
-            context_start_idx = len(input_ids)
-            input_ids.extend(prompt_tokens)
-            if request.py_prompt_embeds is not None:
-                self._pack_context_prompt_embeds(
-                    host, request, begin_compute, len(prompt_tokens), context_start_idx
+            # Prompt embeddings use the first row of this chunk in the packed batch.
+            context_start_idx = num_ctx_tokens
+            prompt_tokens = None
+            if slot is not None:
+                # Consume the request's read-only view before any request mutation.
+                tokens = request.get_tokens_view(0)
+                check_mm_embed_cumsum_if_needed(
+                    None,
+                    begin_compute=begin_compute,
+                    end_compute=end_compute,
+                    prompt_len=len(tokens),
                 )
+                length = end_compute - begin_compute
+                num_ctx_tokens += length
+                self._check_token_capacity(num_ctx_tokens)
+                start = begin_compute + offset
+                slot.ids_np[context_start_idx:num_ctx_tokens] = tokens[begin_compute:end_compute]
+                slot.positions_np[context_start_idx:num_ctx_tokens] = np.arange(
+                    start, start + length, dtype=np.int32
+                )
+            else:
+                # Fetch only this chunk. Boxing the full prompt on each chunk costs O(L²/chunk).
+                prompt_tokens = request.get_tokens_range(0, begin_compute, end_compute)
+                length = len(prompt_tokens)
+                num_ctx_tokens += length
+                position_ids.extend(range(begin_compute, begin_compute + length))
+                input_ids.extend(prompt_tokens)
+                if request.py_prompt_embeds is not None:
+                    self._pack_context_prompt_embeds(
+                        host, request, begin_compute, length, context_start_idx
+                    )
 
-            gather_ids.append(len(input_ids) - 1)
-            sequence_lengths.append(len(prompt_tokens))
-            prompt_lengths.append(len(prompt_tokens))
+            gather_ids.append(num_ctx_tokens - 1)
+            sequence_lengths.append(length)
+            prompt_lengths.append(length)
             past_seen_token_num = begin_compute
             num_cached_tokens_per_seq.append(past_seen_token_num - request.py_num_compressed_tokens)
             request.cached_tokens = request.context_current_position
             extra_inputs.add_context_request(request)
 
-            self._pack_context_multimodal(
-                host,
-                request,
-                begin_compute,
-                end_compute,
-                past_seen_token_num,
-                prompt_tokens,
-                context_start_idx,
-            )
+            if prompt_tokens is not None:
+                self._pack_context_multimodal(
+                    host,
+                    request,
+                    begin_compute,
+                    end_compute,
+                    past_seen_token_num,
+                    prompt_tokens,
+                    context_start_idx,
+                )
 
             request.py_batch_idx = request.py_seq_slot
 
         num_ctx_requests = scheduled_requests.num_context_requests
-        num_ctx_tokens = len(input_ids)
         if len(multimodal_params_list) > 0:
             # input_ids holds only context tokens here; extend/draft tokens are
             # appended below and are by construction text, so we reuse the
@@ -2591,7 +2687,8 @@ class DecoderInputPreparer:
         # carries real MRoPE metadata; see the post-loop cleanup below.
         has_gen_mrope_delta = host.has_gen_mrope_delta
 
-        # Cache invariant method result to avoid repeated calls per-request
+        # Pinned context positions are absent from the generation list.
+        ctx_rows = host.num_ctx_tokens if host.ctx_slot is not None else 0
         _n_gen = len(generation_requests)
         # CUDA-graph padding dummies in this batch (they never carry a
         # previous overlap-scheduler tensor and append no input_ids).
@@ -2601,7 +2698,8 @@ class DecoderInputPreparer:
         # short-circuit on a LOAD_FAST rather than a per-request LOAD_ATTR
         # of py_multimodal_data for non-multimodal models (the gpt-oss-120b
         # GEN case).
-        _has_any_multimodal_request = any(
+        # The context slot eligibility check already ruled out generation payloads.
+        _has_any_multimodal_request = host.ctx_slot is None and any(
             r.py_multimodal_data is not None for r in generation_requests
         )
         beam_width = 1
@@ -2724,12 +2822,12 @@ class DecoderInputPreparer:
                 # Bulk extend only pays off for wide beams; plain appends are
                 # cheaper for the common beam_width == 1 case.
                 if beam_width == 1:
-                    gather_ids.append(len(position_ids))
+                    gather_ids.append(ctx_rows + len(position_ids))
                     position_ids.append(position_id)
                     num_cached_tokens_per_seq.append(num_cached_tokens)
                     prompt_lengths.append(request.py_prompt_len)
                 else:
-                    first_gather_id = len(position_ids)
+                    first_gather_id = ctx_rows + len(position_ids)
                     position_ids.extend([position_id] * beam_width)
                     num_cached_tokens_per_seq.extend([num_cached_tokens] * beam_width)
                     prompt_lengths.extend([request.py_prompt_len] * beam_width)
@@ -2815,7 +2913,7 @@ class DecoderInputPreparer:
                 if request.is_cuda_graph_dummy:
                     # beam_width token rows were added without input ids.
                     unwritten_input_id_rows.append(
-                        (len(position_ids) - beam_width, len(position_ids))
+                        (ctx_rows + len(position_ids) - beam_width, ctx_rows + len(position_ids))
                     )
                 # Do not add a gen_request_seq_slot for CUDA graph dummy requests
                 # to prevent access errors due to None values
@@ -2958,13 +3056,13 @@ class DecoderInputPreparer:
             # Graph padding normally reuses an existing input buffer. An idle
             # rank has no real row to initialize that buffer on its first step.
             input_ids = [1] * len(position_ids)
-        num_tokens = len(input_ids)
+        ctx_slot = host.ctx_slot
+        ctx_rows = host.num_ctx_tokens if ctx_slot is not None else 0
+        num_tokens = ctx_rows + len(input_ids)
         num_draft_tokens = len(draft_tokens)
-        total_num_tokens = len(position_ids)
+        total_num_tokens = ctx_rows + len(position_ids)
         step_gather = self._step_input_gather if enable_spec_decode else None
-        assert total_num_tokens <= self._config.max_num_tokens, (
-            f"total_num_tokens ({total_num_tokens}) should be less than or equal to max_num_tokens ({self._config.max_num_tokens})"  # noqa: E501
-        )
+        self._check_token_capacity(total_num_tokens)
         # An open copy-plan pack owns the step's copies: keep the per-buffer copies then.
         staged = (
             self._spec_overlap_staging
@@ -2984,8 +3082,16 @@ class DecoderInputPreparer:
         )
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
-            input_ids = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
-            step_inputs.copy_metadata_(self._buffers.input_ids_cuda[:num_tokens], input_ids)
+            if ctx_slot is not None:
+                if input_ids:
+                    ctx_slot.ids_np[ctx_rows:num_tokens] = input_ids
+                ids_host = ctx_slot.ids[:num_tokens]
+            else:
+                ids_host = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
+            dest = self._buffers.input_ids_cuda[:num_tokens]
+            step_inputs.copy_metadata_(dest, ids_host)
+            if ctx_slot is not None:
+                ctx_slot.record(dest)
 
         if num_draft_tokens > 0 and not staged:
             draft_tokens = torch.tensor(draft_tokens, dtype=torch.int, pin_memory=prefer_pinned())
@@ -3223,8 +3329,17 @@ class DecoderInputPreparer:
             # The speculative overlap staging wrote the positions with the token ids.
             return
         total_num_tokens = host.total_num_tokens
-        position_ids = apply_position_id_offset(host.lists.position_ids, model=self.model)
-        host_position_ids = torch.tensor(position_ids, dtype=torch.int, pin_memory=prefer_pinned())
+        if host.ctx_slot is not None:
+            if host.lists.position_ids:
+                host.ctx_slot.positions_np[host.num_ctx_tokens : total_num_tokens] = (
+                    apply_position_id_offset(host.lists.position_ids, model=self.model)
+                )
+            host_position_ids = host.ctx_slot.positions[:total_num_tokens]
+        else:
+            position_ids = apply_position_id_offset(host.lists.position_ids, model=self.model)
+            host_position_ids = torch.tensor(
+                position_ids, dtype=torch.int, pin_memory=prefer_pinned()
+            )
         # Use the (3,1,N) MRoPE layout whenever the model declares MRoPE, even
         # for text-only batches: keeping position_ids rank-consistent between
         # warmup and serving keeps torch.compile guards stable, so piecewise
@@ -3281,6 +3396,8 @@ class DecoderInputPreparer:
                 device_copy.copy(CopySite.INPUT_POSITION_IDS, position_ids_cuda, host_position_ids)
             else:
                 step_inputs.copy_(position_ids_cuda, host_position_ids)
+            if host.ctx_slot is not None:
+                host.ctx_slot.record(position_ids_cuda)
 
         host.host_position_ids = host_position_ids
 
@@ -3705,6 +3822,8 @@ class DecoderInputPreparer:
             spec_metadata.gather_ids = self._gather_ids_buffer.tensor[: len(host.lists.gather_ids)]
             # num_generations / num_tokens / seq_lens are set above, before the
             # attention-DP allgather that must agree with prepare().
+            # A context slot lends this view to the current forward. Consumers
+            # retaining positions across steps must take their own snapshot.
             spec_metadata.host_position_ids = host.host_position_ids
             if host.context_prompt_lookahead is not None:
                 spec_metadata.populate_context_prompt_lookahead(host.context_prompt_lookahead)
