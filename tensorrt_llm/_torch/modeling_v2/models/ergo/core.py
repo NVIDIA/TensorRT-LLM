@@ -753,20 +753,16 @@ class LayerTarget:
             self._decode_expert_plan = DecodeExpertPlan.build(
                 device, d.local_experts, enable_pdl=self._enable_pdl
             )
-            if d.replica_offset is not None and not self._balance_rows:
-                from .kernels.replica_router import ReplicaRouterPlan
-
-                self._replica_plan = DecodeExpertPlan.build(
-                    device, d.local_slots, enable_pdl=self._enable_pdl
-                )
-                self._router_plan = ReplicaRouterPlan.build(
-                    device, self._expert_ranks, self._enable_pdl
-                )
+            short_replicas = d.replica_offset is not None and (
+                not self._balance_rows or (self._enable_pdl and core.model_config.use_cuda_graph)
+            )
+            if short_replicas and not self._balance_rows:
+                self._prepare_short_replicas(device)
             if mapping.tp_size == mapping.moe_ep_size and d.dtype == torch.bfloat16:
                 from .kernels.collective_residual_plan import CollectiveResidualPlan
 
-                offset = 0 if self._replica_plan is not None else d.expert_offset
-                local = d.local_slots if self._replica_plan is not None else d.local_experts
+                offset = 0 if short_replicas else d.expert_offset
+                local = d.local_slots if short_replicas else d.local_experts
                 self._collective = CollectiveResidualPlan.build(
                     mapping,
                     cfg.rms_norm_eps,
@@ -782,7 +778,7 @@ class LayerTarget:
                 if self._collective.whole_rows is not None:
                     core.add_module("_row_exchange", self._collective.whole_rows)
                     self._row_join = self._collective.for_balanced_slots()
-                if self._replica_plan is not None:
+                if short_replicas:
                     self._collective_rows = min(self._collective_rows, MAX_REPLICA_ROWS)
         self._tp16_prefill = False
         if self._single_request_prefill:
@@ -827,6 +823,15 @@ class LayerTarget:
             for L in layers
         ]
         self._next_norm = [L.norm1 for L in layers[1:]] + [w["final_norm"]]
+
+    def _prepare_short_replicas(self, device: torch.device) -> None:
+        from .kernels.replica_router import ReplicaRouterPlan
+        from .kernels.routed_experts import DecodeExpertPlan
+
+        self._replica_plan = DecodeExpertPlan.build(
+            device, self.core.dims.local_slots, enable_pdl=self._enable_pdl
+        )
+        self._router_plan = ReplicaRouterPlan.build(device, self._expert_ranks, self._enable_pdl)
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
         if self._quantized_join_min_rows is not None and rows >= self._quantized_join_min_rows:

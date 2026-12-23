@@ -199,7 +199,6 @@ class CollectiveResidualPlan:
             comm,
             whole_rows
             and enable_pdl
-            and owner
             and ranks == 8
             and not mpi_disabled()
             and mpi_comm().Get_size() == ranks
@@ -341,7 +340,7 @@ class CollectiveResidualPlan:
             raise ValueError("Balanced verification requires a TP8 whole-row workspace")
         return replace(
             self,
-            local_experts=2 * self.local_experts,
+            local_experts=512 // self.ranks,
             local_offset=0,
             max_tokens=self.whole_rows.arena.max_tokens,
         )

@@ -146,13 +146,18 @@ def shared_head_chunks(
         loads.append(sum(costs))
         candidates.append(
             {
-                i: costs[i]
+                # Prefer full query waves before extending a multi-request plan.
+                i: (single or n >= SHARED_QUERY_ROWS, costs[i])
                 for i, (n, k) in enumerate(zip(q, kv, strict=True))
                 if (n >= SHARED_QUERY_ROWS and k >= 32768)
                 or (single and n >= MIN_SHARED_QUERY_ROWS and k >= 65536)
+                or (n >= HEAD_SHARE_MIN_ROWS and k >= 131072)
             }
         )
-    peak = best = max(loads)
+    # Require a 1/16 reduction to start sharing. For a shorter multi-request
+    # query, require the same incremental saving over the best plan so far.
+    best = ceildiv(15 * max(loads), 16)
+    extended = False
     used = [0] * len(batches)
     chosen = []
     shared = count = 0
@@ -163,12 +168,17 @@ def shared_head_chunks(
         if not options:
             break
         request = max(options, key=options.__getitem__)
-        load = options.pop(request)
+        regular, load = options.pop(request)
         q, kv = batches[rank]
         n, k = q[request], kv[request]
         pages = ceildiv(k, PAGE_TOKENS)
         if used[rank] + pages > scratch_pages:
             continue
+        if not regular and not extended:
+            if not count:
+                break
+            best = ceildiv(15 * best, 16)
+            extended = True
         used[rank] += pages
         chosen.append((rank, request))
         loads[rank] -= load
@@ -177,8 +187,7 @@ def shared_head_chunks(
         cost = max(loads) + ceildiv(shared, len(batches))
         if cost < best:
             best, count = cost, len(chosen)
-    # Avoid the two synchronization points when savings are small.
-    return tuple(chosen[:count]) if 16 * best < 15 * peak else ()
+    return tuple(chosen[:count])
 
 
 @dataclass(frozen=True)
