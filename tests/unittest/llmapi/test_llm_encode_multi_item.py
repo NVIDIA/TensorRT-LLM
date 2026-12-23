@@ -399,7 +399,19 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                 {"prompt_token_ids": list(range(400, 419)), "multi_item_part_lens": [12, 1, 3]},
                 {"prompt_token_ids": list(range(500, 520)), "multi_item_part_lens": [13, 1, 3]},
             ]
-            cases.extend([(inputs[::-1], True), (changed, True), ([inputs[0], changed[0]], False)])
+            # Restore the original capture boundaries after a replay changed the device mask.
+            restored: list[TokensPrompt] = [
+                {"prompt_token_ids": list(range(600, 619)), "multi_item_part_lens": [1, 16]},
+                {"prompt_token_ids": list(range(700, 720)), "multi_item_part_lens": [1, 17]},
+            ]
+            cases.extend(
+                [
+                    (inputs[::-1], True),
+                    (changed, True),
+                    (restored, True),
+                    ([inputs[0], changed[0]], False),
+                ]
+            )
         if extra_dim is not None:
             cases.append((inputs, True))
         if extra_dim == "num_tokens":
