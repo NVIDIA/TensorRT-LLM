@@ -18,6 +18,7 @@ import time
 import traceback
 import uuid
 from collections import deque
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import copy_context
@@ -327,6 +328,27 @@ _OUTPUT_FORMAT_FIELDS = {
     "completions": ("Completions API: 'response_format'"),
     "responses": ("Responses API: 'text.format'"),
 }
+
+_GUIDED_DECODING_ATTR_TO_CAP_MODE: Tuple[Tuple[str, str], ...] = (
+    ("json", "json_schema"),
+    ("json_schema", "json_schema"),
+    ("json_object", "json_object"),
+    ("regex", "regex"),
+    ("grammar", "ebnf_grammar"),
+    ("ebnf_grammar", "ebnf_grammar"),
+    ("structural_tag", "structural_tag"),
+    ("choice", "choice"),
+)
+
+
+def _requested_guided_decoding_modes(guided_decoding: Any) -> frozenset[str]:
+    """Return negotiated engine capability mode names requested by a guide."""
+    modes = set()
+    for attr, mode in _GUIDED_DECODING_ATTR_TO_CAP_MODE:
+        val = getattr(guided_decoding, attr, None)
+        if val is not None and val is not False:
+            modes.add(mode)
+    return frozenset(modes)
 
 
 def _validate_required_tool_grammar_request(
@@ -1455,6 +1477,20 @@ class OpenAIServer:
                 getattr(self, "server_role", None),
                 None if raw_request is None else raw_request.headers))
 
+    def _is_guided_decoding_enforced(self,
+                                     requested_modes: frozenset[str]) -> bool:
+        """Whether the active engine enforces ``requested_modes``."""
+        if self._is_external_grpc_engine():
+            executor = getattr(self.generator, "_executor", None)
+            capabilities = getattr(executor, "capabilities", None)
+            supported_modes = getattr(capabilities, "guided_modes", None)
+            if (not isinstance(supported_modes, Collection)
+                    or isinstance(supported_modes, (str, bytes, bytearray))):
+                return False
+            return requested_modes.issubset(supported_modes)
+        return getattr(getattr(self.generator, "args", None),
+                       "guided_decoding_backend", None) is not None
+
     def _warn_if_output_format_unenforced(
             self, sampling_params: Optional[SamplingParams],
             route: Literal["chat", "completions", "responses"]) -> None:
@@ -1466,9 +1502,12 @@ class OpenAIServer:
         the request is served as if no format had been requested; this
         warning is the only sign of that.
         """
-        if (sampling_params is None or sampling_params.guided_decoding is None
-                or getattr(getattr(self.generator, "args", None),
-                           "guided_decoding_backend", None) is not None):
+        if sampling_params is None or sampling_params.guided_decoding is None:
+            return
+        requested_modes = _requested_guided_decoding_modes(
+            sampling_params.guided_decoding)
+        if not requested_modes or self._is_guided_decoding_enforced(
+                requested_modes):
             return
         logger.warning_once(
             f"{_OUTPUT_FORMAT_FIELDS[route]} is accepted but not enforced: "

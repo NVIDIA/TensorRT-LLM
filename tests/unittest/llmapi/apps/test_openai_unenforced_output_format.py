@@ -391,3 +391,131 @@ def test_warning_helper_ignores_none_sampling_params_and_minimal_generator_args(
     )
     (warning,) = format_warnings()
     assert warning.startswith("Responses API: 'text.format'")
+
+
+@pytest.mark.parametrize("route", list(REQUESTS))
+def test_external_grpc_engine_advertising_requested_guide_logs_nothing(
+    served, format_warnings, route
+):
+    served.server.generator._executor = SimpleNamespace(
+        is_external_grpc_engine=True,
+        capabilities=SimpleNamespace(guided_modes=frozenset({"json_schema"})),
+    )
+
+    _post(served, route)
+
+    (params,) = served.engine_calls
+    assert params.guided_decoding.json == SCHEMA
+    assert format_warnings() == []
+
+
+def test_external_grpc_engine_capability_cache_suppresses_warning_for_supported_guide(
+    served, format_warnings
+):
+    bindings = pytest.importorskip("tensorrt_llm.contracts.engine.v1.bindings")
+    pb = bindings.capabilities_pb2
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    caps = pb.Capabilities(
+        guided=pb.GuidedDecodingCapabilities(kinds=[pb.GUIDED_DECODING_KIND_JSON_SCHEMA])
+    )
+    served.server.generator._executor = SimpleNamespace(
+        is_external_grpc_engine=True,
+        capabilities=CapabilityCache(caps),
+    )
+
+    _post(served, "chat")
+    assert format_warnings() == []
+
+    # A guide the external engine did not advertise still warns on the same route.
+    served.server.generator.args.reasoning_parser = "kimi_k3"
+    _post(served, "chat")
+    (warning,) = format_warnings()
+    assert warning.startswith("Chat Completions API: 'response_format'")
+
+
+@pytest.mark.parametrize(
+    "guided_decoding, expected_mode",
+    [
+        pytest.param(GuidedDecodingParams(json=SCHEMA), "json_schema", id="json"),
+        pytest.param(GuidedDecodingParams(json_object=True), "json_object", id="json-object"),
+        pytest.param(GuidedDecodingParams(regex="[a-z]+"), "regex", id="regex"),
+        pytest.param(GuidedDecodingParams(grammar="root ::= 'a'"), "ebnf_grammar", id="grammar"),
+        pytest.param(
+            GuidedDecodingParams(structural_tag='{"type":"structural_tag"}'),
+            "structural_tag",
+            id="structural-tag",
+        ),
+        pytest.param(SimpleNamespace(choice=["yes", "no"]), "choice", id="choice"),
+    ],
+)
+def test_external_grpc_engine_matches_each_requested_guide_mode(
+    served, format_warnings, guided_decoding, expected_mode
+):
+    server = served.server
+    params = SimpleNamespace(guided_decoding=guided_decoding)
+
+    server.generator._executor = SimpleNamespace(
+        is_external_grpc_engine=True,
+        capabilities=SimpleNamespace(guided_modes=frozenset({expected_mode})),
+    )
+    server._warn_if_output_format_unenforced(params, "chat")
+    assert format_warnings() == []
+
+    server.generator._executor = SimpleNamespace(
+        is_external_grpc_engine=True,
+        capabilities=SimpleNamespace(guided_modes=frozenset({"other_mode"})),
+    )
+    server._warn_if_output_format_unenforced(params, "chat")
+    (warning,) = format_warnings()
+    assert warning.startswith("Chat Completions API: 'response_format'")
+
+
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        pytest.param(None, id="missing-capabilities"),
+        pytest.param(SimpleNamespace(guided_modes=frozenset()), id="no-guided-modes"),
+        pytest.param(
+            SimpleNamespace(guided_modes=frozenset({"regex"})), id="different-guided-mode"
+        ),
+        pytest.param(SimpleNamespace(guided_modes="json_schema"), id="string-guided-modes"),
+    ],
+)
+def test_external_grpc_engine_without_requested_guide_still_warns(
+    served, format_warnings, capabilities
+):
+    # Even if a local backend string is set on the frontend, the external engine's
+    # negotiated capabilities govern whether the requested guide is enforced.
+    served.server.generator.args.guided_decoding_backend = "xgrammar"
+    served.server.generator._executor = SimpleNamespace(
+        is_external_grpc_engine=True,
+        capabilities=capabilities,
+    )
+
+    _post(served, "chat")
+
+    (warning,) = format_warnings()
+    assert warning.startswith("Chat Completions API: 'response_format'")
+    assert "accepted but not enforced" in warning
+
+
+@pytest.mark.parametrize(
+    "empty_guide",
+    [
+        pytest.param(GuidedDecodingParams(), id="default-empty"),
+        pytest.param(GuidedDecodingParams(json_object=False), id="json-object-false"),
+    ],
+)
+def test_empty_guided_decoding_does_not_warn_or_consume_warning_once(
+    served, format_warnings, empty_guide
+):
+    server = served.server
+    server._warn_if_output_format_unenforced(SamplingParams(guided_decoding=empty_guide), "chat")
+    assert format_warnings() == []
+
+    server._warn_if_output_format_unenforced(
+        SamplingParams(guided_decoding=GuidedDecodingParams(json=SCHEMA)), "chat"
+    )
+    (warning,) = format_warnings()
+    assert warning.startswith("Chat Completions API: 'response_format'")
