@@ -2241,6 +2241,10 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             device = torch.cuda.current_device()
             CUASSERT(cudart.cudaSetDevice(device))
             nbytes = self._table_bytes()
+            logger.info(
+                f"Engram layer {shard.layer} shard {shard.rank}: polling {config.directory} "
+                f"for fabric records (timeout_s={config.timeout_s:g})"
+            )
             for descriptor in shard.candidates(nbytes, config.replicas, config.timeout_s):
                 try:
                     self._fabric_views = self._map_fabric(descriptor, device, weights)
