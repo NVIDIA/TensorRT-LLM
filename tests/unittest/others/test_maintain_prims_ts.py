@@ -657,8 +657,11 @@ def test_bot_attribution_survives_retry_and_squash_merge(
             offline.setattr(world, "api", unavailable)
             with pytest.raises(RuntimeError, match="Cannot read queue history.*Retry.*HTTP 503"):
                 m._make_plan(args, world)
+    key = (original.base_branch, original.branch)
+    assert world.verified_followups[key] == followup["node_id"]
     completed = m._make_plan(args, world)
     assert completed.completed_pr["merged"]
+    assert key not in world.verified_followups
     assert completed.record == original.record
     if queued:
         endpoint = f"repos/{_CONSUMER}/commits/{world.main}"
@@ -2492,20 +2495,29 @@ def test_bot_recovers_publication_after_cache_loss(
     store.close()
 
 
-def test_retargeted_followup_stops_recovery_without_creating_another_pr(world: World) -> None:
+@pytest.mark.parametrize("conflict", ["retargeted", "closed-release"])
+def test_rejected_followup_stops_recovery_without_creating_another_pr(
+    world: World, conflict: str
+) -> None:
     args = world.args(publish=True, auto_merge=True)
     plan = m._make_plan(args, world)
     created = Mock()
     m._publish(args, world, plan, on_created=created)
     m._publish(args, world, plan, on_created=created)
     live = world.prs[99]
-    live["base"]["ref"] = "release/other"
     live["head"]["sha"] = "b" * 40
+    if conflict == "closed-release":
+        world.add_closed_release_pr(98)
+        reason = "Ambiguous"
+        publish_reason = "Ambiguous.*#99"
+    else:
+        live["base"]["ref"] = "release/other"
+        reason = publish_reason = "base changed"
     checkpoint = len(world.calls)
-    with pytest.raises(ValueError, match="base changed"):
+    with pytest.raises(ValueError, match=reason):
         m._recover_plan(world.args(), world, plan)
     assert live["auto_merge"] and not world.writes_since(checkpoint)
-    with pytest.raises(ValueError, match="base changed"):
+    with pytest.raises(ValueError, match=publish_reason):
         m._publish(args, world, plan, on_created=created)
     assert live["auto_merge"] is None
     assert not any(route.endswith("/pulls") for _, route, _ in world.writes_since(checkpoint))

@@ -752,6 +752,14 @@ def _check_followup_head(plan: Promotion, pr: dict) -> None:
         raise ValueError("Unexpected promotion PR fork or branch; inspect it before retrying.")
 
 
+def _refresh_followup(gh: GitHub, plan: Promotion, match: dict) -> dict:
+    pr = gh.get(f"repos/{gh.consumer_repo}/pulls/{match['number']}")
+    _check_followup_head(plan, pr)
+    if pr["number"] != match["number"] or pr["node_id"] != match["node_id"]:
+        raise ValueError("Promotion PR identity changed during lookup.")
+    return pr
+
+
 def _find_followup(gh: GitHub, plan: Promotion, *, publish: bool = False) -> dict | None:
     """Find a unique follow-up or a completed promotion with only closed off-base history."""
     query = urlencode(
@@ -775,12 +783,20 @@ def _find_followup(gh: GitHub, plan: Promotion, *, publish: bool = False) -> dic
             or any(match["state"] != "closed" for match in prs)
             or any(match["merged_at"] is not None for match in prs if match is not planned[0])
         ):
-            raise ValueError("Ambiguous existing promotion PRs; inspect them before retrying.")
+            # A shared branch cannot identify a promotion to resume. Only the
+            # previously verified PR can be disarmed before stopping.
+            verified = gh.verified_followups.get((plan.base_branch, plan.branch))
+            known = [match for match in prs if match["node_id"] == verified]
+            if not publish or not verified or len(known) != 1:
+                raise ValueError("Ambiguous existing promotion PRs; inspect them before retrying.")
+            pr = _refresh_followup(gh, plan, known[0])
+            with _disarm_on_rejection(gh, plan, pr):
+                raise ValueError(
+                    f"Ambiguous existing promotion PRs including #{pr['number']}; "
+                    "inspect them before retrying."
+                )
         selected = planned[0]
-    pr = gh.get(f"repos/{gh.consumer_repo}/pulls/{selected['number']}")
-    _check_followup_head(plan, pr)
-    if pr["number"] != selected["number"] or pr["node_id"] != selected["node_id"]:
-        raise ValueError("Promotion PR identity changed during lookup.")
+    pr = _refresh_followup(gh, plan, selected)
     if len(prs) > 1 and not (
         pr.get("merged") and pr["state"] == "closed" and pr["base"]["ref"] == plan.base_branch
     ):
@@ -1032,10 +1048,13 @@ def _verify_followup(gh: GitHub, plan: Promotion, pr: dict) -> str:
     if queued_merge:
         if queue_oid != landed:
             raise ValueError("Landed SHA has no matching completed queue merge.")
-        return _verify_remote_commit(gh, plan, gh.consumer_repo, head)
-    if re.search(r"(?:BEGIN|END) (?:VENDOR|PRIMTS) PROMOTION", message):
-        return _verify_record(gh, plan, message)
-    raise ValueError("Missing promotion provenance and no matching completed queue merge.")
+        message = _verify_remote_commit(gh, plan, gh.consumer_repo, head)
+    elif re.search(r"(?:BEGIN|END) (?:VENDOR|PRIMTS) PROMOTION", message):
+        message = _verify_record(gh, plan, message)
+    else:
+        raise ValueError("Missing promotion provenance and no matching completed queue merge.")
+    gh.verified_followups.pop((plan.base_branch, plan.branch), None)
+    return message
 
 
 def _check_document_change(before: dict, after: dict, plan: Promotion) -> None:

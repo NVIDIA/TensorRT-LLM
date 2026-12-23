@@ -507,6 +507,12 @@ retargets the PR, recovery stops instead of creating a second PR. Multiple
 matches require operator inspection, with one read-only exception: exactly one PR
 merged into the planned base, and all others closed unmerged against other bases.
 Recovery rechecks the selected PR and verifies its landed commit before reporting completion.
+On an ambiguous publishing retry, the publisher attempts to cancel the pending
+merge only for the open PR it verified in this session, then stops. This can
+cost a valid PR its queue position. Stop the monitor before intervening manually:
+it can request a merge again once the ambiguity clears. A concurrent merge can
+finish before cancellation. Verified completion clears the saved PR identity.
+
 Recovery checks the promotion PR and its signed-off commit
 before parsing the source PR description or consulting upstream PR heads. It
 verifies the operation identity, lock-only diff, and provenance, then resumes
