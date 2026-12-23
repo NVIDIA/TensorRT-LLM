@@ -52,7 +52,7 @@ from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
 from ..llmapi.engine_client.executor import GenerationExecutor
 from ..llmapi.engine_client.postproc_worker import PostprocWorker
 from ..llmapi.engine_client.result import GenerationResult
-from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
+from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType, TorchLlmArgs
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
@@ -159,7 +159,7 @@ class BaseWorker(GenerationExecutor):
         is_llm_executor: Optional[bool] = None,
         hf_model_dir: Optional[Path] = None,
         tokenizer: Optional[TokenizerBase] = None,
-        llm_args: Optional[BaseLlmArgs] = None,
+        llm_args: Optional[TorchLlmArgs] = None,
     ) -> None:
         # Direct worker construction also bypasses BaseLLM/worker_main.
         launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -291,12 +291,14 @@ class BaseWorker(GenerationExecutor):
         self._lora_manager: Optional[LoraManager] = None
 
         if self._lora_config is not None:
-            from tensorrt_llm._torch.pyexecutor.resource_manager import \
-                ResourceManagerType
-            peft_cache_manager = self.engine.resource_manager.resource_managers.get(
+            from tensorrt_llm._torch.pyexecutor.resource_manager import (
+                PeftCacheManager, ResourceManager, ResourceManagerType)
+            engine: "PyExecutor" = self.engine
+            resources: ResourceManager = engine.resource_manager
+            peft_cache_manager: PeftCacheManager = resources.resource_managers.get(
                 ResourceManagerType.PEFT_CACHE_MANAGER)
             self._lora_manager = peft_cache_manager.get_lora_manager()
-            lora_model_config = self.engine.model_engine.lora_model_config
+            lora_model_config = engine.model_engine.lora_model_config
             assert lora_model_config is not None
             self._lora_model_config = lora_model_config
 

@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from queue import Empty, Queue
-from typing import (TYPE_CHECKING, Any, AsyncIterable, Dict, Generator, List,
+from typing import (TYPE_CHECKING, AsyncIterable, Dict, Generator, List,
                     Optional, Union)
 
 import numpy as np
@@ -104,7 +104,8 @@ class GenerationExecutor(ABC):
         self._fatal_error: Optional[BaseException] = None
 
         self._last_client_id: int = 1
-        self._results: Dict[int, Any] = {}
+        # Workers store None when the proxy owns the result.
+        self._results: dict[int, GenerationResult | None] = {}
 
         # whether it's the executor instance of LLM API
         self._is_llm_executor = is_llm_executor

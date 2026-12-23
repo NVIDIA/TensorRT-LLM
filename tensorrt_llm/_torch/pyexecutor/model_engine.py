@@ -254,11 +254,11 @@ class ModelEngine:
         if (
             spec_config is not None
             and getattr(spec_config, "use_dynamic_tree", False)
-            and getattr(spec_config, "dynamic_tree_max_topK", 0) > 0
+            and (draft_top_k := getattr(spec_config, "dynamic_tree_max_topK", 0)) > 0
         ):
             self.max_draft_loop_tokens = max(
                 self.original_max_total_draft_tokens,
-                spec_config.dynamic_tree_max_topK * spec_config.max_draft_len,
+                draft_top_k * spec_config.max_draft_len,
             )
         else:
             self.max_draft_loop_tokens = self.original_max_total_draft_tokens
@@ -1373,7 +1373,8 @@ class ModelEngine:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        execution_batch = runner._graphs.attention_dp_execution_batch(scheduled_requests)
+        decoder: DecoderRunner = runner
+        execution_batch = decoder._graphs.attention_dp_execution_batch(scheduled_requests)
         return make(
             execution_batch,
             kv_cache_manager,

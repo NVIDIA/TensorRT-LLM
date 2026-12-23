@@ -19,7 +19,7 @@ import dataclasses
 import logging
 import re
 from http import HTTPStatus
-from typing import Literal
+from typing import Callable, Literal
 
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.protobuf.message import Message as ProtoMessage
@@ -362,7 +362,8 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
     def __reduce__(self) -> tuple[object, ...]:
         # Rebuild without __init__: ``args`` already holds the formatted message, and
         # ``__dict__`` holds the structured fields that BaseException.__setstate__ restores.
-        return (copyreg.__newobj__, (type(self), *self.args), self.__dict__.copy())
+        newobj: Callable[..., EngineRequestError] = getattr(copyreg, "__newobj__")
+        return (newobj, (type(self), *self.args), self.__dict__.copy())
 
     @property
     def status_code(self) -> HTTPStatus:

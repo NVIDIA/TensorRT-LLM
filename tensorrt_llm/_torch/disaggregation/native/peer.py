@@ -15,7 +15,7 @@
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Literal, Optional, Tuple, Union, overload
 
 import numpy as np
 
@@ -571,6 +571,15 @@ class PeerRegistrar:
 
         self._lg_pool_mapping_cache[key] = mapping
         return mapping
+
+    @overload
+    def _get_policy(self, kind: Literal[CacheKind.PAGED]) -> AttentionPolicy: ...
+
+    @overload
+    def _get_policy(self, kind: Literal[CacheKind.STATE]) -> MambaPolicy: ...
+
+    @overload
+    def _get_policy(self, kind: CacheKind) -> Union[AttentionPolicy, MambaPolicy]: ...
 
     def _get_policy(self, kind: CacheKind) -> Union[AttentionPolicy, MambaPolicy]:
         """Return the policy for a CacheKind (lazily instantiated)."""

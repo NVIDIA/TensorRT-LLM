@@ -22,7 +22,8 @@ from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
+from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable,
+                    List, Optional)
 
 import aiohttp
 import msgpack
@@ -38,6 +39,7 @@ from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 ResponsesRequest)
 from tensorrt_llm.serve.output_length_predictor import (OUTPUT_LENGTH_KEY,
+                                                        has_request_priority,
                                                         request_inputs)
 # Shared tokenization / block-hashing utilities (single source of truth).
 # Re-exported here for backward compat.
@@ -296,6 +298,15 @@ class LoadBalancingMixin:
     Subclasses should set ``_server_state_class`` and call
     ``_init_load_balancing()`` in ``__init__``.
     """
+
+    if TYPE_CHECKING:
+        _servers: list[str]
+        _metadata_server: JsonDictionary | None
+        _server_role: ServerRole
+
+        @property
+        def session(self) -> aiohttp.ClientSession:
+            ...
 
     _server_state_class: type = ServerState
 
@@ -1154,7 +1165,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         A ``priority`` a client sent to a request model that allows extra fields
         (``ResponsesRequest``) is not a priority field and is ignored.
         """
-        if "priority" in getattr(type(request), "model_fields", {}):
+        if has_request_priority(request):
             return request.priority
         return self._unpredicted_priority
 
@@ -1386,6 +1397,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
 class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
     _server_state_class = KvCacheAwareServerState
+    _server_state: dict[str, KvCacheAwareServerState]
 
     def __init__(self,
                  server_role: ServerRole = None,
@@ -3087,6 +3099,9 @@ class ReservationNotFoundError(ValueError):
     """Raised when renewing a coordinator reservation that is no longer active."""
 
 
+KeyedRouter = LoadBalancingRouter | KvCacheAwareRouter | ConversationRouter
+
+
 class CoordinatorDelegatingRouter(Router):
     """Worker-side Router that delegates placement to the disagg coordinator.
 
@@ -3108,7 +3123,7 @@ class CoordinatorDelegatingRouter(Router):
     def __init__(
             self,
             coordinator_url: str,
-            local_router: "Router",
+            local_router: KeyedRouter,
             role: str,
             request_timeout_s: float = 5.0,
             session_provider: Optional[Callable[[],
@@ -3215,8 +3230,7 @@ class CoordinatorDelegatingRouter(Router):
         return self._predict_output_length
 
     def _output_length_inputs(self, request: OpenAIRequest) -> Optional[dict]:
-        if not self._predict_output_length or "priority" not in getattr(
-                type(request), "model_fields", {}):
+        if not self._predict_output_length or not has_request_priority(request):
             return None
         conv_id, isl = request_inputs(request)
         if isl is None:
@@ -3277,6 +3291,9 @@ class CoordinatorDelegatingRouter(Router):
             body = await asyncio.shield(selection)
             info = body.get("info") or {}
             if body["server"] is None and info.get(ROUTING_CONTENT_REQUIRED):
+                if not isinstance(self._local, ConversationRouter):
+                    raise ValueError(
+                        "Only conversation routing supports a content key")
                 # The coordinator placed nothing; repeat with the content key.
                 payload["routing_key"] = await asyncio.to_thread(
                     self._local.content_routing_key, request)
@@ -3331,7 +3348,9 @@ class CoordinatorDelegatingRouter(Router):
         prediction = info.get(OUTPUT_LENGTH_KEY)
         if isinstance(prediction, dict):
             priority = prediction.get("priority")
-            if isinstance(priority, float) and 0.0 <= priority <= 1.0:
+            if isinstance(
+                    priority, float
+            ) and 0.0 <= priority <= 1.0 and has_request_priority(request):
                 request.priority = priority
         return body["server"], info
 
@@ -3697,6 +3716,6 @@ def build_disagg_routers(
     gen_router = create_router(gen_router_config, gen_servers,
                                metadata_server_cfg, metadata_server,
                                server_preparation_func, disagg_node_id)
-    if gen_router.pooled:
+    if isinstance(gen_router, PooledLoadBalancingRouter):
         gen_router.set_context_router(ctx_router)
     return ctx_router, gen_router

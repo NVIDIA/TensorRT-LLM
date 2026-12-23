@@ -1576,7 +1576,7 @@ def _host_bytes(host: object, nbytes: int) -> torch.Tensor:
     """The first ``nbytes`` of a host mapping as a CPU tensor that keeps the mapping alive."""
     raw = (ctypes.c_uint8 * nbytes).from_address(host.address)
     # The tensor's storage keeps ``raw``, and so the mapping, alive.
-    raw.host_mem = host
+    setattr(raw, "host_mem", host)
     return torch.frombuffer(raw, dtype=torch.uint8)
 
 
@@ -2190,6 +2190,7 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             if received is None:
                 host = _shareable_host_mem(self._table_bytes(), device)
                 registered = isinstance(host, HostRegisteredMem)
+                place = "in registered memory" if registered else f"on NUMA node {host.numa_node}"
                 # A memfd has no VMM granularity; importers map it instead.
                 share.publish(
                     [host.export_fd()],
@@ -2218,7 +2219,6 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             share.close()
             raise
         share.mark_ready()
-        place = "in registered memory" if registered else f"on NUMA node {host.numa_node}"
         logger.info(
             f"Engram: serving node-shared table ({self._share_spec}), "
             f"{host.size / (1 << 30):.1f} GiB {place}"

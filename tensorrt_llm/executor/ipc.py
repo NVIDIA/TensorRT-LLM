@@ -203,8 +203,8 @@ class ZeroMqQueue:
             self.socket.bind(
                 self.address_endpoint
             )  # Binds to the address and occupy a port immediately
-            self.address_endpoint = self.socket.getsockopt(
-                zmq.LAST_ENDPOINT).decode()
+            self.address_endpoint = self.socket.getsockopt_string(
+                zmq.LAST_ENDPOINT)
             logger_debug(
                 f"Server [{name}] bound to {self.address_endpoint} in {self.socket_type_str[socket_type]}\n",
                 "green")
