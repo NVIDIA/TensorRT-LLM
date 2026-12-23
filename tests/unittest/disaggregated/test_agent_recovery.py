@@ -60,6 +60,7 @@ def worker(monkeypatch):
             agent_bounce_params=None,
             agent_progress_thread_delay_us=2000,
             agent_num_workers=2,
+            ucx_devices={0: "mlx5_7"},
             agent_enable_numa_affinity=True,
             kv_cache_manager=SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1)),
         ),
@@ -126,6 +127,7 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
             agent_bounce_params=None,
             progress_thread_delay_us=2000,
             num_workers=2,
+            ucx_devices={0: "mlx5_7"},
             enable_numa_affinity=True,
         )
         assert replacement.register_memory.call_args_list == [

@@ -12,9 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""remote_cache_config.transport.ucx_devices: the {GPU} token and the NIXL backend parameter. No GPU needed."""
+"""UCX device selection and NIXL backend parameters for remote cache."""
 
-import os
 import shutil
 import sys
 import tempfile
@@ -24,80 +23,53 @@ from unittest import mock
 
 import pytest
 
-from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor
-from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import (
-    make_donor,
-    nixl_ucx_backend_params,
-    resolve_ucx_devices,
+from tensorrt_llm._torch.disaggregation.nixl import ucx_device_selection
+from tensorrt_llm._torch.disaggregation.nixl.ucx_device_selection import (
+    resolve_nixl_ucx_device_list,
 )
-
-
-def _visible(value=None):
-    env = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
-    if value is not None:
-        env["CUDA_VISIBLE_DEVICES"] = value
-    return mock.patch.dict(os.environ, env, clear=True)
+from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import make_donor
 
 
 @pytest.mark.cpu_only
-class TestRemoteUcxDevices(unittest.TestCase):
-    def test_unset_and_literal_values_pass_through(self):
-        self.assertIsNone(resolve_ucx_devices(None, device=0))
-        self.assertEqual(
-            resolve_ucx_devices("rdma_vf_rail0:1,rdma_vf_rail2:1", device=3),
-            "rdma_vf_rail0:1,rdma_vf_rail2:1",
+def test_ucx_device_list_follows_host_gpu_index_of_current_device(tmp_path):
+    for entry in ("0009:01:00.0", "0000:ba:00.0", "0008:01:00.0", "0000:18:00.0", "bind", "module"):
+        (tmp_path / entry).touch()
+    properties = types.SimpleNamespace(pci_domain_id=9, pci_bus_id=1, pci_device_id=0)
+    devices = {0: "mlx5_0", 2: "mlx5_2", 3: "mlx5_10:1, mlx5_11"}
+    with (
+        mock.patch.object(ucx_device_selection, "_NVIDIA_DRIVER", tmp_path),
+        mock.patch("torch.cuda.current_device", return_value=1),
+        mock.patch("torch.cuda.get_device_properties", return_value=properties) as get_properties,
+    ):
+        assert resolve_nixl_ucx_device_list(devices) == "mlx5_10, mlx5_11"
+        get_properties.assert_called_once_with(1)
+        with pytest.raises(ValueError, match="host GPU index 3"):
+            resolve_nixl_ucx_device_list({0: "mlx5_0"})
+        get_properties.return_value = types.SimpleNamespace(
+            pci_domain_id=0, pci_bus_id=0x29, pci_device_id=0
         )
-
-    def test_gpu_token_maps_the_device_through_cuda_visible_devices(self):
-        # A TP2 CTX instance on GPUs 2,3: its second rank (CUDA device 1) is GPU 3 and uses rail 3.
-        with _visible("2,3"):
-            self.assertEqual(
-                resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=1), "rdma_vf_rail3:1"
-            )
-        with _visible():
-            self.assertEqual(
-                resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=2), "rdma_vf_rail2:1"
-            )
-
-    def test_gpu_token_maps_a_uuid_through_the_pci_bus_id(self):
-        with (
-            _visible("GPU-1a2b,GPU-3c4d"),
-            mock.patch.object(remote_donor, "_nvml_gpu_index", return_value=5) as nvml,
-        ):
-            self.assertEqual(
-                resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=1), "rdma_vf_rail5:1"
-            )
-        nvml.assert_called_once_with(1)
-
-    def test_unresolvable_tokens_raise(self):
-        cases = [
-            ("rdma_vf_rail{GPU}:1", "0"),  # device 1 not visible
-            ("rdma_vf_rail{RANK}:1", None),
-        ]
-        for devices, visible in cases:
-            with self.subTest(devices=devices, visible=visible), _visible(visible):
-                with self.assertRaises(ValueError):
-                    resolve_ucx_devices(devices, device=1)
+        with pytest.raises(ValueError, match="0000:29:00.0 is not among the GPUs"):
+            resolve_nixl_ucx_device_list(devices)
+    with pytest.raises(ValueError, match="ucx_devices"):
+        resolve_nixl_ucx_device_list("rail{GPU}:1")
 
 
-class TestNixlUcxBackendParams(unittest.TestCase):
-    """NIXL 1.5.2's UCX backend reads `device_list` (names split on ", ", port 1 appended); `ucx_devices` is ignored."""
+def _host_gpu_index_by_uuid(cuda_ordinal):
+    """Find the host GPU index from the PCI address that NVML reports for the GPU's UUID."""
+    import pynvml
+    import torch
 
-    @pytest.mark.cpu_only
-    def test_devices_become_the_device_list_nixl_reads(self):
-        self.assertEqual(nixl_ucx_backend_params(None), {})
-        self.assertEqual(nixl_ucx_backend_params("mlx5_0:1"), {"device_list": "mlx5_0"})
-        self.assertEqual(
-            nixl_ucx_backend_params("rdma_vf_rail0:1, rdma_vf_rail2:1,mlx5_3"),
-            {"device_list": "rdma_vf_rail0, rdma_vf_rail2, mlx5_3"},
-        )
+    pynvml.nvmlInit()
+    try:
+        uuid = f"GPU-{torch.cuda.get_device_properties(cuda_ordinal).uuid}"
+        pci = pynvml.nvmlDeviceGetPciInfo(pynvml.nvmlDeviceGetHandleByUUID(uuid))
+    finally:
+        pynvml.nvmlShutdown()
+    address = f"{pci.domain:04x}:{pci.bus:02x}:{pci.device:02x}.0"
+    return ucx_device_selection._host_gpu_addresses().index(address)
 
-    @pytest.mark.cpu_only
-    def test_a_port_other_than_1_raises(self):
-        for devices in ("mlx5_0:2", "mlx5_0:1,", ":1"):
-            with self.subTest(devices=devices), self.assertRaises(ValueError):
-                nixl_ucx_backend_params(devices)
 
+class TestNixlAgentDeviceList(unittest.TestCase):
     # Not cpu_only: the NIXL donor registers its memory with a CUDA context current.
     def test_the_donor_agent_gets_the_device_list(self):
         """The donor's NIXL agent is created with `device_list` in its backend parameters."""
@@ -133,9 +105,13 @@ class TestNixlUcxBackendParams(unittest.TestCase):
                 4 << 20,
                 transport="nixl",
                 chunk_bytes=2 << 20,
-                ucx_devices="mlx5_0:1,mlx5_3:1",
+                device=0,
+                ucx_devices={_host_gpu_index_by_uuid(0): "mlx5_0:1,mlx5_3:1"},
             )
-            with mock.patch.dict(sys.modules, {binding.__name__: binding}):
+            with (
+                mock.patch.dict(sys.modules, {binding.__name__: binding}),
+                mock.patch("torch.cuda.current_device", return_value=1),
+            ):
                 donor.start()
                 donor.close()
         finally:
@@ -154,18 +130,54 @@ class TestNixlUcxBackendParams(unittest.TestCase):
         directory = tempfile.mkdtemp(prefix="kvcm2_ucx_devices_")
         try:
             tiers = []
-            manager._add_remote_level(
-                RemoteCacheConfig(
-                    directory=directory,
-                    level={"size": 1 << 30},
-                    transport={"kind": "nixl", "ucx_devices": "mlx5_0:1,mlx5_3:1"},
-                ),
-                tiers,
+            config = RemoteCacheConfig(
+                directory=directory,
+                level={"size": 1 << 30},
+                transport={
+                    "kind": "nixl",
+                    "ucx_devices": {2: "mlx5_0:1,mlx5_3:1"},
+                    "num_workers": 2,
+                },
             )
+            with (
+                mock.patch("torch.cuda.current_device", return_value=1),
+                mock.patch.object(
+                    ucx_device_selection, "_locate_host_gpu", return_value=(2, "0000:3a:00.0")
+                ) as locate_host_gpu,
+            ):
+                manager._add_remote_level(config, tiers)
+            locate_host_gpu.assert_called_once_with(1)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(tiers), 1)
-        self.assertEqual(tiers[0].transfer.backend_params, {"device_list": "mlx5_0, mlx5_3"})
+        self.assertEqual(
+            tiers[0].transfer.backend_params, {"device_list": "mlx5_0, mlx5_3", "num_workers": "2"}
+        )
+
+    @pytest.mark.cpu_only
+    def test_a_rank_without_a_remote_level_does_not_select_devices(self):
+        """A rank without a remote cache level does not look up its host GPU index."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+        from tensorrt_llm.llmapi.llm_args import RemoteCacheConfig
+
+        manager = object.__new__(KVCacheManagerV2)
+        manager.is_draft = False
+        manager.mapping = types.SimpleNamespace(rank=0)
+        manager._remote_donor = None
+        directory = tempfile.mkdtemp(prefix="kvcm2_ucx_devices_")
+        try:
+            tiers = []
+            config = RemoteCacheConfig(
+                directory=directory,
+                donor={"size": 1 << 30, "ranks": [1]},
+                transport={"kind": "nixl", "ucx_devices": {5: "mlx5_0"}},
+            )
+            with mock.patch.object(ucx_device_selection, "_locate_host_gpu") as locate_host_gpu:
+                manager._add_remote_level(config, tiers)
+            locate_host_gpu.assert_not_called()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        self.assertEqual(tiers, [])
 
 
 if __name__ == "__main__":

@@ -3688,10 +3688,25 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
                   },
                   transport={
                       "kind": "nixl",
-                      "ucx_devices": "rdma_vf_rail{GPU}:1, mlx5_1"
+                      "ucx_devices": {
+                          "3": "rdma_vf_rail0:1, mlx5_1"
+                      }
                   }).transport
     assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
-    assert nixl.ucx_devices
+    assert nixl.ucx_devices == {3: "rdma_vf_rail0:1, mlx5_1"}
+    for ucx_devices, error in (({
+            3: "mlx5_0",
+            "3": "mlx5_1"
+    }, "Duplicate host GPU index 3"),
+                               ("rdma_vf_rail{GPU}:1",
+                                "does not expand {GPU} or {SIBLING_GPU}")):
+        with pytest.raises(ValidationError, match=re.escape(error)):
+            remote(directory=str(tmp_path),
+                   donor={"size": 1 << 30},
+                   transport={
+                       "kind": "nixl",
+                       "ucx_devices": ucx_devices
+                   })
     with pytest.raises(ValidationError):
         KvCacheConfig(remote_cache_config={
             "directory": str(tmp_path),

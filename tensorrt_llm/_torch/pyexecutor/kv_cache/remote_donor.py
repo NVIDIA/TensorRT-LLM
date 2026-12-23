@@ -54,7 +54,14 @@ from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Optional
 
-from tensorrt_llm.llmapi.llm_args import REMOTE_CACHE_CHUNK_BYTES, REMOTE_CACHE_DONOR_RESERVE_BYTES
+from tensorrt_llm._torch.disaggregation.nixl.ucx_device_selection import (
+    resolve_nixl_ucx_device_list,
+)
+from tensorrt_llm.llmapi.llm_args import (
+    REMOTE_CACHE_CHUNK_BYTES,
+    REMOTE_CACHE_DONOR_RESERVE_BYTES,
+    UcxDevices,
+)
 from tensorrt_llm.logger import logger
 
 from .host_memory import (
@@ -74,91 +81,6 @@ if TYPE_CHECKING:
         BaseTransferAgent,
         NixlTransferAgent,
     )
-
-
-def _nvml_gpu_index(device: int) -> int:
-    """NVML's index (nvidia-smi's numbering) of CUDA device `device`, found by its PCI bus id."""
-    import pynvml
-    from cuda.bindings import driver as drv
-
-    _cuda_check(drv.cuInit(0))
-    bus_id = _cuda_check(drv.cuDeviceGetPCIBusId(32, _cuda_check(drv.cuDeviceGet(device))))
-    if isinstance(bus_id, bytes):
-        bus_id = bus_id.decode()
-    pynvml.nvmlInit()
-    try:
-        return pynvml.nvmlDeviceGetIndex(
-            pynvml.nvmlDeviceGetHandleByPciBusId(bus_id.rstrip("\x00"))
-        )
-    finally:
-        pynvml.nvmlShutdown()
-
-
-def _physical_gpu_index(device: Optional[int]) -> int:
-    """The physical index of CUDA device `device` (default: the current one): a plain index in CUDA_VISIBLE_DEVICES
-    directly, any other entry (a UUID or MIG id) through the device's PCI bus id."""
-    if device is None:
-        import torch
-
-        device = torch.cuda.current_device()
-    visible = [
-        v.strip() for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if v.strip()
-    ]
-    if not visible:
-        return device
-    if device >= len(visible):
-        raise ValueError(
-            f"cannot map CUDA device {device} to a GPU index through "
-            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}"
-        )
-    if visible[device].isdigit():
-        return int(visible[device])
-    return _nvml_gpu_index(device)
-
-
-def resolve_ucx_devices(devices: Optional[str], device: Optional[int] = None) -> Optional[str]:
-    """Replace ``{GPU}`` and ``{SIBLING_GPU}`` in `devices` with this rank's physical GPU index
-    and its paired sibling (``phys_gpu ^ 1``), resolved through ``CUDA_VISIBLE_DEVICES`` for CUDA
-    device `device` (default: the current one).
-
-    For example, ``"rdma_vf_rail{GPU}:1"`` picks the rail next to the rank's GPU, whereas
-    ``"rdma_vf_rail{SIBLING_GPU}:1"`` picks the sibling rail (assuming paired GPUs per socket with
-    matching sibling RDMA devices visible to the rank) to steer remote KV RDMA traffic off the
-    GPU's primary GPUDirect rail.
-    """
-    if not devices or ("{" not in devices and "}" not in devices):
-        return devices
-    resolved = devices
-    if "{GPU}" in resolved or "{SIBLING_GPU}" in resolved:
-        phys_gpu = _physical_gpu_index(device)
-        resolved = resolved.replace("{GPU}", str(phys_gpu)).replace(
-            "{SIBLING_GPU}", str(phys_gpu ^ 1)
-        )
-    if "{" in resolved or "}" in resolved:
-        raise ValueError(
-            f"UCX devices {devices!r}: unknown token (known: {{GPU}}, {{SIBLING_GPU}})"
-        )
-    return resolved
-
-
-def nixl_ucx_backend_params(devices: Optional[str]) -> dict:
-    """The NIXL UCX backend parameters that restrict an agent to `devices` (UCX_NET_DEVICES form, e.g.
-    "mlx5_0:1,mlx5_1:1", ``{GPU}`` and ``{SIBLING_GPU}`` already resolved); empty for None.
-
-    NIXL's UCX backend reads only ``device_list``: device names split on ", ", each given port 1 (``ucx_devices``, the
-    key its plugin lists, is never read). A device on another port cannot be expressed and raises."""
-    if not devices:
-        return {}
-    names = []
-    for entry in devices.split(","):
-        name, _, port = entry.strip().partition(":")
-        if not name or port not in ("", "1"):
-            raise ValueError(
-                f"UCX devices {devices!r}: {entry.strip()!r} is not '<device>' or '<device>:1' (NIXL's UCX "
-                "backend uses port 1 of each device)"
-            )
-        names.append(name)
-    return {"device_list": ", ".join(names)}
 
 
 def _log(message: str) -> None:
@@ -822,7 +744,7 @@ def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
 class AgentDonorTransport(DonorTransport):
     """Anonymous memory registered with the donor's own transfer agent, through the ``BaseTransferAgent`` interface
     only (``make_agent``, default a NIXL agent); ``donor.<name>.desc`` holds the agent's ``AgentDesc``.
-    ``ucx_devices`` (``{GPU}`` and ``{SIBLING_GPU}`` resolved at start) selects the agent's UCX devices. Before
+    ``ucx_devices`` selects the donor agent's UCX devices at start. Before
     fault-in, an explicit ``donor.numa_node`` is bound with ``MPOL_BIND``; otherwise, on multi-NUMA hosts when
     ``donor.prefer_gpu_numa_node`` is true and ``_launcher_allows_auto_numa`` permits it (default policy or a
     full-allowed-host ``MPOL_BIND`` / ``MPOL_PREFERRED_MANY`` mask), memory is placed with ``MPOL_PREFERRED`` on
@@ -830,7 +752,7 @@ class AgentDonorTransport(DonorTransport):
     calls are unavailable, placement falls back to first touch."""
 
     kind = "nixl"
-    ucx_devices: Optional[str] = None
+    ucx_devices: UcxDevices | None = None
     _map: Optional[mmap.mmap] = None
     _address: int = 0
     _nbytes: int = 0  # the registered donation
@@ -843,7 +765,7 @@ class AgentDonorTransport(DonorTransport):
     def __init__(
         self,
         *,
-        ucx_devices: Optional[str] = None,
+        ucx_devices: UcxDevices | None = None,
         make_agent: Callable[[str, dict], "BaseTransferAgent"] = _make_nixl_agent,
     ) -> None:
         self.ucx_devices = ucx_devices
@@ -868,9 +790,11 @@ class AgentDonorTransport(DonorTransport):
         )
 
         ensure_rendezvous_directory(donor.directory)
-        backend_params = nixl_ucx_backend_params(
-            resolve_ucx_devices(self.ucx_devices, donor.device)
-        )
+        backend_params = {}
+        if self.ucx_devices is not None:
+            backend_params["device_list"] = resolve_nixl_ucx_device_list(
+                self.ucx_devices, cuda_ordinal=donor.device
+            )
         self._name = donor.name
         self._nbytes = donor.nbytes
         self._device = donor.device
@@ -1204,7 +1128,7 @@ def start_donation(
     prefer_gpu_numa_node: bool = True,
 ) -> RemoteMemDonor:
     """Start donating ``remote_config.donor.size`` bytes of host memory near CUDA device `device`, in the background.
-    Every start error, UCX device token resolution included, surfaces as the donor's failure marker."""
+    Every start error, UCX device selection included, surfaces as the donor's failure marker."""
     donor = _donor_for(remote_config, device, prefer_gpu_numa_node=prefer_gpu_numa_node)
     directory = donor.directory
     donor.start_in_background()

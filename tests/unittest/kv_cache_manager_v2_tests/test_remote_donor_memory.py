@@ -135,29 +135,6 @@ class TestUnclosedDonor(unittest.TestCase):
 
 
 class TestAgentDonorPlacement(unittest.TestCase):
-    """Regression coverage for {SIBLING_GPU} rail resolution and auto-NUMA derivation."""
-
-    def test_sibling_gpu_token_resolves_to_same_socket_rail(self):
-        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,3"}, clear=False):
-            self.assertEqual(
-                remote_donor.resolve_ucx_devices("rdma_vf_rail{SIBLING_GPU}:1", device=0),
-                "rdma_vf_rail3:1",
-            )
-            self.assertEqual(
-                remote_donor.resolve_ucx_devices("rdma_vf_rail{SIBLING_GPU}:1", device=1),
-                "rdma_vf_rail2:1",
-            )
-            self.assertEqual(
-                remote_donor.resolve_ucx_devices(
-                    "rdma_vf_rail{GPU}:1,rdma_vf_rail{SIBLING_GPU}:1", device=1
-                ),
-                "rdma_vf_rail3:1,rdma_vf_rail2:1",
-            )
-        with self.assertRaises(ValueError):
-            remote_donor.resolve_ucx_devices("rdma_vf_rail{RANK}:1", device=0)
-        with self.assertRaises(ValueError):
-            remote_donor.resolve_ucx_devices("rdma_vf_railGPU}:1", device=0)
-
     def test_auto_numa_resolves_gpu_node_and_degrades_gracefully(self):
         explicit = remote_donor.RemoteMemDonor(
             "/tmp", 1 << 20, _RecordingTransport(), chunk_bytes=1 << 20, numa_node=1, device=0

@@ -162,6 +162,7 @@ cache_transceiver_config:
   kv_cache_bounce_size_mb: <int>
   nixl_progress_thread_delay_us: <int>
   nixl_num_workers: <int>
+  ucx_devices: <string or mapping>
   enable_nixl_numa_affinity: <bool>
 ```
 
@@ -226,6 +227,53 @@ The following `cache_transceiver_config` fields configure the C++ NIXL bindings 
 - `nixl_progress_thread_delay_us` (default `null`, range `0..2147483647`): sets the event-wait timeout (in microseconds) for the disaggregated transceiver's NIXL progress thread. When `null` (default), it resolves to `2000` us on UCX and `0` us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so `null` keeps `0` us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to `0` for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep `0` us polling.
 - `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
 - `enable_nixl_numa_affinity` (default `false`): opt-in NUMA pinning for `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (`TLLM_NUMA_AWARE_WORKER_AFFINITY=0`); when worker-level affinity is active (unset or `1`), the worker affinity policy already governs thread placement and setting this flag to `true` logs a one-time warning and has no effect.
+
+#### Select UCX devices by GPU
+
+Set `cache_transceiver_config.ucx_devices` to select the NICs for the KV cache transfers of the Python transceiver.
+Set `kv_cache_config.remote_cache_config.transport.ucx_devices` to select the NICs of the [remote cache level and donor](kvcache.md#remote-cache-level-in-donated-host-memory-prototype).
+The two fields are independent. Each worker reads them from its own configuration.
+
+On nodes where each GPU has its own NIC on the same PCIe switch, UCX already sends the traffic of each GPU through that NIC.
+Use the fields to select other NICs, for example the NIC of a neighboring GPU. You can also use them to limit the NICs of the agents.
+
+- If you do not set a field, its agents use the UCX environment of the process, for example `UCX_NET_DEVICES`. A set field replaces `UCX_NET_DEVICES` for its agents.
+- Only the C++ NIXL agent of the Python transceiver (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) uses `cache_transceiver_config.ucx_devices`. The C++ transceiver and the pure-Python NIXL agent ignore it and log a warning.
+- With `TRTLLM_NIXL_KVCACHE_BACKEND=LIBFABRIC`, NIXL ignores the device names. A remote cache mapping still needs an entry for each GPU.
+- The fields do not change transfers in a node through `cuda_ipc`.
+
+Each field accepts one of two forms:
+
+- A device list: comma-separated RDMA device names, as `ibv_devices` shows them where the worker runs. An example is `"mlx5_0:1,mlx5_1"`. A name can have the port `:1`. NIXL always uses port 1. All ranks use the same device list.
+- A mapping from the host GPU index to a device list. The host GPU index is the GPU number that `nvidia-smi` shows on the host, where it sees all GPUs of the node. `CUDA_VISIBLE_DEVICES` does not change the host GPU index. A container or job step that gets only some of the GPUs does not change it either. For example, if the CUDA device of a rank is host GPU 3, the rank uses the entry `"3"`.
+
+This example is for a worker that runs on host GPUs 1 and 3:
+
+```yaml
+cache_transceiver_config:
+  backend: NIXL
+  ucx_devices:
+    "1": "mlx5_0:1,mlx5_4:1"
+    "3": "mlx5_7:1,mlx5_2:1"
+```
+
+Include an entry for each GPU that runs a transceiver, a remote cache level or a donor.
+A missing entry for a transceiver or a remote cache level stops the initialization of that rank.
+A donor with a missing entry does not start and writes a failure marker in the rendezvous directory. Its rank continues without the donation.
+Remote cache levels that set `level.expected` can then stop because the capacity is too small.
+Workers can share one mapping across nodes that have the same GPU and NIC layout.
+
+Run `nvidia-smi topo -m` on the host to find the NICs near each GPU. There, `nvidia-smi` shows all GPUs of the node.
+Its GPU numbers are the host GPU indices. The legend of its output gives the device name of each NIC.
+Each rank that uses a mapping logs its CUDA device, host GPU index, PCI address and selected device list at the INFO level.
+A rank with no entry gives the same values in its error message. Use these values when you cannot run `nvidia-smi` on the host.
+TensorRT-LLM does not check the device names. For a name that UCX does not find, UCX logs `network device '<name>:1' is not available`.
+
+Use RDMA device names only. NIXL adds the port `:1` to each name, so TCP interface names such as `eth0` do not match.
+The value `all` selects no device. To use TCP, set `UCX_NET_DEVICES` instead.
+
+NIXL lets UCX use up to two of the listed devices for one transfer. `UCX_MAX_RMA_RAILS` changes this limit. The order of the list has no effect.
+Compare throughput and tail latency with and without the field for each workload, especially when GPUs share NICs.
 
 #### KV transfer lifecycle enforcement (PACT)
 
@@ -849,7 +897,7 @@ A. NVLink domain can be found with `nvidia-smi -q` in the `Fabric.ClusterUUID` f
 
 * `UCX_CUDA_IPC_ENABLE_MNNVL`: Set to `n`. This also can reduce UCX timeout error messages like `UCX  ERROR   cuMemImportFromShareableHandle failed: invalid resource handle`, although these errors don't necessarily cause your trtllm-serve to fail.
 
-* `UCX_NET_DEVICES`: Check if this is set correctly, or unset this variable to allow UCX to use all possible devices.
+* `UCX_NET_DEVICES`: Check if this is set correctly, or unset this variable to allow UCX to use all possible devices. If a `ucx_devices` field is set, it replaces `UCX_NET_DEVICES` for its agents.
 
 * `UCX_RNDV_SCHEME`: Set to `get_zcopy` or `put_zcopy` on GB200 for better performance. The default value is `auto`.
 

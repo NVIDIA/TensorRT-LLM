@@ -491,7 +491,12 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             ),
         ):
             os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
-            transfer_mod._create_nixl_agent("ucx_agent", rank=0, world_size=1, num_workers=4)
+            transfer_mod._create_nixl_agent(
+                "ucx_agent", rank=0, world_size=1, num_workers=4, ucx_devices="mlx5_7:1"
+            )
+            self.assertEqual(
+                base_config.call_args.kwargs["backend_params"]["device_list"], "mlx5_7"
+            )
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 2000)
             self.assertEqual(base_config.call_args.kwargs["num_workers"], 12)
             self.assertFalse(base_config.call_args.kwargs["enable_numa_affinity"])
@@ -500,6 +505,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         with (
             patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent),
             patch.object(transfer_mod.logger, "warning", side_effect=warnings.append),
+            patch.object(transfer_mod.logger, "warning_once") as warning_once,
             patch.dict(
                 os.environ,
                 {"TRTLLM_NIXL_KVCACHE_BACKEND": "LIBFABRIC", "TRTLLM_NIXL_NUM_THREADS": "8"},
@@ -508,9 +514,16 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         ):
             os.environ.pop("TRTLLM_NIXL_NUM_WORKERS", None)
             base_config.reset_mock()
-            transfer_mod._create_nixl_agent("efa_default", rank=0, world_size=1)
+            transfer_mod._create_nixl_agent(
+                "efa_default", rank=0, world_size=1, ucx_devices="mlx5_0"
+            )
+            self.assertNotIn("device_list", base_config.call_args.kwargs["backend_params"])
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 0)
             self.assertEqual(warnings, [])
+            self.assertIn(
+                "ucx_devices has no effect on the LIBFABRIC backend",
+                warning_once.call_args.args[0],
+            )
 
             transfer_mod._create_nixl_agent(
                 "efa_explicit", rank=0, world_size=1, progress_thread_delay_us=2000

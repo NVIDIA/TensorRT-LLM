@@ -976,6 +976,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         agent_bounce_params=None,
         nixl_progress_thread_delay_us=2000,
         nixl_num_workers=None,
+        ucx_devices=None,
         enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
     )
@@ -1201,11 +1202,13 @@ def test_transceiver_routes_nixl_tuning_to_worker_config(
         _make_cache_config(
             nixl_progress_thread_delay_us=delay_us,
             nixl_num_workers=num_workers,
+            ucx_devices={0: "mlx5_7"},
             enable_nixl_numa_affinity=enable_numa,
         ),
     )
     assert worker_config.agent_progress_thread_delay_us == delay_us
     assert worker_config.agent_num_workers == num_workers
+    assert worker_config.ucx_devices == {0: "mlx5_7"}
     assert worker_config.agent_enable_numa_affinity is enable_numa
 
 
@@ -1223,12 +1226,20 @@ def test_transceiver_warns_when_pure_python_agent_ignores_explicit_nixl_tuning(
         transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(msg)
     )
 
-    cfg = _make_cache_config(nixl_progress_thread_delay_us=0, enable_nixl_numa_affinity=False)
-    cfg.model_fields_set = {"nixl_progress_thread_delay_us", "enable_nixl_numa_affinity"}
+    cfg = _make_cache_config(
+        nixl_progress_thread_delay_us=0, ucx_devices="mlx5_0", enable_nixl_numa_affinity=False
+    )
+    cfg.model_fields_set = {
+        "nixl_progress_thread_delay_us",
+        "ucx_devices",
+        "enable_nixl_numa_affinity",
+    }
     _construct_worker_config(monkeypatch, cfg)
 
     assert any(
-        "enable_nixl_numa_affinity" in msg and "nixl_progress_thread_delay_us" in msg
+        "enable_nixl_numa_affinity" in msg
+        and "nixl_progress_thread_delay_us" in msg
+        and "ucx_devices" in msg
         for msg in warnings
     ), warnings
 

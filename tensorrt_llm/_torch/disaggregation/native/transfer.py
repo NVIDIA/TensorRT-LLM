@@ -109,6 +109,9 @@ from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, per
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
+from tensorrt_llm._torch.disaggregation.nixl.ucx_device_selection import (
+    resolve_nixl_ucx_device_list,
+)
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
@@ -127,6 +130,7 @@ from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 if TYPE_CHECKING:
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
     from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
+    from tensorrt_llm.llmapi.llm_args import UcxDevices
 
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
 LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
@@ -7047,6 +7051,7 @@ def _create_nixl_agent(
     progress_thread_delay_us: Optional[int] = None,
     num_workers: Optional[int] = None,
     enable_numa_affinity: bool = False,
+    ucx_devices: UcxDevices | None = None,
 ) -> NixlTransferAgent:
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
     normalize = getattr(NixlTransferAgent, "normalize_backend", None)
@@ -7068,6 +7073,15 @@ def _create_nixl_agent(
         # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
         resolved_num_workers = num_threads + num_workers
     kwargs = {}
+    if ucx_devices is not None and normalize is not None:
+        if backend == "UCX":
+            kwargs["device_list"] = resolve_nixl_ucx_device_list(ucx_devices)
+        else:
+            logger.warning_once(
+                f"cache_transceiver_config.ucx_devices has no effect on the {backend} backend. "
+                "Only the UCX backend of NIXL uses it.",
+                key="nixl_ucx_devices_without_ucx_backend",
+            )
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
     return NixlTransferAgent(
@@ -7125,6 +7139,7 @@ class TransferWorkerConfig:
     agent_progress_thread_delay_us: Optional[int] = None
     # Number of shared UCX workers for the C++ NIXL agent (None = env / backend default).
     agent_num_workers: Optional[int] = None
+    ucx_devices: UcxDevices | None = None
     # Pin NIXL agent/backend initialization to the active GPU's local host NUMA node (only applied
     # when worker-level TLLM_NUMA_AWARE_WORKER_AFFINITY is opted out, e.g. =0).
     agent_enable_numa_affinity: bool = False
@@ -7332,6 +7347,7 @@ class TransferWorker:
             agent_bounce_params=self._config.agent_bounce_params,
             progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
             num_workers=self._config.agent_num_workers,
+            ucx_devices=self._config.ucx_devices,
             enable_numa_affinity=effective_enable_numa,
         )
 

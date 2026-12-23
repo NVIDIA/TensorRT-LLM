@@ -406,6 +406,7 @@ _COLD_PAGE_FORMAT_CASES = [
                 "cache_transceiver_config": {
                     "nixl_progress_thread_delay_us": 0,
                     "nixl_num_workers": 2,
+                    "ucx_devices": {"0": "mlx5_3", "2": "mlx5_1:1"},
                     "enable_nixl_numa_affinity": False,
                 }
             },
@@ -1961,8 +1962,13 @@ _GIB = 1 << 30
                 valid,
             )
             for devices, valid in (
+                ({"3": "mlx5_0:1,mlx5_1"}, True),
+                ({"-1": "mlx5_0"}, False),
+                ({"3": "mlx5_0:2"}, False),
+                ({}, False),
                 ("mlx5_0", True),
-                ("mlx5_0:1, mlx5_{GPU}", True),
+                ("mlx5_0:1, mlx5_1", True),
+                ("mlx5_{GPU}:1", False),
                 ("mlx5_0:", True),
                 ("mlx5_0:2", False),
                 ("mlx5_0::1", False),
