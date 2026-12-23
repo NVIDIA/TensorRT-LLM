@@ -24,6 +24,7 @@ import dataclasses
 import errno
 import json
 import os
+import signal
 import subprocess
 import sys
 from contextlib import contextmanager, nullcontext
@@ -836,6 +837,41 @@ def test_beam_scale_identity_uses_the_effective_file(
     assert "recipe/scales.json" not in str(exc.value)
 
 
+@pytest.mark.parametrize("inherited", [signal.SIG_IGN, signal.SIG_DFL])
+def test_evaluator_respects_inherited_hangup_policy(monkeypatch, inherited):
+    def run(**kwargs):
+        expected = signal.SIG_IGN if inherited == signal.SIG_IGN else eval_gsm8k._interrupt
+        assert signal.getsignal(signal.SIGHUP) == expected
+        assert signal.getsignal(signal.SIGTERM) == eval_gsm8k._interrupt
+        return {"verdict": {"passed": True, "problems": []}}
+
+    monkeypatch.setattr(runner, "run", run)
+    args = ["--endpoint", "http://unused", "--dataset-dir", ".", "--output-dir", "."]
+    previous = signal.signal(signal.SIGHUP, inherited)
+    try:
+        assert eval_gsm8k.main(args) == 0
+        assert signal.getsignal(signal.SIGHUP) == inherited
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+
+@pytest.mark.parametrize("option", ["--config", "--extra_llm_api_options"])
+def test_generated_recipe_rejects_explicit_config_before_setup(tmp_path, option):
+    for args in [(option, "other.yaml"), (f"{option}=other.yaml",)]:
+        managed = runner.ManagedServer(
+            argv=("trtllm-serve", "model", *args), env={}, generated_config="max_batch_size: 1"
+        )
+        with pytest.raises(runner.EvaluationError, match="generated_config.*" + option):
+            runner.run(
+                dataset_dir=tmp_path / "absent",
+                output_dir=tmp_path / "output",
+                concurrency=1,
+                time_budget_s=60,
+                managed=managed,
+            )
+        assert not (tmp_path / "output").exists()
+
+
 def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, monkeypatch, capfd):
     config = tmp_path / "config.yaml"
     monkeypatch.delenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", raising=False)
@@ -853,6 +889,8 @@ def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, m
 
     @contextmanager
     def launch(argv, env, log_path):
+        assert argv.count("--config") == 1
+        assert argv[argv.index("--config") + 1] == str(config)
         launches.append(dict(env))
         yield SimpleNamespace(poll=lambda: None)
 
@@ -1003,6 +1041,7 @@ def test_managed_run_owns_directory_and_removes_stale_address(tmp_path, monkeypa
     @contextmanager
     def launch(argv, env, log_path):
         assert not addr.exists()
+        assert argv.count("--config") == 1
         assert Path(argv[argv.index("--config") + 1]).read_text() == "original recipe"
         manifest = (tmp_path / "run_manifest.json").read_bytes()
         # An independent process cannot acquire the lock while the server is alive.

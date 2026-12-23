@@ -76,6 +76,7 @@ class ManagedServer:
         gpu_ids: GPU indices whose used memory is polled while the server lives (optional).
         settings: Recorded launch settings (e.g. the rendered config's digest).
         generated_config: Optional YAML to save and launch with after the resume check.
+            When set, omit the config file option from ``argv``.
     """
 
     argv: tuple[str, ...]
@@ -509,6 +510,11 @@ def run(
     started_at = records.utc_now()
     if (endpoint is None) == (managed is None):
         raise EvaluationError("give exactly one of an existing endpoint or a managed server")
+    if managed is not None and managed.generated_config is not None:
+        for arg in managed.argv:
+            option = arg.partition("=")[0]
+            if option in ("--config", "--extra_llm_api_options"):
+                raise EvaluationError(f"generated_config cannot be combined with {option}")
     try:
         protocol.check_count(num_questions)
         records.check_min_correct(min_correct, num_questions)
