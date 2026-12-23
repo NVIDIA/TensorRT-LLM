@@ -4,9 +4,9 @@
 
 from collections.abc import Callable
 from collections.abc import Mapping as ReadOnlyMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -19,6 +19,8 @@ from tensorrt_llm._torch.distributed.ops import (
     _mnnvl_workspace_all_succeeded,
     use_mnnvl_fabric_handle,
 )
+from tensorrt_llm._utils import mpi_comm, mpi_disabled
+from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..comm_timeout import CommTimeout
@@ -27,12 +29,20 @@ from .collective_residual import (
     HIDDEN,
     KIND_ATTN,
     KIND_MOE,
+    ROW_GRID,
     STATE_STRIDE,
     THREADS,
     ErgoCollectiveResidualKernel,
 )
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.distributed.ops import McastGPUBuffer
+
 MAX_JOIN_TOKENS = 36
+_MAX_ROWS = 90
+# Two messages per token. Every rank has a slot in its owner's scatter region.
+_SCATTER = ((_MAX_ROWS + 7) // 8) * 8 * 2 * HIDDEN * 2
+_REGION = _SCATTER + _MAX_ROWS * 2 * HIDDEN * 2
 _FOLD_LIMIT = 27
 _ONE_SHOT_MESSAGE_ROWS = 9
 _VB = THREADS * 16
@@ -85,11 +95,54 @@ class _Addresses:
     max_tokens: int
 
 
+class _WholeRows(torch.nn.Module):
+    """The wide and short joins share a mapping but use disjoint data and control words."""
+
+    def __init__(
+        self,
+        handle: "McastGPUBuffer",
+        local: torch.Tensor,
+        control: torch.Tensor,
+        arena: _Addresses,
+        launchers: tuple[Callable, ...],
+    ) -> None:
+        super().__init__()
+        self.handle = handle
+        self.local = local
+        self.control = control
+        self.arena = arena
+        self.launchers = launchers
+
+    @property
+    def comm(self) -> "_WholeRows":
+        """Expose this model-owned resource to the checkpoint coordinator."""
+        return self
+
+    def checkpoint_resource_key(self) -> int:
+        return id(self.handle)
+
+    def checkpoint_prepare(self) -> None:
+        self.handle.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        # The handle retains each virtual address. Reset both protocols before allowing pushes.
+        if not self.handle.checkpoint_restore(mpi_comm().py2f()):
+            return
+        ready = False
+        try:
+            with torch.inference_mode():
+                self.local.fill_(-0.0)
+                self.control.zero_()
+            torch.cuda.current_stream(self.local.device).synchronize()
+            ready = True
+        finally:
+            self.handle.checkpoint_restore_complete(ready)
+
+
 @dataclass(frozen=True)
 class CollectiveResidualPlan:
     """One rank's model-owned multicast arena. Its callers must order all uses on the GPU."""
 
-    max_tokens: ClassVar[int] = MAX_JOIN_TOKENS
     fold_limit: ClassVar[int] = _FOLD_LIMIT
     rank: int
     ranks: int
@@ -103,6 +156,8 @@ class CollectiveResidualPlan:
     device: torch.device
     addresses: ReadOnlyMapping[tuple[int, bool], _Addresses]
     launchers: ReadOnlyMapping[tuple[int, bool, bool, bool], Callable]
+    whole_rows: _WholeRows | None = None
+    max_tokens: int = MAX_JOIN_TOKENS
 
     @classmethod
     def build(
@@ -113,6 +168,7 @@ class CollectiveResidualPlan:
         local_experts: int,
         *,
         enable_pdl: bool = False,
+        whole_rows: bool = False,
         comm: object | None = None,
     ) -> "CollectiveResidualPlan":
         if comm is None:
@@ -138,10 +194,27 @@ class CollectiveResidualPlan:
             raise ValueError(
                 "collective joins require SM103 TEP8 or TEP16 and uniform owner or replica windows"
             )
+        # The persistent grid needs one resident CTA per SM. Restore uses the complete TP group.
+        wide = _mnnvl_workspace_all_succeeded(
+            comm,
+            whole_rows
+            and enable_pdl
+            and owner
+            and ranks == 8
+            and not mpi_disabled()
+            and mpi_comm().Get_size() == ranks
+            and mpi_comm().Get_rank() == rank
+            and torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+            == ROW_GRID,
+        )
         arenas = _arenas(ranks)
         data = sum(a.bytes for a in arenas)
         control = sum(a.control_bytes for a in arenas)
+        if wide:
+            data += 2 * _REGION
+            control += ROW_GRID * STATE_STRIDE
         dev = torch.device("cuda", torch.cuda.current_device())
+        row_plan = None
         failure = None
         try:
             handle = _make_mnnvl_mcast_buffer(comm, data, mapping, use_mnnvl_fabric_handle(mapping))
@@ -163,6 +236,17 @@ class CollectiveResidualPlan:
                     )
                     for a in arenas
                 }
+                if wide:
+                    start = data - 2 * _REGION
+                    row_arena = _Addresses(
+                        local.data_ptr() + start,
+                        multicast.data_ptr() + start,
+                        ctl.data_ptr() + control - ROW_GRID * STATE_STRIDE,
+                        torch.tensor(
+                            [p.data_ptr() + start for p in peers], dtype=torch.int64, device=dev
+                        ),
+                        _MAX_ROWS,
+                    )
             torch.cuda.synchronize(dev)
             _TIMEOUT.register()
             launchers = {}
@@ -195,11 +279,40 @@ class CollectiveResidualPlan:
                         enable_pdl=enable_pdl,
                     )
                     launchers[a.kind, a.two_shot, fold, quant] = cute.compile(kernel, *signature)
+            if wide:
+                row_launchers = tuple(
+                    cute.compile(
+                        ErgoCollectiveResidualKernel(
+                            kind,
+                            True,
+                            False,
+                            kind == KIND_ATTN,
+                            float(eps),
+                            _REGION,
+                            _SCATTER,
+                            offset,
+                            local_experts,
+                            ranks,
+                            enable_pdl=True,
+                            whole_rows=True,
+                        ),
+                        *signature,
+                    )
+                    for kind in (KIND_ATTN, KIND_MOE)
+                )
+                row_plan = _WholeRows(handle, local, ctl, row_arena, row_launchers)
         except (
             Exception
         ) as exc:  # All ranks must make the same decision before entering the first exchange.
             failure = exc
         if not _mnnvl_workspace_all_succeeded(comm, failure is None):
+            if wide:
+                logger.warning(
+                    f"Using short joins after TP8 whole-row setup failed on a rank ({failure or 'peer failure'})"
+                )
+                return cls.build(
+                    mapping, eps, offset, local_experts, enable_pdl=enable_pdl, comm=comm
+                )
             raise RuntimeError(
                 "collective residual preparation failed on at least one rank"
             ) from failure
@@ -215,6 +328,18 @@ class CollectiveResidualPlan:
             dev,
             MappingProxyType(addresses),
             MappingProxyType(launchers),
+            row_plan,
+        )
+
+    def for_balanced_slots(self) -> "CollectiveResidualPlan":
+        """Routes use local slot IDs once the rank owns both expert windows."""
+        if self.whole_rows is None:
+            raise ValueError("Balanced verification requires a TP8 whole-row workspace")
+        return replace(
+            self,
+            local_experts=2 * self.local_experts,
+            local_offset=0,
+            max_tokens=self.whole_rows.arena.max_tokens,
         )
 
     def _route(self, kind: int, tokens: int) -> bool:
@@ -295,11 +420,28 @@ class CollectiveResidualPlan:
         quant: bool,
     ) -> tuple[torch.Tensor, ...]:
         tokens = res.shape[0]
-        two = self._route(kind, tokens)
-        arena = self.addresses[kind, two]
+        wide = tokens > MAX_JOIN_TOKENS
+        if wide:
+            plan = self.whole_rows
+            if (
+                plan is None
+                or tokens > self.max_tokens
+                or fold is not None
+                or quant != (kind == KIND_ATTN)
+            ):
+                raise ValueError(
+                    "Whole-row joins require a complete BF16 projection and routed layer"
+                )
+            if not plan.handle.is_mapped():
+                raise RuntimeError("Collective residual workspace is detached")
+            arena = plan.arena
+            fn = plan.launchers[kind]
+        else:
+            two = self._route(kind, tokens)
+            arena = self.addresses[kind, two]
+            fn = self.launchers[kind, two, fold is not None, quant]
         if tokens > arena.max_tokens:
             raise ValueError("join exceeds its selected multicast arena")
-        fn = self.launchers[kind, two, fold is not None, quant]
         out = torch.empty_like(res)
         nxt = torch.empty((tokens, HIDDEN), device=res.device, dtype=torch.bfloat16)
         data = torch.empty_like(nxt, dtype=torch.float8_e4m3fn) if quant else None
@@ -339,7 +481,7 @@ class CollectiveResidualPlan:
             Int64(arena.peer_table.data_ptr()),
             Int64(_TIMEOUT.timeout_ns),
             Int32(self.rank),
-            Int32(0 if rows is None else rows.shape[0]),
+            Int32(tokens if wide else (0 if rows is None else rows.shape[0])),
             Int32(HIDDEN if rows is None else rows.stride(0)),
             Int32(tokens * CTAS),
             cuda.CUstream(torch.cuda.current_stream(res.device).cuda_stream),

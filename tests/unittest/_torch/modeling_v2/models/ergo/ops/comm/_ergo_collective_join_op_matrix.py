@@ -3,7 +3,8 @@
 """Certify the decode joins across two or four GB300 trays.
 
 Run from this directory with MASTER_ADDR and MASTER_PORT set for rank zero.
-Use NODES=2 for TEP8 or NODES=4 for TEP16.
+Use NODES=2 for TEP8 or NODES=4 for TEP16. To include the two TP8 whole-row cells,
+use an MPI session with TLLM_DISABLE_MPI=0 and TRTLLM_ENABLE_PDL=1.
 
     TLLM_DISABLE_MPI=1 srun --nodes=$NODES --ntasks-per-node=4 --kill-on-bad-exit=1 \\
         python _ergo_collective_join_op_matrix.py
@@ -76,6 +77,8 @@ def check_projection(plan: CollectiveResidualPlan) -> None:
 
     for cell, trial in product(ergo_collective_join.CELLS, TRIALS):
         t = cell.spec["tokens"]
+        if t > plan.max_tokens:
+            continue
         seed = cell.seed_base() + 2 * trial
         gen = torch.Generator(device="cuda").manual_seed(seed)
         parts = [
@@ -119,11 +122,16 @@ def check_experts(plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool
 
     n = plan.local_experts
     packed, checkpoint = _expert_shards(n, plan.rank)
-    expert_plan = DecodeExpertPlan.build(plan.device, n, enable_pdl=enable_pdl)
+    balanced = replicas and plan.whole_rows is not None
+    expert_plan = DecodeExpertPlan.build(
+        plan.device, n, enable_pdl=enable_pdl, balanced_rows=plan.max_tokens if balanced else None
+    )
     for cell, trial in product(ergo_collective_experts.CELLS, TRIALS):
         if cell.spec["replicas"] != replicas:
             continue
         t = cell.spec["tokens"]
+        if t > plan.max_tokens or (balanced and t <= 36):
+            continue
         x = torch.ones(t, HIDDEN, device="cuda", dtype=torch.bfloat16)
         x[1::2, 0] = 2
         data, sf = flashinfer.mxfp8_quantize(x, False)
@@ -134,7 +142,7 @@ def check_experts(plan: CollectiveResidualPlan, replicas: bool, enable_pdl: bool
         ).int()
         ids[trial % 3 :: 3] = torch.arange(8, device="cuda", dtype=torch.int32)
         if replicas:
-            ids = replica_slots_reference(ids, plan.rank, plan.ranks)
+            ids = replica_slots_reference(ids, plan.rank, plan.ranks, first_fit=balanced)
         weights = (
             ((torch.arange(8, device="cuda", dtype=torch.float32) + 1) / 32)
             .expand(t, -1)
@@ -182,9 +190,15 @@ def check_rank(rank: int) -> None:
             0 if replicas else rank * local,
             2 * local if replicas else local,
             enable_pdl=enable_pdl,
+            whole_rows=not replicas and ranks == 8,
         )
         if not replicas:
-            check_projection(plan)
+            if plan.whole_rows is not None:
+                wide = plan.for_balanced_slots()
+                check_projection(wide)
+                check_experts(wide, True, enable_pdl)
+            else:
+                check_projection(plan)
         check_experts(plan, replicas, enable_pdl)
         torch.cuda.synchronize()
         dist.barrier()

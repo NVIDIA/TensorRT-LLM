@@ -70,8 +70,10 @@ class ErgoCollectiveJoin(OpWrapper):
         ),
         Cell(why="two-shot projection feeding a dense layer", spec=dict(tokens=10, quant=False)),
         Cell(
-            why="largest two-shot join feeding the routed experts", spec=dict(tokens=36, quant=True)
+            why="largest clustered join feeding the routed experts",
+            spec=dict(tokens=36, quant=True),
         ),
+        Cell(why="TP8 whole-row join with MXFP8 output", spec=dict(tokens=45, quant=True)),
     )
 
     def __call__(
@@ -143,6 +145,7 @@ class ErgoCollectiveExperts(OpWrapper):
             why="separate route reduction before the last two-shot exchange",
             spec=dict(tokens=28, replicas=True),
         ),
+        Cell(why="TP8 whole-row join at capacity", spec=dict(tokens=90, replicas=True)),
     )
 
     def __call__(
