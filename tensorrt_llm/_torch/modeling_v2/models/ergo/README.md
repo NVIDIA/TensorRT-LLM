@@ -195,14 +195,17 @@ prefix. Cache pressure can still evict these windows.
 On a two-tray DP8 context worker with MPI and multi-node NVLink,
 `max_num_tokens` up to 8,192 permits shared global attention.
 When the expected compute savings justify the transfer, each rank processes
-one KV head of the selected batches. The owner gathers the results before
-the output projection. Other batches use local attention.
+one KV head of a selected group of requests. If a batch needs multiple
+staging passes, the owner shares at most one group and processes it last.
+It gathers the results before the output projection. Other groups use local
+attention.
 
 With PDL enabled, a DEP8 context worker on one NVLink fabric can send
 MXFP8 rows directly to the ranks that own the selected experts. It uses
 this path for at least 32,768 rows across ranks when the total is at least
 five times the largest local count. Every rank participates in each round,
-including ranks that have already sent all their rows. Smaller or more
+including ranks that have already sent all their rows. Experts write their
+BF16 sums directly into the communication workspace. Smaller or more
 uneven batches keep the gathered path. The KV cache sizing pass also uses
 the gathered path to account for its larger temporary buffers.
 

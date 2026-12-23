@@ -364,6 +364,7 @@ def prepare_expert_exchange(
         max_num_tokens_per_rank=max_rows,
         hidden_size=d.hidden,
         dtype=d.dtype,
+        payload_in_workspace=not verify,
         sentinel_payload_format="MXFP8" if verify else None,
     )
     if verify and not all(comm.allgather(exchange.sentinel_max_tokens >= max_rows)):
