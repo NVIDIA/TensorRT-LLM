@@ -506,6 +506,10 @@ def executor_for_preemption(p, reqs, scheduler):
         _cap_context_by_total_kv_len=lambda requests: requests,
         _maybe_record_hang_diagnostic_phase=Mock(),
     )
+    executor.model_engine = SimpleNamespace(spec_config=None)
+    executor.disagg_gen_prefetch_requests = 0
+    PyExecutor._configure_decode_drafts(executor, None)
+    executor._retained_decode_ids = MethodType(PyExecutor._retained_decode_ids, executor)
     executor._cancelled_disagg_model_request_ids = MethodType(
         PyExecutor._cancelled_disagg_model_request_ids, executor
     )
@@ -562,8 +566,8 @@ def test_kv_block_keeps_draft_state_without_charging_a_policy_pause(preemption):
     assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
 
 
-@pytest.mark.parametrize("preemption", [False, True])
-def test_kv_block_recovered_decode_takes_the_only_handoff_forward_seat(preemption):
+@pytest.mark.parametrize("preemption, handoff", [(False, True), (True, True), (False, False)])
+def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption, handoff):
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
 
@@ -571,8 +575,11 @@ def test_kv_block_recovered_decode_takes_the_only_handoff_forward_seat(preemptio
     reqs = [request(i) for i in range(1, 7)]
     scheduler = Mock()
     ex = executor_for_preemption(p, reqs, scheduler)
-    ex._retain_handoff_drafts = True
-    ex._kv_blocked_drafts = {}
+    ex.model_engine.spec_config = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True)
+    )
+    ex.disagg_gen_prefetch_requests = 0 if handoff else 1
+    PyExecutor._configure_decode_drafts(ex, SimpleNamespace(reserves_handoff_seat=handoff))
     ex.inflight_req_ids = {3}
     ex.canceled_req_ids = [4]
     reqs[4].py_request_termination_requested = True
@@ -592,6 +599,11 @@ def test_kv_block_recovered_decode_takes_the_only_handoff_forward_seat(preemptio
     if p is not None:
         assert p.paused_ids == {2}
         assert reqs[1].py_batch_idx is None
+    else:
+        # Without either source of extra admissions, don't retain stale slots.
+        ex.disagg_gen_prefetch_requests = 0
+        PyExecutor._configure_decode_drafts(ex, SimpleNamespace(reserves_handoff_seat=False))
+        assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
 
 
 def test_kv_block_recycled_id_does_not_inherit_a_policy_pause():

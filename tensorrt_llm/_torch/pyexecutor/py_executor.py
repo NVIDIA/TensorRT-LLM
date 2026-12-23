@@ -196,8 +196,9 @@ from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
 from .sampler.sampler_common import SampleType
 from .sampler.sampler_features import first_stop_reason
 from .scheduler import (MultimodalScheduler, RequestScheduler,
-                        ScheduledRequests, SerializableSchedulerOutput,
-                        WaitingQueue, create_waiting_queue)
+                        ScheduledRequests, SchedulerOutput,
+                        SerializableSchedulerOutput, WaitingQueue,
+                        create_waiting_queue)
 from .scheduler.adp_prefill_sync import (AdpPrefillSyncController,
                                          install_adp_prefill_sync)
 from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
@@ -1625,10 +1626,6 @@ class PyExecutor:
         self.speculation_permanently_disabled = False
         self.speculation_gate = None
         spec_config = self.model_engine.spec_config
-        self._retain_handoff_drafts = (
-            v2 is not None and v2.reserves_handoff_seat
-            and spec_config is not None
-            and spec_config.spec_dec_mode.use_one_engine())
         if spec_config is not None:
             window = getattr(spec_config, 'acceptance_rate_window_size', None)
             threshold = getattr(spec_config, 'acceptance_rate_threshold', None)
@@ -1795,7 +1792,7 @@ class PyExecutor:
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
         self.active_requests: List[LlmRequest] = []
-        self._kv_blocked_drafts: dict[int, object] = {}
+        self._configure_decode_drafts(v2)
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
         # completion, ADP error handling). With ADP, _enqueue_responses does a
@@ -13509,6 +13506,78 @@ class PyExecutor:
             return encoder_requests[:i]
         return encoder_requests
 
+    def _configure_decode_drafts(self,
+                                 v2: Optional[KVCacheV2Scheduler]) -> None:
+        # A KV retry can displace a running decode whenever admission exceeds
+        # forward capacity. Only count the extra seats enabled on this worker.
+        spec = self.model_engine.spec_config
+        self._retain_displaced_drafts = (
+            v2 is not None and
+            (v2.reserves_handoff_seat or self.disagg_gen_prefetch_requests > 0)
+            and spec is not None and spec.spec_dec_mode.use_one_engine())
+        self._kv_blocked_drafts: dict[int, object] = {}
+
+    def _retained_decode_ids(self, output: SchedulerOutput,
+                             excluded_ids: set[int]) -> frozenset[int]:
+        """Keep live drafts across KV stalls, missed seats and policy pauses."""
+        policy = self._gen_preemption
+        if policy is None:
+            paused = forced = frozenset()
+        else:
+            paused = policy.paused_ids
+            forced = policy.forced_resumed_ids
+        previous = self._kv_blocked_drafts
+        if not (output.kv_blocked_ids or previous or forced
+                or self._retain_displaced_drafts):
+            return paused
+        scheduled = {req.py_request_id for req in output.generation_requests}
+        released = {
+            req.py_request_id
+            for group in (output.paused_requests,
+                          output.recompute_paused_requests,
+                          output.failed_requests)
+            for req in group
+        }
+        retained = set(paused) - released
+        displaced = len(scheduled & forced)
+        owners = {}
+        for req in self.active_requests:
+            rid = req.py_request_id
+            blocked = rid in output.kv_blocked_ids or rid in previous
+            if not (blocked or displaced or self._retain_displaced_drafts):
+                continue
+            if (rid in released or rid in excluded_ids
+                    or rid in self.canceled_req_ids
+                    or req.py_request_termination_requested or req.state
+                    not in (LlmRequestState.GENERATION_IN_PROGRESS,
+                            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE)):
+                continue
+            if blocked:
+                # ADP can veto a scheduled retry. Only forward or loss of
+                # ownership ends protection, even if a later pass skips it.
+                token = request_lifetime(req)
+                if rid in output.kv_blocked_ids or previous.get(rid) is token:
+                    owners[rid] = token
+            if rid in scheduled or rid in retained:
+                continue
+            if rid in owners:
+                retained.add(rid)
+                continue
+            if (req.state != LlmRequestState.GENERATION_IN_PROGRESS
+                    or rid in self.inflight_req_ids):
+                continue
+            if displaced and policy is not None and req.py_batch_idx is not None:
+                # Only a forced resume consumes policy pause credit. Harvest
+                # the displaced sample without scheduling a new forward.
+                req.py_batch_idx = None
+                policy.record_displaced(req)
+                retained.add(rid)
+                displaced -= 1
+            elif self._retain_displaced_drafts:
+                retained.add(rid)
+        self._kv_blocked_drafts = owners
+        return frozenset(retained)
+
     @nvtx_range("_schedule")
     @record_workflow_scope("trtllm::schedule")
     def _schedule(self):
@@ -13696,85 +13765,12 @@ class PyExecutor:
         scheduled_requests.recompute_paused_requests = scheduler_output.recompute_paused_requests
         scheduled_requests.context_prefetch_candidates = (
             scheduler_output.context_prefetch_candidates)
-        # A previously blocked decode can miss a later batch before KV is
-        # even checked (e.g. the only forward seat was taken). Keep its
-        # draft state without turning that absence into another KV stall.
-        blocked = scheduler_output.kv_blocked_ids
-        previous = getattr(self, "_kv_blocked_drafts", None)
-        retain_seat = getattr(self, "_retain_handoff_drafts", False)
-        seat_skips = set() if retain_seat else None
-        if blocked or previous or retain_seat:
-            # An ADP veto can prevent a scheduled request from entering forward.
-            # Retain its draft only while the same request owns it.
-            owners = {}
-            for req in self.active_requests:
-                rid = req.py_request_id
-                was_blocked = rid in blocked or (previous and rid in previous)
-                if not was_blocked and not retain_seat:
-                    continue
-                if (rid in excluded_model_ids or rid in self.canceled_req_ids
-                        or req.py_request_termination_requested
-                        or req.state not in (
-                            LlmRequestState.GENERATION_IN_PROGRESS,
-                            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE)):
-                    continue
-                if was_blocked:
-                    token = request_lifetime(req)
-                    if rid in blocked or (previous
-                                          and previous.get(rid) is token):
-                        owners[rid] = token
-                if (seat_skips is not None
-                        and req.state == LlmRequestState.GENERATION_IN_PROGRESS
-                        and rid not in self.inflight_req_ids):
-                    seat_skips.add(rid)
-            for group in (scheduler_output.paused_requests,
-                          scheduler_output.recompute_paused_requests,
-                          scheduler_output.failed_requests):
-                for req in group:
-                    owners.pop(req.py_request_id, None)
-                    if seat_skips is not None:
-                        seat_skips.discard(req.py_request_id)
-            self._kv_blocked_drafts = owners
-            if seat_skips:
-                seat_skips.difference_update(
-                    req.py_request_id
-                    for req in scheduled_requests.generation_requests)
-            blocked = frozenset(owners).difference(
-                req.py_request_id
-                for req in scheduled_requests.generation_requests)
-        scheduled_requests.paused_in_place_ids = blocked
-        if getattr(self, "_gen_preemption", None) is not None:
-            retained_ids = set(self._gen_preemption.paused_ids)
-            retained_ids.update(blocked)
-            scheduled_ids = {
-                req.py_request_id
-                for req in scheduled_requests.generation_requests
-            }
-            evicted_ids = {
-                req.py_request_id
-                for req in (scheduled_requests.paused_requests +
-                            scheduled_requests.recompute_paused_requests)
-            }
-            num_displaced = len(scheduled_ids
-                                & self._gen_preemption.forced_resumed_ids)
-            for req in self.active_requests:
-                if (num_displaced > 0
-                        and req.state == LlmRequestState.GENERATION_IN_PROGRESS
-                        and req.py_batch_idx is not None
-                        and req.py_request_id not in scheduled_ids
-                        and req.py_request_id not in retained_ids
-                        and req.py_request_id not in evicted_ids):
-                    # Forced resumes may displace another live decode request.
-                    # Its previous sample is harvested without a new forward.
-                    req.py_batch_idx = None
-                    self._gen_preemption.record_displaced(req)
-                    retained_ids.add(req.py_request_id)
-                    num_displaced -= 1
-            scheduled_requests.paused_in_place_ids = frozenset(retained_ids)
-        if seat_skips:
-            # A missing forward seat preserves the draft but must not mask
-            # displacement by a forced resume in the policy accounting above.
-            scheduled_requests.paused_in_place_ids |= seat_skips
+        if (scheduler_output.kv_blocked_ids
+                or getattr(self, "_kv_blocked_drafts", None)
+                or getattr(self, "_retain_displaced_drafts", False)
+                or getattr(self, "_gen_preemption", None) is not None):
+            scheduled_requests.paused_in_place_ids = self._retained_decode_ids(
+                scheduler_output, excluded_model_ids)
         scheduled_requests.failed_requests = scheduler_output.failed_requests
 
         self._maybe_record_hang_diagnostic_phase("scheduled",
