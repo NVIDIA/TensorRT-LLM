@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
                     List, Mapping, Optional, Protocol, Tuple, Type, TypeVar,
-                    Union)
+                    Union, cast)
 
 import numpy as np
 import torch
@@ -705,8 +705,9 @@ class BaseMultimodalInputProcessor(ABC):
         # prompt to populate `extra_processed_inputs["multimodal_data"]`. Some
         # auxiliary streams (e.g. video evs_ids) computed against this dummy
         # text are stale w.r.t. the real prompt and get overwritten below.
+        processor = cast(_PlaceholderProcessor, self)
         extra_processed_inputs = _process_multimodal_with_dummy_placeholders(
-            self,
+            processor,
             mm_data,
             mm_counts,
             inputs.get("mm_processor_kwargs"),
@@ -724,7 +725,7 @@ class BaseMultimodalInputProcessor(ABC):
                 "call_with_token_ids: find_mm_token_lengths returned no token "
                 "lengths for the provided multi_modal_data.")
 
-        expanded_ids, mm_data_updates = self.expand_prompt_token_ids_for_mm(
+        expanded_ids, mm_data_updates = processor.expand_prompt_token_ids_for_mm(
             prompt_token_ids,
             num_mm_tokens,
             hf_processor_mm_kwargs=inputs.get("mm_processor_kwargs"),
@@ -1520,9 +1521,13 @@ def create_input_processor(
             config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
-                kwargs["vision_gpu_normalize"] = kwargs[
-                    "vision_gpu_normalize"] and getattr(
-                        model_cls, "supports_vision_gpu_normalize", False)
+                supports_gpu_norm = (getattr(
+                    model_cls, "supports_vision_gpu_normalize",
+                    False) if model_cls is not None else getattr(
+                        input_processor_cls, "supports_vision_gpu_normalize",
+                        False))
+                kwargs["vision_gpu_normalize"] = (kwargs["vision_gpu_normalize"]
+                                                  and supports_gpu_norm)
             if getattr(input_processor_cls, "supports_tokenization_cache",
                        False):
                 kwargs["enable_tokenization_cache"] = enable_tokenization_cache
@@ -1575,7 +1580,7 @@ def _mm_data_to_counts(mm_data: Dict[str, Any]) -> Dict[str, int]:
 
 
 def _process_multimodal_with_dummy_placeholders(
-    input_processor: BaseMultimodalInputProcessor,
+    input_processor: "_PlaceholderProcessor",
     mm_data: Dict[str, Any],
     mm_counts: Dict[str, int],
     mm_processor_kwargs: Optional[Dict[str, Any]],
@@ -1684,6 +1689,23 @@ class _InputProcessorCallable(Protocol):
     def __call__(
         self, inputs: TextPrompt, sampling_params: SamplingParams
     ) -> tuple[list[int], ExtraProcessedInputs | None]:
+        ...
+
+
+class _PlaceholderProcessor(_InputProcessorCallable, Protocol):
+    """Hooks for the generic token ID expansion path."""
+
+    def get_text_with_mm_placeholders(self, mm_counts: dict[str, int]) -> str:
+        ...
+
+    def expand_prompt_token_ids_for_mm(
+        self,
+        prompt_token_ids: list[int],
+        num_mm_tokens_per_placeholder: list[int],
+        *,
+        hf_processor_mm_kwargs: dict[str, Any] | None = None,
+        mm_data: dict[str, Any] | None = None,
+    ) -> tuple[list[int], dict[str, dict[str, Any]] | None]:
         ...
 
 

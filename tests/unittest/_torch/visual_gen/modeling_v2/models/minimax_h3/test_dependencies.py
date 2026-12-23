@@ -66,6 +66,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.mapping.Mapping",
     "tensorrt_llm.mapping.MpiTopology",
     "tensorrt_llm.models.modeling_utils.QuantConfig",
+    "tensorrt_llm.models.modeling_utils.module_name_matches",
     "tensorrt_llm.quantization.mode.QuantAlgo",
     "tensorrt_llm.visual_gen.args.AttentionConfig",
     "tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig",
@@ -91,6 +92,9 @@ _H3_PROVIDERS = {
     "components/linear_strategies.py": {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
+    },
+    "kernels/dit_attn_cute.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
     },
     "kernels/qkv_qk_rope_cute.py": {
         f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",

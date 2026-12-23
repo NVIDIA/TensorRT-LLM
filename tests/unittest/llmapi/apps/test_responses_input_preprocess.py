@@ -39,6 +39,7 @@ from tensorrt_llm.serve.responses_utils import (
     _get_chat_completion_function_tools,
     _response_output_item_to_chat_completion_message,
     _tool_resolution,
+    chat_messages_from_responses_input,
 )
 
 # The CPU-* CI stages run pytest with -m 'cpu_only'. Without this marker every
@@ -130,9 +131,7 @@ def test_function_call_output_keeps_call_id():
 
 def _messages(request_kwargs):
     request = ResponsesRequest(model="m", **request_kwargs)
-    import asyncio
-
-    return asyncio.run(_create_input_messages(request=request, prev_msgs=[]))
+    return chat_messages_from_responses_input(request, [])
 
 
 def test_string_input_becomes_a_user_message():

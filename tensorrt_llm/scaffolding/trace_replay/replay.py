@@ -556,6 +556,8 @@ class QueueExecutor:
                     num_tokens_to_keep=keep,
                 )
 
+        if not hasattr(self.worker, "send_kv_cache_truncate_tokens"):
+            raise TypeError("KV cache drop events require a worker that supports token truncation")
         await self.worker.send_kv_cache_truncate_tokens(prefixes, keeps)
 
         # Wait long enough for the executor's main loop to drain the
