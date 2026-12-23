@@ -87,7 +87,7 @@ class DecodeTarget(PagedTarget):
     ) -> None:
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
         self._sliding: dict[int, SlidingAttention] = {}
-        if self._collective is not None and self._replica_plan is None:
+        if self._collective is not None:
             self._prepare_projections(core, layers)
 
     def _prepare_projections(self, core: ErgoDecoder, layers: list[LayerWeights]) -> None:
@@ -101,6 +101,12 @@ class DecodeTarget(PagedTarget):
         try:
             device = core.w["final_norm"].device
             self._shared_stream = torch.cuda.Stream(device=device)
+            # Build the slot router under the same all-rank vote as the wide projections.
+            if (
+                self._collective is not None
+                and self._collective.local_experts > core.dims.local_experts
+            ):
+                self._prepare_short_replicas(device)
             capacity = config.max_batch_size
             graph_pdl = self._enable_pdl and config.use_cuda_graph
             if (

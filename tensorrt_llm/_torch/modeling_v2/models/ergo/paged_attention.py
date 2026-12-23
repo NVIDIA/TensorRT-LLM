@@ -240,10 +240,7 @@ class _Peer(NamedTuple):
     value: torch.Tensor
     query: torch.Tensor
     output: torch.Tensor
-
-    @property
-    def packed(self) -> torch.Tensor:
-        return self.key.view(torch.float8_e4m3fn).view(8, 2, -1, 32, 128)
+    packed: torch.Tensor
 
 
 class _HeadExchange:
@@ -293,6 +290,10 @@ class _HeadExchange:
             comm, words * 2, mapping, use_mnnvl_fabric_handle(mapping)
         )
 
+        # The two BF16 planes per head hold 32 single-head FP8 planes in total.
+        # Reserve the final two for one incoming K/V pair on the current stream.
+        send_pages = 15 * pages // 8
+
         def peer(rank: int) -> _Peer:
             get = self.buffer.get_uc_buffer
             kv_shape = (pages, 8, 32, 128)
@@ -302,6 +303,7 @@ class _HeadExchange:
                 get(rank, kv_shape, torch.bfloat16, history),
                 get(rank, q_shape, torch.bfloat16, 2 * history),
                 get(rank, q_shape, torch.bfloat16, 2 * history + features),
+                get(rank, (8, 2, send_pages, 32, 128), torch.uint8, 0).view(torch.float8_e4m3fn),
             )
 
         self.peers = tuple(peer(i) for i in self.group)
@@ -312,9 +314,7 @@ class _HeadExchange:
         self.output = torch.empty_like(self.query)
         self.sync = torch.zeros(1, device=device, dtype=torch.int32)
 
-        # The K region holds pairs of FP8 planes per outgoing head. The V region
-        # holds the same layout indexed by sender. Q and output stay BF16.
-        self.received = self.local.value.view(torch.float8_e4m3fn).view(8, 2, pages, 32, 128)
+        self.received = self.local.value.view(torch.float8_e4m3fn).view(16, pages, 32, 128)[-2:]
         self.chunk_plan = None
         # The tile scheduler uses int32 products of CTA count and total page load.
         if limits.sms == 152 and rows >= SHARED_QUERY_ROWS and pages <= 32768:
@@ -330,7 +330,11 @@ class _HeadExchange:
     def plan(self, q: list[int], kv: list[int], ordinals: torch.Tensor) -> tuple[_HeadWork, ...]:
         batches = self.comm.allgather((q, kv))
         capacity = self.limits.scratch_pages
-        chunks = shared_head_chunks(batches, capacity) if self.chunk_plan is not None else ()
+        chunks = (
+            shared_head_chunks(batches, self.local.packed.size(2))
+            if self.chunk_plan is not None
+            else ()
+        )
         if chunks:
             selected = tuple((r, slice(i, i + 1)) for r, i in chunks)
         else:
@@ -343,6 +347,8 @@ class _HeadExchange:
             q_rows, kv_rows = queries[requests], lengths[requests]
             rows = sum(q_rows)
             pages = sum((length + 31) // 32 for length in kv_rows)
+            if pages > capacity:
+                raise ValueError("A shared context must fit in the single-head receive buffer")
             span = slice(first[rank], first[rank] + pages)
             first[rank] = span.stop
             tile_lengths = None
@@ -414,14 +420,16 @@ class _HeadExchange:
                 _CopySite.READ_QUERY, self.query[pad:padded], peer.query[self.rank, rows]
             )
             src = peer.packed[self.rank, :, item.pages]
-            dst = self.received[item.rank, :, item.pages]
+            # The send span belongs to the owner. Each receiver consumes one
+            # request or stage at a time and reuses its local pages from zero.
+            dst = self.received[:, : src.size(1)]
             device_copy.copy(_CopySite.READ_KEY, dst[0], src[0])
             device_copy.copy(_CopySite.READ_VALUE, dst[1], src[1])
             if item.tile_lengths is not None:
                 ergo_paged_verify(
                     self.query[:padded],
-                    self.received[item.rank].view(-1, 1, 32, 128),
-                    self.table[: item.tile_lengths.numel(), :, item.pages],
+                    self.received.view(-1, 1, 32, 128),
+                    self.table[: item.tile_lengths.numel(), :, : src.size(1)],
                     item.tile_lengths,
                     self.output[:padded],
                     self.chunk_plan,

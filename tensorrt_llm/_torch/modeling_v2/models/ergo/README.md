@@ -221,13 +221,19 @@ KV head for the selected requests. The scheduler first considers individual
 requests on the busiest ranks. It accounts for the number of causal
 query-key pairs, the pages to transfer and the available staging space.
 When every rank has at most one request, a long history can justify sharing
-a query as short as 256 tokens. Otherwise this path needs at least 32,768
-tokens across the batch and 2,048 query tokens in each selected request.
-If no individual request qualifies, the scheduler can share a whole staging
-group or leave all requests local.
-The owner handles its other requests locally, then packs the selected
-global KV pages by head in E4M3. Queries and returned outputs stay BF16.
-The owner reassembles the heads before the output projection.
+a query as short as 256 tokens. With multiple requests on a rank, the
+batch needs at least 32,768 new tokens. The scheduler starts with queries
+of at least 2,048 tokens. It can then include queries of 1,024–2,047 tokens
+with at least 131,072 visible keys if the combined plan lowers the estimated
+cost by more than another 6.25%. If no individual request qualifies, the
+scheduler can share a whole staging group or leave all requests local.
+
+The owner finishes local attention before reusing its BF16 staging space
+to send E4M3 pages by head. Each rank receives one head at a time, so it
+can reuse one receive buffer for all senders. With a 1,048,576-token limit,
+each rank can send up to 61,440 pages across requests and receive up to
+32,768 pages per request. Queries and returned outputs stay BF16. The
+owner reassembles the heads before the output projection.
 
 DP8 context workers reserve exchange buffers before sizing the KV cache,
 even if no batch uses them. With `max_num_tokens: 8192` and 512 MiB multicast
@@ -390,12 +396,13 @@ at EP16. If you specify `initial_global_assignments`, all 63 layers must
 match this order.
 
 Aggregate decode selects a copy of each expert for steps of up to 36 rows.
-On paged TP8 generation workers, replicas apply to captured verification
-batches of five to ten requests with PDL enabled. Each rank uses the same
-route counts to choose between the owner and its neighbor's existing copy.
-The router counts 16-row tiles and changes the assignment only when it reduces
-the maximum tile count across ranks. Other steps, including prefill, use the
-original owners. On the 152-SM, eight-rank MPI layout, each verification row
+On paged TP8 generation workers with CUDA graphs and PDL enabled, decode
+steps of up to 36 rows select a copy by counting eight-row tiles. Captured
+verification batches of five to ten requests use 16-row tiles. For these
+batches, the router moves experts only if it decreases the maximum tile count.
+Each rank uses the same route counts to choose between the owner and its
+neighbor's copy. Other steps, including prefill, use the original owners.
+On the 152-SM, eight-rank MPI layout, each verification row
 can use one thread block to combine the projection sum with its residual update.
 This reserves about 11.6 MiB per rank for the two exchange buffers.
 
