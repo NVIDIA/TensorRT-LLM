@@ -6401,18 +6401,19 @@ class PyExecutor:
                 # For last PP rank, we must synchronize the previous batch
                 # since we need to broadcast its sample state soon afterwards in the same iteration.
                 # For other PP ranks, we can delay the synchronization if the current batch cannot be queued.
-                previous_batch = self.previous_batch
+                previous_batch = cast(Optional[BatchStatePP],
+                                      self.previous_batch)
                 if batch_state is not None:
                     self.previous_batch = batch_state
+                pending_pp_disk_poison = (
+                    self._check_kv_cache_disk_poison
+                    and previous_batch is not None
+                    and not previous_batch.disk_poison_settled)
                 if (self.dist.is_last_pp_rank or can_queue or
-                    (self._check_kv_cache_disk_poison and previous_batch
-                     is not None and not previous_batch.disk_poison_settled)
-                    ) and previous_batch is not None:
+                        pending_pp_disk_poison) and previous_batch is not None:
                     with nvtx_range("sync_previous_sampler_event"):
                         previous_batch.sample_state.sampler_event.synchronize()
-                if (self._check_kv_cache_disk_poison
-                        and previous_batch is not None
-                        and not previous_batch.disk_poison_settled):
+                if pending_pp_disk_poison and previous_batch is not None:
                     self._settle_pp_disk_poison(previous_batch)
 
                 # Stage 2: Enqueue sample state for executed batch to ring broadcast it in background thread asynchronously.
