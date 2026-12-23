@@ -1087,10 +1087,6 @@ assert signal.getsignal(signal.SIGUSR2) == signal.SIG_DFL
     events: list[str] = []
     orig_unregister = faulthandler.unregister
 
-    def _track_unregister(signum: int) -> bool:
-        events.append("unregister")
-        return orig_unregister(signum)
-
     prev = signal.getsignal(signal.SIGUSR2)
     signal.signal(signal.SIGUSR2, signal.SIG_DFL)
     wd = periodic_junit._ProcessWatchdog(use_posix_timer=False)
@@ -1098,6 +1094,12 @@ assert signal.getsignal(signal.SIGUSR2) == signal.SIG_DFL
         assert wd.arm(5.0, 2)
         helper = wd._proc_ref[0]
         assert helper is not None
+
+        def _track_unregister(signum: int) -> bool:
+            assert helper.poll() is not None
+            events.append("unregister")
+            return orig_unregister(signum)
+
         monkeypatch.setattr(faulthandler, "unregister", _track_unregister)
 
         def _fail_ack(*args, **kwargs) -> bool:
