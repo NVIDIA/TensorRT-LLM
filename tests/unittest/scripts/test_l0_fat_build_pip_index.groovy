@@ -16,46 +16,97 @@
  */
 
 import java.util.concurrent.TimeUnit
+import org.codehaus.groovy.ast.ASTNode
+import org.codehaus.groovy.ast.CodeVisitorSupport
+import org.codehaus.groovy.ast.MethodNode
+import org.codehaus.groovy.ast.ModuleNode
+import org.codehaus.groovy.ast.expr.MethodCallExpression
 import org.codehaus.groovy.control.CompilationUnit
+import org.codehaus.groovy.control.CompilerConfiguration
 import org.codehaus.groovy.control.Phases
 
 File l0File = new File(args.length > 0 ? args[0] : 'jenkins/L0_Test.groovy')
 List<String> sourceLines = l0File.readLines('UTF-8')
 
-def unit = new CompilationUnit()
+String sliceNode(List<String> lines, ASTNode node) {
+    int startLine = node.lineNumber - 1
+    int endLine = node.lastLineNumber - 1
+    int startCol = node.columnNumber - 1
+    int endCol = node.lastColumnNumber - 1
+    if (startLine == endLine) {
+        return lines[startLine].substring(startCol, endCol)
+    }
+    List<String> parts = [lines[startLine].substring(startCol)]
+    for (int idx = startLine + 1; idx < endLine; idx++) {
+        parts << lines[idx]
+    }
+    parts << lines[endLine].substring(0, endCol)
+    return parts.join('\n')
+}
+
+CompilationUnit unit = new CompilationUnit(new CompilerConfiguration())
 unit.addSource(l0File)
 unit.compile(Phases.CONVERSION)
-// Run the common agent and sbatch generator without the Jenkins CPS plugin.
-def methods = unit.AST.modules[0].methods.findAll {
-    it.name in ['fatBuilderFiles', 'generateFatBuildSbatchScript', 'generateFatPrepareScript', 'escapeShellDoubleQuoted']
-}.collect { sourceLines.subList(it.lineNumber - 1, it.lastLineNumber).join('\n') }
-def binding = new Binding([
-    LLM_ARTIFACTS_CREDENTIALS_ID: 'test-cred-id',
-    SlurmConfig: [getOutputFilePath: { dir, suffix -> "${dir}/slurm-%j-${suffix}.out" }],
-])
-def generator = new GroovyShell(binding).parse(methods.join('\n').replace('@NonCPS', ''))
+ModuleNode moduleNode = unit.getAST().getModules()[0]
+Map<String, MethodNode> methodsByName = moduleNode.getMethods().collectEntries { MethodNode method ->
+    [(method.name): method]
+}
 
-def renderAndObserve = { String pipIndexUrl ->
+MethodNode generatorMethod = methodsByName['generateFatBuildSbatchScript']
+assert generatorMethod != null : 'generateFatBuildSbatchScript not found in L0_Test.groovy'
+MethodNode escapeMethod = methodsByName['escapeShellDoubleQuoted']
+
+String generatorSource = [
+    escapeMethod ? sliceNode(sourceLines, escapeMethod) : '',
+    sliceNode(sourceLines, generatorMethod),
+].findAll { String chunk -> !chunk.isEmpty() }.join('\n\n')
+
+def extractCallerExpression = { String callerName ->
+    MethodNode callerMethod = methodsByName[callerName]
+    assert callerMethod != null : "${callerName} not found in L0_Test.groovy"
+    List<MethodCallExpression> calls = []
+    CodeVisitorSupport finder = new CodeVisitorSupport() {
+        @Override
+        void visitMethodCallExpression(MethodCallExpression call) {
+            if (call.methodAsString == 'generateFatBuildSbatchScript') {
+                calls << call
+            }
+            super.visitMethodCallExpression(call)
+        }
+    }
+    callerMethod.code.visit(finder)
+    assert calls.size() == 1 : "${callerName}: expected 1 generateFatBuildSbatchScript call, found ${calls.size()}"
+    return sliceNode(sourceLines, calls[0])
+}
+
+def renderAndObserve = { String callerExpr, String pipIndexUrl ->
     File tmpDir = File.createTempDir('l0-fat-pip-test-', '')
     try {
-        File bodyProbe = new File(tmpDir, 'test-fat_build_sbatch_body.sh')
+        File bodyProbe = new File(tmpDir, 'fat_build_body_probe.sh')
         bodyProbe.setText('#!/bin/bash\nprintf "%s" "${PIP_INDEX_URL:-UNSET}"\n', 'UTF-8')
         bodyProbe.setExecutable(true)
 
-        binding.env = [PIP_INDEX_URL: pipIndexUrl]
-        def cluster = [fatBuilderArgs: '--nodes=1', scratchPath: tmpDir, homeDir: tmpDir]
-        def dispatcher = [
+        Binding binding = new Binding([
+            env: [PIP_INDEX_URL: pipIndexUrl],
+            fatBuildLogPath: new File(tmpDir, 'fat_build.log').absolutePath,
+            cluster: [fatBuilderArgs: '--nodes=1'],
+            containerDir: new File(tmpDir, 'containers').absolutePath,
             container: 'example.invalid#org/image:tag',
-            path: "${tmpDir}/fat.sqsh",
-            artifactPath: 'example/builds/1/TensorRT-LLM.tar.gz',
-            fatNetrc: "${tmpDir}/netrc",
-            preparePath: "${tmpDir}/test-prepare_container.sh",
-        ]
-        def files = generator.fatBuilderFiles(cluster, tmpDir.absolutePath, 'test', dispatcher,
-            'TensorRT-LLM.tar.gz', "${tmpDir}/fetch_build_artifact.sh")
+            fatSqshPath: new File(tmpDir, 'fat.sqsh').absolutePath,
+            llmTarArtifactPath: 'example/builds/1/TensorRT-LLM.tar.gz',
+            scriptFatBuildPathNode: new File(tmpDir, 'fat_build_inline.sh').absolutePath,
+            tarName: 'TensorRT-LLM.tar.gz',
+            scriptFetchHelperPathNode: new File(tmpDir, 'fetch_build_artifact.sh').absolutePath,
+            fatArtifactoryNetrcPathNode: new File(tmpDir, 'netrc').absolutePath,
+            scriptFatBuildBodyPathNode: bodyProbe.absolutePath,
+            LLM_ARTIFACTS_CREDENTIALS_ID: 'test-cred-id',
+        ])
+        String scriptContent = new GroovyShell(binding).evaluate(
+            "${generatorSource}\n\n${callerExpr}"
+        ).toString()
 
-        File scriptFile = new File(tmpDir, 'test-fat_build_sbatch.sh')
-        scriptFile.setText(files.find { it.remote == scriptFile.absolutePath }.text, 'UTF-8')
+        File scriptFile = new File(tmpDir, 'fat_build_sbatch.sh')
+        scriptFile.setText(scriptContent, 'UTF-8')
         File stdoutFile = new File(tmpDir, 'stdout.txt')
         File stderrFile = new File(tmpDir, 'stderr.txt')
 
@@ -83,9 +134,17 @@ def renderAndObserve = { String pipIndexUrl ->
 }
 
 String dummyIndex = 'https://mirror.example/simple?q=$HOME&a="b"`id`\\x'
-assert renderAndObserve(dummyIndex) == dummyIndex
-println('PASS: the builder forwards the configured PIP_INDEX_URL')
+List<String> callers = ['runLLMTestlistWithAgent', 'runLLMTestlistWithSbatch']
+Map<String, String> callerExprs = callers.collectEntries { String name ->
+    [(name): extractCallerExpression(name)]
+}
 
-String observedEmpty = renderAndObserve('')
+callers.each { String callerName ->
+    String observed = renderAndObserve(callerExprs[callerName], dummyIndex)
+    assert observed == dummyIndex : "${callerName}: expected ${dummyIndex}, got ${observed}"
+    println("PASS: ${callerName} forwarded configured PIP_INDEX_URL")
+}
+
+String observedEmpty = renderAndObserve(callerExprs['runLLMTestlistWithSbatch'], '')
 assert observedEmpty == 'UNSET' : "empty control: expected UNSET, got ${observedEmpty}"
 println('PASS: empty PIP_INDEX_URL control observed UNSET')
