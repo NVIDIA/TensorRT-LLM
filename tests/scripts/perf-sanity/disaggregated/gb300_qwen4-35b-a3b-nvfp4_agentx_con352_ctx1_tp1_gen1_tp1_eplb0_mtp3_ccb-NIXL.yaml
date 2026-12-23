@@ -69,7 +69,6 @@ ctx_router_config:
 gen_router_config:
   type: load_balancing
 server_config_extra:
-  num_workers: 4
   gen_strip_message_history: true
   gen_tokids_ctxbytes: true
   server_keep_alive_timeout: 3600

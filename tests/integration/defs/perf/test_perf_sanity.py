@@ -6279,9 +6279,9 @@ class PerfSanityTestConfig:
                     candidates = (
                         server_entry if isinstance(server_entry, tuple) else (server_entry,)
                     )
-                    agentx_al_exempt = any(
-                        getattr(c, "force_num_accepted_tokens", 0) for c in candidates
-                    )
+                    agentx_al_exempt = (
+                        self.benchmark_mode == "ctx_only" and client_configs[client_idx].osl == 1
+                    ) or any(getattr(c, "force_num_accepted_tokens", 0) for c in candidates)
                 if (
                     client_idx < len(client_configs)
                     and client_configs[client_idx].spec_decoding
