@@ -3780,16 +3780,19 @@ class KVCacheV2Scheduler(RequestScheduler):
                 demotion = self._ctx_demote_pass
                 if self._ctx_demote_max_iters:
                     demotion.starters.add(rid)
-                if token_cap is not None:
-                    # The starved pass has one fixed share per request. It cannot
-                    # reinsert a request. With a lower tier, a new holder could
-                    # strand an existing one, so retry next pass after rollback.
-                    if self.kv_cache_manager.can_evict and demotion.waits(req):
-                        return ScheduleAction.SKIP, 0, False
-                elif demotion.waits(req) or not self._demote_expired(rid):
+                if token_cap is None:
+                    defer = demotion.waits(req) or not self._demote_expired(rid)
+                else:
+                    # A fixed share cannot be reinserted. A new holder on a
+                    # lower tier could strand an existing one.
+                    defer = self.kv_cache_manager.can_evict and demotion.waits(req)
+                if defer:
+                    # Keep the exact remainder across rollback so the next
+                    # pass can reserve progress for the blocking holder.
                     req.py_uncached_prefill_tokens = req.context_remaining_length
                     req.py_uncached_prefill_probed = True
-                    return ScheduleAction.DEFER, 0, False
+                    action = ScheduleAction.DEFER if token_cap is None else ScheduleAction.SKIP
+                    return action, 0, False
 
         context_remaining = req.context_remaining_length
         # Recovery is fixed by prepare_context's normal resume, before chunk sizing.

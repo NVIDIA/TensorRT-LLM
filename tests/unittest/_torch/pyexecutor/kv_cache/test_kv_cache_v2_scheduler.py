@@ -7635,12 +7635,13 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
-    @pytest.mark.parametrize("max_batch_size", [1, 8])
+    @pytest.mark.parametrize("max_batch_size, stale", [(1, False), (8, False), (8, True)])
     def test_starved_starters_cannot_reserve_their_holders_last_slot_or_tokens(
-        self, max_batch_size
+        self, max_batch_size, stale
     ):
         sched, mgr = self._make(
-            exact=False,
+            exact=stale,
+            enable_recompute_pause=not stale,
             max_batch_size=max_batch_size,
             context_demote_max_iters=2,
             context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
@@ -7650,15 +7651,22 @@ class TestLongContextDemotionExact:
         mgr.can_evict = True
         mgr.any_remote_level_failed = False
         sched._sched_iter = 10
-        waiting = [self._req(i, 8192, 8192) for i in range(4)]
+        waiting = [self._req(i, 8192, 960 if stale else 8192) for i in range(4)]
         for req in waiting:
             req.py_ctx_sched_since_iter = 0
         holder = self._req(4, 1024, 2048, prompt_len=2048)
         holder.context_current_position = 1024
         holder.is_first_context_chunk = False
         mgr.kv_cache_map[4].is_active = True
+        if stale:
+            # A prefix disappeared between the estimate and prepare. After
+            # rolling back the claims the next pass must see the real cost.
+            mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id)
+            first = sched.schedule_request([*waiting, holder], set())
+            assert not first.failed_requests
+            assert mgr.free_resources.call_count == len(waiting)
         out = sched.schedule_request([*waiting, holder], set())
-        assert ids(out.context_requests)[0] == 4
+        assert out.context_requests and out.context_requests[0] is holder
         assert holder.context_chunk_size > 0 and not out.failed_requests
 
     def test_shortest_first_cannot_replace_a_holder_ahead_of_a_starved_starter(self):
