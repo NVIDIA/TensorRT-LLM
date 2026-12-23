@@ -219,10 +219,7 @@ class ErgoDSparkWorker(DSparkWorker):
             state = spec_metadata.logit_edit_state
             edited = edit(logits, draft_tokens, slots, spec_metadata.penalty_state, state)
             if edited is not None:
-                rows = slots[:batch_size]
-                if batch_size > 1:
-                    rows = rows.repeat_interleave(9)
-                return self._shift_edited_logits(edited, state, rows)
+                return edited
         return super()._edit_target_logits(
             logits, draft_tokens, num_contexts, batch_size, spec_metadata
         )

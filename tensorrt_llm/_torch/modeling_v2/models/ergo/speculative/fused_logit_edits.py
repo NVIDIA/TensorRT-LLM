@@ -49,6 +49,8 @@ def _edit_rows(
     ban_valid,
     prefixes,
     tails,
+    shift,
+    peaks,
     SLOTS: tl.constexpr,
     VOCAB: tl.constexpr,
     DRAFT: tl.constexpr,
@@ -59,6 +61,7 @@ def _edit_rows(
     TILE: tl.constexpr,
 ):
     row = tl.program_id(0)
+    peak_ptr = peaks + row * tl.num_programs(1) + tl.program_id(1)
     start = tl.program_id(1) * TILE
     tokens = start + tl.arange(0, TILE)
     valid = tokens < VOCAB
@@ -72,6 +75,7 @@ def _edit_rows(
     slot = tl.load(slots + request)
     slot = tl.where(slot < 0, slot + SLOTS, slot)
     if (slot < 0) | (slot >= SLOTS):
+        tl.store(peak_ptr, -float("inf"))
         return
 
     # A tile owns all operations on its tokens. Keep the FP32 atomic addition
@@ -142,6 +146,30 @@ def _edit_rows(
             scope="cta",
         )
 
+    # Check the current slot on device so a captured graph can replay at any temperature.
+    peak = -float("inf")
+    if tl.load(shift + slot) != 0:
+        tl.debug_barrier()
+        cols = start + tl.arange(0, TILE)
+        x = tl.load(scores + cols, cols < VOCAB, -float("inf"))
+        # A NaN makes the maximum nonfinite and suppresses the shift for the whole row.
+        peak = tl.max(tl.where(x == x, x, float("inf")), 0)
+    tl.store(peak_ptr, peak)
+
+
+@triton.jit
+def _shift_tiles(scores, peaks, VOCAB: tl.constexpr, TILE: tl.constexpr, SPLITS: tl.constexpr):
+    """Subtract the row maximum unless a nonfinite partial suppresses the shift."""
+    row = tl.program_id(0)
+    tiles = tl.arange(0, SPLITS)
+    n = tl.num_programs(1)
+    peak = tl.max(tl.load(peaks + row * n + tiles, tiles < n, -float("inf")), 0)
+    if tl.abs(peak) <= _LIMIT:
+        cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+        ptr = scores + row * VOCAB + cols
+        x = tl.load(ptr, cols < VOCAB, 0.0)
+        tl.store(ptr, x - peak, cols < VOCAB)
+
 
 def edit_linear_requests(
     logits: torch.Tensor,
@@ -150,7 +178,7 @@ def edit_linear_requests(
     penalty: PenaltyState | None,
     edits: logit_edits.LogitEditState | None,
 ) -> torch.Tensor | None:
-    """Return a fresh FP32 edit or decline a layout the linear kernel cannot read."""
+    """Edit and shift a private FP32 copy, or decline a layout the linear kernel cannot read."""
     if slots is None or penalty is None or edits is None:
         return None
     if (
@@ -199,6 +227,7 @@ def edit_linear_requests(
         (edits.ban_valid, torch.bool, (capacity, rules)),
         (edits.ban_prefixes, torch.int32, (capacity, rules, tail)),
         (edits.tail, torch.int32, (capacity, tail)),
+        (edits.shift_rows, torch.bool, (capacity, 1)),
     ):
         if (
             buf.device != logits.device
@@ -210,7 +239,12 @@ def edit_linear_requests(
 
     out = torch.empty_like(logits, dtype=torch.float32)
     tile = 8192
-    _edit_rows[(rows, triton.cdiv(vocab, tile))](
+    chunks = triton.cdiv(vocab, tile)
+    peaks = out.new_empty((rows, chunks))
+    # Inductor fuses the frequency multiply with the presence add.
+    edit_options: dict[str, int] = dict(num_warps=16, enable_fp_fusion=True)
+    shift_options: dict[str, int] = dict(num_warps=8)
+    _edit_rows[(rows, chunks)](
         logits,
         out,
         slots,
@@ -227,6 +261,8 @@ def edit_linear_requests(
         edits.ban_valid.view(torch.uint8),
         edits.ban_prefixes,
         edits.tail,
+        edits.shift_rows.view(torch.uint8),
+        peaks,
         SLOTS=capacity,
         VOCAB=vocab,
         DRAFT=drafts.shape[1],
@@ -235,9 +271,10 @@ def edit_linear_requests(
         TAIL=tail,
         HISTORY=triton.next_power_of_2(tail),
         TILE=tile,
-        num_warps=8,
-        # Inductor fuses the frequency multiply with the presence add.
-        enable_fp_fusion=True,
+        **edit_options,
+    )
+    _shift_tiles[(rows, chunks)](
+        out, peaks, vocab, tile, triton.next_power_of_2(chunks), **shift_options
     )
     return out
 
