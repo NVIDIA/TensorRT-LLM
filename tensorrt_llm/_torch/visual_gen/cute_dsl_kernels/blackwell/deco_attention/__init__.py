@@ -33,7 +33,7 @@ from .api import (
     token_rows,
     workspace_size,
 )
-from .constants import MIN_SAMPLE_ROWS, SAMPLE_FRAC
+from .constants import MIN_SAMPLE_ROWS, PAGE_SIZES, SAMPLE_FRAC
 from .inputs import (
     basis_inputs,
     capture_graph,
@@ -45,6 +45,7 @@ from .inputs import (
     sample_rows,
     smoothing_basis_inputs,
 )
+from .paged import paged_workspace_size, prepare_paged
 from .target import default_rank
 
 
@@ -88,7 +89,7 @@ def run_attention(
         qk: QK quantization format (``"nvfp4"`` or ``"mxfp8"``; ``None`` uses the target default).
         rank: Compensation channels ``(r_q, r_k)``, single ``int``, or ``None`` for the target default.
         bases: Compensation basis mode (``"shared"`` or ``"separate"``).
-        qk_smoothing: Whether to apply fused Q/K channel centering and RMS smoothing.
+        qk_smoothing: Whether to center K and equalize token-normalized Q/K channel peaks.
         q_sample_rate: Fraction of Q rows sampled for Gram/basis estimation.
         k_sample_rate: Fraction of K rows sampled for Gram/basis estimation.
         min_sample_rows: Minimum row count for basis estimation.
@@ -216,6 +217,7 @@ def run_self_attention(
 __all__ = [
     "CROSS_ATTENTION_MIN_SEQ_LEN",
     "HEAD_DIM",
+    "PAGE_SIZES",
     "SELF_ATTENTION_MIN_SEQ_LEN",
     "TENSOR_ALIGNMENT",
     "attention",
@@ -228,7 +230,9 @@ __all__ = [
     "modality_grams",
     "modality_grams_and_k_mean",
     "modality_k_mean",
+    "paged_workspace_size",
     "prepare",
+    "prepare_paged",
     "pv_formats",
     "qk_formats",
     "rank_pair",

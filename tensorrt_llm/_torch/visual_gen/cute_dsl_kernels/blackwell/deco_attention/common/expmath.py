@@ -50,6 +50,7 @@ from .dsl import (
     convert_and_pack_integer,
     cvt_f32x2_to_f8x2,
 )
+from .mem import load_invariant
 
 RN = cute.math.RoundingMode.NEAREST_EVEN
 
@@ -171,9 +172,10 @@ def scale_bf16x2(x, a):
     return Int32(bf16x2(*cute.arch.mul_packed_f32x2((lo, hi), (a, a))))
 
 
-def ht512_token(sample: Int32, valid_count: Int32) -> Int32:
-    """Return the token in [0, max(valid_count - 1, 0)] for slot `sample` in [0, min(valid_count, 512)) of the
-    deterministic head-interior-tail stratified draw over `valid_count` valid prefix tokens."""
+def ht512_token(sample: Int32, valid_count: Int32, rows=None) -> Int32:
+    """Read a prepared paged draw or compute the contiguous stratified draw in place."""
+    if rows is not None:
+        return load_invariant(Int32, rows + Int64(sample) * 4)
     total = Int32(QK_SMOOTHING_SAMPLE_ROWS)
     edge = Int32(QK_SMOOTHING_EDGE_ROWS)
     mid_end = Int32(QK_SMOOTHING_SAMPLE_ROWS - QK_SMOOTHING_EDGE_ROWS)

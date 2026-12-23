@@ -49,7 +49,8 @@ Kernel body (qk_kernel): the setup of the CTA and one role per warp, each a func
       that range with its own copy of the tile iterator (_first_tile, _next_tile). Where q and k differ in length,
       the blocks past the shorter tensor hold a tile of the longer one alone.
     * With seq lengths, or lengths of k, the CTAs share the live tiles in the same order (_live_tiles,
-      _live_k_tiles), and the load warp stores zero block scales for the other tiles (_zero_scales).
+      _live_k_tiles). Paged NVFP4 also limits scale encoding to live tiles. For other paths the
+      load warp stores zero block scales for the remaining tiles (_zero_scales).
     * The state object holds what the roles share: the thread's warp and lane, the shared-memory and TMEM addresses,
       the tile range and the trace-time constants.
 
@@ -116,6 +117,7 @@ from .basis import (
     TRANSFORM_D,
     TRANSFORM_INV_D,
     eig_directions,
+    gmax_addr,
 )
 from .encode import sfv_tile_bytes
 from .quant import absmax, quant16, quant16_dq_knownmax, quant32_mxf8, quant32_mxf8_dq_knownmax
@@ -488,6 +490,42 @@ def _x_views(st, tma, tiles):
     )
 
 
+def paged_k_layout(a_layout, page_size):
+    """Retile the same swizzled X ring as [(page_size, 128), pages_per_tile, stages] for paged K TMA."""
+    mk = cute.composition(a_layout, cute.make_layout((128, 128, X_STAGES)))
+    return cute.select(cute.tiled_divide(mk, (page_size, 128)), mode=[0, 1, 3])
+
+
+def _paged_k_views(st):
+    """Partition global K by physical page and the shared X ring by page within the tile."""
+    gk = cute.local_tile(st.tma_k.tma_tensor, (st.page_size, 128), (0, 0, None))
+    sk = cute.make_tensor(st.sX.iterator, paged_k_layout(st.sX.layout, st.page_size))
+    return cpasync.tma_partition(
+        st.tma_k.atom, 0, cute.make_layout(1), sk, cute.group_modes(gk, 0, 2)
+    )
+
+
+@cute.jit
+def _copy_paged_k(st, tKs, tKg, b, h, sblk, xs):
+    """Assemble one 128-token K tile in the X ring. All pages complete the same XFULL barrier."""
+    size = st.page_size
+    pages = 128 // size
+    lens = st.k_lens if st.k_lens is not None else st.lens
+    live = (valid_len(lens, b, st.SK) + size - 1) // size
+    table = st.page_table + Int64(b) * Int64(st.SK // size) * Int64(4)
+    for i in cutlass.range_constexpr(pages):
+        logical = sblk * pages + i
+        # Every visited K tile has at least one live page. Never read padding in the page table.
+        page = load_invariant(Int32, table + Int64(cutlass.min(logical, live - 1)) * Int64(4))
+        physical = Int32(cutlass.select_(logical < live, page, Int32(-1)))  # TMA zero fill
+        cute.copy(
+            st.tma_k.atom,
+            tKg[None, (h, physical)],
+            tKs[None, i, xs],
+            tma_bar_ptr=st.bars_p + (B_XFULL + xs),
+        )
+
+
 def _u_chunk(st, us, nrow):
     """Return the shared address of the lane's 16-byte chunk of row nrow of U stage us (K-major SW128)."""
     cc = st.lane
@@ -549,9 +587,12 @@ def _load_warp(st, ut_addrs, scales):
     * The k tile of head h is copied from head h // st.HEAD_GROUPS of k (st.HEAD_GROUPS: the Q heads per head of k).
     """
     gQ = cute.local_tile(st.tma_q.tma_tensor, (128, 128), (None, 0, None))
-    gK = cute.local_tile(st.tma_k.tma_tensor, (128, 128), (None, 0, None))
     tQs, tQg = _x_views(st, st.tma_q, gQ)
-    tKs, tKg = _x_views(st, st.tma_k, gK)
+    if cutlass.const_expr(st.page_size):
+        tKs, tKg = _paged_k_views(st)
+    else:
+        gK = cute.local_tile(st.tma_k.tma_tensor, (128, 128), (None, 0, None))
+        tKs, tKg = _x_views(st, st.tma_k, gK)
     bh_prev = Int32(-1)
     ucount = Int32(-1)
     kind, sblk, bh, h, b, nbk = _first_tile(st)
@@ -589,19 +630,26 @@ def _load_warp(st, ut_addrs, scales):
                 tma_bar_ptr=st.bars_p + (B_XFULL + xs),
             )
         else:
-            cute.copy(
-                st.tma_k.atom,
-                tKg[(None, sblk, (h // st.HEAD_GROUPS, b))],
-                tKs[(None, xs)],
-                tma_bar_ptr=st.bars_p + (B_XFULL + xs),
-            )
+            if cutlass.const_expr(st.page_size):
+                _copy_paged_k(st, tKs, tKg, b, h, sblk, xs)
+            else:
+                cute.copy(
+                    st.tma_k.atom,
+                    tKg[(None, sblk, (h // st.HEAD_GROUPS, b))],
+                    tKs[(None, xs)],
+                    tma_bar_ptr=st.bars_p + (B_XFULL + xs),
+                )
         if cutlass.const_expr(st.urows > 0 and st.u_stages == 1):
             if bh != bh_prev:
                 ucount = ucount + 1
                 bh_prev = bh
                 _stage_basis(st, ut_addrs, bh, ucount)
         kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
-    if cutlass.const_expr(st.lens is not None or st.k_lens is not None):
+    # Paged NVFP4 encoding and attention both stop at the last live K tile.
+    if cutlass.const_expr(
+        (st.lens is not None or st.k_lens is not None)
+        and not (st.page_size and st.QK_DTYPE == "nvfp4")
+    ):
         _zero_scales(st, scales)
 
 
@@ -610,11 +658,8 @@ def _zero_scales(st, scales):
     """Load warp, with lengths: store zero block scales for the tiles of the CTA's range of all tiles that no role
     visits: those without a valid token, or with st.k_lens the k tiles past the valid keys. scales: the global
     addresses of (q_sfv, k_sfv)."""
-    bidx, _, _ = cute.arch.block_idx()
-    gdim, _, _ = cute.arch.grid_dim()
-    # the CTA's range of all tiles, from the kernel parameters
-    t0_all = (bidx * st.ntiles) // gdim
-    end = ((bidx + 1) * st.ntiles) // gdim
+    t0_all = st.t0
+    end = t0_all + st.n_all
     for bh in cutlass.range(t0_all // st.nb2, (end + st.nb2 - 1) // st.nb2):
         t0 = bh * st.nb2
         if cutlass.const_expr(st.k_lens is None):
@@ -1289,6 +1334,8 @@ def _qk_body(
     NB,
     NBK,
     ntiles,
+    page_table,
+    PAGE_SIZE,
     RANK,
     lens,
     HEAD_GROUPS,
@@ -1300,15 +1347,15 @@ def _qk_body(
     * RANK: (r_q, r_k), the channels of the two compensation terms. ut_addrs: the global address of the basis U^T
       [B, H, directions, 128] of both terms, directions = eig_directions(RANK), or of two of them: the basis of the
       Q-residual term and that of the K-residual term.
-    * lens: None, or the addresses of the valid lengths (constants.Lens). The block scales of the tokens past the
-      length of their batch element are zero and stay out of the maxima. With seq lengths the CTAs share the live
-      tiles (_live_tiles); other lengths (kv_lens) bound each token (_key_live), and with lengths of k the CTAs share
-      the q tiles and the k tiles below the valid keys (_live_k_tiles).
+    * lens: None or addresses of valid lengths (constants.Lens). Invalid tokens of the final
+      live tile have zero scales and stay out of the maxima. With seq lengths the CTAs share
+      the live tiles (_live_tiles). Other lengths (kv_lens) bound each token (_key_live).
+      With lengths of k the CTAs share the q tiles and live k tiles (_live_k_tiles).
     * HEAD_GROUPS: the Q heads per head of k (_load_warp).
     * smoothing: None, or (records, rotation_t) for fused Q/K smoothing.
     """
     tidx, _, _ = cute.arch.thread_idx()
-    bidx, _, _ = cute.arch.block_idx()
+    bidx, group, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     lane = tidx % 32
@@ -1366,9 +1413,14 @@ def _qk_body(
         hk_base = Int32(sHK.toint())
 
     # the tiles of this CTA: n tiles from t0
-    t0 = (bidx * ntiles) // gdim
-    n = ((bidx + 1) * ntiles) // gdim - t0
     nb2 = NB + NBK
+    grouped = len(gmax.shape) == 2
+    total = nb2 if grouped else ntiles
+    t0 = (bidx * total) // gdim
+    n_all = ((bidx + 1) * total) // gdim - t0
+    n = n_all
+    if cutlass.const_expr(grouped):
+        t0 = t0 + group * nb2
 
     if tidx == 0:
         _init_barriers(bars, d_layout == "ring")
@@ -1386,7 +1438,24 @@ def _qk_body(
 
     thr_mma = tiled_mma.get_slice(0)
     first, batch = None, None
-    if cutlass.const_expr(lens is not None):
+    if cutlass.const_expr(grouped and (lens is not None or k_lens is not None)):
+        # A grid row owns one (batch, KV head), so its CTA reductions never mix scales.
+        # Distribute only this row's live tiles, leaving the full range to _zero_scales.
+        batch = ntiles // (nb2 * H)
+        b = group // H
+        h = group - b * H
+        if cutlass.const_expr(lens is not None):
+            live = 2 * _uniform_blocks(lens, b, SQ)
+            start = (bidx * live) // gdim
+            first = (start & 1, start >> 1, group, h, b)
+        else:
+            nbk = _uniform_blocks(k_lens, b, SK)
+            live = NB + nbk
+            start = (bidx * live) // gdim
+            kind, sblk = _pair_at(start, NB, nbk)
+            first = (kind, sblk, group, h, b, nbk)
+        n = ((bidx + 1) * live) // gdim - start
+    elif cutlass.const_expr(lens is not None):
         batch = ntiles // (nb2 * H)
         n, first = _live_tiles(lens, SQ, H, batch, bidx, gdim)
     elif cutlass.const_expr(k_lens is not None):
@@ -1413,14 +1482,16 @@ def _qk_body(
         H=H,
         NB=NB,
         NBK=NBK,
-        # with lengths: n counts the live tiles of the CTA from the tile `first`, ntiles counts all tiles of the
-        # problem and B is the batch size
+        # with lengths: n counts the live tiles of the CTA from the tile `first`, n_all counts all tiles of the
+        # CTA and B is the batch size
         lens=lens,
         kv_lens=kv_lens,
         k_lens=k_lens,
         first=first,
-        ntiles=ntiles,
+        n_all=n_all,
         B=batch,
+        page_table=page_table,
+        page_size=PAGE_SIZE,
         # fused Q/K smoothing state
         qk_smoothing=qk_smoothing,
         records=smoothing[0] if smoothing is not None else None,
@@ -1472,7 +1543,7 @@ def _qk_body(
                 st,
                 codes=(Int64(q4.iterator.toint()), Int64(k4.iterator.toint())),
                 scales=(Int64(q_sfv.iterator.toint()), Int64(k_sfv.iterator.toint())),
-                gmax=Int64(gmax.iterator.toint()),
+                gmax=gmax_addr(gmax, group),
             )
     else:
         if cutlass.const_expr(QK_DTYPE == "mxfp8"):
@@ -1486,7 +1557,7 @@ def _qk_body(
                 st,
                 codes=(Int64(q4.iterator.toint()), Int64(k4.iterator.toint())),
                 scales=(Int64(q_sfv.iterator.toint()), Int64(k_sfv.iterator.toint())),
-                gmax=Int64(gmax.iterator.toint()),
+                gmax=gmax_addr(gmax, group),
             )
     # every role has finished its n tiles: warp 0 releases the TMEM columns
     tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
@@ -1567,6 +1638,8 @@ def qk_kernel(
     NBK: Int32,
     ntiles: Int32,
     lens,
+    page_table: Int64,
+    PAGE_SIZE: cutlass.Constexpr,
     RANK: cutlass.Constexpr,
     LENS: cutlass.Constexpr,
     SEPARATE: cutlass.Constexpr,
@@ -1592,6 +1665,8 @@ def qk_kernel(
         NB,
         NBK,
         ntiles,
+        page_table,
+        PAGE_SIZE,
         RANK,
         lens if LENS else None,
         HEAD_GROUPS,
@@ -1619,6 +1694,8 @@ def qk_smooth_kernel(
     NBK: Int32,
     ntiles: Int32,
     lens,
+    page_table: Int64,
+    PAGE_SIZE: cutlass.Constexpr,
     records: Int64,
     rotation_t: Int64,
     RANK: cutlass.Constexpr,
@@ -1645,6 +1722,8 @@ def qk_smooth_kernel(
         NB,
         NBK,
         ntiles,
+        page_table,
+        PAGE_SIZE,
         RANK,
         lens if LENS else None,
         HEAD_GROUPS,

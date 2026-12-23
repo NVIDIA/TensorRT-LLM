@@ -35,6 +35,10 @@ Compensation (rank = (r_q, r_k) and the bases kind; prep/chain.py):
     * The basis of a call (runtime.Basis) is FP32 [B, H, directions, 128], the leading direction last: one tensor
       of max(r_q, r_k) directions for bases "shared", the two of r_q and r_k directions for "separate".
 Calls:
+    * With grouped=True, the caller has folded Q to Hkv heads. Each (batch, head) gets independent score and V
+      scales, including all pieces of a split unit. The default keeps one pair of scales for the whole call.
+    * With page_table, k and v are the HND planes [pages, Hkv, page_size, 128] of a single pool. The QK and V
+      passes read these directly. The caller supplies any Gram matrices and K means needed by the eigensolver.
     * prepare and attention also take lens: the valid lengths (constants.Lens) on the device, read in place, or None.
     * The buffers of a call (the operands and the scratch of its launches) are views into the caller's workspace, laid
       out by the kernel package. A call writes every byte it reads: the workspace may hold anything.
@@ -100,10 +104,12 @@ def _layout(
     rank: tuple[int, int],
     bases: str,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> tuple[Layout, int]:
     """Return the buffers of one call in workspace order (the layout of the kernel package of PV format pv) and
     their bytes."""
-    layout = _KERNELS[pv].layout(b, s, sk, h, nsm, rank, bases, qk_smoothing)
+    layout = _KERNELS[pv].layout(b, s, sk, h, nsm, rank, bases, qk_smoothing, grouped=grouped)
     return layout, workspace_bytes(layout)
 
 
@@ -118,10 +124,12 @@ def workspace_size(
     bases: str,
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> int:
     """Return the bytes of the workspace of one call of this shape (s query and sk key tokens), rank, bases kind and
     qk_smoothing with the kernel of PV format pv on `device`."""
-    return _layout(pv, b, s, sk, h, num_sms(device), rank, bases, qk_smoothing)[1]
+    return _layout(pv, b, s, sk, h, num_sms(device), rank, bases, qk_smoothing, grouped=grouped)[1]
 
 
 def prepare(
@@ -133,17 +141,32 @@ def prepare(
     lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
+    *,
+    grouped: bool = False,
+    page_table: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Return the buffers of the call (name -> tensor, views into the workspace), filled from raw BF16 q, k, v."""
     b, s, h, _ = q.shape
+    if page_table is not None:
+        comp.check_paged(grouped, k.shape[2])
     kernel = _KERNELS[pv]
+    sk = k.shape[1] if page_table is None else page_table.shape[1] * k.shape[2]
     layout, _ = _layout(
-        pv, b, s, k.shape[1], h, num_sms(q.device), comp.rank, comp.bases, comp.qk_smoothing
+        pv,
+        b,
+        s,
+        sk,
+        h,
+        num_sms(q.device),
+        comp.rank,
+        comp.bases,
+        comp.qk_smoothing,
+        grouped=grouped,
     )
     buffers = carve(workspace, layout)
     if comp.basis is not None:
         check_caller_basis(comp.basis, chain.basis(buffers, comp.bases), workspace, layout)
-    kernel.prepare(q, k, v, buffers, lens, comp)
+    kernel.prepare(q, k, v, buffers, lens, comp, page_table=page_table)
     return buffers
 
 

@@ -22,7 +22,7 @@ Q and r_k for that of K. The kernels of a GPU family differ in the QK and PV for
 The family is fixed per process: that of CUDA device 0, or of `CUTE_DSL_ARCH` when it is set.
 
 TensorRT-LLM's `requirements.txt` installs PyTorch with CUDA, `nvidia-cutlass-dsl` (validated with 4.8.0 and 4.8.1),
-`apache-tvm-ffi`, `cuda-bindings` and Triton. The tagged Gram reduction uses Triton.
+`apache-tvm-ffi`, `cuda-bindings` and Triton. The tagged and paged Gram reductions use Triton.
 The package imports its own modules relatively and, of TensorRT-LLM, only its logger (`tensorrt_llm.logger`).
 
 ## Interface
@@ -207,6 +207,70 @@ attention(prepare(q, k, v, workspace, rows=rows, valid_seq_lens=lens), out)
 attends its first clamp(valid_q_lens[b], 0, SQ) queries over its first clamp(valid_kv_lens[b], 0, SK) keys. The rows
 past the valid queries are zero, and so is every row of a batch element without valid keys.
 
+## Paged block-causal attention
+
+The VisualGen rollout cache supplies one row of the page table for each causal block.
+The row lists the pinned prefix, the retained window and the current block. Every
+query in the block sees the same prefix. A denoising pass can use one row and a
+clean pass can submit several blocks together. In both cases the kernel uses full
+attention within each row. Token-by-token triangular masks are outside this interface.
+
+```python
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import (
+    attention, prepare_paged,
+)
+
+# q is [B, SQ, Hq, 128]. The BF16 pool is [physical_pages, 2, Hkv, P, 128].
+operands = prepare_paged(q, kv_pool, page_table, seq_lens_kv)
+out = attention(operands, torch.empty(q.shape, dtype=q.dtype, device=q.device))
+```
+
+- The pool uses combined HND layout. Token `t` of row `b` lives at
+  `kv_pool[page_table[b, t // P], :, :, t % P, :]` for page lengths 8, 16, 32, 64 or 128.
+  The page table `[B, max_pages]` and visible lengths `[B]` are contiguous, 16-byte
+  aligned int32 tensors on the device of Q. Live entries must name allocated pages.
+  Empty prefixes produce zero output. Inactive pages and unused slots in the last
+  page do not contribute to sampling, scaling or attention.
+- Each pair of a batch row and KV head owns its compensation bases and quantization
+  scales. For group size `G = Hq // Hkv`, the query at token `s` and head `h*G + r`
+  becomes row `s*G + r` of KV head `h`. The Q Gram averages all G heads of each
+  sampled token. The K Gram samples the visible prefix of that row. K and V are
+  packed once per pair. The output uses the original head order. The limit is
+  `B * Hkv <= 65535`.
+- Preparation packs BF16 pages on every call. The page table width determines
+  the workspace size and K Gram sample budget, so changing it can change the
+  sampled keys. A warmed graph can replay with different page IDs and lengths.
+- Q/K smoothing uses all rows up to 512. For longer inputs it keeps the first
+  and last 64 rows and draws 384 interior rows without replacement. All heads
+  share one draw for folded Q and one per visible K prefix in page table order.
+  On graph replay the GPU filters a cached, seeded permutation by the current
+  length. This draw is separate from Gram sampling and also runs at rank zero.
+- By default, `prepare_paged` allocates the workspace. To reuse storage across calls,
+  pass a contiguous uint8 `workspace` of `paged_workspace_size` bytes. The folded Q
+  storage doubles as the folded output after packing. Keep the workspace intact
+  until attention completes. Automatic allocation during capture requires
+  `torch.cuda.CUDAGraph`.
+- The contiguous `prepare` entry point retains its existing per-query-head basis.
+
+### Reusing a basis within a denoising chunk
+
+In Cosmos3 Sim with paged DeCo attention, set `"deco_reuse_basis": True` in
+`pipeline_config` to estimate the compensation directions once per chunk. The
+first denoising step saves a basis for each layer, batch row and KV head. Later
+steps skip the Gram matrices and eigensolve, but still pack the current Q and
+visible KV and recompute the active compensation terms. Clean passes and the
+first step of the next chunk compute fresh bases. The option defaults to
+`False` because reusing directions can change the output. Use nonzero compensation
+rank and explicitly set `qk_smoothing=False` in the VisualGen DeCo recipe. The
+default smoothing transform depends on the current inputs, so a saved basis
+may no longer match the transformed channels on a later step.
+
+With the kernel API, pass `basis=operands.basis` to `prepare_paged` on subsequent
+steps with the same layer, batch order, KV heads, rank and basis mode. Each FP32
+tensor has shape `[B, Hkv, directions, 128]`. Clone each tensor before recycling
+its workspace. For CUDA graphs, keep the saved tensors at fixed addresses and
+capture refresh and reuse separately.
+
 ## Method
 
 For a score s = q k^T, quantizing q and k to NVFP4 or MXFP8 leaves the first-order error dq k^T + q dk^T. The
@@ -239,6 +303,7 @@ move together, so the exact result is unchanged.
 tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
   api.py          workspace_size, prepare, attention and the queries of the GPU: argument checks, defaults,
                   dispatch to the family
+  paged.py        paged_workspace_size, prepare_paged and group statistics from paged KV
   inputs.py       compensation ranks, sampled rows, weighted modality Grams and the Hadamard rotation
   constants.py    head dimension, QK channels and blocks, bases, rescale threshold, score prescale
   target.py       compile target and the hardware capabilities the kernels branch on

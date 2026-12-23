@@ -51,6 +51,7 @@ def attn_launch(
     kmid: Int32,
     stream: cuda.CUstream,
     rescale_threshold: cutlass.Constexpr,
+    grouped: cutlass.Constexpr,
 ):
     # lens_ptr: None, or the valid lengths (constants.Lens), which the kernel reads in place; nfull, rsplit, kmid:
     # split_plan; rescale_threshold: the rescale threshold of the softmax
@@ -70,6 +71,7 @@ def attn_launch(
         kmid,
         lens_ptr,
         rescale_threshold=rescale_threshold,
+        grouped=grouped,
     ).launch(
         grid=[nfull + 2 * rsplit, 1, 1], block=[NTHREADS, 1, 1], smem=SMEM_BYTES, stream=stream
     )
@@ -117,6 +119,7 @@ def run(
     lengths, read in place by the kernel variant with lengths; the plan follows the padded SQ.
     rescale_threshold: one of constants.RESCALE_THRESHOLDS["nvfp4"]."""
     q4 = buffers["q4"]
+    grouped = buffers["score_scale"].ndim == 2
     B, SQ, H, _ = q4.shape
     dev = q4.device
     stream = current_stream(dev)
@@ -135,5 +138,5 @@ def run(
     lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(cutlass.Int32, t, 4))
     plan = split_plan(B, SQ, SK, H, num_sms(dev))
     args = (*ptrs, lens_ptr, *(Int32(x) for x in (SQ, SK, H, *plan)), stream)
-    key = (dev.index, lens and lens.map(lambda t: True), rescale_threshold)
-    compiled(_compiled, key, lambda: (attn_launch, *args, rescale_threshold))(*args)
+    key = (dev.index, lens and lens.map(lambda t: True), rescale_threshold, grouped)
+    compiled(_compiled, key, lambda: (attn_launch, *args, rescale_threshold, grouped))(*args)

@@ -480,7 +480,7 @@ class _Layout(_Backend):
 
 
 def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
-    """The four ``pipeline_config`` keys, from the user to the pipeline: the loader
+    """The ``pipeline_config`` keys, from the user to the pipeline: the loader
     checks them against the registered defaults and fills in the unset ones, the
     constructor takes the cache's share of memory and the decode GPU, reading the
     checkpoint's settings applies the window to its rollout, and loading puts a second
@@ -695,6 +695,7 @@ def test_example_config_sets_the_reference_window(tmp_path):
         "kv_cache_inference_size": 64,
         "attention_sink_size": 8,
         "vae_decode_device": None,
+        "deco_reuse_basis": False,
     }
     s = sim_settings(
         CHECKPOINT_BLOCK,
@@ -2090,3 +2091,58 @@ def test_rollout_chunk_records_each_generated_chunk_once(commit):
     assert pipe._rollout_chunk(ro, 0, 1, action, commit=commit) is ro.first_frame
     assert pipe.denoise_progress == []
     assert pipe._tf.forward_causal.call_count == commit
+
+
+def test_deco_basis_cache_exists_when_parent_wraps_graphs(monkeypatch, deco_recipe):
+    """The parent installs the graph keys before returning to the Sim constructor."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.deco_basis import DenoiseBasis
+
+    def setup(self, config):
+        torch.nn.Module.__init__(self)
+        self.pipeline_config = config
+        self.offloader = SimpleNamespace(stages=lambda: [])
+        self.transformer = SimpleNamespace(_forward_causal_core=lambda: None)
+        self._cuda_graph_runners = {}
+        self._setup_cuda_graphs()
+
+    monkeypatch.setattr(Cosmos3OmniMoTPipeline, "__init__", setup)
+    monkeypatch.setattr(Cosmos3SimPipeline, "_check_attention_backend", lambda self: None)
+    monkeypatch.setattr(Cosmos3SimPipeline, "_check_decode_device", lambda self: None)
+    recipe = deco_recipe(qk_smoothing=False)
+    transformer = SimpleNamespace(
+        quant_config=None,
+        force_dynamic_quantization=False,
+        dynamic_weight_quant=False,
+        attention=SimpleNamespace(quant_attention_config=recipe, sparse_attention_config=None),
+    )
+    config = SimpleNamespace(
+        model_configs={"transformer": transformer},
+        extra_attrs={"deco_reuse_basis": True},
+        cuda_graph=SimpleNamespace(enable=True),
+    )
+    pipe = Cosmos3SimPipeline(config)
+    cache = pipe._deco_basis
+    assert isinstance(cache, DenoiseBasis)
+    runner = pipe._cuda_graph_runners["transformer.forward_causal"]
+    keys = []
+    for step in range(4):
+        with cache.step(step):
+            keys.append(runner.get_graph_key())
+    assert keys[0] != keys[1] == keys[2] == keys[3]
+    assert "basis_refresh" not in dict(runner.get_graph_key(clean_pass=True))
+
+    config.extra_attrs["deco_reuse_basis"] = 1
+    with pytest.raises(ValueError, match="boolean"):
+        Cosmos3SimPipeline(config)
+    config.extra_attrs["deco_reuse_basis"] = True
+    transformer.attention.quant_attention_config = None
+    with pytest.raises(ValueError, match="requires DeCo"):
+        Cosmos3SimPipeline(config)
+    transformer.attention.quant_attention_config = deco_recipe()
+    with pytest.raises(ValueError, match="qk_smoothing"):
+        Cosmos3SimPipeline(config)
+    transformer.attention.quant_attention_config = deco_recipe(
+        q_channels=0, k_channels=0, qk_smoothing=False
+    )
+    with pytest.raises(ValueError, match="compensation"):
+        Cosmos3SimPipeline(config)

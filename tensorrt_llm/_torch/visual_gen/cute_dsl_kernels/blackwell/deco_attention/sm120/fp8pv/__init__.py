@@ -45,6 +45,8 @@ def layout(
     rank: tuple[int, int],
     bases: str,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> Layout:
     """Return the buffers of one call in their order in the workspace, name -> (dtype, shape), with T tiles of the
     s query tokens and of the sk key tokens."""
@@ -56,12 +58,12 @@ def layout(
         "k_sf": (torch.uint8, (b, h, tiles, QK_SCALE_ATOMS, 512)),
         "v8": (torch.float8_e4m3fn, (b, sk, h, HEAD_DIM)),
         "v_mean": (torch.bfloat16, (b, h, tiles * 8, HEAD_DIM)),
-        "score_scale": (torch.float32, (1,)),
-        "v8_scale": (torch.float32, (1,)),
+        "score_scale": (torch.float32, (b, h) if grouped else (1,)),
+        "v8_scale": (torch.float32, (b, h) if grouped else (1,)),
         "v_flags": (torch.int32, (b, h, tiles)),
-        **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
+        **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing, grouped=grouped),
         **launch.scratch(b, s, sk, h, nsm),
-        **(hot_buffers(b, h, sk) if hot_tile(sk) else {}),
+        **(hot_buffers(b, h, sk) if not grouped and hot_tile(sk) else {}),
     }
 
 
@@ -72,12 +74,14 @@ def prepare(
     buffers: dict[str, torch.Tensor],
     lens: Lens | None,
     comp: Compensation,
+    *,
+    page_table: torch.Tensor | None = None,
 ) -> None:
     """Run the preparation of this kernel (prep.run) on the buffers of a call, which may hold anything on entry."""
     # the four words of the basis launch must be zero when it starts; the V pass sets the flags of its tiles
     buffers["done"].zero_()
     buffers["v_flags"].zero_()
-    prep.run(q, k, v, buffers, lens, comp)
+    prep.run(q, k, v, buffers, lens, comp, page_table=page_table)
 
 
 def attention(

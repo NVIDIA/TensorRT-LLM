@@ -53,7 +53,15 @@ from ...common.expmath import (
     warp_sum,
 )
 from ...common.hot_tile import perm_pitch
-from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.mem import (
+    cp_async16,
+    gptr,
+    load_invariant,
+    load_vector,
+    paged_row_addr,
+    sptr,
+    store_vector,
+)
 from ...common.state import State
 from ...constants import (
     INV_SQRT_HEAD_DIM,
@@ -66,6 +74,7 @@ from ...constants import (
 )
 from ..ptx.shared import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 from ..valid_len import valid_len
+from .kv import tok_addr
 
 EIG_THREADS = 512
 NIT_INV = 2
@@ -355,6 +364,14 @@ def publish_diag_and_sum(st, acc, k_sum, has_rows: cutlass.Constexpr):
         cute.arch.store(sptr(Float32, st.sb + SM_STAT + st.tid * 4), k_sum)
 
 
+def _smooth_k_words(st, token: Int32, chunk: Int32):
+    """Read eight BF16 channels of one sampled K row. Invalid pages supply zeros."""
+    if st.pages is None:
+        return load_vector(gptr(Uint32, chunk_src(st, 1, token, chunk), 16), 4)
+    addr, valid = paged_row_addr(st.k_p, st.b, token, st.hk, st.S[1], st.pages, st.page_size)
+    return ld_global_nc_b32_hint_pred(addr + Int64(chunk * 16), valid, "evict_last", 4)
+
+
 @cute.jit
 def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
     """Compute safe K-centering and token-normalized peak equalization factors over deterministic stratified 512-row
@@ -389,10 +406,10 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
     if st.tid < 256:
         for rb in cutlass.range(0, n_pass1, 16, unroll=1):
             sample = rb + tt0
-            q_tok = ht512_token(sample, nv_q)
-            k_tok = ht512_token(sample, nv_k)
+            q_tok = ht512_token(sample, nv_q, st.q_rows)
+            k_tok = ht512_token(sample, nv_k, st.k_rows)
             qw = load_vector(gptr(Uint32, chunk_src(st, 0, q_tok, cc), 16), 4)
-            kw = load_vector(gptr(Uint32, chunk_src(st, 1, k_tok, cc), 16), 4)
+            kw = _smooth_k_words(st, k_tok, cc)
             smooth_pass1_row(qw, kw, sample < nq_s, sample < nk_s, s_q, k_sum, k_hi, k_lo)
         base = st.sb + SM_SMOOTH + st.tid * 32
         for e in cutlass.range_constexpr(0, 8, 4):
@@ -446,8 +463,8 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
             m_loc[e] = cute.arch.load(sptr(Float32, st.sb + FACT_MEAN + (cc * 8 + e) * 4), Float32)
         for rb in cutlass.range(0, nk_s, 16, unroll=1):
             sample = rb + tt0
-            k_tok = ht512_token(sample, nv_k)
-            kw = load_vector(gptr(Uint32, chunk_src(st, 1, k_tok, cc), 16), 4)
+            k_tok = ht512_token(sample, nv_k, st.k_rows)
+            kw = _smooth_k_words(st, k_tok, cc)
             smooth_pass2_row(kw, sample < nk_s, m_loc, s_k)
         base = st.sb + SM_SMOOTH + st.tid * 32
         for e in cutlass.range_constexpr(0, 8, 4):
@@ -1086,14 +1103,17 @@ def _eig(
     separate: cutlass.Constexpr,
     head_groups: cutlass.Constexpr,
     smoothing=None,
+    pages=None,
+    page_size: cutlass.Constexpr = 0,
 ):
     """Run the eigensolver CTA of a problem (thread tid of EIG_THREADS, shared memory at sb with the map SM_*).
 
     * SQ, SK: the tokens of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): head h samples head h // head_groups of k.
-    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing. When rank == (0, 0) with
+    * smoothing: None, or (tr_p, k_mean_p, smoothing_rows_p) for fused Q/K smoothing. When rank == (0, 0) with
       smoothing, writes the per-head transform record and skips the eigensolve.
     * lens: None, or the valid lengths (constants.Lens).
+    * Both smoothing passes sample K through the page table even when the caller supplies the Gram matrices.
     """
     qk_smoothing = smoothing is not None
     problems, directions = basis_plan(rank, separate, qk_smoothing)
@@ -1132,7 +1152,14 @@ def _eig(
         else:
             st.nv = valid_len(lens.seq, b, SQ)  # the valid tokens of the batch element
     if cutlass.const_expr(qk_smoothing):
-        tr_p, k_mean_p = smoothing
+        tr_p, k_mean_p, smoothing_rows_p = smoothing
+        st.pages = pages
+        st.page_size = page_size
+        if cutlass.const_expr(pages is not None):
+            st.q_rows = smoothing_rows_p
+            st.k_rows = smoothing_rows_p + Int64(b + 1) * (QK_SMOOTHING_SAMPLE_ROWS * 4)
+        else:
+            st.q_rows, st.k_rows = None, None
         alive = Int32(1)
         if cutlass.const_expr(lens is not None and lens.seq is None):
             alive = Int32(st.nv[0] > 0) & Int32(st.nv[1] > 0)
@@ -1459,18 +1486,6 @@ def tile_live(tl, SK, H, T, lens_p):
     return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, SK)
 
 
-def tok_addr(p, bb, row, hh, S, pitch):
-    """Global address of the row of token `row` of (batch bb, head hh) of a raw [B, S, heads, 128] BF16 tensor at p
-    whose tokens are `pitch` bytes apart (256 heads for a contiguous tensor, the row of the fused projection for a
-    view)."""
-    return p + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch) + Int64(hh) * 256
-
-
-def row_addr(p, bb, row, hh, S, H, pitch):
-    """Global address of row `row` of (batch bb, head hh) of a [B, S, H] tensor of `pitch` bytes per row at p."""
-    return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
-
-
 class VTile(NamedTuple):
     """A key tile of V: batch element bb, K/V head hv, the address of its first perm entry, whether it has moved
     keys (nonzero) and its last key below SK."""
@@ -1541,16 +1556,22 @@ def bf16_f32(w, j):
     return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
 
 
-def group16(base, rstride, cnt, addr=None):
+def group16(base, rstride, cnt, addr=None, *, base8=None, page_valid=None):
     """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
-    apart from base, or at addr(kk))."""
+    apart from base, or at addr(kk)). For paged V, each half has its own address and validity flag."""
     sums = [Float32(0.0)] * 8
     vmx = [Float32(-3.0e38)] * 8
     vmn = [Float32(3.0e38)] * 8
     for kk in range(16):
         ok = Int32(kk < cnt)
-        a = base + rstride * kk if addr is None else addr(kk)
-        w = ld_global_nc_b32_hint_pred(a, ok, "evict_last", 4)
+        if addr is not None:
+            a = addr(kk)
+        elif kk >= 8 and base8 is not None:
+            a = base8 + rstride * (kk - 8)
+        else:
+            a = base + rstride * kk
+        pred = ok if page_valid is None else ok & page_valid[kk // 8]
+        w = ld_global_nc_b32_hint_pred(a, pred, "evict_last", 4)
         for e in range(4):
             lo_ = bf16_f32(w[e], 0)
             hi_ = bf16_f32(w[e], 1)
@@ -1726,6 +1747,8 @@ def basis_cta(
     separate: cutlass.Constexpr,
     head_groups: cutlass.Constexpr,
     smoothing=None,
+    pages=None,
+    page_size: cutlass.Constexpr = 0,
 ):
     """Run the CTA of a basis launch (grid neig + nspare, EIG_THREADS threads).
 
@@ -1738,7 +1761,7 @@ def basis_cta(
       of that of the K-residual term, the rows of q and of k, their counts NQ and NK, neig, the weights weight_q and
       weight_k, the rows mode). neig is 0 when the caller gave the basis.
     * SQ, SK, QP, KP: the tokens and the token pitches of q and k; T: the key tiles of v. lens: as in _eig.
-    * rank, separate, head_groups, smoothing: as in _eig.
+    * rank, separate, head_groups, smoothing, pages, page_size: as in _eig.
     """
     ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode = eig
     tid, _, _ = cute.arch.thread_idx()
@@ -1773,6 +1796,8 @@ def basis_cta(
                 separate,
                 head_groups,
                 smoothing,
+                pages,
+                page_size,
             )
     elif cutlass.const_expr(not FUSED):
         vscan_gs(pid - neig, tid, sb)
