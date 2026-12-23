@@ -29,7 +29,7 @@ def _clamped_relu2_ref(
 class ClampedRelu2(OpWrapper):
     """Apply ``(clamp * tanh(x / clamp)).to(bf16).relu().square()`` with optional FP32 row scale."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode batch with exact clamp=7.0 and no row scale",

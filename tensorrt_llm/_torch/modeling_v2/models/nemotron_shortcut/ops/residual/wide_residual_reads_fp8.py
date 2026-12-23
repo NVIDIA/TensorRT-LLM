@@ -30,7 +30,7 @@ class WideResidualReadsFp8(OpWrapper):
     overwrites ``streams`` in place.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode batch with single FP8-quantized read",

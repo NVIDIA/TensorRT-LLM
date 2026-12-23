@@ -17,6 +17,7 @@ long prefill batches one.
 """
 
 import functools
+import os
 from collections.abc import Sequence
 from typing import Optional
 
@@ -25,8 +26,17 @@ import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32
 
+from ..rubin_tcgen05 import device_sm_count, is_sm107
 from . import act_quant
-from .act_quant import NONE, NVFP4, QuantConstants, quantize_vector, store_codes, store_scale
+from .act_quant import (
+    NONE,
+    NVFP4,
+    QuantConstants,
+    quantize_vector,
+    store_codes,
+    store_scale,
+    zero_scale_pad,
+)
 from .aten_reduce import VECTOR, mean_factor, vectorized_row_block
 from .ptx_math import (
     ENABLE_PDL,
@@ -39,16 +49,26 @@ from .ptx_math import (
 )
 from .rms_norm import accumulate_squares, combine_lanes, normalize_into
 
+# Diagnostic A/B switches (default on): control SM107 wide-residual block sizing and register kernel.
+_SM107_FAST_WR = os.environ.get("TLLM_SHORTCUT_SM107_FAST_WR", "1") == "1"
+_SM107_WR_REG = os.environ.get("TLLM_SHORTCUT_SM107_WR_REG", "1") == "1"
+_SM107_WR_REG_MIN_M = int(os.environ.get("TLLM_SHORTCUT_SM107_WR_REG_MIN_M", "48"))
+_SM107_WR_REG_MAX_M = int(os.environ.get("TLLM_SHORTCUT_SM107_WR_REG_MAX_M", "512"))
+_SM107_WR_REG_LARGE_BLOCK = int(os.environ.get("TLLM_SHORTCUT_SM107_WR_REG_LARGE_BLOCK", "512"))
+
 _SMEM_LIMIT = 40 * 1024
 # Vectors per thread whose loads are issued together in the stream pass.
 _LOAD_BATCH = 4
 
 
 def row_split(tokens: int) -> int:
-    """CTAs per token row: largest power-of-2 split that fits 1 wave on SM103 (148 SMs)."""
-    if tokens <= 36:
+    """CTAs per token row: largest power-of-2 split that fits 1 wave on the current device."""
+    sms = device_sm_count()
+    if sms >= 192 and tokens * 8 <= sms:
+        return 8
+    if tokens * 4 <= sms:
         return 4
-    return 2 if tokens <= 74 else 1
+    return 2 if tokens * 2 <= sms else 1
 
 
 def mix_groups(tokens: int, broadcast: bool, streams: int) -> tuple[tuple[int, ...], ...]:
@@ -85,6 +105,7 @@ class WideResidualKernel:
         groups: tuple[tuple[int, ...], ...],
         update_parts: int = 1,
         quants: tuple[int, ...] = (NONE, NONE),
+        skip_bf16: tuple[bool, ...] = (False, False),
     ):
         assert num_reads in (1, 2) and hidden % VECTOR == 0 and update_parts in (1, 2)
         assert split in (1, 2, 4, 8) and block % 32 == 0
@@ -99,6 +120,9 @@ class WideResidualKernel:
         self.update_parts = update_parts if has_write else 0
         # Per read: NONE, or the projection format its output is also written in.
         self.quants = tuple(quants[:num_reads])
+        self.skip_bf16 = tuple(
+            bool(skip_bf16[r]) and self.quants[r] != NONE for r in range(num_reads)
+        )
         assert all(q == NONE for q in self.quants) or hidden % 64 == 0
         self.padded_cols = act_quant.padded_scale_cols(hidden)
         self.run = 32 // split
@@ -255,11 +279,12 @@ class WideResidualKernel:
             values.store(raw.load().to(Float32))
             accumulate_squares(accs[r], values)
 
-    def _store(self, m_vecs, slot, inv, w_vecs, o_vecs, j, weight, result):
+    def _store(self, m_vecs, slot, inv, w_vecs, o_vecs, j, weight, result, store_bf16: bool = True):
         raw = cute.make_rmem_tensor((VECTOR,), BFloat16)
         cute.autovec_copy(m_vecs[(None, slot)], raw)
         normalize_into(result, raw.load().to(Float32), inv, w_vecs, j, weight)
-        cute.autovec_copy(result, o_vecs[(None, j)])
+        if cutlass.const_expr(store_bf16):
+            cute.autovec_copy(result, o_vecs[(None, j)])
 
     def _quantize(self, qc, result):
         """Codes of the thread's output vector; every lane of the warp takes part."""
@@ -403,8 +428,6 @@ class WideResidualKernel:
         cute.arch.sync_threads()
         # Slots below ``run`` now hold ATen's last-warp values t = rank * run + u.
         if cutlass.const_expr(self.split > 1):
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
             if tid < 32:
                 peer = tid // self.run
                 own = tid % self.run
@@ -431,6 +454,7 @@ class WideResidualKernel:
             inv = scale[r]
             o_vecs = cute.zipped_divide(reads[r][2][row, None], (VECTOR,))
             kind = self.quants[r]
+            write_bf16 = not self.skip_bf16[r]
             for it in cutlass.range_constexpr(self.iters):
                 mo = tid + it * self.threads
                 jo = self._vector(mo, rank)
@@ -439,11 +463,29 @@ class WideResidualKernel:
                 result = cute.make_rmem_tensor((VECTOR,), BFloat16)
                 result.fill(0.0)
                 if cutlass.const_expr(full):
-                    self._store(m_vecs[r], mo, inv, w_vecs[r], o_vecs, jo, weights[r][it], result)
+                    self._store(
+                        m_vecs[r],
+                        mo,
+                        inv,
+                        w_vecs[r],
+                        o_vecs,
+                        jo,
+                        weights[r][it],
+                        result,
+                        store_bf16=write_bf16,
+                    )
                 else:
                     if jo < self.vectors:
                         self._store(
-                            m_vecs[r], mo, inv, w_vecs[r], o_vecs, jo, weights[r][it], result
+                            m_vecs[r],
+                            mo,
+                            inv,
+                            w_vecs[r],
+                            o_vecs,
+                            jo,
+                            weights[r][it],
+                            result,
+                            store_bf16=write_bf16,
                         )
                 if cutlass.const_expr(kind != NONE):
                     code, byte = self._quantize(qcs[r], result)
@@ -453,22 +495,20 @@ class WideResidualKernel:
                             if jo % 4 == 0:
                                 store_scale(quantized[r][2], row, jo, self.padded_cols, byte)
             if cutlass.const_expr(kind == NVFP4):
-                # The swizzle pads the scales to 128 rows; row r zeros rows + r, rows + r + rows, ...
                 rows = streams.shape[0]
-                padded = (rows + 127) // 128 * 128
-                for prow in cutlass.range(rows + row, padded, rows, unroll=1):
-                    for zi in cutlass.range_constexpr(self.iters):
-                        jz = self._vector(tid + zi * self.threads, rank)
-                        if (
-                            cutlass.const_expr(self._all_valid((zi + 1) * self.threads))
-                            or jz < self.vectors
-                        ):
-                            if jz % 4 == 0:
-                                store_scale(quantized[r][2], prow, jz, self.padded_cols, Int32(0))
+                zero_scale_pad(
+                    quantized[r][2],
+                    rows,
+                    self.padded_cols,
+                    cta * self.threads + tid,
+                    rows * (self.split * self.threads),
+                )
 
 
 WideResidualKernel.kernel.set_name_prefix(
-    WideResidualKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    WideResidualKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
 )
 
 
@@ -485,6 +525,7 @@ def _compile(
     groups: tuple[tuple[int, ...], ...],
     update_parts: int,
     quants: tuple[int, ...],
+    skip_bf16: tuple[bool, ...] = (False, False),
 ):
     # Sizes stay symbolic in the compiled signature (and kernel name); the kernel object
     # carries the widths it loops over.
@@ -546,6 +587,7 @@ def _compile(
         groups,
         update_parts,
         quants,
+        skip_bf16,
     )
     return cute.compile(
         kernel,
@@ -563,7 +605,317 @@ def _compile(
     )
 
 
-def _vector_ok(t: torch.Tensor, dtype: torch.dtype, size: int, device: torch.device) -> bool:
+class WideResidualRegKernel(WideResidualKernel):
+    """Register-resident WideResidualKernel when lanes == threads and iters <= 4.
+
+    Eliminates the mixed SMEM buffer, post-mix CTA barrier, and SMEM re-reads
+    while preserving exact ATen FP32 reduction order and bit-exact outputs.
+    """
+
+    def __init__(self, *args, load_batch: int = _LOAD_BATCH, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert self.lanes == self.threads and self._all_valid(self.iters * self.threads)
+        self.load_batch = load_batch
+
+    def _finish_reg(self, j, frags, n_vecs, factors, gains, keeps, sums):
+        loads = 1 if self.broadcast else self.n
+        xs = []
+        for k in range(self.n):
+            frag = cute.make_rmem_tensor((VECTOR,), Float32)
+            frag.store(frags[0 if self.broadcast else k].load())
+            xs.append(frag)
+        if self.has_write:
+            u = cute.make_rmem_tensor((VECTOR,), Float32)
+            u.store(frags[loads].load().to(Float32))
+            if self.update_parts == 2:
+                second = cute.make_rmem_tensor((VECTOR,), Float32)
+                second.store(frags[loads + 1].load().to(Float32))
+                for e in range(VECTOR):
+                    u[e] = add_rn(u[e], second[e])
+                u.store(u.load().to(BFloat16).to(Float32))
+            for k in range(self.n):
+                for e in range(VECTOR):
+                    xs[k][e] = fma_rn(u[e], gains[k], mul_rn(xs[k][e], keeps[k]))
+                if self.store:
+                    cute.autovec_copy(xs[k], n_vecs[(None, k * self.vectors + j)])
+        out_rounded = []
+        for r in range(self.num_reads):
+            mix = cute.make_rmem_tensor((VECTOR,), Float32)
+            for e in range(VECTOR):
+                mix[e] = self._mix(xs, factors[r], e)
+            rounded = cute.make_rmem_tensor((VECTOR,), BFloat16)
+            rounded.store(mix.load().to(BFloat16))
+            values = cute.make_rmem_tensor((VECTOR,), Float32)
+            values.store(rounded.load().to(Float32))
+            for i in range(VECTOR):
+                sums[r][i] = add_rn(sums[r][i], mul_rn(values[i], values[i]))
+            out_rounded.append(rounded)
+        return out_rounded
+
+    @cute.kernel
+    def kernel(
+        self,
+        streams: cute.Tensor,
+        update,
+        update2,
+        write_f,
+        retain_f,
+        new_streams,
+        read_f0: cute.Tensor,
+        weight0: cute.Tensor,
+        out0: cute.Tensor,
+        read_f1,
+        weight1,
+        out1,
+        q0,
+        q0_data,
+        q0_sf,
+        q1,
+        q1_data,
+        q1_sf,
+        factor: Float32,
+        eps: Float32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        row = cta // self.split
+        rank = cta % self.split
+        smem = cutlass.memory.SmemAllocator()
+        partial = smem.allocate_tensor(
+            Float32,
+            cute.make_layout((self.num_reads, self.lanes), stride=(self.lanes, 1)),
+            byte_alignment=16,
+        )
+        gather = smem.allocate_tensor(
+            Float32, cute.make_layout((self.num_reads, 32), stride=(32, 1)), byte_alignment=16
+        )
+        scale = smem.allocate_tensor(
+            Float32, cute.make_layout((self.num_reads,)), byte_alignment=16
+        )
+
+        reads = [(read_f0, weight0, out0)]
+        if cutlass.const_expr(self.num_reads == 2):
+            reads.append((read_f1, weight1, out1))
+        factors = [[Float32(f[k]) for k in range(self.n)] for f, _, _ in reads]
+        gains, keeps, u_vecs, n_vecs = None, None, None, None
+        if cutlass.const_expr(self.has_write):
+            gains = [Float32(write_f[k]) for k in range(self.n)]
+            keeps = [Float32(retain_f[k]) for k in range(self.n)]
+        w_vecs = [cute.zipped_divide(w, (VECTOR,)) for _, w, _ in reads]
+        weights = [[None] * self.iters for _ in range(self.num_reads)]
+        for it in cutlass.range_constexpr(self.iters):
+            jw = self._vector(tid + it * self.threads, rank)
+            for rw in cutlass.range_constexpr(self.num_reads):
+                wfrag = cute.make_rmem_tensor((VECTOR,), BFloat16)
+                cute.autovec_copy(w_vecs[rw][(None, jw)], wfrag)
+                weights[rw][it] = wfrag
+        quantized = [(q0, q0_data, q0_sf), (q1, q1_data, q1_sf)][: self.num_reads]
+        qcs = [
+            QuantConstants(kind, quantized[rq][0]) if kind != NONE else None
+            for rq, kind in enumerate(self.quants)
+        ]
+        if cutlass.const_expr(ENABLE_PDL):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+
+        s_vecs = cute.zipped_divide(streams[row, None], (VECTOR,))
+        if cutlass.const_expr(self.has_write):
+            u_vecs = [
+                cute.zipped_divide(part[row, None], (VECTOR,))
+                for part in (update, update2)[: self.update_parts]
+            ]
+            if cutlass.const_expr(self.store):
+                n_vecs = cute.zipped_divide(new_streams[row, None], (VECTOR,))
+
+        sums = [[Float32(0.0)] * VECTOR for _ in range(self.num_reads)]
+        kept = [[None] * self.iters for _ in range(self.num_reads)]
+        lb = self.load_batch
+        for batch in cutlass.range_constexpr(-(-self.iters // lb)):
+            count = min(lb, self.iters - batch * lb)
+            held = []
+            for k in cutlass.range_constexpr(count):
+                it = batch * lb + k
+                j = self._vector(tid + it * self.threads, rank)
+                frags = self._fragments()
+                self._load(j, s_vecs, u_vecs, frags)
+                held.append((it, j, frags))
+            for k in cutlass.range_constexpr(count):
+                it, j, frags = held[k]
+                out_r = self._finish_reg(j, frags, n_vecs, factors, gains, keeps, sums)
+                for r in cutlass.range_constexpr(self.num_reads):
+                    kept[r][it] = out_r[r]
+
+        for r in cutlass.range_constexpr(self.num_reads):
+            total = sums[r][0]
+            for i in cutlass.range_constexpr(1, VECTOR):
+                total = add_rn(total, sums[r][i])
+            partial[r, tid] = total
+
+        for level in cutlass.range_constexpr((self.lanes // self.run).bit_length() - 1):
+            offset = (self.lanes // 2) >> level
+            cute.arch.sync_threads()
+            for r in cutlass.range_constexpr(self.num_reads):
+                if tid < offset:
+                    partial[r, tid] = add_rn(partial[r, tid], partial[r, tid + offset])
+        cute.arch.sync_threads()
+
+        if cutlass.const_expr(self.split > 1):
+            if tid < 32:
+                peer = tid // self.run
+                own = tid % self.run
+                for ri in cutlass.range_constexpr(self.num_reads):
+                    slot = gather.iterator + (ri * 32 + rank * self.run + own)
+                    store_cluster_f32(cluster_address(slot, peer), partial[ri, own])
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            last = gather
+        else:
+            last = partial
+        if tid < 32:
+            for rj in cutlass.range_constexpr(self.num_reads):
+                row_sum = last[rj, tid]
+                for hop in cutlass.range_constexpr(5):
+                    row_sum = add_rn(
+                        row_sum, cute.arch.shuffle_sync_down(row_sum, offset=16 >> hop)
+                    )
+                if tid == 0:
+                    scale[rj] = rsqrt_approx(add_rn(mul_rn(row_sum, factor), eps))
+        cute.arch.sync_threads()
+
+        for r in cutlass.range_constexpr(self.num_reads):
+            inv = scale[r]
+            o_vecs = cute.zipped_divide(reads[r][2][row, None], (VECTOR,))
+            kind = self.quants[r]
+            for it in cutlass.range_constexpr(self.iters):
+                jo = self._vector(tid + it * self.threads, rank)
+                result = cute.make_rmem_tensor((VECTOR,), BFloat16)
+                result.fill(0.0)
+                normalize_into(
+                    result,
+                    kept[r][it].load().to(Float32),
+                    inv,
+                    w_vecs[r],
+                    jo,
+                    weights[r][it],
+                )
+                if cutlass.const_expr(not self.skip_bf16[r]):
+                    cute.autovec_copy(result, o_vecs[(None, jo)])
+                if cutlass.const_expr(kind != NONE):
+                    code, byte = self._quantize(qcs[r], result)
+                    store_codes(kind, quantized[r][1], row, jo, code)
+                    if cutlass.const_expr(kind == NVFP4):
+                        if jo % 4 == 0:
+                            store_scale(quantized[r][2], row, jo, self.padded_cols, byte)
+            if cutlass.const_expr(kind == NVFP4):
+                rows = streams.shape[0]
+                zero_scale_pad(
+                    quantized[r][2],
+                    rows,
+                    self.padded_cols,
+                    cta * self.threads + tid,
+                    rows * (self.split * self.threads),
+                )
+
+
+WideResidualRegKernel.kernel.set_name_prefix(
+    WideResidualRegKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
+@functools.cache
+def _compile_reg(
+    hidden: int,
+    streams: int,
+    has_write: bool,
+    store: bool,
+    broadcast: bool,
+    num_reads: int,
+    block: int,
+    split: int,
+    groups: tuple[tuple[int, ...], ...],
+    update_parts: int,
+    quants: tuple[int, ...],
+    skip_bf16: tuple[bool, ...] = (False, False),
+):
+    rows, width, wide, count = (
+        cute.sym_int(),
+        cute.sym_int(divisibility=VECTOR),
+        cute.sym_int(divisibility=VECTOR),
+        cute.sym_int(),
+    )
+
+    def matrix(dtype, cols, align):
+        return cute.runtime.make_fake_tensor(
+            dtype,
+            (rows, cols),
+            stride=(cute.sym_int64(divisibility=VECTOR), 1),
+            assumed_align=align,
+        )
+
+    def vector(dtype, size):
+        return cute.runtime.make_fake_compact_tensor(dtype, (size,), assumed_align=8)
+
+    def read():
+        return (vector(Float32, count), vector(BFloat16, width), matrix(BFloat16, width, 8))
+
+    write = (
+        (
+            matrix(BFloat16, width, 8),
+            matrix(BFloat16, width, 8) if update_parts == 2 else None,
+            vector(Float32, count),
+            vector(Float32, count),
+        )
+        if has_write
+        else (None, None, None, None)
+    )
+
+    def quantized(kind):
+        if kind == NONE:
+            return (None, None, None)
+        code_type = Int32 if kind == act_quant.FP8 else cutlass.Int16
+        return (
+            cute.runtime.make_fake_compact_tensor(Float32, (1,), assumed_align=4),
+            cute.runtime.make_fake_tensor(
+                code_type, (rows, cute.sym_int()), stride=(cute.sym_int64(), 1), assumed_align=4
+            ),
+            cute.runtime.make_fake_compact_tensor(cutlass.Int8, (cute.sym_int(),), assumed_align=4)
+            if kind == NVFP4
+            else None,
+        )
+
+    kernel = WideResidualRegKernel(
+        hidden,
+        streams,
+        has_write,
+        store,
+        broadcast,
+        num_reads,
+        block,
+        split,
+        groups,
+        update_parts,
+        quants,
+        skip_bf16,
+    )
+    return cute.compile(
+        kernel,
+        matrix(Float32, width if broadcast else wide, 16),
+        *write,
+        matrix(Float32, wide, 16) if store and has_write else None,
+        *read(),
+        *(read() if num_reads == 2 else (None, None, None)),
+        *quantized(quants[0]),
+        *quantized(quants[1]),
+        Float32(1.0),
+        Float32(0.0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--opt-level 2 --enable-tvm-ffi",
+    )
+
+
+def _vector_ok(t: torch.Tensor, dtype: torch.dtype, size: int, device) -> bool:
     return (
         t.dtype == dtype
         and t.shape == (size,)
@@ -578,7 +930,6 @@ def _rows_ok(t: torch.Tensor, dtype: torch.dtype, rows: int, width: int, align: 
         t.dtype == dtype
         and t.shape == (rows, width)
         and t.stride(1) == 1
-        and t.stride(0) >= 0
         and t.stride(0) % VECTOR == 0
         and t.data_ptr() % align == 0
     )
@@ -681,8 +1032,15 @@ def launch_wide_residual_reads(
     ):
         return None
     tokens, n, hidden = streams.shape
-    block = vectorized_row_block(tokens, hidden)
     device = streams.device
+    if _SM107_FAST_WR and is_sm107(device) and len(reads) == 2 and hidden <= 8192:
+        block = (
+            _SM107_WR_REG_LARGE_BLOCK
+            if (_SM107_WR_REG and tokens <= _SM107_WR_REG_MAX_M)
+            else min(max(128, vectorized_row_block(tokens, hidden) or 128), 256)
+        )
+    else:
+        block = vectorized_row_block(tokens, hidden)
     broadcast = n > 1 and streams.stride(1) == 0
     source = (
         streams[:, 0]
@@ -734,19 +1092,46 @@ def launch_wide_residual_reads(
     quants = tuple(quants_list)
     # A pending write materializes the streams before the reference mixes them.
     groups = mix_groups(tokens, broadcast and pending is None, n)
-    kernel = _compile(
-        hidden,
-        n,
-        pending is not None,
-        store,
-        broadcast,
-        len(reads),
-        block,
-        row_split(tokens),
-        groups,
-        parts,
-        quants,
+    use_reg = (
+        _SM107_WR_REG
+        and is_sm107(device)
+        and _SM107_WR_REG_MIN_M <= tokens <= _SM107_WR_REG_MAX_M
+        and len(reads) == 2
+        and n <= 8
+        and not broadcast
+        and hidden % (block * VECTOR) == 0
+        and hidden // (block * VECTOR) <= 8
     )
+    if use_reg:
+        kernel = _compile_reg(
+            hidden,
+            n,
+            pending is not None,
+            store,
+            broadcast,
+            len(reads),
+            block,
+            row_split(tokens),
+            groups,
+            parts,
+            quants,
+            (False, False),
+        )
+    else:
+        kernel = _compile(
+            hidden,
+            n,
+            pending is not None,
+            store,
+            broadcast,
+            len(reads),
+            block,
+            row_split(tokens),
+            groups,
+            parts,
+            quants,
+            (False, False),
+        )
     second = (*reads[1], outs[1]) if len(reads) == 2 else (None, None, None)
     kernel(
         source,
