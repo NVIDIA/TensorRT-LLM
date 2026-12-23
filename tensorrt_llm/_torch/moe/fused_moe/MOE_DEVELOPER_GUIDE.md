@@ -527,10 +527,11 @@ Activation is **declared, never class-inspected** (`activation.py`):
 ### Scheduler / EPLB Constraints
 
 The [loader factory](moe_load_balancer.py) uses [mode selection](../core/moe_load_balancer.py)
-to create one manager per model on each rank. All modes share the
-[manager lifecycle](../core/eplb/base.py) and [active context](../core/eplb/context.py).
+to create one load balancer per model on each rank. All modes share the
+[load balancer lifecycle](../core/eplb/base.py) and [active context](../core/eplb/context.py).
 [Standard EPLB](../core/eplb/standard/) handles both static and online placement.
-The factory keeps the V1 imports available and assembles warmup, dynamic and adaptive resources.
+The factory, warmup placement, per-layer dynamic EPLB and adaptive EPLB live in `fused_moe/`.
+The factory module also preserves the existing V1 imports.
 
 Selection checks the deployment and the leaf's declared capabilities, including
 `supports_eplb`, `supports_per_layer_dynamic_eplb` and `supports_adaptive_eplb`.

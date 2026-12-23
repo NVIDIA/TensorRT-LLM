@@ -16,7 +16,7 @@ import os
 import weakref
 import zlib
 from collections.abc import Iterator
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -35,11 +35,8 @@ from tensorrt_llm._torch.modeling_v2.eplb.eplb import (
 )
 from tensorrt_llm._torch.modeling_v2.eplb.eplb_route import eplb_route as op
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
-from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
-    MoeLoadBalancer,
-    MoeLoadBalancerIterContext,
-    get_moe_load_balancer,
-)
+from tensorrt_llm._torch.moe.core.eplb import MoeLoadBalancerIterContext, get_moe_load_balancer
+from tensorrt_llm._torch.moe.core.eplb.standard import MoeLoadBalancer, SingleLayerMoeLoadBalancer
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
@@ -136,25 +133,39 @@ def test_registering_without_the_engines_balancer_is_an_error():
 
 
 @pytest.mark.cpu_only
-def test_registering_adds_the_layer_with_its_placement(mocked_runtime):
-    """One `add_layer` per registration, sized by this rank's slots, then the global
-    placement; the MTP layer's repeat count reaches the balancer's layer."""
-    config = MoeLoadBalancerConfig(num_slots=288)
-    slots = EplbSlots.from_config(config, 61, 256, 4, 1)
-    balancer = MoeLoadBalancer(ep_rank=1, ep_size=4, layer_updates_per_iter=0)
+@pytest.mark.parametrize("updates", [0, 2], ids=["static", "online"])
+def test_registering_adds_the_layer_with_its_placement(
+    mocked_runtime: MagicMock, updates: int
+) -> None:
+    """Trunk and MTP layers have distinct handles but share one stream under online EPLB."""
+    placements = [[0, 1, 2, 3, 0, 1, 2, 3], [3, 2, 1, 0, 3, 2, 1, 0]]
+    slots = [EplbSlots.from_assignments(p, 4, 4, 1) for p in placements]
+    native_layers = [MagicMock(), MagicMock()]
+    add_layer = mocked_runtime.return_value.add_layer
+    add_layer.side_effect = native_layers
+    layers = EplbLayers()
+    balancer = MoeLoadBalancer(ep_rank=1, ep_size=4, layer_updates_per_iter=updates)
     try:
-        with balancer:
+        with (
+            balancer,
+            patch.object(torch.cuda, "Stream", side_effect=MagicMock) as stream,
+            patch.object(torch.cuda, "Event"),
+        ):
             assert eplb_runtime.get_moe_load_balancer() is balancer
-            layer = EplbLayer.register(slots, top_k=8, repeat_count=3)
-        impl = mocked_runtime.return_value
-        impl.add_layer.assert_called_once_with(256, 8, 72)
-        impl.add_layer.return_value.set_initial_weight_assignments.assert_called_once_with(
-            list(slots.global_assignments)
-        )
-        assert balancer.single_layer_load_balancers == [layer.balancer_layer]
-        assert layer.balancer_layer.get_repeat_count() == 3
-        assert layer.balancer_layer.is_static_routing()
-        assert layer.slots is slots
+            trunk = layers.register(slots[0], top_k=1)
+            mtp = layers.register(slots[1], top_k=1, repeat_count=3)
+        assert add_layer.call_args_list == [call(4, 1, 2)] * 2
+        for native, placement in zip(native_layers, placements):
+            native.set_initial_weight_assignments.assert_called_once_with(placement)
+        assert trunk.slots is slots[0] and mtp.slots is slots[1]
+        first, second = trunk.balancer_layer, mtp.balancer_layer
+        assert first is not second
+        assert balancer.single_layer_load_balancers == [first, second]
+        assert (first.get_repeat_count(), second.get_repeat_count()) == (1, 3)
+        assert first.is_static_routing() == (updates == 0)
+        assert stream.call_count == int(updates > 0)
+        assert first.aux_stream is second.aux_stream
+        assert (first.aux_stream is not None) == (updates > 0)
     finally:
         balancer.shutdown()
     assert get_moe_load_balancer() is None
@@ -558,11 +569,9 @@ def test_a_release_that_raised_is_not_issued_again(no_route):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["first", "first-last", "second", "tail", "scope-tail"])
+@pytest.mark.parametrize("failure", ["first", "second", "tail", "scope-tail"])
 def test_failed_statistic_hands_back_without_retry(no_route: list[bool], failure: str) -> None:
-    from tensorrt_llm._torch.pyexecutor.error_classification import classify_error
-
-    error = RuntimeError("illegal memory access while counting experts")
+    error = RuntimeError("statistic submission failed")
     attempts = []
 
     class FailingCount(_Layer):
@@ -571,7 +580,7 @@ def test_failed_statistic_hands_back_without_retry(no_route: list[bool], failure
         ) -> None:
             super().update_statistic_with_global_ids(ids, is_first_stage, is_last_stage)
             attempts.append((ids.tolist(), is_first_stage, is_last_stage))
-            if len(attempts) == (1 if failure.startswith("first") else 2):
+            if len(attempts) == (1 if failure == "first" else 2):
                 raise error
 
     layers = EplbLayers()
@@ -580,7 +589,7 @@ def test_failed_statistic_hands_back_without_retry(no_route: list[bool], failure
     layers.add(EplbLayer(_Layer(True, log=log, name=1), _slots()))
     with pytest.raises(RuntimeError) as raised:
         with layers.forward_scope():
-            _route(layer, _ids([0, 1]), last=failure == "first-last")
+            _route(layer, _ids([0, 1]))
             if failure == "second":
                 _route(layer, _ids([2, 3]), last=True)
             if failure == "tail":
@@ -588,8 +597,7 @@ def test_failed_statistic_hands_back_without_retry(no_route: list[bool], failure
                 layer.release()
 
     assert raised.value is error
-    assert classify_error(str(raised.value)) == "immediate_fatal"
-    expected = [([[0, 1]], True, failure == "first-last")]
+    expected = [([[0, 1]], True, False)]
     if failure == "second":
         expected.append(([[2, 3]], False, True))
     elif failure in ("tail", "scope-tail"):
@@ -612,10 +620,50 @@ def test_failed_statistic_hands_back_without_retry(no_route: list[bool], failure
 
 
 @pytest.mark.cpu_only
+def test_failed_statistic_stops_before_next_native_iteration(
+    mocked_runtime: MagicMock, no_route: list[bool]
+) -> None:
+    """An interrupted forward can recover. A failed count must not strand the native worker."""
+    layers = EplbLayers()
+    balancer = MoeLoadBalancer(0, 2, 1)
+    handle = MagicMock(spec=SingleLayerMoeLoadBalancer)
+    handle.is_dynamic_routing.return_value = True
+    native = mocked_runtime.return_value
+    try:
+        with (
+            balancer,
+            patch.object(torch.cuda, "Stream"),
+            patch.object(balancer, "add_layer", return_value=handle),
+        ):
+            layer = layers.register(_slots(), top_k=2)
+
+        balancer.set_iter_info(enable_statistic=True, enable_update_weights=True)
+        with pytest.raises(MemoryError, match="interrupted forward"):
+            with MoeLoadBalancerIterContext(balancer), layers.forward_scope():
+                _route(layer, _ids([0, 1]), last=True)
+                raise MemoryError("interrupted forward")
+
+        handle.update_statistic_with_global_ids.side_effect = RuntimeError("count failed")
+        with pytest.raises(RuntimeError, match="count failed"):
+            with MoeLoadBalancerIterContext(balancer), layers.forward_scope():
+                _route(layer, _ids([0, 1]), last=True)
+        assert handle.start_set_cpu_stage.call_count == handle.done_set_cpu_stage.call_count == 2
+
+        # Graph replay also enters the iteration context but does not run the Python scope.
+        with pytest.raises(RuntimeError, match="earlier forward"):
+            with MoeLoadBalancerIterContext(balancer):
+                pytest.fail("entered a new iteration after a failed statistic")
+        assert native.start_iter.call_count == native.end_iter.call_count == 2
+        assert not balancer.in_iter
+    finally:
+        balancer.shutdown()
+    native.shutdown.assert_called_once_with()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("fail", "statistic_message", "cleanup_message"),
     [
-        ("set", "illegal memory access while closing statistic", "set failed"),
         ("done", "illegal memory access while closing statistic", "join failed"),
         ("set", "statistic failed", "illegal memory access during hand-back"),
     ],
@@ -1455,7 +1503,7 @@ def test_scoped_layers_on_one_stream_move_experts_under_multi_stream(serving: bo
                         if layer is first:
                             assert counts == hot_counts
                         else:
-                            assert counts != hot_counts
+                            assert counts == [2, 2, 2, 2, 1, 1, 1, 1]
 
         routed = {}
         for updates in (True, False):

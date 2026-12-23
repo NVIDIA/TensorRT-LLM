@@ -56,8 +56,6 @@ class MoeLoadBalancer(BaseMoeLoadBalancer):
             warmup_placement: Optional ``WarmupPlacementController`` that re-places the experts
                 of the static layers during warmup, then freezes (needs static routing).
         """
-        if layer_updates_per_iter < 0:
-            raise ValueError("layer_updates_per_iter must be non-negative")
         if warmup_placement is not None and layer_updates_per_iter > 0:
             raise ValueError(
                 "warmup placement keeps the layers static; it needs layer_updates_per_iter == 0"
@@ -78,6 +76,7 @@ class MoeLoadBalancer(BaseMoeLoadBalancer):
 
         self.iter_id = 0
         self.in_iter = False
+        self._invalid = False
 
         self.enable_statistic = False
         self.enable_update_weights = False
@@ -201,10 +200,22 @@ class MoeLoadBalancer(BaseMoeLoadBalancer):
             raise RuntimeError("Cannot reconfigure EPLB mask while an iteration is active")
         self.load_balancer_impl.reconfigure_mask_only(list(dead_ranks))
 
-    def start_iter(self):
+    def invalidate(self) -> None:
+        """Disallow new iterations when a forward cannot guarantee consistent placement."""
+        self._invalid = True
+
+    def start_iter(self) -> None:
+        """Start an iteration unless an earlier forward invalidated the load balancer.
+
+        Raises:
+            RuntimeError: If a forward left the placement or layer ownership uncertain.
         """
-        Start a new iteration.
-        """
+        # Each queued iteration requires a hand-back from layer zero.
+        if self._invalid:
+            raise RuntimeError(
+                "An earlier forward failed to finish online EPLB statistics or cleanup. "
+                "Recreate the load balancer before starting another iteration."
+            )
         assert not self.in_iter, "already in forward"
         self.in_iter = True
         self.load_balancer_impl.start_iter(

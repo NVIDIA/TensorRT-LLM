@@ -44,7 +44,7 @@ from ...kernels.moe.dep_nvfp4_stage import (
 )
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import HostMoeTensorSharer
+    from tensorrt_llm._torch.moe.core.eplb.standard import HostMoeTensorSharer
 
 _SF_VEC = 16
 _GATE_UP_INTERLEAVE = 16
@@ -599,6 +599,7 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             self.initial_local_expert_ids = list(range(first, first + count))
         else:
             from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbSlots
+            from tensorrt_llm._torch.moe.core.eplb import get_moe_load_balancer
 
             if (
                 config.mode != "standard"
@@ -623,10 +624,6 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             )
             pre_split_local_size = None
             if mapping.has_pp():
-                from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
-                    get_moe_load_balancer,
-                )
-
                 balancer = get_moe_load_balancer()
                 if balancer is not None:
                     if not getattr(balancer, "_k31_pp_shm_split", False):
@@ -648,10 +645,7 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             sharer = self.layer_load_balancer.host_tensor_sharer
             if sharer is not None and sharer.local_size < self.ep_size:
                 # GPU copy engines can read peer Grace DRAM mappings across the NVLink domain.
-                from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
-                    MoeLoadBalancer,
-                    get_moe_load_balancer,
-                )
+                from tensorrt_llm._torch.moe.core.eplb.standard import MoeLoadBalancer
 
                 manager = get_moe_load_balancer()
                 assert isinstance(manager, MoeLoadBalancer)

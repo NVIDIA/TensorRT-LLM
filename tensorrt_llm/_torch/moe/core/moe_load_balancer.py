@@ -13,43 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Resolve the deployment's EPLB mode and preserve the shared engine's original imports."""
+"""Resolve the EPLB mode for a deployment."""
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-from tensorrt_llm._torch.utils import EventType
 from tensorrt_llm.mapping import Mapping
 
-from .eplb import (
-    BaseMoeLoadBalancer,
-    GenerationProgress,
-    MoeLayerLoadBalancer,
-    MoeLoadBalancerIterContext,
-    get_moe_load_balancer,
-    moe_load_balancer_add_single_layer,
-    moe_load_balancer_set_repeated_for_next_layer,
-)
-from .eplb.context import _current_moe_load_balancer
-from .eplb.standard import HostMoeTensorSharer, MoeLoadBalancer, SingleLayerMoeLoadBalancer
-from .eplb.standard.layer import _tensor_to_weight
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
 
 __all__ = [
     "MOE_LOAD_BALANCER_MODES",
-    "BaseMoeLoadBalancer",
-    "EventType",
-    "GenerationProgress",
-    "HostMoeTensorSharer",
-    "MoeLayerLoadBalancer",
-    "MoeLoadBalancer",
-    "MoeLoadBalancerIterContext",
-    "SingleLayerMoeLoadBalancer",
-    "_current_moe_load_balancer",
-    "_tensor_to_weight",
     "adaptive_only_moe_model_arch_list",
-    "get_moe_load_balancer",
-    "moe_load_balancer_add_single_layer",
     "moe_load_balancer_mode",
-    "moe_load_balancer_set_repeated_for_next_layer",
     "moe_model_arch_list",
     "per_layer_dynamic_only_moe_model_arch_list",
 ]
@@ -94,7 +70,7 @@ adaptive_only_moe_model_arch_list = [
 ]
 
 # Architectures the engine balances under per-layer dynamic EPLB only: their MoE
-# layers bind their own weights to its arena (per_layer_dynamic_eplb/live_planes.py).
+# layers bind their own weights to its arena (fused_moe/per_layer_dynamic_eplb/live_planes.py).
 per_layer_dynamic_only_moe_model_arch_list = [
     "KimiK31ForConditionalGeneration",
 ]
@@ -120,12 +96,11 @@ def _balances_architecture(architecture: Optional[str], mode: str) -> bool:
 MOE_LOAD_BALANCER_MODES = frozenset({"static", "online", "per_layer_dynamic", "adaptive"})
 
 
-def moe_load_balancer_mode(model_config, mapping: Optional[Mapping]) -> Optional[str]:
+def moe_load_balancer_mode(model_config: "ModelConfig", mapping: Mapping | None) -> str | None:
     """Return the EPLB mode the engine runs this model with, or None.
 
-    ``maybe_create_moe_load_balancer`` creates a balancer exactly when this
-    returns a mode, so code that decides before the model is built, such as
-    the modeling_v2 resolver, agrees with the loader on whether EPLB runs.
+    The Modeling V2 resolver and the loader use the same mode selection.
+    The loader also rejects unsupported explicit configurations before it creates the load balancer.
 
     Args:
         model_config: The model's ``ModelConfig``. Its ``moe_load_balancer``
@@ -133,17 +108,12 @@ def moe_load_balancer_mode(model_config, mapping: Optional[Mapping]) -> Optional
         mapping: The mapping the model is built with.
 
     Returns:
-        ``"static"`` for standard EPLB that keeps its initial placement
-        (``layer_updates_per_iter == 0``), ``"online"`` for standard EPLB
-        that updates layers, ``"per_layer_dynamic"`` for per-layer dynamic
-        EPLB, ``"adaptive"`` for adaptive EPLB, and None when no balancer is
-        created: no ``moe_load_balancer`` config, an architecture the mode
-        does not balance (outside ``moe_model_arch_list``, or of
-        ``adaptive_only_moe_model_arch_list`` or
-        ``per_layer_dynamic_only_moe_model_arch_list`` under another mode
-        than its own), a single EP rank, smart routing
-        (``moe_cluster_size > 1``), or per-layer dynamic EPLB with MoE TP
-        (``moe_tp_size != 1``).
+        Standard EPLB uses ``"static"`` for zero updates and ``"online"`` for a positive count.
+        Other modes return ``"per_layer_dynamic"`` or ``"adaptive"``.
+        Missing settings, unsupported architectures and incompatible parallel layouts return None.
+
+    Raises:
+        ValueError: If an eligible standard configuration has a negative ``layer_updates_per_iter``.
     """
     config = model_config.moe_load_balancer
     if config is None or mapping is None:

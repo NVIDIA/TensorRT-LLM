@@ -3,10 +3,10 @@
 """CPU tests of the Kimi K3.1 dep16 target's adaptive EPLB bridge (``adaptive_eplb.py``).
 
 The tests run the bridge and shared adaptive EPLB helpers on stand-in objects.
-They cover the active balancer, the capacity check under ``balance`` off, the weight slots per rank, the layer
-registration, the layer's slot planes, the three hand-offs to the dispatch router (the route of a
-launch, the count of the generation rows of a mixed step and the route op for a launch without
-the adaptive route) and the MoE chunk of ``modeling.py`` that makes them, staged or in its bucket.
+They check the active load balancer, capacity with ``balance`` off, slots per rank, layer
+registration and slot planes. The MoE chunk in ``modeling.py`` runs staged or in its bucket.
+Both paths check the launch route, the generation row count for mixed steps and the route
+op when adaptive routing is off.
 """
 
 import __future__

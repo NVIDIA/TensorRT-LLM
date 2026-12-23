@@ -6,17 +6,21 @@ import os
 from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Optional
 
+from tensorrt_llm._torch.moe.core.eplb import (
+    BaseMoeLoadBalancer, GenerationProgress, MoeLayerLoadBalancer,
+    MoeLoadBalancerIterContext, get_moe_load_balancer,
+    moe_load_balancer_add_single_layer,
+    moe_load_balancer_set_repeated_for_next_layer)
 from tensorrt_llm._torch.moe.core.eplb.context import \
     _current_moe_load_balancer as _current_moe_load_balancer
+from tensorrt_llm._torch.moe.core.eplb.standard import (
+    HostMoeTensorSharer, MoeLoadBalancer, SingleLayerMoeLoadBalancer)
+from tensorrt_llm._torch.moe.core.eplb.standard.layer import \
+    _tensor_to_weight as _tensor_to_weight
 from tensorrt_llm._torch.moe.core.moe_load_balancer import (
-    MOE_LOAD_BALANCER_MODES, BaseMoeLoadBalancer, GenerationProgress,
-    HostMoeTensorSharer, MoeLayerLoadBalancer, MoeLoadBalancer,
-    MoeLoadBalancerIterContext, SingleLayerMoeLoadBalancer,
-    _balances_architecture, _tensor_to_weight,
-    adaptive_only_moe_model_arch_list, get_moe_load_balancer,
-    moe_load_balancer_add_single_layer, moe_load_balancer_mode,
-    moe_load_balancer_set_repeated_for_next_layer, moe_model_arch_list,
-    per_layer_dynamic_only_moe_model_arch_list)
+    MOE_LOAD_BALANCER_MODES, _balances_architecture,
+    adaptive_only_moe_model_arch_list, moe_load_balancer_mode,
+    moe_model_arch_list, per_layer_dynamic_only_moe_model_arch_list)
 from tensorrt_llm._torch.utils import EventType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -36,7 +40,6 @@ __all__ = [
     "MoeLoadBalancer",
     "MoeLoadBalancerIterContext",
     "SingleLayerMoeLoadBalancer",
-    "_tensor_to_weight",
     "adaptive_only_moe_model_arch_list",
     "get_moe_load_balancer",
     "maybe_create_moe_load_balancer",
@@ -129,12 +132,6 @@ def maybe_create_moe_load_balancer(
             logger.info("Created adaptive MoE LoadBalancer, num_slots=%s...",
                         config.num_slots)
         elif mode == "standard":
-            if config.layer_updates_per_iter > 0:
-                # TODO: remove this when supported.
-                # cpu_arch = platform.machine().lower()
-                # assert cpu_arch == 'aarch64', "online load balancer only support aarch64, e.g. GB200 now, x86 coming soon."
-                pass
-
             warmup_placement = _create_warmup_placement(model_config, ep_rank,
                                                         ep_size)
             moe_load_balancer = MoeLoadBalancer(

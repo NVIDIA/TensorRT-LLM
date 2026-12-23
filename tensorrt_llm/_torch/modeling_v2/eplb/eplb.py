@@ -79,7 +79,7 @@ from torch import nn
 from tensorrt_llm._torch.modeling_v2._router_index import moe_eplb_mode
 from tensorrt_llm._torch.modeling_v2.eplb.eplb_route import eplb_route
 from tensorrt_llm._torch.moe.core.eplb import get_moe_load_balancer
-from tensorrt_llm._torch.moe.core.eplb.standard import SingleLayerMoeLoadBalancer
+from tensorrt_llm._torch.moe.core.eplb.standard import MoeLoadBalancer, SingleLayerMoeLoadBalancer
 
 
 def eplb_mode(model_config) -> Optional[str]:
@@ -227,39 +227,26 @@ class EplbLayers:
     """The MoE layers a target registers with the engine's load balancer, in the order
     they run, and the scope of one forward over them.
 
-    Under online EPLB the balancer hands the layers to the GPU in that order on every
-    forward, and turns to a layer only once the forward has handed the one before it
-    back (`EplbLayer.release`). The GPU waits for a layer whose turn has not come, and
-    the balancer for a layer the forward leaves open -- and with it the next forward. A
-    target runs every forward inside `forward_scope`, which keeps the order whatever
-    the forward does:
+    Online EPLB requires a `forward_scope` around each forward. Other modes use a null scope.
+    A layer's first `prepare` or `call` returns earlier open layers in registration order.
+    The outermost scope returns all remaining layers and joins their shared stream even if
+    the forward raises. This includes unused layers, such as an MTP layer that drafted nothing.
 
-    * A layer's first `prepare` or `call` of a forward first hands back, in order,
-      every earlier layer the forward has not: one the forward did not run, as an MTP
-      layer that drafted nothing, or one its target did not release.
-    * Leaving the scope hands back every layer still open, in order, also when the
-      forward raised -- an error the engine recovers from, as a first out-of-memory,
-      then leaves no layer waiting -- and joins the balancer's stream back into the
-      forward's.
-    * If a statistic, hand-back or stream join fails, later scopes reject the
-      forward because the balancer state is uncertain.
-
-    The layers share one stream for the balancer's side of each forward, as the
-    built-in MoE's layers share theirs: each layer's wait and hand-back run on it in
-    the order the layers run, while the forward's stream goes on, and the forward's
-    stream joins it once, at the end of the scope. Without online EPLB the scope does
-    nothing.
+    If a global statistic, hand-back or join fails, the load balancer rejects new iterations
+    before the native worker can wait for another hand-back. A successful hand-back alone
+    does not guarantee that every rank applied the same statistic.
     """
 
     def __init__(self) -> None:
         self._layers: list[EplbLayer] = []
         self._stream: Optional[torch.cuda.Stream] = None
+        self._balancer: weakref.ReferenceType[MoeLoadBalancer] | None = None
         self._online = False
         # Layers [0, _next) have been handed back this forward. Scopes nest, and only
         # the outermost ends the forward.
         self._next = 0
         self._depth = 0
-        # Keep later scopes out until statistics, hand-back and stream joins succeed.
+        # A failed cleanup or global statistic leaves this registry unusable.
         self._failed = False
 
     def register(
@@ -290,6 +277,8 @@ class EplbLayers:
             # Made once, while the model is built: a stream created inside a graph
             # capture is not capturable.
             self._stream = torch.cuda.Stream()
+            if isinstance(balancer, MoeLoadBalancer):
+                self._balancer = weakref.ref(balancer)
         return self.add(
             EplbLayer.register(slots, top_k, repeat_count, view=view, aux_stream=self._stream)
         )
@@ -329,8 +318,8 @@ class EplbLayers:
     def _scope(self) -> Iterator[None]:
         if self._failed:
             raise RuntimeError(
-                "an earlier forward failed during online EPLB statistics, layer hand-back "
-                "or stream join. The load balancer cannot safely run another forward."
+                "an earlier forward could not hand every EPLB layer back, join its stream "
+                "or complete its statistic. The load balancer cannot safely run another forward."
             )
         self._depth += 1
         try:
@@ -338,7 +327,13 @@ class EplbLayers:
         finally:
             self._depth -= 1
             if self._depth == 0:
-                self._end_forward()
+                try:
+                    self._end_forward()
+                finally:
+                    if self._failed and self._balancer is not None:
+                        balancer = self._balancer()
+                        if balancer is not None:
+                            balancer.invalidate()
 
     def _hand_back_before(self, stop: int) -> None:
         """Hand back, in order, every layer before `stop` that this forward has not."""
@@ -358,7 +353,10 @@ class EplbLayers:
                 layer._join()
 
     def _end_forward(self) -> None:
-        """Hand back unused layers and join released layers even if the final count fails."""
+        """Finish the open global statistic, return all layers and join their streams.
+
+        Keep the registry closed if the statistic or cleanup fails.
+        """
         self._failed = True
         # Only the next layer can still have an open statistic.
         current = self._layers[self._next] if self._next < len(self._layers) else None
@@ -658,7 +656,7 @@ class EplbLayer:
         layer refuses to go back to the balancer without it.
 
         Every rank routes every round, so every rank gets it on the same call."""
-        if not (self.online and self.alltoall and self._count_state == "closed" and not self._gathered):
+        if not (self.online and self.alltoall) or self._count_state != "closed" or self._gathered:
             return None
         self._handed = True
         return self.balancer_layer.get_local_statistic_tensor()

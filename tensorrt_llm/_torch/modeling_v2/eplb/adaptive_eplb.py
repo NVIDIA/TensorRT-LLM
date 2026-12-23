@@ -45,7 +45,7 @@ class AdaptiveEplbBackendModule(AdaptiveEplbModule):
 
 
 def adaptive_eplb_balancer(num_experts: int) -> Optional[Any]:
-    """Return the active adaptive balancer, or None if balancing is off.
+    """Return the active adaptive load balancer, or None if absent or disabled.
 
     Check capacity even with ``balance: off``. The layer still needs a home
     slot for each expert. An invalid capacity raises ``ValueError``.

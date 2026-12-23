@@ -352,12 +352,12 @@ def draft_core(monkeypatch: pytest.MonkeyPatch) -> _Core:
     """Run the R1 MTP chunk loop on CPU, recording the slot IDs read by each expert call."""
     core = _Core([])
     core.model_config = SimpleNamespace(
+        moe_max_num_tokens=2,
         pretrained_config=SimpleNamespace(
             n_group=1, topk_group=1, num_experts_per_tok=1, routed_scaling_factor=1.0
-        )
+        ),
     )
     core.dims = SimpleNamespace(moe_tp=1, moe_tp_rank=0, moe_ep=2, moe_ep_rank=0)
-    monkeypatch.setattr(M, "_MOE_MAX_T", 2)
     monkeypatch.setattr(M, "cublas_mm", lambda chunk, *args: chunk)
     monkeypatch.setattr(M, "noaux_tc_op", lambda logits, *args: (logits, logits.int()))
     monkeypatch.setattr(eplb_runtime, "eplb_route", lambda ids, layer, offset: ids + 1)
@@ -525,6 +525,7 @@ def test_online_post_load_builds_views_on_the_registered_storage(
     )
     assert handle.host_tensor_sharer.finalized == 1
     core.model_config.pretrained_config.max_position_embeddings = 1
+    core.use_moe_alltoall = M._moe_alltoall(core.model_config.mapping)
     core._rope_tables = lambda *args: None
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: None)
     monkeypatch.setattr(M, "_residual_norm", lambda core: None)
@@ -536,8 +537,9 @@ def test_online_post_load_builds_views_on_the_registered_storage(
     assert set(registered) == {
         (local, name) for local in range(core.dims.local_slots) for name in names
     }
-    for value, name in enumerate(names, start=7):
-        registered[0, name].fill_(value)
+    for local in range(core.dims.local_slots):
+        for index, name in enumerate(names):
+            registered[local, name].fill_(local * len(names) + index + 1)
     old_weights = old_layers[i].moe
     assert old_weights is not None
     for target in (core._prefill, core._decode):
@@ -552,9 +554,11 @@ def test_online_post_load_builds_views_on_the_registered_storage(
             ("out1_scale", weights.fc1_scale_c),
             ("out2_scale", weights.fc2_alpha),
         ):
-            slot = registered[0, name]
-            assert operand[0].data_ptr() == slot.data_ptr()
-            assert torch.equal(operand[0].view(slot.dtype), slot)
+            for local in range(core.dims.local_slots):
+                slot = registered[local, name]
+                assert operand[local].data_ptr() == slot.data_ptr()
+                expected = local * len(names) + names.index(name) + 1
+                assert torch.all(operand[local].view(slot.dtype) == expected)
 
 
 def test_nvfp4_layer_binds_final_slot_scales_and_uses_shared_launcher(nvfp4_layer, monkeypatch):

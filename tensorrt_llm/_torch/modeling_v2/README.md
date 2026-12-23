@@ -698,6 +698,8 @@ ModelCore does three more, and its innermost step target(s) declare
    The outermost scope returns the remaining layers in registration order, even if the forward raises.
    The native worker waits for the first and last layers and those it updates.
    A missing hand-back can stall the next forward.
+   If a global statistic fails, the scope still attempts to return the layers and join the stream.
+   A failed global statistic or cleanup prevents the load balancer from queuing another iteration.
    A ModelCore can nest its forward scope inside one that also covers the draft steps.
    The outer scope then returns the draft layer even if the worker drafts nothing.
    Place the two ends of each layer's hand-over around its own work:

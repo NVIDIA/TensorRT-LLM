@@ -317,10 +317,8 @@ class K31DepMxfp4MegaMoeExperts(nn.Module):
             slots = EplbSlots.from_config(
                 config, layer_idx, num_experts, self.ep_size, self.ep_rank
             )
-            from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
-                MoeLoadBalancer,
-                get_moe_load_balancer,
-            )
+            from tensorrt_llm._torch.moe.core.eplb import get_moe_load_balancer
+            from tensorrt_llm._torch.moe.core.eplb.standard import MoeLoadBalancer
 
             manager = get_moe_load_balancer()
             if not isinstance(manager, MoeLoadBalancer):

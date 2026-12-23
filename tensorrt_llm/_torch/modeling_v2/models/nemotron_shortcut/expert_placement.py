@@ -78,7 +78,7 @@ def create_placements(
     topk: int,
     layer_ids: Iterable[int] | None = None,
 ) -> tuple[EplbLayers, dict[str, EplbLayer]]:
-    """Register local routed MoE layers in execution order through the shared catalog interface.
+    """Register local routed MoE layers in execution order with the EPLB load balancer.
 
     Args:
         model_config: Model configuration carrying mapping, spec, and load balancer settings.
