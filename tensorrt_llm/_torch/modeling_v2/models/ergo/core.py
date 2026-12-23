@@ -685,6 +685,7 @@ class LayerTarget:
     _bind_context_batch = False
     _group_context_qk = False
     _use_prefill_experts = False
+    _use_row_join = False
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
     _verify_rows = range(0)
@@ -733,6 +734,7 @@ class LayerTarget:
         self._projections: DecodeProjectionPlan | None = None
         self._shared_projection: SharedProjectionPlan | None = None
         self._collective = None
+        self._row_join = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
         self._expert_ranks = mapping.moe_ep_size
@@ -765,9 +767,20 @@ class LayerTarget:
                 offset = 0 if self._replica_plan is not None else d.expert_offset
                 local = d.local_slots if self._replica_plan is not None else d.local_experts
                 self._collective = CollectiveResidualPlan.build(
-                    mapping, cfg.rms_norm_eps, offset, local, enable_pdl=self._enable_pdl
+                    mapping,
+                    cfg.rms_norm_eps,
+                    offset,
+                    local,
+                    enable_pdl=self._enable_pdl,
+                    whole_rows=self._use_row_join
+                    and d.replica_offset is not None
+                    and d.local_slots == 64
+                    and core.model_config.use_cuda_graph,
                 )
                 self._collective_rows = self._collective.max_tokens
+                if self._collective.whole_rows is not None:
+                    core.add_module("_row_exchange", self._collective.whole_rows)
+                    self._row_join = self._collective.for_balanced_slots()
                 if self._replica_plan is not None:
                     self._collective_rows = min(self._collective_rows, MAX_REPLICA_ROWS)
         self._tp16_prefill = False
@@ -995,7 +1008,7 @@ class LayerTarget:
             h = inputs_embeds
         h = h.float()
         num_tokens = h.shape[0]
-        collective = self._collective if 0 < num_tokens <= self._collective_rows else None
+        short_join = self._collective if 0 < num_tokens <= self._collective_rows else None
         attn_out = torch.empty([num_tokens, d.q_width], dtype=dtype, device=h.device)
         dp_sizes = core._dp_sizes(attn_metadata, num_tokens)
         context_plan, context_chunks = (
@@ -1046,7 +1059,22 @@ class LayerTarget:
             )
         )
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
+        # The joint projection keeps the full-grid exchange off concurrent auxiliary streams.
+        whole_rows = (
+            captured
+            and pdl
+            and self._row_join is not None
+            and self._balance_plan is not None
+            and num_tokens in self._balance_rows
+            and self._shared_projection is not None
+            and num_tokens in self._shared_projection.rows
+            and num_tokens in self._verify_rows
+            and not attn_metadata.num_contexts
+            and not attn_metadata.is_spec_dec_tree
+            and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
+        )
         for i, L in enumerate(self._layers):
+            collective = self._row_join if whole_rows and L.router is not None else short_join
             # --- attention
             if projected is not None:
                 attn_out = projected(x, attn_out, i)

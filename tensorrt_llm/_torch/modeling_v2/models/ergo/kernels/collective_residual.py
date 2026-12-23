@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tensor-parallel BF16 sums with an FP32 residual join on SM103.
 
-Each CTA cycles through three regions: publish in the current region, clear the one two
+The cluster kernel uses three regions: publish in the current region, clear the one two
 steps ahead, and wait for every peer before advancing. One-shot transport broadcasts each
 partial; two-shot transport assigns each column tile to an owner that broadcasts its sum.
-A model's invocations must be ordered on device, in the same sequence on every rank.
+The TP8 whole-row kernel uses two regions and clears each slot on consumption. All
+invocations must be ordered on device, in the same sequence on every rank.
 """
 
 import cuda.bindings.driver as cuda
@@ -29,7 +30,9 @@ from .sliding_attention_ptx import mbar_wait_cluster
 HIDDEN = 8192
 CTAS = 8
 VEC = 8
-THREADS = HIDDEN // VEC // CTAS
+ROW_THREADS = HIDDEN // VEC
+ROW_GRID = 152
+THREADS = ROW_THREADS // CTAS
 WARPS = THREADS // 32
 TOPK = 8
 STATE_STRIDE = 128
@@ -209,7 +212,7 @@ def warp_sum(v: Float32) -> Float32:
 
 
 class ErgoCollectiveResidualKernel:
-    """Exchange rank partials and join the FP32 residual, one eight-CTA cluster per token."""
+    """Exchange rank partials and join the FP32 residual, one cluster or one CTA per token."""
 
     def __init__(
         self,
@@ -224,8 +227,12 @@ class ErgoCollectiveResidualKernel:
         local_experts: int,
         ranks: int,
         enable_pdl: bool = False,
+        whole_rows: bool = False,
     ) -> None:
         assert ranks in (CTAS, 2 * CTAS)
+        assert not whole_rows or (ranks == 8 and enable_pdl and two_shot and not fold)
+        self.whole_rows = whole_rows
+        self.warps = ROW_THREADS // 32 if whole_rows else WARPS
         self.ranks = ranks
         self.kind = kind
         self.nr = 1 if kind == KIND_ATTN else 2
@@ -238,10 +245,13 @@ class ErgoCollectiveResidualKernel:
         self.scatter_bytes = scatter_bytes
         self.local_offset = local_offset
         self.local_experts = local_experts
-        self.use_pdl = enable_pdl and ranks == 16 and two_shot
+        self.use_pdl = enable_pdl and (whole_rows or (ranks == 16 and two_shot))
         self.sink_words = THREADS if self.use_pdl else 0
 
     def smem_bytes(self) -> int:
+        if self.whole_rows:
+            return 4 * (self.nph * self.warps + ROW_THREADS) + 64
+
         def up16(n: int) -> int:
             return (n + 15) // 16 * 16
 
@@ -282,40 +292,70 @@ class ErgoCollectiveResidualKernel:
         grid: Int32,
         stream: cuda.CUstream,
     ) -> None:
-        self.kernel(
-            x,
-            s,
-            res,
-            postw,
-            bcw,
-            rcw,
-            nextw,
-            sharedw,
-            hout,
-            xout,
-            xq,
-            xsf,
-            rows,
-            e2p,
-            ids,
-            topw,
-            enorm,
-            own,
-            mcast,
-            ctl,
-            peers,
-            timeout_ns,
-            rank,
-            num_rows,
-            rows_stride,
-        ).launch(
-            grid=(grid, 1, 1),
-            block=(THREADS, 1, 1),
-            cluster=(CTAS, 1, 1),
-            smem=self.smem_bytes(),
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
+        if const_expr(self.whole_rows):
+            self.row_kernel(
+                x,
+                s,
+                res,
+                postw,
+                bcw,
+                rcw,
+                nextw,
+                sharedw,
+                hout,
+                xout,
+                xq,
+                xsf,
+                own,
+                mcast,
+                ctl,
+                peers,
+                timeout_ns,
+                rank,
+                num_rows,
+            ).launch(
+                grid=(ROW_GRID, 1, 1),
+                block=(ROW_THREADS, 1, 1),
+                smem=self.smem_bytes(),
+                stream=stream,
+                use_pdl=self.use_pdl,
+                min_blocks_per_mp=1,
+            )
+        else:
+            self.kernel(
+                x,
+                s,
+                res,
+                postw,
+                bcw,
+                rcw,
+                nextw,
+                sharedw,
+                hout,
+                xout,
+                xq,
+                xsf,
+                rows,
+                e2p,
+                ids,
+                topw,
+                enorm,
+                own,
+                mcast,
+                ctl,
+                peers,
+                timeout_ns,
+                rank,
+                num_rows,
+                rows_stride,
+            ).launch(
+                grid=(grid, 1, 1),
+                block=(THREADS, 1, 1),
+                cluster=(CTAS, 1, 1),
+                smem=self.smem_bytes(),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.jit
     def creduce(
@@ -335,13 +375,19 @@ class ErgoCollectiveResidualKernel:
         if lane == Int32(0):
             _st_shared_f32(red_addr + Int32(4) * warp, v)
         cute.arch.sync_threads()
-        total = _tree_sum_smem(red_addr, WARPS)
-        if tidx < Int32(CTAS):
-            _st_async_f32(csum_addr + Int32(4) * part, mbar_addr, tidx, total)
-        mbar_wait_cluster(mbar_addr, Int32(0))
-        out = Float32(0.0)
-        for p in cutlass.range_constexpr(CTAS):
-            out = _add(out, _ld_shared_f32(csum_addr + Int32(4 * p)))
+        if const_expr(self.whole_rows):
+            # Each group of four warps has the same tree as one CTA of the cluster join.
+            out = Float32(0.0)
+            for p in cutlass.range_constexpr(CTAS):
+                out = _add(out, _tree_sum_smem(red_addr + Int32(4 * WARPS * p), WARPS))
+        else:
+            total = _tree_sum_smem(red_addr, WARPS)
+            if tidx < Int32(CTAS):
+                _st_async_f32(csum_addr + Int32(4) * part, mbar_addr, tidx, total)
+            mbar_wait_cluster(mbar_addr, Int32(0))
+            out = Float32(0.0)
+            for p in cutlass.range_constexpr(CTAS):
+                out = _add(out, _ld_shared_f32(csum_addr + Int32(4 * p)))
         return out
 
     @cute.jit
@@ -377,6 +423,141 @@ class ErgoCollectiveResidualKernel:
             if pending != Int32(0):
                 if globaltimer() - t0 > timeout_ns:
                     trap()
+        if const_expr(self.whole_rows):
+            # These slots have a single reader, which also clears them before reuse.
+            for j in cutlass.range_constexpr(count):
+                _st_v4(base + Int64(j) * stride, neg0, neg0, neg0, neg0)
+
+    @cute.kernel
+    def row_kernel(
+        self,
+        x: Int64,
+        s: Int64,
+        res: Int64,
+        postw: Int64,
+        bcw: Int64,
+        rcw: Int64,
+        nextw: Int64,
+        sharedw: Int64,
+        hout: Int64,
+        xout: Int64,
+        xq: Int64,
+        xsf: Int64,
+        own: Int64,
+        mcast: Int64,
+        ctl: Int64,
+        peers: Int64,
+        timeout_ns: Int64,
+        rank: Int32,
+        tokens: Int32,
+    ) -> None:
+        """One CTA per token pushes and joins. The last CTAs reduce one message row each."""
+        nr: cutlass.Constexpr = self.nr
+        w: cutlass.Constexpr = self.ranks
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        col = Int64(tid) * Int64(VEC)
+        vec = Int64(tid) * Int64(16)
+        row_bytes = Int64(2 * HIDDEN)
+        smem = cutlass.utils.SmemAllocator()
+        red = smem.allocate_tensor(
+            Float32, cute.make_layout((self.nph * self.warps,)), byte_alignment=16
+        )
+        flags = smem.allocate_tensor(Int32, cute.make_layout((8 + ROW_THREADS,)), byte_alignment=16)
+        griddepcontrol_wait()
+        # Every CTA toggles, even when its row is empty. Calls of either type use the same
+        # two regions. Reaching call n+2 requires every peer to have pushed in n+1, after
+        # draining and clearing all its slots in n.
+        word = ctl + Int64(bid) * Int64(STATE_STRIDE)
+        if tid == Int32(0):
+            flags[0] = _ld_cg_s32(word)
+        cute.arch.sync_threads()
+        phase = flags[0]
+        if tid == Int32(0):
+            _st_s32(word, Int32(1) - phase)
+        offset = Int64(phase) * Int64(self.region_bytes) + vec
+        broadcast = offset + Int64(self.scatter_bytes)
+        if bid < tokens:
+            peer = _ld_s64(peers + Int64(bid % Int32(w)) * Int64(8))
+            idx = bid // Int32(w) * Int32(w) + rank
+            rowe = Int64(bid) * Int64(HIDDEN) + col
+            residual = ld8f(res + rowe * Int64(4))
+            for row in cutlass.range_constexpr(nr):
+                src = x if const_expr(row == 0) else s
+                a, b, c, d = _ld_v4(src + rowe * Int64(2))
+                dst = peer + offset + Int64(idx * Int32(nr) + Int32(row)) * row_bytes
+                _st_v4(dst, _sanitize(a), _sanitize(b), _sanitize(c), _sanitize(d))
+            # Dependents may recycle the residual's storage after the trigger.
+            words = [as_i32(residual[i]) ^ as_i32(residual[i + 4]) for i in range(4)]
+            _m._sink4(
+                _smem_addr(flags.iterator) + Int32(32) + tid * Int32(4),
+                words[0],
+                words[1],
+                words[2],
+                words[3],
+            )
+            cute.arch.sync_threads()
+            griddepcontrol_launch_dependents()
+
+            pw = ld8f(postw + col * Int64(4))
+            bcv = ld8f(bcw + col * Int64(4))
+            rcv = ld8f(rcw + col * Int64(4))
+            nwv = ld8f(nextw + col * Int64(4))
+            swv = pw
+            if const_expr(self.kind == KIND_MOE):
+                swv = ld8f(sharedw + col * Int64(4))
+            sumw = cute.make_rmem_tensor((nr * 4,), Int32)
+            self.poll(
+                own + broadcast + Int64(bid * Int32(nr)) * row_bytes,
+                row_bytes,
+                nr,
+                sumw,
+                timeout_ns,
+            )
+            self.join(
+                sumw,
+                residual,
+                pw,
+                bcv,
+                rcv,
+                nwv,
+                swv,
+                hout,
+                xout,
+                xq,
+                xsf,
+                rowe,
+                bid,
+                tid,
+                _smem_addr(red.iterator),
+                Int32(0),
+                Int32(0),
+                Int32(0),
+                tid,
+            )
+        else:
+            griddepcontrol_launch_dependents()
+            pair = Int32(ROW_GRID - 1) - bid
+            slot = pair // Int32(nr)
+            token = slot * Int32(w) + rank
+            row_id = pair % Int32(nr)
+            if token < tokens:
+                start = own + offset + Int64(slot * Int32(w * nr) + row_id) * row_bytes
+                stride = Int64(nr) * row_bytes
+                # Poll two ranks at a time, accumulating BF16 inputs in FP32 in rank order.
+                got = cute.make_rmem_tensor((8,), Int32)
+                lo = [Float32(0.0)] * 4
+                hi = [Float32(0.0)] * 4
+                for group in cutlass.range_constexpr(w // 2):
+                    self.poll(start + Int64(group * 2) * stride, stride, 2, got, timeout_ns)
+                    for r in cutlass.range_constexpr(2):
+                        for i in cutlass.range_constexpr(4):
+                            value = got[r * 4 + i]
+                            lo[i] = _add(lo[i], _lo(value))
+                            hi[i] = _add(hi[i], _hi(value))
+                packed = [_sanitize(_pack_bf16(lo[i], hi[i])) for i in range(4)]
+                dst = mcast + broadcast + Int64(token * Int32(nr) + row_id) * row_bytes
+                _st_v4(dst, packed[0], packed[1], packed[2], packed[3])
 
     @cute.kernel
     def kernel(
@@ -658,13 +839,58 @@ class ErgoCollectiveResidualKernel:
                 for j in cutlass.range_constexpr(NR * 4):
                     sumw[j] = got[j]
 
-        # ---- the join on the summed row(s) ----
+        self.join(
+            sumw,
+            rsv,
+            pw,
+            bcv,
+            rcv,
+            nwv,
+            swv,
+            hout,
+            xout,
+            xq,
+            xsf,
+            rowe,
+            tok,
+            vi,
+            red_addr,
+            csum_addr,
+            mb_addr,
+            part,
+            tidx,
+        )
+
+    @cute.jit
+    def join(
+        self,
+        sumw,
+        rsv,
+        pw,
+        bcv,
+        rcv,
+        nwv,
+        swv,
+        hout,
+        xout,
+        xq,
+        xsf,
+        rowe,
+        tok,
+        vi,
+        red_addr,
+        csum_addr,
+        mb_addr,
+        part,
+        tidx,
+    ):
+        """Join the complete rank sums and optionally emit the next layer's MXFP8 input."""
         if const_expr(self.kind == KIND_MOE):
             rt = unpack8([sumw[i] for i in range(4)])
             sh = unpack8([sumw[4 + i] for i in range(4)])
             tS = self.creduce(
                 sumsq(sh),
-                red_addr + Int32(4 * WARPS * 2),
+                red_addr + Int32(4 * self.warps * 2),
                 csum_addr + Int32(4 * CTAS * 2),
                 mb_addr + Int32(16),
                 part,
@@ -681,7 +907,7 @@ class ErgoCollectiveResidualKernel:
         st8f(hout + rowe * Int64(4), upd)
         t2 = self.creduce(
             sumsq(upd),
-            red_addr + Int32(4 * WARPS),
+            red_addr + Int32(4 * self.warps),
             csum_addr + Int32(4 * CTAS),
             mb_addr + Int32(8),
             part,
@@ -710,4 +936,8 @@ class ErgoCollectiveResidualKernel:
 
 ErgoCollectiveResidualKernel.kernel.set_name_prefix(
     ErgoCollectiveResidualKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+ErgoCollectiveResidualKernel.row_kernel.set_name_prefix(
+    "ErgoWholeRowResidual", remove_cutlass_symbol=True, keep_mangled_name=False
 )

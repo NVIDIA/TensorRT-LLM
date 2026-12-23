@@ -72,6 +72,7 @@ class DecodeTarget(PagedTarget):
     """Overlap the shared expert on short steps and combine its projection with routing on wider steps."""
 
     _decode = True
+    _use_row_join = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
     _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
     _balance_rows = BALANCED_ROWS
