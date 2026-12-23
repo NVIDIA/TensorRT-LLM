@@ -90,8 +90,6 @@ from .modeling_utils import (
 
 logger = logging.getLogger(__name__)
 
-DISAGG = os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"
-
 
 def _has_meta_tensors(module: nn.Module) -> bool:
     return any(getattr(param, "is_meta", False) for param in module.parameters()) or any(
@@ -873,7 +871,7 @@ class KimiK25VisionModel(nn.Module):
         # Read HF-prefixed names with unprefixed fallback
         hidden_dim = vision_cfg.get("vt_hidden_size", vision_cfg.get("hidden_size", 1152))
         num_layers = vision_cfg.get("vt_num_hidden_layers", vision_cfg.get("num_hidden_layers", 27))
-        self.model_config.pretrained_config.head_dim = hidden_dim // num_heads
+        setattr(self.model_config.pretrained_config, "head_dim", hidden_dim // num_heads)
         self.model_config._frozen = True
         mlp_dim = vision_cfg.get("vt_intermediate_size", vision_cfg.get("intermediate_size", 4304))
         layer_norm_eps = vision_cfg.get("layer_norm_eps", 1e-5)
@@ -1663,7 +1661,7 @@ class KimiK25ForConditionalGeneration(PreTrainedModel):
         # succeed while parameters/buffers are still meta tensors. Those must
         # not be kept for runtime forward.
         self.mm_encoder = None
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             try:
                 mm_encoder = self._VISION_MODEL_CLS(model_config)
                 if _has_meta_tensors(mm_encoder):
@@ -1787,7 +1785,7 @@ class KimiK25ForConditionalGeneration(PreTrainedModel):
             logger.info("Recreating deferred vision encoder after MetaInitMode")
             self.mm_encoder = None
 
-        if self.mm_encoder is None and not DISAGG:
+        if self.mm_encoder is None and not self.model_config.disable_mm_encoder:
             vision_model_config = copy.copy(self.model_config)
             vision_model_config._frozen = False
             vision_model_config.pretrained_config = self._vlm_pretrained_config
@@ -1826,8 +1824,10 @@ class KimiK25ForConditionalGeneration(PreTrainedModel):
         mm_token_ids = None
 
         if len(multimodal_params) > 0:
-            if DISAGG:
-                raise NotImplementedError("Disaggregated inference not yet supported for K2.5.")
+            if self.model_config.disable_mm_encoder:
+                raise NotImplementedError(
+                    f"{type(self).__name__} cannot encode media with disable_mm_encoder=True."
+                )
             mm_ctx_params = multimodal_params[: attn_metadata.num_contexts]
             mm_embeds = get_multimodal_embeddings(
                 encoder_forward_fn=self.mm_encoder.forward,

@@ -17,7 +17,10 @@ from ...mla_rope_hadamard import reject_mla_rope_hadamard
 from ..mixed_precision_rows import copy_rows
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
     from ..trtllm import TrtllmAttention
+    from .deepseek_v4.backend import DeepseekV4TrtllmAttention
     from .deepseek_v4.compressor import Compressor
     from .dsa.metadata import DSAtrtllmAttentionMetadata
 
@@ -179,10 +182,11 @@ def _mixed_precision_high_pool(
     table = metadata.mixed_precision_high_block_table
     if isinstance(table, dict):
         # DeepSeek-V4: one page table per compression ratio.
-        table = table.get(owner.compress_ratio)
+        v4_owner: "DeepseekV4TrtllmAttention" = owner
+        table = table.get(v4_owner.compress_ratio)
     if table is None:
         return None, None
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     local = manager.layer_offsets[owner.layer_idx]
     if local not in manager.mixed_precision_high_layers:
         # No mixed-precision high pool (e.g. an Eagle3 drafter layer): a plain cache.
@@ -506,10 +510,11 @@ def mixed_precision_high_row_indices(
     block_table = metadata.mixed_precision_high_block_table
     if isinstance(block_table, dict):
         # DeepSeek-V4: one page table per compression ratio.
-        block_table = block_table.get(attention.compress_ratio)
+        v4_attention: "DeepseekV4TrtllmAttention" = attention
+        block_table = block_table.get(v4_attention.compress_ratio)
     if block_table is None:
         return topk_indices_global
-    manager = metadata.kv_cache_manager
+    manager: "KVCacheManagerV2" = metadata.kv_cache_manager
     local = manager.layer_offsets[attention.layer_idx]
     layer_offset = manager.mixed_precision_high_layer_offsets.get(local)
     if layer_offset is None:

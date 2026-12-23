@@ -18,6 +18,7 @@ import torch.nn as nn
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 
 from ..ltx2.ltx2_core.adaln import AdaLayerNormSingle
+from ..ltx2.ltx2_core.transformer_args import MultiModalTransformerArgsPreprocessor
 from ..ltx2.ltx2_core.utils_ltx2 import (
     apply_fused_gate_resid,
     apply_fused_gate_resid_rmsnorm_shift_scale,
@@ -424,8 +425,9 @@ class LTX23Model(LTXModel):
                     "cross modality sigma must be scalar per batch: "
                     f"got shape {tuple(cross_sigma.shape)} for batch size {batch_size}"
                 )
-            gate, _ = preprocessor.cross_gate_adaln(
-                (cross_sigma * preprocessor.av_ca_timestep_scale_multiplier).flatten(),
+            multimodal: MultiModalTransformerArgsPreprocessor = preprocessor
+            gate, _ = multimodal.cross_gate_adaln(
+                (cross_sigma * multimodal.av_ca_timestep_scale_multiplier).flatten(),
                 hidden_dtype=modality.latent.dtype,
             )
             gate = gate.view(batch_size, -1, gate.shape[-1])

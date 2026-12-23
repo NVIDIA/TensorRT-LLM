@@ -4,6 +4,7 @@
 
 import dataclasses
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
@@ -13,6 +14,8 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.compressor import CSA2Co
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
     _HAS_SPARSE_MQA_LOGITS,
     CSA2Indexer,
+    full_prefill_workspace_bytes,
+    prewarm_full_prefill_topk,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
@@ -25,6 +28,9 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     read_index_rows,
     unpack_rows,
     write_packed_index_rows,
+)
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+    DISABLE_SM103_INDEXER_ENV,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
@@ -593,6 +599,353 @@ class _StridedOwner:
         return (self.tokens_per_block // self.layout.compress_ratios[layer]) // 64
 
 
+@pytest.mark.cpu_only
+def test_full_prefill_prewarm_skips_swa_only_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+
+    manager = object.__new__(CSA2CacheManager)
+    manager.layout = CSA2Layout((0,), (), ())
+    manager.max_num_tokens = 4096
+    monkeypatch.setattr(indexer, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(manager, "get_max_resource_count", lambda: 1 << 30)
+
+    assert manager.get_cache_bytes_per_token() == 0
+    assert prewarm_full_prefill_topk(manager) is None
+
+
+class _FullPrefillOwner(_StridedOwner):
+    def __init__(self, rows: int, width: int) -> None:
+        keys = pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
+        super().__init__(CSA2Layout((2,), (0,), (0,)), keys)
+        self.max_seq_len = width * 2 + 1
+        self.max_num_tokens = rows
+        self.indexer_logits_budget = 128 * width
+        self.throwaway_topk = None
+        self.table = torch.arange(width // 64, dtype=torch.int32).view(1, -1)
+
+    def get_max_resource_count(self) -> int:
+        return self.max_seq_len * self.get_cache_bytes_per_token()
+
+    def get_cache_bytes_per_token(self) -> int:
+        return 178
+
+    def batch_intervals_mapped(
+        self, specs: Any, begin: Any, counts: Any, width: int, rows: Any
+    ) -> bool:
+        assert begin.tolist() == [0] and rows.tolist() == [0]
+        return bool((self.table[0, : counts[0]] >= 0).all())
+
+
+def _full_prefill_case(
+    rows: int, width: int
+) -> tuple[CSA2Indexer, CSA2ForwardState, _FullPrefillOwner]:
+    manager = _FullPrefillOwner(rows, width)
+    prefix = width * 2 - rows + 1
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=rows)
+    metadata.kv_cache_manager = manager
+    metadata.mapping = Mapping()
+    metadata.csa2_kv_sources = {0: 0}
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_query_ranges = [(0, rows)]
+    metadata.csa2_request_start_positions = [prefix]
+    metadata.csa2_token_requests = torch.zeros(rows, device="cuda", dtype=torch.int64)
+    metadata.csa2_request_lengths = [rows]
+    metadata.csa2_global_max_positions = {0: width}
+    metadata.csa2_global_page_sizes = {0: 64}
+    metadata.csa2_global_page_tables = {0: manager.table.cuda()}
+    metadata.csa2_visible_lengths = {0: (torch.arange(rows, device="cuda") + prefix + 1) // 2}
+    metadata.csa2_indices = {}
+    metadata.indexer_q_split_threshold = -1
+    q, _, weights = _projected(rows)
+    state = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(rows, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q,
+        index_weights=-weights,
+    )
+    return CSA2Indexer(manager.layout, 0, 32, 128), state, manager
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_sm103_full_prefill_throwaway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare fused, declined and unmapped prefixes against the bounded FP32 path."""
+    if get_sm_version() != 103:
+        pytest.skip("SM103 only")
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as planning
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.adapter.indexer_config import (
+        resolve_model_config,
+    )
+
+    assert resolve_model_config(32, 128, 512, 2) is None
+    assert resolve_model_config(32, 128, 512, 2, "CSA2") == "CSA2"
+    # Use a small tail tile with the production key width and kernel specialization.
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert not planning.full_prefill_worthwhile(4096, 32768)
+    assert planning.full_prefill_worthwhile(32768, 32768)
+    monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK", raising=False)
+    test_layout = CSA2Layout((2,), (0,), (0,))
+    tp = Mapping(world_size=8, tp_size=8, rank=0)
+    assert full_prefill_workspace_bytes(test_layout, 32768, 65537, mapping=tp) == 0
+    assert full_prefill_workspace_bytes(test_layout, 32768, 65537) > 0
+    # Just below the split threshold a full request can still qualify.
+    assert full_prefill_workspace_bytes(test_layout, 32768, 262145, mapping=tp) > 0
+    monkeypatch.setattr(planning, "FULL_PREFILL_MIN_ROWS", 128)
+    monkeypatch.setattr(planning, "_FULL_PREFILL_MIN_SCORES", 0)
+    torch.manual_seed(3801)
+    rows, width = 257, 32768
+    indexer, state, manager = _full_prefill_case(rows, width)
+    metadata = state.metadata
+    metadata.indexer_max_chunk_size = rows
+    _plan_indexer(metadata)
+    assert len(metadata.csa2_indexer_groups[0]) == 3
+    expected = indexer(state, 0, rows)
+    # The estimator can use a smaller KV pool than the final executor.
+    layout = vars(manager.layout).copy()
+    layout["sliding_window"] = layout.pop("window_size")
+    config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(**layout, num_attention_heads=128),
+        sparse_attention_config=None,
+        spec_config=None,
+        max_seq_len=manager.max_seq_len,
+        extra_attrs={},
+    )
+
+    def fixed_bytes() -> int:
+        return CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+            config,
+            Mapping(),
+            max_batch_size=1,
+            max_num_tokens=rows,
+            max_seq_len=1024,
+            enable_cuda_graph=False,
+        )
+
+    monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK", "0")
+    baseline_bytes = fixed_bytes()
+    assert prewarm_full_prefill_topk(manager) is None
+    monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK")
+    with monkeypatch.context() as context:
+        context.setattr(manager, "get_max_resource_count", lambda: 1024)
+        assert prewarm_full_prefill_topk(manager) is None
+    with monkeypatch.context() as context:
+        context.setattr(torch.cuda, "mem_get_info", lambda: (0, 1 << 30))
+        assert prewarm_full_prefill_topk(manager) is None
+    with monkeypatch.context() as context:
+        context.setattr(config, "modeling_v2_target", object, raising=False)
+        assert full_prefill_workspace_bytes(test_layout, rows, 65537, config) == 0
+    with monkeypatch.context() as context:
+        context.setattr(
+            config, "sparse_attention_config", SimpleNamespace(use_self_sampling_topk=False)
+        )
+        assert full_prefill_workspace_bytes(test_layout, rows, 65537, config) == 0
+    reserved = fixed_bytes() - baseline_bytes
+    before = torch.cuda.memory_allocated()
+    runner = prewarm_full_prefill_topk(manager)
+    assert runner is not None and runner.num_keys == width
+    assert reserved >= torch.cuda.memory_allocated() - before > 0
+    assert runner.logits_dtype == torch.float32
+    manager.throwaway_topk = runner
+    _plan_indexer(metadata)
+    (group,) = metadata.csa2_indexer_groups[0]
+    assert group.throwaway_prefix_len == 2 * width - rows + 1
+    assert group.fallback_rows == 128
+    calls = []
+    run_chunk = runner.run_chunk
+
+    def check_stage(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        keys: torch.Tensor,
+        scales: torch.Tensor,
+        out: torch.Tensor,
+        **kwargs: Any,
+    ) -> bool:
+        assert keys.data_ptr() == runner._k_stage.data_ptr()
+        assert scales.data_ptr() == runner._k_scale_stage.data_ptr()
+        calls.append(kwargs["kv_prefix_len"])
+        return run_chunk(q, weights, keys, scales, out, **kwargs)
+
+    accepted = []
+    try_run = indexer._try_run_throwaway
+
+    def record_selection(*args: Any) -> bool:
+        result = try_run(*args)
+        accepted.append(result)
+        return result
+
+    monkeypatch.setattr(indexer, "_try_run_throwaway", record_selection)
+    monkeypatch.setattr(runner, "run_chunk", check_stage)
+    actual = indexer(state, 0, rows)
+    assert accepted == [True]
+    assert calls == [2 * width - rows + 1]
+    assert torch.equal(actual, expected)
+
+    # Preserve an explicitly configured selector even with a runner present.
+    with monkeypatch.context() as context:
+        context.setattr(indexer.top_k, "gvr_deterministic", True)
+        assert torch.equal(indexer(state, 0, rows), expected)
+        context.setattr(indexer.top_k, "prefill_implementation", TopKImplementation.CUTE_DSL_RADIX)
+        context.setattr(indexer.top_k, "gvr_deterministic", False)
+        assert torch.equal(indexer(state, 0, rows), expected)
+        assert accepted == [True, False, False]
+        assert len(calls) == 1
+    accepted.clear()
+    # A TP shard starts at a local offset, while the gathered K starts at zero.
+    with monkeypatch.context() as context:
+        context.setattr(metadata, "mapping", Mapping(world_size=2, tp_size=2, rank=1))
+        context.setattr(metadata, "indexer_q_split_threshold", 1)
+        _plan_indexer(metadata)
+        (shard,) = metadata.csa2_indexer_groups[0]
+        assert shard.sizes == [128, 129]
+        assert shard.throwaway_prefix_len == group.throwaway_prefix_len + 128
+
+        def gather_shard(
+            tensors: list[torch.Tensor], mapping: Mapping, dim: int, sizes: list[int]
+        ) -> list[torch.Tensor]:
+            (local,) = tensors
+            assert torch.equal(local, expected[128:])
+            return [torch.cat((expected[:128], local))]
+
+        context.setattr(
+            "tensorrt_llm._torch.attention.backends.sparse.csa2.indexer.allgather", gather_shard
+        )
+        assert torch.equal(indexer(state, 0, rows), expected)
+        assert calls == [group.throwaway_prefix_len, shard.throwaway_prefix_len]
+        assert accepted == [True]
+    _plan_indexer(metadata)
+
+    # Both ranks must reject the whole group if only the larger shard qualifies.
+    with monkeypatch.context() as context:
+        context.setattr(planning, "FULL_PREFILL_MIN_ROWS", 129)
+        context.setattr(metadata, "indexer_q_split_threshold", 1)
+        plans = []
+        for rank in range(2):
+            context.setattr(metadata, "mapping", Mapping(world_size=2, tp_size=2, rank=rank))
+            _plan_indexer(metadata)
+            groups = metadata.csa2_indexer_groups[0]
+            assert all(g.throwaway_prefix_len is None for g in groups)
+            plans.append([(g.first, g.last, g.sizes) for g in groups])
+        assert plans[0] == plans[1]
+    _plan_indexer(metadata)
+
+    # A rejected first tile must survive the next plan's status reset.
+    tiny_weights = state.index_weights.float().clone()
+    tiny_weights[0, 0] = 2**-126
+    tiny = dataclasses.replace(state, index_weights=tiny_weights)
+    with monkeypatch.context() as context:
+        context.setattr(metadata, "indexer_max_chunk_size", 128)
+        _plan_indexer(metadata)
+        calls.clear()
+        accepted.clear()
+        retried = indexer(tiny, 0, rows)
+        assert accepted == [False]
+        assert calls == [group.throwaway_prefix_len + offset for offset in (0, 128, 256)]
+        context.setattr(manager, "throwaway_topk", None)
+        _plan_indexer(metadata)
+        assert torch.equal(retried, indexer(tiny, 0, rows))
+    _plan_indexer(metadata)
+
+    # Four heads cancel at the selection boundary. Left-to-right addition loses
+    # one epsilon and ranks key 512 above key 511. DeepGEMM adds even heads first.
+    query = torch.eye(32, 128, device="cuda", dtype=torch.bfloat16)
+    keys = torch.zeros(width, 128, device="cuda", dtype=torch.bfloat16)
+    keys[:511, 0] = 1
+    keys[511, :4] = 1
+    keys[512, 4] = 1
+    eps = 2.0**-25
+    head_weights = torch.zeros(rows, 32, device="cuda")
+    head_weights[:, :5] = torch.tensor([1, eps, -1, eps, 1.5 * eps], device="cuda")
+    boundary = dataclasses.replace(
+        state, index_q=query.expand(rows, -1, -1).contiguous(), index_weights=head_weights
+    )
+    original = manager.index_pages
+    manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
+    accepted.clear()
+    selected = indexer(boundary, 0, rows)
+    assert accepted == [True]
+    assert torch.equal(selected, torch.arange(512, device="cuda").expand_as(selected))
+    # A wider runner compiles the direct-bounds filter and wide-cache selector.
+    with monkeypatch.context() as context:
+        context.setattr(manager, "max_seq_len", 8 * width + 1)
+        wide = prewarm_full_prefill_topk(manager)
+        assert wide is not None and wide.num_keys == 4 * width
+        context.setattr(manager, "throwaway_topk", wide)
+        _plan_indexer(metadata)
+        accepted.clear()
+        assert torch.equal(indexer(boundary, 0, rows), selected)
+        assert accepted == [True]
+    _plan_indexer(metadata)
+    # The live endpoint can shrink after planning. A now-invisible winner
+    # must not displace the last visible key from the selection.
+    with monkeypatch.context() as context:
+        context.setitem(metadata.csa2_visible_lengths, 0, metadata.csa2_visible_lengths[0] - 1)
+        keys[-1, 0] = 2
+        manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
+        assert torch.equal(indexer(boundary, 0, rows), selected)
+        assert accepted == [True, False]
+        keys[-1, 0] = 0
+    # At a tie either of the two equal boundary scores is valid.
+    keys[512] = keys[511]
+    manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
+    tied = indexer(boundary, 0, rows)
+    assert torch.equal(tied[:, :511], selected[:, :511])
+    assert ((tied[:, 511] == 511) | (tied[:, 511] == 512)).all()
+    manager.index_pages = original
+
+    def decline(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        keys: torch.Tensor,
+        scales: torch.Tensor,
+        out: torch.Tensor,
+        **kwargs: Any,
+    ) -> bool:
+        keys.zero_()
+        scales.zero_()
+        out.fill_(-1)
+        return False
+
+    monkeypatch.setattr(runner, "run_chunk", decline)
+    accepted.clear()
+    assert torch.equal(indexer(state, 0, rows), expected)
+    assert accepted == [False]
+    with monkeypatch.context() as context:
+        context.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        _plan_indexer(metadata)
+        assert all(g.throwaway_prefix_len is None for g in metadata.csa2_indexer_groups[0])
+
+    # A hole scores zero before masking. All valid keys here have nonpositive scores.
+    manager.table[0, 1] = -1
+    metadata.csa2_global_page_tables[0].copy_(manager.table)
+    _plan_indexer(metadata)
+    assert all(g.throwaway_prefix_len is None for g in metadata.csa2_indexer_groups[0])
+    masked = indexer(state, 0, rows)
+    manager.throwaway_topk = None
+    _plan_indexer(metadata)
+    assert torch.equal(masked, indexer(state, 0, rows))
+    assert ((masked >= 0) & ((masked < 64) | (masked >= 128))).all()
+
+    # A short neighbor on either side can share the tile. Neither request owns the stage.
+    manager.throwaway_topk = runner
+    manager.indexer_logits_budget = 272 * width
+    metadata.indexer_max_chunk_size = rows
+    metadata.csa2_num_context_requests = 2
+    for split in (1, rows - 1):
+        metadata.csa2_request_query_ranges = [(0, split), (split, rows)]
+        metadata.csa2_request_start_positions = [2 * width - split, 2 * width - (rows - split)]
+        _plan_indexer(metadata)
+        (packed,) = metadata.csa2_indexer_groups[0]
+        assert packed.keys == 2 * width
+        assert packed.throwaway_prefix_len is None and packed.fallback_rows is None
+
+
 class _TwoOwners:
     """Two GLOBAL owners (layers 0 and 1) with their own compression ratios and index pages."""
 
@@ -820,6 +1173,7 @@ def test_native_paged_owner_indexer_and_graph(monkeypatch, ratio, queries):
     if ratio == 1:
         assert metadata.csa2_candidates[0].shape[0] == tokens  # Candidate blocks were published.
     bound = metadata.prepare_indexer(0)
+    assert metadata.csa2_indexer_max_seq_len == metadata.csa2_global_max_positions[0]
     ptrs = (
         bound.csa2_indexer_k_cache.data_ptr(),
         bound.csa2_indexer_block_table.data_ptr(),
@@ -1075,7 +1429,7 @@ def test_packed_prefill_matches_per_request_path(candidate_source, monkeypatch):
     assert calls == list(zip([5, 6, 4], widths))
     # Plan the requests unmerged, as for the decoded MQA fallback.
     with monkeypatch.context() as context:
-        context.setattr("tensorrt_llm._utils.get_sm_version", lambda: 90)
+        context.setattr(CSA2TrtllmMetadata, "indexer_sm", 90)
         _plan_indexer(metadata)
     expected, expected_published = run()
     torch.testing.assert_close(_canonical(output), _canonical(expected), atol=0, rtol=0)
@@ -1190,7 +1544,7 @@ def test_packed_prefill_logits_schedule_matches_grid_stride(monkeypatch):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def _single_request_state(heads=8, two_owners=False):
+def _single_request_state(heads=8, two_owners=False, *, max_num_tokens=1):
     layout = (
         CSA2Layout((2, 1), (0, 1), (0, 1), index_topk=32)
         if two_owners
@@ -1206,7 +1560,7 @@ def _single_request_state(heads=8, two_owners=False):
             1: _index_pages_from_rows(pack_rows(-keys, "index")),
         }
         manager.get_index_pages = lambda layer: manager.owner_buffers[layout.layer(layer).kv_source]
-    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=1)
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=max_num_tokens)
     metadata.kv_cache_manager = manager
     metadata.mapping = Mapping()
     metadata.csa2_kv_sources = {i: i for i in layout.kv_source_layer_ids}
@@ -1721,7 +2075,9 @@ def test_live_acceptance_graph_refreshes_native_paged_indexer(monkeypatch, query
     )
     from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 
-    layout, manager, metadata, state = _single_request_state(32, two_owners=True)
+    layout, manager, metadata, state = _single_request_state(
+        32, two_owners=True, max_num_tokens=query_width
+    )
     manager.max_total_draft_tokens = query_width - 1
     metadata.is_cuda_graph = True
     metadata._num_tokens = query_width
@@ -2540,6 +2896,8 @@ def test_publish_candidates_sparse_blocks_cuda_matches_torch(block_size, topk_bl
 @pytest.mark.parametrize("topk_blocks", [4, 6])
 @torch.inference_mode()
 def test_sparse_candidate_paged_decode_and_graph(monkeypatch, topk_blocks):
+    from tensorrt_llm import deep_gemm
+
     torch.manual_seed(4312)
     layout = _sparse_candidate_layout(topk_blocks, 8)
     packed_keys = pack_rows(torch.randn(512, 128, device="cuda", dtype=torch.bfloat16), "index")
@@ -2610,6 +2968,25 @@ def test_sparse_candidate_paged_decode_and_graph(monkeypatch, topk_blocks):
     assert schedule is not None and schedule.is_cuda
     # The schedule is shared by every consumer layer of a forward
     assert metadata.prepare_sparse_indexer(1, consumer.sparse_block)[4] is schedule
+    blocks = metadata.csa2_candidate_blocks[0]
+    num_sms = deep_gemm.get_num_sms()
+    cached = metadata.__dict__["_csa2_sparse_schedules"]
+    rebuilt = torch.empty(0, dtype=torch.uint8, device="cuda")
+    # Keep the forward and the other geometry fields fixed for each change.
+    for candidate_blocks, sparse_block, sms in (
+        (torch.cat((blocks, blocks[:, :4]), dim=1), consumer.sparse_block, num_sms),
+        (blocks, 16, num_sms),
+        (blocks, consumer.sparse_block, num_sms - 1),
+    ):
+        with monkeypatch.context() as changed:
+            changed.setattr(metadata, "_csa2_sparse_schedules", cached.copy())
+            changed.setitem(metadata.csa2_candidate_blocks, 0, candidate_blocks)
+            changed.setattr(deep_gemm, "get_num_sms", lambda sms=sms: sms)
+            changed.setattr(
+                deep_gemm, "get_paged_sparse_mqa_logits_metadata", lambda *args: rebuilt
+            )
+            result = metadata.prepare_sparse_indexer(1, sparse_block)
+            assert result is not None and result[4] is rebuilt
     assert pages.shape[1:] == (64, 1, 68)
     assert block_table.shape[0] == 3 and context_lens.shape == (3,)
     assert rows.tolist() == [0, 0, 1]
@@ -2742,6 +3119,165 @@ def test_batched_candidate_prefill_matches_per_request(monkeypatch, random, budg
     assert batched[2] == {"sparse_prefill": 1 if budget is None else 2, "sparse_paged": 1}
     assert per_request[3] == [(137, 169), (67, 211)]
     assert batched[3] == ([(204, 512)] if budget is None else [(137, 256), (67, 256)])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="SM103 block-mapped candidate prefill",
+)
+@torch.inference_mode()
+def test_sm103_candidate_prefill_block_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    """GVR can pick different columns tied at K. The block mapper must match the exact DSL."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as implementation
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+        sparse_logits_topk_,
+    )
+
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    torch.manual_seed(28)
+    indexer = CSA2Indexer(_sparse_candidate_layout(2048, 8, 512), 1, 32, 128)
+    short = [0, 1, 7, 9, 511, 512]
+    unique = [513, 4095, 4096, 4097, 16383, 16384]
+    tied = [513, 7777, 16384]
+    counts = torch.tensor(short + unique + tied, dtype=torch.int32, device="cuda")
+    rows = counts.numel()
+    blocks = torch.arange(2048, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    positions = torch.arange(16384, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    logits = torch.randint(16, positions.shape, device="cuda").bfloat16()
+    logits[: len(short), ::2] = torch.nan
+    # Shuffle distinct finite BF16 bit patterns. Casting consecutive integers creates ties.
+    values = torch.arange(0x1000, 0x5000, device="cuda", dtype=torch.int16).view(torch.bfloat16)
+    logits[len(short) : -len(tied)] = values[torch.randperm(16384, device="cuda")]
+    out = torch.empty((rows, 512), dtype=torch.int32, device="cuda")
+    reference = sparse_logits_topk_(logits, counts, positions, torch.empty_like(out))
+    baseline = indexer._select_mapped_logits(
+        logits.float(), positions, torch.empty_like(out), counts, True
+    )
+    assert torch.equal(reference[: -len(tied)], baseline[: -len(tied)])
+    assert torch.equal(
+        reference[: len(short)],
+        positions[: len(short), :512].masked_fill(
+            torch.arange(512, device="cuda") >= counts[: len(short), None], -1
+        ),
+    )
+
+    def scores(indices: torch.Tensor) -> torch.Tensor:
+        tail = slice(-len(tied), None)
+        return logits[tail].gather(1, indices[tail].long()).sort(dim=1).values
+
+    assert torch.equal(scores(reference), scores(baseline))
+    native = Mock(wraps=torch.ops.trtllm.csa2_sparse_topk_blocks_sm103)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_topk_blocks_sm103", native)
+    for pdl in (False, True):
+        monkeypatch.setattr(implementation, "get_env_enable_pdl", lambda enabled=pdl: enabled)
+        out.fill_(-2)
+        indexer._select_mapped_logits(logits, positions, out, counts, True, sparse_blocks=blocks)
+        assert torch.equal(out, reference)
+    assert [call.args[-1] for call in native.call_args_list] == [False, True]
+
+    fallback = Mock(wraps=indexer.select_prepared_scores)
+    monkeypatch.setattr(indexer, "select_prepared_scores", fallback)
+    for deterministic in (True, False):
+        with monkeypatch.context() as ctx:
+            if deterministic:
+                ctx.setattr(
+                    indexer,
+                    "top_k",
+                    TopK(
+                        512,
+                        prefill_implementation=TopKImplementation.CUTE_DSL_GVR,
+                        gvr_deterministic=True,
+                    ),
+                )
+            else:
+                ctx.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+            out.fill_(-2)
+            indexer._select_mapped_logits(
+                logits, positions, out, counts, True, sparse_blocks=blocks
+            )
+            assert torch.equal(out[: -len(tied)], baseline[: -len(tied)])
+            assert torch.equal(scores(out), scores(baseline))
+    # A single padded row passes is_contiguous() even when its row stride exceeds its width.
+    row = slice(len(short), len(short) + 1)
+    padded = F.pad(logits[row], (0, 512))[:, :16384]
+    assert padded.stride(0) == 16896
+    monkeypatch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+    out[row].fill_(-2)
+    indexer._select_mapped_logits(
+        padded, positions[row], out[row], counts[row], True, sparse_blocks=blocks[row]
+    )
+    assert fallback.call_args.args[0].stride(0) == 16384
+    assert torch.equal(out[row], baseline[row])
+    assert native.call_count == 2
+    assert fallback.call_count == 3
+    for call in fallback.call_args_list:
+        assert call.args[0].dtype == torch.float32 and call.args[0].is_contiguous()
+
+
+@pytest.mark.skipif(
+    not _sparse_kernels_available() or get_sm_version() != 103,
+    reason="DeepGEMM sparse MQA logits and SM103 block-mapped prefill",
+)
+@pytest.mark.parametrize("requests", [1, 2])
+@torch.inference_mode()
+def test_sm103_candidate_prefill_deepgemm(requests: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch offsets address gathered keys only. Map results with request-local blocks."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
+        pack_index_queries_split,
+    )
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+        sparse_logits_topk_,
+    )
+
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    torch.manual_seed(28)
+    layout = _sparse_candidate_layout(2048, 8, 512)
+    indexer = CSA2Indexer(layout, 1, 32, 128)
+    rows = 4 * requests
+    keys = torch.randn(768 * requests, 128, device="cuda", dtype=torch.bfloat16)
+    metadata = CSA2TrtllmMetadata(max_num_requests=requests, max_num_tokens=rows)
+    metadata.kv_cache_manager = _StridedOwner(layout, pack_rows(keys, "index"))
+    metadata.mapping = Mapping()
+    metadata.is_cuda_graph = False
+    metadata.csa2_num_context_requests = requests
+    metadata.csa2_request_query_ranges = [(i, i + 4) for i in range(0, rows, 4)]
+    metadata.csa2_request_start_positions = [600, 700][:requests]
+    metadata.csa2_global_max_positions = {0: 768}
+    metadata.csa2_global_page_sizes = {0: 128}
+    metadata.csa2_global_page_tables = {
+        0: torch.arange(6 * requests, dtype=torch.int32, device="cuda").view(requests, 6)
+    }
+    metadata.csa2_token_requests = torch.arange(requests, device="cuda").repeat_interleave(4)
+    visible = torch.tensor([601, 602, 603, 604, 701, 702, 703, 704][:rows], device="cuda")
+    metadata.csa2_visible_lengths = {1: visible}
+    metadata.csa2_candidates = {}
+    metadata.csa2_candidate_blocks = {}
+    metadata.csa2_candidate_counts = {}
+    metadata.indexer_max_chunk_size = 16
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    _publish_manual_candidates(metadata, 0, list(range(1, 2049)))
+    positions = metadata.csa2_candidates[0]
+    blocks = metadata.csa2_candidate_blocks[0]
+    counts = metadata.csa2_candidate_counts[0].view(-1)
+    assert (counts > 512).all()
+    query, _, weights = _projected(rows)
+    data, scale = pack_index_queries_split(query)
+    out = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
+    native = Mock(wraps=torch.ops.trtllm.csa2_sparse_topk_blocks_sm103)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_topk_blocks_sm103", native)
+    indexer._run_candidate_prefill(
+        metadata, 0, positions, blocks, counts, data, weights, scale, visible, out
+    )
+    native.assert_called_once()
+    logits, _, mapped_blocks, _, _ = native.call_args.args
+    assert torch.equal(mapped_blocks, blocks)
+    expected = sparse_logits_topk_(logits, counts, positions, torch.empty_like(out))
+    assert torch.equal(out, expected)
 
 
 @skip_pre_blackwell

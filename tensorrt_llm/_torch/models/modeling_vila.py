@@ -22,7 +22,7 @@ import os
 import re
 import warnings
 from enum import Enum, auto
-from typing import List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
 
 import numpy as _np
 import torch
@@ -58,6 +58,16 @@ from .modeling_multimodal_utils import (dynamic_preprocess_dispatch,
                                         preprocess_dispatch, split_chessboard)
 # yapf: enable
 from .modeling_utils import ModelConfig, register_auto_model
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
+    class _VilaTokenizer(PreTrainedTokenizerBase):
+        stop_tokens: list[str]
+        stop_token_ids: list[int]
+        media_tokens: dict[str, str]
+        media_token_ids: dict[str, int]
+
 
 SENTINEL_TOKEN = "<vila/sentinel>"  # nosec B105
 MEDIA_TOKENS = {
@@ -160,10 +170,17 @@ def process_image(image: Union[Image.Image, torch.Tensor],
                   dtype=None):
 
     image_aspect_ratio = model_config.image_aspect_ratio
+    crop_size = None
     if hasattr(image_processor, "size"):
         crop_size = image_processor.size  # SIGLIP vision tower
     elif hasattr(image_processor, "crop_size"):
         crop_size = image_processor.crop_size  # CLIP vision tower
+    if crop_size is None and (
+            image_aspect_ratio == "resize" or
+        (image_aspect_ratio == "dynamic" and enable_dynamic_res) or
+        (image_aspect_ratio == "dynamic_s2" and enable_dynamic_s2)):
+        raise ValueError(
+            f"The {image_aspect_ratio} image transform requires a crop size")
 
     if image_aspect_ratio == "dynamic" and enable_dynamic_res:
         # VILA 2.0
@@ -252,14 +269,15 @@ def process_images(images: Union[List[Image.Image], List[torch.Tensor]],
         images, block_sizes = zip(*images, strict=True)
         block_sizes = list(block_sizes)
 
-    if all(x.shape[1:] == images[0].shape[1:] for x in images):
-        if len(images[0].shape) == 4:  # [num_tiles, C, H, W]
-            images = torch.cat(images, dim=0)
-        elif len(images[0].shape) == 3:
-            images = torch.stack(images, dim=0)
+    image_tensors: Sequence[torch.Tensor] = images
+    if all(x.shape[1:] == image_tensors[0].shape[1:] for x in image_tensors):
+        if len(image_tensors[0].shape) == 4:  # [num_tiles, C, H, W]
+            images = torch.cat(image_tensors, dim=0)
+        elif len(image_tensors[0].shape) == 3:
+            images = torch.stack(image_tensors, dim=0)
         else:
             raise ValueError(
-                f"images rank does not equal to 4, rank: {len(images[0].shape)}"
+                f"images rank does not equal to 4, rank: {len(image_tensors[0].shape)}"
             )
     else:
         raise ValueError("The shapes of images in the list are different!")
@@ -519,9 +537,9 @@ def infer_stop_tokens(tokenizer) -> List[str]:
     return [tokenizer.decode(tokenizer.eos_token_id)]
 
 
-def init_tokenizer(llm_path: str):
+def init_tokenizer(llm_path: str) -> "_VilaTokenizer":
     llm_cfg = AutoConfig.from_pretrained(llm_path)
-    tokenizer = AutoTokenizer.from_pretrained(
+    tokenizer: _VilaTokenizer = AutoTokenizer.from_pretrained(
         llm_path,
         model_max_length=llm_cfg.model_max_length,
         padding_side="right",
@@ -677,7 +695,8 @@ def init_llm(
             "LLM have a different vocab size than tokenizer. Consider update the LLM checkpoint with the tokenizer's vocab size with _resize_token_embeddings()."
         )
 
-    model_config.pretrained_config.hidden_size = llm.config.hidden_size
+    setattr(model_config.pretrained_config, "hidden_size",
+            llm.config.hidden_size)
     return tokenizer, llm, llm_path, llm_cfg.vocab_size
 
 
@@ -902,7 +921,7 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: PretrainedConfig,
-                 tokenizer: AutoTokenizer,
+                 tokenizer: Optional["_VilaTokenizer"],
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -925,15 +944,16 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
         self.mm_projector = init_mm_projector(mm_projector_path, self.config)
 
         # must be fp16
-        self.vision_tower.to(device=self.device, dtype=torch.float16)
-        self.mm_projector.to(device=self.device, dtype=torch.float16)
+        modules: tuple[nn.Module, ...] = (self.vision_tower, self.mm_projector)
+        for module in modules:
+            module.to(device=self.device, dtype=torch.float16)
 
     @property
     def config(self) -> PretrainedConfig:
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> "_VilaTokenizer":
         return self._tokenizer
 
     @property
@@ -1236,7 +1256,7 @@ class VilaModel(PreTrainedModel):
         if not hasattr(config, "model_dtype"):
             warnings.warn(
                 "model_dtype not found in config, defaulting to torch.float16.")
-        config.model_dtype = self.model_dtype
+        setattr(config, "model_dtype", self.model_dtype)
 
         self.llm_path, _, _ = _get_model_paths(config)
         self.tokenizer, self.llm, self.llm_path, self.vocab_size = init_llm(

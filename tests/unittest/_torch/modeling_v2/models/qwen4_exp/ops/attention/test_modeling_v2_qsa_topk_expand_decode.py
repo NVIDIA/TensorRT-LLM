@@ -15,6 +15,10 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
+    qsa_topk_expand_decode as _module,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (  # noqa: E501
     qsa_canonical_selection,
 )
@@ -24,11 +28,15 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_b
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (  # noqa: E501
     qsa_topk_expand_decode as op,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (  # noqa: E501
+    takes_context,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_select import (  # noqa: E501
     qsa_topk_select,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qsa_topk_expand_decode requires a CUDA device"
@@ -87,19 +95,60 @@ def _build(spec, seed):
     return [scores, ends, pos, seqlen, topk, CR, k * CR]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: Qwen4's QSA table under NVFP4 KV at max_seq_len 262144: 8196 pages, 65568 score columns.
+_QWEN4_WIDTH = 65568
+#: MTP3 verify requests, 4 rows each: the first ending at position 262143, then one from 0, one
+#: straddling the budget, the rest spread over the table.
+_QWEN4_VERIFY_160 = ((262140, 4),) + tuple((1000 + 1637 * r, 4) for r in range(1, 160))
+_QWEN4_VERIFY_16 = tuple(
+    (s, 4) for s in (262140, 0, 2044, 99996) + tuple(4096 + 17000 * i for i in range(12))
+)
+
+#: The shapes both Qwen4 ModelCores call this entry with: the NVFP4-KV decode path's verify
+#: steps, the selection written through an exactly sized `out`.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 640 rows (160 requests x 4) at the "
+        "65568-wide table, relu-sum, written through `out`",
+        spec=dict(
+            rows=640, requests=_QWEN4_VERIFY_160, relu_sum=True, out_margin=0, width=_QWEN4_WIDTH
+        ),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 MTP3 verify with NVFP4 KV: 64 rows (16 requests x 4) at the "
+        "65568-wide table, relu-sum, written through `out`",
+        spec=dict(
+            rows=64, requests=_QWEN4_VERIFY_16, relu_sum=True, out_margin=0, width=_QWEN4_WIDTH
+        ),
+    ),
+)
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
     want_topk, want_sel = op.reference(*args)
     margin = cell.spec.get("out_margin")
+    context = cell.spec.get("context", False)
+    if context:
+        assert takes_context(args[0], K), "the cell does not reach the context launch"
     if margin is None:
-        sel = op(*args)
+        sel = op(*args, context=context)
     else:
         # Rows [margin, margin + rows) of a step-sized selection; the rows around stay put.
         rows = args[0].shape[0]
         whole = torch.full((rows + 2 * margin, args[6] + CR - 1), -9, dtype=torch.int32, device=DEV)
-        sel = op(*args, out=whole[margin : margin + rows])
+        sel = op(*args, out=whole[margin : margin + rows], context=context)
         assert sel.data_ptr() == whole[margin].data_ptr()
         assert (whole[:margin] == -9).all() and (whole[margin + rows :] == -9).all(), (
             "rows outside out"
@@ -165,6 +214,99 @@ def test_wide_rows_past_one_wave_in_row_order(rows: int, distribution: str) -> N
     for topk, sel in outs:
         assert torch.equal(topk, want_topk), "block list vs reference"
         assert torch.equal(sel, want_sel.to(torch.int32)), "token selection vs reference"
+
+
+_CONTEXT_FILLS = ("relu_sum", "relu_sparse", "equal", "lognormal", "narrow")
+#: The wide kernel's configuration (`_wide_config`, the last item of the compile key) of a
+#: context launch: `CONTEXT_THREADS`-thread CTAs, `CONTEXT_CTAS` an SM, the prefilter, no row
+#: order, the bound from all lanes.
+_CONTEXT_CONFIG = (_module.CONTEXT_THREADS, _module.CONTEXT_CTAS, True, False, True)
+
+
+class _CompiledKeys:
+    """Stands in for the entry's compiled-kernel cache and records the key of every launch
+    (`launch` looks its kernel up by it), so a test sees which configuration ran."""
+
+    def __init__(self, inner):
+        self.inner, self.keys = inner, []
+
+    def get(self, key, default=None):
+        self.keys.append(key)
+        return self.inner.get(key, default)
+
+    def __setitem__(self, key, value):
+        self.inner[key] = value
+
+
+@pytest.fixture
+def compiled_keys(monkeypatch):
+    keys = _CompiledKeys(_module._COMPILED)
+    monkeypatch.setattr(_module, "_COMPILED", keys)
+    return keys.keys
+
+
+@pytest.mark.parametrize("width", [65536, 65568])
+@pytest.mark.parametrize("fill", _CONTEXT_FILLS)
+@pytest.mark.parametrize(
+    "requests",
+    [
+        ((90000, 1024),),  # one request deep in its history
+        ((0, 512), (4000, 1024), (200000, 512)),  # a cold one, a short one and a deep one
+        ((262143 - 299, 300),),  # the end of the table, just past `CONTEXT_MIN_ROWS`
+    ],
+    ids=["deep", "mixed", "table end"],
+)
+@pytest.mark.parametrize("wide_768", ["0", "1"], ids=["wide768_off", "wide768_on"])
+def test_context_launch_is_the_decode_launch(
+    monkeypatch, wide_768: str, width: int, fill: str, requests, compiled_keys
+) -> None:
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", wide_768)
+    """A context chunk on the context launch (smaller CTAs, no window cache, the bound from all
+    lanes) selects exactly what the decode launch selects: block lists and token selections,
+    over ties, flat and clustered rows, relu-sparse rows with negative zeros, windows of fewer
+    than k blocks and of the whole table."""
+    rows = sum(c for _, c in requests)
+    spec = dict(rows=rows, requests=requests, width=width, **{fill: True})
+    seed = zlib.crc32(f"{width}{fill}{requests}".encode()) % 2**31
+    ctx_args = _build(spec, seed=seed)
+    assert takes_context(ctx_args[0], K)
+    ctx = op(*ctx_args, context=True)
+    dec_args = _build(spec, seed=seed)
+    dec = op(*dec_args)
+    # The context call always takes the context configuration even when wide_768 is enabled;
+    # the decode call takes the decode configuration for the active wide_768 setting.
+    assert [key[-1] for key in compiled_keys] == [
+        _CONTEXT_CONFIG,
+        _module._wide_config(rows, ctx.device),
+    ]
+    if wide_768 == "0":
+        assert compiled_keys[1][-1][0] == _module._WIDE_THREADS and not compiled_keys[1][-1][-1]
+    else:
+        assert compiled_keys[1][-1] == (768, 2, True, False, True)
+    assert torch.equal(ctx_args[4], dec_args[4]), "block list"
+    assert torch.equal(ctx, dec), "token selection"
+    want_topk, want_sel = op.reference(*_build(spec, seed=seed))
+    assert torch.equal(ctx_args[4], want_topk) and torch.equal(ctx, want_sel.to(torch.int32))
+
+
+@pytest.mark.parametrize("rows", [1, 256])
+def test_small_context_calls_keep_the_decode_launch(monkeypatch, rows: int, compiled_keys) -> None:
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0")
+    """At or below `CONTEXT_MIN_ROWS` rows, or over a table the narrow kernel serves, a
+    `context=True` call is the decode launch."""
+    spec = dict(rows=rows, requests=((70000, rows),), width=65568, relu_sum=True)
+    assert not takes_context(_build(spec, seed=rows)[0], K)
+    narrow = dict(rows=300, requests=((3000, 300),), width=2560, relu_sum=True)
+    assert not takes_context(_build(narrow, seed=3)[0], K)
+    for s in (spec, narrow):
+        args = _build(s, seed=11)
+        sel = op(*args, context=True)
+        want_topk, want_sel = op.reference(*_build(s, seed=11))
+        assert torch.equal(args[4], want_topk) and torch.equal(sel, want_sel.to(torch.int32))
+    # The wide table's call took the decode configuration, the narrow table the narrow kernel.
+    wide, narrow_key = compiled_keys
+    assert wide[-1] == _module._wide_config(rows, DEV) and wide[-1] != _CONTEXT_CONFIG
+    assert narrow_key[-1] is None
 
 
 # The decode-path shapes, captured in the decode CUDA graph: tp1's one row at 2560 columns,

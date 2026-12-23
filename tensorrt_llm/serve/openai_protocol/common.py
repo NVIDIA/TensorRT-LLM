@@ -16,6 +16,7 @@
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/4db5176d9758b720b05460c50ace3c01026eb158/vllm/entrypoints/openai/protocol.py
 
+from collections.abc import Mapping
 from typing import Any, List, Literal, Optional, Union
 
 import xgrammar
@@ -36,8 +37,23 @@ EarlyStopping: TypeAlias = Union[bool, Literal["never"]]
 
 def ensure_request_chat_template_allowed(request: Any,
                                          allow_request_chat_template: bool):
-    if (getattr(request, "chat_template", None) is not None
-            and not allow_request_chat_template):
+    """Enforce permission for request-level template selection.
+
+    Args:
+        request: Request with optional ``chat_template`` and
+            ``chat_template_kwargs`` attributes. Direct values and mapping entries
+            named ``chat_template`` require permission unless they are ``None``.
+            Non-mapping kwargs are ignored.
+        allow_request_chat_template: Whether request-level templates are permitted.
+
+    Raises:
+        ValueError: The request supplies a template without permission.
+    """
+    chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
+    if (not allow_request_chat_template
+            and (getattr(request, "chat_template", None) is not None or
+                 (isinstance(chat_template_kwargs, Mapping)
+                  and chat_template_kwargs.get("chat_template") is not None))):
         raise ValueError(
             "chat_template cannot be supplied per request unless request-level "
             "chat templates are enabled at server startup.")
@@ -161,7 +177,7 @@ class DisaggregatedParams(OpenAIBaseModel):
     first_gen_log_probs: Optional[List] = None
     first_gen_logits: Optional[List] = None
     ctx_request_id: Optional[int] = None
-    encoded_opaque_state: Optional[str] = None
+    encoded_opaque_state: Optional[str] = Field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
     disagg_request_id: Optional[int] = None
     ctx_dp_rank: Optional[int] = None
@@ -190,6 +206,14 @@ class DisaggregatedParams(OpenAIBaseModel):
     resolved_thinking: Optional[bool] = None
     # Orchestrator -> generation worker: seconds since arrival at the orchestrator.
     orig_elapsed_s: Optional[float] = None
+
+    @field_validator("request_type")
+    @classmethod
+    def _lower_request_type(cls, value: str) -> str:
+        # The engine reads request_type in any letter case. Lower-cased once
+        # here, where a request is parsed, it reads the same in every route,
+        # router and check, which compare it to lower-case names.
+        return value.lower()
 
     @model_validator(mode="after")
     def validate_multimodal_spans(self) -> "DisaggregatedParams":

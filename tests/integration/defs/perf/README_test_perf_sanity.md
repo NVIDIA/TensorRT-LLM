@@ -168,11 +168,13 @@ config-parse time rather than silently falling through to the default client.
 - Tunables are passed through `client_env_var` (`AGENTX_MAX_CTX`, `AGENTX_DURATION`,
   `AGENTX_WARMUP_PER_LANE`). Artifacts land in
   `{test_output_dir}/agentx.{server_idx}.{client_idx}/concurrency_{N}/`.
-- `al` (Mean Avg Decoded Tokens per Iter) is exempt from the spec-decoding hard-fail for
-  agentx lanes: it derives from a TRT-LLM-specific per-response field that `aiperf` does
-  not propagate. This loses no signal as long as the lane pins the accepted length with
-  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` (set per-yaml), which makes `al` a
-  restatement of a configured constant rather than a measurement.
+- The agentx lanes skip the hard check on `al` (Mean Avg Decoded Tokens per Iter).
+  `aiperf` omits the per-response field that TensorRT-LLM uses for this metric.
+  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` sets the expected draft count on eligible rows.
+  Placeholder rows keep their natural counts in the engine. The measured average can be lower
+  after parallel prefill or a disaggregated handoff with missing drafts.
+  With forced acceptance, every rejection sampling step uses an extra full-vocabulary tensor
+  to select proposal probabilities and bypasses the slot-indexed rejection override.
 
 ## Overview
 
@@ -245,7 +247,7 @@ There are two modes for perf sanity tests: aggregated (aggr) and disaggregated (
 
 **File Naming**: `xxx.yaml` (can contain `-` hyphen).
 
-**Example**: `gb200_gpt-oss-120b-fp4_8k1k_con4_ctx1_tp1_gen1_tp4_eplb0_mtp0_ccb-NIXL.yaml`
+**Example**: `b200_deepseek-r1-fp4_1k1k_con1_ctx1_dep4_gen1_tep8_eplb0_mtp3_ccb-NIXL.yaml`
 
 **Use Case**: Disaggregated architecture where model runs across multiple nodes with separate context (prefill) and generation (decode) servers.
 

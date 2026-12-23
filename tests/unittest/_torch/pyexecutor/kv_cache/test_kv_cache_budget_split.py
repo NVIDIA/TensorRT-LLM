@@ -16,6 +16,7 @@
 
 import math
 from collections.abc import Callable
+from functools import partialmethod
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
@@ -28,6 +29,7 @@ from test_common.interface_checks import mock_target
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor import numa_pinned
 from tensorrt_llm._torch.pyexecutor._util import (
     _STANDALONE_DRAFT_TOKENS_PER_BLOCK,
     CacheCost,
@@ -38,6 +40,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import (
     DFlashDecodingConfig,
     DSparkDecodingConfig,
@@ -145,12 +148,14 @@ def _make_creator(
             disk_cache_size=disk_cache_size,
             disk_cache_path=disk_cache_path,
         ),
-        mapping=Mock(cp_config={}),
+        mapping=Mapping(),
         max_num_tokens=0,
         max_seq_len=1024,
         manager_cls=KVCacheManager,
     )
-    c._model_engine = Mock(cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False)
+    c._model_engine = Mock(
+        model=Mock(runtime_hooks=None), cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False
+    )
 
     c._kv_cache_manager_cls = Mock()
     c._is_kv_cache_manager_v2 = False
@@ -199,10 +204,7 @@ class TestSplitGpuBudgetForDraft:
         c._max_seq_len = max_seq_len
         c._max_batch_size = max_batch_size
         c._max_num_tokens = 8192
-        c._mapping = Mock(enable_attention_dp=False, tp_size=2)
-        c._mapping.has_cp_helix.return_value = False
-        c._mapping.pp_layers.return_value = list(range(24))
-        c._mapping.is_last_pp_rank.return_value = True
+        c._mapping = Mapping(world_size=2, tp_size=2)
         c._speculative_config = SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
             max_draft_len=3,
@@ -298,10 +300,7 @@ class TestSplitGpuBudgetForDraft:
             draft_kv_configs.append(kwargs["kv_cache_config"])
             return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
-        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
-        mapping.has_cp_helix.return_value = False
-        mapping.pp_layers.return_value = [0]
-        mapping.is_last_pp_rank.return_value = True
+        mapping = Mapping()
         draft_model_config.mapping = mapping
         creator = _budget_creator(
             target_kv_config,
@@ -414,10 +413,7 @@ class TestSplitGpuBudgetForDraft:
             return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
         max_batch_size = 2
-        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
-        mapping.has_cp_helix.return_value = False
-        mapping.pp_layers.return_value = [0, 1, 2, 3]
-        mapping.is_last_pp_rank.return_value = True
+        mapping = Mapping()
         draft_model_config.mapping = mapping
         # Keep generation headroom at one token to isolate the window math.
         creator = _budget_creator(
@@ -523,8 +519,7 @@ class TestSplitGpuBudgetForDraft:
 
         max_batch_size = 2
         # The second of two pipeline ranks holds global layers 2 and 3.
-        mapping = Mock(cp_config={}, enable_attention_dp=False, tp_size=1)
-        mapping.pp_layers.return_value = [2, 3]
+        mapping = Mapping(world_size=2, pp_size=2, rank=1)
         creator = _budget_creator(
             KvCacheConfig(),
             mapping=mapping,
@@ -714,6 +709,65 @@ class TestSplitGpuBudgetForDraft:
 
         with pytest.raises(RuntimeError, match="GPU budget"):
             c._split_kv_cache_budget_for_draft("max_gpu_total_bytes")
+
+
+@pytest.mark.parametrize("heads,local_heads", [(8, 4), (1, 1)])
+def test_ulysses_kv_budget_matches_allocated_heads(heads: int, local_heads: int) -> None:
+    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.ULYSSES})
+    model_config = ModelConfig(
+        mapping=mapping,
+        pretrained_config=PretrainedConfig(
+            num_hidden_layers=1,
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_key_value_heads=heads,
+            head_dim=128,
+        ),
+    )
+    manager = make_host_cache_manager(
+        mapping=mapping, num_kv_heads=heads, cache_type=CacheType.SELF
+    )
+    expected = 2 * local_heads * 128 * 2  # K and V in FP16
+    assert manager.num_kv_heads_per_layer == [local_heads]
+    assert manager.get_cache_bytes_per_token() == expected
+    assert KVCacheManager.get_cache_size_per_token(model_config, mapping, num_layers=1) == expected
+    cost, _ = KVCacheManagerV2.get_cache_size_per_token(
+        model_config, mapping, num_layers=1, tokens_per_block=32
+    )
+    assert cost == expected
+
+
+@pytest.mark.parametrize("pp_size,rank,local_heads", [(1, 0, [1, 4]), (2, 0, [1]), (2, 2, [4])])
+def test_ulysses_kv_budget_matches_pipeline_stage(
+    pp_size: int, rank: int, local_heads: list[int]
+) -> None:
+    mapping = Mapping(
+        world_size=2 * pp_size,
+        rank=rank,
+        pp_size=pp_size,
+        cp_size=2,
+        cp_config={"cp_type": CpType.ULYSSES},
+    )
+    heads: list[int | None] = [1, 8]
+    model_config = ModelConfig(
+        mapping=mapping,
+        pretrained_config=PretrainedConfig(
+            num_hidden_layers=len(heads),
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_key_value_heads=heads,
+            head_dim=128,
+        ),
+    )
+    manager = make_host_cache_manager(
+        mapping=mapping, num_kv_heads=heads, cache_type=CacheType.SELF
+    )
+    assert manager.num_kv_heads_per_layer == local_heads
+    expected = manager.get_cache_bytes_per_token()
+    assert expected == sum(local_heads) * 128 * 2 * 2  # K and V in FP16
+    assert KVCacheManager.get_cache_size_per_token(model_config, mapping) == expected
+    cost, _ = KVCacheManagerV2.get_cache_size_per_token(model_config, mapping, tokens_per_block=32)
+    assert cost == expected
 
 
 def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
@@ -1151,6 +1205,22 @@ class TestBuildManagersBudgetGates:
         assert getattr(target_config, budget_attr) is None
         assert getattr(draft_config, budget_attr) is None
 
+    @pytest.mark.parametrize("accepts", [True, False], ids=["keeps_lower_tiers", "other"])
+    def test_estimation_managers_get_no_host_tier_beside_a_connector_that_keeps_it(
+        self, accepts, tmp_path
+    ):
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = c._kv_cache_config.model_copy(update={"host_cache_size": None})
+        c._kv_connector_manager = SimpleNamespace(accepts_cache_tiers_below_gpu=accepts)
+
+        c.build_managers({}, estimating_kv_cache=True)
+
+        target_config, draft_config = self._configs_passed_to_managers(c)
+        for config in (target_config, draft_config):
+            assert config.host_cache_size == (0 if accepts else None)
+        # The user's config is untouched.
+        assert c._kv_cache_config.host_cache_size is None
+
     @pytest.mark.parametrize("estimating_kv_cache", [False, True])
     def test_only_final_managers_get_the_remote_config(
         self, estimating_kv_cache, tmp_path, monkeypatch
@@ -1527,6 +1597,56 @@ class TestBuildManagersBudgetGates:
         c._needs_gpu_kv_cache_budget_split.assert_not_called()
 
 
+@pytest.mark.parametrize("enabled, pin_memory", [(False, False), (True, False), (True, True)])
+def test_v2_host_page_table_numa_allocation(enabled: bool, pin_memory: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
+
+    init = partialmethod(
+        KVCacheManagerV2.__init__, numa_local_pinned_buffers=enabled, max_beam_width=2
+    )
+    with patch.object(KVCacheManagerV2, "__init__", init):
+        manager = make_host_cache_manager()
+    manager.num_pools = 1
+    manager._pool_layer_ids_by_role = {(0, kv_cache_manager_v2.Role.KEY): 0}
+    shape = (1, 6, 2, manager.max_blocks_per_seq)
+    placed = torch.ones(shape, dtype=torch.int32)
+    empty = torch.empty
+
+    with (
+        patch.object(kv_cache_manager_v2, "prefer_pinned", return_value=pin_memory),
+        # Keep the auxiliary scale and offset tensors pageable on a CPU-only host.
+        patch.object(
+            torch,
+            "empty",
+            side_effect=lambda *args, **kw: empty(*args, **kw | {"pin_memory": False}),
+        ),
+        patch.object(numa_pinned, "_local_tensor", return_value=placed) as allocate,
+        patch.object(manager.impl, "get_page_index_scale", return_value=1),
+        patch.object(manager, "_build_pool_mapping_tensors", return_value=(None, None)),
+        patch.object(manager, "_prepare_page_table_materializer"),
+        patch.object(
+            numa_pinned, "numa_pinned_zeros", wraps=numa_pinned.numa_pinned_zeros
+        ) as zeros,
+    ):
+        manager._prepare_page_table_tensor(index_mapper_capacity=3)
+
+    table = manager.host_kv_cache_block_offsets
+    if enabled:
+        zeros.assert_called_once_with(
+            *shape, dtype=torch.int32, pin_memory=pin_memory, enabled=True
+        )
+    else:
+        zeros.assert_not_called()
+    if enabled and pin_memory:
+        allocate.assert_called_once_with(shape, torch.int32, None)
+        assert table is placed
+    else:
+        allocate.assert_not_called()
+    assert table.shape == shape
+    assert table.device.type == "cpu" and table.dtype == torch.int32
+    assert not table.count_nonzero()
+
+
 class TestRemoteLevelOwnership:
     """One claim and one donation per rank: the target manager makes both, a separate draft manager neither.
 
@@ -1686,10 +1806,7 @@ class TestExternalDrafterKvDtype:
             seen_draft_model_configs.append(model_config)
             return original_get_cache_size_per_token(model_config, *args, **kwargs)
 
-        mapping = Mock(cp_config={}, enable_attention_dp=True, tp_size=1)
-        mapping.has_cp_helix.return_value = False
-        mapping.pp_layers.return_value = list(range(self.DRAFT_LAYERS))
-        mapping.is_last_pp_rank.return_value = True
+        mapping = Mapping(enable_attention_dp=True)
         draft_model_config.mapping = mapping
         c = _budget_creator(
             KvCacheConfig(dtype="fp8"),
@@ -1922,86 +2039,49 @@ class TestStandaloneDrafterPageSize:
         assert size_recorder.call_args.kwargs["tokens_per_block"] == allocated
 
 
-class TestMambaEffectiveTpSize:
-    """The sharding rule shared by the mamba pool allocator and the budget.
+@pytest.mark.parametrize(
+    "cp_type,tp,cp,attention_dp,local_tp,shards",
+    [
+        (CpType.ULYSSES, 2, 2, False, False, 4),
+        (CpType.RING, 2, 2, False, False, 2),
+        (CpType.HELIX, 2, 2, False, False, 4),
+        (CpType.HELIX, 2, 2, True, False, 1),
+        (CpType.HELIX, 1, 2, True, False, 2),
+        (CpType.HELIX, 2, 2, True, True, 2),
+        (None, 2, 1, True, False, 1),
+        (None, 2, 1, False, False, 2),
+    ],
+)
+def test_recurrent_state_budget_per_rank(
+    cp_type: CpType | None, tp: int, cp: int, attention_dp: bool, local_tp: bool, shards: int
+) -> None:
+    """The per-rank state budget must account for all shards of one request."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 
-    ``mamba_cache_manager`` and ``MambaKVCacheParams.get_states_bytes_per_layer``
-    must agree here, or the budget split withholds per-rank bytes the allocator
-    never uses.
-    """
-
-    @staticmethod
-    def _mapping(*, tp_size: int, cp_size: int, helix: bool, attention_dp: bool) -> SimpleNamespace:
-        return SimpleNamespace(
-            tp_size=tp_size,
-            cp_size=cp_size,
-            enable_attention_dp=attention_dp,
-            has_cp_helix=lambda: helix,
-        )
-
-    @pytest.mark.parametrize(
-        "tp_size,cp_size,helix,attention_dp,expected",
-        [
-            # Attention-DP replicates the state on every rank, and takes
-            # precedence over both of the sharded cases below.
-            (8, 1, False, True, 1),
-            (8, 4, True, True, 1),
-            # ...except helix at tp_size 1 (Kimi K3 helix_a2a): the CP group
-            # shares every request and keeps the state head-sharded.
-            (1, 16, True, True, 16),
-            # Helix repurposes the CP ranks as plain TP for recurrent state.
-            (2, 8, True, False, 16),
-            (1, 16, True, False, 16),
-            # Standard TP: a non-helix mesh never shards state across CP.
-            (8, 1, False, False, 8),
-            (8, 4, False, False, 8),
-            (1, 1, False, False, 1),
-        ],
+    params = MambaKVCacheParams(
+        state_size=8,
+        conv_kernel=4,
+        num_heads=4,
+        n_groups=4,
+        head_dim=8,
+        mamba_layer_mask=[True],
+        target_full_attention_layer_mask=[False],
+        num_mamba_layers=1,
+        num_draft_layers=0,
+        dtype=torch.float16,
+        mamba_ssm_cache_dtype=None,
     )
-    def test_sharding_rule(self, tp_size, cp_size, helix, attention_dp, expected) -> None:
-        from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
-
-        mapping = self._mapping(
-            tp_size=tp_size, cp_size=cp_size, helix=helix, attention_dp=attention_dp
-        )
-
-        assert mamba_effective_tp_size(mapping) == expected
-
-    def test_budget_sizing_uses_the_shared_rule(self) -> None:
-        """``get_states_bytes_per_layer`` must not re-derive the TP degree."""
-        import torch
-
-        from tensorrt_llm._torch.pyexecutor.config_utils import (
-            MambaKVCacheParams,
-            mamba_effective_tp_size,
-        )
-
-        params = MambaKVCacheParams(
-            state_size=128,
-            conv_kernel=4,
-            num_heads=128,
-            n_groups=8,
-            head_dim=64,
-            mamba_layer_mask=[True],
-            target_full_attention_layer_mask=[False],
-            num_mamba_layers=1,
-            num_draft_layers=0,
-            dtype=torch.float16,
-            mamba_ssm_cache_dtype=None,
-        )
-        helix = self._mapping(tp_size=2, cp_size=8, helix=True, attention_dp=False)
-        assert mamba_effective_tp_size(helix) == 16
-        plain_tp16 = self._mapping(tp_size=16, cp_size=1, helix=False, attention_dp=False)
-        replicated = self._mapping(tp_size=2, cp_size=8, helix=True, attention_dp=True)
-
-        # Helix sizes the per-rank state as plain TP=tp*cp ...
-        assert params.get_states_bytes_per_layer(helix) == params.get_states_bytes_per_layer(
-            plain_tp16
-        )
-        # ... and attention-DP keeps the whole unsharded state per rank.
-        assert params.get_states_bytes_per_layer(
-            replicated
-        ) == 16 * params.get_states_bytes_per_layer(helix)
+    mapping = Mapping(
+        world_size=tp * cp,
+        tp_size=tp,
+        cp_size=cp,
+        cp_config={"cp_type": cp_type} if cp_type else None,
+        enable_attention_dp=attention_dp,
+        helix_adp_local_tp=local_tp,
+    )
+    assert params.get_states_bytes_per_layer(mapping) * shards == params.get_states_bytes_per_layer(
+        Mapping()
+    )
 
 
 class TestInt8RecurrentStatePool:
@@ -2032,12 +2112,6 @@ class TestInt8RecurrentStatePool:
 
         return type("Target", (), {"get_recurrent_state_spec": get_recurrent_state_spec})
 
-    @staticmethod
-    def _tp1() -> SimpleNamespace:
-        return SimpleNamespace(
-            tp_size=1, cp_size=1, enable_attention_dp=False, has_cp_helix=lambda: False
-        )
-
     def test_budget_counts_the_int8_pool_bytes(self) -> None:
         """Qwen3.8-27B's Gated-DeltaNet geometry: 48 value heads of 128x128, 16 key heads."""
         import torch
@@ -2062,18 +2136,19 @@ class TestInt8RecurrentStatePool:
             )
 
         conv_bytes = (48 * 128 + 2 * 16 * 128) * (4 - 1) * 2
-        int8 = params(torch.int8, (260, 128), "test").get_states_bytes_per_layer(self._tp1())
+        mapping = Mapping()
+        int8 = params(torch.int8, (260, 128), "test").get_states_bytes_per_layer(mapping)
         assert int8 == conv_bytes + 48 * 260 * 128
         # Twice the bytes of an int8 state plus 4 bytes per row: the bf16 pool's size plus
         # the scales.
-        bf16 = params(torch.bfloat16).get_states_bytes_per_layer(self._tp1())
+        bf16 = params(torch.bfloat16).get_states_bytes_per_layer(mapping)
         assert int8 - bf16 == 48 * 128 * 4
         # A generic int8 tensor does not imply the target's int16-code layout.
-        assert params(torch.int8).get_states_bytes_per_layer(self._tp1()) == (
+        assert params(torch.int8).get_states_bytes_per_layer(mapping) == (
             conv_bytes + 48 * 128 * 128
         )
         for dtype in (torch.float16, torch.float32):
-            assert params(dtype).get_states_bytes_per_layer(self._tp1()) == (
+            assert params(dtype).get_states_bytes_per_layer(mapping) == (
                 conv_bytes + 48 * 128 * 128 * dtype.itemsize
             )
 
@@ -2233,11 +2308,8 @@ def _v2_model_config(num_layers=24, layer_types=None, sliding_window=None):
     )
 
 
-def _v2_mapping(num_layers=24):
-    mapping = Mock(enable_attention_dp=False, tp_size=2)
-    mapping.pp_layers.return_value = list(range(num_layers))
-    mapping.is_last_pp_rank.return_value = True
-    return mapping
+def _v2_mapping():
+    return Mapping(world_size=2, tp_size=2)
 
 
 class TestCacheBytesPerRequest:
@@ -2384,7 +2456,7 @@ class TestCacheBytesPerRequest:
         mapping = _v2_mapping()
         # An explicit pp_partition posture: distributing a layer count that
         # does not sum to the partition raises. The decline must come first.
-        mapping.pp_layers.side_effect = ValueError
+        mapping.pp_layers = Mock(side_effect=ValueError)
         assert (
             KVCacheManagerV2.get_cache_bytes_per_request(
                 model_config,
@@ -2732,7 +2804,6 @@ class TestPerRequestWeightedSplit:
         c._max_num_tokens = 8192
         c._max_beam_width = 1
         c._mapping = _v2_mapping()
-        c._mapping.has_cp_helix.return_value = False
         c._speculative_config = SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
             max_draft_len=3,
@@ -2856,7 +2927,6 @@ class TestPerRequestWeightedSplit:
         c._max_num_tokens = 8192
         c._max_beam_width = 1
         c._mapping = _v2_mapping()
-        c._mapping.has_cp_helix.return_value = False
         c._speculative_config = SimpleNamespace(
             spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
             max_draft_len=3,

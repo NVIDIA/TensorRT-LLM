@@ -432,6 +432,9 @@ class LTX2Attention(Attention):
                         q = apply_rotary_emb(q, pe, self.rope_type)
                         k = apply_rotary_emb(k, pe, self.rope_type)
 
+        else:
+            raise ValueError(f"Unsupported QKV mode: {self.qkv_mode}")
+
         attn_kwargs = {}
         if key_padding_mask is not None:
             attn_kwargs["key_padding_mask"] = key_padding_mask
@@ -539,7 +542,8 @@ class LTX2Attention(Attention):
             return self.to_v(kv_src).view(Bk, Sk, KV, D)
 
         issue_order = ("v", "q", "k") if self_attn else ("q", "k", "v")
-        out_4d = self.attn.forward_async(
+        ulysses: UlyssesAttention = self.attn
+        out_4d = ulysses.forward_async(
             compute_q, compute_k, compute_v, issue_order=issue_order, timestep=timestep
         )
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The target's attention plumbing around its kernels.
+"""The q strides of the target's request-grouped sparse GQA calls.
 
 * **The FP8 KV range probe** (`TRTLLM_MODELING_V2_VALIDATE` over an fp8 pool). The pool stores
   K/V at the unit scale, so a magnitude past the e4m3 maximum saturates. The probe reports the
@@ -15,7 +15,8 @@
   rows come in multiples of the row-tile pass's groups (10 rows at 24 / 2 heads, 20 at 6 / 1),
   so a launch per group splits none of them and every row takes the same pass as in the one
   launch. At 6 / 1 heads the pass agrees with the NVFP4 per-row prefill kernel.
-* **MTP IndexShare.** The draft selection (`_selection`) in its fused and its two-launch form,
+* **MTP IndexShare.** The selection (`_selection`) in its cluster, one-CTA and two-launch forms
+  (and 40 rows at an attention-DP rank's cluster cap of 40 and 39, generation and context),
   the capture of each request's draft-extend row into the shared buffers (decode and
   mixed-batch forms), and the reuse entry's order over canonical captures. The targets are
   built without weights: the capture methods read only their arguments, the metadata and the
@@ -40,7 +41,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reuse_topk import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reuse_topk import (
     qsa_mtp_reuse_topk as reuse,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
@@ -307,11 +308,17 @@ def _select(scores, starts, ends) -> torch.Tensor:
 
 
 @_cuda
-@pytest.mark.parametrize("width", [2080, 65600])
-@pytest.mark.parametrize("fused", [False, True])
-def test_selection_matches_the_canonical_composition(width, fused, monkeypatch):
-    """The draft selection keeps the canonical tie order and expansion in the fused launch
-    and in the selection and the expansion apart."""
+@pytest.mark.parametrize(
+    "width, form",
+    # The cluster launch serves the 65600-wide table only (2080 is below its narrowest).
+    [(2080, "fused"), (2080, "apart"), (65600, "cluster"), (65600, "fused"), (65600, "apart")],
+)
+def test_selection_matches_the_canonical_composition(width, form, monkeypatch):
+    """The selection keeps the canonical tie order and expansion in each of its three forms:
+    the cluster launch (`qsa_topk_expand_cluster`, where its table widths reach), the
+    one-CTA-a-row launch, and the selection and the expansion apart."""
+    table = torch.empty((4, width), device=DEV)
+    assert M._topk_expand_cluster_supports(table) == (width == 65600)
     positions = torch.tensor([2043, 2047, 84000, 99999], dtype=torch.int64, device=DEV)
     visible = ((positions + 1) // 4).to(torch.int32)
     visible.clamp_(max=width)
@@ -328,11 +335,90 @@ def test_selection_matches_the_canonical_composition(width, fused, monkeypatch):
     expected_tokens = M.qsa_expand_block_indices(
         expected, positions, lengths, compress_ratio=4, token_topk=2048
     )
-    if not fused:
+    if form != "cluster":
+        monkeypatch.setattr(M, "_topk_expand_cluster_supports", lambda scores, max_rows: False)
+    if form == "apart":
         monkeypatch.setattr(M, "_topk_expand_supports", lambda scores: False)
+    launched = []
+    for name in ("qsa_topk_expand_cluster", "qsa_topk_expand_decode"):
+        real = getattr(M, name)
+        monkeypatch.setattr(
+            M,
+            name,
+            lambda *a, _real=real, _name=name, **k: (launched.append(_name), _real(*a, **k))[1],
+        )
     result = torch.full_like(expected, -7)
     selected = torch.full_like(expected_tokens, -7)
     M._selection(core, scores, visible, positions, lengths, result, starts, selected)
+    assert (
+        launched
+        == {
+            "cluster": ["qsa_topk_expand_cluster"],
+            "fused": ["qsa_topk_expand_decode"],
+            "apart": [],
+        }[form]
+    )
+    assert torch.equal(result, expected)
+    assert torch.equal(selected, expected_tokens)
+
+
+@_cuda
+@pytest.mark.parametrize(
+    "cap, context, launch",
+    [(40, False, "cluster"), (39, False, "fused"), (40, True, "fused")],
+)
+def test_forty_rows_take_the_cluster_launch_at_a_cap_of_forty(cap, context, launch, monkeypatch):
+    """An attention-DP rank's cluster top-k rows past the op's own 37 (`dp_topk_cluster_rows`,
+    `DP_TOPK_CLUSTER_ROWS_ENV`), through the real predicate over the 65600-wide table: 40
+    generation rows take one cluster launch at a cap of 40 and the one-CTA launch at 39; 40
+    context rows keep the one-CTA launch (its context form) at a cap of 40. Every form gives the
+    canonical block selection and expansion bit for bit."""
+    rows, width = 40, 65600
+    assert rows > M._TOPK_CLUSTER_MAX_ROWS
+    gen = torch.Generator(device=DEV).manual_seed(4040)
+    drawn = torch.randint(2051, 262000, (rows - 4,), generator=gen, device=DEV)
+    edges = torch.tensor([2043, 2047, 84000, 99999], dtype=torch.int64, device=DEV)
+    positions = torch.cat([edges, drawn.to(torch.int64)])
+    visible = ((positions + 1) // 4).to(torch.int32)
+    visible.clamp_(max=width)
+    positions = torch.minimum(positions, (visible.to(torch.int64) * 4 + 2))
+    lengths = (positions + 3).to(torch.int32)
+    starts = torch.zeros_like(visible)
+    scores = torch.relu(torch.randn((rows, width), generator=gen, device=DEV) - 1.8)
+    cols = torch.arange(width, device=DEV)
+    scores.masked_fill_(cols[None, :] >= visible[:, None], float("nan"))
+    expected = torch.empty((rows, K), dtype=torch.int32, device=DEV)
+    core = SimpleNamespace(
+        block_topk=K, compress_ratio=4, token_topk=2048, dp_topk_cluster_rows=cap
+    )
+    M._select(core, scores, starts, visible, expected)
+    expected_tokens = M.qsa_expand_block_indices(
+        expected, positions, lengths, compress_ratio=4, token_topk=2048
+    )
+    assert M._topk_expand_cluster_supports(scores, max_rows=cap) == (cap >= rows)
+    launched = []
+    for name in ("qsa_topk_expand_cluster", "qsa_topk_expand_decode"):
+        real = getattr(M, name)
+        monkeypatch.setattr(
+            M,
+            name,
+            lambda *a, _real=real, _name=name, **k: (
+                launched.append((_name, k.get("context"))),
+                _real(*a, **k),
+            )[1],
+        )
+    result = torch.full_like(expected, -7)
+    selected = torch.full_like(expected_tokens, -7)
+    M._selection(
+        core, scores, visible, positions, lengths, result, starts, selected, context=context
+    )
+    assert (
+        launched
+        == {
+            "cluster": [("qsa_topk_expand_cluster", None)],
+            "fused": [("qsa_topk_expand_decode", context)],
+        }[launch]
+    )
     assert torch.equal(result, expected)
     assert torch.equal(selected, expected_tokens)
 
@@ -448,8 +534,9 @@ def _chunked_calls(monkeypatch, rows: int, pages: int, parts, limit=None):
         assert q.shape[0] * columns < (limit or M._SCORE_TABLE_ELEMENTS)
         return q[:, 0, :1].expand(q.shape[0], columns)
 
-    def selection(core, scores, visible, logical, seq_lens, topk, starts, out, live_cols):
+    def selection(core, scores, visible, logical, seq_lens, topk, starts, out, live_cols, context):
         assert scores.shape == (logical.shape[0], columns) and live_cols == 7
+        assert context == calls[-1][2]  # the scoring call's context rows pick the launch
         out.copy_(logical[:, None].to(out.dtype).expand_as(out))
 
     monkeypatch.setattr(M, "qsa_paged_index_scores", scores_op)
@@ -498,6 +585,56 @@ def test_at_max_seq_len_262144_a_call_takes_32752_rows(monkeypatch) -> None:
     ]
 
 
+@pytest.mark.cpu_only
+def test_score_and_select_forwards_context_flag_through_selection(monkeypatch) -> None:
+    """`_score_and_select` forwards each part's `context` flag through the real `_selection`
+    to `qsa_topk_expand_decode` (`True` for context slices, `False` for generation slices)."""
+    columns = 32
+    seen = []
+
+    def scores_op(*, q, **_):
+        return torch.zeros(q.shape[0], columns)
+
+    def fake_topk_expand(scores, *args, out, context=False, **kwargs):
+        seen.append((scores.shape[0], context))
+        out.zero_()
+
+    monkeypatch.setattr(M, "qsa_paged_index_scores", scores_op)
+    monkeypatch.setattr(M, "_topk_expand_supports", lambda scores: True)
+    monkeypatch.setattr(M, "qsa_topk_expand_decode", fake_topk_expand)
+
+    rows = 10
+    logical = torch.arange(rows, dtype=torch.int32)
+    selected = torch.full((rows, 7), -1, dtype=torch.int32)
+    table = torch.zeros(2, 4, dtype=torch.int32)
+    rows_q = torch.zeros(rows, 1, 1)
+    M._score_and_select(
+        SimpleNamespace(compress_ratio=4, token_topk=4),
+        None,
+        rows_q,
+        table,
+        logical,
+        logical,
+        32,
+        [(0, 7, True), (7, 10, False)],
+        logical,
+        logical,
+        torch.zeros(rows, 1, dtype=torch.int32),
+        logical,
+        selected,
+        columns,
+    )
+    assert seen == [(7, True), (3, False)]
+
+
+@pytest.mark.cpu_only
+def test_inforward_snapshot_64_token_cap_declared_on_model() -> None:
+    """Qwen3.8 NVFP4 Modeling V2 declares the 64-token in-forward snapshot tail cap."""
+    cls = M.ModelingV2Qwen38FlashNextNvfp4Sm10xDefault
+    assert cls.inforward_snapshot_max_tail == 64
+    assert cls.inforward_snapshot_min_main == 1
+
+
 # ---- the q strides of the grouped calls (kernels stubbed, CPU tensors) ---------------------
 
 _D, _TPB = 256, 32
@@ -524,7 +661,7 @@ def _gqa_stubs(monkeypatch) -> SimpleNamespace:
     class Grouped:
         serves = staticmethod(M.qsa_sparse_gqa_grouped_cute.serves)
 
-        def __call__(self, q, k, v, table, selected, request_indices, *args):
+        def __call__(self, q, k, v, table, selected, request_indices, *args, **kwargs):
             rec.strides.append(q.stride(0))
             rec.q.append(q.float().clone())
             rec.requests.append(request_indices.clone())
@@ -579,19 +716,23 @@ def _dsp_core(one_rank: bool):
     return core, kv
 
 
-def _selection_stubs(monkeypatch, rows: int) -> None:
-    """The index side of a step: no stores, zero scores, the selection left as allocated."""
+def _selection_stubs(monkeypatch, rows: int) -> torch.Tensor:
+    """Stub the index kernels and return the step's [rows, block_topk] selection buffer."""
     _stub(
         monkeypatch,
         _index_query=lambda core, scratch: scratch,
-        _index_plane=lambda *a: None,
-        _store_kv=lambda *a: None,
-        _score_and_select=lambda *a: None,
-        qsa_paged_index_scores=lambda **k: torch.zeros(rows, 8),
+        _index_plane=lambda *a, **k: None,
+        _index_anchors_fp8=lambda *a, **k: None,
+        _store_kv=lambda *a, **k: None,
+        _score_and_select=lambda *a, **k: None,
+        _decode_index_scores=lambda *a, **k: torch.zeros(a[1].shape[0], 8),
+        _index_scores=lambda *a, **k: torch.zeros(k["q"].shape[0], 8),
+        qsa_paged_index_scores=lambda **k: torch.zeros(k["q"].shape[0], 8),
         _topk_expand_supports=lambda scores: False,
-        _selection=lambda *a: None,
+        _selection=lambda *a, **k: None,
         _live_score_columns=lambda core, md, batch: 0,
     )
+    return torch.zeros(rows, K, dtype=torch.int32)
 
 
 _LAYER = SimpleNamespace(
@@ -609,7 +750,7 @@ def _decode_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     core, _ = _dsp_core(one_rank)
     rows = requests * rpr
     proj = _ids(rows, core.attn_in_width)
-    _selection_stubs(monkeypatch, rows)
+    topk = _selection_stubs(monkeypatch, rows)
     _stub(
         monkeypatch,
         _dense_mm=lambda x, w, w8, mm, kind, *a, **k: proj if kind == "in" else x,
@@ -620,9 +761,9 @@ def _decode_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     z = torch.zeros(rows, dtype=torch.int32)
     table = torch.zeros(64, 8, dtype=torch.int32)
     req = torch.arange(rows, dtype=torch.int32)
-    qsa = (req, z.long(), z, z, z, z, table, _TPB, None, None, None, True)
-    target = SimpleNamespace(core=core, _kv_probe=None, _attention_prologue=lambda *a: None)
-    target._attention_one_rank = lambda *a: M.DecodeTarget._attention_one_rank(target, *a)
+    qsa = (req, z.long(), z, z, topk, z, table, _TPB, None, None, None, True)
+    target = SimpleNamespace(core=core, _kv_probe=None, _attention_prologue=lambda *a, **k: None)
+    target._attention_one_rank = lambda *a, **k: M.DecodeTarget._attention_one_rank(target, *a, **k)
     bf16 = torch.bfloat16
     M.DecodeTarget._attention_block(
         target, torch.zeros(rows, 8, dtype=bf16), 0, _LAYER,
@@ -639,11 +780,11 @@ def _mixed_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     core, _ = _dsp_core(one_rank)
     num_ctx = 5
     rows = num_ctx + requests * rpr
-    _selection_stubs(monkeypatch, rows)
+    topk = _selection_stubs(monkeypatch, rows)
     z = torch.zeros(rows, dtype=torch.int32)
     table = torch.zeros(64, 8, dtype=torch.int32)
     step = SimpleNamespace(
-        qsa=(torch.arange(rows, dtype=torch.int32), z.long(), z, z, z, z, table, _TPB, None, True),
+        qsa=(torch.arange(rows, dtype=torch.int32), z.long(), z, z, topk, z, table, _TPB, None, True),
         num_tokens=rows, stage=False, nvfp4_context=None, fp8_pages=None, live_cols=None,
         attn={"num_ctx_tokens": num_ctx, "predicted_tokens_per_seq": rpr},
     )  # fmt: skip
@@ -661,7 +802,7 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
     """The draft layer's step around its attention: projections, index branch and tail stubbed
     (packed q, k, v rows and the interleaved gate, as `_mtp_qkv` returns them). Returns the
     step's metadata (`contexts`: the context requests' row counts) and the draft binding."""
-    _selection_stubs(monkeypatch, rows)
+    topk = _selection_stubs(monkeypatch, rows)
     proj = _ids(rows, core.attn_in_width)
     qkv = _ids(rows, core.qkv_width)
     qg = _ids(rows, core.heads_q * 2 * _D).view(rows, core.heads_q, 2 * _D)
@@ -676,7 +817,7 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
         _draft_positions=lambda positions: (None, None, None),
         _mtp_front=lambda core, mtp, embed, ids, hidden: (hidden, hidden, hidden),
         _mtp_qkv=lambda core, mtp, mixed, pos3: (qkv, qg[:, :, _D:], None, None),
-        _mtp_index_branch=lambda *a: torch.zeros(rows, 4, 128),
+        _mtp_index_branch=lambda *a, **k: torch.zeros(rows, 4, 128),
         _mtp_tail=lambda core, mtp, x, attn, inject, pad_rows: x,
     )
     z = torch.zeros(rows, dtype=torch.int32)
@@ -688,7 +829,7 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
         qsa_in_mtp_draft_loop=False, qsa_indexer_skip_topk=False,
         qsa_req_idx_per_token=torch.arange(rows, dtype=torch.int32),
         qsa_logical_positions=z.long(), qsa_block_table=torch.zeros(64, 8, dtype=torch.int32),
-        tokens_per_block=_TPB, qsa_topk_indices=z, qsa_visible_blocks=z, qsa_sequence_lengths=z,
+        tokens_per_block=_TPB, qsa_topk_indices=topk, qsa_visible_blocks=z, qsa_sequence_lengths=z,
         qsa_topk_row_starts=z,
     )  # fmt: skip
     draft = SimpleNamespace(kv=core._bound.pools.kv[0], index_cache=None, position_cache=None)
@@ -705,12 +846,17 @@ def _draft_decode_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     md, draft = _draft_stubs(monkeypatch, core, rows, [], requests, rpr)
     hidden = torch.zeros(rows, core.stream, dtype=torch.bfloat16)
     if one_rank:
+        target = object.__new__(M.DecodeTarget)
+        target.core = core
         M.DecodeTarget._mtp_attention(
-            SimpleNamespace(core=core), hidden, md, {}, draft, 0, rows, requests, rpr, True,
+            target, hidden, md, {}, draft, 0, rows, requests, rpr, True,
             False, False, None, None, None,
         )  # fmt: skip
     else:
-        target = SimpleNamespace(core=core, step_args=lambda md: {}, _trunk_pos3=None)
+        target = object.__new__(M.DecodeTarget)
+        target.core = core
+        target.step_args = lambda md: {}
+        target._trunk_pos3 = None
         positions = torch.zeros(3, rows, dtype=torch.int32)
         M.DecodeTarget.mtp_forward(target, None, None, positions[0], positions, hidden, md)
     return rec

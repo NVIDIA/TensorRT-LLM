@@ -15,55 +15,15 @@ from tensorrt_llm._torch.cute_dsl_utils import (
     fa4_import_with_2cta_off,
     load_flash_attn_cute_forward,
 )
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 from tensorrt_llm.logger import logger
 
-from ._key_padding import KeyPadding
-
-
-def _install_flash_attn_tile_scheduler_compatibility() -> None:
-    """Preserve FA4's four-axis tile coordinates when CUTLASS replaces the base scheduler's three-axis accessor."""
-    try:
-        from flash_attn.cute import tile_scheduler
-    except (ImportError, OSError):
-        return
-    import cutlass.cute as cute
-    from cutlass.cutlass_dsl import Boolean, extract_mlir_values
-
-    work_tile_info = tile_scheduler.WorkTileInfo
-    if "__init__" in vars(work_tile_info):
-        return
-
-    def __init__(self, tile_idx: cute.Coord, is_valid_tile: Boolean) -> None:
-        self._tile_idx = tile_idx
-        self._is_valid_tile = Boolean(is_valid_tile)
-        self._tile_idx_num_values = None
-
-    def __extract_mlir_values__(self) -> list:
-        tile_idx_values = extract_mlir_values(self._tile_idx)
-        valid_values = extract_mlir_values(self._is_valid_tile)
-        self._tile_idx_num_values = len(tile_idx_values)
-        return tile_idx_values + valid_values
-
-    @cute.jit
-    def tile_idx(self) -> cute.Coord:
-        return self._tile_idx
-
-    @cute.jit
-    def is_valid_tile(self) -> Boolean:
-        return self._is_valid_tile
-
-    work_tile_info.__init__ = __init__
-    work_tile_info.__extract_mlir_values__ = __extract_mlir_values__
-    work_tile_info.tile_idx = property(tile_idx)
-    work_tile_info.is_valid_tile = property(is_valid_tile)
-
+from ._key_padding import AttentionOpWrapper, KeyPadding
 
 _flash_attn_fwd_import_error = None
 try:
     with fa4_import_with_2cta_off():
         _flash_attn_fwd = load_flash_attn_cute_forward()
-    _install_flash_attn_tile_scheduler_compatibility()
 except (AttributeError, ImportError, OSError) as e:
     _flash_attn_fwd = None
     _flash_attn_fwd_import_error = e
@@ -91,7 +51,7 @@ def _install_fa4_2cta_hook() -> bool:
     with _fa4_hook_lock:
         if _fa4_hook_state:
             return _fa4_hook_state[0]
-        installed = False
+        reason = None
         try:
             version = importlib.metadata.version("flash-attn-4")
         except importlib.metadata.PackageNotFoundError:
@@ -122,12 +82,12 @@ def _install_fa4_2cta_hook() -> bool:
                     return original(is_fwd)
 
                 fa_utils._get_disable_2cta_default = _get_disable_2cta_default
-                installed = True
-        if not installed:
+        if reason is not None:
             logger.warning(
                 f"{reason}: two_cta=True has no effect, and every FA4 forward keeps the 2-CTA "
                 f"setting FA4 read at import ({FA_DISABLE_2CTA_ENV})."
             )
+        installed = reason is None
         _fa4_hook_state.append(installed)
         return installed
 
@@ -514,7 +474,7 @@ def _run_fa4_last_head_apart_calls(
     return last, tail
 
 
-class FlashAttention4(OpWrapper):
+class FlashAttention4(AttentionOpWrapper):
     """FA4 on NHD queries and KV with optional per-sample valid KV lengths.
 
     Returns NHD output in the query dtype and FP32 logsumexp in [B, Hq, Sq].
@@ -522,6 +482,7 @@ class FlashAttention4(OpWrapper):
     """
 
     ARCHS = frozenset({Arch.SM_100})
+    KEY_PADDING = KeyPadding.PREFIX
     CELLS = (
         Cell(
             "BF16 self-attention with padded keys",
@@ -547,9 +508,6 @@ class FlashAttention4(OpWrapper):
             ),
         ),
     )
-
-    def key_padding(self) -> KeyPadding:
-        return KeyPadding.PREFIX
 
     def __call__(
         self,
@@ -615,6 +573,64 @@ class FlashAttention4(OpWrapper):
         ):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
         return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between, two_cta)
+
+    def split_key_available(self) -> bool:
+        """Whether ``split_key_forward`` can run in this process."""
+        return _flash_attn_fwd is not None
+
+    @torch.compiler.disable
+    def split_key_forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        softmax_scale: float,
+        seqused_k: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        num_splits: int = _FA4_TAIL_KEY_SPLITS,
+        two_cta: bool = False,
+    ) -> torch.Tensor:
+        """Run a non-causal split-key FA4 call, optionally writing into ``out``.
+
+        Used for short tail query blocks. Splitting keys across idle SMs avoids a partial
+        trailing scheduling round.
+
+        Args:
+            q: Query tensor with shape ``[B, Sq, H, D]`` in FP16 or BF16.
+            k: Key tensor with shape ``[B, Sk, H, D]`` matching ``q.dtype``.
+            v: Value tensor with shape ``[B, Sk, H, D]`` matching ``q.dtype``.
+            softmax_scale: Attention logit scale factor.
+            seqused_k: Optional int32 valid key lengths per batch item.
+            out: Optional preallocated output tensor with shape ``[B, Sq, H, D]``.
+            num_splits: Number of split-key partitions across SMs.
+            two_cta: Whether to enable FA4's 2-CTA forward policy.
+
+        Returns:
+            Attention output tensor with shape ``[B, Sq, H, D]`` in ``q.dtype``.
+        """
+        if (
+            q.dtype not in (torch.float16, torch.bfloat16)
+            or q.dtype != k.dtype
+            or q.dtype != v.dtype
+        ):
+            raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
+        if _flash_attn_fwd is None:
+            raise ImportError(
+                f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
+            ) from _flash_attn_fwd_import_error
+        with _fa4_forward_policy(two_cta):
+            output, _ = _call_fa4(
+                q,
+                k,
+                v,
+                softmax_scale,
+                False,
+                seqused_k,
+                out=out,
+                num_splits=num_splits,
+            )
+            return output
 
     def two_cta_forward_available(self) -> bool:
         """Whether a ``two_cta=True`` call can lift FA4's 2-CTA forward in this process.

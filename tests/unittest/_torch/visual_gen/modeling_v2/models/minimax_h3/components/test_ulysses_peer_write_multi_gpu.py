@@ -27,6 +27,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     MiniMaxH3Attention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.cute_fmha import (
+    H3CuteFMHAAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fa4 import (
     H3FA4Attention,
 )
@@ -44,7 +47,6 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.uly
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
     HEAD_DIM,
-    K_DIM,
     NUM_HEADS,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.qkv_qk_rope import (
@@ -62,11 +64,13 @@ from .._peer_write_fixtures import (
     bits,
     gpu_rows,
     gpu_weights,
+    h3_attention_layer,
     poison,
     prepared_exchange,
     rank_inputs,
     rank_launcher,
     released_on_success,
+    skip_without_ce_output,
 )
 
 
@@ -276,10 +280,11 @@ def _logic_peer_write_transformer(rank: int, world_size: int) -> None:
         layers = len(wrappers) + len(candidate.token_refiner.refiner_blocks)
         assert exchange.completed == 2 * layers, exchange.facts()
         assert unprepared.completed == 0
-        # With two heads a rank the layers would return their first head by copy engine. At
-        # these few rows the last head apart takes one more FA4 round, so every call keeps
-        # the single attention call and the store kernel.
-        assert all(wrapper.ce_output for wrapper in wrappers)
+        # On SM100, with two heads a rank the layers would return their first head by copy
+        # engine. At these few rows the last head apart takes one more FA4 round, so every call
+        # keeps the single attention call and the store kernel.
+        sm100 = torch.cuda.get_device_capability(device) == (10, 0)
+        assert all(wrapper.ce_output == sm100 for wrapper in wrappers)
         assert exchange.ce_outputs == 0, exchange.facts()
         dist.barrier()
 
@@ -372,32 +377,7 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
     vgm = VisualGenMapping(world_size=world_size, rank=rank, tp_size=1, ulysses_size=world_size)
 
     def build(runtime: H3AttentionRuntime) -> MiniMaxH3Attention:
-        config = DiffusionModelConfig(
-            pretrained_config=SimpleNamespace(
-                num_attention_heads=NUM_HEADS,
-                attention_head_dim=HEAD_DIM,
-                hidden_size=K_DIM,
-                qk_norm_eps=1e-5,
-            ),
-            quant_config=QuantConfig(),
-            mapping=Mapping(),
-            attention=AttentionConfig(backend="FA4"),
-            attention_metadata_state=create_attention_metadata_state(),
-            parallel=ParallelConfig(ulysses_size=world_size),
-        )
-        config.visual_gen_mapping = vgm
-        config.mapping = vgm.to_llm_mapping()
-        module = MiniMaxH3Attention(
-            hidden_size=K_DIM,
-            num_attention_heads=NUM_HEADS,
-            attention_head_dim=HEAD_DIM,
-            qk_norm_eps=1e-5,
-            model_config=config,
-            layer_idx=0,
-            module_name="transformer_blocks.0.attn",
-            attention_runtime=runtime,
-        )
-        return module.to(device).eval()
+        return h3_attention_layer(runtime, vgm, device)
 
     # Both layers select the exchange and the push by rule, each on its own runtime. Only a
     # prepared exchange is used, so the reference projects Q/K/V with the local fused kernel
@@ -408,6 +388,8 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
     reference.load_state_dict(weights, strict=True)
     candidate.load_state_dict(weights, strict=True)
     assert candidate._peer_push and reference._peer_push
+    assert isinstance(reference.attn, H3UlyssesPeerWriteAttention)
+    assert isinstance(candidate.attn, H3UlyssesPeerWriteAttention)
     unprepared = reference.attn.peer_write
     exchange = prepared_exchange(runtime, vgm.ulysses_group)
     with released_on_success(runtime.cleanup):
@@ -565,6 +547,37 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         # Every call at the two lengths derived from the SM count, and none of the references.
         assert by_copy_engine >= 12
         assert exchange.ce_outputs == by_copy_engine, exchange.facts()
+
+        # Dense CUTEDSL on the same wave-crossing sequence (boundary + 8): peer-write CE output
+        # with host valid_seq_len matches stock Ulysses bit for bit in eager and compiled modes,
+        # including below-threshold prefix fallback.
+        cute_inner = H3CuteFMHAAttention(
+            None, num_heads=local_heads, head_dim=HEAD_DIM, runtime=runtime
+        )
+        cute_stock = H3UlyssesAttention(cute_inner, group)
+        cute_candidate = H3UlyssesPeerWriteAttention(
+            cute_inner, group, exchange, peer_push=push, ce_output=True
+        )
+        cute_forward = cute_candidate.forward_push if push else cute_candidate.forward
+        cute_compiled = torch.compile(cute_forward)
+        cutedsl_ce_outputs = 0
+        for cute_kwargs in ({}, {"valid_seq_len": sequence - 3}, {"valid_seq_len": 1024}):
+            valid_keys = cute_kwargs.get("valid_seq_len", sequence)
+            cute_declined = (
+                cute_inner.last_head_apart_decline(shape, shape[:, :valid_keys]) is not None
+            )
+            with torch.inference_mode():
+                expected = cute_stock.forward(q, k, v, **dict(cute_kwargs))
+                for forward in (cute_forward, cute_compiled, cute_compiled):
+                    poison(exchange)
+                    before = exchange.ce_outputs
+                    actual = call(forward, cute_kwargs)
+                    assert exchange.ce_outputs == before + (not cute_declined), exchange.facts()
+                    if not cute_declined:
+                        cutedsl_ce_outputs += 1
+                        assert exchange.last_ce_copies == world_size - 1, exchange.facts()
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert cutedsl_ce_outputs >= 6, exchange.facts()
         del actual
         dist.barrier()
 
@@ -576,4 +589,5 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
     ids=["2gpu-peer_write", "4gpu-push", "8gpu-push"],
 )
 def test_ce_output_matches_the_store_kernel(world_size: int, push: bool, run_ranks) -> None:
+    skip_without_ce_output()
     run_ranks(world_size, _logic_ce_output, push)

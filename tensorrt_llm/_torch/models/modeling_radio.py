@@ -7,7 +7,8 @@ import dataclasses
 import math
 from collections import namedtuple
 from typing import (TYPE_CHECKING, Dict, Iterable, List, Literal, Mapping,
-                    NamedTuple, Optional, Sequence, Tuple, Type, Union)
+                    NamedTuple, Optional, Protocol, Sequence, Tuple, Type,
+                    Union)
 
 import torch
 import torch.nn as nn
@@ -35,6 +36,21 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import MultimodalEncoderCudaGraphConfig
 
+    class _RadioArgs(Protocol):
+
+        @property
+        def cpe_max_size(self) -> int:
+            ...
+
+        @property
+        def cls_token_per_teacher(self) -> bool:
+            ...
+
+        @property
+        def teachers(self) -> Sequence[Mapping[str, object]]:
+            ...
+
+
 InputDimT = Union[int, Tuple[int, int]]
 
 
@@ -55,7 +71,7 @@ def _register_token_count(num_tokens, num_registers, register_multiple):
     return register_multiple - num_tokens % register_multiple
 
 
-def radio_prefix_token_counts(args) -> tuple[int, int]:
+def radio_prefix_token_counts(args: "_RadioArgs") -> tuple[int, int]:
     """Return the CLS and register token counts prepended to RADIO image patches."""
     cls_tokens = (len({t['name']
                        for t in args.teachers})
@@ -610,7 +626,7 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         norm_layer: Optional[nn.Module] = None,
         act_layer: Optional[nn.Module] = None,
         cpe_max_size: Optional[int] = None,
-        special_args: Optional[dict] = None,
+        special_args: Optional["_RadioArgs"] = None,
         model_config: model_config_lib.ModelConfig[PretrainedConfig] = None,
         **kwargs,
     ) -> None:
@@ -668,7 +684,7 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
 
         self.model_config = model_config
         self.config = model_config.pretrained_config
-        self.config.num_key_value_heads = num_heads
+        setattr(self.config, "num_key_value_heads", num_heads)
 
         self.num_classes = num_classes
         self.global_pool = global_pool
@@ -720,6 +736,8 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         input_dims = img_size
         normalize_patches = False
 
+        if special_args is None:
+            raise ValueError("RADIO requires the vision transformer arguments.")
         max_img_size = int(
             round(special_args.cpe_max_size / patch_size) * patch_size)
         pos_dropout = 0.1
@@ -839,7 +857,7 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
                 temporal_patch_size > 1, enables temporal compression.
         """
         T = self.temporal_patch_size
-        packed_batch_size = None  # set when we pack tubelets
+        packed_shape = None
 
         x = self.patch_generator(x,
                                  image_sizes=image_sizes,
@@ -847,6 +865,7 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
 
         if num_frames is not None and T > 1:
             packed_batch_size, seq_per_tubelet, hidden_size = x.shape
+            packed_shape = (packed_batch_size, seq_per_tubelet, hidden_size)
             # Pack all tubelets into one sequence for attention.
             x = x.reshape(1, -1, hidden_size)
             seq_lengths = [seq_per_tubelet] * packed_batch_size
@@ -872,8 +891,8 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
         x = self._run_blocks(x, attn_metadata)
 
         # Reshape back from flattened.
-        if packed_batch_size is not None:
-            x = x.reshape(packed_batch_size, seq_per_tubelet, hidden_size)
+        if packed_shape is not None:
+            x = x.reshape(packed_shape)
         elif image_sizes is not None:
             x = x.reshape(1, -1, hidden_size)
         else:

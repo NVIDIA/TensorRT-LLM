@@ -16,6 +16,7 @@
 uses (thread counts, ring depths, tilers, schedule constants) stays in its modules."""
 
 import math
+from typing import Any, NamedTuple
 
 # The releases of nvidia-cutlass-dsl the kernels are validated with
 VALIDATED_DSL_VERSIONS = ("4.8.0", "4.8.1")
@@ -45,10 +46,15 @@ DEFAULT_QK = "nvfp4"
 # up to the compensation channels of the QK build.
 COMP_CHANNELS = 64
 MXFP8_COMP_CHANNELS = 64
-# Fused Q/K smoothing (prepare: qk_smoothing=True): K is centered by its sampled mean m, then channel c of Q is
-# multiplied and channel c of (K - m) divided by d_c = clamp(sqrt(rms(K_c - m_c) / rms(Q_c)), 1 / MAX_FACTOR,
-# MAX_FACTOR). Dead channels where both RMS magnitudes are below MIN_RMS keep d_c = 1.
-QK_SMOOTHING_MIN_RMS = 1.0e-6
+# Fused Q/K smoothing (prepare: qk_smoothing=True) draws up to QK_SMOOTHING_SAMPLE_ROWS tokens per operand:
+# QK_SMOOTHING_EDGE_ROWS leading, strided interior, and QK_SMOOTHING_EDGE_ROWS trailing tokens. It centers K by
+# m_safe, which clamps the sampled mean toward zero at the sampled midrange. Next, it normalizes each sampled row by
+# its square-mean-root scale (mean_d sqrt(|x_{i,d}|))^2 and takes per-channel peaks s_Q(c) and s_K(c). Channel c of Q
+# is multiplied and (K - m_safe) is divided by clamp(sqrt((s_K(c) + eps) / (s_Q(c) + eps)), 1 / MAX_FACTOR, MAX_FACTOR).
+# Dead channels keep d_c = 1.
+QK_SMOOTHING_SAMPLE_ROWS = 512
+QK_SMOOTHING_EDGE_ROWS = 64
+QK_SMOOTHING_EPS = 1.0e-6
 QK_SMOOTHING_MAX_FACTOR = 32.0
 # Per-(batch, head) record of fused Q/K smoothing: d and 1 / d as BF16 [128] each, then rotated center c as FP32 [128].
 TRANSFORM_BYTES = 1024
@@ -57,6 +63,29 @@ QK_ROW_BYTES = 128  # a packed token row of NVFP4 Q' / K': room for 256 E2M1 cod
 # The bases kinds of the two compensation terms: "shared", the leading eigenvectors of one weighted sum of the Gram
 # matrices of Q and K; "separate", each term on the leading eigenvectors of the other operand's Gram matrix
 BASES = ("shared", "separate")
+
+
+class Lens(NamedTuple):
+    """The valid lengths of a call, int32 [B] each (or their addresses), None where absent: seq bounds q, k and v
+    (valid_seq_lens), kv bounds k and v (valid_kv_lens), q bounds q (valid_q_lens)."""
+
+    seq: Any = None
+    kv: Any = None
+    q: Any = None
+
+    @property
+    def keys(self):
+        """The lengths of k and v."""
+        return self.kv if self.seq is None else self.seq
+
+    @property
+    def queries(self):
+        """The lengths of q."""
+        return self.q if self.seq is None else self.seq
+
+    def map(self, fn):
+        """Return the lengths with fn applied to each one given."""
+        return Lens(*(None if x is None else fn(x) for x in self))
 
 
 def key_tiles(s: int) -> int:

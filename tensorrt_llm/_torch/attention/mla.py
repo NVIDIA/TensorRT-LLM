@@ -945,7 +945,8 @@ class MLA(nn.Module):
                     "FP4 MLA requires fused RoPE on the TRTLLM backend without "
                     "fp8_ds_mla cache packing."
                 )
-            if not self.mqa.rope_params.duplicate_data:
+            mqa: TrtllmAttention = self.mqa
+            if not mqa.rope_params.duplicate_data:
                 raise ValueError("FP4 MLA requires RopeParams.duplicate_data=True.")
         self.k_b_proj_trans = nn.Parameter(
             torch.empty(
@@ -1138,7 +1139,6 @@ class MLA(nn.Module):
         """Resolve whether q_a_layernorm can fuse q_b_proj NVFP4 input quantization."""
         if self._qa_fused_scale is not None:
             return self._qa_fused_scale if self._qa_fused_scale is not False else None
-        eligible = False
         if (
             not self.is_lite
             and getattr(self, "q_a_layernorm", None) is not None
@@ -1147,12 +1147,12 @@ class MLA(nn.Module):
             qb = self.q_b_proj
             qa = self.q_a_layernorm
             if is_static_nvfp4_input_eligible(qb) and not qa.use_gemma and not qa.is_nvfp4:
-                eligible = True
-        if eligible:
-            self.q_a_layernorm.is_nvfp4 = True
-            self.q_a_layernorm.nvfp4_scale = qb.input_scale
-        self._qa_fused_scale = qb.input_scale if eligible else False
-        return self._qa_fused_scale if eligible else None
+                qa.is_nvfp4 = True
+                qa.nvfp4_scale = qb.input_scale
+                self._qa_fused_scale = qb.input_scale
+                return self._qa_fused_scale
+        self._qa_fused_scale = False
+        return None
 
     def _q_a_layernorm_maybe_fused(self, q: torch.Tensor, return_norm_out: bool = False):
         """Apply q_a_layernorm and fuse static NVFP4 input quantization when eligible."""
@@ -2024,7 +2024,8 @@ class MLA(nn.Module):
                     if self.kv_cache_dtype == "fp8_ds_mla":
                         fused_q[..., self.kv_lora_rank :] = q_pe
                     else:
-                        self.mqa.mla_rope_generation(
+                        mqa: TrtllmAttention = self.mqa
+                        mqa.mla_rope_generation(
                             fused_q,
                             q_pe,
                             latent_cache,
@@ -2122,8 +2123,8 @@ class MLA(nn.Module):
             cu_q_seqlens=cu_q_seqlens,  # used by `mlaGeneration`
             cu_kv_seqlens=cu_kv_seqlens,  # used by `mlaGeneration`
             fmha_scheduler_counter=fmha_scheduler_counter,  # used by `mlaGeneration`
-            mla_bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
-            mla_bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
+            bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
+            bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
             quant_q_buffer=quant_q_buffer,  # used by `mlaGeneration`
             helix_v_up=helix_v_up,
             **kwargs,
@@ -2252,7 +2253,10 @@ class MLA(nn.Module):
         )
 
         fused_q_fp8 = None
+        quant_scale_qkv = None
         if self._use_fused_q_fp8_context(attn_metadata, rope_applied_in_python):
+            mqa: TrtllmAttention = self.mqa
+            quant_scale_qkv = mqa.kv_scale_orig_quant
             # FP8 Q written once: nope columns by the bmm epilogue, rope columns
             # by the RoPE kernel (kOutputFp8Q). The attention op still takes a
             # bf16 Q for num_tokens / dtype; nothing reads it, so pass a view.
@@ -2337,7 +2341,7 @@ class MLA(nn.Module):
             # fused FP8-Q path only (both None otherwise): the C++ op skips
             # invokeMLAContextFp8Quantize when both are set.
             quant_q_buffer=fused_q_fp8,
-            quant_scale_qkv=self.mqa.kv_scale_orig_quant if fused_q_fp8 is not None else None,
+            quant_scale_qkv=quant_scale_qkv,
             **kwargs,
         )
         fused_q = None

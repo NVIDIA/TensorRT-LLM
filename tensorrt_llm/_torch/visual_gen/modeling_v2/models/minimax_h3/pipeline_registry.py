@@ -37,7 +37,7 @@ register_pipeline(
         "MiniMaxAI/MiniMax-H3",
         "FastVideo/FastVideo-FastH3-8-Step-V2",
     ],
-    defaults={"workflow": "fl2va"},
+    defaults={"workflow": "fl2va", "ulysses_peer_write": True},
     download_patterns=[
         "modular_model_index.json",
         "fastvideo_inference.json",

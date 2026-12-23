@@ -32,7 +32,7 @@ import re
 import traceback
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, AsyncIterator, Callable, Dict, List, Optional, Union
 
 from fastapi.responses import JSONResponse
 
@@ -47,6 +47,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicErrorEvent,
     AnthropicErrorResponse,
     AnthropicErrorType,
+    AnthropicImageBlock,
     AnthropicInputJsonDelta,
     AnthropicMessageDelta,
     AnthropicMessageDeltaEvent,
@@ -61,10 +62,12 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicTextDelta,
     AnthropicThinkingBlock,
     AnthropicThinkingDelta,
+    AnthropicToolResultBlock,
     AnthropicToolUseBlock,
     AnthropicUsage,
     anthropic_sse,
 )
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -340,7 +343,9 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
             if isinstance(message.content, str):
                 system_parts.append(message.content)
             else:
-                system_parts.extend(block.text for block in message.content if block.type == "text")
+                system_parts.extend(
+                    block.text for block in message.content if isinstance(block, AnthropicTextBlock)
+                )
             continue
 
         in_leading_system_run = False
@@ -370,11 +375,11 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
 
         for block in message.content:
             block_type = block.type
-            if block_type == "text":
+            if block_type == "text" and isinstance(block, AnthropicTextBlock):
                 parts.append({"type": "text", "text": block.text})
-            elif block_type == "image":
+            elif block_type == "image" and isinstance(block, AnthropicImageBlock):
                 parts.append(_image_part(block))
-            elif block_type == "tool_use":
+            elif block_type == "tool_use" and isinstance(block, AnthropicToolUseBlock):
                 tool_calls.append(
                     {
                         "id": block.id,
@@ -385,7 +390,7 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                         },
                     }
                 )
-            elif block_type == "tool_result":
+            elif block_type == "tool_result" and isinstance(block, AnthropicToolResultBlock):
                 flush_parts()
                 tool_result_text = _tool_result_text(block.content)
                 if block.is_error:
@@ -397,7 +402,7 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                         "content": tool_result_text,
                     }
                 )
-            elif block_type == "thinking":
+            elif block_type == "thinking" and isinstance(block, AnthropicThinkingBlock):
                 if message.role != "assistant":
                     raise AnthropicRequestError(
                         "thinking content blocks are only valid in assistant messages"
@@ -1266,7 +1271,7 @@ class AnthropicStreamReframer:
 
 async def _iter_openai_sse_lines(
     openai_sse: AsyncIterator[Optional[Union[str, bytes]]],
-) -> AsyncIterator[Optional[str]]:
+) -> AsyncGenerator[Optional[str], None]:
     """Yield complete lines from string frames or arbitrarily chunked bytes.
 
     A None item, a tick from ``_with_ticks``, is passed through as None.
@@ -1501,7 +1506,10 @@ async def _reframe_openai_stream(
         for frame in reframer.error(str(e)):
             yield frame
     except Exception as e:  # noqa: BLE001 - stream must end with an event
-        logger.error(f"Anthropic stream reframing failed: {e}\n{traceback.format_exc()}")
+        logger.error(
+            f"Anthropic stream reframing failed: {sanitize_opaque_state_text(str(e))}\n"
+            f"{sanitize_opaque_state_text(traceback.format_exc())}"
+        )
         if done:
             # The response was complete at [DONE], so a failure while reading
             # the rest of the upstream is logged and the message still closes.

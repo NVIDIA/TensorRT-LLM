@@ -3,7 +3,8 @@
 """Kimi K3.1 routed experts on the TRTLLM-Gen MXFP4 x MXFP8 runner with a pinned tactic.
 
 The catalog runner entry (``trtllm::mxe4m3_mxe2m1_block_scale_moe_runner``) picks its ``[tile_n, config]`` tactic
-with the autotuner, per process, on dummy routing, per power-of-two bucket of the rank's token count. Under attention
+with the autotuner, per process, on dummy routing, per half-octave bucket above 128 (powers of two up to 128) of the
+rank's token count. Under attention
 DP that bucket is the per-rank count while the runner sees every EP rank's rows (16 x rows/rank at DEP16). This entry
 runs the same runner class with a tactic from a per-layout table (:func:`pinned_tactic`), and with no tactic it falls
 back to the catalog entry. Every pinned tactic's output is bitwise-equal to the autotuned tactic's (the tactic changes
@@ -38,13 +39,26 @@ ACT_SITU = 3
 #: ``(lo, hi, tile_n, config)`` per ``(local experts, local intermediate)`` layout: for a call with ``lo <= runner
 #: rows <= hi`` the runner runs ``[tile_n, config]``. Rows are the rows the runner sees (attention DP: every EP rank's
 #: rows, ``ep x max rows per rank``). Layouts: DEP16 (56 x 3072), TEP16 (224 x 768), TEP32 (112 x 768), TEP8 prefill
-#: (112 x 3072). Every listed tactic's output is bitwise-equal to the autotuned one's at those shapes (some other TEP
-#: tactics are not -- split-K configs -- and are never listed).
+#: (112 x 3072), TP16xEP1 (896 x 192, padded 256), TP8xEP1 (896 x 384). Every listed tactic's output is bitwise-equal
+#: to the autotuned one's at those shapes (some other TEP tactics are not -- split-K configs -- and are never listed).
 _PINS: dict[Tuple[int, int], Tuple[Tuple[int, int, int, int], ...]] = {
     (56, 3072): ((128, 255, 32, 18), (256, 511, 64, 11), (512, 32767, 128, 18)),
     (224, 768): ((1, 11, 8, 128), (12, 255, 16, 50)),
     (112, 768): ((1, 11, 8, 128), (12, 31, 8, 140), (32, 127, 16, 48)),
     (112, 3072): ((512, 32768, 128, 18),),
+    (896, 192): (
+        (128, 767, 16, 48),
+        (768, 1535, 32, 34),
+        (1536, 3583, 64, 12),
+        (3584, 32768, 128, 16),
+    ),
+    (896, 384): (
+        (128, 191, 8, 136),
+        (192, 511, 16, 48),
+        (512, 1535, 32, 50),
+        (1536, 3583, 64, 11),
+        (3584, 32768, 128, 16),
+    ),
 }
 
 
@@ -177,6 +191,18 @@ class K31W4A8MoeRunner(OpWrapper):
         Cell(
             why="TEP8 prefill chunk 8192 rows over 112 x 3072: tile 128 (the autotuner picks 256 at 16384)",
             spec=dict(rows=8192, local=112, inter=3072, tactic=(128, 18)),
+        ),
+        Cell(
+            why="TP16xEP1 prefill 256 rows over 896 x 192 (padded 256): pinned tile 16",
+            spec=dict(rows=256, local=896, inter=256, valid_inter=192, tactic=(16, 48)),
+        ),
+        Cell(
+            why="TP16xEP1 prefill 2048 rows over 896 x 192 (padded 256): pinned tile 64",
+            spec=dict(rows=2048, local=896, inter=256, valid_inter=192, tactic=(64, 12)),
+        ),
+        Cell(
+            why="TP8xEP1 prefill 512 rows over 896 x 384: pinned tile 32",
+            spec=dict(rows=512, local=896, inter=384, tactic=(32, 50)),
         ),
         Cell(
             why="no pin: the catalog entry's autotuned tactic (the fallback path)",

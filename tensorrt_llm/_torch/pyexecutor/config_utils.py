@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import os
 import sys
 from collections.abc import Mapping as AbcMapping
-from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
+from typing import (TYPE_CHECKING, Any, List, Optional, Protocol, Sequence,
+                    TypeGuard, Union)
 
 import torch
 import transformers
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import (
     NemotronShortcutConfig, NemotronShortcutTextConfig)
-from tensorrt_llm._utils import str_dtype_to_torch
+from tensorrt_llm._utils import normalize_disagg_role, str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           SparseAttentionConfig,
@@ -21,7 +23,10 @@ from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                              MiniMaxM3SparseAttentionConfig,
+                                              TorchLlmArgs)
+    from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
@@ -30,6 +35,20 @@ class _NamedLayerType(Protocol):
 
 
 _LayerType = Union[str, _NamedLayerType]
+
+
+def configured_disagg_role(llm_args: "TorchLlmArgs | None") -> str | None:
+    """Resolve an explicit worker role from argument overrides before the environment."""
+    overrides = getattr(llm_args, "env_overrides", None)
+    role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
+    if role is None:
+        role = os.environ.get("TRTLLM_DISAGG_ROLE")
+    return normalize_disagg_role(role)
+
+
+def disagg_role(llm_args: "TorchLlmArgs | None") -> str:
+    """Default to generation when the worker has no recognized role."""
+    return configured_disagg_role(llm_args) or "generation"
 
 
 def resolve_cache_transceiver_config(
@@ -182,12 +201,6 @@ def dspark_layer_window_size(use_swa: bool, swa_window: int,
             and not _is_sliding_attention_layer(layer_types[layer_idx])):
         return (-1, -1)
     return (swa_window - 1, swa_window - 1)
-
-
-def is_hybrid_linear(config):
-    return is_nemotron_hybrid(config) or is_qwen3_hybrid(config) or \
-        is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config) or \
-        is_nemotron_shortcut(config)
 
 
 def is_nemotron_shortcut(config):
@@ -346,13 +359,16 @@ def resolve_hf_torch_dtype(config):
     return None
 
 
-def resolve_ssm_cache_dtype(config):
+def resolve_ssm_cache_dtype(config: Any,
+                            *,
+                            text_config: Any = None) -> Optional[torch.dtype]:
     """Return the dtype to use for hybrid SSM-style state cache allocations.
 
     Covers all recurrent-state hybrids (Mamba SSM, Qwen3.5 GDN linear
     attention); the "mamba" in the config field name is historical.
     Qwen3.5-style configs may store the field on the top-level config or the
-    nested text_config. An "auto" value is treated the same as missing.
+    nested text_config. Wrappers using another field pass their selected
+    text config. An "auto" value is treated the same as missing.
 
     Only the explicit mamba_ssm_cache_dtype field is honored here. The
     checkpoint's mamba_ssm_dtype field expresses the SSM *compute* dtype
@@ -362,12 +378,9 @@ def resolve_ssm_cache_dtype(config):
     throughput loss). Users can opt in explicitly via
     kv_cache_config.mamba_ssm_cache_dtype.
     """
-    configs = [config]
-    text_config = getattr(config, "text_config", None)
-    if text_config is not None:
-        configs.append(text_config)
-
-    for candidate_config in configs:
+    if text_config is None:
+        text_config = getattr(config, "text_config", None)
+    for candidate_config in (config, text_config):
         coerced = _coerce_torch_dtype(
             getattr(candidate_config, "mamba_ssm_cache_dtype", None))
         if coerced is not None:
@@ -375,44 +388,22 @@ def resolve_ssm_cache_dtype(config):
     return None
 
 
+def resolve_mamba_ssm_cache_dtype(
+        pretrained_config: Any,
+        requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool = False) -> Optional[torch.dtype]:
+    """Keep an explicit request when the model defers. Only auto reads checkpoint defaults."""
+    from ..models.modeling_utils import resolve_recurrent_state_dtype
+
+    dtype = resolve_recurrent_state_dtype(pretrained_config, requested_dtype,
+                                          stochastic_rounding)
+    return (dtype or resolve_ssm_cache_dtype(pretrained_config)
+            or resolve_hf_torch_dtype(pretrained_config))
+
+
 def resolve_auto_ssm_cache_dtype(config, fallback):
     """Resolve the model's automatic recurrent-state dtype."""
-    if is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            resolve_kimi_ssm_cache_dtype
-        return resolve_kimi_ssm_cache_dtype(config)
-    if is_glm5_next(config):
-        return torch.float32
-    if is_nemotron_shortcut(config):
-        # GDP accumulates its recurrent state in FP32 even with quantized weights.
-        return resolve_ssm_cache_dtype(config) or torch.float32
-    return (resolve_ssm_cache_dtype(config) or resolve_hf_torch_dtype(config)
-            or fallback)
-
-
-def normalize_kda_state_cache_dtype(
-        config,
-        mamba_ssm_cache_dtype: torch.dtype,
-        mamba_ssm_stochastic_rounding: bool = False) -> torch.dtype:
-    """Validate KDA cache settings and resolve the state dtype."""
-    if is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            validate_kimi_state_cache_dtype
-        validate_kimi_state_cache_dtype(mamba_ssm_cache_dtype,
-                                        mamba_ssm_stochastic_rounding)
-    elif is_glm5_next(config) and mamba_ssm_cache_dtype != torch.float32:
-        if mamba_ssm_cache_dtype in (torch.float16, torch.bfloat16):
-            logger.warning_once(
-                "GLM5-Next KDA recurrent state requires float32. "
-                f"Using float32 for mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
-                "Set mamba_ssm_cache_dtype to 'auto' or 'float32'.",
-                key=f"glm5_next_kda_ssm_cache_dtype_{mamba_ssm_cache_dtype}")
-            return torch.float32
-        raise ValueError(
-            "GLM5-next KDA recurrent-state cache supports float32 only; "
-            f"got mamba_ssm_cache_dtype={mamba_ssm_cache_dtype}. "
-            "Use 'auto' or 'float32'.")
-    return mamba_ssm_cache_dtype
+    return resolve_mamba_ssm_cache_dtype(config, None) or fallback
 
 
 def resolve_vocab_size(config) -> Optional[int]:
@@ -489,7 +480,9 @@ def uses_fp4_mla_attention(model_config: "ModelConfig") -> bool:
             and supports_fp4_mla_attention(model_config))
 
 
-def is_minimax_m3(sparse_attention_config):
+def is_minimax_m3(
+    sparse_attention_config: Optional[SparseAttentionConfig]
+) -> TypeGuard["MiniMaxM3SparseAttentionConfig"]:
     """True when the sparse attention config selects the MiniMax-M3 algorithm."""
     return sparse_attention_config is not None and sparse_attention_config.algorithm == "minimax_m3"
 
@@ -585,7 +578,48 @@ def get_qwen3_hybrid_layer_masks(config):
     return layer_mask, mamba_layer_mask
 
 
-def mamba_effective_tp_size(mapping) -> int:
+def kv_cache_tp_size(mapping: "Mapping") -> int:
+    """Return the number of ranks across which the mapping splits KV heads."""
+    if mapping.enable_attention_dp:
+        return 1
+    if mapping.has_cp_ulysses():
+        return mapping.attn_tp_size
+    return mapping.tp_size
+
+
+def kv_cache_head_widths(mapping: "Mapping",
+                         head_dim: int,
+                         num_kv_heads: int | Sequence[int],
+                         local_layer_ids: Sequence[int],
+                         *,
+                         round_up: bool = False) -> list[int]:
+    """Return the key or value width for each layer on this pipeline stage.
+
+    Args:
+        mapping: Parallel layout of the cache.
+        head_dim: Number of elements per head.
+        num_kv_heads: Global head count or one count per layer.
+        local_layer_ids: Global indices of the layers on this stage.
+        round_up: Round up scalar head counts for separate draft pools.
+            Otherwise, ordinary TP uses the average width divided by TP.
+    """
+    tp = kv_cache_tp_size(mapping)
+    if isinstance(num_kv_heads, int):
+        if round_up or mapping.has_cp_ulysses():
+            width = head_dim * ((num_kv_heads + tp - 1) // tp)
+        else:
+            width = head_dim * num_kv_heads // tp
+    elif mapping.has_cp_ulysses():
+        return [
+            head_dim * ((num_kv_heads[i] + tp - 1) // tp)
+            for i in local_layer_ids
+        ]
+    else:
+        width = int(head_dim * (sum(num_kv_heads) / len(num_kv_heads)) // tp)
+    return [width] * len(local_layer_ids)
+
+
+def mamba_effective_tp_size(mapping: "Mapping") -> int:
     """TP degree for sizing per-rank mamba/KDA state (budgeting AND allocation).
 
     Attention-DP replicates the state; helix repurposes CP ranks as plain TP
@@ -595,13 +629,19 @@ def mamba_effective_tp_size(mapping) -> int:
     (mamba_cache_manager) or the budget split withholds unsharded-state bytes
     the allocator never uses (observed: 27.2 GiB/rank mis-withheld on a
     helix16 gen worker whose real pool is 1/16-sharded).
+    With helix + attention-DP, group-local TP also shards the state across
+    the CP group when tp_size > 1. Ulysses CP shards it over its TP x CP ranks.
     """
     if mapping.has_cp_helix():
         if mapping.enable_attention_dp:
-            return mapping.cp_size if mapping.tp_size == 1 else 1
+            if mapping.tp_size == 1 or mapping.helix_adp_local_tp:
+                return mapping.cp_size
+            return 1
         return mapping.tp_size * mapping.cp_size
     if mapping.enable_attention_dp:
         return 1
+    if mapping.has_cp_ulysses():
+        return mapping.attn_tp_size
     return mapping.tp_size
 
 
@@ -748,11 +788,12 @@ def build_mamba_kv_cache_params(config,
     if quant_config is not None:
         mamba_ssm_cache_dtype = _coerce_torch_dtype(
             quant_config.mamba_ssm_cache_dtype)
-    if mamba_ssm_cache_dtype is None:
-        mamba_ssm_cache_dtype = resolve_auto_ssm_cache_dtype(
-            config, torch.bfloat16)
-    mamba_ssm_cache_dtype = normalize_kda_state_cache_dtype(
-        config, mamba_ssm_cache_dtype)
+    mamba_ssm_cache_dtype = resolve_mamba_ssm_cache_dtype(
+        config,
+        mamba_ssm_cache_dtype,
+        stochastic_rounding=getattr(quant_config,
+                                    "mamba_ssm_stochastic_rounding",
+                                    False)) or torch.bfloat16
 
     return MambaKVCacheParams(
         state_size=state_size,

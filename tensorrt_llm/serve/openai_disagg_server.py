@@ -16,13 +16,13 @@
 # yapf: disable
 import asyncio
 import json
-import os
 import signal
 import socket
 import traceback
 import uuid
+from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
-from typing import AsyncGenerator, Callable, Optional
+from typing import Callable, Optional
 
 import aiohttp
 import uvicorn
@@ -40,6 +40,7 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   AnthropicResponseError,
@@ -56,6 +57,11 @@ from tensorrt_llm.serve.cluster_storage import (
 from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
+from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
+                                            redact_response_opaque_state,
+                                            redact_validation_error,
+                                            redact_validation_errors,
+                                            sanitize_opaque_state_text)
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
@@ -229,9 +235,9 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
         if isinstance(payload, dict):
             inner = payload.get("error")
             if isinstance(inner, dict) and inner.get("message"):
-                return str(inner["message"])
+                return sanitize_opaque_state_text(str(inner["message"]))
             if payload.get("message"):
-                return str(payload["message"])
+                return sanitize_opaque_state_text(str(payload["message"]))
     # Not a body this server recognises. Report the status only: anything else
     # in `raw` may still carry the upstream URL.
     return f"context worker rejected the request with status {error.status}"
@@ -337,7 +343,7 @@ class OpenAIDisaggServer:
             await self._perf_metrics_writer.close()
 
         self.app = FastAPI(lifespan=lifespan)
-        self.app.state.trust_kv_hints = os.getenv("TRTLLM_TRUST_KV_HINTS", "0") == "1"
+        self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
         self.app.router.route_class = KvHintsRoute
 
         if self._collect_perf_metrics:
@@ -355,26 +361,25 @@ class OpenAIDisaggServer:
         @self.app.exception_handler(RequestValidationError)
         async def validation_exception_handler(request: Request, exc):
             self._perf_metrics_collector.validation_exceptions.inc()
+            sanitized_detail = redact_validation_error(exc)
             # Anthropic clients parse the error envelope, so every /v1/messages
             # route must fail in that shape rather than the generic one below.
             if request.url.path.startswith("/v1/messages"):
-                return anthropic_error_response(str(exc),
+                return anthropic_error_response(sanitized_detail,
                                                 "invalid_request_error", 400)
             self._val_err_n += 1
             if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
-                try:
-                    errs = exc.errors()
-                    # Compact: [{loc, type, msg}] -- drops the (large) echoed input.
-                    brief = [{"loc": e.get("loc"), "type": e.get("type"),
-                              "msg": e.get("msg")} for e in errs][:8]
-                except Exception:  # noqa: BLE001
-                    brief = str(exc)[:500]
+                projected = redact_validation_errors(exc, limit=8)
+                brief: list[dict[str, object]] | str = (
+                    projected if projected is not None else
+                    sanitized_detail[:500].translate(_LOG_CONTROL_CHARACTERS))
                 method = request.method.translate(_LOG_CONTROL_CHARACTERS)
                 path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
                 logger.warning(
                     f"[validation] {method} {path} 400 "
                     f"(n={self._val_err_n}): {brief}")
-            return JSONResponse(status_code=400, content={"error": str(exc)})
+            return JSONResponse(status_code=400,
+                                content={"error": sanitized_detail})
 
         self.register_routes()
 
@@ -430,7 +435,7 @@ class OpenAIDisaggServer:
         # The path the request was routed by. Request.url is built from the Host
         # header, which the client chooses, so its path can name another route.
         path = raw_req.scope["path"]
-        if (path, raw_req.method) not in _CLUSTER_STORAGE_ROUTES:
+        if (path, raw_req.method) not in _CLUSTER_STORAGE_ROUTES or not isinstance(self._coordinator, CoordinatorClient):
             return JSONResponse(status_code=404, content={"result": False})
         limit = self._disagg_cluster_storage.max_request_bytes()
         request_body = await read_body_within(raw_req, limit)
@@ -604,9 +609,12 @@ class OpenAIDisaggServer:
             return StreamingResponse(
                 content=response_or_generator,
                 media_type="text/event-stream")
+        if isinstance(response_or_generator, AsyncGenerator):
+            raise TypeError(
+                "Unexpected async generator for non-streaming response")
         # by_alias: e.g. text.format.schema goes out under its wire name.
-        return JSONResponse(
-            content=response_or_generator.model_dump(by_alias=True))
+        response = redact_response_opaque_state(response_or_generator)
+        return JSONResponse(content=response.model_dump(by_alias=True))
 
     @staticmethod
     async def _start_stream(
@@ -682,9 +690,12 @@ class OpenAIDisaggServer:
         """Serve Anthropic Messages through the disaggregated chat pipeline."""
         try:
             chat_request = convert_anthropic_request(request)
-        except (AnthropicRequestError, ValidationError) as e:
-            return anthropic_error_response(str(e), "invalid_request_error",
-                                            400)
+        except AnthropicRequestError as e:
+            return anthropic_error_response(sanitize_opaque_state_text(str(e)),
+                                            "invalid_request_error", 400)
+        except ValidationError as e:
+            return anthropic_error_response(redact_validation_error(e),
+                                            "invalid_request_error", 400)
 
         try:
             # The reframed stream pings until the first chunk, so its headers go
@@ -786,8 +797,9 @@ class OpenAIDisaggServer:
             self._perf_metrics_collector.http_exceptions.inc()
             status = exception.status or 502
             logger.error(
-                f"Upstream HTTP error {status} {exception.message}: ",
-                traceback.format_exc())
+                f"Upstream HTTP error {status} "
+                f"{sanitize_opaque_state_text(str(exception.message))}: ",
+                sanitize_opaque_state_text(traceback.format_exc()))
             # exception.message is the worker's raw response body (up to 2048
             # chars, built in openai_client.post_json/_send_request). Forwarding
             # it verbatim publishes the worker's URL and internals to every
@@ -813,7 +825,14 @@ class OpenAIDisaggServer:
                                 detail=message) from exception
         elif isinstance(exception, HTTPException):
             self._perf_metrics_collector.http_exceptions.inc()
-            logger.error(f"HTTPException {exception.status_code} {exception.detail}: ", traceback.format_exc())
+            redacted_detail = redact_opaque_state_detail(exception.detail)
+            logger.error(
+                f"HTTPException {exception.status_code} {redacted_detail}: ",
+                sanitize_opaque_state_text(traceback.format_exc()))
+            if redacted_detail is not exception.detail:
+                raise HTTPException(status_code=exception.status_code,
+                                    detail=redacted_detail,
+                                    headers=exception.headers) from exception
             raise exception
         elif isinstance(exception, NoGenerationSeatError):
             # Overload (no generation seat in time, or shutdown): the client
@@ -830,8 +849,12 @@ class OpenAIDisaggServer:
             raise HTTPException(status_code=400, detail=str(exception)) from exception
         else:
             self._perf_metrics_collector.internal_errors.inc()
-            logger.error("Internal server error: ", traceback.format_exc())
-            raise HTTPException(status_code=500, detail=f"Internal server error {str(exception)}")
+            logger.error("Internal server error: ",
+                         sanitize_opaque_state_text(traceback.format_exc()))
+            raise HTTPException(
+                status_code=500,
+                detail="Internal server error "
+                f"{sanitize_opaque_state_text(str(exception))}")
 
 
     async def health(self) -> Response:
@@ -865,15 +888,15 @@ class OpenAIDisaggServer:
                 server, sockets, "Disaggregated fleet worker failed to start")
             return
         watcher = asyncio.create_task(
-            self._fail_seat_waiters_at_shutdown(server))
+            self._fail_seat_waiters_at_shutdown(server, self._coordinator))
         try:
             await server.serve(sockets=sockets)
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
 
-    async def _fail_seat_waiters_at_shutdown(self,
-                                             server: uvicorn.Server) -> None:
+    async def _fail_seat_waiters_at_shutdown(self, server: uvicorn.Server,
+                                             coordinator: DisaggCoordinatorService) -> None:
         """Fail the requests waiting for a generation seat once shutdown begins.
 
         uvicorn's graceful shutdown waits for every request in flight, so the
@@ -882,7 +905,7 @@ class OpenAIDisaggServer:
         """
         while not server.should_exit:
             await asyncio.sleep(SHUTDOWN_POLL_S)
-        await self._coordinator.fail_seat_waiters()
+        await coordinator.fail_seat_waiters()
 
     async def _sync_server_clock(self, server: str):
         """ Sync the ctx/gen server's steady clock with the disagg-server's steady clock (in case NTP service is not running).

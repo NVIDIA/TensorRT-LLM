@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from triton import next_power_of_2
@@ -16,10 +16,15 @@ from tensorrt_llm._utils import prefer_pinned
 
 from .params import RocketKVMetadataParams
 
+if TYPE_CHECKING:
+    from .cache_manager import RocketKVCacheManager, RocketKVCacheManagerV2
+
 ModelConfig = tensorrt_llm.bindings.ModelConfig
 
 
 class RocketTrtllmAttentionMetadata(TrtllmAttentionMetadata):
+    kv_cache_manager: RocketKVCacheManager | RocketKVCacheManagerV2 | None
+
     def __post_init__(self):
         super().__post_init__()
         sparse_metadata_params = self.sparse_metadata_params
@@ -169,11 +174,10 @@ class RocketTrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
 
     def prepare(self):
+        num_contexts = self.num_contexts
+        num_generations = self.num_generations
+        num_requests = num_contexts + num_generations
         if self.kv_cache_manager is not None:
-            num_contexts = self.num_contexts
-            num_generations = self.num_generations
-            num_requests = num_contexts + num_generations
-
             for i in range(num_requests):
                 if i < num_contexts:
                     self.kv_cache_params.num_cached_tokens_per_seq[i] = 0
@@ -295,6 +299,8 @@ class RocketTrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
 
 class RocketVanillaAttentionMetadata(VanillaAttentionMetadata):
+    kv_cache_manager: RocketKVCacheManager | RocketKVCacheManagerV2 | None
+
     def __post_init__(self):
         super().__post_init__()
         sparse_metadata_params = self.sparse_metadata_params
