@@ -200,11 +200,19 @@ For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
 **Attention DP.** Set `enable_attention_dp: true` and
 `prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
 workers. Each rank holds all eight KV heads for its requests.
-Size the host cache per rank. Keep window recovery disabled. With KV-aware
-routing, the DP8 context worker prefers a rank with a long cached prefix
-when that rank has a free slot. With `all_reusable` block reuse and a positive
-`swa_endpoint_rewind_tokens`, it retains the last two windows of a continuing
-prefix. Cache pressure can still evict these windows.
+Size the host cache per rank. Keep window recovery disabled. With `all_reusable`
+block reuse and a positive `swa_endpoint_rewind_tokens`, the DP8 context worker
+retains the last two windows of a continuing prefix. Cache pressure can still
+evict these windows.
+
+The DP8 KV-aware router tries explicit ranks and optional cold-start warmup
+first. For remaining requests without children, a rank needs a free slot.
+Its prefix match must be at least 1,024 tokens long and within 4,096 tokens
+of the longest match. Its match rate must exceed
+`kv_cache_routing_match_rate_threshold`. The router minimizes
+`active_tokens - matched_tokens`. A burst sharing one prefix can fill a rank
+to `max_num_active_requests`. Only the subsequent pass uses
+`kv_cache_routing_fair_share_multiplier` and `kv_cache_routing_load_balance_weight`.
 
 On a two-tray DP8 context worker with MPI and multi-node NVLink,
 `max_num_tokens` up to 8,192 permits shared global attention.
@@ -221,6 +229,11 @@ The owner handles its other requests locally, then packs the selected
 global KV pages by head in E4M3. Queries and returned outputs stay BF16.
 The owner reassembles the heads before the output projection.
 
+DP8 context workers reserve exchange buffers before sizing the KV cache,
+even if no batch uses them. With `max_num_tokens: 8192` and 512 MiB multicast
+alignment, shared attention adds about 608 MiB per rank over local staging
+at `max_seq_len: 131072` or 1,056 MiB at `max_seq_len: 1048576`.
+
 With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
 workers can send MXFP8 rows directly to expert owners. This requires
 `cuda_graph_config: null`, at least one row on each rank and a total of
@@ -228,13 +241,19 @@ at least 32,768 rows.
 
 * With `max_num_tokens: 8192`, the SM103 DEP8 native library can fuse routing
   communication, both expert projections, squared ReLU and per-expert
-  normalization. Each rank reserves about 4.32 GiB of symmetric memory.
+  normalization. Each rank requests an additional 4.32 GiB of symmetric
+  memory (4.5 GiB with 512 MiB multicast alignment).
   The kernel reads the existing MXFP4 expert weights. It runs on eager
   serving steps when all ranks can allocate the workspace and run the kernel.
 * At `max_num_tokens` from 4,096 to 8,192, FlashInfer can process up to
   4,096 rows per source rank in each communication round. This requires
   at least five times as many total rows as the busiest rank holds.
-  Each rank participates even after sending all its rows.
+  Each rank participates even after sending all its rows. The exchange
+  requests about 1,026 MiB per rank, including when the native kernel is available.
+
+On DP8 context workers, `TRTLLM_FORCE_COMM_METHOD=ALLGATHER` skips both
+expert workspaces and still allows head sharing. Setting `max_num_tokens`
+above 8,192 disables both direct expert exchange and head sharing.
 
 KV cache sizing uses the FlashInfer paths to include their temporary buffers.
 If neither direct exchange applies, the ranks gather the rows and use
@@ -243,6 +262,13 @@ reduce-scatter to return the expert sums.
 **Generation.** TP8 and DP16 share a transposed attention kernel for
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
 accumulates in FP32. The order of the reductions can affect rounding.
+
+DP16 generation workers reserve BF16 staging for global K/V before sizing
+the KV cache. With `enable_chunked_prefill: true`, a short chunk can attend
+to the entire cached prefix. Each rank reserves 4 KiB per token up to
+`max_seq_len` (512 MiB at 131,072 tokens or 4 GiB at 1,048,576 tokens).
+Without chunking, the reservation is capped at `max_num_tokens`.
+Both limits round up to whole 32-token pages.
 
 With `TRTLLM_ENABLE_PDL=1`, the following paths can run during captured
 verification. Batch sizes count requests per rank after graph padding.

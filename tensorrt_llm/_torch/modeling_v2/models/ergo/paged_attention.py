@@ -461,7 +461,6 @@ class PageStep:
     lengths: torch.Tensor
     context: Context
     shared: tuple[_HeadWork, ...] = ()
-    scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 class PagedGlobalAttention:
@@ -489,10 +488,9 @@ class PagedGlobalAttention:
         max_seq = config.max_seq_len
         if not max_seq or not config.max_batch_size:
             raise ValueError("global FP8 KV requires resolved sequence and batch limits")
-        self._max_sequence = max_seq
-        # Generation workers stage context for profiling and short health probes.
-        # Keep space for one query budget instead of the entire decode history.
-        if generation_only:
+        # A short prefill chunk can attend to a full cached prefix. Reserve its
+        # staging before the executor sizes the KV cache.
+        if generation_only and config.extra_attrs.get("ergo_chunked_prefill") is False:
             max_seq = min(max_seq, config.max_num_tokens)
         pages = (max_seq + 31) // 32
         self.limits = Limits(
@@ -503,9 +501,7 @@ class PagedGlobalAttention:
             config.max_batch_size,
             config.max_num_tokens,
         )
-        self.ordinals = torch.arange(
-            (self._max_sequence + 31) // 32, dtype=torch.int32, device="cpu"
-        )
+        self.ordinals = torch.arange(pages, dtype=torch.int32, device="cpu")
         if share_heads and kv_heads == 8:
             self.exchange = _HeadExchange.build(config.mapping, self.limits, device)
         if self.exchange is None:
@@ -603,8 +599,6 @@ class PagedGlobalAttention:
         manager = md.kv_cache_manager
         pools = self.bind(manager, tables)
         ctx = self.decode_context
-        scratch = None
-        limits = self.limits
         q, kv = [], []
         if md.num_contexts:
             n = md.num_contexts
@@ -612,14 +606,6 @@ class PagedGlobalAttention:
             kv = md.kv_lens_runtime[:n].tolist()
             if sum(q) != md.num_ctx_tokens:
                 raise ValueError("live context lengths do not cover the packed query rows")
-            # A direct request to a generation worker can have a cached prefix.
-            # Give its larger staging buffers the lifetime of this step.
-            longest = max(kv)
-            if limits.max_sequence < longest <= self._max_sequence:
-                pages = (longest + 31) // 32
-                limits = replace(limits, max_sequence=longest, scratch_pages=pages)
-                key = self.key.new_empty((pages, *self.key.shape[1:]))
-                scratch = (key, torch.empty_like(key))
         shared = ()
         owned = frozenset()
         # Use the same group-wide bound even on ranks with no context rows.
@@ -637,7 +623,7 @@ class PagedGlobalAttention:
                 for i in range(item.requests.start, item.requests.stop)
             )
         if q:
-            ctx = _prepare_context(limits, q, kv, self.key.device, self.ordinals, shared=owned)
+            ctx = _prepare_context(self.limits, q, kv, self.key.device, self.ordinals, shared=owned)
         return PageStep(
             manager,
             pools,
@@ -645,7 +631,6 @@ class PagedGlobalAttention:
             md.kv_lens_cuda_runtime[: md.num_seqs],
             ctx,
             shared,
-            scratch,
         )
 
     def attend(
@@ -689,8 +674,8 @@ class PagedGlobalAttention:
         q = qkv[:, : self.query_heads * 128].unflatten(1, (self.query_heads, 128))
         o = out.view(-1, self.query_heads, 128)
         exchange = self.exchange
+        key, value = self.key, self.value
         for group in ctx.groups:
-            key, value = step.scratch or (self.key, self.value)
             ergo_stage_kv(
                 pages,
                 table,
