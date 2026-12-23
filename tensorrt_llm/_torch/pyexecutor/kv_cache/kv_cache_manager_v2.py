@@ -13354,7 +13354,7 @@ class KVCacheManagerV2(BaseResourceManager):
         transport = remote_config.transport
         nixl = isinstance(transport, RemoteNixlTransportConfig)
         agent_backend_params = {}
-        if remote_config.level is not None and nixl:
+        if remote_config.level is not None and isinstance(transport, RemoteNixlTransportConfig):
             if transport.ucx_devices is not None:
                 agent_backend_params["device_list"] = resolve_nixl_ucx_device_list(
                     transport.ucx_devices

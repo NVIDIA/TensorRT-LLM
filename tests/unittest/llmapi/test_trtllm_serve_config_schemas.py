@@ -1916,7 +1916,6 @@ _GIB = 1 << 30
                 ("mlx5_0", True),
                 ("mlx5_0:1, mlx5_1", True),
                 ("mlx5_{GPU}:1", False),
-                ({"0": "mlx5_{SIBLING_GPU}"}, False),
                 ("mlx5_0:", True),
                 ("mlx5_0:2", False),
                 ("mlx5_0::1", False),

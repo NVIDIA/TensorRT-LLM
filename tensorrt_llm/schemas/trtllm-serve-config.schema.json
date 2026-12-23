@@ -901,7 +901,7 @@
             }
           ],
           "default": null,
-          "description": "Selects the NICs of the C++ NIXL agent of the Python transceiver. The value is a device list: comma-separated RDMA device names, each with optional port :1, for example 'mlx5_0:1,mlx5_1'. The value can also map each host GPU index to a device list. The host GPU index is the GPU number that nvidia-smi shows on the host. A set value replaces UCX_NET_DEVICES for these agents. If you do not set the value (null), these agents keep the UCX environment of the process. Only the NIXL UCX backend uses this value.",
+          "description": "Selects the NICs of the C++ NIXL agents of the Python transceiver. The value is a device list: comma-separated RDMA device names, each with optional port :1, for example 'mlx5_0:1,mlx5_1'. The value can also map each host GPU index to a device list. The host GPU index is the GPU number that nvidia-smi shows on the host. A set value replaces UCX_NET_DEVICES for these agents. If you do not set the value (null), these agents keep the UCX environment of the process. Only the NIXL UCX backend uses this value.",
           "status": "prototype",
           "title": "Ucx Devices"
         }

@@ -235,7 +235,7 @@ Set `kv_cache_config.remote_cache_config.transport.ucx_devices` to select the NI
 The two fields are independent. Each worker reads them from its own configuration.
 
 On nodes where each GPU has its own NIC on the same PCIe switch, UCX already sends the traffic of each GPU through that NIC.
-Use the fields to select other NICs, for example the NIC of a neighboring GPU, or to limit the NICs that the agents use.
+Use the fields to select other NICs, for example the NIC of a neighboring GPU. You can also use them to limit the NICs of the agents.
 
 - If you do not set a field, its agents use the UCX environment of the process, for example `UCX_NET_DEVICES`. A set field replaces `UCX_NET_DEVICES` for its agents.
 - Only the C++ NIXL agent of the Python transceiver (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) uses `cache_transceiver_config.ucx_devices`. The C++ transceiver and the pure-Python NIXL agent ignore it and log a warning.
@@ -245,7 +245,7 @@ Use the fields to select other NICs, for example the NIC of a neighboring GPU, o
 Each field accepts one of two forms:
 
 - A device list: comma-separated RDMA device names, as `ibv_devices` shows them where the worker runs. An example is `"mlx5_0:1,mlx5_1"`. A name can have the port `:1`. NIXL always uses port 1. All ranks use the same device list.
-- A mapping from the host GPU index to a device list. The host GPU index is the GPU number that `nvidia-smi` shows on the host, where it sees all GPUs of the node. Each rank finds the host GPU index of its CUDA device from the PCI bus ID and the GPUs in `/sys/bus/pci/devices`. `CUDA_VISIBLE_DEVICES` does not change the host GPU index. A container or job step that gets only some of the GPUs does not change it either. For example, if the CUDA device of a rank is host GPU 3, the rank uses the entry `"3"`.
+- A mapping from the host GPU index to a device list. The host GPU index is the GPU number that `nvidia-smi` shows on the host, where it sees all GPUs of the node. `CUDA_VISIBLE_DEVICES` does not change the host GPU index. A container or job step that gets only some of the GPUs does not change it either. For example, if the CUDA device of a rank is host GPU 3, the rank uses the entry `"3"`.
 
 This example is for a worker that runs on host GPUs 1 and 3:
 
@@ -263,14 +263,14 @@ A donor with a missing entry does not start and writes a failure marker in the r
 Remote cache levels that set `level.expected` can then stop because the capacity is too small.
 Workers can share one mapping across nodes that have the same GPU and NIC layout.
 
-To find the NICs near each GPU, run `nvidia-smi topo -m` on the host, where it sees all GPUs of the node.
+Run `nvidia-smi topo -m` on the host to find the NICs near each GPU. There, `nvidia-smi` shows all GPUs of the node.
 Its GPU numbers are the host GPU indices. The legend of its output gives the device name of each NIC.
 Each rank that uses a mapping logs its CUDA device, host GPU index, PCI address and selected device list at the INFO level.
 A rank with no entry gives the same values in its error message. Use these values when you cannot run `nvidia-smi` on the host.
 TensorRT-LLM does not check the device names. For a name that UCX does not find, UCX logs `network device '<name>:1' is not available`.
 
 Use RDMA device names only. NIXL adds the port `:1` to each name, so TCP interface names such as `eth0` do not match.
-The value `all` selects no device. To use all devices, do not set the field. To use TCP, set `UCX_NET_DEVICES` instead.
+The value `all` selects no device. To use TCP, set `UCX_NET_DEVICES` instead.
 
 NIXL lets UCX use up to two of the listed devices for one transfer. `UCX_MAX_RMA_RAILS` changes this limit. The order of the list has no effect.
 Compare throughput and tail latency with and without the field for each workload, especially when GPUs share NICs.

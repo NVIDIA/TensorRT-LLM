@@ -35,7 +35,7 @@ def test_ucx_device_list_follows_host_gpu_index_of_current_device(tmp_path):
     for entry in ("0009:01:00.0", "0000:ba:00.0", "0008:01:00.0", "0000:18:00.0", "bind", "module"):
         (tmp_path / entry).touch()
     properties = types.SimpleNamespace(pci_domain_id=9, pci_bus_id=1, pci_device_id=0)
-    devices = {0: "mlx5_0", 2: "mlx5_2", 3: "mlx5_10:1,mlx5_11"}
+    devices = {0: "mlx5_0", 2: "mlx5_2", 3: "mlx5_10:1, mlx5_11"}
     with (
         mock.patch.object(ucx_device_selection, "_NVIDIA_DRIVER", tmp_path),
         mock.patch("torch.cuda.current_device", return_value=1),
@@ -128,7 +128,11 @@ class TestNixlAgentDeviceList(unittest.TestCase):
             config = RemoteCacheConfig(
                 directory=directory,
                 level={"size": 1 << 30},
-                transport={"kind": "nixl", "ucx_devices": {2: "mlx5_0:1,mlx5_3:1"}},
+                transport={
+                    "kind": "nixl",
+                    "ucx_devices": {2: "mlx5_0:1,mlx5_3:1"},
+                    "num_workers": 2,
+                },
             )
             with (
                 mock.patch("torch.cuda.current_device", return_value=1),
@@ -141,7 +145,9 @@ class TestNixlAgentDeviceList(unittest.TestCase):
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(tiers), 1)
-        self.assertEqual(tiers[0].transfer.backend_params, {"device_list": "mlx5_0, mlx5_3"})
+        self.assertEqual(
+            tiers[0].transfer.backend_params, {"device_list": "mlx5_0, mlx5_3", "num_workers": "2"}
+        )
 
     @pytest.mark.cpu_only
     def test_a_rank_without_a_remote_level_does_not_select_devices(self):

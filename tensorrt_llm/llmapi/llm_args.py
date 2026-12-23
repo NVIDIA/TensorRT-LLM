@@ -7295,10 +7295,8 @@ _UcxNetDevices = Annotated[str,
                            BeforeValidator(_reject_gpu_templates)]
 
 
-def _normalize_gpu_keys(value: object) -> object:
-    """Accept integer YAML keys and their decimal JSON representation."""
-    if not isinstance(value, dict):
-        return value
+def _normalize_gpu_keys(value: dict) -> dict:
+    """Convert decimal string keys to integers and reject duplicate keys."""
     devices = {}
     for key, entry in value.items():
         if isinstance(key, str) and re.fullmatch(_GPU_INDEX_PATTERN, key):
@@ -8539,7 +8537,7 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     ucx_devices: Optional[UcxDevices] = Field(
         default=None,
         status="prototype",
-        description="Selects the NICs of the C++ NIXL agent of the Python "
+        description="Selects the NICs of the C++ NIXL agents of the Python "
         "transceiver. " + _UCX_DEVICES_DESCRIPTION)
 
     nixl_num_workers: Optional[PositiveInt] = Field(

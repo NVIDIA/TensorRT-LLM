@@ -17,31 +17,25 @@
 import re
 from pathlib import Path
 
+import torch
+
 from tensorrt_llm.llmapi.llm_args import UCX_DEVICES_PATTERN, UcxDevices
 from tensorrt_llm.logger import logger
 
 _NVIDIA_DRIVER = Path("/sys/bus/pci/drivers/nvidia")
 
 
-def _pci_address_order(address: str) -> tuple[int, int, int, int]:
-    """Return (domain, bus, device, function) of a PCI address such as 0000:ba:00.0."""
-    domain, bus, device_and_function = address.split(":")
-    device, function = device_and_function.split(".")
-    return int(domain, 16), int(bus, 16), int(device, 16), int(function, 16)
-
-
 def _host_gpu_addresses() -> list[str]:
     """List the PCI addresses of the host's GPUs in the order that nvidia-smi numbers them.
 
     sysfs lists every GPU of the host, also in a container or job step that can use only some of them.
+    Its zero-padded hexadecimal names sort in PCI address order.
     """
-    return sorted((entry.name for entry in _NVIDIA_DRIVER.glob("*:*:*.*")), key=_pci_address_order)
+    return sorted(entry.name for entry in _NVIDIA_DRIVER.glob("*:*:*.*"))
 
 
 def _locate_host_gpu(cuda_ordinal: int) -> tuple[int, str]:
     """Return the host GPU index and the PCI address of a CUDA device."""
-    import torch
-
     properties = torch.cuda.get_device_properties(cuda_ordinal)
     address = (
         f"{properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}:"
@@ -62,8 +56,6 @@ def resolve_nixl_ucx_device_list(
     """Return NIXL's device_list for the given CUDA ordinal or the current device."""
     if isinstance(ucx_devices, dict):
         if cuda_ordinal is None:
-            import torch
-
             cuda_ordinal = torch.cuda.current_device()
         gpu_index, pci_address = _locate_host_gpu(cuda_ordinal)
         if gpu_index not in ucx_devices:
