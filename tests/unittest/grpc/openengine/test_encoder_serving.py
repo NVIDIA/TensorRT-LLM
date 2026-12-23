@@ -201,7 +201,7 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
         return []
 
     monkeypatch.setattr(servicer, "_format_result", format_result)
-    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args: None)
+    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args, **kwargs: None)
     context = FakeServicerContext()
     context.is_cancelled = ending == "cancelled"
     req = request()
@@ -322,7 +322,7 @@ async def test_prefill_cancel_waits_for_late_exports_only_for_multimodal_inputs(
 
     monkeypatch.setattr(servicer, "_load_prepared_input", prepared_input)
     monkeypatch.setattr(servicer, "_format_result", lambda *args: [])
-    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args: None)
+    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args, **kwargs: None)
     inference = servicer.OpenEngineInferenceServicer(llm, "qwen")
     assert not inference.encoder_role
     if epd:

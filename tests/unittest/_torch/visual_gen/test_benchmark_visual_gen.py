@@ -34,6 +34,7 @@ from tensorrt_llm.serve.api.visual_gen.metrics import (
     build_visual_gen_server_timings,
     build_visual_gen_timing_headers,
 )
+from tensorrt_llm.serve.api.visual_gen.protocol import ImageEditRequest
 from tensorrt_llm.serve.scripts.benchmark_visual_gen import (
     CLIENT_STAGE_TIMING_FIELDS,
     REFERENCE_KEYS,
@@ -306,10 +307,18 @@ def test_a_list_of_references_stays_a_list(reference_file):
     )
 
 
-@pytest.mark.parametrize("slot", REFERENCE_KEYS)
-def test_record_holds_the_locator_not_the_bytes(slot, reference_file):
+@pytest.mark.parametrize(
+    "backend, slot",
+    [("openai-videos", slot) for slot in REFERENCE_KEYS]
+    + [("openai-image-edits", "image_reference")],
+)
+def test_record_holds_the_locator_not_the_bytes(
+    backend: str, slot: str, reference_file: Path
+) -> None:
     """A reference video is tens of MB; copying it per record dwarfs the result."""
-    workload = _workload(**{slot: {"content": str(reference_file), "format": "path"}})
+    workload = _workload(
+        backend=backend, **{slot: {"content": str(reference_file), "format": "path"}}
+    )
     request = workload.requests[0]
     payload = build_payload(request, workload.backend, "m", "path", None)
     record = _make_record(0, request, payload)
@@ -317,6 +326,10 @@ def test_record_holds_the_locator_not_the_bytes(slot, reference_file):
     assert slot not in record.params
     assert getattr(record, slot) == str(reference_file.resolve())
     assert payload[slot]["content"] == str(reference_file.resolve())
+    if backend == "openai-image-edits":
+        validated = ImageEditRequest.model_validate(payload)
+        assert validated.image is None
+        assert validated.image_reference is not None
 
 
 @pytest.mark.parametrize(
@@ -350,10 +363,53 @@ def test_images_per_second_counts_the_batch():
     assert _output_rate([record], workload.backend, 10.0) == ("images_per_second", 0.4)
 
 
-def test_image_edits_requires_its_reference():
-    """/v1/images/edits has a required 'image'; without one the run 422s."""
+def test_image_edits_requires_its_reference() -> None:
+    """/v1/images/edits requires an input image; without one the run 422s."""
     with pytest.raises(ValueError, match="image_reference\n  Field required"):
         _workload(backend="openai-image-edits")
+
+
+def test_image_edits_accepts_path_and_base64_list_and_validates_wire_model(
+    reference_file: Path,
+) -> None:
+    """openai-image-edits sends typed path/base64 lists matching ImageEditRequest."""
+    workload = _workload(
+        backend="openai-image-edits",
+        image_reference=[
+            {"content": str(reference_file), "format": "path", "role": "reference"},
+            {"content": base64.b64encode(PNG).decode("utf-8"), "format": "base64"},
+        ],
+    )
+    payload = build_payload(workload.requests[0], workload.backend, "m", "b64_json", "png")
+
+    assert "image" not in payload
+    assert [item["format"] for item in payload["image_reference"]] == ["path", "base64"]
+    validated = ImageEditRequest.model_validate(payload)
+    assert isinstance(validated.image_reference, list)
+    assert validated.image_reference[0].role == "reference"
+
+
+@pytest.mark.parametrize(
+    "image_reference, expected_match",
+    [
+        ({"content": "https://example.com/ref.png", "format": "url"}, "format='url'"),
+        (
+            [
+                {"content": "aGk=", "format": "base64"},
+                {"content": "https://example.com/ref.png", "format": "url"},
+            ],
+            "format='url'",
+        ),
+        ([], "at least one image_reference"),
+    ],
+    ids=["single-url", "list-with-url", "empty-list"],
+)
+def test_image_edits_rejects_url_or_empty_reference_at_load(
+    image_reference: object, expected_match: str
+) -> None:
+    """Unsupported edit reference forms fail during workload loading."""
+    with pytest.raises(ValueError, match=expected_match):
+        _workload(backend="openai-image-edits", image_reference=image_reference)
 
 
 def test_missing_reference_fails_before_the_run(tmp_path):

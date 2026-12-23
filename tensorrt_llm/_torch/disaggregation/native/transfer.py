@@ -93,11 +93,7 @@ from tensorrt_llm._torch.disaggregation.native.messenger import (
     decode_message,
     receive_ready_replies,
 )
-from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
-    AttentionPolicy,
-    RingMapper,
-)
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import RingMapper
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
 )
@@ -121,6 +117,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
     get_unique_pool_memory_descs,
+    is_standalone_draft_group,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -2955,7 +2952,7 @@ class Sender(SenderBase):
         dst_frag_parts: dict[tuple[str, str], list[np.ndarray]] = defaultdict(list)
         # Instead of calling np.full() per region pair to build a size array and
         # then np.concatenate() all of them, we record (count, bytes_per_region)
-        # tuples and construct the final sizes array with a single np.repeat().
+        # tuples and expand them once per memory-type pair.
         # For 48k+ items this avoids many small allocations in the hot loop.
         size_specs: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
         dst_device_id = peer_ri.device_id
@@ -2985,14 +2982,17 @@ class Sender(SenderBase):
             if lg_info.kind == CacheKind.STATE:
                 if src_block_ids.size == 0 or dst_block_ids.size == 0:
                     continue
-                if not MambaPolicy.is_paired(self._registrar.self_rank_info, peer_ri):
-                    continue
                 src_region = extractor.extract_slot(int(src_block_ids[0]), self_lg, self_pi)
                 dst_region = peer_extractor.extract_slot(int(dst_block_ids[0]), peer_lg, peer_pi)
             else:
                 src_block_ids = np.asarray(src_block_ids, dtype=np.int64)
                 dst_block_ids = np.asarray(dst_block_ids, dtype=np.int64)
-                helix_stride = peer_ri.cp_size > 1 and self_ri.cp_size == 1
+                # Head-sharded drafts keep every retained position of their local heads.
+                helix_stride = (
+                    peer_ri.cp_size > 1
+                    and self_ri.cp_size == 1
+                    and not is_standalone_draft_group(lg_info)
+                )
                 if helix_stride:
                     # Helix: the receiver owns global blocks [cp_rank::cp_size]
                     # (same protocol as partition_context_for_helix), so its
@@ -5490,22 +5490,10 @@ class Receiver(ReceiverBase):
             # from_bytes rejects a peer on another protocol version.
             sender_info = RankInfo.from_bytes(message[0])
             validate_protocol_version(sender_info)
+            self._registrar.validate_dkv_topology(sender_info)
             self._registrar.validate_bounded_replay_compatible(sender_info)
             self._registrar.validate_swa_scale_compatible(sender_info)
-            MambaPolicy.validate_peer_compatible(
-                self._registrar.self_rank_info,
-                sender_info,
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            AttentionPolicy.validate_peer_compatible(
-                self._registrar.self_extractor.page_table,
-                sender_info.page_table,
-            )
-            self._registrar.validate_draft_layers_compatible(sender_info)
-            self._registrar.validate_view_head_geometry(sender_info)
-            # Replicated views, such as CSA2's SWA rows, which the head geometry check skips.
-            self._registrar.validate_replicated_region_sizes(sender_info)
+            self._registrar.validate_cache_layout(sender_info)
         except ValueError as e:
             raise _record_incompatible(e) from e
 

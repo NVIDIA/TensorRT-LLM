@@ -150,6 +150,8 @@ class SessionState:
     version_minor: int
     limits: ProtoMessage
     host_clock_ns: int
+    handshake_send_ns: int = 0
+    handshake_recv_ns: int = 0
     draining: bool = False
     engine_dead: bool = False
     closed: bool = False
@@ -515,10 +517,14 @@ class SessionClient:
             )
         )
         handshake_ok = False
+        handshake_send_ns = 0
+        handshake_recv_ns = 0
         try:
             try:
+                handshake_send_ns = time.monotonic_ns()
                 await asyncio.wait_for(call.write(open_msg), timeout=timeout)
                 first = await asyncio.wait_for(call.read(), timeout=timeout)
+                handshake_recv_ns = time.monotonic_ns()
             except asyncio.TimeoutError as exc:
                 logger.warning(
                     "SessionOpen handshake timed out after %.1fs for %s",
@@ -567,6 +573,8 @@ class SessionClient:
                 version_minor=int(acc.version.minor),
                 limits=acc.limits,
                 host_clock_ns=int(acc.host_clock_ns),
+                handshake_send_ns=handshake_send_ns,
+                handshake_recv_ns=handshake_recv_ns,
             )
             self._connected = True
             self._writer_task = asyncio.create_task(
