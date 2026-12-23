@@ -31,6 +31,7 @@ from fastapi.testclient import TestClient
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve import openai_server as openai_server_module
+from tensorrt_llm.serve.api.anthropic.api_router import anthropic_messages
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
@@ -170,10 +171,11 @@ def served(tmp_path, monkeypatch):
         )
     )
     app = FastAPI()
+    app.state.anthropic_serving_messages = server.app.state.anthropic_serving_messages
     app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
     app.add_api_route("/v1/completions", server.openai_completion, methods=["POST"])
     app.add_api_route("/v1/responses", server.openai_responses, methods=["POST"])
-    app.add_api_route("/v1/messages", server.anthropic_messages, methods=["POST"])
+    app.add_api_route("/v1/messages", anthropic_messages, methods=["POST"])
     return SimpleNamespace(client=TestClient(app), server=server, engine_calls=engine_calls)
 
 
