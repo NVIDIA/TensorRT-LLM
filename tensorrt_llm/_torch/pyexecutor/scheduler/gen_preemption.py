@@ -207,7 +207,9 @@ class GenPreemption:
             # holder can try it even if a pending INIT fills admission.
             free_slots = max(1, free_slots)
         num_active += self._resume(free_slots)
-        if num_active >= capacity and gen_queue and not retry_paused:
+        # A forced resume can put us over capacity. Pausing one decode then
+        # would consume its pause budget without admitting a waiting request.
+        if num_active == capacity and gen_queue and not retry_paused:
             victim = self._victim(active_requests, waiting_queue.num_at_risk(self.slack_s))
             if victim is not None:
                 self._pause(victim)

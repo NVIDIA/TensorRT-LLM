@@ -180,6 +180,8 @@ def test_admission_pause_and_resume(settings):
     reqs = running(p, 4)
     at_risk = queue([(1.0, 9.2)])
     assert p.step(reqs, 100.0, 5, 4, at_risk) == 4  # a free slot
+    # Over capacity after a resume, a single pause would not open a seat.
+    assert p.step(reqs, 100.0, 3, 4, at_risk) == 4 and not p.paused_ids
     assert p.step(reqs, 100.0, 4, 4, queue([(1.0, 1.0)])) == 4
     assert p.step(reqs, 100.0, 4, 4, at_risk) == 3 and p.paused_ids == {3}
     assert p.step(reqs[1:], 100.1, 4, 3, queue()) == 3 and not p.paused_ids
