@@ -3960,6 +3960,9 @@ class KVCacheManagerV2(BaseResourceManager):
         elif offload_error is not None:
             raise offload_error
 
+        quota = self._align_reserved_gpu_quota(
+            quota, gpu_byte_limit, enable_locality_domains=enable_locality_domains
+        )
         # Sync resumable token capacity across ranks so the scheduler produces
         # identical batches. Normalize to tokens because cache costs vary
         # across PP ranks, including fixed per-rank costs.
@@ -4155,45 +4158,13 @@ class KVCacheManagerV2(BaseResourceManager):
         config = self._lay_out_regions(config)
         # Check the remaining cap against the rounded native minimum before any rank allocates.
         if has_model_reserved:
-            reserved_budget_error: Optional[ValueError] = None
-            if (
-                self._model_reserved_bytes > 0
-                and gpu_byte_limit < sys.maxsize
-                and config.swa_scratch_reuse is None
-            ):
-                gpu_tier = config.cache_tiers[0]
-                gpu_quota = gpu_tier.quota
-                granularity = _gpu_alloc_granularity(gpu_quota)
-                domains = self.num_locality_domains if enable_locality_domains else 1
-                min_native_bytes = _min_native_gpu_bytes(
-                    config, granularity, num_locality_domains=domains
-                )
-                if min_native_bytes > gpu_byte_limit:
-                    reserved_budget_error = ValueError(
-                        f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
-                        f"{self._model_reserved_bytes} bytes beside the pools) is below the "
-                        f"native pool minimum ({min_native_bytes} bytes)."
-                    )
-                elif domains == 1 and pad_up(gpu_quota, granularity) > gpu_byte_limit:
-                    clamped_quota = (gpu_byte_limit // granularity) * granularity
-                    gpu_locality = (
-                        isinstance(gpu_tier, GpuCacheTierConfig)
-                        and gpu_tier.enable_locality_domains
-                    )
-                    config = replace(
-                        config,
-                        cache_tiers=[
-                            GpuCacheTierConfig(
-                                quota=clamped_quota,
-                                enable_locality_domains=gpu_locality,
-                            ),
-                            *config.cache_tiers[1:],
-                        ],
-                    )
-            _raise_on_every_rank(
-                reserved_budget_error,
-                mapping,
-                "Sizing the KV cache pools beside model-reserved device buffers",
+            config, quota = self._enforce_model_reserved_gpu_budget(
+                config,
+                quota,
+                gpu_byte_limit=gpu_byte_limit,
+                max_util_for_resume=max_util_for_resume,
+                enable_locality_domains=enable_locality_domains,
+                mapping=mapping,
             )
         # A model can append draft layers after virtual target layers during region registration.
         independent_draft = self._independent_draft_layers()
@@ -6266,6 +6237,84 @@ class KVCacheManagerV2(BaseResourceManager):
                 else kv_cache_config.cold_tier_offload_min_priority
             ),
         )
+
+    def _align_reserved_gpu_quota(
+        self, quota: int, gpu_byte_limit: int, *, enable_locality_domains: bool
+    ) -> int:
+        """Floor a byte-capped GPU quota to allocation granularity before rank sync."""
+        domains = self.num_locality_domains if enable_locality_domains else 1
+        if (
+            self._model_reserved_bytes > 0
+            and gpu_byte_limit < sys.maxsize
+            and not self.enable_swa_scratch_reuse
+            and domains == 1
+        ):
+            granularity = _gpu_alloc_granularity(quota)
+            if pad_up(quota, granularity) > gpu_byte_limit:
+                aligned_limit = (gpu_byte_limit // granularity) * granularity
+                if aligned_limit > 0:
+                    return aligned_limit
+        return quota
+
+    def _enforce_model_reserved_gpu_budget(
+        self,
+        config: KVCacheManagerConfigPy,
+        quota: int,
+        *,
+        gpu_byte_limit: int,
+        max_util_for_resume: float,
+        enable_locality_domains: bool,
+        mapping: Mapping,
+    ) -> tuple[KVCacheManagerConfigPy, int]:
+        """Validate and sync the GPU pool quota against the model-reserved byte cap."""
+        reserved_budget_error: Optional[ValueError] = None
+        gpu_tier = config.cache_tiers[0]
+        target_quota = gpu_tier.quota
+        clamped = False
+        if (
+            self._model_reserved_bytes > 0
+            and gpu_byte_limit < sys.maxsize
+            and config.swa_scratch_reuse is None
+        ):
+            granularity = _gpu_alloc_granularity(target_quota)
+            domains = self.num_locality_domains if enable_locality_domains else 1
+            min_native_bytes = _min_native_gpu_bytes(
+                config, granularity, num_locality_domains=domains
+            )
+            if min_native_bytes > gpu_byte_limit:
+                reserved_budget_error = ValueError(
+                    f"The GPU cache quota ({gpu_byte_limit} bytes after reserving "
+                    f"{self._model_reserved_bytes} bytes beside the pools) is below the "
+                    f"native pool minimum ({min_native_bytes} bytes)."
+                )
+            elif domains == 1 and pad_up(target_quota, granularity) > gpu_byte_limit:
+                target_quota = (gpu_byte_limit // granularity) * granularity
+                clamped = True
+        _raise_on_every_rank(
+            reserved_budget_error,
+            mapping,
+            "Sizing the KV cache pools beside model-reserved device buffers",
+        )
+        if mapping.world_size > 1 and Distributed.get(mapping).allreduce(
+            int(clamped), op=ReduceOp.MAX
+        ):
+            target_quota = self._sync_gpu_quota_across_ranks(target_quota, max_util_for_resume)
+        if target_quota < gpu_tier.quota:
+            gpu_locality = (
+                isinstance(gpu_tier, GpuCacheTierConfig) and gpu_tier.enable_locality_domains
+            )
+            config = replace(
+                config,
+                cache_tiers=[
+                    GpuCacheTierConfig(
+                        quota=target_quota,
+                        enable_locality_domains=gpu_locality,
+                    ),
+                    *config.cache_tiers[1:],
+                ],
+            )
+            quota = min(quota, target_quota)
+        return config, quota
 
     def _sync_gpu_quota_across_ranks(self, quota: int, max_util_for_resume: float) -> int:
         """Normalize and min-sync GPU quota across ranks in tokens."""

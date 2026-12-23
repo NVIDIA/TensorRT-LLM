@@ -817,3 +817,123 @@ def test_gdp_replay_reserved_device_bytes_and_min_native_budget(
     assert (
         GdpReplayRegion.estimate_fixed_bytes(replay_spec, 1, mapping, 1, 0.95, is_disagg=False) > 0
     )
+
+
+@pytest.mark.cpu_only
+def test_model_reserved_gpu_clamp_keeps_ranks_in_sync(monkeypatch: pytest.MonkeyPatch):
+    """Ensure rank-local byte-limit clamping preserves identical KV pool capacity across ranks."""
+    import concurrent.futures
+    import threading
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    granularity = 2 << 20
+    monkeypatch.setattr(kv_mod, "_gpu_alloc_granularity", lambda _q: granularity)
+
+    base_cfg = KVCacheManagerConfigPy(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=9 << 20)],
+        layers=[
+            AttentionLayerConfig(
+                layer_id=LayerId(0),
+                buffers=[BufferConfig(role=DataRole("key"), size=4096)],
+                sliding_window_size=None,
+                num_sink_tokens=0,
+                reuse_policy=ReusePolicy.REQUIRED,
+            ),
+        ],
+        regions=[],
+        constraints=[],
+        max_util_for_resume=1.0,
+        commit_min_snapshot=False,
+    )
+
+    class _BarrierDist:
+        def __init__(self, world_size: int) -> None:
+            self._barrier = threading.Barrier(world_size, timeout=5.0)
+            self._lock = threading.Lock()
+            self._vals: list[float] = []
+            self._result: float = 0
+            self.calls: int = 0
+
+        def allreduce(self, val, op=kv_mod.ReduceOp.MIN):
+            with self._lock:
+                self._vals.append(val)
+            idx = self._barrier.wait()
+            if idx == 0:
+                self._result = min(self._vals) if op == kv_mod.ReduceOp.MIN else max(self._vals)
+                self._vals.clear()
+                self.calls += 1
+            self._barrier.wait()
+            return self._result
+
+    def _make_stub_mgr(rank: int) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+        mgr._model_reserved_bytes = 1 << 20
+        mgr.enable_swa_scratch_reuse = False
+        mgr._max_tokens_for_gpu_quota = lambda q, _u: float(q // 4096)
+        mgr._gpu_quota_for_max_tokens = lambda t, _u: int(t) * 4096
+        return mgr
+
+    # 1. Pre-sync alignment + sync + post-sync validation keeps both ranks at 8 MiB,
+    # while leaving a smaller max_tokens-derived quota (pad_up <= limit) unchanged.
+    assert (
+        _make_stub_mgr(0)._align_reserved_gpu_quota(5 << 20, 9 << 20, enable_locality_domains=False)
+        == 5 << 20
+    )
+    dist_pre = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_pre))
+
+    def _run_full(rank: int, limit: int) -> tuple[int, int]:
+        mgr = _make_stub_mgr(rank)
+        q = mgr._align_reserved_gpu_quota(limit, limit, enable_locality_domains=False)
+        q = mgr._sync_gpu_quota_across_ranks(q, 1.0)
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=q)])
+        cfg, q = mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            q,
+            gpu_byte_limit=limit,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+        )
+        return cfg.cache_tiers[0].quota, q
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(_run_full, 0, 9 << 20)
+        f1 = pool.submit(_run_full, 1, 10 << 20)
+        r0, r1 = f0.result(), f1.result()
+    assert r0 == (8 << 20, 8 << 20)
+    assert r1 == (8 << 20, 8 << 20)
+    # 1 token sync + 1 error check + 1 clamped flag check (no post-clamp re-sync needed).
+    assert dist_pre.calls == 3
+
+    # 2. Direct post-sync clamp (e.g. rank 0 limit=9 MiB, rank 1 limit=10 MiB, synced quota=9 MiB)
+    # enters the collective on every rank and converges both ranks to identical 8 MiB pools.
+    dist_post = _BarrierDist(2)
+    monkeypatch.setattr(kv_mod.Distributed, "get", classmethod(lambda cls, _m: dist_post))
+
+    def _run_post(rank: int, limit: int) -> tuple[int, int]:
+        mgr = _make_stub_mgr(rank)
+        cfg = replace(base_cfg, cache_tiers=[GpuCacheTierConfig(quota=9 << 20)])
+        cfg, q = mgr._enforce_model_reserved_gpu_budget(
+            cfg,
+            9 << 20,
+            gpu_byte_limit=limit,
+            max_util_for_resume=1.0,
+            enable_locality_domains=False,
+            mapping=mgr.mapping,
+        )
+        return cfg.cache_tiers[0].quota, q
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f0 = pool.submit(_run_post, 0, 9 << 20)
+        f1 = pool.submit(_run_post, 1, 10 << 20)
+        p0, p1 = f0.result(), f1.result()
+    assert p0 == (8 << 20, 8 << 20)
+    assert p1 == (8 << 20, 8 << 20)
+    # 1 error check + 1 clamped flag check + 1 post-clamp quota re-sync.
+    assert dist_post.calls == 3
