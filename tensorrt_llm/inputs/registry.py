@@ -1766,8 +1766,9 @@ def validate_media_representations(modality: str, items: list | tuple) -> None:
 
     Args:
         modality: "image" or "video".
-        items: The modality's items. A video is a `VideoData`, an array, or a
-            list or tuple of frames, which are checked one by one.
+        items: The modality's items. A video is a `VideoData`, an array, a
+            list or tuple of frames, a `(frames, fps)` pair, or a dict of
+            `frames` or `video` and `fps`. Its frames are checked one by one.
 
     Raises:
         ValueError: For float values and bytes in one modality.
@@ -1779,9 +1780,18 @@ def validate_media_representations(modality: str, items: list | tuple) -> None:
     for entry in items:
         if modality == "video" and isinstance(entry, VideoData):
             entry = entry.frames
+        elif modality == "video" and isinstance(entry, dict):
+            entry = entry.get("frames", entry.get("video"))
         # A clip given as frames is checked frame by frame.
         frames = entry if modality == "video" and isinstance(
             entry, (list, tuple)) else [entry]
+        if modality == "video":
+            # A (frames, fps) pair may hold its frames as a list.
+            listed = (list, tuple)
+            frames = [
+                frame for item in frames
+                for frame in (item if isinstance(item, listed) else [item])
+            ]
         for item in frames:
             float_kind, byte_kind = _media_kind(item, float_kind, byte_kind)
             if float_kind and byte_kind:

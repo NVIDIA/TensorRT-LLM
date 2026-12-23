@@ -744,6 +744,20 @@ def test_video_pair_fps_is_not_media(fps: np.ndarray | torch.Tensor, listed: boo
     validate_media_representations("video", [pair] if listed else pair)
 
 
+@pytest.mark.parametrize("form", ["pair", "frames", "video"])
+@pytest.mark.parametrize("mixed", [True, False], ids=["mixed", "uniform"])
+def test_video_pair_frame_list_is_checked(mixed: bool, form: str) -> None:
+    frame = torch.zeros(3, 4, 8)
+    other = torch.zeros(3, 4, 8, dtype=torch.uint8) if mixed else frame
+    fps = torch.tensor(30.0)
+    pair = ([frame, other], fps) if form == "pair" else {form: [frame, other], "fps": fps}
+    if mixed:
+        with pytest.raises(ValueError, match="got float tensor and uint8 tensor"):
+            validate_media_representations("video", [pair])
+    else:
+        validate_media_representations("video", [pair])
+
+
 _CONTENT_HASH_SNAPSHOT = {
     "image": [
         1704823964,

@@ -42,6 +42,7 @@ All published functionality in the Release Notes has been fully tested and verif
   Offline Python callers can still pass `format="pt"` to the image and video loaders or `image_data_format="pt"` to `default_multimodal_input_loader` to decode to tensors.
   Across offline requests that share an encoder cache, decode the same clip in one format or supply distinct `multi_modal_uuids` for each format.
   For each modality in one request, pass either float inputs or decoded PIL/uint8 inputs. Mixing them raises a `ValueError`.
+  This also covers the frames of a video given as a `(frames, fps)` pair or a `{"frames": ..., "fps": ...}` dict.
   For Qwen, if every byte-scale floating NumPy input for a modality falls within `[0, 1]`, set `do_rescale=True` in that modality’s `images_kwargs` or `videos_kwargs` inside `mm_processor_kwargs`.
 - <span style="color: red">**[BREAKING CHANGE] Unified multimodal processor metadata.**</span>
   Multimodal processor extensions now use `get_mm_item_metadata()` and
