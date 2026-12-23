@@ -505,6 +505,11 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
         forward_args: AttentionForwardArgs,
     ) -> torch.Tensor:
         from ._prims_ts_bank import (
+            _CAPTURED_OWNERS_CACHE_KEY,
+            _CAPTURED_RECORDS_CACHE_KEY,
+            _OWNERS_CACHE_KEY,
+            _RECORDS_CACHE_KEY,
+            _mark_arena_captured,
             decode_main_bank,
             decode_main_records,
             dedup_main_records,
@@ -640,7 +645,11 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
                 capacity = _selection_bank_rows(metadata)
                 main_width = prepared.extra_indices.shape[1]
                 main_source = main_records_storage(
-                    arenas, q.device, extra_indices.numel(), capacity=capacity * main_width
+                    arenas,
+                    q.device,
+                    extra_indices.numel(),
+                    capacity=capacity * main_width,
+                    mark_captured=False,
                 )
                 if "selection_indices" not in record:
                     # Both index sets exist before capture, whichever a call uses.
@@ -661,7 +670,9 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
             )
             if dedup and not swa_only:
                 # The compaction claims each kept MAIN row's owner slot for the decode.
-                claims = main_record_owners(arenas, q.device, int(inputs.main_pool.shape[0]))
+                claims = main_record_owners(
+                    arenas, q.device, int(inputs.main_pool.shape[0]), mark_captured=False
+                )
             sources = dict(
                 swa_cache=inputs.swa_pool,
                 swa_indices=prepared.indices,
@@ -678,7 +689,7 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
                 prepare_prims_ts_metadata(inputs, prepared, bank, marks, claims)
                 arena[_MAIN_HOLDER_KEY] = group
 
-            def decode_selection_bank() -> None:
+            def decode_selection_bank(stream_capturing: bool) -> None:
                 if dedup:
                     dedup_main_records(
                         inputs.main_pool,
@@ -688,6 +699,8 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
                         arenas,
                         claimed=True,
                         scale_exponent=main_exponent,
+                        claims=claims,
+                        mark_captured=stream_capturing,
                     )
                 else:
                     decode_main_records(
@@ -696,6 +709,7 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
                         main_source,
                         arenas,
                         scale_exponent=main_exponent,
+                        mark_captured=stream_capturing,
                     )
                 arenas[_SELECTION_BANK_HOLDER_KEY] = bank_holder
 
@@ -727,9 +741,19 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
                     self._selection_done = torch.cuda.Event()
                 with torch.cuda.stream(side):
                     side.wait_event(raw.selection_ready)
+                    side_capturing = (
+                        torch.cuda.is_current_stream_capturing() if selection_bank else False
+                    )
                     compact()
                     if decodes:
-                        decode_selection_bank()
+                        decode_selection_bank(side_capturing)
+                    elif side_capturing and claims is not None:
+                        _mark_arena_captured(
+                            arenas,
+                            (_OWNERS_CACHE_KEY, q.device),
+                            _CAPTURED_OWNERS_CACHE_KEY,
+                            claims[0],
+                        )
                     self._selection_done.record()
                 self._selection_done.wait()
             if marks is not None:
@@ -737,9 +761,20 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
                 decode_main_bank(
                     inputs.main_pool, bank, main_source, marks, scale_exponent=main_exponent
                 )
+            main_capturing = torch.cuda.is_current_stream_capturing() if selection_bank else False
             if decodes and not early:
                 # The compacted MAIN records, after this layer's MAIN publication.
-                decode_selection_bank()
+                decode_selection_bank(main_capturing)
+            elif selection_bank and main_capturing:
+                # A reused bank (swa_only) or side-stream-decoded bank is still read by wrapper.run on
+                # the main stream; mark it captured if the main stream is capturing.
+                _mark_arena_captured(
+                    arenas, (_RECORDS_CACHE_KEY, q.device), _CAPTURED_RECORDS_CACHE_KEY, main_source
+                )
+                if claims is not None and not early:
+                    _mark_arena_captured(
+                        arenas, (_OWNERS_CACHE_KEY, q.device), _CAPTURED_OWNERS_CACHE_KEY, claims[0]
+                    )
             output = forward_args.output
             if output is None:
                 output = torch.empty_like(q, memory_format=torch.contiguous_format)

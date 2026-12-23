@@ -69,8 +69,12 @@ from typing import NamedTuple
 
 import torch
 
+from .._deco_eligibility import CROSS_ATTENTION_MIN_SEQ_LEN as CROSS_ATTENTION_MIN_SEQ_LEN
+from .._deco_eligibility import HEAD_DIM as HEAD_DIM
+from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN_SEQ_LEN
+from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
-from .constants import BASES, DEFAULT_QK, HEAD_DIM, RESCALE_THRESHOLDS, Lens
+from .constants import BASES, DEFAULT_QK, RESCALE_THRESHOLDS, Lens
 from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 
@@ -330,7 +334,8 @@ def prepare(
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
-            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when grams and basis are absent.
+            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when rank != (0, 0) and grams
+              and basis are absent. Without compensation channels, rows is rejected (smoothing draws its own 512 rows).
             * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
               many tokens, as the default draw does; the kernels clamp a row outside [0, SQ) to the sequence.
             * Cross-attention draws the rows of Q over SQ and the rows of K over SK by default. The kernels clamp a
@@ -338,7 +343,8 @@ def prepare(
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
             place before trace normalization and must lie outside the workspace. When qk_smoothing is True, grams must
             be mean outer products matching the sample weights of k_mean (as modality_grams and modality_k_mean
-            produce). Mutually exclusive with rows and basis.
+            produce); a supplied K Gram whose uncentered trace is below MIN_GRAM_TRACE counts as zero. Rejected when
+            rank == (0, 0). Mutually exclusive with rows and basis.
         basis: None, or Operands.basis of an earlier call of this batch, heads, rank and bases: the preparation then
             runs no eigensolver and reads the tensors in place, and rows is not used.
             * Operands.basis of a call that computed its basis is a view into the workspace. A later call on that
@@ -348,11 +354,13 @@ def prepare(
             * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
               (ValueError otherwise); a clone lies anywhere else.
         qk: QK format ("nvfp4" or "mxfp8", None selects the GPU default).
-        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). K is centered by its
-            sampled channel mean, then each channel of Q is multiplied and that of K divided by a factor in
-            [1/32, 32] that equalizes their RMS, before rotation and quantization. Mutually exclusive with basis.
+        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). Over a deterministic
+            stratified 512-row draw, K is safely centered by m_safe and each channel of Q is multiplied and that of K
+            divided by a factor in [1/32, 32] that equalizes their token-normalized peaks, before rotation and
+            quantization. Mutually exclusive with basis.
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
-            on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
+            on the input device, outside the workspace, used to center the supplied K Gram. Rejected when
+            rank == (0, 0).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
             * A call with valid_seq_lens is self-attention. Its q, k and v have one sequence length.
             * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, SQ) positions: it attends
@@ -407,13 +415,13 @@ def prepare(
         lens = None
     rows_q = rows_k = None
     compensated = rank != (0, 0)
-    needs_stats = compensated or qk_smoothing
+    needs_stats = compensated
     if k_mean is not None and (not qk_smoothing or grams is None):
         raise ValueError("k_mean is only used when both qk_smoothing and grams are given")
     if grams is not None:
         if not needs_stats or rows is not None or basis is not None:
             raise ValueError(
-                "grams requires compensation channels or qk_smoothing and cannot be combined with rows or basis"
+                "grams requires compensation channels and cannot be combined with rows or basis"
             )
         gram_shape = (2, shape[0], shape[2], HEAD_DIM, HEAD_DIM)
         if not _read_in_place(grams, torch.float32, device) or tuple(grams.shape) != gram_shape:
@@ -452,9 +460,10 @@ def prepare(
         basis = _basis_tensors(basis, bases, shape, device)
     elif needs_stats:
         if rows is None:
-            rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
-            if kv_shape[1] != shape[1]:
-                rows_k = sample_rows(kv_shape[1], device, rank=rank)
+            if compensated:
+                rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
+                if kv_shape[1] != shape[1]:
+                    rows_k = sample_rows(kv_shape[1], device, rank=rank)
         elif isinstance(rows, (tuple, list)):
             if len(rows) != 2:
                 raise ValueError("rows must be one tensor or a pair (rows of Q, rows of K)")

@@ -39,6 +39,9 @@ from tensorrt_llm._torch.visual_gen.models.wan.defaults import (
     get_wan_extra_param_specs,
 )
 from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan_utils import retrieve_latents
+from tensorrt_llm._torch.visual_gen.modules.vae.parallel_vae_interface import (
+    ParallelVAEResolutionError,
+)
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
@@ -159,7 +162,13 @@ class WanPipeline(BasePipeline):
         super().cleanup()
         self._vsa_metadata_builder.clear()
 
-    def _compute_wan_timestep_embedding(self, module, timestep=None, **kwargs):
+    def _compute_wan_timestep_embedding(
+        self,
+        module: WanTransformer3DModel,
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
         """Compute timestep embedding for WAN transformer.
 
         WAN uses a condition_embedder with timesteps_proj and time_embedder layers.
@@ -184,7 +193,7 @@ class WanPipeline(BasePipeline):
         if t_freq.dtype != te_dtype and te_dtype != torch.int8:
             t_freq = t_freq.to(te_dtype)
 
-        t_emb = ce.time_embedder(t_freq)
+        t_emb = ce.time_embedder(t_freq).type_as(encoder_hidden_states)
 
         teacache = self.pipeline_config.teacache
         if teacache is not None and teacache.use_ret_steps:
@@ -604,7 +613,9 @@ class WanPipeline(BasePipeline):
         # Prepare Latents. Pure noise for T2V. Image-conditioned latent for Wan 2.25B I2V
         i2v_condition = None
         i2v_first_frame_mask = None
+        fixed_latent = None
         if is_i2v:
+            self.validate_parallel_vae_resolution(height, width)
             latents, i2v_condition, i2v_first_frame_mask = self._prepare_latents_wan22_5B_i2v(
                 batch_size, image, height, width, num_frames, generator
             )
@@ -612,6 +623,7 @@ class WanPipeline(BasePipeline):
             latents = fixed_latent.to(device=self.device, dtype=self.dtype)
         else:
             latents = self._prepare_latents(batch_size, height, width, num_frames, generator)
+        self._validate_decode_latent_resolution(latents, fixed_latent=fixed_latent is not None)
         logger.debug(f"Latents shape: {latents.shape}")
 
         self.scheduler.set_timesteps(num_inference_steps, device=self.device)
@@ -678,21 +690,14 @@ class WanPipeline(BasePipeline):
             else:
                 current_model = self.transformer
 
-            # Build the Wan 2.2 TI2V-5B timestep: per-patch 2D for I2V, per-batch 1D for T2V
-            if self.is_wan22_5b:
+            # Wan 2.2 5B I2V uses a distinct timestep for the reference frame.
+            if self.is_wan22_5b and is_i2v:
                 _, ph, pw = self.transformer.config.patch_size
-                if is_i2v:
-                    # I2V: timestep 0 for reference image, current_t for noisy frames
-                    patch_ts = i2v_first_frame_mask[0, 0, :, ::ph, ::pw] * current_t
-                    timestep = patch_ts.flatten().unsqueeze(0).expand(latents.shape[0], -1)
-                else:
-                    # T2V: current_t is uniform across all patches, so keep the
-                    # timestep 1-D per batch. The transformer broadcasts one
-                    # modulation row per batch element instead of embedding
-                    # batch*seq_len identical rows, and a 1-D timestep keeps
-                    # TeaCache's timestep-embedding hook working (diffusers'
-                    # get_timestep_embedding requires a 1-D input).
-                    timestep = current_t.reshape(1).expand(latents.shape[0])
+                patch_ts = i2v_first_frame_mask[0, 0, :, ::ph, ::pw] * current_t
+                timestep = patch_ts.flatten().unsqueeze(0).expand(latents.shape[0], -1)
+            else:
+                # All samples share one scheduler timestep.
+                timestep = current_t.reshape(1)
 
             with self.offloader.context_if_requested(transformer_component_name):
                 if _vsa_active and _vsa_builder is not None:
@@ -820,6 +825,16 @@ class WanPipeline(BasePipeline):
                 f"shape={self._fixed_latent.shape}"
             )
         return self._fixed_latent
+
+    def _validate_decode_latent_resolution(
+        self, latents: torch.Tensor, *, fixed_latent: bool
+    ) -> None:
+        try:
+            self.validate_parallel_vae_resolution(latents.shape[-2], latents.shape[-1], latent=True)
+        except ParallelVAEResolutionError as exc:
+            if fixed_latent:
+                raise RuntimeError(f"Configured fixed latent cannot be split: {exc}") from exc
+            raise
 
     @nvtx_range("_prepare_latents", color="blue")
     def _prepare_latents(

@@ -937,6 +937,7 @@ _DECO_FIELD_CASES = [
     ({"qk_dtype": "mxfp8", "q_channels": 16, "k_channels": 16}, True),
     ({"qk_dtype": "mxfp8", "q_channels": 32, "k_channels": 32}, True),
     ({"basis": "separate", "qk_smoothing": True}, True),
+    ({"qk_smoothing": False}, True),
     ({"basis": "unknown"}, False),
     ({"qk_smoothing": "yes"}, False),
     ({"qk_dtype": "mxfp8", "v_dtype": "nvfp4"}, False),
@@ -1808,6 +1809,12 @@ _GIB = 1 << 30
             for remote, valid in (
                 ({"level": {"size": _GIB}}, True),
                 ({"donor": {"size": _GIB}}, True),
+                ({"donor": {"size": _GIB, "ranks": None}}, True),
+                ({"donor": {"size": _GIB, "ranks": [0, 2, 4, 6]}}, True),
+                ({"donor": {"size": _GIB, "ranks": []}}, False),
+                ({"donor": {"size": _GIB, "ranks": [1, 1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [-1]}}, False),
+                ({"donor": {"size": _GIB, "ranks": [True]}}, False),
                 ({}, False),
                 ({"donor": {"size": 1}}, False),
                 ({"level": {"size": 0}}, False),
@@ -1918,6 +1925,15 @@ _GIB = 1 << 30
             {"defer_generation_only_release": True, "use_kv_cache_manager_v2": False},
             False,
         ),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 0}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": 96}, True),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": -1}, False),
+        ("kv_cache_config", {"disagg_gen_prealloc_tokens": True}, False),
+        (
+            "kv_cache_config",
+            {"disagg_gen_prealloc_tokens": 96, "use_kv_cache_manager_v2": False},
+            False,
+        ),
         # BlockReuseConfig
         (
             "kv_cache_config",
@@ -1954,6 +1970,25 @@ _GIB = 1 << 30
                 "kv_cache_routing_strict_conversation_affinity": True,
             },
             False,
+        ),
+        ("attention_dp_config", {"enable_work_aware_routing": True}, True),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": True, "enable_kv_cache_aware_routing": False},
+            True,
+        ),
+        (
+            "attention_dp_config",
+            {"enable_work_aware_routing": False, "kv_cache_routing_conversation_affinity": True},
+            True,
+        ),
+        *(
+            ("attention_dp_config", {"enable_work_aware_routing": True, other: True}, False)
+            for other in (
+                "enable_kv_cache_aware_routing",
+                "kv_cache_routing_conversation_affinity",
+                "enable_kv_balanced_admission",
+            )
         ),
         # SchedulerConfig
         (
@@ -2024,7 +2059,7 @@ _GIB = 1 << 30
 def test_cross_field_rules_match_runtime(
     schemas: dict[str, dict], section: str, config: dict, valid: bool
 ) -> None:
-    """Both schemas accept the remote cache, home-wait and waiting-queue options exactly when the models do."""
+    """Both schemas accept remote cache, attention-DP routing and waiting-queue options exactly when the models do."""
     from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, KvCacheConfig, SchedulerConfig
 
     model = {

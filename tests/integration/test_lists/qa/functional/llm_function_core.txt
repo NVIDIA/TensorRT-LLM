@@ -425,11 +425,12 @@ accuracy/modeling_v2/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_accuracy.
 accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_disaggregated_tp1 TIMEOUT (90)
 accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen435bA3bNvfp4Sm10xDefault::test_disaggregated_tp1 TIMEOUT (90)
 # ModelingV2 Mistral Large 4: SM103 non-speculative tp4 baseline (DSpark quick profiles run
-# in L0 pre/post-merge) and SM107 (four Rubin GPUs) tep/dep/tp quick DSpark profiles.
+# in L0 pre/post-merge) and SM107 (four Rubin GPUs) minimal deployment matrix: one quick
+# DSpark profile per ModelCore (tep4, dep4, tp4; 60 min timeout each).
 accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_gsm8k[tp4]
-accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tep::test_accuracy[tep4-quick] TIMEOUT (90)
-accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Dep::test_accuracy[dep4-quick] TIMEOUT (90)
-accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp4-quick] TIMEOUT (90)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tep::test_accuracy[tep4-quick] TIMEOUT (60)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Dep::test_accuracy[dep4-quick] TIMEOUT (60)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp4-quick] TIMEOUT (60)
 accuracy/test_llm_api_pytorch.py::TestNemotron35Lightning::test_nvfp4_marlin_mtp3_chunked_prefill
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[TEP4] TIMEOUT (120)
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[TP4_MTP] TIMEOUT (120)
@@ -486,6 +487,8 @@ accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_5_35B_A3B_VL::test_fp8_pr
 accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_8_Flash_Next_VL::test_nvfp4_1gpu_mtp3_trtllm_ple_offload
 accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus[cuda_graph] TIMEOUT (60)
 accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus[eager] TIMEOUT (60)
+accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus_breakable_prefill TIMEOUT (60)
+accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus_dflash2 TIMEOUT (60)
 accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus_sa_spec[sa2] TIMEOUT (60)
 disaggregated/test_aiperf_gate.py::test_all_cancelled_fails
 disaggregated/test_aiperf_gate.py::test_corrupt_export_fails
@@ -651,8 +654,23 @@ accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_determinis
 accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[mxfp8] TIMEOUT (30)
 accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[nvfp4] TIMEOUT (30)
 
-# Qwen3.8-Flash-Next-NVFP4 QA-only deployments (sm_103 and sm_107; single-GPU and tep4 cases run in L0):
-# dep4 attention-DP + EP4 with FP8 KV, and tp1 1P1D disaggregated AgentX serving.
+# Qwen3.8-Flash-Next-NVFP4, modeling_v2 qwen4_exp target (sm_103 and sm_107): every one-node
+# accuracy test of the target, the CI ones included, and those that run only here (tp1 without
+# speculation, tp1's breakable prefill graph against eager, mmmu at tep4, tp2, dep2 with MTP).
+# The FlashInfer-ring case skips on sm_107.
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_gsm8k
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_and_long_context
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp1_gsm8k_mmmu_and_video
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_cutedsl_fp8_kv_bf16_state
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp7_long_context_passkey
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_breakable_prefill_matches_eager
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_inforward_snapshot_turn2_restore
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_long_snapshot_tail_keeps_two_iterations[end_and_128]
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_long_snapshot_tail_keeps_two_iterations[128]
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k_and_long_context
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k[tp2]
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k[dep2]
+accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k_quantized_kv[tp4_nvfp4_kv_breakable]
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k_quantized_kv[dep4_fp8_kv] TIMEOUT (60)
 accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_disaggregated_mtp2 TIMEOUT (90)
 
