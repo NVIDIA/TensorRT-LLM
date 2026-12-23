@@ -783,8 +783,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # land out of order, and one received earlier would otherwise take a
         # decoding request's place and leave it out of the forward.
         self._gen_handoff_seat = False
-        self._handoff_last_attempt: dict[object, int] = {}
-        self._handoff_untried: set[object] | None = None
+        self._decode_last_attempt: dict[object, int] = {}
+        self._decode_untried: set[object] | None = None
         if gen_handoff_seat:
             if self.max_num_requests < 2:
                 logger.warning(
@@ -1675,9 +1675,11 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Victims follow arrival order. Eviction uses the scan cursor and its own order.
         stall_order = requests_list
+        track_decode_stalls = self._gen_handoff_seat or self._gen_preemption_enabled
+        rotate_decodes = self._gen_handoff_seat or bool(self._decode_last_attempt)
         if (
             self._prioritize_first_token_gen
-            or self._gen_handoff_seat
+            or rotate_decodes
             or self._gen_resumed_ids
             or self._kv_retries
         ):
@@ -1694,9 +1696,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
             )
 
-        if self._gen_handoff_seat:
+        if rotate_decodes:
             decoding = LlmRequestState.GENERATION_IN_PROGRESS.value
-            if self._handoff_last_attempt:
+            if self._decode_last_attempt:
                 # With both tiers full, a failed grow can suspend every later
                 # candidate. Try untested requests first, then the least recently
                 # tried, even when every candidate is in the same state.
@@ -1704,7 +1706,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 requests_list.sort(
                     key=lambda req: (
                         req.state_value not in (decoding, received),
-                        self._handoff_last_attempt.get(request_lifetime(req), 0),
+                        self._decode_last_attempt.get(request_lifetime(req), 0),
                         req.state_value != received,
                     ),
                 )
@@ -2363,7 +2365,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             or scheduled_encoder
             or disagg_candidates
             # A full lower tier can let the same decode resume and suspend forever.
-            or (evicted and not (self._gen_handoff_seat or self._gen_preemption_enabled))
+            or (evicted and not track_decode_stalls)
             or recompute_paused
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
@@ -2413,7 +2415,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 }
 
         first_attempt = False
-        if self._gen_handoff_seat or self._gen_preemption_enabled:
+        if track_decode_stalls:
             first_attempt = self._record_decode_attempt(
                 requests_list, stalled_gen, kv_blocked=bool(blocked), made_progress=made_progress
             )
@@ -2464,28 +2466,26 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> bool:
         """Return whether a new decode attempt merits deferring stall accounting.
 
-        A full handoff batch rotates over the original residents. A policy
-        pause needs a separate retry because paused requests never enter
-        that batch. Neither path grants grace for a repeated failure.
+        A tiered STOP can hide a runnable decode even with no policy pauses.
+        Rotate the original residents. Paused requests need a separate retry
+        because they were filtered out before admission.
         """
         first_attempt = False
-        if self._gen_handoff_seat:
-            if made_progress:
-                self._handoff_last_attempt.clear()
-                self._handoff_untried = None
-            elif stalled_gen is not None:
-                # Bound the grace period to the original cohort. Arrivals cannot renew it.
-                live = {request_lifetime(r) for r in requests if r.is_generation_in_progress_state}
-                if self._handoff_untried is None:
-                    self._handoff_untried = live.copy()
-                key = request_lifetime(stalled_gen)
-                first_attempt = key in self._handoff_untried
-                self._handoff_untried.discard(key)
-                self._handoff_last_attempt = {
-                    k: step for k, step in self._handoff_last_attempt.items() if k in live
-                }
-                self._handoff_last_attempt[key] = self._sched_iter
-
+        if made_progress:
+            self._decode_last_attempt.clear()
+            self._decode_untried = None
+        elif stalled_gen is not None:
+            # Bound the grace period to the original cohort. Arrivals cannot renew it.
+            live = {request_lifetime(r) for r in requests if r.is_generation_in_progress_state}
+            if self._decode_untried is None:
+                self._decode_untried = live.copy()
+            key = request_lifetime(stalled_gen)
+            first_attempt = key in self._decode_untried
+            self._decode_untried.discard(key)
+            self._decode_last_attempt = {
+                k: step for k, step in self._decode_last_attempt.items() if k in live
+            }
+            self._decode_last_attempt[key] = self._sched_iter
         if self._gen_preemption_enabled:
             # Both handoff and GEN prefetch can fill admission without
             # filling the forward. A tiered STOP leaves the same opportunity

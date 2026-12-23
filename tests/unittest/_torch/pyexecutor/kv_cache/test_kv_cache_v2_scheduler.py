@@ -5054,8 +5054,8 @@ class TestGenHandoffSeat:
             assert out.failed_requests and not out.generation_requests
         assert not sched.retry_paused_decode
 
-    @pytest.mark.parametrize("received", [True, False])
-    def test_suspension_without_page_reclaim_cannot_mask_a_stall(self, received):
+    @pytest.mark.parametrize("received, handoff", [(True, True), (False, True), (False, False)])
+    def test_suspension_without_page_reclaim_cannot_mask_a_stall(self, received, handoff):
         mgr = make_kv_cache_manager(can_evict=True)
         requests = [make_gen_request(11)]
         if received:
@@ -5063,8 +5063,14 @@ class TestGenHandoffSeat:
         else:
             requests.append(make_gen_request(33))
         sched = make_scheduler(
-            mgr, max_batch_size=len(requests), gen_handoff_seat=True, enable_recompute_pause=False
+            mgr,
+            max_batch_size=len(requests),
+            gen_handoff_seat=handoff,
+            enable_recompute_pause=False,
         )
+        if not handoff:
+            # The policy is active even on a pass with no paused residents.
+            sched.set_gen_paused_ids(frozenset())
         sched._DEADLOCK_STALL_ITERS = 1
         lengths = {req.py_request_id: 128 for req in requests}
         lengths[33] = 80
@@ -5143,7 +5149,7 @@ class TestGenHandoffSeat:
         assert not sched.schedule_request(reqs, set()).failed_requests
         assert sched._stalled_schedules == 0
         # Request 22 hits INSUFFICIENT_TOKENS (stalled_gen_id is None). Keeping
-        # _handoff_last_attempt prevents req 11 from repeating fresh passes.
+        # _decode_last_attempt prevents req 11 from repeating fresh passes.
         assert not sched.schedule_request(reqs, set()).failed_requests
         assert sched._stalled_schedules == 1
         out = sched.schedule_request(reqs, set())
