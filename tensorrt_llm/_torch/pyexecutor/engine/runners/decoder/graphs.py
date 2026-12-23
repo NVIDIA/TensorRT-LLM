@@ -302,10 +302,12 @@ class DecoderCudaGraphs:
         warmup_inputs: torch.Tensor | None = None,
         inputs: DecoderInputPreparer | None = None,
         moe_load_balancer: BaseMoeLoadBalancer | None = None,
+        on_discard_graphs: Callable[[], None] | None = None,
     ) -> None:
         self.cuda_graph_runner = cuda_graph_runner
         self._moe_load_balancer = moe_load_balancer
         self._inputs = inputs
+        self._on_discard_graphs = on_discard_graphs
         self.breakable_cuda_graph_runner = breakable_cuda_graph_runner
         self._config = config
         self.mapping = mapping
@@ -652,7 +654,11 @@ class DecoderCudaGraphs:
             f"{', '.join(moved_tensors[:3]) or 'none'}{', ...' if len(moved_tensors) > 3 else ''}). "
             "Unset it for this model to avoid the extra pass."
         )
+        on_discard_graphs = getattr(self, "_on_discard_graphs", None)
+        if on_discard_graphs is not None:
+            on_discard_graphs()
         self.cuda_graph_runner.clear()
+        self._release_metadata_graph_arenas()
         return False
 
     def _single_pass_blocker(self) -> str | None:
@@ -809,6 +815,7 @@ class DecoderCudaGraphs:
             # A physically pruned context cache cannot become a decode
             # batch, including single-token synthetic prefill warmup rows.
             and getattr(kv_cache_manager, "context_swa_layer_limit", None) is None
+            and getattr(kv_cache_manager, "promotes_final_contexts", True)
             and self.cuda_graph_runner.enabled
             and can_promote_spec_decode
             and not ced_enabled
@@ -839,7 +846,11 @@ class DecoderCudaGraphs:
         into the per-sequence cache before graph lookup. An MRoPE request with
         real MM payload remains eager until its delta is available.
         """
-        final_prompt_token = request.get_tokens(0)[request.context_current_position]
+        final_prompt_token = (
+            request.get_token(0, request.context_current_position)
+            if isinstance(request, LlmRequest)
+            else request.get_tokens(0)[request.context_current_position]
+        )
         _, mm_token_indices = prepare_multimodal_indices([final_prompt_token], model=self.model)
         if mm_token_indices.numel() != 0:
             return False
@@ -951,6 +962,7 @@ class DecoderCudaGraphs:
                 # real eager or BCG warmup or PCG
                 outputs = run_model(inputs)
         else:
+            capture_outputs = None
             needs_capture = self.cuda_graph_runner.needs_capture(key)
             if needs_capture:
 
@@ -970,6 +982,8 @@ class DecoderCudaGraphs:
                 )
 
             if self.cuda_graph_runner.is_warmup_only:
+                if not needs_capture:
+                    raise RuntimeError("Warmup-only execution requires graph capture")
                 outputs = capture_outputs
             elif needs_capture:
                 if self._capturing_in_one_pass:
@@ -1229,12 +1243,19 @@ class DecoderCudaGraphs:
         graphs_to_capture = self._get_graphs_to_capture(cuda_graph_batch_sizes)
         graphs_to_capture = sorted(graphs_to_capture, reverse=True)
         # Create CUDA graphs for short and long sequences separately for sparse attention.
-        # self.max_seq_len is the global max sequence length. For Helix CP each
+        # V2 reserves Helix dummy requests in global tokens. With the legacy Helix manager, each
         # rank only holds max_seq_len / cp_size tokens, so scale accordingly to
         # avoid creating warmup requests whose position_ids exceed the RoPE
         # table (max_position_embeddings).
         effective_max_seq_len = self._config.max_seq_len
-        if self.mapping.has_cp_helix():
+        kv_cache_manager = resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER
+        )
+        if (
+            self.mapping is not None
+            and self.mapping.has_cp_helix()
+            and not isinstance(kv_cache_manager, KVCacheManagerV2)
+        ):
             effective_max_seq_len = self._config.max_seq_len // self.mapping.cp_size
 
         short_long_seq_len_threshold = self.cuda_graph_runner.short_long_seq_len_threshold
@@ -1710,6 +1731,13 @@ class DecoderCudaGraphs:
                         )
                     torch.cuda.synchronize()
 
+    def _release_metadata_graph_arenas(self) -> None:
+        metadata = getattr(self, "_metadata", None)
+        attn_metadata = getattr(metadata, "attn_metadata", None)
+        release_arenas = getattr(attn_metadata, "release_graph_arenas", None)
+        if callable(release_arenas):
+            release_arenas()
+
     def release(self, *, release_nccl_window_owners: bool = True) -> None:
         self.cuda_graph_runner.clear(release_nccl_window_owners=release_nccl_window_owners)
         if self.breakable_cuda_graph_runner is not None:
@@ -1721,6 +1749,7 @@ class DecoderCudaGraphs:
             released = None if model is None else runtime_hooks_of(model).prefill_graphs_released
             if released is not None:
                 released(model)
+        self._release_metadata_graph_arenas()
 
     def _set_warmup_ragged_windows(self, batch, verify_bucket: int, draft_len: int) -> None:
         """Give a capture batch per-request windows summing to ``verify_bucket``.

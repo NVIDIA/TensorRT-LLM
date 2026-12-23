@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.speculative.eagle3_dynamic_tree import Eagle3OneModelDynamicTreeWorker
+from tensorrt_llm._torch.speculative.mtp_dynamic_tree import MTPEagleDynamicTreeWorker
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -31,8 +32,13 @@ NODES = 3
 DISABLE_TOPK = torch.iinfo(torch.int32).max
 
 
-def _worker(batch: int) -> Eagle3OneModelDynamicTreeWorker:
-    worker = object.__new__(Eagle3OneModelDynamicTreeWorker)
+def _worker(
+    batch: int,
+    cls: type[
+        Eagle3OneModelDynamicTreeWorker | MTPEagleDynamicTreeWorker
+    ] = Eagle3OneModelDynamicTreeWorker,
+) -> Eagle3OneModelDynamicTreeWorker | MTPEagleDynamicTreeWorker:
+    worker = object.__new__(cls)
     worker.spec_config = SimpleNamespace(max_draft_len=1)
     worker.force_num_accepted_tokens = 0.0
     worker.tokens_per_gen_step = NODES
@@ -124,8 +130,13 @@ def test_rejection_target_probs_use_each_request_params() -> None:
         )
     )
     worker.tree_ops_converter = MagicMock()
-    worker.tree_ops_converter.verify_dynamic_tree_rejection_out.return_value = (None, None, None)
-    worker._finalize_dynamic_tree_verify_outputs = MagicMock()
+    worker.force_num_accepted_tokens = 1.0
+    worker.tree_ops_converter.verify_dynamic_tree_rejection_out.return_value = (
+        torch.zeros((2, 2), dtype=torch.int32, device=DEV),
+        torch.zeros(2, dtype=torch.int32, device=DEV),
+        torch.tensor([[4, 5], [6, 7]], dtype=torch.int32, device=DEV),
+    )
+    worker._relocate_kv_eagerly = MagicMock()
     metadata = SimpleNamespace(
         advanced_sampling_mode=AdvancedSamplingMode.FULL,
         is_cuda_graph=False,
@@ -136,10 +147,15 @@ def test_rejection_target_probs_use_each_request_params() -> None:
         request_seeds=torch.zeros(num_gens, dtype=torch.int64, device=DEV),
         request_offsets=torch.zeros(num_gens, dtype=torch.int64, device=DEV),
         rng_accept_slot=0,
-        draft_tokens=torch.zeros(num_gens * (NODES - 1), dtype=torch.int32, device=DEV),
+        draft_tokens=torch.tensor([8, 9, 10, 11], dtype=torch.int32, device=DEV),
+        real_draft_rows=torch.tensor([False, True], device=DEV),
+        use_rejection_sampling=True,
+        is_all_greedy_sample=False,
     )
-
-    worker._sample_and_accept_dynamic_tree_rejection(logits, None, metadata, num_gens, 0, num_gens)
+    attn = SimpleNamespace(num_contexts=0, num_seqs=num_gens)
+    tokens, counts = worker.sample_and_accept_draft_tokens(None, logits, attn, metadata)
+    assert tokens.tolist() == [[4, 5], [6, 10]]
+    assert counts.tolist() == [1, 2]
 
     target_probs = worker.tree_ops_converter.verify_dynamic_tree_rejection_out.call_args.args[1]
     softmax = torch.softmax(logits, dim=-1).reshape(num_gens, NODES, VOCAB)
@@ -147,3 +163,43 @@ def test_rejection_target_probs_use_each_request_params() -> None:
     assert target_probs.shape == (num_gens, NODES, VOCAB)
     assert torch.all(target_probs[0][~kept[0]] == 0)
     torch.testing.assert_close(target_probs[1], softmax[1])
+
+
+def test_mtp_forces_only_after_the_first_tree_is_available() -> None:
+    """A context row has no tree on its first generation step."""
+    worker = _worker(1, MTPEagleDynamicTreeWorker)
+    worker.force_num_accepted_tokens = 1.0
+    worker._target_predict_buf = torch.empty((1, NODES), dtype=torch.int32, device=DEV)
+    worker._candidates_buf = torch.empty_like(worker._target_predict_buf)
+    has_tree = torch.zeros(1, dtype=torch.bool, device=DEV)
+    worker.spec_tree_manager = SimpleNamespace(
+        slot_storage=SimpleNamespace(
+            all_ids_buf=torch.zeros(1, dtype=torch.long, device=DEV),
+            has_tree=has_tree,
+            pack_retrieve_from_slots=lambda ids, n: None,
+        )
+    )
+    worker.tree_ops_converter = MagicMock()
+    worker.tree_ops_converter.verify_dynamic_tree_greedy_out_packed.return_value = (
+        torch.tensor([[0, 1]], device=DEV),
+        torch.zeros(1, dtype=torch.int32, device=DEV),
+        torch.tensor([[1, 2]], device=DEV),
+    )
+    metadata = SimpleNamespace(
+        draft_tokens=torch.ones(NODES - 1, dtype=torch.int32, device=DEV),
+        real_draft_rows=torch.tensor([True], device=DEV),
+        is_cuda_graph=False,
+    )
+    attn = SimpleNamespace(num_contexts=1, num_seqs=1)
+    logits = torch.tensor([[0.0, 1.0]] * NODES, device=DEV)
+    worker.sample_and_accept_draft_tokens(None, logits[:1], metadata, attn)
+    attn.num_contexts = 0
+    tokens, counts = worker.sample_and_accept_draft_tokens(None, logits, metadata, attn)
+    assert counts.item() == 1
+    assert tokens.tolist() == [[1, 0]]
+
+    has_tree.fill_(True)
+    metadata.is_cuda_graph = True
+    assert worker.sample_and_accept_draft_tokens(None, logits, metadata, attn)[1].item() == 1
+    metadata.is_cuda_graph = False
+    assert worker.sample_and_accept_draft_tokens(None, logits, metadata, attn)[1].item() == 2

@@ -66,10 +66,9 @@ from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              EagerFusionConfig, moe_experts_quant_config,
                              register_auto_model)
 
-DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
-
 try:
     # Available in transformers<5
+    # pyrefly: ignore [missing-module-attribute]
     from transformers.modeling_utils import load_sharded_checkpoint
 except ImportError:
     # Removed in transformers>=5; provide a minimal shim
@@ -1058,6 +1057,7 @@ class LlamaModel(DecoderModel):
 
         vocab_size = config.vocab_size
         # TODO smor- we load manually only if there is a single lora dir, need to come up with a better solution
+        weight = None
         self.has_custom_embed_tokens = False
         if hasattr(
                 model_config,
@@ -1089,7 +1089,7 @@ class LlamaModel(DecoderModel):
                 use_custom_cublas_mm=self.use_custom_cublas_mm,
             )
 
-        if self.has_custom_embed_tokens:
+        if weight is not None:
             with torch.no_grad():
                 if model_config.mapping.has_tp():
                     weight = split_matrix_tp(
@@ -1542,6 +1542,8 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
 class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                                                                  Llama4Config]):
     supports_prompt_embeds = True
+    # Fuses attached embeddings when it skips its vision encoder.
+    support_mm_disagg = True
 
     # The vision encoder uses the Hugging Face implementation.
     supported_encoder_attention_backends = {"vision": frozenset()}
@@ -1577,7 +1579,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         super().__init__(Llama4Model(model_config), model_config)
         self.preload_weight_modules = self.model.preload_weight_modules
 
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = Llama4VisionEncoder(full_model_config)
 
         # Surface the in-vocab image placeholder to the model engine's
@@ -1608,7 +1610,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         multimodal_params = kwargs.get("multimodal_params", [])
         mm_embeds = []
         if len(multimodal_params) > 0:
-            if not DISAGG:
+            if not self.model_config.disable_mm_encoder:
                 mm_embeds = self.mm_encoder.forward(multimodal_params)
             else:
                 mm_embeds = [
@@ -1658,7 +1660,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         return super().infer_max_seq_len()
 
     def load_weights(self, weights: Dict, weight_mapper: BaseWeightMapper):
-        if not DISAGG:
+        if not self.model_config.disable_mm_encoder:
             self.mm_encoder.load_weights(weights)
 
         # Temporarily detach mm_encoder so the TRT-LLM loader doesn't try to load it

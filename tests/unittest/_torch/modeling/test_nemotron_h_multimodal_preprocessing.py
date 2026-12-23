@@ -2551,6 +2551,7 @@ class TestNemotronEpdEvs:
         processor = self._processor(counts)
         tokens = [101] + [600] * len(counts) + [102]
         if not tokenized:
+            assert isinstance(processor.tokenizer, mock.Mock)
             processor.tokenizer.encode.side_effect = lambda text, **kwargs: (
                 tokens if text == "prompt" else [100]
             )
@@ -2709,3 +2710,202 @@ def test_nemotron_nano_slices_attachments_unless_evs_meets_raw_videos(
     model.vision_encoder = torch.nn.Identity() if has_vision_encoder else None
 
     assert model.slices_attached_embeddings is slices
+
+
+class TestNemotronHMultimodalEncoderOnlyAudioValidation:
+    """Encoder-only preprocessing rejects audio inputs while keeping image/video working."""
+
+    @staticmethod
+    def _make_video(with_audio: bool) -> VideoData:
+        frames = [Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64))]
+        metadata = {
+            "total_num_frames": 2,
+            "fps": 30.0,
+            "duration": 2 / 30.0,
+            "frames_indices": [0, 1],
+        }
+        audio = (
+            AudioData(samples=np.zeros(16000, dtype=np.float32), sample_rate=16000)
+            if with_audio
+            else None
+        )
+        return VideoData(frames=frames, metadata=metadata, audio=audio)
+
+    @staticmethod
+    def _stub_video_processor(proc: NemotronHMultimodalInputProcessor) -> None:
+        def _fake_video_proc(images, return_tensors="pt"):
+            n = len(images)
+            return SimpleNamespace(
+                to=lambda _dev: {
+                    "pixel_values": torch.zeros((n, 3, 512, 512), dtype=torch.float32),
+                    "num_patches": torch.ones(n, dtype=torch.long),
+                }
+            )
+
+        setattr(proc._processor, "side_effect", _fake_video_proc)
+
+    @staticmethod
+    def _build_encoder_only_processor(
+        tmp_path, *, sound_config
+    ) -> NemotronHMultimodalInputProcessor:
+        """Construct the processor through MultimodalEncoder._build_model."""
+        from tensorrt_llm._torch.model_config import ModelConfig as TorchModelConfig
+        from tensorrt_llm.llmapi import mm_encoder as mm_encoder_module
+        from tensorrt_llm.llmapi.llm import BaseLLM
+        from tensorrt_llm.llmapi.llm_args import MultimodalConfig, TorchLlmArgs
+        from tensorrt_llm.llmapi.mm_encoder import MultimodalEncoder
+
+        base_proc = _make_nano_processor(sound_config=sound_config)
+        base_proc.config.model_type = "NemotronH_Nano_Omni_Reasoning_V3"
+        base_proc.config.architectures = ["NemotronH_Nano_Omni_Reasoning_V3"]
+        hf_processor = base_proc.processor
+        tokenizer = base_proc.tokenizer
+
+        encoder = object.__new__(MultimodalEncoder)
+        encoder.args = TorchLlmArgs(
+            model=str(tmp_path),
+            gpus_per_node=1,
+            trust_remote_code=True,
+            mm_encoder_only=True,
+            multimodal_config=MultimodalConfig(),
+        )
+        encoder._hf_model_dir = str(tmp_path)
+        encoder._is_remote_engine_frontend = False
+        encoder.mpi_session = None
+        encoder._executor_cls = mock.MagicMock()
+
+        with (
+            mock.patch.object(BaseLLM, "_build_model", lambda self: None),
+            mock.patch.object(MultimodalEncoder, "_try_load_tokenizer", lambda self: tokenizer),
+            mock.patch.object(mm_encoder_module, "external_mpi_comm_available", lambda _: False),
+            mock.patch.object(
+                TorchModelConfig,
+                "from_pretrained",
+                return_value=SimpleNamespace(pretrained_config=base_proc.config),
+            ),
+            mock.patch(
+                "tensorrt_llm._torch.models.modeling_nemotron_h_multimodal.transformers"
+                ".AutoImageProcessor.from_pretrained",
+                return_value=hf_processor,
+            ),
+        ):
+            encoder._build_model()
+
+        proc = encoder.input_processor
+        assert isinstance(proc, NemotronHMultimodalInputProcessor)
+        proc._img_start_token_ids = [500]
+        proc._img_end_token_ids = [501]
+        proc.image_start_token_id = 500
+        proc.image_end_token_id = 501
+        if sound_config is None:
+            proc._sound_context_token_id = None
+        return proc
+
+    def test_supported_modalities_excludes_audio_in_encoder_only_mode(self, tmp_path) -> None:
+        full_proc = _make_audio_processor()
+        full_proc.config.model_type = "NemotronH_Nano_Omni_Reasoning_V3"
+        enc_proc = self._build_encoder_only_processor(
+            tmp_path, sound_config=_make_extractor_config()
+        )
+
+        assert "audio" in full_proc.supported_modalities
+        assert enc_proc.supported_modalities == frozenset({"image", "video"})
+
+    def test_encoder_only_rejects_standalone_and_video_extracted_audio(self, tmp_path) -> None:
+        proc = self._build_encoder_only_processor(tmp_path, sound_config=_make_extractor_config())
+        proc._add_video_prefix = False
+        self._stub_video_processor(proc)
+
+        # Video with extracted audio (text prompt and tokenized fast path).
+        with pytest.raises(ValueError, match="does not yet encode audio extracted from video"):
+            proc(
+                {"prompt": "<video>", "multi_modal_data": {"video": [self._make_video(True)]}},
+                None,
+            )
+        with pytest.raises(ValueError, match="does not yet encode audio extracted from video"):
+            proc(
+                {
+                    "prompt_token_ids": [1, proc.video_context_token_id, 2],
+                    "multi_modal_data": {"video": [self._make_video(True)]},
+                },
+                None,
+            )
+        # Multi-video where only the second clip carries audio.
+        with pytest.raises(ValueError, match="does not yet encode audio extracted from video"):
+            proc(
+                {
+                    "prompt": "<video><video>",
+                    "multi_modal_data": {
+                        "video": [self._make_video(False), self._make_video(True)]
+                    },
+                },
+                None,
+            )
+        # Standalone audio (text prompt, tokenized fast path, and mixed image + audio).
+        audio_item = (np.zeros(16000, dtype=np.float32), 16000)
+        with pytest.raises(ValueError, match="currently supports image/video inputs, not audio"):
+            proc(
+                {"prompt": AUDIO_PLACEHOLDER, "multi_modal_data": {"audio": [audio_item]}},
+                None,
+            )
+        with pytest.raises(ValueError, match="currently supports image/video inputs, not audio"):
+            proc(
+                {
+                    "prompt_token_ids": [1, 30, 2],
+                    "multi_modal_data": {"audio": [audio_item]},
+                },
+                None,
+            )
+        with pytest.raises(ValueError, match="currently supports image/video inputs, not audio"):
+            proc(
+                {
+                    "prompt": f"<image>{AUDIO_PLACEHOLDER}",
+                    "multi_modal_data": {
+                        "image": [Image.new("RGB", (64, 64))],
+                        "audio": [audio_item],
+                    },
+                },
+                None,
+            )
+
+        # Legal control: video without audio still succeeds in encoder-only mode.
+        token_ids, extra = proc(
+            {"prompt": "<video>", "multi_modal_data": {"video": [self._make_video(False)]}},
+            None,
+        )
+        assert token_ids
+        assert "video" in extra["multimodal_data"]
+        assert "audio" not in extra["multimodal_data"]["video"]
+
+    def test_full_model_still_accepts_video_extracted_audio_and_standalone_audio(self) -> None:
+        proc = _make_audio_processor()
+        proc._add_video_prefix = False
+        self._stub_video_processor(proc)
+
+        _, video_extra = proc(
+            {"prompt": "<video>", "multi_modal_data": {"video": [self._make_video(True)]}},
+            None,
+        )
+        assert "audio" in video_extra["multimodal_data"]["video"]
+
+        audio_item = (np.zeros(16000, dtype=np.float32), 16000)
+        _, audio_extra = proc(
+            {"prompt": AUDIO_PLACEHOLDER, "multi_modal_data": {"audio": [audio_item]}},
+            None,
+        )
+        assert "audio" in audio_extra["multimodal_data"]
+
+    def test_encoder_only_without_sound_config_still_encodes_video_with_audio_track(
+        self, tmp_path
+    ) -> None:
+        proc = self._build_encoder_only_processor(tmp_path, sound_config=None)
+        proc._add_video_prefix = False
+        self._stub_video_processor(proc)
+
+        token_ids, extra = proc(
+            {"prompt": "<video>", "multi_modal_data": {"video": [self._make_video(True)]}},
+            None,
+        )
+        assert token_ids
+        assert "video" in extra["multimodal_data"]
+        assert "audio" not in extra["multimodal_data"]["video"]

@@ -14,13 +14,13 @@
 # limitations under the License.
 
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from diffusers.models.embeddings import PixArtAlphaTextProjection, TimestepEmbedding, Timesteps
+from diffusers.models.embeddings import PixArtAlphaTextProjection, Timesteps
 from tqdm import tqdm
 
 from tensorrt_llm._torch.models.hf_parameter_utils import get_parameter_device
@@ -46,15 +46,6 @@ from tensorrt_llm._torch.visual_gen.token_order import TokenReorder, resolve_tok
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
-
-try:
-    # Available in transformers<5
-    from transformers.modeling_utils import get_parameter_device
-except ImportError:
-    # Removed in transformers>=5
-    def get_parameter_device(module):
-        return next(module.parameters()).device
-
 
 # =========================================================================
 # 1. Rotary Positional Embeddings
@@ -220,7 +211,13 @@ class WanTimeTextImageEmbedding(nn.Module):
         self.timesteps_proj = Timesteps(
             num_channels=time_freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0
         )
-        self.time_embedder = TimestepEmbedding(in_channels=time_freq_dim, time_embed_dim=dim)
+        self.time_embedder = nn.Sequential(
+            OrderedDict(
+                linear_1=nn.Linear(time_freq_dim, dim, dtype=torch.float32),
+                act=nn.SiLU(),
+                linear_2=nn.Linear(dim, dim, dtype=torch.float32),
+            )
+        )
         self.act_fn = nn.SiLU()
 
         self.time_proj = Linear(
@@ -417,6 +414,7 @@ class WanBlock(nn.Module):
             config=model_config,
             layer_idx=_layer_idx,
             reduce_output=(tp_size != 1),
+            enable_gemm_allreduce_fusion=not model_config.parallel.token_sharded_tp,
         )
 
         # VSA gates are shared by the backend-specific fine-stage implementations.
@@ -513,7 +511,7 @@ class WanBlock(nn.Module):
 
         # Use torch.empty().normal_(std=...) instead of torch.randn()/scale for MetaInitMode compatibility
         self.scale_shift_table = nn.Parameter(
-            torch.empty(1, 6, hidden_size).normal_(std=hidden_size**-0.5)
+            torch.empty(1, 6, hidden_size, dtype=torch.float32).normal_(std=hidden_size**-0.5)
         )
 
     def plan_fp8_fusions(self, log: bool = False) -> bool:
@@ -628,6 +626,8 @@ class WanBlock(nn.Module):
         timestep=None,
     ):
         pertoken_adaln = self._pertoken_adaln.prepare(x, temb, self.scale_shift_table)
+        shift_msa = scale_msa = gate_msa = None
+        c_shift_msa = c_scale_msa = c_gate_msa = None
         if pertoken_adaln is None:
             if temb.ndim == 4:
                 # temb: batch_size, seq_len, 6, hidden_size
@@ -975,7 +975,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
         )
         # Use torch.empty().normal_(std=...) instead of torch.randn()/scale for MetaInitMode compatibility
         self.scale_shift_table = nn.Parameter(
-            torch.empty(1, 2, hidden_size).normal_(std=hidden_size**-0.5)
+            torch.empty(1, 2, hidden_size, dtype=torch.float32).normal_(std=hidden_size**-0.5)
         )
 
         self.__post_init__()
@@ -1021,7 +1021,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
     def forward(
         self,
         hidden_states,
-        timestep=None,
+        timestep: Optional[torch.Tensor] = None,
         encoder_hidden_states=None,
         encoder_hidden_states_image=None,
         **kwargs,
@@ -1083,6 +1083,10 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 timestep_seq_len=ts_seq_len,
             )
         )
+        if ts_seq_len is None:
+            # Broadcast shared conditioning before selecting the token layout.
+            temb = temb.expand(B, -1)
+            temb_proj = temb_proj.expand(B, -1)
         # Reshape temb_proj based on whether timesteps were expanded
         if ts_seq_len is not None:
             # batch_size, seq_len, 6, hidden_size
@@ -1146,7 +1150,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
         else:
             # batch_size, hidden_size
             shift, scale = (self.scale_shift_table + temb.unsqueeze(1)).chunk(2, dim=1)
-        x = self.norm_out(x) * (1 + scale) + shift
+        x = self.norm_out(x.float()) * (1 + scale) + shift
         x = x.to(hidden_states.dtype)
 
         return self.unpatchify(self.proj_out(x), original_shape)
@@ -1187,7 +1191,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
         # Handle root-level parameters (filter_weights doesn't work for empty prefix)
         for param_name, param in self._parameters.items():
             if param is not None and param_name in weights:
-                param.data.copy_(weights[param_name].to(self.model_config.torch_dtype))
+                param.data.copy_(weights[param_name].to(param.dtype))
 
         params_map = {
             "qkv_proj": ["to_q", "to_k", "to_v"],
@@ -1218,16 +1222,12 @@ class WanTransformer3DModel(BaseDiffusionModel):
                 module_weights = loader.filter_weights(name, weights)
                 for param_name, param in module._parameters.items():
                     if param is not None and param_name in module_weights:
-                        param.data.copy_(
-                            module_weights[param_name].to(self.model_config.torch_dtype)
-                        )
+                        param.data.copy_(module_weights[param_name].to(param.dtype))
 
     def post_load_weights(self) -> None:
-        """Call post_load_weights on all Linear modules and convert embedders to target dtype."""
-        # Convert condition_embedder components to target dtype
+        """Run Linear post-load hooks and set the text projection dtype."""
+        # Preserve the timestep embedder precision and convert the text projection.
         target_dtype = self.model_config.torch_dtype
-        if hasattr(self.condition_embedder, "time_embedder"):
-            self.condition_embedder.time_embedder.to(target_dtype)
         if hasattr(self.condition_embedder, "text_embedder"):
             self.condition_embedder.text_embedder.to(target_dtype)
 

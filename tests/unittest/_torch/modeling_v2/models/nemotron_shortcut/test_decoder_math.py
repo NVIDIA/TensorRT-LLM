@@ -1,14 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 import math
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import rms_norm
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import routing_weights
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 
 
 @pytest.mark.cpu_only
@@ -32,100 +39,10 @@ def test_branch_norm_rounds_before_applying_weight():
     torch.testing.assert_close(rms_norm(x, weight, 1e-6), expected, atol=0, rtol=0)
 
 
-@pytest.mark.cpu_only
-def test_decoder_allreduce_strategy_selection(monkeypatch):
+def _text_config(**overrides: object) -> NemotronShortcutTextConfig:
     from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
-    from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
-    from tensorrt_llm.functional import AllReduceStrategy
-    from tensorrt_llm.mapping import Mapping
 
-    warnings = []
-    monkeypatch.setattr(
-        dec_mod.logger,
-        "warning_once",
-        lambda *message, key: warnings.append((" ".join(message), key)),
-    )
-
-    def run(strategy, *, attn_dp=False, det=False):
-        cfg = NemotronShortcutTextConfig(
-            dtype=torch.bfloat16,
-            vocab_size=128,
-            hidden_size=64,
-            intermediate_size=128,
-            num_attention_heads=4,
-            num_key_value_heads=1,
-            head_dim=64,
-            index_topk=16,
-            index_head_dim=64,
-            gdp_num_heads=4,
-            gdp_num_groups=4,
-            gdp_head_dim=32,
-            gdp_key_head_dim=128,
-            n_routed_experts=4,
-            num_experts_per_tok=2,
-            moe_intermediate_size=64,
-            moe_shared_expert_intermediate_size=64,
-            moe_latent_size=32,
-            block_types=["shortcut_moe_attn"],
-            residual_in_fp32=True,
-            moe_router_bias_space="logit",
-            gdp_g_clamp_value=20.0,
-        )
-        mc = ModelConfig(
-            pretrained_config=cfg,
-            mapping=Mapping(
-                world_size=4, tp_size=4, moe_tp_size=2, moe_ep_size=2, enable_attention_dp=attn_dp
-            ),
-            allreduce_strategy=strategy,
-        )
-        seen = []
-
-        def fake_args(mapping, strategy=0):
-            seen.append(strategy)
-            return {"strategy": strategy, "group": list(mapping.tp_group), "process_group": None}
-
-        monkeypatch.setattr(dec_mod, "allreduce_group_args", fake_args)
-        monkeypatch.setattr(dec_mod, "force_all_reduce_deterministic", lambda: det)
-        monkeypatch.setattr(
-            torch.cuda,
-            "get_device_properties",
-            lambda _: SimpleNamespace(multi_processor_count=1),
-        )
-        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-        dec_mod.ShortcutDecoder(mc)
-        return seen
-
-    assert run(AllReduceStrategy.AUTO) == [int(AllReduceStrategy.AUTO)]
-    assert run(AllReduceStrategy.ONESHOT) == [int(AllReduceStrategy.ONESHOT)]
-    assert not warnings
-    for strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
-        assert run(strategy) == [int(AllReduceStrategy.AUTO)]
-        assert [key for _, key in warnings] == [f"shortcut_allreduce_{strategy.name}"]
-        assert f"allreduce_strategy={strategy.name} as AUTO" in warnings[0][0]
-        warnings.clear()
-    assert run(AllReduceStrategy.MNNVL, attn_dp=True) == [int(AllReduceStrategy.NCCL)]
-    assert run(AllReduceStrategy.SYMM_MEM, det=True) == [int(AllReduceStrategy.NCCL)]
-    assert not warnings
-    with pytest.raises(ValueError, match="allreduce_strategy=UB"):
-        run(AllReduceStrategy.UB)
-
-
-@pytest.mark.cpu_only
-def test_build_manifest_reassembles_every_rank_shard(monkeypatch, tmp_path):
-    from safetensors import safe_open
-    from safetensors.torch import save_file
-
-    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
-    from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
-    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
-        build_manifest,
-        load_unquantized,
-    )
-    from tensorrt_llm.mapping import Mapping
-
-    cfg = NemotronShortcutTextConfig(
+    settings = dict(
         dtype=torch.bfloat16,
         vocab_size=128,
         hidden_size=64,
@@ -144,11 +61,396 @@ def test_build_manifest_reassembles_every_rank_shard(monkeypatch, tmp_path):
         moe_intermediate_size=64,
         moe_shared_expert_intermediate_size=64,
         moe_latent_size=32,
-        block_types=["shortcut_moe_attn", "shortcut_moe_gdp"],
+        block_types=["shortcut_moe_attn"],
         residual_in_fp32=True,
         moe_router_bias_space="logit",
         gdp_g_clamp_value=20.0,
     )
+    settings.update(overrides)
+    return NemotronShortcutTextConfig(**settings)
+
+
+@pytest.mark.cpu_only
+def test_graph_decode_comparator_guards_near_tie_flips(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    from pathlib import Path
+
+    defs_root = Path(__file__).resolve().parents[5] / "integration/defs"
+    monkeypatch.syspath_prepend(str(defs_root))
+    graph_mod = importlib.import_module("accuracy.modeling_v2.nemotron_shortcut.test_graph")
+    compare = graph_mod._compare_decode_outputs
+    allows_flip = graph_mod._allows_near_tie_flip
+
+    # Near-tie flip tolerance is restricted to SM107 BF16 and MXFP8 only.
+    assert allows_flip(107, "bf16") and allows_flip(107, "mxfp8")
+    assert not allows_flip(107, "nvfp4")
+    for sm in (100, 103):
+        for precision in ("bf16", "mxfp8", "nvfp4"):
+            assert not allows_flip(sm, precision)
+
+    # Identical tokens pass under strict mode (default allow_near_tie_flip=False).
+    matched_logits = torch.tensor([[5.0, 0.0], [0.0, 5.0]], dtype=torch.bfloat16)
+    assert compare([0, 1], matched_logits, [0, 1], matched_logits)["matching_tokens"] == 2
+
+    # Step 0 agrees, step 1 flips between genuinely near-tied tokens (gap 0.2 < 1.0):
+    # rejected under strict mode (SM100/SM103/NVFP4), accepted when allowed (SM107 BF16/MXFP8).
+    eager_logits = torch.tensor(
+        [[5.0, 0.0, 0.0], [1.2, 1.0, -5.0], [0.0, 0.0, 5.0]], dtype=torch.bfloat16
+    )
+    replay_logits = torch.tensor(
+        [[5.0, 0.0, 0.0], [1.0, 1.2, -5.0], [5.0, 0.0, 0.0]], dtype=torch.bfloat16
+    )
+    with pytest.raises(AssertionError):
+        compare([0, 0, 2], eager_logits, [0, 1, 0], replay_logits)
+    metrics = compare([0, 0, 2], eager_logits, [0, 1, 0], replay_logits, allow_near_tie_flip=True)
+    assert metrics["matching_tokens"] == 1
+
+    # A combined swing >= 1.35 nats (e.g. +0.95 vs -0.95, each < 1.0) must fail.
+    swing_eager = torch.tensor([[5.0, 0.0], [0.95, 0.0]], dtype=torch.bfloat16)
+    swing_replay = torch.tensor([[5.0, 0.0], [0.0, 0.95]], dtype=torch.bfloat16)
+    with pytest.raises(AssertionError):
+        compare([0, 0], swing_eager, [0, 1], swing_replay, allow_near_tie_flip=True)
+
+    # A flip whose replay token shifts by >= _LOGPROB_TOLERANCE (~2.58) while the eager token
+    # stays below _LOGPROB_TOLERANCE (~2.18) and margins stay near-tied (0.20 each) must fail.
+    prefill = [5.0] + [0.0] * 25
+    shift_eager = torch.tensor([prefill, [0.0, -0.2] + [-0.3] * 24], dtype=torch.bfloat16)
+    shift_replay = torch.tensor([prefill, [-0.2, 0.0] + [-10.0] * 24], dtype=torch.bfloat16)
+    with pytest.raises(AssertionError):
+        compare([0, 0], shift_eager, [0, 1], shift_replay, allow_near_tie_flip=True)
+
+    # A flip before min_matching_tokens must fail so most replayed steps cannot be skipped.
+    with pytest.raises(AssertionError):
+        compare(
+            [0, 0, 2],
+            eager_logits,
+            [0, 1, 0],
+            replay_logits,
+            allow_near_tie_flip=True,
+            min_matching_tokens=2,
+        )
+
+    # Step 0 comes from eager prefill in both runs, so a near-tie flip there must fail.
+    step0_eager = torch.tensor([[1.1, 1.0], [5.0, 0.0]], dtype=torch.bfloat16)
+    step0_replay = torch.tensor([[1.0, 1.1], [5.0, 0.0]], dtype=torch.bfloat16)
+    with pytest.raises(AssertionError):
+        compare([0, 0], step0_eager, [1, 0], step0_replay, allow_near_tie_flip=True)
+
+
+@pytest.mark.cpu_only
+def test_deterministic_causal_lm_wires_fixed_rows_processor_and_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import speculative as spec_mod
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.modeling import (
+        ShortcutBf16ForCausalLM,
+    )
+    from tensorrt_llm._torch.modules.context_logits import context_logits_heads
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        dec_mod.logger,
+        "warning_once",
+        lambda *message, key: warnings.append((" ".join(message), key)),
+    )
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(spec_mod, "get_spec_worker", lambda *a, **k: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1, major=10, minor=7),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def build(
+        *,
+        det: bool,
+        attn_dp: bool = False,
+        quantized_head: bool = False,
+        mtp: bool = False,
+    ) -> ShortcutBf16ForCausalLM:
+        warnings.clear()
+        monkeypatch.setenv("FORCE_DETERMINISTIC", "1" if det else "0")
+        spec = MTPDecodingConfig(max_draft_len=2) if mtp else None
+        cfg = (
+            _text_config(num_nextn_predict_layers=2, mtp_use_repeated_layer=True)
+            if mtp
+            else _text_config()
+        )
+        quant_dict = {"lm_head": QuantConfig(quant_algo=QuantAlgo.FP8)} if quantized_head else None
+        mc = ModelConfig(
+            pretrained_config=cfg,
+            spec_config=spec,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION)
+            if quantized_head
+            else QuantConfig(),
+            quant_config_dict=quant_dict,
+            mapping=Mapping(world_size=1, tp_size=1, enable_attention_dp=attn_dp),
+        )
+        return ShortcutBf16ForCausalLM(mc)
+
+    default_model = build(det=False)
+    assert type(default_model.logits_processor) is LogitsProcessor
+    assert not warnings
+
+    det_model = build(det=True)
+    assert isinstance(det_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert det_model.logits_processor.allow_context_logits_plan is False
+    assert [key for _, key in warnings] == ["shortcut_deterministic_context_logits"]
+    monkeypatch.setattr(LMHead, "supports_context_logits_workspace", property(lambda _s: True))
+    assert context_logits_heads(det_model, Mapping(world_size=1), is_spec_decode=False) == ()
+
+    dp_model = build(det=True, attn_dp=True)
+    assert isinstance(dp_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert not warnings
+
+    quant_model = build(det=True, quantized_head=True)
+    assert isinstance(quant_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert not warnings
+
+    mtp_model = build(det=True, mtp=True)
+    assert isinstance(mtp_model.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert mtp_model.draft_model is not None
+    assert mtp_model.draft_model.mtp_layers[0].shared_head is mtp_model.logits_processor
+    assert not warnings
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()}",
+)
+def test_deterministic_stream_reads_ignore_cobatched_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    width = 4096
+    model_config = ModelConfig(
+        pretrained_config=_text_config(hidden_size=width), mapping=Mapping(world_size=1)
+    )
+    core = ShortcutDecoder(model_config)
+    assert core.batch_invariant
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    streams = torch.randn(16, core.streams, width, device="cuda", generator=gen)
+    factors = torch.sigmoid(torch.randn(core.streams, device="cuda", generator=gen))
+    weight = torch.randn(width, device="cuda", generator=gen).bfloat16()
+    batched = core._read_streams(streams, factors, weight)
+    expected = rms_norm(torch.matmul(factors, streams).to(weight.dtype), weight, core.eps)
+    torch.testing.assert_close(batched, expected, rtol=2e-2, atol=2e-2)
+    for row in range(streams.shape[0]):
+        single = core._read_streams(streams[row : row + 1], factors, weight)
+        assert torch.equal(batched[row : row + 1], single)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()}",
+)
+def test_fixed_rows_logits_ignore_cobatched_rows() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+        FixedRowsLogitsProcessor,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    head = torch.nn.Linear(4096, 32768, bias=False, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn(head.weight.shape, device="cuda", generator=gen) * 0.02)
+        # More than 128 rows exercises both pre-allocated multi-chunk output and tail padding.
+        hidden = torch.randn(135, 4096, device="cuda", generator=gen).bfloat16()
+        processor = FixedRowsLogitsProcessor()
+        batched = processor(hidden, head, None, True)
+        assert batched.dtype == torch.float32
+        torch.testing.assert_close(batched, head(hidden).float(), rtol=2e-2, atol=2e-2)
+        batched_bf16 = processor(hidden, head, None, True, keep_lm_head_dtype=True)
+        assert batched_bf16.dtype == torch.bfloat16
+        assert torch.equal(batched_bf16.float(), batched)
+        for row in (0, 1, 15, 127, 128, 134):
+            single = processor(hidden[row : row + 1], head, None, True)
+            assert torch.equal(batched[row : row + 1], single)
+            single_1d = processor(hidden[: row + 1], head, None, False)
+            assert torch.equal(batched[row], single_1d)
+
+
+@pytest.mark.cpu_only
+def test_decoder_allreduce_strategy_selection(monkeypatch):
+    from mpi4py import MPI
+
+    import tensorrt_llm._utils as utils
+    import tensorrt_llm.bindings as bindings
+    import tensorrt_llm.bindings.BuildInfo as build_info
+    from tensorrt_llm._torch.distributed import ops as dist_ops
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm.functional import AllReduceStrategy
+    from tensorrt_llm.mapping import Mapping
+
+    AR = AllReduceStrategy
+    warnings = []
+    monkeypatch.setattr(
+        dec_mod.logger,
+        "warning_once",
+        lambda *message, key: warnings.append((" ".join(message), key)),
+    )
+    monkeypatch.setattr(utils, "mpi_disabled", lambda: False)
+    monkeypatch.delenv("TRT_LLM_NO_LIB_INIT", raising=False)
+    ws = torch.empty(0, dtype=torch.int64)
+    ws_calls = []
+
+    def build(strategy, *, attn_dp=False, det=False, world=4, tp=None, pp=1, rank=0, gpn=8):
+        ws_calls.clear()
+        tp_size = world if tp is None else tp
+        cfg = _text_config(
+            num_attention_heads=tp_size,
+            gdp_num_heads=tp_size,
+            gdp_num_groups=tp_size,
+            n_routed_experts=tp_size,
+            block_types=["shortcut_moe_attn"] * pp,
+        )
+        mc = ModelConfig(
+            pretrained_config=cfg,
+            mapping=Mapping(
+                world_size=world,
+                rank=rank,
+                tp_size=tp_size,
+                pp_size=pp,
+                moe_tp_size=2,
+                moe_ep_size=tp_size // 2,
+                enable_attention_dp=attn_dp,
+                gpus_per_node=gpn,
+            ),
+            allreduce_strategy=strategy,
+        )
+        monkeypatch.setattr(dist_ops, "get_allreduce_workspace", lambda m: ws_calls.append(m) or ws)
+        monkeypatch.setattr(dec_mod, "force_all_reduce_deterministic", lambda: det)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _: SimpleNamespace(multi_processor_count=1),
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        return dec_mod.ShortcutDecoder(mc).allreduce_args
+
+    def run(*args, **kwargs):
+        return [build(*args, **kwargs)["strategy"]]
+
+    assert run(AllReduceStrategy.AUTO) == [int(AllReduceStrategy.AUTO)]
+    assert run(AllReduceStrategy.ONESHOT) == [int(AllReduceStrategy.ONESHOT)]
+    assert not warnings
+    for strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
+        assert run(strategy) == [int(AllReduceStrategy.AUTO)]
+        assert [key for _, key in warnings] == [f"shortcut_allreduce_{strategy.name}"]
+        assert f"allreduce_strategy={strategy.name} as AUTO" in warnings[0][0]
+        warnings.clear()
+    assert run(AllReduceStrategy.MNNVL, attn_dp=True) == [int(AllReduceStrategy.NCCL)]
+    assert run(AllReduceStrategy.SYMM_MEM, det=True) == [int(AllReduceStrategy.NCCL)]
+    assert not warnings
+    with pytest.raises(ValueError, match="allreduce_strategy=UB"):
+        run(AllReduceStrategy.UB)
+
+    assert run(None) == [int(AR.AUTO)] and run(0) == [int(AR.NCCL)]
+    assert run(AR.NCCL_SYMMETRIC) == [int(AR.NCCL_SYMMETRIC)] and not warnings
+    for s in (AR.AUTO, AR.NCCL):
+        ar = build(s, world=8, gpn=4)
+        assert ar["strategy"] == int(AR.NCCL) and ar["workspace"] is None and not ws_calls
+    assert not warnings
+    for s in (AR.ONESHOT, AR.MNNVL, AR.NCCL_SYMMETRIC):
+        ar = build(s, world=8, gpn=4)
+        assert ar["strategy"] == int(AR.NCCL) and ar["workspace"] is None and not ws_calls
+        assert f"allreduce_strategy={s.name} as NCCL across nodes" in warnings[0][0]
+        warnings.clear()
+    assert run(AR.MNNVL, attn_dp=True, world=8, gpn=4) == [int(AR.NCCL)]
+    assert run(AR.SYMM_MEM, det=True, world=8, gpn=4) == [int(AR.NCCL)] and not warnings
+    with pytest.raises(ValueError, match="allreduce_strategy=UB"):
+        run(AR.UB, world=8, gpn=4)
+
+    sym = build(AR.NCCL_SYMMETRIC, world=8, gpn=8)
+    assert sym["strategy"] == int(AR.NCCL) and sym["workspace"] is None and not ws_calls
+    assert "NCCL_SYMMETRIC as NCCL for 8-rank attention-TP" in warnings[0][0]
+    warnings.clear()
+
+    def set_mpi(*, g=8, p=8, cs=8, cr=0, loc=8, init=True, forbid=False):
+        def _loc():
+            assert not forbid
+            return loc
+
+        monkeypatch.setattr(build_info, "ENABLE_MULTI_DEVICE", True)
+        monkeypatch.setattr(MPI, "Is_initialized", lambda: init)
+        monkeypatch.setattr(MPI, "Is_finalized", lambda: False)
+        monkeypatch.setattr(utils, "global_mpi_size", lambda: g)
+        monkeypatch.setattr(utils, "mpi_world_size", lambda: p)
+        monkeypatch.setattr(utils, "mpi_rank", lambda: 0)
+        monkeypatch.setattr(
+            bindings, "MpiComm", SimpleNamespace(size=lambda: cs, rank=lambda: cr, local_size=_loc)
+        )
+
+    set_mpi(loc=8)
+    ar1 = build(AR.AUTO, world=8, gpn=8)
+    assert ar1["strategy"] == int(AR.AUTO) and ar1["workspace"] is ws and len(ws_calls) == 1
+    set_mpi(g=12, loc=4, forbid=True)
+    split_ar = build(AR.AUTO, world=8, gpn=8)
+    assert split_ar["strategy"] == int(AR.NCCL) and split_ar["workspace"] is None and not ws_calls
+    assert "AUTO as NCCL in a split MPI session" in warnings[0][0]
+    warnings.clear()
+    with pytest.raises(RuntimeError, match="unsplit MPI"):
+        build(AR.ONESHOT, world=8, gpn=8)
+    assert not ws_calls
+    bad = (
+        {"loc": 4},
+        {"g": 4, "forbid": True},
+        {"cs": 12, "forbid": True},
+        {"cr": 1, "forbid": True},
+        {"p": 1, "forbid": True},
+        {"init": False, "forbid": True},
+    )
+    for kw in bad:
+        set_mpi(**kw)
+        with pytest.raises(RuntimeError, match="Single-node 8-rank TP"):
+            build(AR.AUTO, world=8, gpn=8)
+        assert not ws_calls
+    set_mpi(loc=8, forbid=True)
+    with monkeypatch.context() as mp:
+        # torch.classes.loaded_libraries is a read-only property backed by torch.ops.loaded_libraries.
+        mp.setattr(torch.ops, "loaded_libraries", set())
+        with pytest.raises(RuntimeError, match="initialized MPI"):
+            build(AR.AUTO, world=8, gpn=8)
+        assert not ws_calls
+
+    # Intra-node TP8 inside PP2 x TP8 (2x8-GPU nodes): keep IPC strategies and downgrade NCCL_SYMMETRIC.
+    for pp_stage_rank in (0, 8):
+        assert run(AR.AUTO, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8) == [int(AR.AUTO)]
+        assert run(AR.ONESHOT, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8) == [int(AR.ONESHOT)]
+        assert not warnings
+        sym_pp2 = build(AR.NCCL_SYMMETRIC, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8)
+        assert sym_pp2["strategy"] == int(AR.NCCL) and sym_pp2["workspace"] is None and not ws_calls
+        assert "NCCL_SYMMETRIC as NCCL for 8-rank attention-TP" in warnings[0][0]
+        warnings.clear()
+        with pytest.raises(ValueError, match="allreduce_strategy=UB"):
+            run(AR.UB, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8)
+
+
+@pytest.mark.cpu_only
+def test_build_manifest_reassembles_every_rank_shard(monkeypatch, tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
+        build_manifest,
+        load_unquantized,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    cfg = _text_config(block_types=["shortcut_moe_attn", "shortcut_moe_gdp"])
     monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
     monkeypatch.setattr(
         torch.cuda,
@@ -273,16 +575,18 @@ def test_prefill_retains_the_clamped_state():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="requires SM100 or SM103 NVFP4 paged attention",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()} NVFP4 paged attention",
 )
 def test_native_nvfp4_kv_continuation_across_pages():
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexPlan
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
         qsa_paged_kv_store_nvfp4,
+        qsa_paged_kv_store_nvfp4_sm90,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
         qsa_paged_sparse_gqa_nvfp4,
+        qsa_paged_sparse_gqa_nvfp4_sm90,
     )
 
     page_size, head_dim, query_heads = 32, 256, 8
@@ -305,10 +609,27 @@ def test_native_nvfp4_kv_continuation_across_pages():
         planes = (data[:, 0], data[:, 1], scales[:, 0], scales[:, 1])
         layout = SimpleNamespace(nvfp4_planes={5: planes}, slot_scale=slot_scale)
         calibration = torch.tensor([1.0, 0.25, 0.5])
+        if torch.cuda.get_device_capability()[0] >= 10:
+            kv_store_op, sparse_gqa_op = qsa_paged_kv_store_nvfp4, qsa_paged_sparse_gqa_nvfp4
+        else:
+            kv_store_op, sparse_gqa_op = (
+                qsa_paged_kv_store_nvfp4_sm90,
+                qsa_paged_sparse_gqa_nvfp4_sm90,
+            )
         for start, count in ((0, page_size), (page_size, 2)):
             positions = torch.arange(start, start + count, dtype=torch.int32)
             req = torch.zeros_like(positions)
-            plan = IndexPlan(layout, offsets, req, positions, count if not start else 0, 64, [])
+            plan = IndexPlan(
+                layout,
+                offsets,
+                req,
+                positions,
+                count if not start else 0,
+                64,
+                [],
+                nvfp4_kv_store=kv_store_op,
+                nvfp4_sparse_gqa=sparse_gqa_op,
+            )
             qkv = torch.randn(
                 count, query_heads + 2, head_dim, dtype=torch.bfloat16, generator=generator
             )
@@ -342,3 +663,933 @@ def test_native_nvfp4_kv_continuation_across_pages():
                 torch.testing.assert_close(cached, reference, rtol=0, atol=0)
             # The sparse kernel rounds probabilities before multiplying V.
             torch.testing.assert_close(actual, expected.flatten(1), rtol=0.015625, atol=0.015625)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()} BF16 paged sparse attention",
+)
+def test_bf16_triton_kv_continuation_across_pages() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexPlan
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_bf16 import (
+        qsa_paged_kv_store_bf16,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_bf16 import (
+        qsa_paged_sparse_gqa_bf16,
+    )
+
+    page_size, head_dim, query_heads = 32, 256, 8
+    with torch.device("cuda"):
+        table = torch.tensor([[1, 0]], dtype=torch.int32)
+        slot_scale = 24
+        offsets = torch.stack([table * slot_scale, table * slot_scale + 1], dim=1)
+        generator = torch.Generator(device="cuda").manual_seed(7)
+        slots = table.numel()
+        pool = torch.zeros(slots, 2, 1, page_size, head_dim, dtype=torch.bfloat16)
+        ref_pool = pool.clone()
+        planes = (pool[:, 0], pool[:, 1])
+        ref_planes = (ref_pool[:, 0], ref_pool[:, 1])
+        layout = SimpleNamespace(nvfp4_planes={}, bf16_planes={5: planes}, slot_scale=slot_scale)
+        for start, count in ((0, page_size), (page_size, 2)):
+            positions = torch.arange(start, start + count, dtype=torch.int32)
+            req = torch.zeros_like(positions)
+            plan = IndexPlan(layout, offsets, req, positions, count if not start else 0, 64, [])
+            qkv = torch.randn(
+                count, query_heads + 2, head_dim, dtype=torch.bfloat16, generator=generator
+            )
+            q, k, v = qkv.split((query_heads, 1, 1), dim=1)
+            qsa_paged_kv_store_bf16.reference(k, v, *ref_planes, req, positions, table, page_size)
+            keys = torch.arange(64, dtype=torch.int32)
+            selected = torch.where(keys <= positions[:, None], keys, -1)
+            expected = qsa_paged_sparse_gqa_bf16.reference(
+                q, *ref_planes, table, selected, req, page_size, head_dim**-0.5
+            )
+            actual = plan.attend_bf16(5, qkv.flatten(1), None)
+            assert torch.equal(pool, ref_pool)
+            torch.testing.assert_close(actual, expected.flatten(1), rtol=0.015625, atol=0.015625)
+
+
+@pytest.mark.cpu_only
+def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_10x__default.modeling import (
+        ShortcutBf16ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
+        ShortcutBf16Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+        ShortcutDecoder,
+        Sm90ShortcutDecoder,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.indexer import IndexState
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.modeling import (
+        Mxfp8Decoder,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
+        Mxfp8Sm90Decoder,
+        ShortcutMxfp8Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
+        Nvfp4Decoder,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default.modeling import (
+        Nvfp4Sm90Decoder,
+        ShortcutNvfp4Sm90ForCausalLM,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_kv_store_nvfp4 import (
+        qsa_paged_kv_store_nvfp4,
+        qsa_paged_kv_store_nvfp4_sm90,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
+        qsa_paged_sparse_gqa_nvfp4,
+        qsa_paged_sparse_gqa_nvfp4_sm90,
+    )
+
+    hopper_decoders = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    blackwell_decoders = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
+    for cls in hopper_decoders:
+        assert issubclass(cls, Sm90ShortcutDecoder)
+        assert cls._read_streams is Sm90ShortcutDecoder._read_streams
+        assert cls.bf16_triton_kv is True
+        assert cls.nvfp4_kv_store is qsa_paged_kv_store_nvfp4_sm90
+        assert cls.nvfp4_sparse_gqa is qsa_paged_sparse_gqa_nvfp4_sm90
+    for cls in blackwell_decoders:
+        assert not issubclass(cls, Sm90ShortcutDecoder)
+        assert cls._read_streams is ShortcutDecoder._read_streams
+        assert cls.bf16_triton_kv is False
+        assert cls.nvfp4_kv_store is qsa_paged_kv_store_nvfp4
+        assert cls.nvfp4_sparse_gqa is qsa_paged_sparse_gqa_nvfp4
+    assert Sm90ShortcutDecoder._read_streams is not ShortcutDecoder._read_streams
+
+    class _DummyManager:
+        pass
+
+    mgr = _DummyManager()
+    for store_op, gqa_op in (
+        (qsa_paged_kv_store_nvfp4_sm90, qsa_paged_sparse_gqa_nvfp4_sm90),
+        (qsa_paged_kv_store_nvfp4, qsa_paged_sparse_gqa_nvfp4),
+    ):
+        state = IndexState(
+            64,
+            [0],
+            1,
+            index_dim=64,
+            nvfp4_kv=True,
+            nvfp4_kv_store=store_op,
+            nvfp4_sparse_gqa=gqa_op,
+        )
+        assert state.nvfp4_kv_store is store_op and state.nvfp4_sparse_gqa is gqa_op
+        layout = SimpleNamespace(nvfp4_planes={}, bf16_planes={}, slot_scale=1, pool=0)
+        state._layouts[mgr] = layout
+        md = SimpleNamespace(
+            kv_cache_manager=mgr,
+            num_seqs=1,
+            num_contexts=1,
+            num_ctx_tokens=1,
+            seq_lens=torch.tensor([1], dtype=torch.int32),
+            seq_lens_cuda=torch.tensor([1], dtype=torch.int32),
+            kv_lens_runtime=torch.tensor([1], dtype=torch.int32),
+            kv_lens_cuda_runtime=torch.tensor([1], dtype=torch.int32),
+            kv_cache_block_offsets=torch.zeros((1, 1, 2, 1), dtype=torch.int32),
+            max_seq_len=64,
+        )
+        prefill = state.prefill_plan(md, 1)
+        assert prefill.nvfp4_kv_store is store_op and prefill.nvfp4_sparse_gqa is gqa_op
+        state._rows = torch.arange(1, dtype=torch.int32)
+        state._width = 64
+        decode = state.decode_plan(md, 1)
+        assert decode.nvfp4_kv_store is store_op and decode.nvfp4_sparse_gqa is gqa_op
+    for causal_cls in (
+        ShortcutBf16Sm90ForCausalLM,
+        ShortcutMxfp8Sm90ForCausalLM,
+        ShortcutNvfp4Sm90ForCausalLM,
+    ):
+        assert causal_cls.get_model_defaults(None) == {
+            "kv_cache_config": {"free_gpu_memory_fraction": 0.6}
+        }
+
+    class _Stub:
+        _blend_streams = staticmethod(ShortcutDecoder._blend_streams_matmul)
+
+        @staticmethod
+        def _norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            return x
+
+    stub = _Stub()
+    streams = torch.randn(4, 4, 16, dtype=torch.float32)
+    factors = torch.randn(4, dtype=torch.float32)
+    weight = torch.ones(16, dtype=torch.bfloat16)
+
+    expected_fp32 = torch.einsum("s,nsd->nd", factors.double(), streams.double()).to(weight.dtype)
+    sm90_out = Sm90ShortcutDecoder._read_streams(stub, streams, factors, weight)
+    sm100_out = ShortcutDecoder._read_streams(stub, streams, factors, weight)
+    torch.testing.assert_close(sm90_out, expected_fp32, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(sm100_out, expected_fp32, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(sm90_out, sm100_out, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_read_streams_batch_invariant_matches_across_batch_sizes() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import Sm90ShortcutDecoder
+
+    class _Stub:
+        @staticmethod
+        def _norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            return x
+
+    stub = _Stub()
+    with torch.device("cuda"):
+        gen = torch.Generator(device="cuda").manual_seed(0)
+        streams = torch.randn(3076, 4, 256, dtype=torch.float32, generator=gen)
+        factors = torch.randn(4, dtype=torch.float32, generator=gen)
+        weight = torch.ones(256, dtype=torch.bfloat16)
+        mixed = Sm90ShortcutDecoder._read_streams(stub, streams, factors, weight)
+        for idx in (0, 127, 1024, 3074, 3075):
+            single = Sm90ShortcutDecoder._read_streams(
+                stub, streams[idx : idx + 1], factors, weight
+            )
+            assert torch.equal(mixed[idx : idx + 1], single)
+
+
+@pytest.mark.cpu_only
+def test_pp_zero_local_attention_binds_cache_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A PP stage with no local attention blocks must bind cache layout and index only once."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def _make_decoder(block_types: list[str], pp_rank: int, *, mtp: bool):
+        cfg = NemotronShortcutTextConfig(
+            dtype=torch.bfloat16,
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=64,
+            index_topk=16,
+            index_head_dim=64,
+            gdp_num_heads=4,
+            gdp_num_groups=4,
+            gdp_head_dim=32,
+            gdp_key_head_dim=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            moe_shared_expert_intermediate_size=64,
+            moe_latent_size=32,
+            block_types=block_types,
+            residual_in_fp32=True,
+            moe_router_bias_space="logit",
+            gdp_g_clamp_value=20.0,
+            mtp_use_repeated_layer=True,
+            moe_shortcut_disable_mtp=True,
+            num_nextn_predict_layers=1,
+        )
+        spec_cfg = MTPDecodingConfig(max_draft_len=2) if mtp else None
+        mapping = Mapping(world_size=2, rank=pp_rank, tp_size=1, pp_size=2)
+        mc = ModelConfig(pretrained_config=cfg, mapping=mapping, spec_config=spec_cfg)
+        dec = dec_mod.Sm90ShortcutDecoder(mc)
+        dec.decode_target = SimpleNamespace(
+            prepare=lambda md, rows: None,
+            forward=lambda ids, emb, prep, lora: torch.zeros((1, 64), dtype=torch.bfloat16),
+        )
+        return dec
+
+    x = torch.zeros((1, 64), dtype=torch.bfloat16)
+
+    # 1. Control (last stage with local attention + MTP) and non-last stage with 0 local attention.
+    for block_types, pp_rank, expect_index, expect_kv in (
+        (["shortcut_moe_attn", "shortcut_moe_attn"], 1, True, {1: 0}),
+        (["shortcut_moe_gdp", "shortcut_moe_attn"], 0, False, {}),
+    ):
+        dec = _make_decoder(block_types, pp_rank, mtp=True)
+        assert (dec.index is not None) is expect_index
+        if dec.index is not None:
+            assert dec.index.nvfp4_kv_store is dec_mod.Sm90ShortcutDecoder.nvfp4_kv_store
+            assert dec.index.nvfp4_sparse_gqa is dec_mod.Sm90ShortcutDecoder.nvfp4_sparse_gqa
+        bind_calls = 0
+        index_bind_calls = 0
+        orig_bind = dec._bind_cache_layout
+
+        def _spy_bind(md, _orig=orig_bind):
+            nonlocal bind_calls
+            bind_calls += 1
+            return _orig(md)
+
+        dec._bind_cache_layout = _spy_bind
+        if dec.index is not None:
+
+            def _fake_index_bind(md, device):
+                nonlocal index_bind_calls
+                index_bind_calls += 1
+
+            dec.index.bind = _fake_index_bind
+
+        layer_offsets = {1: 0, 2: 1} if expect_kv else {}
+        md = SimpleNamespace(
+            kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets=layer_offsets),
+            host_kv_cache_pool_mapping=torch.zeros((2, 2), dtype=torch.int32),
+            num_contexts=0,
+        )
+        for _ in range(3):
+            dec.forward(md, inputs_embeds=x)
+        assert dec._cache_bound is True
+        assert dec._kv_layer == expect_kv
+        assert bind_calls == 1
+        assert index_bind_calls == (1 if expect_index else 0)
+
+    # 2. Last PP stage with 0 local attention + MTP: _cache_bound flips True only after
+    #    both cache layout and index.bind succeed, and stays True across later forwards.
+    dec = _make_decoder(["shortcut_moe_attn", "shortcut_moe_gdp"], pp_rank=1, mtp=True)
+    assert dec.index is not None and dec.index.layers == [2]
+    bind_calls = 0
+    index_bind_calls = 0
+    fail_once = True
+    orig_bind = dec._bind_cache_layout
+
+    def _spy_bind_last(md):
+        nonlocal bind_calls
+        bind_calls += 1
+        return orig_bind(md)
+
+    def _flaky_index_bind(md, device):
+        nonlocal index_bind_calls, fail_once
+        index_bind_calls += 1
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("injected index bind failure")
+
+    dec._bind_cache_layout = _spy_bind_last
+    dec.index.bind = _flaky_index_bind
+    md = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets={2: 0}),
+        host_kv_cache_pool_mapping=torch.zeros((1, 2), dtype=torch.int32),
+        num_contexts=0,
+    )
+    with pytest.raises(RuntimeError, match="injected index bind failure"):
+        dec.forward(md, inputs_embeds=x)
+    assert dec._cache_bound is False
+    for _ in range(3):
+        dec.forward(md, inputs_embeds=x)
+    assert dec._cache_bound is True
+    assert dec._kv_layer == {}
+    assert bind_calls == 2
+    assert index_bind_calls == 2
+    # 3. Target prepare() on a 0-trunk-attention last PP stage + MTP must NOT call
+    #    core.index.plan on the target cache manager (which lacks the separate draft layer).
+    assert dec.has_local_attention is False
+    real_target = dec_mod.DecodeTarget(dec)
+    target_md = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(layer_offsets={}),
+        num_contexts=0,
+        num_ctx_tokens=0,
+        num_seqs=1,
+        all_rank_num_tokens=[1],
+    )
+    monkeypatch.setattr(
+        dec_mod,
+        "attention_step_args",
+        lambda md, n_rows, decode: {"predicted_tokens_per_seq": 1, "num_ctx_tokens": 0},
+    )
+    monkeypatch.setattr(dec_mod, "prepare_gdp_step", lambda md, rows: "gdp_step")
+    prepared = real_target.prepare(target_md, rows=1)
+    assert prepared.plan is None and prepared.gdp_step == "gdp_step"
+
+
+@pytest.mark.cpu_only
+def test_pp_eplb_registers_only_local_moe_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each PP stage must register static EPLB placements only for its own local MoE layers."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import expert_placement as ep_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import WeightLayout
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    cfg = NemotronShortcutTextConfig(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=64,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=32,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        moe_shared_expert_intermediate_size=64,
+        moe_latent_size=32,
+        block_types=[
+            "shortcut_moe_attn",
+            "linear_attention",
+            "shortcut_moe_gdp",
+            "shortcut_moe_attn",
+        ],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    assignments = {
+        0: [3, 2, 1, 0, 0, 1],
+        2: [2, 3, 0, 1, 2, 3],
+        3: [1, 0, 3, 2, 1, 0],
+    }
+    lb_cfg = MoeLoadBalancerConfig(
+        num_slots=6,
+        initial_global_assignments=assignments,
+        layer_updates_per_iter=0,
+    )
+
+    stage_placements: list[set[str]] = []
+    for pp_rank, expected_prefixes in ((0, ["l0_"]), (1, ["l2_", "l3_"])):
+        registered: list[tuple[tuple[int, ...], int]] = []
+
+        def _fake_register(
+            slots, topk, repeat_count=1, *, view=None, aux_stream=None, _reg=registered
+        ):
+            del repeat_count, view, aux_stream
+            _reg.append((slots.global_assignments, topk))
+            return SimpleNamespace(slots=slots, _order=None, online=False)
+
+        monkeypatch.setattr(ep_mod.EplbLayer, "register", staticmethod(_fake_register))
+        mapping = Mapping(
+            world_size=4,
+            rank=pp_rank * 2,
+            tp_size=2,
+            pp_size=2,
+            moe_tp_size=1,
+            moe_ep_size=2,
+            gpus_per_node=2,
+        )
+        mc = ModelConfig(pretrained_config=cfg, mapping=mapping, moe_load_balancer=lb_cfg)
+        dec = dec_mod.Sm90ShortcutDecoder(mc)
+        assert list(dec.expert_placements) == expected_prefixes
+        assert len(registered) == len(expected_prefixes)
+        for idx, prefix in enumerate(expected_prefixes):
+            layer_id = int(prefix[1:-1])
+            assert registered[idx] == (tuple(assignments[layer_id]), cfg.num_experts_per_tok)
+            assert dec.w[f"{prefix}experts_up"].shape[0] == 3
+        layout = WeightLayout.from_config(mc)
+        assert list(layout.expert_slot_ids) == expected_prefixes
+        stage_placements.append(set(dec.expert_placements))
+
+    assert stage_placements[0].isdisjoint(stage_placements[1])
+    assert stage_placements[0] | stage_placements[1] == {"l0_", "l2_", "l3_"}
+
+
+@pytest.mark.cpu_only
+def test_pp_non_last_forward_returns_empty_dict_and_validates_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-last PP stage skips dummy LMHead logits allocation and validates spec_metadata symmetrically."""
+    from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayers
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+
+    super_calls = 0
+
+    def _forbidden_super_forward(self, *args, **kwargs):
+        nonlocal super_calls
+        super_calls += 1
+        raise AssertionError("non-last PP rank must not allocate dummy logits via super().forward")
+
+    monkeypatch.setattr(ShortcutForCausalLM.__mro__[1], "forward", _forbidden_super_forward)
+
+    model_calls: list[dict[str, object]] = []
+
+    def _fake_model(**kwargs):
+        model_calls.append(kwargs)
+        return torch.zeros((4, 16), dtype=torch.bfloat16)
+
+    for mtp_enabled in (False, True):
+        wrapper = ShortcutForCausalLM.__new__(ShortcutForCausalLM)
+
+        class _CallableModel:
+            is_last_pp = False
+
+            def __init__(self, mtp: bool) -> None:
+                self.mtp_enabled = mtp
+                self.eplb = EplbLayers()
+
+            def __call__(self, **kwargs):
+                return _fake_model(**kwargs)
+
+        wrapper.model = _CallableModel(mtp_enabled)
+        wrapper.spec_worker = None
+        if mtp_enabled:
+            with pytest.raises(ValueError, match="MTP requires speculative decoding metadata"):
+                wrapper.forward(
+                    SimpleNamespace(),
+                    input_ids=torch.zeros(4, dtype=torch.int32),
+                    spec_metadata=None,
+                )
+            out = wrapper.forward(
+                SimpleNamespace(),
+                input_ids=torch.zeros(4, dtype=torch.int32),
+                return_context_logits=True,
+                spec_metadata=SimpleNamespace(gather_ids=torch.arange(4)),
+            )
+            assert out == {}
+        else:
+            with pytest.raises(ValueError, match="speculative decoding metadata"):
+                wrapper.forward(
+                    SimpleNamespace(),
+                    input_ids=torch.zeros(4, dtype=torch.int32),
+                    spec_metadata=SimpleNamespace(),
+                )
+            out = wrapper.forward(
+                SimpleNamespace(),
+                input_ids=torch.zeros(4, dtype=torch.int32),
+                return_context_logits=True,
+                spec_metadata=None,
+            )
+            assert out == {}
+    assert super_calls == 0
+    assert len(model_calls) == 2
+
+
+@pytest.mark.cpu_only
+def test_sm90_nvfp4_lm_head_hook_routes_through_fp8_projection_sm90(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ShortcutNvfp4Sm90ForCausalLM hooks stock LMHead.apply_linear through fp8_projection_sm90 & _apply_rows."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_90__default import (
+        modeling as nvfp4_mod,
+    )
+
+    def _fake_fp8(
+        x: torch.Tensor, w: torch.Tensor, s_in: torch.Tensor, s_w: torch.Tensor
+    ) -> torch.Tensor:
+        q_x = (x.float() / s_in.float()).to(torch.float8_e4m3fn).float()
+        return (q_x @ w.float().T * (s_in.float() * s_w.float())).to(x.dtype)
+
+    monkeypatch.setattr(nvfp4_mod, "fp8_projection_sm90", _fake_fp8)
+
+    class _FakeLMHead:
+        has_any_quant = True
+
+        def __init__(self) -> None:
+            gen = torch.Generator().manual_seed(41)
+            self.weight = (torch.randn((32, 16), generator=gen) * 0.5).to(torch.float8_e4m3fn)
+            self.input_scale = torch.tensor(0.5, dtype=torch.float32)
+            self.weight_scale = torch.tensor(0.25, dtype=torch.float32)
+
+        def apply_linear(self, input, bias, lora_params=None, layer_idx=None):
+            raise AssertionError("stock cublas_scaled_mm apply_linear must be overridden on SM90")
+
+    def _fake_parent_init(self, decoder, config, hidden_size, vocab_size) -> None:
+        torch.nn.Module.__init__(self)
+        self.model = decoder
+        self.lm_head = _FakeLMHead()
+        self.logits_processor = SimpleNamespace(allow_context_logits_plan=True)
+
+    monkeypatch.setattr(dec_mod.DecoderModelForCausalLM, "__init__", _fake_parent_init)
+    monkeypatch.setattr(dec_mod.DecoderModelForCausalLM, "__post_init__", lambda self: None)
+    monkeypatch.setattr(dec_mod.DecoderModelForCausalLM, "__pp_init__", lambda self: None)
+    monkeypatch.setattr(
+        nvfp4_mod.ShortcutNvfp4Sm90ForCausalLM,
+        "decoder_cls",
+        staticmethod(
+            lambda _mc: SimpleNamespace(
+                batch_invariant=True,
+                _apply_rows=dec_mod.ShortcutDecoder._fixed_rows,
+                head_dim=64,
+                tp_size=1,
+                mtp_enabled=False,
+                is_last_pp=True,
+            )
+        ),
+    )
+
+    mc = SimpleNamespace(
+        pretrained_config=SimpleNamespace(hidden_size=16, vocab_size=32),
+        mapping=SimpleNamespace(enable_attention_dp=False),
+    )
+
+    # Shared ShortcutForCausalLM uses FixedRowsLogitsProcessor under FORCE_DETERMINISTIC=1
+    # while keeping stock LMHead apply_linear for SM10x targets.
+    class _FakeBlackwellCausalLM(dec_mod.ShortcutForCausalLM):
+        decoder_cls = staticmethod(
+            lambda _mc: SimpleNamespace(
+                batch_invariant=True,
+                _apply_rows=dec_mod.ShortcutDecoder._fixed_rows,
+                head_dim=64,
+                tp_size=1,
+                mtp_enabled=False,
+                is_last_pp=True,
+            )
+        )
+
+    bw_obj = _FakeBlackwellCausalLM(mc)
+    assert isinstance(bw_obj.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert bw_obj.logits_processor.allow_context_logits_plan is False
+    with pytest.raises(AssertionError, match="stock cublas_scaled_mm"):
+        bw_obj.lm_head.apply_linear(torch.zeros((1, 16), dtype=torch.bfloat16), None)
+
+    obj = nvfp4_mod.ShortcutNvfp4Sm90ForCausalLM(mc)
+    assert isinstance(obj.lm_head, _FakeLMHead)
+    assert isinstance(obj.logits_processor, dec_mod.FixedRowsLogitsProcessor)
+    assert obj.logits_processor.allow_context_logits_plan is False
+
+    x_full = torch.randn(
+        (135, 16), generator=torch.Generator().manual_seed(42), dtype=torch.bfloat16
+    )
+    y_before = obj.lm_head.apply_linear(x_full[:5], None)
+    # Rebind scales after __init__ (as MetaInitMode / load_weights does) and verify dynamic lookup
+    # produces the updated projection values.
+    obj.lm_head.input_scale = torch.tensor(0.125, dtype=torch.float32)
+    obj.lm_head.weight_scale = torch.tensor(0.5, dtype=torch.float32)
+    y_full = obj.lm_head.apply_linear(x_full, None)
+    expected_full = dec_mod.ShortcutDecoder._fixed_rows(
+        _fake_fp8,
+        x_full,
+        obj.lm_head.weight,
+        obj.lm_head.input_scale,
+        obj.lm_head.weight_scale,
+    )
+    torch.testing.assert_close(y_full, expected_full, rtol=0.0, atol=0.0)
+    assert not torch.equal(y_before, y_full[:5])
+    # Single-row and boundary batches (127/128/129) must match the full batch bitwise.
+    for m in (1, 127, 128, 129):
+        assert torch.equal(obj.lm_head.apply_linear(x_full[:m], None), y_full[:m])
+    # 0-row input passes cleanly without crashing.
+    y0 = obj.lm_head.apply_linear(x_full[:0], None)
+    assert y0.shape == (0, 32)
+
+
+@pytest.mark.cpu_only
+def test_pp2_bf16_weight_loader_rejects_unknown_extra_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PP2 BF16 load() accepts valid other-stage keys while rejecting unknown extra checkpoint keys."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.weights import (
+        load,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import build_manifest
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    cfg = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=16,
+        index_head_dim=32,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=16,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        moe_shared_expert_intermediate_size=32,
+        moe_latent_size=16,
+        block_types=["shortcut_moe_attn", "mlp"],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+    )
+    mapping = Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+    mc = ModelConfig(pretrained_config=cfg, mapping=mapping)
+    core = dec_mod.Sm90ShortcutDecoder(mc)
+
+    # Build a full-model dummy checkpoint dict (stage 0 + stage 1 + lm_head).
+    full_manifest = build_manifest(core, full_model=True)
+    full_weights: dict[str, torch.Tensor] = {
+        "lm_head.weight": torch.zeros((64, 32), dtype=torch.bfloat16)
+    }
+    for name, entries in full_manifest.items():
+        target = core.w[name] if name in core.w else None
+        for key, _window, rows, _transform in entries:
+            if key not in full_weights:
+                if target is not None and rows is None:
+                    full_weights[key] = torch.zeros_like(target)
+                elif target is not None:
+                    full_weights[key] = torch.zeros(
+                        (rows[0].stop - rows[0].start, *target.shape[1:]), dtype=target.dtype
+                    )
+                else:
+                    full_weights[key] = torch.zeros((1,), dtype=torch.bfloat16)
+
+    fake_model = SimpleNamespace(model=core, lm_head=None)
+    # Valid full-model checkpoint succeeds on stage 0 (other-stage keys allowed).
+    load(fake_model, full_weights)
+
+    # An unmapped extra tensor must fail loudly even on PP2.
+    bad_weights = {**full_weights, "model.language_model.unexpected_extra.weight": torch.zeros(1)}
+    with pytest.raises(ValueError, match="extra"):
+        load(fake_model, bad_weights)
+
+
+@pytest.mark.cpu_only
+def test_pp2_residual_handoff_rank1_load_and_eplb_mtp_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-stage PP2 load (including pp_rank=1) + wide-residual handoff matches PP1, including 0 rows."""
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import expert_placement as ep_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as idx_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.weights import (
+        load,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import build_manifest
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(dec_mod, "allreduce_group_args", lambda m, strategy=0: {})
+    monkeypatch.setattr(
+        dec_mod,
+        "attention_step_args",
+        lambda md, n_rows, decode: {"predicted_tokens_per_seq": 1, "num_ctx_tokens": n_rows},
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def _cpu_mm(x: torch.Tensor, w: torch.Tensor, *, out_dtype: torch.dtype | None = None):
+        return (x.float() @ w.float()).to(out_dtype or x.dtype)
+
+    monkeypatch.setattr(dec_mod, "cublas_mm", _cpu_mm)
+
+    sent_buffers: list[torch.Tensor] = []
+    recv_count = 0
+
+    def _fake_send(tensors: list[torch.Tensor]) -> None:
+        sent_buffers.extend(t.detach().clone() for t in tensors)
+
+    def _fake_recv(tensors: list[torch.Tensor]) -> None:
+        nonlocal recv_count
+        assert len(sent_buffers) == len(tensors)
+        for dst, src in zip(tensors, sent_buffers, strict=True):
+            assert src.dtype == dst.dtype == torch.float32
+            dst.copy_(src)
+        sent_buffers.clear()
+        recv_count += 1
+
+    monkeypatch.setattr(dec_mod, "pp_send_tensors", _fake_send)
+    monkeypatch.setattr(dec_mod, "pp_recv_tensors", _fake_recv)
+
+    cfg = NemotronShortcutTextConfig(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        index_topk=None,
+        index_head_dim=32,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=16,
+        gdp_key_head_dim=128,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        moe_shared_expert_intermediate_size=32,
+        moe_latent_size=16,
+        block_types=["mlp", "mlp", "mlp", "mlp"],
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+        num_nextn_predict_layers=1,
+        mtp_use_repeated_layer=True,
+        moe_shortcut_disable_mtp=True,
+    )
+
+    core_pp1 = dec_mod.Sm90ShortcutDecoder(
+        ModelConfig(pretrained_config=cfg, mapping=Mapping(world_size=1, rank=0, tp_size=1))
+    )
+    core_stage0 = dec_mod.Sm90ShortcutDecoder(
+        ModelConfig(
+            pretrained_config=cfg, mapping=Mapping(world_size=2, rank=0, tp_size=1, pp_size=2)
+        )
+    )
+    core_stage1 = dec_mod.Sm90ShortcutDecoder(
+        ModelConfig(
+            pretrained_config=cfg, mapping=Mapping(world_size=2, rank=1, tp_size=1, pp_size=2)
+        )
+    )
+
+    gen = torch.Generator().manual_seed(23484)
+    full_weights: dict[str, torch.Tensor] = {
+        "lm_head.weight": (torch.randn((32, 16), generator=gen) * 0.25).bfloat16()
+    }
+    for name, entries in build_manifest(core_pp1).items():
+        target = core_pp1.w[name]
+        for key, _window, rows, _transform in entries:
+            if key not in full_weights:
+                shape = (
+                    target.shape
+                    if rows is None
+                    else (rows[0].stop - rows[0].start, *target.shape[1:])
+                )
+                full_weights[key] = (torch.randn(shape, generator=gen) * 0.25).to(target.dtype)
+
+    lm_head_pp1 = SimpleNamespace(weight=torch.empty((32, 16), dtype=torch.bfloat16))
+    lm_head_stage1 = SimpleNamespace(weight=torch.empty((32, 16), dtype=torch.bfloat16))
+    load(SimpleNamespace(model=core_pp1, lm_head=lm_head_pp1), full_weights)
+    load(SimpleNamespace(model=core_stage0, lm_head=None), full_weights)
+    load(SimpleNamespace(model=core_stage1, lm_head=lm_head_stage1), full_weights)
+    assert torch.equal(lm_head_stage1.weight, full_weights["lm_head.weight"])
+    for core in (core_pp1, core_stage0, core_stage1):
+        core.build_layer_views()
+
+    md = SimpleNamespace(num_contexts=1, all_rank_num_tokens=[3])
+    ids = torch.tensor([1, 7, 15], dtype=torch.int32)
+    ref_out = core_pp1.prefill_target.forward(
+        ids, None, core_pp1.prefill_target.prepare(md, rows=3), None
+    )
+    core_stage0.prefill_target.forward(
+        ids, None, core_stage0.prefill_target.prepare(md, rows=3), None
+    )
+    assert len(sent_buffers) == 1 and sent_buffers[0].shape == (3, core_pp1.streams, 16)
+    pp2_out = core_stage1.prefill_target.forward(
+        ids, None, core_stage1.prefill_target.prepare(md, rows=3), None
+    )
+    assert recv_count == 1
+    assert pp2_out.dtype == ref_out.dtype == torch.bfloat16
+    assert torch.equal(pp2_out, ref_out)
+
+    # 0-row step skips PP transfer cleanly on both stages and matches PP1.
+    empty_ids = torch.empty((0,), dtype=torch.int32)
+    md0 = SimpleNamespace(num_contexts=1, all_rank_num_tokens=[0])
+    ref_empty = core_pp1.prefill_target.forward(
+        empty_ids, None, core_pp1.prefill_target.prepare(md0, rows=0), None
+    )
+    s0_empty = core_stage0.prefill_target.forward(
+        empty_ids, None, core_stage0.prefill_target.prepare(md0, rows=0), None
+    )
+    s1_empty = core_stage1.prefill_target.forward(
+        empty_ids, None, core_stage1.prefill_target.prepare(md0, rows=0), None
+    )
+    assert sent_buffers == [] and recv_count == 1
+    assert ref_empty.shape == s0_empty.shape == s1_empty.shape == (0, 16)
+
+    # Non-last PP stage must not register "mtp_" placement slots even when MTP is enabled.
+    spec = MTPDecodingConfig(max_draft_len=1)
+    update_spec_config_from_model_config(spec, cfg, dec_mod.ShortcutForCausalLM)
+    lb = MoeLoadBalancerConfig(num_slots=4, layer_updates_per_iter=0)
+    kinds = ("shortcut_moe_attn", "shortcut_moe_gdp", "shortcut_moe_attn", "shortcut_moe_gdp")
+    mc_r0 = ModelConfig(
+        pretrained_config=cfg,
+        spec_config=spec,
+        moe_load_balancer=lb,
+        mapping=Mapping(world_size=4, rank=0, tp_size=2, pp_size=2, moe_tp_size=1, moe_ep_size=2),
+    )
+    mc_r1 = ModelConfig(
+        pretrained_config=cfg,
+        spec_config=spec,
+        moe_load_balancer=lb,
+        mapping=Mapping(world_size=4, rank=2, tp_size=2, pp_size=2, moe_tp_size=1, moe_ep_size=2),
+    )
+    assert ep_mod._mtp_enabled(mc_r0) and ep_mod._mtp_enabled(mc_r1)
+    slots_r0 = ep_mod.placement_slots(
+        mc_r0, kinds, ("shortcut_moe_attn", "shortcut_moe_gdp"), 4, layer_ids=[0, 1]
+    )
+    slots_r1 = ep_mod.placement_slots(
+        mc_r1, kinds, ("shortcut_moe_attn", "shortcut_moe_gdp"), 4, layer_ids=[2, 3]
+    )
+    slots_full = ep_mod.placement_slots(mc_r0, kinds, ("shortcut_moe_attn", "shortcut_moe_gdp"), 4)
+    assert "mtp_" not in slots_r0 and list(slots_r0) == ["l0_", "l1_"]
+    assert "mtp_" in slots_r1 and list(slots_r1) == ["l2_", "l3_", "mtp_"]
+    assert "mtp_" in slots_full
+
+    # NVFP4 QSA receives the load-time cached enable_pdl flag even if TRTLLM_ENABLE_PDL mutates later.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    seen_pdl: list[bool] = []
+
+    def _spy_nvfp4_gqa(*args, **kwargs):
+        seen_pdl.append(kwargs["enable_pdl"])
+        return torch.zeros_like(args[0])
+
+    state = idx_mod.IndexState(
+        topk=16,
+        layers=[0],
+        num_sms=1,
+        index_dim=32,
+        nvfp4_kv=True,
+        nvfp4_kv_store=lambda *a, **kw: None,
+        nvfp4_sparse_gqa=_spy_nvfp4_gqa,
+    )
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    layout = SimpleNamespace(
+        nvfp4_planes={
+            0: (
+                torch.zeros((2, 1, 4, 8), dtype=torch.uint8),
+                torch.zeros((2, 1, 4, 8), dtype=torch.uint8),
+                torch.zeros((2, 1, 4, 1), dtype=torch.uint8),
+                torch.zeros((2, 1, 4, 1), dtype=torch.uint8),
+            )
+        },
+        bf16_planes={},
+        slot_scale=1,
+    )
+    plan = idx_mod.IndexPlan(
+        layout,
+        torch.zeros((1, 2, 1), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+        0,
+        16,
+        [],
+        enable_pdl=state.enable_pdl,
+        nvfp4_kv_store=state.nvfp4_kv_store,
+        nvfp4_sparse_gqa=state.nvfp4_sparse_gqa,
+    )
+    plan.attend_nvfp4(
+        0,
+        torch.zeros((1, 48), dtype=torch.bfloat16),
+        torch.zeros((1, 32), dtype=torch.bfloat16),
+        torch.ones((3,), dtype=torch.float32),
+        torch.ones((3,), dtype=torch.float32),
+    )
+    assert seen_pdl == [False]

@@ -26,6 +26,48 @@ trtllm-serve <model> \
 
 Existing `--grpc` invocations continue to select SMG. OpenEngine and VisualGen cannot be enabled together.
 
+## Remote engine (`TLLM_ENGINE_ENDPOINT`)
+
+Start a separate server that implements the
+[`trtllm.engine.v1` contract](../../../contracts/engine/v1/). Point the frontend
+at that server and supply the matching model metadata and tokenizer.
+
+```bash
+TLLM_ENGINE_ENDPOINT=127.0.0.1:50051 trtllm-serve /models/my-model \
+  --grpc --grpc-protocol openengine --host 127.0.0.1 --port 30001
+```
+
+Leave `TLLM_ENGINE_ENDPOINT` unset to run a local engine. Remote startup waits
+up to `TLLM_ENGINE_READY_TIMEOUT` (default 1800 seconds) for readiness.
+`TLLM_ENGINE_CONTROL_TIMEOUT` defaults to 5 seconds per control RPC.
+Set `TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` to a truthy value (`1`, `true`, `yes`,
+or `on`; unset means disabled) to include the remote endpoint and session ID in
+the HTTP `GET /server_info` engine diagnostics block.
+
+All four `TLLM_ENGINE_*` variables must be set in the process environment;
+YAML or `LLM(env_overrides=...)` entries that supply an unset endpoint or
+timeout variable, or that change an active process value (including enabling
+`TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` when unset), fail startup.
+
+- `GetServerInfo` reports the engine's parallelism, batch and token limits,
+  KV block size and rank-targeting support. When the engine owns placement,
+  a known DP group appears as one routable worker. Unknown sizes stay unset.
+- `GetModelInfo` uses the engine's context window, logprob limits, cache salt
+  support and supported OpenEngine guided modes. The remote engine compiles
+  grammars. No local grammar backend is required.
+- The engine client rejects multimodal input even when the frontend loads a VLM
+  processor. Remote serving disables encoder handoff and LoRA. Separate prefill
+  and decode, subagent affinity (when the remote engine advertises both
+  `sched.subagent_affinity` and `sched.conversation_id`), routing load metrics
+  (`--openengine-enable-load-metrics`), and multiple frontends are supported
+  when backed by a remote engine advertising the corresponding capabilities.
+  Omit local KV connectors, cache transceivers and local ZMQ KV event
+  publishing. The frontend does not provision an engine KV cache pool.
+- The frontend skips local conversation-affinity routing. It forwards
+  `extra["conversation_id"]` only when the engine advertises
+  `sched.conversation_id`. A conversation ID alone does not guarantee rank
+  affinity across turns.
+
 ## Health checks
 
 OpenEngine serves the standard `grpc.health.v1.Health` service on the same gRPC port as Inference and Control.
@@ -69,11 +111,15 @@ Set `failureThreshold * periodSeconds` to cover the longest expected model start
 
 OpenEngine gRPC does not yet expose sleep or weight updates. When those operations are added, they must publish `inference=NOT_SERVING` for their duration while keeping `liveness=SERVING`; the current executor health predicate alone does not detect those admission states. A sidecar that loses `Watch` or sees a new engine identity must validate health again.
 
-For encoder-only engines and models that do not accept token-ID input, including
-Whisper, the optional `Health(include_inference_probe=True)` check reports the
-inference probe as not applicable. It does not submit inference and does not
-establish inference liveness; the ordinary lifecycle and executor health checks
-still apply.
+For encoder-only engines, models that do not accept token-ID input (including
+Whisper), and remote disaggregated engines whose advertised phases exclude
+`PHASE_AGGREGATED` (including single-phase prefill/decode engines and engines
+advertising both `context_only` and `generation_only` without aggregated), the
+optional `Health(include_inference_probe=True)` check reports the inference
+probe as not applicable. It does not submit inference and does not establish
+inference liveness; the ordinary lifecycle and executor health checks still
+apply. For such remote disaggregated engines, run the remote engine's own
+`Control.Health(probe=true)` for a deep inference liveness check.
 
 `Control.Shutdown` currently returns `UNIMPLEMENTED`. Stop the serving process
 through its supervisor or with SIGTERM to run the normal engine shutdown path.
@@ -282,6 +328,14 @@ restricted to the proxy. These requirements also apply when OpenEngine connects
 to an external engine. The server logs a warning when it binds to a non-loopback
 address.
 
+The separate frontend-to-engine connection uses plaintext
+`grpc.aio.insecure_channel`. On a shared host, set `TLLM_ENGINE_ENDPOINT` to
+a Unix socket such as `unix:///run/trtllm/engine.sock` in a directory accessible
+only to the serving account. Other local users can bind a loopback port before
+the engine starts. Use loopback only on a trusted host. For a remote host, use
+an isolated private network. TLS termination at the OpenEngine listener does
+not protect this connection.
+
 ## Multiple frontend processes
 
 On Linux, the classic IPC PyTorch executor supports multiple OpenEngine frontend processes sharing one model instance:
@@ -306,7 +360,12 @@ Abort snapshots are sent in batches of at most 128 requests, with at most one ba
 
 Frontends send heartbeats once per second. A missing heartbeat for 10 seconds withdraws group readiness, stops admission, and shuts down the group; a late heartbeat cannot restore readiness. Coordinator RPCs must still complete within 5 seconds (except abort operations). The coordinator shares frontend 0's event loop, so a sufficiently long CPU stall there also stops the group. Provision CPU capacity for control traffic and synchronous input processing as well as token streaming.
 
-Multiple frontends require the default classic IPC executor and a nonzero port. SMG and AutoDeploy do not support this mode. Frontends share host CPU resources, so provision sufficient CPU and benchmark the intended model, router, and connection pool before choosing a frontend count. More processes do not necessarily increase throughput once GPU execution becomes the bottleneck.
+Multiple frontends require the classic IPC executor or an external gRPC engine
+(`TLLM_ENGINE_ENDPOINT`) and a nonzero port. SMG and AutoDeploy do not support
+this mode. Frontends share host CPU resources, so provision sufficient CPU and
+benchmark the intended model, router, and connection pool before choosing a
+frontend count. More processes do not necessarily increase throughput once GPU
+execution becomes the bottleneck.
 
 ## Schema and binding provenance
 
@@ -340,7 +399,7 @@ For token-only clients, send boolean `extra["detokenize"] = false`. Omitted deto
 
 Conversation-affinity placement requires `attention_dp_config.kv_cache_routing_conversation_affinity: true` when using attention DP; it is disabled by default. Per-conversation cache retention requires block reuse to be enabled and `kv_cache_config.block_reuse_config.policy: per_conversation` with KV cache manager v2; the default policy is `all_reusable`. Forwarding a conversation ID does not enable either setting. These extensions do not require KV-event discovery, publication, or routing-load snapshots.
 
-For disaggregated subagent context requests, configure `internal_request_auth_key` in the `trtllm-serve` config and use the same key in the Dynamo sidecar's `TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY`. The sidecar sends the parent session as signed `x-trtllm-subagent-affinity-id` and `x-trtllm-subagent-affinity-auth` gRPC metadata. OpenEngine accepts the hint only on `context_only` requests with a stable child `extra["conversation_id"]` and conversation-aware attention DP; it passes the parent to the ADP router without changing the child conversation ID. `ServerInfo.extra.trtllm_supports_subagent_affinity` reports whether the receiving server is configured for this extension. Keep the gRPC listener behind a trusted gateway: the signature authenticates the sidecar-to-engine hop, while the gateway must authorize the parent-child relationship. OpenEngine rejects `openengine-routing-key` and unknown `openengine-*` metadata rather than silently ignoring routing requests.
+For disaggregated subagent context requests, configure `internal_request_auth_key` in the `trtllm-serve` config and use the same key in the Dynamo sidecar's `TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY`. The sidecar sends the parent session as signed `x-trtllm-subagent-affinity-id` and `x-trtllm-subagent-affinity-auth` gRPC metadata. OpenEngine accepts the hint only on `context_only` requests with a stable child `extra["conversation_id"]` and either local conversation-aware attention DP or a remote engine advertising both `sched.subagent_affinity` and `sched.conversation_id`; it passes the parent to the ADP router (or remote engine) without changing the child conversation ID. `ServerInfo.extra.trtllm_supports_subagent_affinity` reports whether the receiving server is configured for this extension. Keep the gRPC listener behind a trusted gateway: the signature authenticates the sidecar-to-engine hop, while the gateway must authorize the parent-child relationship. OpenEngine rejects `openengine-routing-key` and unknown `openengine-*` metadata rather than silently ignoring routing requests.
 
 ## Image encoder handoff (experimental)
 

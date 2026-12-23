@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.nn.functional as F
@@ -25,14 +26,17 @@ from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_1
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .indexer import CSA2Indexer
-from .metadata import CSA2TrtllmMetadata
+from ..params import csa2_indexer_logits_budget
+from .compute import CSA2ComputeCapabilities
+from .indexer import CSA2Indexer, full_prefill_workspace_bytes
+from .metadata import CSA2TrtllmMetadata, decode_capacity
 from .params import (
     CSA2BackendForwardArgs,
     CSA2ForwardState,
     CSA2Layout,
     CSA2Mode,
     CSA2Params,
+    resolve_swa_cache_format,
     select_csa2_backend,
 )
 
@@ -49,21 +53,11 @@ _SWA_TILE = 128
 # out of Q's low end (see ``_prepare_native_fp8`` below), and this caps what it
 # may spend when a SWA group scale asks for more than the main pool ever can.
 _CONTEXT_STAGE_SCALE_MAX_EXPONENT = 3
-_CSA2_KV_CACHE_DTYPES = ("auto", "bfloat16", "fp8", "fp8_ds_mla")
 _CSA2_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_ds_mla")
 # From here a ratio-2 staging group's decode step is faster on the ``gen_fmha`` core than on the fused
 # decode (GB300, independent or shared selections); ratio-1 groups are slower at any row count.
 _GEN_FMHA_MIN_ROWS = 1024  # 1K rows per rank
 _GEN_FMHA_COMPRESS_RATIO = 2
-
-
-def _fresh_forward_args(args: AttentionForwardArgs) -> AttentionForwardArgs:
-    """``dataclasses.replace(args)`` without re-running its init: every field of the slots
-    dataclass is an init field, so copying the slots is the same shallow copy."""
-    fresh = object.__new__(AttentionForwardArgs)
-    for name in AttentionForwardArgs.__slots__:
-        setattr(fresh, name, getattr(args, name))
-    return fresh
 
 
 @functools.cache
@@ -94,20 +88,16 @@ def _fused_decode_workspace(device: int) -> torch.Tensor:
 
 
 def _csa2_kv_cache_algo(quant_config) -> QuantAlgo | None:
-    """Return the requested KV-cache quantization, which CSA2 honors only as FP8 staging.
+    """Validate the KV algorithm used for compute staging.
 
-    The persistent CSA2 cache formats (FP8 SWA rows, NVFP4 main and index
-    records) never change with the quantization config. FP8 is accepted as a
-    request for E4M3 compute staging; any other KV-cache algorithm has no
-    CSA2 meaning and is rejected.
+    Both FP8 cache dtype spellings map to the same quantization algorithm;
+    persistent SWA encoding is selected separately from the original dtype.
     """
     algo = None if quant_config is None else quant_config.kv_cache_quant_algo
     if algo is None:
         return None
     if algo not in (QuantAlgo.FP8, QuantAlgo.FP8.value):
-        raise ValueError(
-            "CSA2 persistent cache formats are fixed; only FP8 KV-cache quantization is accepted"
-        )
+        raise ValueError("CSA2 accepts only FP8 KV-cache quantization")
     return QuantAlgo.FP8
 
 
@@ -152,13 +142,58 @@ class CSA2TrtllmAttention(TrtllmAttention):
             return 0
         layout = CSA2Layout.from_hf_config(model_config.pretrained_config)
         owners = layout.kv_source_layer_ids
-        if not owners:
-            return 0
-        max_positions = max(1, max_seq_len // min(layout.compress_ratios[i] for i in owners))
-        pages = max(1, (max_positions + 63) // 64)
+        sparse_config = model_config.sparse_attention_config
+        provider_params = CSA2Params(
+            use_fp8_staging=getattr(sparse_config, "use_fp8_staging", None)
+        )
         spec_config = model_config.spec_config
         draft_width = spec_config.tokens_per_gen_step if spec_config is not None else 1
-        query_capacity = max_batch_size * draft_width
+        query_capacity = decode_capacity(max_batch_size, draft_width, max_num_tokens)
+        reserve = 0
+        # The model loader records kv_cache_config.dtype here; the cache manager resolves
+        # the same SWA encoding, so the reservation follows the provider the layers select.
+        swa_cache_format = resolve_swa_cache_format(
+            getattr(model_config, "extra_attrs", {}).get("kv_cache_dtype", "auto")
+        )
+        selected_backend = select_csa2_backend(get_sm_version(), provider_params, swa_cache_format)
+        if selected_backend == "prims_ts":
+            from .prims_ts import workspace_reservation_bytes
+
+            heads = model_config.pretrained_config.num_attention_heads
+            if not mapping.enable_attention_dp:
+                heads //= mapping.tp_size
+            widths = {128}
+            if owners:
+                widths.add(128 + (layout.index_topk + 127) // 128 * 128)
+            device = torch.device("cuda", torch.cuda.current_device())
+            # Generation tiles of up to one step's queries take a selection bank, with an
+            # owner slot per row of the largest layer's MAIN pool.
+            main_pool_rows = (
+                max_batch_size
+                * max(1, max_seq_len // min(layout.compress_ratios[i] for i in owners))
+                if owners
+                else 0
+            )
+            reserve = sum(
+                workspace_reservation_bytes(
+                    device,
+                    heads,
+                    width,
+                    max_num_tokens,
+                    generation_queries=query_capacity,
+                    main_pool_rows=main_pool_rows,
+                )
+                for width in widths
+            )
+        if not owners:
+            return reserve
+        # The profiling KV pool can clamp its sequence length below the serving limit.
+        serving_length = max(max_seq_len, getattr(model_config, "max_seq_len", None) or 0)
+        reserve += full_prefill_workspace_bytes(
+            layout, max_num_tokens, serving_length, model_config, mapping
+        )
+        max_positions = max(1, max_seq_len // min(layout.compress_ratios[i] for i in owners))
+        pages = max(1, (max_positions + 63) // 64)
         num_sms = torch.cuda.get_device_properties(
             torch.cuda.current_device()
         ).multi_processor_count
@@ -177,23 +212,32 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # Eager arenas grow to a power-of-two page capacity. The graph arena
         # uses exact maximum geometry and is shared across captured batch sizes.
         eager_pages = 1 << (pages - 1).bit_length()
-        reserve = arena_bytes(min(max_num_tokens, query_capacity), eager_pages)
+        reserve += arena_bytes(query_capacity, eager_pages)
         if enable_cuda_graph:
             reserve += arena_bytes(query_capacity, pages)
         if layout.index_head_dim == 128:
-            from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET
-
-            # Eager prefill holds one indexer group's FP32 logits at a time, plus
-            # the candidate source's block maxima. A group spans at most the
-            # step's query rows and the MQA logits element budget (or one row).
             columns = -(-max_positions // 256) * 256
-            elements = min(max(_INDEXER_MQA_LOGITS_ELEM_BUDGET, columns), max_num_tokens * columns)
-            reserve += 4 * (elements + -(-elements // layout.candidate_block_size))
+            rows = -(-max_num_tokens // 16) * 16
+            prefill = min(
+                max(csa2_indexer_logits_budget(model_config), 16 * columns), rows * columns
+            )
+            block = layout.candidate_block_size
+            reserve += 4 * (prefill + -(-prefill // block))
+            # Pruned caches reject generation and skip decode warmup.
+            pruned = getattr(model_config, "extra_attrs", {}).get("csa2_context_swa_layer_limit")
+            full_width_decode = pruned is None and (
+                enable_cuda_graph
+                or getattr(model_config, "modeling_v2_target", None) is not None
+                or os.environ.get("TRTLLM_DISAGG_ROLE") != "context"
+            )
+            if full_width_decode and 1 <= layout.index_heads <= 64:
+                # The private prefill pool can stay resident during paged decode.
+                decode = min(max_num_tokens, query_capacity) * columns
+                reserve += 4 * (decode + -(-decode // min(block, 32)))
             candidate = layout.candidate_source_layer_id
             if candidate is not None:
                 # The candidate source publishes, for each of up to max_num_tokens decoder rows,
                 # its candidate positions, selected blocks and sparse blocks for its consumers.
-                block = layout.candidate_block_size
                 sparse = next((b for b in (16, 8) if block % b == 0), 0)
                 positions = max(1, max_seq_len // layout.compress_ratios[candidate])
                 width = min(layout.candidate_topk_blocks, -(-positions // block)) * block
@@ -203,6 +247,24 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 reserve += (
                     4 * max_num_tokens * (width + layout.candidate_topk_blocks + sparse_words)
                 )
+        tp = mapping.tp_size if mapping is not None and not mapping.enable_attention_dp else 1
+        heads_tp = getattr(model_config.pretrained_config, "num_attention_heads", 0) // max(tp, 1)
+        if (
+            selected_backend == "trtllm"
+            and swa_cache_format == "swa"
+            and heads_tp == 8
+            and layout.window_size == _SWA_TILE
+            and layout.index_topk == 512
+        ):
+            from .direct_decode import H8_MAX_ROWS, h8_sm103_enabled, main_rows_bytes
+
+            dev = torch.device("cuda", torch.cuda.current_device())
+            if h8_sm103_enabled(dev.index):
+                row_bytes = main_rows_bytes(8, _SWA_TILE, 512, dev)
+                direct_rows = min(H8_MAX_ROWS, max_num_tokens)
+                reserve += direct_rows * row_bytes
+                if enable_cuda_graph:
+                    reserve += direct_rows * row_bytes
         return reserve
 
     def __init__(
@@ -220,30 +282,22 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if num_kv_heads != 1:
             raise ValueError("CSA2 TRTLLM sparse MLA requires one KV head")
         requested_dtype = kwargs.get("kv_cache_dtype", "auto")
-        if requested_dtype not in _CSA2_KV_CACHE_DTYPES:
-            raise ValueError("CSA2 KV cache dtype must be auto, bfloat16, fp8 or fp8_ds_mla")
+        self.swa_cache_format = resolve_swa_cache_format(requested_dtype)
         quant_config = kwargs.get("quant_config")
         requested_algo = _csa2_kv_cache_algo(quant_config)
         sparse_params = sparse_params or CSA2Params()
-        self.compute_backend = (
-            select_csa2_backend(get_sm_version())
-            if sparse_params.compute_backend == "auto"
-            else sparse_params.compute_backend
+        self.compute_backend = select_csa2_backend(
+            get_sm_version(), sparse_params, self.swa_cache_format
         )
-        if self.compute_backend not in ("trtllm", "flash_mla", "flashinfer"):
-            raise ValueError(f"Unknown CSA2 attention backend: {self.compute_backend}")
+        if self.compute_backend == "prims_ts" and not 0 < num_heads <= 128:
+            raise ValueError("CSA2 PrimTS sparse MLA supports up to 128 query heads")
         if self.compute_backend == "trtllm" and not is_sm_100f():
             raise ValueError("CSA2 trtllm-gen requires an SM100-family GPU")
-        # ``kv_cache_config.dtype`` selects the compute staging dtype only; an
-        # FP8 KV-cache algorithm in the quantization config does the same when
-        # the dtype is left at ``auto``. Only native trtllm-gen consumes E4M3
-        # staging, whose per-tensor KV scale is derived per forward from the
-        # packed pools' group scales, so that path additionally requires
-        # ``use_fp8_staging``. The library adapters and packed attention read
-        # BF16 staging or the persistent rows, so they keep BF16 and drop the
-        # FP8 KV algo from the inherited config. A default ``use_fp8_staging``
-        # follows that same support boundary, while an explicit request for
-        # staging the backend cannot serve stays an error.
+        # Persistent SWA format and compute staging are independent. Both FP8
+        # dtype spellings request native E4M3 staging when that provider supports
+        # it; the FP8 quantization algorithm does the same under ``auto``.
+        # Flash helpers stage BF16. PrimTS decodes directly to native E4M3
+        # operands, while the separate custom packed kernel uses BF16 operands.
         fp8_requested = requested_dtype in _CSA2_FP8_KV_CACHE_DTYPES or (
             requested_dtype == "auto" and requested_algo is QuantAlgo.FP8
         )
@@ -292,18 +346,29 @@ class CSA2TrtllmAttention(TrtllmAttention):
         )
         self.local_layer_idx = 0  # one physical compute-pool slot in this view
         # FP8 context tiles that stage the shared E4M3 bank run one fused kernel
-        # (``forward_fused_context``) instead of the trtllm-gen context FMHA.
+        # (``forward_fused_context``) instead of the trtllm-gen context FMHA. PrimTS leaves
+        # them to that kernel too on the unit-scale E4M3 SWA records of the ``fp8`` KV cache,
+        # the FP8 format it reads: its context tiles that get a shared bank stage it in E4M3
+        # (``query_tile_metadata``), wherever native FP8 staging would.
+        context_fp8 = native_fp8 or (
+            self.compute_backend == "prims_ts"
+            and fp8_requested
+            and self.swa_cache_format == "swa_fp8"
+            and sparse_params.use_fp8_staging is not False
+        )
         self.fused_context = (
-            self.native_fp8
+            context_fp8
             and num_heads == 64
             and _fused_context_supported(torch.cuda.current_device())
         )
         # Module generation tiles read the packed pools with one fused kernel
         # (``forward_fused_decode``) instead of staging. It takes 64 query heads,
-        # an even SWA window and main selections in 64-key blocks.
+        # 528-byte scaled SWA records, an even SWA window and main selections in
+        # 64-key blocks.
         layout = sparse_params.layout
         self.fused_decode = (
             staging_supported
+            and self.swa_cache_format == "swa"
             and num_heads == 64
             and layout is not None
             and layout.window_size % 2 == 0
@@ -324,9 +389,37 @@ class CSA2TrtllmAttention(TrtllmAttention):
         )
 
     @property
+    def kv_input_mode(self) -> Literal["staged", "packed"]:
+        """PrimTS consumes persistent packed records, not native KV staging."""
+        return "packed" if self.compute_backend == "prims_ts" else "staged"
+
+    @property
     def native_fp8(self) -> bool:
-        """Whether trtllm-gen consumes E4M3 staging (the only FP8 compute path)."""
+        """Whether trtllm-gen consumes E4M3 staging, independently of persistent SWA."""
         return self.staging_dtype == torch.float8_e4m3fn
+
+    def query_tile_metadata(
+        self,
+        source: CSA2TrtllmMetadata,
+        q: torch.Tensor,
+        extra_width: int,
+        *,
+        query_start: int,
+        layer_idx: int,
+    ) -> CSA2TrtllmMetadata:
+        """``source``'s compute metadata of the module tile ``q`` ([rows, heads, 512]) from row
+        ``query_start``: staged in ``staging_dtype``, or packed for PrimTS. A PrimTS context tile
+        that the fused context kernel serves stages its shared E4M3 bank instead
+        (``runs_fused_context``)."""
+        return source.get_query_tile_metadata(
+            q,
+            extra_width,
+            query_start,
+            staging_dtype=self.staging_dtype,
+            layer_idx=layer_idx,
+            kv_input_mode=self.kv_input_mode,
+            stage_shared_context=self.kv_input_mode == "packed" and self.fused_context,
+        )
 
     def update_quant_config(self, new_quant_config):
         """Rebuild the shared dispatcher, then apply CSA2's provider policy."""
@@ -351,30 +444,35 @@ class CSA2TrtllmAttention(TrtllmAttention):
             )
 
     def forward(self, q, k, v, metadata, forward_args=None, **kwargs):
-        if not self.native_fp8:
-            return super().forward(q, k, v, metadata, forward_args=forward_args, **kwargs)
         args = merge_attention_forward_args(forward_args, kwargs)
         if self.direct_decode_applies(q, metadata, args):
             return self._forward_direct(q, metadata, args)
+        if not self.native_fp8 and not self.runs_fused_context(metadata):
+            return super().forward(q, k, v, metadata, forward_args=forward_args, **kwargs)
         state = getattr(args.sparse_backend_args, "state", None)
         if state is not None and state.query_rope is not None:
             raise ValueError("Only the CSA2 direct decode applies the query RoPE itself")
         if self.gen_fmha_applies(q, metadata, args):
             return self._forward_gen_fmha(q, metadata, args)
         if args.attention_input_type == AttentionInputType.context_only:
+            # Each FP8 context call needs a fresh AttentionForwardArgs: the sparse
+            # hook writes quant_scale_qkv (and optional quant_q_buffer) in place,
+            # so reusing the same carrier hits the check below.
             if args.quant_scale_qkv is not None or args.quant_q_buffer is not None:
                 raise ValueError("CSA2 FP8 context expects unquantized BF16 Q")
-            # The sparse hook derives the live Q/KV scale and resolves an
-            # optional projection epilogue's FP8 Q after parent admission.
-            # A fresh carrier keeps repeated caller args safe, including errors.
-            args = _fresh_forward_args(args)
             if self.runs_fused_context(metadata):
                 return self.forward_fused_context(q, metadata, args)
         return super().forward(q, k, v, metadata, forward_args=args)
 
     def runs_fused_context(self, metadata: CSA2TrtllmMetadata) -> bool:
-        """Whether a context tile with this metadata runs ``forward_fused_context``."""
-        return self.native_fp8 and self.fused_context and metadata.shared_plan is not None
+        """Whether a context tile with this metadata runs ``forward_fused_context``: a tile that
+        stages the shared E4M3 bank, under either provider."""
+        return (
+            self.fused_context
+            and metadata.shared_plan is not None
+            and metadata.kv_input_mode == "staged"
+            and metadata.staging_dtype == torch.float8_e4m3fn
+        )
 
     def direct_decode_applies(self, q, metadata, forward_args) -> bool:
         """Whether this tile takes the direct sparse decode (``direct_decode.py``) instead of
@@ -382,37 +480,83 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
         The single decision point, a pure function of what a captured graph fixes: generation
         tiles of forwards without context tokens (which keeps the decoder passes of context
-        workers out) with at most ``MAX_ROWS`` query rows on this rank. Every layer of such a
-        forward takes it, so a staging group never sees part of a forward staged.
+        workers out) with at most ``direct_decode_max_rows`` query rows on this rank (16 in
+        general, up to 64 for SM103 TP8 8-head geometry). Every layer of such a forward takes it,
+        so a staging group never sees part of a forward staged.
         """
         inputs = forward_args.sparse_backend_args
         state = getattr(inputs, "state", None)
         context_tokens = metadata.num_contexts if state is None else state.metadata.num_ctx_tokens
+        swa_width = _SWA_TILE
+        main_width = metadata.num_sparse_topk - _SWA_TILE
+        if isinstance(inputs, CSA2BackendForwardArgs) and inputs.swa_indices is not None:
+            swa_width = int(inputs.swa_indices.shape[1]) if inputs.swa_indices.ndim == 2 else 0
+            main_width = (
+                int(inputs.topk_indices.shape[1])
+                if inputs.topk_indices is not None and inputs.topk_indices.ndim == 2
+                else 0
+            )
         return (
             isinstance(inputs, CSA2BackendForwardArgs)
             and forward_args.attention_input_type == AttentionInputType.generation_only
             and metadata.num_contexts == 0
             and metadata.shared_plan is None
+            # A module's tile of this backend: PrimTS plans packed tiles, native ones staged.
+            and metadata.kv_input_mode == self.kv_input_mode
             and self.direct_decode_serves(
                 metadata.num_tokens,
                 context_tokens,
-                metadata.num_sparse_topk - _SWA_TILE,
+                main_width,
                 q.device,
+                swa_width,
             )
         )
 
-    def direct_decode_serves(self, rows, context_tokens, main_width, device) -> bool:
+    def direct_decode_serves(
+        self, rows, context_tokens, main_width, device, swa_width: int = _SWA_TILE
+    ) -> bool:
         """The forward-level part of ``direct_decode_applies``: the module asks it before
-        projecting, to leave the query RoPE to the launch."""
-        from .direct_decode import MAX_ROWS, direct_decode_device_supported, direct_decode_fits
+        projecting, to leave the query RoPE to the launch. The launch decodes either SWA format;
+        native FP8 staging takes it for legacy scaled SWA records only (payload-only FP8 uses
+        the format-aware staging path), and PrimTS, which reads the packed pools too, for both.
+        For PrimTS the launch saturates the keys as its packed kernels do (``saturate``), so a
+        request attends the same keys whatever its step's row count.
+        """
+        from . import direct_decode as dd
 
+        params = self.sparse_params
+        if params is None:
+            return False
+        lo = getattr(params, "layout", None)
+        h8 = swa_width == _SWA_TILE and (
+            lo is None
+            or (
+                getattr(lo, "window_size", None) == _SWA_TILE
+                and (not main_width or getattr(lo, "index_topk", None) == 512)
+            )
+        )
+        cap = dd.direct_decode_max_rows(
+            self.num_heads,
+            swa_width,
+            main_width,
+            device,
+            swa_scaled=self.swa_cache_format == "swa",
+            saturate=self.compute_backend == "prims_ts",
+        )
+        max_rows = cap if h8 else dd.MAX_ROWS
         return (
-            self.native_fp8
-            and not self.sparse_params.use_packed_sparse_attention
+            (
+                (self.native_fp8 and self.swa_cache_format == "swa")
+                or (
+                    self.compute_backend == "prims_ts"
+                    and self.swa_cache_format in ("swa", "swa_fp8")
+                )
+            )
+            and not getattr(params, "use_packed_sparse_attention", False)
             and context_tokens == 0
-            and 0 < rows <= MAX_ROWS
-            and direct_decode_fits(self.num_heads, _SWA_TILE, main_width)
-            and direct_decode_device_supported(device)
+            and 0 < rows <= max_rows
+            and dd.direct_decode_fits(self.num_heads, swa_width, main_width)
+            and dd.direct_decode_device_supported(device)
         )
 
     def direct_decode_carveout(self, main_width, device) -> int:
@@ -464,14 +608,25 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
     def _forward_gen_fmha(self, q, metadata, forward_args):
         """Stage this tile with its indices as bank rows, then attend with the ``gen_fmha`` core."""
-        from .gen_fmha import gen_sparse_attention
+        from .gen_fmha import gen_sparse_attention, validate_gen_fmha_pre_staging
 
-        if forward_args.output is None:
-            forward_args.output = torch.empty_like(q)
-        self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
         count = metadata.num_tokens
         state = getattr(forward_args.sparse_backend_args, "state", None)
         mxfp8 = None if state is None else state.output_mxfp8
+        if mxfp8 is None and forward_args.output is not None:
+            validate_gen_fmha_pre_staging(
+                q,
+                count,
+                self.num_heads,
+                forward_args.output,
+                sinks=forward_args.attention_sinks,
+                projected_quant_q=getattr(
+                    forward_args.sparse_backend_args, "projected_quant_q", None
+                ),
+            )
+        if forward_args.output is None:
+            forward_args.output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        self.sparse_attn_predict(q, None, metadata, forward_args, bank=True)
         gen_sparse_attention(
             forward_args.quant_q_buffer.view(count, self.num_heads, _HEAD_DIM),
             metadata,
@@ -481,6 +636,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             else forward_args.output.view(count, self.num_heads, _HEAD_DIM),
             mxfp8,
         )
+        if mxfp8 is not None:
+            state.output_mxfp8_written = True
         return forward_args.output
 
     def _forward_direct(self, q, metadata, forward_args):
@@ -524,10 +681,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 int(inputs.swa_indices.shape[1]),
                 int(inputs.topk_indices.shape[1]),
                 q.device,
+                saturate=self.compute_backend == "prims_ts",
             )
         inputs, slots_out, row_images = self._exported_slots(
             inputs, metadata, module, row_image_bytes
         )
+        out_mxfp8 = None if state is None else state.direct_h8_mxfp8
         result = direct_sparse_decode(
             query,
             inputs.swa_pool,
@@ -537,7 +696,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             forward_args.attention_sinks,
             1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
             main_mapping=inputs.main_mapping,
-            output=None if output is None else output.view_as(query),
+            output=None if output is None or out_mxfp8 is not None else output.view_as(query),
             inputs_ready=ready,
             main_ready=main_ready,
             plain_edge=plain_edge,
@@ -546,8 +705,10 @@ class CSA2TrtllmAttention(TrtllmAttention):
             slots_out=slots_out,
             rows_out=row_images if slots_out is not None else None,
             rows_in=row_images if main_ready else None,
+            saturate=self.compute_backend == "prims_ts",
+            out_mxfp8=out_mxfp8,
         )
-        return result.flatten(1)
+        return result.reshape(query.shape[0], -1)
 
     def _exported_slots(
         self, inputs, metadata, module, row_image_bytes
@@ -585,13 +746,22 @@ class CSA2TrtllmAttention(TrtllmAttention):
         exported[self.layer_idx] = slots
         if not row_image_bytes:
             return inputs, slots[start : start + count], None
-        from .direct_decode import MAX_ROWS
+        from .direct_decode import direct_decode_max_rows
 
         # One buffer serves every source, so only its latest exporter is recorded; the next source
         # stores its rows after its dependency wait, when the previous source's Reuse decodes completed.
-        total = state.swa_kv.shape[0]
+        total, w = state.swa_kv.shape[0], int(inputs.topk_indices.shape[1])
+        cap = direct_decode_max_rows(
+            self.num_heads,
+            _SWA_TILE,
+            w,
+            inputs.swa_pool.device,
+            swa_scaled=self.swa_cache_format == "swa",
+            saturate=self.compute_backend == "prims_ts",
+        )
+        floor = min(cap, max(source.max_num_tokens, total))
         row_images = source._get_csa2_buffer(
-            "direct_rows", (max(MAX_ROWS, total), row_image_bytes), torch.uint8
+            "direct_rows", (max(floor, total), row_image_bytes), torch.uint8
         )[:total]
         source.csa2_direct_rows = (self.layer_idx, row_images)
         return inputs, slots[start : start + count], row_images[start : start + count]
@@ -651,7 +821,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         metadata: CSA2TrtllmMetadata,
         forward_args: AttentionForwardArgs,
     ) -> CSA2BackendForwardArgs:
-        if self.native_fp8 and (
+        fused_context = self.runs_fused_context(metadata)
+        if (self.native_fp8 or fused_context) and (
             forward_args.out_scale is not None
             or forward_args.out_scale_sf is not None
             or forward_args.output_sf is not None
@@ -659,7 +830,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
             or (forward_args.output is not None and forward_args.output.dtype != torch.bfloat16)
         ):
             raise ValueError("CSA2 native FP8 attention requires unquantized BF16 output")
-        if metadata.swa_pool.dtype != self.staging_dtype:
+        # PrimTS stages only the context tiles of the fused context kernel.
+        if metadata.kv_input_mode != self.kv_input_mode and not fused_context:
+            raise ValueError("CSA2 tile KV input mode must match its attention backend")
+        staging_dtype = torch.float8_e4m3fn if fused_context else self.staging_dtype
+        if metadata.kv_input_mode == "staged" and metadata.swa_pool.dtype != staging_dtype:
             raise ValueError("CSA2 tile staging dtype must match its attention backend")
         count = metadata.num_tokens
         if (
@@ -673,7 +848,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             q, metadata, forward_args
         )
         inputs = self._resolve_sparse_inputs(count, forward_args, release_after_wait=release)
-        if metadata.swa_pool.device != q.device:
+        if metadata._csa2_device != q.device:
             raise ValueError("CSA2 Q and metadata must be on the same CUDA device")
         return inputs
 
@@ -728,6 +903,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
         inputs = forward_args.sparse_backend_args
         if not isinstance(inputs, CSA2BackendForwardArgs):
             raise TypeError("CSA2 requires CSA2BackendForwardArgs")
+        if inputs.swa_cache_format is not None and inputs.swa_cache_format != self.swa_cache_format:
+            raise ValueError("CSA2 input SWA format must match its attention backend")
+        if inputs.swa_cache_format is None:
+            # Module tiles build fresh inputs that already carry the format.
+            inputs = replace(inputs, swa_cache_format=self.swa_cache_format)
         if forward_args.attention_input_type not in (
             AttentionInputType.context_only,
             AttentionInputType.generation_only,
@@ -737,6 +917,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             state = inputs.state
             source = state.metadata
             manager = source.kv_cache_manager
+            if manager.swa_cache_format != self.swa_cache_format:
+                raise ValueError("CSA2 cache manager SWA format must match its attention backend")
             layout = self.sparse_params.layout
             if layout is None:
                 raise ValueError("CSA2 module inputs require the model layout")
@@ -779,9 +961,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
             mapping = None
             if logical is not None:
                 visible = source.csa2_visible_lengths[self.layer_idx][start:end]
-                if self._native_slot_mapping(logical):
-                    # The staging kernels resolve logical rows through the
-                    # owner's live page table themselves (one launch fewer).
+                if self.kv_input_mode == "packed" or self._native_slot_mapping(logical):
+                    # Packed PrimTS metadata and native staging each resolve
+                    # logical rows through the owner's live page table.
                     owner = source.csa2_kv_sources[self.layer_idx]
                     slots = logical
                     mapping = (
@@ -800,6 +982,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 projected_q_unit_scale=inputs.projected_q_unit_scale,
                 projected_q_amax=inputs.projected_q_amax,
                 swa_pool=manager.get_swa_buffer(self.layer_idx),
+                swa_cache_format=self.swa_cache_format,
                 swa_indices=source.csa2_swa_indices[self.layer_idx][start:end],
                 main_pool=None if logical is None else manager.get_main_buffer(layer.kv_source),
                 topk_indices=slots,
@@ -861,6 +1044,10 @@ class CSA2TrtllmAttention(TrtllmAttention):
             _fused_decode_workspace(q.device.index),
             *(() if mxfp8 is None else mxfp8[1:]),
         )
+        if mxfp8 is not None:
+            # The module reads the flag on the state it passed in; publishing the rows can
+            # replace ``inputs.state`` with a copy that holds the packed index queries.
+            forward_args.sparse_backend_args.state.output_mxfp8_written = True
 
     def _native_slot_mapping(self, logical: torch.Tensor) -> bool:
         """Logical main selections may stay logical when native staging maps them."""
@@ -874,7 +1061,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
     def sparse_attn_predict(self, q, k, metadata, forward_args, *, bank=False):
         """``bank``: stage for the ``gen_fmha`` generation core (``_forward_gen_fmha``)."""
-        if self.compute_backend != "trtllm" or self.sparse_params.use_packed_sparse_attention:
+        # PrimTS stages the context tiles of the fused context kernel as native FP8 staging does.
+        fused_context = self.runs_fused_context(metadata)
+        if (
+            self.compute_backend != "trtllm" and not fused_context
+        ) or self.sparse_params.use_packed_sparse_attention:
             raise ValueError("CSA2 Flash and packed attention require their explicit module helper")
         if (
             metadata.is_cuda_graph
@@ -886,7 +1077,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         ):
             raise RuntimeError("Warm up CSA2 metadata with forward before CUDA Graph capture")
         inputs = self.prepare_sparse_inputs(q, metadata, forward_args)
-        if self.native_fp8:
+        if self.native_fp8 or fused_context:
             generation = (
                 forward_args.attention_input_type == AttentionInputType.generation_only
                 and q.numel() > 0
@@ -912,9 +1103,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
             # scales serve Q: the staging KV scale is derived here instead, since
             # a unit one clamps every channel the packed pools decode above 448.
             context = forward_args.attention_input_type == AttentionInputType.context_only
-            # Repeating a forward on one carrier is fine: it hands back the very
-            # buffers derived below. Any other scale describes a KV cache this path
-            # never reads, so it could only contradict the staging pool.
+            # Generation forwards may reuse a carrier because they hand back the
+            # metadata-owned staging buffers derived below (FP8 context calls need
+            # a fresh AttentionForwardArgs because this hook sets quant_scale_qkv
+            # in place, which forward() rejects on entry). Any other scale describes
+            # a KV cache this path never reads, so it could only contradict the
+            # staging pool.
             owned = metadata.stage_kv_scales
             for scale in (forward_args.kv_scale_orig_quant, forward_args.kv_scale_quant_orig):
                 if scale is not None and not any(scale is buffer for buffer in owned):
@@ -1013,8 +1207,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             if side is not None:
                 torch.cuda.current_stream().wait_stream(side)
             if generation:
-                forward_args.mla_bmm1_scale = metadata.mla_bmm1_scale
-                forward_args.mla_bmm2_scale = metadata.mla_bmm2_scale
+                forward_args.bmm1_scale = metadata.mla_bmm1_scale
+                forward_args.bmm2_scale = metadata.mla_bmm2_scale
             elif forward_args.attention_input_type == AttentionInputType.context_only:
                 forward_args.quant_scale_qkv = forward_args.kv_scale_orig_quant
                 if inputs.projected_quant_q is not None:
@@ -1035,7 +1229,10 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     forward_args.quant_q_buffer = quant_q
         else:
             metadata.stage_selected(inputs, main_logical=inputs.main_logical_indices, dedup=True)
-        if not self.native_fp8 and forward_args.sparse_backend_args.query_ready is not None:
+        if (
+            not (self.native_fp8 or fused_context)
+            and forward_args.sparse_backend_args.query_ready is not None
+        ):
             forward_args.sparse_backend_args.query_ready.wait()
         sparse = forward_args.sparse_runtime_params
         sparse.sparse_attn_kv_lens = metadata.prepared_lens
@@ -1091,6 +1288,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             inputs.topk_indices,
             forward_args.attention_sinks,
             1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
+            swa_cache_format=inputs.swa_cache_format,
             position_ids=inputs.output_position_ids,
             rotary_cos_sin=inputs.output_rotary_cos_sin,
         )
@@ -1122,6 +1320,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
         self._validate_helper_output(q, forward_args)
         if self.sparse_params.use_packed_sparse_attention:
             raise ValueError("Packed CSA2 must use forward_packed without BF16 staging")
+        if self.compute_backend == "prims_ts":
+            raise ValueError("CSA2 PrimTS must read persistent packed KV without staging")
         inputs = self.prepare_sparse_inputs(q, metadata, forward_args)
         metadata.stage_selected(inputs, main_logical=inputs.main_logical_indices)
         query = q.view(metadata.num_tokens, self.num_heads, _HEAD_DIM)
@@ -1170,6 +1370,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             forward_args.attention_sinks,
             1.0 / (self.q_scaling * math.sqrt(_HEAD_DIM)),
             output=output,
+            swa_cache_format=inputs.swa_cache_format,
             position_ids=inputs.output_position_ids,
             rotary_cos_sin=inputs.output_rotary_cos_sin,
         )
@@ -1178,12 +1379,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
 
 def get_csa2_backend(params: CSA2Params) -> type[CSA2TrtllmAttention]:
     """The single sparse backend owns metadata; the module selects compute helpers."""
-    if params.compute_backend not in ("auto", "trtllm", "flash_mla", "flashinfer"):
+    if params.compute_backend not in ("auto", "trtllm", "prims_ts", "flash_mla", "flashinfer"):
         raise ValueError(f"Unknown CSA2 attention backend: {params.compute_backend}")
     return CSA2TrtllmAttention
 
 
-class CSA2FlashMLA:
+class CSA2FlashMLA(CSA2ComputeCapabilities):
     """Module-owned FlashMLA helper, matching the DSV4 composition pattern."""
 
     def __init__(self, attention=None):
@@ -1239,8 +1440,21 @@ class CSA2FlashMLA:
         return result
 
 
-class CSA2FlashInfer:
+class CSA2FlashInfer(CSA2ComputeCapabilities):
     """Module-owned FlashInfer plans and selected-row attention execution."""
+
+    # Every plan disables split-KV (disable_split_kv=True), so FlashInfer FA2 never
+    # writes split-K partial outputs into float_workspace_buffer; a 16-byte aligned
+    # placeholder per wrapper satisfies FlashInfer's alignment check without tying
+    # multi-MiB scratch to process-wide or executor lifetime.
+    _FLOAT_WORKSPACE_PLACEHOLDER_BYTES = 16
+    # Shared per-KV-cache-manager store attribute name (matching SM120 Modeling V2)
+    # so all CSA2 layers share one plan per geometry instead of one per layer.
+    _SHARED_PLAN_STORE_ATTR = "_csa2_flashinfer_plans"
+    # Retain at most one unprotected eager context plan (evicted on every context miss)
+    # and up to _MAX_EAGER_GENERATION_PLANS unprotected eager generation plans per geometry
+    # across ragged and paged caches.
+    _MAX_EAGER_GENERATION_PLANS = 3
 
     @dataclass
     class _Plan:
@@ -1248,6 +1462,40 @@ class CSA2FlashInfer:
         packed_mask: torch.Tensor
         indices: torch.Tensor | None = None
         protected: bool = False
+        context: bool = False
+
+    @staticmethod
+    def _allocate_float_workspace(device: torch.device) -> torch.Tensor:
+        return torch.empty(
+            CSA2FlashInfer._FLOAT_WORKSPACE_PLACEHOLDER_BYTES,
+            dtype=torch.uint8,
+            device=device,
+        )
+
+    def _plan_caches(self, metadata=None) -> tuple[dict, dict]:
+        """Return ``(ragged_plans, paged_plans)``, shared on ``metadata.kv_cache_manager`` when available."""
+        kvm = getattr(metadata, "kv_cache_manager", None) if metadata is not None else None
+        if kvm is not None:
+            store = getattr(kvm, self._SHARED_PLAN_STORE_ATTR, None)
+            if store is None:
+                store = ({}, {})
+                setattr(kvm, self._SHARED_PLAN_STORE_ATTR, store)
+            return store
+        return self._plans, self._paged_plans
+
+    @staticmethod
+    def _evict_unprotected_plans(
+        plans: dict, paged_plans: dict, key: tuple, *, context: bool
+    ) -> None:
+        """Evict unprotected eager plans for ``key[1:]`` in the matching phase."""
+        unprotected: list[tuple[dict, tuple]] = []
+        for cache in (plans, paged_plans):
+            for previous, cached in cache.items():
+                if previous[1:] == key[1:] and not cached.protected and cached.context == context:
+                    unprotected.append((cache, previous))
+        if context or len(unprotected) >= CSA2FlashInfer._MAX_EAGER_GENERATION_PLANS:
+            for cache, previous in unprotected:
+                del cache[previous]
 
     @staticmethod
     def pack_query_masks(valid: torch.Tensor) -> torch.Tensor:
@@ -1260,7 +1508,6 @@ class CSA2FlashInfer:
     def __init__(self, attention=None) -> None:
         self.attention = attention
         self._plans: dict[tuple[int, int, int, torch.device, float], CSA2FlashInfer._Plan] = {}
-        self._workspaces: dict[torch.device, torch.Tensor] = {}
         self._paged_plans: dict[tuple, CSA2FlashInfer._Plan] = {}
 
     def __call__(
@@ -1271,12 +1518,14 @@ class CSA2FlashInfer:
         sink: torch.Tensor,
         scale: float,
         protect: bool = False,
+        *,
+        plans: dict | None = None,
     ) -> torch.Tensor:
         """``protect`` retains the plan across eager prefill evictions (generation warmup)."""
         with torch.cuda.device(q.device):
-            return self._forward(q, kv, valid, sink, scale, protect)
+            return self._forward(q, kv, valid, sink, scale, protect, plans=plans)
 
-    def _forward(self, q, kv, valid, sink, scale, protect=False):
+    def _forward(self, q, kv, valid, sink, scale, protect=False, *, plans: dict | None = None):
         from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
         count, heads, dim = q.shape
@@ -1285,18 +1534,15 @@ class CSA2FlashInfer:
             raise ValueError("CSA2 FlashInfer requires BF16 Q/KV with head dimension 512")
         if count == 0 or width == 0:
             return torch.zeros_like(q)
+        plan_cache = self._plans if plans is None else plans
         key = (count, heads, width, q.device, scale)
-        plan = self._plans.get(key)
+        plan = plan_cache.get(key)
         if plan is None:
             with torch.cuda.device(q.device):
                 capturing = torch.cuda.is_current_stream_capturing()
             if capturing:
                 raise RuntimeError("Warm up the CSA2 FlashInfer shape before CUDA Graph capture")
-            if q.device not in self._workspaces:
-                # Plans use fixed query geometry and disable split-KV.
-                self._workspaces[q.device] = torch.empty(
-                    8 * 1024 * 1024, dtype=torch.uint8, device=q.device
-                )
+            workspace = self._allocate_float_workspace(q.device)
             qo_host = torch.arange(count + 1, dtype=torch.int32, device="cpu")
             kv_host = qo_host * width
             # Geometry is fixed per cached plan. FA2's graph-mode scheduler
@@ -1304,7 +1550,7 @@ class CSA2FlashInfer:
             # in FlashInfer 0.6.18. Use the fixed (non-padded) scheduler; run()
             # remains capturable because these plans and buffers never resize.
             wrapper = BatchPrefillWithRaggedKVCacheWrapper(
-                self._workspaces[q.device],
+                workspace,
                 kv_layout="NHD",
                 backend="fa2",
                 use_cuda_graph=False,
@@ -1327,7 +1573,7 @@ class CSA2FlashInfer:
             # plan() packs the bool mask into its own persistent byte buffer.
             # Update that exact buffer on replay, not the original bool mask.
             plan = self._Plan(wrapper, wrapper._custom_mask_buf)
-            self._plans[key] = plan
+            plan_cache[key] = plan
         plan.protected |= protect or torch.cuda.is_current_stream_capturing()
         # Updating the original bool mask would not update the planned wrapper.
         plan.packed_mask.copy_(self.pack_query_masks(valid))
@@ -1339,7 +1585,9 @@ class CSA2FlashInfer:
         output = output.float() * correction[..., None]
         return torch.where(valid.any(-1)[:, None, None], output, 0).to(q.dtype)
 
-    def run_shared(self, q, bank, indices, sink, scale, protect=False) -> torch.Tensor:
+    def run_shared(
+        self, q, bank, indices, sink, scale, protect=False, *, paged_plans: dict | None = None
+    ) -> torch.Tensor:
         """Use one-row pages to share converted KV across sparse queries."""
         from flashinfer.prefill import BatchPrefillWithPagedKVCacheWrapper
 
@@ -1351,19 +1599,17 @@ class CSA2FlashInfer:
         width = indices.shape[1]
         if width == 0:
             return torch.zeros_like(q)
+        plan_cache = self._paged_plans if paged_plans is None else paged_plans
         key = (count, heads, width, q.device, scale)
-        plan = self._paged_plans.get(key)
+        plan = plan_cache.get(key)
         if plan is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 FlashInfer shared rows before graph capture")
-            if q.device not in self._workspaces:
-                self._workspaces[q.device] = torch.empty(
-                    8 * 1024 * 1024, dtype=torch.uint8, device=q.device
-                )
+            workspace = self._allocate_float_workspace(q.device)
             qo_host = torch.arange(count + 1, dtype=torch.int32, device="cpu")
             page_indices = indices.clamp_min(0).flatten().contiguous()
             wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                self._workspaces[q.device], kv_layout="NHD", backend="fa2", use_cuda_graph=False
+                workspace, kv_layout="NHD", backend="fa2", use_cuda_graph=False
             )
             wrapper.plan(
                 qo_host,
@@ -1384,7 +1630,7 @@ class CSA2FlashInfer:
                 disable_split_kv=True,
             )
             plan = self._Plan(wrapper, wrapper._custom_mask_buf, wrapper._paged_kv_indices_buf)
-            self._paged_plans[key] = plan
+            plan_cache[key] = plan
         plan.protected |= protect or torch.cuda.is_current_stream_capturing()
         valid = indices >= 0
         plan.indices.copy_(indices.clamp_min(0).flatten())
@@ -1413,19 +1659,28 @@ class CSA2FlashInfer:
         query, values, selection, _, scale = inputs
         width = selection.shape[1] if shared else values.shape[1]
         key = (query.shape[0], query.shape[1], width, q.device, scale)
-        real_context = metadata.num_contexts > 0
-        if real_context:
-            # Whole eager phases have variable Q. Preserve plans that CUDA graphs
-            # warm up or capture, but do not retain every historical eager shape.
-            for cache in (self._plans, self._paged_plans):
-                for previous, plan in tuple(cache.items()):
-                    if previous != key and previous[1:] == key[1:] and not plan.protected:
-                        del cache[previous]
+        plans, paged_plans = self._plan_caches(metadata)
+        active_cache = paged_plans if shared else plans
+        is_context = forward_args.attention_input_type == AttentionInputType.context_only
+        missed = key not in active_cache
+        if missed and not metadata._csa2_graph_reserved:
+            with torch.cuda.device(q.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                # Bound unprotected eager plans per phase while preserving plans
+                # that CUDA graphs warm up or capture.
+                self._evict_unprotected_plans(plans, paged_plans, key, context=is_context)
         if shared:
             with torch.cuda.device(q.device):
-                result = self.run_shared(*inputs, protect=metadata._csa2_graph_reserved).flatten(1)
+                result = self.run_shared(
+                    *inputs, protect=metadata._csa2_graph_reserved, paged_plans=paged_plans
+                ).flatten(1)
         else:
-            result = self(*inputs, protect=metadata._csa2_graph_reserved).flatten(1)
+            result = self(*inputs, protect=metadata._csa2_graph_reserved, plans=plans).flatten(1)
+        if missed:
+            new_plan = active_cache.get(key)
+            if new_plan is not None:
+                new_plan.context = is_context
         if forward_args.output is not None:
             forward_args.output.copy_(result)
             return forward_args.output

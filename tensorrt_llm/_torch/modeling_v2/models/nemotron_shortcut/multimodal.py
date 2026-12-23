@@ -1,135 +1,143 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fuse projected visual rows into the shared text decoder."""
+"""Compose the Shortcut text decoder with its Pixtral vision tower."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 import torch
-from torch.nn import functional as F
+from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutConfig
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.multimodal import (
+    MultimodalEncoderSpec,
+    MultimodalModelForCausalLM,
+)
+from tensorrt_llm.inputs.multimodal import validate_multimodal_output_lengths
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import register_input_processor
 
-from .input_processor import PLACEHOLDER_METADATA, ShortcutInputProcessor
-from .vision import ShortcutVisionFrontend, axial_cos_sin_table
+from .input_processor import PLACEHOLDER_METADATA, ShortcutInputProcessor, load_vision_normalization
+from .vision import _PROJECTOR_PREFIX, _VISION_PREFIX, ShortcutVisionFrontend
 
-
-class _TokenEmbeddings:
-    def __init__(self, decoder: Any) -> None:
-        self.decoder = decoder
-
-    @property
-    def num_embeddings(self) -> int:
-        return self.decoder.w["embed"].shape[0]
-
-    def __call__(self, ids: torch.Tensor) -> torch.Tensor:
-        return F.embedding(ids.long(), self.decoder.w["embed"])
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
 
 
 @register_input_processor(
     ShortcutInputProcessor, NemotronShortcutConfig.model_type, PLACEHOLDER_METADATA
 )
-class ShortcutMedia:
-    supported_encoder_attention_backends = {"vision": frozenset()}
-    supports_mm_encoder_item_scheduling = False
-    multimodal_data_device_paths = ("image.patches", "video.patches")
-
-    def __init__(self, model_config: Any) -> None:
-        super().__init__(model_config)
-        media = model_config.pretrained_config.get_media_config()
-        self._disable_mm_encoder = bool(getattr(model_config, "disable_mm_encoder", False))
-        self.vision = (
-            None
-            if self._disable_mm_encoder
-            else ShortcutVisionFrontend(model_config.copy_with(pretrained_config=media))
+class ShortcutMultimodalModel(MultimodalModelForCausalLM):
+    mm_encoder_specs = {
+        "vision": MultimodalEncoderSpec(
+            ShortcutVisionFrontend, (_VISION_PREFIX, _PROJECTOR_PREFIX), ("image", "video")
         )
-        self.dtype = self.model.w["embed"].dtype
-        self._token_embeddings = _TokenEmbeddings(self.model)
-        self._image_token_ids = torch.tensor([media.image_token_id], dtype=torch.int, device="cpu")
+    }
 
-    @property
-    def multimodal_token_ids(self) -> torch.Tensor:
-        return self._image_token_ids
+    def __init__(self, model_config: ModelConfig) -> None:
+        mm_config = model_config.multimodal_config
+        cfg = model_config.pretrained_config
+        checkpoint_dir = getattr(cfg, "_name_or_path", None)
+        if isinstance(cfg, NemotronShortcutConfig):
+            text, media = cfg.text_config, cfg
+        else:
+            text = cfg
+            media = cfg.get_media_config() if hasattr(cfg, "get_media_config") else None
+        checkpoint_dir = checkpoint_dir or getattr(text, "_name_or_path", None)
+        self._image_token_ids = (
+            torch.tensor([media.image_token_id], dtype=torch.int, device="cpu")
+            if media is not None
+            else None
+        )
+        mapping = getattr(model_config, "mapping", None)
+        is_first_pp = True if mapping is None else mapping.is_first_pp_rank()
+        if media is not None:
+            model_config.pretrained_config = PretrainedConfig(
+                text_config=text, vision_config=media if is_first_pp else None
+            )
+        super().__init__(model_config)
+        if "vision" in self.mm_encoders:
+            vision = self.mm_encoders["vision"]
+            if hasattr(vision, "set_text_embedding"):
+                vision.set_text_embedding(self.text_embedding_layer)
+            vision._vision_gpu_normalize = bool(
+                mm_config is not None and mm_config.vision_gpu_normalize
+            )
+            if vision._vision_gpu_normalize and checkpoint_dir:
+                vision._vision_normalization = load_vision_normalization(checkpoint_dir)
 
-    @property
-    def text_embedding_layer(self) -> _TokenEmbeddings:
-        return self._token_embeddings
+    @classmethod
+    def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
+        return cls.llm_class.requires_kv_cache_manager_v2(pretrained_config)
+
+    @classmethod
+    def get_model_defaults(cls, llm_args: Any) -> dict[str, Any]:
+        return cls.llm_class.get_model_defaults(llm_args)
 
     @property
     def embedding_dim(self) -> int:
-        return self.model.hidden
+        return self.llm.model.hidden
 
     @property
-    def embedding_dtype(self) -> torch.dtype:
-        return self.dtype
+    def multimodal_token_ids(self) -> torch.Tensor | None:
+        return (
+            self._image_token_ids
+            if self._image_token_ids is not None
+            else super().multimodal_token_ids
+        )
+
+    @property
+    def lora_owner(self) -> Any:
+        return replace(self.llm.lora_owner, module_path=f"llm.{self.llm.lora_owner.module_path}")
+
+    def select_multimodal_params(
+        self, multimodal_params: Sequence[Any], num_context_requests: int
+    ) -> Sequence[Any]:
+        if not getattr(self.llm.model, "is_first_pp", True):
+            return []
+        return super().select_multimodal_params(multimodal_params, num_context_requests)
 
     def validate_request(self, request: Any) -> None:
-        """Reject media at admission when this deployment has no vision encoder."""
-        if self.vision is not None or getattr(request, "is_generation_only_request", False):
+        if getattr(self.llm.model, "is_first_pp", True) or self.model_config.disable_mm_encoder:
+            super().validate_request(request)
             return
-        data = getattr(request, "py_multimodal_data", None) or {}
-        media = [kind for kind in ("image", "video") if data.get(kind) is not None]
-        if media:
-            raise ValueError(
-                "Visual inputs are not supported with disable_mm_encoder=True; "
-                f"the request carries {' and '.join(media)} input."
-            )
+        # Non-first PP stages omit local encoders; check token IDs and declared modalities.
+        num_embeddings = self.llm.lm_head.num_embeddings
+        token_bound = request.py_prompt_token_bound
+        if token_bound is not None:
+            if token_bound >= num_embeddings:
+                raise ValueError("Token ID out of range")
+        elif not request.check_token_id_range(num_embeddings):
+            raise ValueError("Token ID out of range")
+        if request.is_generation_only_request:
+            return
+        if request.py_multimodal_data:
+            media = {m for m in MEDIA_MODALITIES if request.py_multimodal_data.get(m) is not None}
+            for spec in self.mm_encoder_specs.values():
+                media.difference_update(spec.modalities)
+            if media:
+                raise ValueError(f"No local multimodal encoder supports {sorted(media)}")
 
-    def encode_multimodal_inputs(self, multimodal_params: Sequence[Any]) -> list[torch.Tensor]:
-        if self.vision is None:
-            raise ValueError("Visual inputs are not supported with disable_mm_encoder=True.")
-        return self.vision(multimodal_params, self.text_embedding_layer)
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        super().validate_multimodal_request_data(mm_data)
+        if getattr(self.llm.model, "is_first_pp", True) or self.model_config.disable_mm_encoder:
+            return
+        # Repeat stage 0's per-item length check for declared modalities without local towers.
+        if mm_data.get("multimodal_embedding") is None and any(
+            mm_data.get(modality) is not None
+            for spec in self.mm_encoder_specs.values()
+            for modality in spec.modalities
+        ):
+            validate_multimodal_output_lengths(mm_data)
 
-    def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
-        super().load_weights(weights, *args, **kwargs)
-        if self.vision is not None:
-            self.vision.load_weights(weights)
+    def get_language_model_extra_forward_kwargs(
+        self, *, raw_input_ids: torch.Tensor | None, mm_inputs: PreparedLlmInputs, **kwargs: Any
+    ) -> dict[str, Any]:
+        return {"raw_input_ids": raw_input_ids} if mm_inputs.inputs_embeds is not None else {}
 
-    def cache_derived_state(self) -> None:
-        super().cache_derived_state()
-        if self.vision is not None:
-            with torch.device(self.vision.w["patch"].device):
-                self.vision.rotary_table = axial_cos_sin_table(
-                    self.vision.side, self.vision.head_dim, self.vision.theta
-                )
-
-    def forward(
-        self,
-        attn_metadata: Any,
-        input_ids: torch.Tensor | None = None,
-        position_ids: torch.Tensor | None = None,
-        inputs_embeds: torch.Tensor | None = None,
-        return_context_logits: bool = False,
-        spec_metadata: Any = None,
-        lora_params: Any = None,
-        **kwargs: Any,
-    ) -> Any:
-        params = kwargs.pop("multimodal_params", None)
-        if params:
-            if self.vision is None:
-                raise ValueError("Visual inputs are not supported with disable_mm_encoder=True.")
-            prepared = self.prepare_multimodal_inputs(
-                input_ids=input_ids,
-                positions=position_ids,
-                multimodal_params=params,
-                num_context_requests=attn_metadata.num_contexts,
-                attn_metadata=attn_metadata,
-                **kwargs,
-            )
-            if prepared.inputs_embeds is not None:
-                if inputs_embeds is not None:
-                    raise ValueError("Both visual inputs and input embeddings were provided.")
-                inputs_embeds = prepared.inputs_embeds
-        return super().forward(
-            attn_metadata,
-            input_ids,
-            position_ids,
-            inputs_embeds,
-            return_context_logits,
-            spec_metadata,
-            lora_params,
-            **kwargs,
-        )
+    def set_guided_decoder(self, guided_decoder: Any) -> bool:
+        return self.llm.set_guided_decoder(guided_decoder)

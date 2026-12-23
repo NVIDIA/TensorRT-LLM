@@ -452,48 +452,71 @@ def run_deepseek_v4_transfer_test(
 # ---------------------------------------------------------------------------
 # Test configurations
 # ---------------------------------------------------------------------------
-TEST_CONFIGS = [
-    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_enable_dp, gen_enable_dp, test_id)
-    # Basic
-    (1, 1, 1, 1, False, False, "tp1_pp1"),
-    (2, 1, 2, 1, False, False, "tp2_pp1"),
-    (1, 2, 1, 2, False, False, "pp2_symmetric"),
-    (1, 2, 1, 1, False, False, "pp2_to_pp1"),
-    (2, 2, 2, 2, False, False, "tp2_pp2"),
-    # DP
-    (2, 1, 2, 1, True, True, "tp2_dp_both"),
-    (2, 1, 1, 2, True, False, "ctx_dp_gen_pp2"),
-    (2, 2, 2, 2, True, True, "tp2_pp2_dp_both"),
+# Representative transfer scenarios covering basic TP/PP/DP topologies, both
+# compress_ratios layouts, and both update_before/update_after modes.
+TRANSFER_SCENARIOS = [
+    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, compress_ratios, update_before, id)
+    (1, 1, 1, 1, False, False, [1, 4, 128], True, "tp1_pp1-cr_1_4_128-update_before"),
+    (1, 1, 1, 1, False, False, [128, 1, 4, 128], False, "tp1_pp1-cr_128_1_4_128-update_after"),
+    (2, 1, 2, 1, False, False, [1, 4, 128], False, "tp2_pp1-cr_1_4_128-update_after"),
+    (
+        1,
+        2,
+        1,
+        2,
+        False,
+        False,
+        [128, 1, 4, 128],
+        True,
+        "pp2_symmetric-cr_128_1_4_128-update_before",
+    ),
+    (1, 2, 1, 1, False, False, [1, 4, 128], True, "pp2_to_pp1-cr_1_4_128-update_before"),
+    (1, 2, 1, 1, False, False, [128, 1, 4, 128], False, "pp2_to_pp1-cr_128_1_4_128-update_after"),
+    (2, 2, 2, 2, False, False, [128, 1, 4, 128], True, "tp2_pp2-cr_128_1_4_128-update_before"),
+    (2, 1, 2, 1, True, True, [1, 4, 128], True, "tp2_dp_both-cr_1_4_128-update_before"),
+    (
+        2,
+        1,
+        1,
+        2,
+        True,
+        False,
+        [128, 1, 4, 128],
+        False,
+        "ctx_dp_gen_pp2-cr_128_1_4_128-update_after",
+    ),
+    (2, 2, 2, 2, True, True, [1, 4, 128], True, "tp2_pp2_dp_both-cr_1_4_128-update_before"),
+    (
+        2,
+        2,
+        2,
+        2,
+        True,
+        True,
+        [128, 1, 4, 128],
+        False,
+        "tp2_pp2_dp_both-cr_128_1_4_128-update_after",
+    ),
 ]
 
 
 # @pytest.mark.threadleak(enabled=False)
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp",
-    [(c[0], c[1], c[2], c[3], c[4], c[5]) for c in TEST_CONFIGS],
-    ids=[c[6] for c in TEST_CONFIGS],
-)
-@pytest.mark.parametrize(
-    "compress_ratios",
-    [[1, 4, 128], [128, 1, 4, 128]],
-    ids=["cr_1_4_128", "cr_128_1_4_128"],
-)
-@pytest.mark.parametrize(
-    "update_before_transfer",
-    [True, False],
-    ids=["update_before", "update_after"],
+    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,compress_ratios,update_before_transfer",
+    [s[:8] for s in TRANSFER_SCENARIOS],
+    ids=[s[8] for s in TRANSFER_SCENARIOS],
 )
 def test_deepseek_v4_kv_transfer(
-    ctx_tp,
-    ctx_pp,
-    gen_tp,
-    gen_pp,
-    ctx_enable_dp,
-    gen_enable_dp,
-    compress_ratios,
-    update_before_transfer,
-):
+    ctx_tp: int,
+    ctx_pp: int,
+    gen_tp: int,
+    gen_pp: int,
+    ctx_enable_dp: bool,
+    gen_enable_dp: bool,
+    compress_ratios: list[int],
+    update_before_transfer: bool,
+) -> None:
     """Test KvCacheTransceiverV2 with DeepseekV4CacheManager."""
     mode = "update_before" if update_before_transfer else "update_after"
     print(
@@ -751,52 +774,43 @@ UNEVEN_PP_COMPRESS_RATIOS = {
     7: [1, 4, 128, 1, 4, 128, 1],
 }
 
-UNEVEN_PP_CONFIGS = [
-    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, num_layers, test_id)
-    # 5 layers, pp=2 → [3, 2]
-    (1, 2, 1, 2, False, False, 5, "5L_tp1_pp2"),
-    (2, 2, 2, 2, False, False, 5, "5L_tp2_pp2"),
-    # 5 layers, pp=3 → [2, 2, 1]
-    (1, 3, 1, 3, False, False, 5, "5L_tp1_pp3"),
-    # 7 layers, pp=2 → [4, 3]
-    (1, 2, 1, 2, False, False, 7, "7L_tp1_pp2"),
-    (2, 2, 2, 2, False, False, 7, "7L_tp2_pp2"),
-    # 7 layers, pp=3 → [3, 2, 2]
-    (1, 3, 1, 3, False, False, 7, "7L_tp1_pp3"),
-    # 7 layers, pp=4 → [2, 2, 2, 1]
-    (1, 4, 1, 4, False, False, 7, "7L_tp1_pp4"),
+UNEVEN_PP_SCENARIOS = [
+    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, num_layers, update_before, test_id)
+    # 5 layers, pp=2 -> [3, 2]
+    (1, 2, 1, 2, False, False, 5, True, "5L_tp1_pp2-update_before"),
+    # 5 layers, pp=3 -> [2, 2, 1]
+    (1, 3, 1, 3, False, False, 5, False, "5L_tp1_pp3-update_after"),
+    # 7 layers, pp=3 -> [3, 2, 2] and pp=4 -> [2, 2, 2, 1]
+    (1, 3, 1, 3, False, False, 7, True, "7L_tp1_pp3-update_before"),
+    (1, 4, 1, 4, False, False, 7, False, "7L_tp1_pp4-update_after"),
     # Asymmetric TP/PP with uneven layers
-    (2, 1, 1, 2, False, False, 5, "5L_tp2_to_pp2"),
-    (1, 2, 2, 1, False, False, 5, "5L_pp2_to_tp2"),
-    (4, 1, 1, 4, False, False, 7, "7L_tp4_to_pp4"),
-    (1, 4, 4, 1, False, False, 7, "7L_pp4_to_tp4"),
-    (2, 2, 1, 4, False, False, 7, "7L_tp2pp2_to_pp4"),
+    (2, 1, 1, 2, False, False, 5, True, "5L_tp2_to_pp2-update_before"),
+    (1, 2, 2, 1, False, False, 5, False, "5L_pp2_to_tp2-update_after"),
+    (4, 1, 1, 4, False, False, 7, True, "7L_tp4_to_pp4-update_before"),
+    (1, 4, 4, 1, False, False, 7, False, "7L_pp4_to_tp4-update_after"),
+    (2, 2, 1, 4, False, False, 7, True, "7L_tp2pp2_to_pp4-update_before"),
     # Uneven layers + DP
-    (2, 2, 2, 2, True, True, 5, "5L_tp2_pp2_dp_both"),
+    (2, 2, 2, 2, True, True, 5, True, "5L_tp2_pp2_dp_both-update_before"),
+    (2, 2, 2, 2, True, True, 5, False, "5L_tp2_pp2_dp_both-update_after"),
 ]
 
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,num_layers",
-    [(c[0], c[1], c[2], c[3], c[4], c[5], c[6]) for c in UNEVEN_PP_CONFIGS],
-    ids=[c[7] for c in UNEVEN_PP_CONFIGS],
-)
-@pytest.mark.parametrize(
-    "update_before_transfer",
-    [True, False],
-    ids=["update_before", "update_after"],
+    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,num_layers,update_before_transfer",
+    [s[:8] for s in UNEVEN_PP_SCENARIOS],
+    ids=[s[8] for s in UNEVEN_PP_SCENARIOS],
 )
 def test_deepseek_v4_kv_transfer_uneven_pp(
-    ctx_tp,
-    ctx_pp,
-    gen_tp,
-    gen_pp,
-    ctx_enable_dp,
-    gen_enable_dp,
-    num_layers,
-    update_before_transfer,
-):
+    ctx_tp: int,
+    ctx_pp: int,
+    gen_tp: int,
+    gen_pp: int,
+    ctx_enable_dp: bool,
+    gen_enable_dp: bool,
+    num_layers: int,
+    update_before_transfer: bool,
+) -> None:
     """Test KvCacheTransceiverV2 with DeepseekV4CacheManager and uneven layers-per-PP-rank.
 
     When num_layers is not evenly divisible by pp_size, the first

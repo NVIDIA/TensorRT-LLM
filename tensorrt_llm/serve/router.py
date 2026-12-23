@@ -13,11 +13,18 @@
 # limitations under the License.
 
 import asyncio
+import heapq
+import importlib
+import inspect
+import math
 import sys
+import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional
 
 import aiohttp
@@ -27,7 +34,9 @@ from blake3 import blake3
 from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.conversation_id import get_request_routing_id
+from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
+                                                get_request_routing_id)
+from tensorrt_llm.serve.coordinator_auth import CoordinatorSession
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 ResponsesRequest)
@@ -203,6 +212,9 @@ class KvCacheAwareServerState(ServerState):
                 self.add_blocks(block_hashes, hash_algo=hash_algo)
             elif event["type"] == "removed":
                 self.remove_blocks(event["block_hashes"], hash_algo=hash_algo)
+            elif event["type"] == "all_cleared":
+                for block_table in self._kv_cache_block_tables.values():
+                    block_table.clear()
 
     async def poll_events(self, session: aiohttp.ClientSession):
         async with session.post(
@@ -394,6 +406,8 @@ class Router(ABC):
         self._health_check_timeout = metadata_server_cfg.health_check_timeout if metadata_server_cfg else None
         self._server_preparation_func = server_preparation_func
         self._prepared_ready_servers: set[str] = set()
+        self._server_reg_tokens: dict[str, int] = {}
+        self._next_server_reg_token: int = 0
 
     async def close(self):
         """Close the shared HTTP session."""
@@ -488,11 +502,21 @@ class Router(ABC):
     async def _prepare_server(self, server: str):
         if server in self._prepared_ready_servers:
             return
+        token = self._server_reg_tokens.get(server)
+        if token is None:
+            # Overlapping prepares of one registration share its token;
+            # only the removal paths drop it.
+            self._next_server_reg_token += 1
+            token = self._next_server_reg_token
+            self._server_reg_tokens[server] = token
         try:
             if self._server_preparation_func:
                 await self._server_preparation_func(server)
             server_info = await self._fetch_server_info(
                 server, self._health_check_timeout)
+            if (self._server_reg_tokens.get(server) != token
+                    or server in self._prepared_ready_servers):
+                return
             self._server_info[server] = server_info
             logger.info(
                 f"server is ready with info: {self._server_info[server]}")
@@ -500,6 +524,60 @@ class Router(ABC):
         except RuntimeError as e:
             # swallow the error, if the server becomes ready or is added later, it will be prepared again
             logger.warning(f"Error preparing server {server}: {e}")
+
+    async def refresh_server_infos(self) -> None:
+        """Refresh cached ``/server_info`` snapshots for already-prepared servers.
+
+        Merges only non-empty ``disaggregated_params`` dicts and present
+        ``kv_transfer_timeout_ms`` values into the cached snapshot (retaining
+        prior cached values when the refreshed payload omits a key or returns an
+        empty ``disaggregated_params`` dict during engine reconnect), without
+        removing healthy servers from the routing pool. Stale refreshes from a
+        removed and re-added server registration are ignored. Failed refreshes
+        retain the prior snapshot. Runs only in a ``ServerRole.CONTEXT`` router
+        that runs the metadata monitor.
+        """
+        async with self._lock:
+            targets = [(s, self._server_reg_tokens.get(s))
+                       for s in self._prepared_ready_servers]
+        if not targets:
+            return
+        timeout = (self._health_check_timeout
+                   if self._health_check_timeout is not None else 5.0)
+
+        async def _refresh_one(
+                server: str, token: Optional[int]
+        ) -> tuple[str, Optional[int], Optional[dict]]:
+            try:
+                refreshed = await self._fetch_server_info(server, timeout)
+            except RuntimeError as e:
+                logger.debug(
+                    f"Skipping /server_info refresh for server {server}: {e}")
+                return server, token, None
+            if not isinstance(refreshed, dict):
+                logger.warning(
+                    f"Ignoring non-dict /server_info response for server "
+                    f"{server}: {type(refreshed).__name__}")
+                return server, token, None
+            return server, token, refreshed
+
+        updates = await asyncio.gather(*(_refresh_one(s, tok)
+                                         for s, tok in targets))
+        async with self._lock:
+            for server, token, refreshed in updates:
+                if (refreshed is None
+                        or server not in self._prepared_ready_servers
+                        or self._server_reg_tokens.get(server) != token):
+                    continue
+                prior = self._server_info.get(server)
+                merged = dict(prior) if isinstance(prior, dict) else {}
+                new_disagg = refreshed.get("disaggregated_params")
+                if isinstance(new_disagg, dict) and new_disagg:
+                    merged["disaggregated_params"] = new_disagg
+                if "kv_transfer_timeout_ms" in refreshed:
+                    merged["kv_transfer_timeout_ms"] = refreshed[
+                        "kv_transfer_timeout_ms"]
+                self._server_info[server] = merged
 
     async def prepare_servers(self, servers: Optional[List[str]] = None):
         targets = self._servers if servers is None else servers
@@ -552,8 +630,9 @@ class Router(ABC):
                 old_server for old_server in old_servers if old_server != server
             ]
             self._on_servers_updated(old_servers, self._servers)
-        self._prepared_ready_servers.discard(server)
-        self._server_info.pop(server, None)
+            self._prepared_ready_servers.discard(server)
+            self._server_info.pop(server, None)
+            self._server_reg_tokens.pop(server, None)
         logger.debug(
             f"Removed server {server}, current server list: {self._servers}")
 
@@ -576,6 +655,11 @@ class Router(ABC):
             self._server_info = {
                 server: info
                 for server, info in self._server_info.items()
+                if server in servers
+            }
+            self._server_reg_tokens = {
+                server: tok
+                for server, tok in self._server_reg_tokens.items()
                 if server in servers
             }
 
@@ -619,6 +703,10 @@ class Router(ABC):
     def routing_key_is_cpu_bound(self) -> bool:
         """Whether ``routing_key()`` does CPU-bound work and should run in a thread."""
         return True
+
+    def routing_key_needs_thread(self, request: OpenAIRequest) -> bool:
+        """Allow a router to recognize requests with a cheap routing key."""
+        return self.routing_key_is_cpu_bound
 
     @property
     def session(self) -> aiohttp.ClientSession:
@@ -691,6 +779,7 @@ class Router(ABC):
                             if server not in final_servers:
                                 self._prepared_ready_servers.discard(server)
                                 self._server_info.pop(server, None)
+                                self._server_reg_tokens.pop(server, None)
                                 logger.info(f"Server {server} is removed")
 
                         # Log added servers
@@ -702,6 +791,10 @@ class Router(ABC):
                         logger.debug(
                             f"No change in {self._server_role} server list: {len(self._servers)} servers"
                         )
+                if self._server_role == ServerRole.CONTEXT:
+                    # Refresh prepared context servers outside self._lock so
+                    # routing is never stalled on HTTP I/O.
+                    await self.refresh_server_infos()
                 self._last_successful_poll = time.monotonic()
             except asyncio.CancelledError:
                 raise
@@ -1044,6 +1137,14 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                          metadata_server,
                          use_tokens=False,
                          **kwargs)
+        if kv_transfer_timeout_ms is not None and (
+                isinstance(kv_transfer_timeout_ms, bool)
+                or not isinstance(kv_transfer_timeout_ms, (int, float))
+                or not math.isfinite(kv_transfer_timeout_ms)
+                or kv_transfer_timeout_ms <= 0):
+            raise ValueError(
+                "kv_transfer_timeout_ms must be a finite positive number or "
+                f"None, got {kv_transfer_timeout_ms!r}")
         self._configured_kv_timeout_ms = kv_transfer_timeout_ms
         self._pool = SeatPool(
             max_requests_per_server,
@@ -1083,9 +1184,20 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         self._context_router = context_router
 
     def _refresh_kv_timeout(self) -> None:
-        """Use the smallest ``kv_transfer_timeout_ms`` in the context servers' ``/server_info``.
+        """Align the seat-wait bound with the 4-state ``kv_transfer_timeout_ms`` contract.
 
-        No bound when every context server that reports the key reports null (no timeout).
+        States reported by context servers in ``/server_info``:
+        1. Key absent (missing): server did not report a timeout (non-disagg or
+           legacy worker) -> fall back to ``_configured_kv_timeout_ms``.
+        2. ``null`` (``None``): server explicitly configured unbounded KV
+           transfer -> unbounded wait when no server reports a positive bound
+           or an unspecified ``0``.
+        3. ``0``: proto3 ``uint32`` default/unspecified value on remote gRPC
+           engines (cannot distinguish unset from unbounded) -> conservatively
+           treated as unspecified rather than unbounded; positive bounds still
+           win, otherwise fall back to ``_configured_kv_timeout_ms``.
+        4. Positive number (``> 0``): explicit upper bound in ms; smallest
+           positive bound across all reporting servers wins.
         """
         if self._context_router is None:
             return
@@ -1095,9 +1207,13 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             if "kv_transfer_timeout_ms" in info
         ]
         bounds = [
-            value for value in reported if isinstance(value, (int, float))
-            and not isinstance(value, bool) and value > 0
+            value for value in reported
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0
         ]
+        has_zero_unspecified = any(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value == 0 for value in reported)
         if bounds:
             value = min(bounds)
         elif reported and all(value is None for value in reported):
@@ -1115,10 +1231,19 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 "seat without a bound")
         elif value is None:
             value = self._configured_kv_timeout_ms
-            logger.warning(
-                "PooledLoadBalancingRouter: no context server reports "
-                "kv_transfer_timeout_ms in /server_info; generation requests "
-                f"wait at most the configured {value} ms for a seat")
+            configured_desc = ("without a bound (configured None)"
+                               if value is None else
+                               f"at most the configured {value} ms")
+            if has_zero_unspecified:
+                logger.warning(
+                    "PooledLoadBalancingRouter: context server(s) reported "
+                    "kv_transfer_timeout_ms=0 (unspecified on proto3); "
+                    f"generation requests wait {configured_desc} for a seat")
+            else:
+                logger.warning(
+                    "PooledLoadBalancingRouter: no context server reports "
+                    "kv_transfer_timeout_ms in /server_info; generation "
+                    f"requests wait {configured_desc} for a seat")
         else:
             logger.info(f"PooledLoadBalancingRouter: generation requests wait "
                         f"at most {value} ms for a seat, the context servers' "
@@ -1849,6 +1974,17 @@ def _chained_chunk_hashes(data: bytes, chunk_bytes: int) -> list[int]:
     return hashes
 
 
+@dataclass
+class _KvTurn:
+    """A pending placement or a run of consecutive successful placements."""
+    pin: str
+    server: Optional[str]
+    tokens: int
+    first_ts: float
+    ts: float  # Last placement, used for expiry and the gap to the next run.
+    req_key: Optional[object]
+
+
 class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     """Router that provides session affinity for multi-turn conversations.
 
@@ -1898,6 +2034,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             ``CONVERSATION_CONTENT_STRIDE`` blocks.  ``0`` disables
             following: new conversation_ids go to the least-loaded server
             and request content is never hashed for them.
+        use_tokens, max_batch_size, max_num_tokens: accepted for config
+            compatibility; ignored, because this router computes its own load.
     """
 
     CHAR_PER_TOKEN = 5  # approximately 4 characters per token + 1 space
@@ -1916,9 +2054,20 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  enable_tokenization_cache: bool = False,
                  new_conversation_min_match_blocks: int = 32,
                  new_conversation_follow: str = "specific",
-                 **kwargs):
-        super().__init__(server_role, servers, metadata_server_cfg,
-                         metadata_server, **kwargs)
+                 active_kv_ttl_s: float = 0.0,
+                 active_kv_inflight_weight: float = 0.5,
+                 use_tokens: bool = False,
+                 max_batch_size: Optional[int] = None,
+                 max_num_tokens: Optional[int] = None,
+                 server_preparation_func: Optional[Callable[
+                     [str], Awaitable[None]]] = None,
+                 disagg_node_id: int = 0) -> None:
+        del max_batch_size, max_num_tokens, use_tokens
+        super().__init__(server_role,
+                         servers,
+                         metadata_server_cfg,
+                         metadata_server,
+                         server_preparation_func=server_preparation_func)
         self._init_load_balancing(servers)
         self._init_block_hashing(
             tokens_per_block,
@@ -1930,6 +2079,39 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if new_conversation_follow not in ("specific", "always"):
             raise ValueError("new_conversation_follow must be 'specific' or "
                              f"'always', got {new_conversation_follow!r}")
+        if (isinstance(active_kv_ttl_s, bool)
+                or not isinstance(active_kv_ttl_s, (int, float))
+                or not math.isfinite(active_kv_ttl_s) or active_kv_ttl_s < 0):
+            raise ValueError("active_kv_ttl_s must be a finite number >= 0")
+        if (isinstance(active_kv_inflight_weight, bool)
+                or not isinstance(active_kv_inflight_weight, (int, float))
+                or not math.isfinite(active_kv_inflight_weight)
+                or active_kv_inflight_weight < 0):
+            raise ValueError(
+                "active_kv_inflight_weight must be a finite number >= 0")
+        self._active_kv_ttl_s = float(active_kv_ttl_s)
+        self._active_kv_inflight_weight = float(active_kv_inflight_weight)
+        self._active_kv_convs: dict[str, tuple[str, int, float]] = {}
+        self._server_active_kv: dict[str, int] = {s: 0 for s in (servers or [])}
+        self._server_inflight_reqs: dict[str, int] = {
+            s: 0
+            for s in (servers or [])
+        }
+        self._req_inflight_server: dict[object, str] = {}
+        # A settled prefix and any overlapping turns, keyed by true conversation.
+        self._kv_turns: dict[str, list[_KvTurn]] = {}
+        self._active_kv_undo: dict[object, str] = {}
+        self._kv_by_pin: dict[str, set[str]] = {}
+        self._kv_expiry: list[tuple[float, str]] = []
+        # Anonymous coordinator turns have no sticky session to bound their
+        # lifetime. Cap them separately so they cannot evict conversation pins.
+        self._anonymous_kv: OrderedDict[str, None] = OrderedDict()
+        self._active_kv_placements = 0
+        if self._active_kv_ttl_s > 0:
+            logger.info(
+                "ConversationRouter: active-KV-aware placement enabled "
+                f"(ttl={self._active_kv_ttl_s:.1f}s, "
+                f"inflight_weight={self._active_kv_inflight_weight:.2f})")
         self._match_threshold = match_threshold
         self._use_token_ids = use_token_ids
         self._hash_skip_count = hash_skip_count
@@ -1938,7 +2120,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         # Follow every match and count load as the uncached-token backlog.
         self._follow_every_match = (new_conversation_min_match_blocks > 0
                                     and new_conversation_follow == "always")
-        self._disagg_node_id = kwargs.get("disagg_node_id", 0)
+        self._disagg_node_id = disagg_node_id
 
         # conversation_id -> strided block hashes of its first request (LRU),
         # indexed by a prefix tree separate from the implicit-session one.
@@ -2051,6 +2233,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 server, set())
             if server not in self._server_content_load:
                 self._server_content_load[server] = 0
+            if server not in self._server_active_kv:
+                self._server_active_kv[server] = 0
+            if server not in self._server_inflight_reqs:
+                self._server_inflight_reqs[server] = 0
 
         # Evict sessions pointing to removed servers
         removed_servers = set(old_servers) - set(new_servers)
@@ -2061,8 +2247,297 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     self._hash_trie.remove(conv_id, entry[1])
                 self._forget_conversation_content(conv_id)
             self._server_content_load.pop(removed, None)
+            self._server_active_kv.pop(removed, None)
+            self._server_inflight_reqs.pop(removed, None)
+        if removed_servers:
+            # Addresses can be reused. Late finishes must not debit a new worker.
+            for table in (self._req_inflight_server, self._req_routing_table):
+                for handle, addr in list(table.items()):
+                    if addr in removed_servers:
+                        del table[handle]
+            for table in (self._req_content_entry, self._coord_pending):
+                for handle, entry in list(table.items()):
+                    if entry[0] in removed_servers:
+                        del table[handle]
+            # Affinity pins and KV owners can differ. Retire even saved owners,
+            # keeping pending turns so a failure can expose a live predecessor.
+            now = time.monotonic()
+            for key, turns in list(self._kv_turns.items()):
+                if any(t.server in removed_servers for t in turns):
+                    for turn in turns:
+                        if turn.server in removed_servers:
+                            turn.server = None
+                    self._settle_active_kv(key, now)
 
         self._server_sessions = new_server_sessions
+
+    # ── active-KV resident tracking (TTL-bounded per-server working set) ──
+
+    def _get_active_kv_id(self, request: OpenAIRequest) -> Optional[str]:
+        """True conversation_id (preferred over subagent_affinity_id) for KV accounting."""
+        return get_request_conversation_id(
+            request) or self._get_conversation_id(request)
+
+    @staticmethod
+    def _relayed_token_count(request: OpenAIRequest) -> Optional[int]:
+        """Capture CTX int32 IDs before hashing can render stripped history."""
+        params = request.disaggregated_params
+        if params is None or params.request_type != "generation_only":
+            return None
+        encoded = getattr(request, "prompt_token_ids_b64", None)
+        if encoded:
+            padding = 2 if encoded.endswith("==") else int(
+                encoded.endswith("="))
+            return max(1, (len(encoded) // 4 * 3 - padding) // 4)
+        return None
+
+    def _estimate_prompt_tokens_fast(self, request: OpenAIRequest) -> int:
+        """Fast O(messages) prompt-token estimate without large string joins."""
+        token_ids = self._try_extract_token_ids(request)
+        if token_ids is not None:
+            return max(sum(len(ids) for ids in token_ids), 1)
+        params = request.disaggregated_params
+        if (params is not None and params.request_type == "generation_only"
+                and params.ctx_usage is not None
+                and params.ctx_usage.prompt_tokens > 0):
+            return params.ctx_usage.prompt_tokens
+        if isinstance(request, ChatCompletionRequest):
+            total_chars = 0
+            for msg in request.messages:
+                is_dict = isinstance(msg, dict)
+                content = msg.get("content") if is_dict else getattr(
+                    msg, "content", None)
+                if isinstance(content, str):
+                    total_chars += len(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict):
+                            t = part.get("text")
+                            if isinstance(t, str):
+                                total_chars += len(t)
+                        elif isinstance(part, str):
+                            total_chars += len(part)
+                rc = (msg.get("reasoning_content") if is_dict else getattr(
+                    msg, "reasoning_content", None))
+                if isinstance(rc, str):
+                    total_chars += len(rc)
+                tcalls = msg.get("tool_calls") if is_dict else getattr(
+                    msg, "tool_calls", None)
+                if isinstance(tcalls, list):
+                    for tc in tcalls:
+                        fn = (tc.get("function") if isinstance(tc, dict) else
+                              getattr(tc, "function", None))
+                        if fn is not None:
+                            args = (fn.get("arguments") if isinstance(fn, dict)
+                                    else getattr(fn, "arguments", None))
+                            if isinstance(args, str):
+                                total_chars += len(args)
+            tools = getattr(request, "tools", None)
+            if isinstance(tools, list) and tools:
+                for tool in tools:
+                    fn = (tool.get("function") if isinstance(tool, dict) else
+                          getattr(tool, "function", None))
+                    if fn is not None:
+                        desc = (fn.get("description") if isinstance(fn, dict)
+                                else getattr(fn, "description", None))
+                        if isinstance(desc, str):
+                            total_chars += len(desc)
+                        params = (fn.get("parameters") if isinstance(fn, dict)
+                                  else getattr(fn, "parameters", None))
+                        if params is not None:
+                            total_chars += len(str(params))
+            return max(total_chars // self.CHAR_PER_TOKEN, 1)
+        if isinstance(request, ResponsesRequest):
+            return max(
+                len(responses_request_text(request)) // self.CHAR_PER_TOKEN, 1)
+        prompt = getattr(request, "prompt", None)
+        if isinstance(prompt, str):
+            return max(len(prompt) // self.CHAR_PER_TOKEN, 1)
+        if isinstance(prompt, list):
+            if prompt and isinstance(prompt[0], str):
+                return max(
+                    sum(len(p) for p in prompt) // self.CHAR_PER_TOKEN, 1)
+            if prompt and isinstance(prompt[0], int):
+                return max(len(prompt), 1)
+            if prompt and isinstance(prompt[0], list):
+                return max(sum(len(p) for p in prompt), 1)
+        return max(len(self._extract_text(request)) // self.CHAR_PER_TOKEN, 1)
+
+    def _expire_active_kv(self, now: float) -> None:
+        # Rollback can restore an older timestamp behind newer placements.
+        # Match the subtraction in _settle_active_kv at the floating-point TTL boundary.
+        while (self._kv_expiry
+               and now - self._kv_expiry[0][0] > self._active_kv_ttl_s):
+            ts, key = heapq.heappop(self._kv_expiry)
+            turns = self._kv_turns.get(key)
+            if turns and turns[-1].ts == ts:
+                self._settle_active_kv(key, now)
+
+    def _settle_active_kv(self,
+                          key: str,
+                          now: float,
+                          failed: Optional[object] = None,
+                          evicted: Optional[str] = None) -> None:
+        """Replay raw estimates in placement order, compacting settled turns."""
+        old = self._active_kv_convs.pop(key, None)
+        if old and old[0] in self._server_active_kv:
+            self._server_active_kv[old[0]] -= old[1]
+        turns = self._kv_turns.pop(key)
+        for pin in {t.pin for t in turns}:
+            keys = self._kv_by_pin.get(pin)
+            if keys:
+                keys.discard(key)
+                if not keys:
+                    del self._kv_by_pin[pin]
+
+        if evicted is not None:
+            # Drop the evicted setter and everything it could roll back to.
+            last = max(i for i, t in enumerate(turns) if t.pin == evicted)
+            for turn in turns[:last + 1]:
+                self._active_kv_undo.pop(turn.req_key, None)
+            turns = turns[last + 1:]
+        if failed is not None:
+            turns = [t for t in turns if t.req_key != failed]
+        if not turns or now - turns[-1].ts > self._active_kv_ttl_s:
+            self._anonymous_kv.pop(key, None)
+            for turn in turns:
+                self._active_kv_undo.pop(turn.req_key, None)
+            return
+
+        compacted: list[_KvTurn] = []
+        tokens = 0
+        for turn in turns:
+            prev = compacted[-1] if compacted else None
+            continuous = (prev is not None and prev.server == turn.server
+                          and turn.first_ts - prev.ts <= self._active_kv_ttl_s)
+            tokens = max(tokens, turn.tokens) if continuous else turn.tokens
+            if (prev is not None and prev.req_key is None
+                    and turn.req_key is None):
+                if len(compacted) == 1:
+                    # No earlier pending request can change the settled base.
+                    turn.tokens = tokens
+                    compacted[0] = turn
+                    continue
+                if continuous and prev.pin == turn.pin:
+                    # Behind a pending request, keep only this run's own peak.
+                    # Earlier charges can still roll back or be evicted by pin.
+                    prev.tokens = max(prev.tokens, turn.tokens)
+                    prev.ts = turn.ts
+                    continue
+            compacted.append(turn)
+        turns = compacted
+        if turns[0].req_key is None and turns[0].server is None:
+            # A retired worker has no base to restore.
+            turns = turns[1:]
+        if not turns:
+            self._anonymous_kv.pop(key, None)
+            return
+        self._kv_turns[key] = turns
+        for turn in turns:
+            self._kv_by_pin.setdefault(turn.pin, set()).add(key)
+        latest = turns[-1]
+        if latest.server is not None:
+            self._active_kv_convs[key] = (latest.server, tokens, latest.ts)
+            self._server_active_kv[latest.server] += tokens
+        if old is None or old[2] != latest.ts:
+            heapq.heappush(self._kv_expiry, (latest.ts, key))
+        # Bound stale heap entries even when a single hot key is refreshed.
+        if len(self._kv_expiry) > 2 * len(self._kv_turns) + 64:
+            self._kv_expiry = [(v[-1].ts, k) for k, v in self._kv_turns.items()]
+            heapq.heapify(self._kv_expiry)
+
+    def _record_active_kv(self,
+                          kv_key: Optional[str],
+                          server: str,
+                          tokens: Optional[int],
+                          req_key: Optional[object] = None,
+                          now: Optional[float] = None,
+                          pin: Optional[str] = None) -> None:
+        if self._active_kv_ttl_s <= 0 or not self._max_sessions:
+            return
+        ts = time.monotonic() if now is None else now
+        self._expire_active_kv(ts)
+        if not kv_key:
+            if tokens is None:
+                return
+            # The coordinator cannot match anonymous prefixes. Charge each
+            # placement independently, even when a request ID is reused.
+            if len(self._anonymous_kv) >= self._max_sessions:
+                oldest, _ = self._anonymous_kv.popitem(last=False)
+                self._settle_active_kv(oldest, ts, evicted=oldest)
+            kv_key = f"anonymous:{uuid.uuid4().hex}"
+            self._anonymous_kv[kv_key] = None
+        turn = _KvTurn(pin or kv_key, server, max(int(tokens or 1), 1), ts, ts,
+                       req_key)
+        self._kv_turns.setdefault(kv_key, []).append(turn)
+        if req_key is not None:
+            self._active_kv_undo[req_key] = kv_key
+        self._settle_active_kv(kv_key, ts)
+
+    def _finish_active_kv(self, req_key: Optional[object],
+                          success: bool) -> None:
+        key = self._active_kv_undo.pop(req_key, None)
+        if key is None:
+            return
+        if success:
+            for turn in self._kv_turns[key]:
+                if turn.req_key == req_key:
+                    turn.req_key = None
+                    break
+        self._settle_active_kv(key,
+                               time.monotonic(),
+                               failed=None if success else req_key)
+
+    def _inc_inflight_req(self, req_key: Optional[object], server: str) -> None:
+        if req_key is None:
+            return
+        self._server_inflight_reqs[server] += 1
+        self._req_inflight_server[req_key] = server
+
+    def _dec_inflight_req(self, req_key: Optional[object]) -> None:
+        if req_key is None:
+            return
+        server = self._req_inflight_server.pop(req_key, None)
+        if server is not None and server in self._server_inflight_reqs:
+            self._server_inflight_reqs[server] = max(
+                0, self._server_inflight_reqs[server] - 1)
+
+    def _select_active_kv_least_loaded(self,
+                                       exclude_server: Optional[str] = None
+                                       ) -> Optional[str]:
+        candidates = [s for s in self._servers if s != exclude_server]
+        if not candidates:
+            return None
+        now = time.monotonic()
+        self._expire_active_kv(now)
+        kvs = {s: self._server_active_kv.get(s, 0) for s in candidates}
+        # Always use in-flight request count (identical dimension in coordinator & standalone).
+        infs = {s: self._server_inflight_reqs.get(s, 0) for s in candidates}
+        avg_kv = max(sum(kvs.values()) / len(candidates), 1.0)
+        avg_inf = max(sum(infs.values()) / len(candidates), 1.0)
+        w_inf = self._active_kv_inflight_weight
+        scores = {
+            s: (kvs[s] / avg_kv) + w_inf * (infs[s] / avg_inf)
+            for s in candidates
+        }
+        min_score = min(scores.values())
+        tied = [s for s in candidates if abs(scores[s] - min_score) <= 1e-12]
+        server = tied[self._rr_counter % len(tied)]
+        self._rr_counter += 1
+        self._active_kv_placements += 1
+        if self._active_kv_placements % 1000 == 0:
+            kv_vals = [self._server_active_kv.get(s, 0) for s in self._servers]
+            inf_vals = [
+                self._server_inflight_reqs.get(s, 0) for s in self._servers
+            ]
+            mean_kv = max(sum(kv_vals) / max(len(kv_vals), 1), 1.0)
+            logger.info(
+                f"ConversationRouter[active_kv]: placements={self._active_kv_placements} "
+                f"active_convs={len(self._active_kv_convs)} "
+                f"kv_Mtok min/avg/max={min(kv_vals)/1e6:.2f}/{mean_kv/1e6:.2f}/{max(kv_vals)/1e6:.2f} "
+                f"(max/avg={max(kv_vals)/mean_kv:.3f}) "
+                f"inflight min/max={min(inf_vals)}/{max(inf_vals)}")
+        return server
 
     # ── text extraction & block-hash prefix matching ──
 
@@ -2206,6 +2681,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._hash_trie.remove(conv_id, hashes)
         if server in self._server_sessions:
             self._server_sessions[server].discard(conv_id)
+        for key in tuple(self._kv_by_pin.get(conv_id, ())):
+            self._settle_active_kv(key, time.monotonic(), evicted=conv_id)
         self._forget_conversation_content(conv_id)
 
     # ── placement of new conversation_ids ──
@@ -2385,7 +2862,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if follow:
             server = self._session_table[match_id][0]
         else:
-            server = self._select_least_loaded(exclude_server)
+            if self._active_kv_ttl_s > 0:
+                server = self._select_active_kv_least_loaded(exclude_server)
+            else:
+                server = self._select_least_loaded(exclude_server)
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
@@ -2415,6 +2895,22 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                             "followed a matching earlier conversation")
         return server, load
 
+    def _prepare_active_kv_turn(
+        self, request: OpenAIRequest, needs_content: bool
+    ) -> tuple[Optional[int], Optional[float], Optional[int],
+               Optional[list[int]], int]:
+        """Compute backlog before hashing, then use any newly produced IDs for residency."""
+        num_tokens = block_tokens = weight = None
+        if self._follow_every_match:
+            num_tokens, block_tokens = self._request_tokens(request)
+        else:
+            weight = self._estimate_content_weight(request)
+        relayed = self._relayed_token_count(request)
+        hashes = (self._conversation_content_hashes(request)
+                  if needs_content else None)
+        kv_tokens = relayed or self._estimate_prompt_tokens_fast(request)
+        return num_tokens, block_tokens, weight, hashes, kv_tokens
+
     # ── public interface ──
 
     async def get_next_server(self,
@@ -2426,29 +2922,39 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
         conv_id = self._get_conversation_id(request)
 
-        # Explicit conversation_id: a pinned session is routed by the session
-        # table alone and never touches request content, because the GIL-bound
-        # _request_to_block_hashes would serialize the single orchestrator
-        # event loop and cap dispatch throughput. Only the request of a
-        # conversation_id without a routable server is hashed, to place it,
-        # in a thread so that the event loop keeps dispatching meanwhile.
+        # Only new or displaced sessions need prefix hashes. Prepare hashes
+        # and expensive text estimates before acquiring the placement lock.
         if conv_id:
-            num_tokens = block_tokens = weight = None
-            if self._follow_every_match:
-                num_tokens, block_tokens = self._request_tokens(request)
+            needs_content = self._needs_content(conv_id, exclude_server)
+
+            if self._active_kv_ttl_s:
+                if (needs_content or not self._follow_every_match
+                        or self.routing_key_needs_thread(request)):
+                    prepared = await asyncio.to_thread(
+                        self._prepare_active_kv_turn, request, needs_content)
+                else:
+                    prepared = self._prepare_active_kv_turn(request, False)
+                num_tokens, block_tokens, weight, content_hashes, kv_toks = prepared
             else:
-                weight = self._estimate_content_weight(request)
-            content_hashes = None
-            if self._needs_content(conv_id, exclude_server):
-                content_hashes = await asyncio.to_thread(
-                    self._conversation_content_hashes, request)
+                # Keep the disabled sticky path free of KV preparation.
+                num_tokens = block_tokens = weight = content_hashes = kv_toks = None
+                if self._follow_every_match:
+                    num_tokens, block_tokens = self._request_tokens(request)
+                else:
+                    weight = self._estimate_content_weight(request)
+                if needs_content:
+                    content_hashes = await asyncio.to_thread(
+                        self._conversation_content_hashes, request)
             async with self._lock:
                 if self._is_routable_session(conv_id, exclude_server):
                     # Sticky hit: keep the pinned server, refresh LRU only.
                     server = self._session_table[conv_id][0]
                     self._session_table.move_to_end(conv_id)
-                    previous = self._conv_num_tokens.get(conv_id)
-                    load = self._known_conversation_load(conv_id, num_tokens)
+                    previous = load = None
+                    if num_tokens is not None:
+                        previous = self._conv_num_tokens.get(conv_id)
+                        load = self._known_conversation_load(
+                            conv_id, num_tokens)
                 else:
                     # New conversation_id (or its server is gone/excluded).
                     # Placing it drops its entry: the server holds none of it.
@@ -2459,6 +2965,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 if num_tokens is not None:
                     self._record_conversation_tokens_setter(
                         id(request), conv_id, previous)
+                if kv_toks is not None:
+                    self._record_active_kv(self._get_active_kv_id(request),
+                                           server,
+                                           kv_toks,
+                                           req_key=id(request),
+                                           pin=conv_id)
+                    self._inc_inflight_req(id(request), server)
                 await self._register_request(server, request)
                 self._add_content_load(server, request,
                                        weight if load is None else load)
@@ -2466,9 +2979,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     "server_info": self._server_info.get(server, {})
                 }
 
-        # No conversation_id: content-based routing. Compute block hashes
-        # (outside the lock) for implicit prefix matching, else least-loaded.
-        block_hashes = self._request_to_block_hashes(request)
+        # Capture relayed IDs before hashing can tokenize stripped history.
+        if self._active_kv_ttl_s:
+            block_hashes, kv_toks = await asyncio.to_thread(
+                self._prepare_implicit_turn, request)
+        else:
+            block_hashes = self._request_to_block_hashes(request)
+            kv_toks = None
         weight = self._estimate_content_weight(request, block_hashes)
 
         async with self._lock:
@@ -2476,27 +2993,36 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                                                      exclude_server)
             if matched_id is not None:
                 server, _ = self._session_table[matched_id]
-                self._update_session(matched_id, server, block_hashes)
-                await self._register_request(server, request)
-                self._add_content_load(server, request, weight)
-                logger.debug(
-                    f"ConversationRouter: IMPLICIT match conv_id={matched_id} "
-                    f"-> server={server}, weight={weight}")
-                return server, {
-                    "server_info": self._server_info.get(server, {})
-                }
-
-            server = self._select_least_loaded(exclude_server)
-            if server is None:
-                raise ValueError(
-                    f"No available servers after excluding {exclude_server}")
+                pin = matched_id
+            else:
+                server = (self._select_active_kv_least_loaded(exclude_server)
+                          if kv_toks is not None else
+                          self._select_least_loaded(exclude_server))
+                if server is None:
+                    raise ValueError(
+                        f"No available servers after excluding {exclude_server}"
+                    )
+                pin = self._generate_implicit_id()
             await self._register_request(server, request)
             self._add_content_load(server, request, weight)
-            implicit_id = self._generate_implicit_id()
-            self._update_session(implicit_id, server, block_hashes)
-            logger.debug(f"ConversationRouter: FALLBACK conv_id={implicit_id} "
-                         f"-> server={server}, weight={weight}")
+            self._update_session(pin, server, block_hashes)
+            if kv_toks is not None:
+                self._inc_inflight_req(id(request), server)
+                self._record_active_kv(pin,
+                                       server,
+                                       kv_toks,
+                                       req_key=id(request),
+                                       pin=pin)
+            logger.debug(
+                f"ConversationRouter: {'IMPLICIT match' if matched_id is not None else 'FALLBACK'} "
+                f"conv_id={pin} -> server={server}, weight={weight}")
             return server, {"server_info": self._server_info.get(server, {})}
+
+    def _prepare_implicit_turn(self,
+                               request: OpenAIRequest) -> tuple[list[int], int]:
+        relayed = self._relayed_token_count(request)
+        hashes = self._request_to_block_hashes(request)
+        return hashes, relayed or self._estimate_prompt_tokens_fast(request)
 
     async def finish_request(self,
                              request: OpenAIRequest,
@@ -2507,10 +3033,15 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         async with self._lock:
             server = await self._unregister_request(request)
             self._remove_content_load(server, request)
-            self._finish_conversation_tokens(id(request), success)
-            loads = {s: self._get_content_load(s) for s in self._servers}
-            logger.debug(f"ConversationRouter: FINISH server={server}, "
-                         f"content_loads={loads}")
+            if self._conv_tokens_undo:
+                self._finish_conversation_tokens(id(request), success)
+            if self._active_kv_ttl_s:
+                self._dec_inflight_req(id(request))
+                self._finish_active_kv(id(request), success)
+            if logger.is_debug_enabled():
+                loads = {s: self._get_content_load(s) for s in self._servers}
+                logger.debug(f"ConversationRouter: FINISH server={server}, "
+                             f"content_loads={loads}")
 
     # -- coordinator-path: conversation_id-only sticky routing --
     # The coordinator has no request object, so per-request load is tracked by an
@@ -2522,7 +3053,24 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
     @property
     def routing_key_is_cpu_bound(self) -> bool:
-        return self._follow_every_match
+        return self._follow_every_match or self._active_kv_ttl_s > 0
+
+    def routing_key_needs_thread(self, request: OpenAIRequest) -> bool:
+        if not self._follow_every_match and not self._active_kv_ttl_s:
+            return False
+        if isinstance(request, ChatCompletionRequest):
+            if request.prompt_token_ids is not None:
+                return False
+            if not self._follow_every_match:
+                if self._relayed_token_count(request) is not None:
+                    return False
+                params = request.disaggregated_params
+                if (params is not None
+                        and params.request_type == "generation_only"
+                        and params.ctx_usage is not None
+                        and params.ctx_usage.prompt_tokens > 0):
+                    return False
+        return True
 
     def routing_key(self, request: OpenAIRequest):
         """The conversation_id (or None); no tokenization on the worker.
@@ -2531,21 +3079,31 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         ``{"conversation_id", "num_tokens"}`` with a character-count token
         estimate for the backlog load, also for a request without a
         conversation_id, so that every request counts in tokens.
+        With ``active_kv_ttl_s > 0``: carries ``active_kv_tokens`` and true
+        ``active_kv_id`` so the coordinator maintains per-server active resident
+        KV totals without changing in-flight request-count load tracking.
         """
-        conv_id = self._get_conversation_id(request)
-        if not self._follow_every_match:
-            return conv_id
-        num_tokens, _ = self._request_tokens(request)
-        return {"conversation_id": conv_id, "num_tokens": num_tokens}
+        if not self._follow_every_match and not self._active_kv_ttl_s:
+            return self._get_conversation_id(request)
+        return self._conversation_key(request, include_content=False)
 
     def content_routing_key(self, request: OpenAIRequest) -> dict:
         """Routing key carrying the content needed to place a new conversation."""
-        key = {
-            "conversation_id": self._get_conversation_id(request),
-            "block_hashes": self._conversation_content_hashes(request),
-        }
+        return self._conversation_key(request, include_content=True)
+
+    def _conversation_key(self, request: OpenAIRequest, include_content: bool):
+        key = {"conversation_id": self._get_conversation_id(request)}
+        relayed = (self._relayed_token_count(request)
+                   if self._active_kv_ttl_s > 0 else None)
+        if include_content:
+            key["block_hashes"] = self._conversation_content_hashes(request)
         if self._follow_every_match:
-            key["num_tokens"], key["block_tokens"] = self._request_tokens(
+            key["num_tokens"], block_tokens = self._request_tokens(request)
+            if include_content:
+                key["block_tokens"] = block_tokens
+        if self._active_kv_ttl_s > 0:
+            key["active_kv_id"] = self._get_active_kv_id(request)
+            key["active_kv_tokens"] = relayed or self._estimate_prompt_tokens_fast(
                 request)
         return key
 
@@ -2560,20 +3118,23 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         placement needs the request content.
         """
         conv_id = routing_key
-        content_hashes = num_tokens = block_tokens = None
+        content_hashes = num_tokens = block_tokens = active_kv_tokens = active_kv_id = None
         if isinstance(routing_key, dict):
             conv_id = routing_key.get("conversation_id")
             content_hashes = routing_key.get("block_hashes")
             num_tokens = routing_key.get("num_tokens")
             block_tokens = routing_key.get("block_tokens")
+            active_kv_tokens = routing_key.get("active_kv_tokens")
+            active_kv_id = routing_key.get("active_kv_id")
         self._validate_servers_available()
         async with self._lock:
             load = previous = None
             if conv_id and self._is_routable_session(conv_id, exclude_server):
                 server = self._session_table[conv_id][0]
                 self._session_table.move_to_end(conv_id)
-                previous = self._conv_num_tokens.get(conv_id)
-                load = self._known_conversation_load(conv_id, num_tokens)
+                if num_tokens is not None:
+                    previous = self._conv_num_tokens.get(conv_id)
+                    load = self._known_conversation_load(conv_id, num_tokens)
             elif conv_id:
                 if (content_hashes is None
                         and self._needs_content(conv_id, exclude_server)):
@@ -2583,12 +3144,25 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                                                         num_tokens,
                                                         block_tokens)
             else:
-                server = self._select_least_loaded(exclude_server)
+                if self._active_kv_ttl_s > 0:
+                    server = self._select_active_kv_least_loaded(exclude_server)
+                else:
+                    server = self._select_least_loaded(exclude_server)
                 if server is None:
                     raise ValueError(
                         f"No available servers after excluding {exclude_server}"
                     )
                 load = num_tokens
+            if self._active_kv_ttl_s:
+                req_handle = ("req_id", req_id) if req_id is not None else None
+                kv_toks = (active_kv_tokens
+                           if active_kv_tokens is not None else num_tokens)
+                self._record_active_kv(active_kv_id or conv_id,
+                                       server,
+                                       kv_toks,
+                                       req_key=req_handle,
+                                       pin=conv_id)
+                self._inc_inflight_req(req_handle, server)
             # The backlog when the key carries a token count, else 1
             # (request-count load: there is no request object at the
             # coordinator). Keyed by the disagg req_id -- the sole id crossing
@@ -2609,7 +3183,12 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if req_id is None:
             return
         async with self._lock:
-            self._finish_conversation_tokens(("req_id", req_id), success)
+            if self._conv_tokens_undo:
+                self._finish_conversation_tokens(("req_id", req_id), success)
+            if self._active_kv_ttl_s:
+                req_handle = ("req_id", req_id)
+                self._finish_active_kv(req_handle, success)
+                self._dec_inflight_req(req_handle)
             pending = self._coord_pending.pop(req_id, None)
             if pending is None:
                 return
@@ -2649,11 +3228,14 @@ class CoordinatorDelegatingRouter(Router):
     service needs no worker-specific branching.
     """
 
-    def __init__(self,
-                 coordinator_url: str,
-                 local_router: "Router",
-                 role: str,
-                 request_timeout_s: float = 5.0):
+    def __init__(
+            self,
+            coordinator_url: str,
+            local_router: "Router",
+            role: str,
+            request_timeout_s: float = 5.0,
+            session_provider: Optional[Callable[[],
+                                                CoordinatorSession]] = None):
         # Intentionally NOT calling Router.__init__: this is a thin proxy whose
         # server-pool state lives on the wrapped local router (see __getattr__).
         # coordinator_url may be a TCP URL or unix:/path (UDS avoids the TCP
@@ -2672,7 +3254,11 @@ class CoordinatorDelegatingRouter(Router):
                                   if self.pooled else request_timeout_s)
         # Ask /select for the output-length prediction (output_length_prediction).
         self._predict_output_length = False
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session: Optional[CoordinatorSession] = None
+        # The coordinator session of the owner, which signs the requests with the
+        # owner's key and closes the session; without one this router opens and
+        # closes an unsigned session of its own.
+        self._session_provider = session_provider
         # A pooled seat is a hard admission cap released only by its /finish: the pooled
         # queue is unbounded, and each finish is retried until the coordinator would have
         # expired the reservation itself.
@@ -2706,7 +3292,9 @@ class CoordinatorDelegatingRouter(Router):
         return getattr(self._local, name)
 
     @property
-    def session(self) -> aiohttp.ClientSession:
+    def session(self) -> CoordinatorSession:
+        if self._session_provider is not None:
+            return self._session_provider()
         if self._session is None:
             from tensorrt_llm.serve.disagg_coordinator import \
                 make_coordinator_session
@@ -2790,7 +3378,7 @@ class CoordinatorDelegatingRouter(Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         # Offload routing_key() to a worker thread only for routers that perform
         # CPU-bound work (such as tokenization or block hashing).
-        if self._local.routing_key_is_cpu_bound:
+        if self._local.routing_key_needs_thread(request):
             key = await asyncio.to_thread(self._local.routing_key, request)
         else:
             key = self._local.routing_key(request)
@@ -3111,10 +3699,12 @@ class CoordinatorDelegatingRouter(Router):
                 else:
                     delay = min(delay,
                                 COORDINATOR_POOLED_FINISH_MAX_RETRY_DELAY_S)
+                    # A malformed finish is never taken; a refused signature (401,
+                    # for example while clocks are apart) may be taken later.
                     give_up = (isinstance(e, _CoordinatorFinishError)
-                               and 400 <= e.status < 500) or (time.monotonic() +
-                                                              delay
-                                                              >= give_up_at)
+                               and 400 <= e.status < 500
+                               and e.status != 401) or (time.monotonic() + delay
+                                                        >= give_up_at)
                 if give_up:
                     logger.warning(
                         f"CoordinatorDelegatingRouter finish failed after "
@@ -3146,6 +3736,100 @@ class CoordinatorDelegatingRouter(Router):
         await self._local.close()
 
 
+_BUILTIN_ROUTER_NAMES = frozenset(
+    {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+_CUSTOM_ROUTERS_LOCK = threading.RLock()
+_CUSTOM_ROUTERS: dict[str, type[Router]] = {}
+
+
+def _is_dunder_identifier(name: str) -> bool:
+    return len(name) >= 4 and name.startswith("__") and name.endswith("__")
+
+
+def _validate_custom_router_cls(router_cls: object, name: str) -> type[Router]:
+    if (not isinstance(router_cls, type) or not issubclass(router_cls, Router)
+            or router_cls is Router or inspect.isabstract(router_cls)):
+        raise ValueError(
+            f"Custom router {name!r} must be a concrete subclass of Router, "
+            f"got {router_cls!r}")
+    return router_cls
+
+
+def register_router(
+    name: str,
+    router_cls: Optional[type[Router]] = None,
+    *,
+    overwrite: bool = False,
+) -> Callable[[type[Router]], type[Router]] | type[Router]:
+    """Register a custom :class:`Router` subclass for :func:`create_router`.
+
+    Can be used directly (``register_router("my_router", MyRouter)``) or as a
+    class decorator (``@register_router("my_router")``). Built-in router names
+    are reserved and cannot be overwritten.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Custom router name must be a non-empty string")
+    normalized = name.strip().lower()
+    if ":" in normalized:
+        raise ValueError(f"Custom router name {name!r} must not contain ':' "
+                         "(reserved for module:Class plugin specs)")
+    if normalized in _BUILTIN_ROUTER_NAMES:
+        raise ValueError(f"Cannot override built-in router type {normalized!r}")
+
+    def _register(cls: type[Router]) -> type[Router]:
+        validated = _validate_custom_router_cls(cls, name)
+        with _CUSTOM_ROUTERS_LOCK:
+            if normalized in _CUSTOM_ROUTERS and not overwrite:
+                raise ValueError(
+                    f"Custom router {normalized!r} is already registered; "
+                    "pass overwrite=True to replace it")
+            _CUSTOM_ROUTERS[normalized] = validated
+        return validated
+
+    if router_cls is not None:
+        return _register(router_cls)
+    return _register
+
+
+def unregister_router(name: str) -> None:
+    """Remove a previously registered custom router by name (no-op if absent)."""
+    if not isinstance(name, str) or not name.strip():
+        return
+    with _CUSTOM_ROUTERS_LOCK:
+        _CUSTOM_ROUTERS.pop(name.strip().lower(), None)
+
+
+def get_registered_routers() -> dict[str, type[Router]]:
+    """Return a shallow copy of the registered custom router classes."""
+    with _CUSTOM_ROUTERS_LOCK:
+        return dict(_CUSTOM_ROUTERS)
+
+
+def _load_router_plugin(spec: str) -> type[Router]:
+    """Load and validate an external ``module.path:ClassName`` router plugin."""
+    module_path, sep, class_name = spec.partition(":")
+    module_parts = module_path.split(".") if module_path else []
+    if (not sep or not module_parts or not class_name or ":" in class_name
+            or not all(part.isidentifier() and not _is_dunder_identifier(part)
+                       for part in module_parts)
+            or not class_name.isidentifier()
+            or _is_dunder_identifier(class_name)):
+        raise ValueError(
+            f"Invalid custom router plugin spec {spec!r}; expected "
+            "'package.module:ClassName'")
+    try:
+        module = importlib.import_module(module_path)
+    except Exception as exc:
+        raise ValueError(
+            f"Failed to import custom router module {module_path!r} "
+            f"for {spec!r}: {exc}") from exc
+    if not hasattr(module, class_name):
+        raise ValueError(
+            f"Custom router class {class_name!r} not found in module "
+            f"{module_path!r}")
+    return _validate_custom_router_cls(getattr(module, class_name), spec)
+
+
 def create_router(
     router_config: Optional[RouterConfig],
     servers: Optional[List[str]],
@@ -3154,34 +3838,57 @@ def create_router(
     server_preparation_func: Optional[Callable[[str], Awaitable[None]]] = None,
     disagg_node_id: int = 0,
 ) -> Router:
-    """Factory function to create different types of router instances.
+    """Factory function to create built-in or registered custom router instances.
 
     Args:
-        router_type (str): Type of router to create. Supported values:
-            - "round_robin": Creates a RoundRobinRouter (default)
-            - "load_balancing": Creates a LoadBalancingRouter, which balances requests or tokens across instances
-            - "kv_cache_aware": Creates a KvCacheAwareRouter, which balances requests across instances additionally based on KV cache hits
-        servers: List of server URLs
+        router_config: Router configuration specifying ``type`` (built-in name,
+            registered custom name via :func:`register_router`, or external
+            ``module.path:ClassName`` plugin spec) and ``args``.
+        servers: List of server URLs.
+        metadata_server_cfg: Optional metadata server configuration.
+        metadata_server: Optional initialized metadata server mapping.
+        server_preparation_func: Optional async preparation hook per server.
+        disagg_node_id: Disaggregated orchestrator node index.
 
     Returns:
-        Router: An instance of the requested router type
+        Router: An instance of the requested router type.
 
     Raises:
-        ValueError: If an unsupported router type is provided
+        ValueError: If an unsupported or invalid router type/configuration is provided.
     """
-    router_map = {
+    router_map: dict[str, type[Router]] = {
         "round_robin": RoundRobinRouter,
         "load_balancing": LoadBalancingRouter,
         "kv_cache_aware": KvCacheAwareRouter,
         "conversation": ConversationRouter,
     }
     router_type = router_config.type if router_config else "round_robin"
-    router_class = router_map.get(router_type.lower())
+    if not isinstance(router_type, str) or not router_type.strip():
+        raise ValueError(f"Unsupported router type: {router_type!r}")
+    router_type_stripped = router_type.strip()
+    router_key = router_type_stripped.lower()
+    with _CUSTOM_ROUTERS_LOCK:
+        router_class = router_map.get(router_key) or _CUSTOM_ROUTERS.get(
+            router_key)
+        custom_names = sorted(_CUSTOM_ROUTERS.keys())
+    if router_class is None and ":" in router_type_stripped:
+        router_class = _load_router_plugin(router_type_stripped)
 
     if router_class is None:
-        raise ValueError(f"Unsupported router type: {router_type}. "
-                         f"Supported types are: {list(router_map.keys())}")
-    extra_args = router_config.args.copy() if router_config else {}
+        supported = list(router_map.keys()) + custom_names
+        raise ValueError(
+            f"Unsupported router type: {router_type}. "
+            f"Supported types are: {supported} (or 'module.path:ClassName')")
+    extra_args = dict(router_config.args) if router_config else {}
+    if "args" in extra_args:
+        raise ValueError("Place router options directly under router, "
+                         "without a nested args mapping")
+    if not (isinstance(router_class, type)
+            and issubclass(router_class, ConversationRouter)):
+        for key in ("active_kv_ttl_s", "active_kv_inflight_weight"):
+            if key in extra_args:
+                raise ValueError(f"{key} requires the conversation router, "
+                                 f"got {router_type}")
     if extra_args.get("max_requests_per_server") is not None:
         if router_class is not LoadBalancingRouter:
             raise ValueError("max_requests_per_server needs the load_balancing "

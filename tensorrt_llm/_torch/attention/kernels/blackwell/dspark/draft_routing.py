@@ -358,6 +358,8 @@ class DSparkDraftRoutingKernel:
                     if rank == 0:
                         tables[t, 2, cta] = expert
                         tables[t, 3, cta] = cta * tile + count
+                        for padding_idx in cutlass.range(count, tile):
+                            tables[t, 1, cta * tile + padding_idx] = cutlass.Int32(-1)
                     permuted = cta * tile + rank
                     tables[t, 0, thread] = permuted
                     tables[t, 1, permuted] = thread // self.top_k

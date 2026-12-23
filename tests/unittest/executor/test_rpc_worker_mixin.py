@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
@@ -25,9 +27,9 @@ import pytest
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.rpc_worker_mixin import RpcWorkerMixin
-from tensorrt_llm.executor.utils import ErrorResponse, RequestError
+from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejectedError
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
-from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
+from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -40,7 +42,7 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
     Args:
         send_fails: Whether the RPC send fails instead of returning an error reply.
     """
-    proxy = RpcExecutorMixin()
+    proxy = object.__new__(GenerationExecutorRpcProxy)
     proxy._results = {}
     proxy.rpc_client = MagicMock()
     proxy._get_next_client_id = MagicMock(return_value=17)
@@ -67,6 +69,7 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
 
 
 class _WorkerBaseStub:
+    await_responses_hook: Callable[[], None] | None
     submit = BaseWorker.submit
     proxy_holds_results = False  # an RPC worker keeps every request's result
 
@@ -95,11 +98,13 @@ class _WorkerBaseStub:
 
 
 class _RpcWorkerStub(RpcWorkerMixin, _WorkerBaseStub):
+    postproc_config: SimpleNamespace
+    _streaming_clients = None
     _pop_result = BaseWorker._pop_result
 
     def __init__(self, engine_responses):
         self.engine_responses = engine_responses
-        self.await_responses_hook: Callable[[], None] | None = None
+        self.await_responses_hook = None
         self.engine = SimpleNamespace(
             shutdown_event=Event(),
             execution_error=None,
@@ -135,14 +140,16 @@ class _RpcWorkerStub(RpcWorkerMixin, _WorkerBaseStub):
 class _FakeIpcQueue:
     def __init__(self, *args, **kwargs) -> None:
         self.address = "unused"
-        self.socket = SimpleNamespace(poll=lambda timeout: True)
 
     def setup_lazily(self) -> None:
         pass
 
-    def get(self) -> None:
+    def get(self, timeout: float | None = None) -> None:
         # The shutdown sentinel: the collector thread exits at once.
         return None
+
+    def close(self) -> None:
+        pass
 
 
 class _FakeProcessPool:
@@ -151,6 +158,9 @@ class _FakeProcessPool:
 
     def submit(self, *args) -> Future:
         return Future()
+
+    def shutdown(self, wait: bool = True) -> None:
+        pass
 
 
 def _start_postproc_workers(
@@ -434,7 +444,7 @@ def _transport_worker(transport: str) -> GenerationExecutorWorker:
 
 
 @pytest.mark.parametrize("transport", ["ipc", "ipc-stats-rpc", "rpc"])
-@pytest.mark.parametrize("error_type", [RequestError, RuntimeError])
+@pytest.mark.parametrize("error_type", [RequestError, RequestRejectedError, RuntimeError])
 def test_submit_rejection_preserves_transport_error_route(
     transport: str, error_type: type[Exception]
 ) -> None:
@@ -442,7 +452,10 @@ def test_submit_rejection_preserves_transport_error_route(
     request = _request(17)
     error = error_type("request rejected")
     stream_rejection = transport == "rpc" and isinstance(error, RequestError)
-    with patch.object(BaseWorker, "submit", side_effect=error) as submit:
+    with (
+        patch.object(BaseWorker, "submit", side_effect=error) as submit,
+        patch("tensorrt_llm.executor.rpc_worker_mixin.logger") as logger,
+    ):
         if stream_rejection:
             assert worker.submit(request) is None
         else:
@@ -453,11 +466,263 @@ def test_submit_rejection_preserves_transport_error_route(
     if transport == "rpc":
         errors = worker._await_response_helper.temp_error_responses
         if stream_rejection:
-            assert errors.get_nowait() == ErrorResponse(17, str(error), 17)
+            sent = errors.get_nowait()
+            assert (sent.client_id, sent.request_id) == (17, 17)
+            # A client rejection logs at debug only; any other request error
+            # keeps its error line.
+            rejected = error_type is RequestRejectedError
+            (logger.debug if rejected else logger.error).assert_called_once_with(
+                "Failed to submit request 17: request rejected"
+            )
+            (logger.error if rejected else logger.debug).assert_not_called()
+            if error_type is RequestRejectedError:
+                # It keeps its type, so the server logs a client error, but
+                # carries no traceback that would keep the request alive.
+                assert type(sent.error_msg) is RequestRejectedError
+                assert str(sent.error_msg) == "request rejected"
+                assert sent.error_msg.__traceback__ is None
+            else:
+                assert sent.error_msg == "request rejected"
         assert errors.empty()
         assert worker._response_queue.empty()
     else:
         assert worker._response_queue is None
+
+
+def test_postproc_collector_stops_promptly_after_unauthenticated_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Postproc collector uses bounded get() and exits on shutdown after invalid frames."""
+    import zmq
+
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    worker = _RpcWorkerStub([])
+    worker.postproc_config = SimpleNamespace(
+        num_postprocess_workers=1, postprocess_tokenizer_dir=None, post_processor_hook=None
+    )
+    worker._postproc_collector_stop = Event()
+    worker._postproc_futures = []
+    worker._postproc_collector_thread = None
+    worker._postproc_input_queues = None
+    worker._postproc_collector = None
+    worker._postproc_pool = None
+    raw_ctx = zmq.Context()
+    raw_push = raw_ctx.socket(zmq.PUSH)
+    raw_push.setsockopt(zmq.LINGER, 0)
+    rejected = Event()
+    cycled_after_reject = Event()
+    collector_errors: list[BaseException] = []
+    try:
+        from queue import Empty
+
+        orig_verify_hmac = ZeroMqQueue._verify_hmac
+        orig_get = ZeroMqQueue.get
+
+        def tracked_verify_hmac(
+            queue_self: ZeroMqQueue, data: bytes | memoryview, actual_hmac: bytes | memoryview
+        ) -> bool:
+            valid = orig_verify_hmac(queue_self, data, actual_hmac)
+            if queue_self is worker._postproc_collector and not valid:
+                rejected.set()
+            return valid
+
+        def tracked_get(queue_self: ZeroMqQueue, *args: object, **kwargs: object) -> object:
+            try:
+                return orig_get(queue_self, *args, **kwargs)
+            except Empty:
+                if queue_self is worker._postproc_collector and rejected.is_set():
+                    cycled_after_reject.set()
+                raise
+            except BaseException as exc:
+                if queue_self is worker._postproc_collector:
+                    collector_errors.append(exc)
+                    cycled_after_reject.set()
+                raise
+
+        monkeypatch.setattr(ZeroMqQueue, "_verify_hmac", tracked_verify_hmac)
+        monkeypatch.setattr(ZeroMqQueue, "get", tracked_get)
+        with patch("concurrent.futures.ProcessPoolExecutor", _FakeProcessPool):
+            worker.init_postproc_workers()
+        raw_push.connect(worker._postproc_collector.address_endpoint)
+        raw_push.send(b"unauthenticated" * 16)
+        assert rejected.wait(timeout=3.0), "Collector did not verify and reject the invalid frame"
+        assert cycled_after_reject.wait(timeout=3.0), (
+            "Collector did not return from bounded get() after rejecting the invalid frame"
+        )
+        assert not collector_errors, f"Collector raised after invalid frame: {collector_errors}"
+        signed_batch = [{"request_id": 1}]
+        raw_push.send(worker._postproc_collector._prepare_data(signed_batch))
+        assert worker._response_queue.get(timeout=3.0) == signed_batch
+        assert worker._postproc_collector_thread.is_alive()
+        worker._postproc_collector_stop.set()
+        worker._postproc_collector_thread.join(timeout=3.0)
+        assert not worker._postproc_collector_thread.is_alive()
+    finally:
+        worker._postproc_collector_stop.set()
+        collector_exited = True
+        if worker._postproc_collector_thread is not None:
+            if (
+                worker._postproc_collector_thread.is_alive()
+                and worker._postproc_collector is not None
+            ):
+                try:
+                    raw_push.send(worker._postproc_collector._prepare_data(None), flags=zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    pass
+            worker._postproc_collector_thread.join(timeout=3.0)
+            collector_exited = not worker._postproc_collector_thread.is_alive()
+            worker._postproc_collector_thread = None
+        raw_push.close()
+        raw_ctx.term()
+        for queue in worker._postproc_input_queues or []:
+            if queue.socket is not None:
+                queue.socket.setsockopt(zmq.LINGER, 0)
+            queue.close()
+        worker._postproc_input_queues = None
+        if worker._postproc_collector is not None:
+            if collector_exited:
+                if worker._postproc_collector.socket is not None:
+                    worker._postproc_collector.socket.setsockopt(zmq.LINGER, 0)
+                worker._postproc_collector.close()
+            else:
+                worker._postproc_collector.abandon_on_del()
+            worker._postproc_collector = None
+        worker._postproc_pool = None
+
+
+def test_shutdown_postproc_workers_defers_close_when_collector_still_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Started collector owns final close on both delayed-read and pre-stop error exits."""
+    import threading
+
+    import zmq
+
+    from tensorrt_llm.executor import ipc as ipc_module
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
+
+    orig_ipc_queue = ipc_module.IpcQueue
+    orig_close = ZeroMqQueue.close
+
+    def make_ipc_queue(*args: object, **kwargs: object) -> object:
+        if kwargs.get("name") == "rpc_worker_postproc_collector":
+            return orig_ipc_queue(*args, **kwargs)
+        return _FakeIpcQueue(*args, **kwargs)
+
+    def _run_case(error_before_stop: bool) -> None:
+        in_get = Event()
+        release_get = Event()
+        in_excepthook = Event()
+        release_excepthook = Event()
+        close_threads: list[threading.Thread] = []
+        collector_thread: threading.Thread | None = None
+        orig_join = None
+        collector = None
+
+        worker = _RpcWorkerStub([])
+        worker.postproc_config = SimpleNamespace(
+            num_postprocess_workers=1, postprocess_tokenizer_dir=None, post_processor_hook=None
+        )
+        worker._postproc_collector_stop = Event()
+        worker._postproc_futures = []
+        worker._postproc_collector_thread = None
+        worker._postproc_input_queues = None
+        worker._postproc_collector = None
+        worker._postproc_pool = None
+
+        def tracked_get(queue_self: ZeroMqQueue, timeout: float | None = None) -> None:
+            nonlocal collector_thread
+            if queue_self is worker._postproc_collector:
+                collector_thread = threading.current_thread()
+                in_get.set()
+                if error_before_stop:
+                    raise RuntimeError("simulated collector recv error")
+                release_get.wait(5.0)
+                return None
+            return None
+
+        def tracked_close(queue_self: ZeroMqQueue) -> None:
+            if queue_self is worker._postproc_collector:
+                caller = threading.current_thread()
+                owner = collector_thread or worker._postproc_collector_thread
+                close_threads.append(caller)
+                if caller is not owner:
+                    return
+            if queue_self.socket is not None:
+                queue_self.socket.setsockopt(zmq.LINGER, 0)
+            orig_close(queue_self)
+
+        orig_excepthook = threading.excepthook
+
+        def tracked_excepthook(args: threading.ExceptHookArgs) -> None:
+            owner = collector_thread or worker._postproc_collector_thread
+            if args.thread is owner:
+                in_excepthook.set()
+                release_excepthook.wait(5.0)
+                return
+            orig_excepthook(args)
+
+        with monkeypatch.context() as mp:
+            mp.setattr("tensorrt_llm.executor.ipc.IpcQueue", make_ipc_queue)
+            mp.setattr("concurrent.futures.ProcessPoolExecutor", _FakeProcessPool)
+            mp.setattr(ZeroMqQueue, "get", tracked_get)
+            mp.setattr(ZeroMqQueue, "close", tracked_close)
+            if error_before_stop:
+                mp.setattr(threading, "excepthook", tracked_excepthook)
+            try:
+                worker.init_postproc_workers()
+                collector = worker._postproc_collector
+                if collector_thread is None:
+                    collector_thread = worker._postproc_collector_thread
+                assert collector is not None and collector_thread is not None
+                assert in_get.wait(timeout=2.0), "collector did not enter get()"
+                if error_before_stop:
+                    assert in_excepthook.wait(timeout=2.0), "collector did not enter excepthook"
+
+                orig_join = collector_thread.join
+                mp.setattr(
+                    collector_thread,
+                    "join",
+                    lambda timeout=None: orig_join(timeout=0.05),
+                )
+
+                worker.shutdown_postproc_workers()
+                assert collector_thread.is_alive()
+                assert worker._postproc_collector_thread is collector_thread
+                if not error_before_stop:
+                    assert close_threads == [], "shutdown closed live collector socket cross-thread"
+                    assert collector.socket is not None and collector.context is not None
+                else:
+                    assert all(t is collector_thread for t in close_threads)
+
+                release_get.set()
+                release_excepthook.set()
+                orig_join(timeout=3.0)
+                assert not collector_thread.is_alive()
+                assert close_threads == [collector_thread]
+                assert collector.socket is None and collector.context is None
+            finally:
+                release_get.set()
+                release_excepthook.set()
+                worker._postproc_collector_stop.set()
+                owner = collector_thread or worker._postproc_collector_thread
+                if owner is not None:
+                    join_fn = orig_join if orig_join is not None else owner.join
+                    join_fn(timeout=3.0)
+                owner_exited = owner is None or not owner.is_alive()
+                worker._postproc_input_queues = None
+                if collector is not None:
+                    if owner_exited:
+                        if collector.socket is not None or collector.context is not None:
+                            if collector.socket is not None:
+                                collector.socket.setsockopt(zmq.LINGER, 0)
+                            orig_close(collector)
+                    else:
+                        collector.abandon_on_del()
+
+    _run_case(error_before_stop=False)
+    _run_case(error_before_stop=True)
 
 
 @pytest.mark.parametrize("rpc_enabled", [False, True], ids=["ipc", "rpc"])
@@ -478,3 +743,137 @@ def test_successful_submit_does_not_emit_error(rpc_enabled: bool) -> None:
         assert worker._response_queue.empty()
     else:
         assert worker._response_queue is None
+
+
+class _Payload(bytearray):
+    """A pickled request whose release a weak reference can see."""
+
+
+@pytest.mark.parametrize("ingress", ["direct", "batched", "protobuf"])
+@pytest.mark.parametrize("error_type", [RequestError, RequestRejectedError])
+def test_worker_main_logs_a_rejected_submit_at_debug(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[RequestError], ingress: str
+) -> None:
+    """worker_main's IPC request loop answers a refused submit with an ErrorResponse.
+
+    Once that response is taken, nothing holds the refused request, in any
+    ingress format, while the worker waits for its next one, which it serves.
+    """
+    import pickle
+
+    import tensorrt_llm.executor.worker as worker_mod
+    import tensorrt_llm.executor.zmq_wire.worker_bridge as worker_bridge
+    from tensorrt_llm.executor.ipc import RawServeEngineFrame
+    from tensorrt_llm.executor.utils import WorkerCommIpcAddrs
+
+    frames = {}  # each protobuf frame's bytes and the request they decode to
+    held = []  # weak references to what the worker must release
+
+    def wrap(request: GenerationRequest) -> object:
+        if ingress == "batched":
+            payload = _Payload(pickle.dumps(request))
+            if request.id == 17:
+                held.append(weakref.ref(payload))
+            return [payload]
+        if ingress == "protobuf":
+            data = b"frame-%d" % request.id
+            frames[data] = request
+            return RawServeEngineFrame(data)
+        return request
+
+    monkeypatch.setattr(
+        worker_bridge,
+        "worker_decode_raw_frame",
+        lambda data, *args, **kwargs: iter([frames.pop(data)]),
+    )
+    requests = Queue()
+    for item in (wrap(_request(17)), wrap(_request(18)), None):
+        requests.put(item)
+    del item
+    errors = Queue()
+    seen = []
+    submitted = []
+
+    class _Queue:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.hmac_key = b""
+
+        def get(self) -> object:
+            if requests.qsize() == 2:  # the worker waits after the refusal
+                # The response thread takes the refused request's response.
+                sent = errors.get_nowait()
+                error = sent.error_msg
+                seen.append((sent.client_id, sent.request_id, type(error), str(error)))
+                seen.append(error.__traceback__ is None)
+                del sent, error
+                gc.collect()
+                seen.append(all(ref() is None for ref in held))
+            return requests.get_nowait()
+
+        def put(self, item: object) -> None:
+            pass
+
+        def notify_with_retry(self, message: object) -> bool:
+            return True
+
+    class _Worker:
+        def __init__(self, **kwargs: object) -> None:
+            self.engine = SimpleNamespace()
+            self._await_response_helper = SimpleNamespace(temp_error_responses=errors)
+
+        def __enter__(self) -> "_Worker":
+            return self
+
+        def __exit__(self, *exc_info: object) -> bool:
+            return False
+
+        def block_subordinates(self) -> None:
+            pass
+
+        def set_result_queue(self, queue: object) -> None:
+            pass
+
+        def submit(self, request: GenerationRequest) -> None:
+            if request.id == 17:
+                held.append(weakref.ref(request))
+                raise error_type("request rejected")
+            submitted.append(request.id)
+
+    comm = SimpleNamespace(barrier=lambda: None, allgather=lambda value: [value])
+    monkeypatch.delenv("TLLM_ENGINE_PROTO_MODE", raising=False)
+    monkeypatch.setattr(worker_mod, "mpi_comm", lambda: comm)
+    monkeypatch.setattr(worker_mod, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(worker_mod, "set_mpi_session_cpp", lambda comm: None)
+    monkeypatch.setattr(worker_mod, "IpcQueue", _Queue)
+    monkeypatch.setattr(worker_mod, "FusedIpcQueue", _Queue)
+    logger = MagicMock()
+    monkeypatch.setattr(worker_mod, "logger", logger)
+
+    worker_mod.worker_main(
+        worker_queues=WorkerCommIpcAddrs(
+            request_queue_addr=("inproc://requests", b""),
+            worker_init_status_queue_addr=("inproc://status", b""),
+            result_queue_addr=("inproc://results", b""),
+        ),
+        log_level="error",
+        worker_cls=_Worker,
+        ready_signal="READY",
+    )
+
+    # The exception crosses to the proxy, so a rejection keeps its type; a
+    # rejection is a fresh copy, without the traceback that holds the request.
+    rejected = error_type is RequestRejectedError
+    assert seen == [(17, 17, error_type, "request rejected"), rejected, True]
+    assert errors.empty() and submitted == [18]
+    # A client rejection logs at debug only; any other request error keeps
+    # its error line and traceback.
+    assert logger.debug.called == rejected
+    if rejected:
+        logger.debug.assert_called_once_with("Request 17 rejected: request rejected")
+        logger.error.assert_not_called()
+    else:
+        first, second = logger.error.call_args_list
+        assert first.args == ("submit request failed: request rejected",)
+        traceback_text = second.args[0]
+        assert traceback_text.startswith("Traceback") and 'File "' in traceback_text
+        assert traceback_text.rstrip().endswith("RequestError: request rejected")

@@ -447,7 +447,7 @@ class NVLinkOneSided(Communication):
         one dispatch and one combine kernel in which every pushed 16-byte vector
         carries its own arrival, so neither direction waits for a completion
         flag or a system fence. Where every EP rank supports it, it takes every
-        step without EPLB statistics whose busiest rank sends at most
+        step (with or without EPLB statistics) whose busiest rank sends at most
         ``sentinel_max_tokens`` tokens and whose payloads are in the instance's
         ``sentinel_payload_format``; the fence transport takes the other
         steps. It needs SM100, SM103 or SM107, at most 64 EP ranks, BF16 expert
@@ -496,11 +496,6 @@ class NVLinkOneSided(Communication):
                 hidden_size and dtype.
         """
         super().__init__(mapping)
-        if mapping.has_cp_helix():
-            raise ValueError(
-                "NVLinkOneSided does not support Helix context parallelism because "
-                "its MNNVL communicator covers only the tensor-parallel group"
-            )
 
         if self.mapping.world_size != self.ep_size:
             raise RuntimeError("Currently NVLinkOneSided only supports pure EP for MoE.")
@@ -891,8 +886,7 @@ class NVLinkOneSided(Communication):
         token_final_scales: Optional[torch.Tensor],
         eplb_local_stats: Optional[torch.Tensor],
     ) -> bool:
-        """Whether the sentinel transport carries this step: few enough tokens, no
-        EPLB statistics and payloads in the instance's format.
+        """Return whether sentinel carries this step (with or without EPLB statistics).
 
         Args:
             runtime_max_tokens_per_rank: Tokens of the busiest rank in this step.
@@ -902,17 +896,14 @@ class NVLinkOneSided(Communication):
                 format, else None.
             token_final_scales: [local_num_tokens, top_k] routing weights, 4-byte or bf16;
                 None when the step carries none.
-            eplb_local_stats: EPLB statistics to gather, or None.
+            eplb_local_stats: Optional 1D int32 EPLB statistics to gather, or None.
 
         Depends only on values every rank passes alike, so all ranks take the
         same transport.
         """
+        del eplb_local_stats
         row = self._sentinel_row
-        if (
-            row is None
-            or runtime_max_tokens_per_rank > self.sentinel_max_tokens
-            or eplb_local_stats is not None
-        ):
+        if row is None or runtime_max_tokens_per_rank > self.sentinel_max_tokens:
             return False
 
         def row_bytes(tensor: Optional[torch.Tensor]) -> int:
@@ -1251,8 +1242,12 @@ class NVLinkOneSided(Communication):
         )
 
     def get_eplb_gathered_statistics(self) -> Optional[torch.Tensor]:
-        """
-        Return gathered EPLB statistics from the last dispatch, if available.
+        """Return gathered EPLB statistics from the last dispatch, if available.
+
+        On fence steps, each source rank writes its own row remotely. If the
+        active rank mask excludes a source, its row can keep counts from an
+        earlier dispatch. On sentinel steps, the receiver copies every peer's
+        row out of its landing set into the sentinel gathered-stats region.
         """
         assert self.enable_eplb, "EPLB is not enabled"
         return self._dispatch_state.get("eplb_gathered_stats")
@@ -1434,10 +1429,12 @@ class NVLinkOneSided(Communication):
         if addend is not None and addend_ready is not None:
             torch.cuda.current_stream().wait_event(addend_ready)
         out = torch.empty((local_num_tokens, hidden), dtype=payload.dtype, device=payload.device)
+        target_ranks, send_indices = metadata
         return pull_reduce(
             payload[self.ep_rank],
             peer_payload[self.ep_rank],
-            *metadata,
+            target_ranks,
+            send_indices,
             self.ep_rank,
             out,
             addend,

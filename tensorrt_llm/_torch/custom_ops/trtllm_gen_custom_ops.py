@@ -15,6 +15,7 @@
 
 import os
 from abc import abstractmethod
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
@@ -38,8 +39,8 @@ if TYPE_CHECKING:
 _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
     "TRTLLM_GEN_MOE_AUTOTUNE_DUMMY_DISTRIBUTION")
 # Distribution names control the *shape* of the autotune dummy topk
-# (random vs balanced). Whether the dummy targets the local expert shard
-# or all experts is decided by the caller via the `use_dp` argument:
+# (auto, random, or balanced). Whether the dummy targets the local expert
+# shard or all experts is decided by the caller via the `use_dp` argument:
 #
 #   use_dp=True — mimics load-balanced DEP (Attention DP + MoE EP).
 #   The system globally holds `ep_size * runtime_max_tokens_per_rank`
@@ -55,31 +56,102 @@ _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
 #   experts, so only ~1/ep_size of slots hit local experts. m_local per
 #   local expert = `num_tokens * top_k / num_experts`.
 #
-# The same `use_dp` flag also drives `round_rule` in each runner's
-# `get_dynamic_tensor_specs`. The autotuner sees `x` = the kernel m-dim
-# of the input buffer (= the inflated A2A recv pool when use_dp=True,
+#   auto (default) — selects round-robin or seeded random routing by load.
+#   For ungrouped routing, auto uses balanced round-robin in [16, 512]
+#   tokens/expert on both precomputed top-k and routing_logits paths.
+#   Outside [16, 512], ungrouped auto uses seeded random routing.
+#   For grouped routing, auto uses balanced round-robin at >= 16 tokens/expert
+#   on precomputed top-k and seeded random routing on routing_logits.
+#   Explicit balanced shapes precomputed top-k only; routing_logits stays random.
+#
+# The same `use_dp` flag also drives `_map_moe_num_tokens_to_bucket` in each
+# runner's `get_dynamic_tensor_specs`. The autotuner sees `x` = the kernel
+# m-dim of the input buffer (= the inflated A2A recv pool when use_dp=True,
 # = per-rank tokens when use_dp=False) and must map it to one of the
 # m_values profile buckets. The mapping:
 #
-#   1. Round to last power of 2 (FP4 block-scale with decode_tuning: keep counts
-#      below 8, round counts up to 128 down to a multiple of 8).
-#   2. If use_dp=True, deflate by ep_size to assume the avg-case
+#   1. If use_dp=True, deflate by ep_size to assume the avg-case
 #      perfectly-distributed per-rank load `runtime_max_tokens_per_rank`.
-#   3. If the result still exceeds MAX_PROFILE_BUCKET (8192) and the
+#   2. If the result still exceeds MAX_PROFILE_BUCKET (8192) and the
 #      caller appended a `tune_max_num_tokens` bucket past it, route
 #      there — the caller added that bucket precisely so the kernel
 #      gets timed at runtime scale instead of being clamped to 8192.
-#   4. Otherwise clamp into the small pow2 ladder, then apply any ascending
-#      `split_rows` boundaries (`b <= r < deflated -> r + 1`) so rows above a
-#      native-kernel row cutoff are tuned separately on the cubin path.
+#   3. For FP4 block-scale with decode_tuning: keep counts below 8, round
+#      counts up to 128 down to a multiple of 8.
+#   4. Otherwise map into the half-octave ladder above 128 (powers of 2 plus
+#      1.5 * 2^k midpoints: 192, 384, 768, 1536, 3072, 6144).
+#      Floor counts <= 128 and pure-EP counts (use_dp=False, ep_size > 1).
+#      Above 128, pick the nearest ladder bucket by geometric midpoint when no
+#      `split_rows` cutoff lies inside [a, c).
+#      Apply ascending `split_rows` cutoffs (`b <= r < deflated -> r + 1`) so
+#      rows past a native cutoff tune separately.
+_AUTO = "auto"
+_ROUTING_KEY_VERSION = "v2"
 _BALANCED = "balanced"
 _RANDOM = "random"
+_AUTO_BALANCED_MIN_TOKENS_PER_EXPERT = 16
+# Shared heuristic: 2x the largest supported tile width (256 on FP4/MxE4m3;
+# FP8/BF16 cap at 128, other runners at 64).
+_AUTO_BALANCED_MAX_TOKENS_PER_EXPERT = 512
 
 
 @cache
 def _dummy_distribution() -> str:
     """The dummy distribution, read once: every runner keys on it."""
-    return os.environ.get(_MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV, _RANDOM).lower()
+    return os.environ.get(_MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV, _AUTO).lower()
+
+
+def _get_moe_num_tokens_buckets(
+        max_profile_bucket: int = 8192) -> Tuple[int, ...]:
+    """Return power-of-2 buckets up to max_profile_bucket plus 1.5 * 2^k
+    half-octave midpoints above 128."""
+    pow2 = list(get_last_power_of_2_num_tokens_buckets(max_profile_bucket))
+    midpoints = [
+        b + b // 2 for b in pow2
+        if b >= 128 and (b + b // 2) <= max_profile_bucket
+    ]
+    return tuple(sorted(set(pow2) | set(midpoints)))
+
+
+def _map_moe_num_tokens_to_bucket(
+        x: int,
+        ep_size: int,
+        use_dp: bool,
+        tune_max_num_tokens: int,
+        max_profile_bucket: int = 8192,
+        decode_tuning: bool = False,
+        split_rows: Tuple[int, ...] = (),
+) -> int:
+    """Map runtime input rows ``x`` to one of the runner's profile buckets."""
+    deflated = x // ep_size if use_dp else x
+    if (deflated > max_profile_bucket
+            and tune_max_num_tokens > max_profile_bucket):
+        return tune_max_num_tokens
+    if decode_tuning and deflated < 8:
+        b = max(1, deflated)
+    elif decode_tuning and deflated <= 128:
+        b = deflated // 8 * 8
+    else:
+        lo = min(max(1, last_positive_power_of_2(deflated)), max_profile_bucket)
+        if deflated <= 128 or lo >= max_profile_bucket:
+            b = lo
+        else:
+            mid = lo + lo // 2
+            hi = lo * 2
+            if mid <= max_profile_bucket:
+                a, c = (lo, mid) if deflated < mid else (mid, hi)
+            else:
+                a, c = (lo, hi)
+            if (c <= max_profile_bucket and (use_dp or ep_size <= 1)
+                    and deflated * deflated >= a * c
+                    and not any(a <= r < c for r in split_rows)):
+                b = c
+            else:
+                b = a
+    for r in split_rows:
+        if 0 < r < max_profile_bucket and b <= r < deflated:
+            b = r + 1
+    return b
 
 
 def _routing_key(num_experts: int, use_dp: bool, routing_method_type: int,
@@ -91,8 +163,11 @@ def _routing_key(num_experts: int, use_dp: bool, routing_method_type: int,
     # where the op's own calls get its int value.
     groups = tuple(None if group is None else int(group)
                    for group in (n_group, topk_group))
+    # Bump _ROUTING_KEY_VERSION whenever the bucket ladder or a dummy generator
+    # changes so caches saved under an earlier policy miss and retune.
+    dist_key = f"{_dummy_distribution()}_{_ROUTING_KEY_VERSION}"
     return (int(num_experts), bool(use_dp), int(routing_method_type), *groups,
-            _dummy_distribution())
+            dist_key)
 
 
 class _TrtllmGenMoERunner(TunableRunner):
@@ -159,8 +234,10 @@ def prepare_dummy_topk_and_hook(
         base_tuning_config: Base tuning config to add hook to
         top_k: Number of top experts to select
         num_experts: Total number of experts
-        local_num_experts: Number of experts owned by this rank (for the
-            balanced dummy-topk stride; ignored by the random distribution)
+        local_num_experts: Number of experts owned by this rank; defines the
+            local-shard expert count and `auto`-mode load threshold when
+            `use_dp=True` (unused for pure-EP `use_dp=False` dummy routing,
+            which spans all `num_experts`).
         hidden_states_index: Index of hidden_states in input_tensors list (default: 2)
         local_expert_offset: First global expert id owned by this rank;
             used to translate local-shard indices back to global ids
@@ -183,18 +260,20 @@ def prepare_dummy_topk_and_hook(
 
     need_dummy_topk = (topk_weights is not None or topk_ids is not None)
     autotune_distribution = _dummy_distribution()
-    supported_distributions = {_BALANCED, _RANDOM}
+    supported_distributions = {_AUTO, _BALANCED, _RANDOM}
     if autotune_distribution not in supported_distributions:
         raise ValueError(
             f"Unsupported {_MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV}={autotune_distribution!r}; "
             f"expected one of {sorted(supported_distributions)}")
-    is_balanced = autotune_distribution == _BALANCED
     # Caller-supplied flag: under Attention DP + MoE EP each rank's autotune
     # dummy carries `runtime_max_tokens_per_rank` rows whose top_k slots
     # all target the local expert shard (the perfectly-distributed
     # post-A2A state). Under pure EP (use_dp=False) the dummy spans all
     # experts and only ~1/ep_size of slots hit local.
     is_local = use_dp
+    is_grouped_routing = (n_group is not None and n_group > 1
+                          and topk_group is not None
+                          and 1 <= topk_group < n_group)
 
     def pad_with_remote_dummy_experts(topk_ids_local: torch.Tensor,
                                       device: torch.device) -> torch.Tensor:
@@ -208,6 +287,28 @@ def prepare_dummy_topk_and_hook(
         return torch.cat(
             [topk_ids_local,
              remote.unsqueeze(0).expand(num_tokens, -1)], dim=1)
+
+    def _make_round_robin_topk_ids(num_tokens: int, n_target: int, k_fill: int,
+                                   device: torch.device) -> torch.Tensor:
+        stride = max(1, n_target // k_fill)
+        base = torch.arange(k_fill, device=device, dtype=torch.int32) * stride
+        token_idx = torch.arange(num_tokens, device=device,
+                                 dtype=torch.int32).unsqueeze(1)
+        return (base + token_idx) % n_target
+
+    def _auto_uses_balanced(num_tokens: int, n_target: int,
+                            k_fill: int) -> bool:
+        if n_target <= 0:
+            return False
+        slots = num_tokens * k_fill
+        if slots < _AUTO_BALANCED_MIN_TOKENS_PER_EXPERT * n_target:
+            return False
+        # Keep grouped precomputed routing balanced above 512; ungrouped
+        # prefill above 512 returns to seeded random routing.
+        if (not is_grouped_routing
+                and slots > _AUTO_BALANCED_MAX_TOKENS_PER_EXPERT * n_target):
+            return False
+        return True
 
     def make_balanced_dummy_topk(
             num_tokens: int,
@@ -244,13 +345,8 @@ def prepare_dummy_topk_and_hook(
             f"make_balanced_dummy_topk requires num_experts>={top_k} in "
             f"the global regime; got num_experts={num_experts}")
         k_fill = min(top_k, n_target)
-        stride = max(1, min(local_num_experts, n_target // k_fill))
-        if stride * k_fill > n_target:
-            stride = max(1, n_target // k_fill)
-        base = torch.arange(k_fill, device=device, dtype=torch.int32) * stride
-        token_idx = torch.arange(num_tokens, device=device,
-                                 dtype=torch.int32).unsqueeze(1)
-        topk_ids = (base + token_idx) % n_target
+        topk_ids = _make_round_robin_topk_ids(num_tokens, n_target, k_fill,
+                                              device)
         if is_local:
             topk_ids = topk_ids + local_expert_offset
             if k_fill < top_k:
@@ -264,13 +360,20 @@ def prepare_dummy_topk_and_hook(
     def make_selected_dummy_topk(
             num_tokens: int,
             device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-        if is_balanced:
+        if autotune_distribution == _BALANCED:
             return make_balanced_dummy_topk(num_tokens, device)
-        # Random regime: `is_local` decides whether the dummy topk
-        # targets only local experts (DEP) or spans all experts (pure EP).
-        # The local path bypasses `routing_method.apply` and does a plain
-        # `torch.topk` on per-rank logits, since the model's routing
-        # method emits global indices and would have to be re-projected.
+        if autotune_distribution == _AUTO:
+            n_target = local_num_experts if is_local else num_experts
+            k_fill = min(top_k, n_target)
+            if _auto_uses_balanced(num_tokens, n_target, k_fill):
+                return make_balanced_dummy_topk(num_tokens, device)
+        # Random regime (explicit `random`, `auto` at m_local < 16, or
+        # ungrouped `auto` at m_local > 512):
+        # `is_local` decides whether the dummy topk targets only local experts
+        # (DEP) or spans all experts (pure EP). The local path bypasses
+        # `routing_method.apply` and does a plain `torch.topk` on per-rank
+        # logits, since the model's routing method emits global indices and
+        # would have to be re-projected.
         return make_routing_dummy_topk(num_tokens, device)
 
     def make_routing_method(device: torch.device) -> "BaseMoeRoutingMethod":
@@ -284,13 +387,20 @@ def prepare_dummy_topk_and_hook(
         if routing_method_type == RoutingMethodType.DeepSeekV3:
             # Zero correction bias: sigmoid(logits) is in (0, 1), so a unit-normal
             # bias dominates scores and collapses dummy routing onto ~top_k experts.
+            has_explicit_groups = (n_group is not None and n_group > 1
+                                   and topk_group is not None
+                                   and topk_group > 0)
+            eff_n_group = n_group if has_explicit_groups else 1
+            eff_topk_group = topk_group if has_explicit_groups else 1
+            eff_scaling = (1.0 if routed_scaling_factor is None else
+                           routed_scaling_factor)
             routing_cls_kwargs.update({
                 'n_group':
-                n_group,
+                eff_n_group,
                 'topk_group':
-                topk_group,
+                eff_topk_group,
                 'routed_scaling_factor':
-                routed_scaling_factor,
+                eff_scaling,
                 'is_fused':
                 False,  # fuse_routing_kernel
                 'callable_e_score_correction_bias':
@@ -312,15 +422,46 @@ def prepare_dummy_topk_and_hook(
         return ROUTING_METHOD_TYPE_TO_CLASS[routing_method_type](
             top_k=top_k, **routing_cls_kwargs)
 
-    def make_dummy_routing_logits(num_tokens: int,
-                                  device: torch.device) -> torch.Tensor:
+    def make_random_dummy_routing_logits(
+            num_tokens: int,
+            device: torch.device,
+            dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         gen = torch.Generator(device=device)
         gen.manual_seed(num_tokens)
         return torch.randn(num_tokens,
                            num_experts,
-                           dtype=torch.bfloat16,
+                           dtype=dtype,
                            device=device,
                            generator=gen)
+
+    def make_dummy_routing_logits(
+            num_tokens: int,
+            device: torch.device,
+            dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        if (autotune_distribution == _AUTO and not is_grouped_routing
+                and num_experts >= top_k
+                and _auto_uses_balanced(num_tokens, num_experts, top_k)):
+            target_ids = _make_round_robin_topk_ids(num_tokens, num_experts,
+                                                    top_k, device)
+            gen = torch.Generator(device=device)
+            gen.manual_seed(num_tokens)
+            # Place every selected logit in [4, 6] above every base logit in
+            # [-6, -4]; this leaves a ~0.96 sigmoid margin over
+            # e_score_correction_bias without overflowing fp16/bf16.
+            logits = (torch.rand(num_tokens,
+                                 num_experts,
+                                 dtype=dtype,
+                                 device=device,
+                                 generator=gen) * 2.0 - 6.0)
+            selected = torch.linspace(6.0,
+                                      4.0,
+                                      top_k,
+                                      dtype=dtype,
+                                      device=device).unsqueeze(0).expand(
+                                          num_tokens, -1)
+            logits.scatter_(1, target_ids.long(), selected)
+            return logits
+        return make_random_dummy_routing_logits(num_tokens, device, dtype)
 
     def make_routing_dummy_topk(
         num_tokens: int,
@@ -374,9 +515,12 @@ def prepare_dummy_topk_and_hook(
                                       device=device)
             return topk_weights, topk_ids
         routing_method = make_routing_method(device)
-        logits = make_dummy_routing_logits(num_tokens, device)
+        logits = make_random_dummy_routing_logits(num_tokens, device)
         topk_ids, topk_weights = routing_method.apply(logits)
         return topk_weights.to(torch.bfloat16), topk_ids
+
+    routing_logits_dtype = (routing_logits.dtype
+                            if routing_logits is not None else torch.bfloat16)
 
     # Create dummy topk tensors for precomputed top-k scenario
     if need_dummy_topk:
@@ -386,12 +530,11 @@ def prepare_dummy_topk_and_hook(
         # Don't pass routing_logits to avoid C++ warning about all three being provided
         routing_logits_for_tuner = None
     else:
-        # Normal routing: need routing_logits, topk will be computed by kernel
-        if routing_logits is None:
-            routing_logits_for_tuner = make_dummy_routing_logits(
-                hidden_states.shape[0], hidden_states.device)
-        else:
-            routing_logits_for_tuner = routing_logits
+        # Normal routing: always synthesize seeded dummy logits (preserving
+        # caller dtype) so warmup constant/skewed logits never collapse
+        # profiling on matching-row buckets.
+        routing_logits_for_tuner = make_dummy_routing_logits(
+            hidden_states.shape[0], hidden_states.device, routing_logits_dtype)
         topk_weights_for_tuner = topk_weights
         topk_ids_for_tuner = topk_ids
         assert topk_weights_for_tuner is None
@@ -403,9 +546,10 @@ def prepare_dummy_topk_and_hook(
         """Supply per-bucket dummy routing for every profiled bucket.
 
         AutoTuner._prepare_input_tensors fills int top-k by repeating the tuned
-        call's rows and overwrites bf16 weights with random values, so the hook
-        restores the initial pair on a matching row count and generates a
-        seeded pair for resized buckets.
+        call's rows and overwrites float tensors (bf16 weights, routing logits)
+        with unseeded random values via ConstraintSpec, so the hook restores
+        the initial tensor(s) on a matching row count and generates seeded
+        dummy tensor(s) for resized buckets.
         """
         current_num_tokens = inputs[hidden_states_index].shape[0]
 
@@ -420,10 +564,15 @@ def prepare_dummy_topk_and_hook(
                         current_num_tokens, inputs[hidden_states_index].device)
             # Note: routing_logits is None in attention DP, no need to adjust
             assert inputs[0] is None
-        # Recreate routing logits if token count changed
-        elif inputs[0] is None or inputs[0].shape[0] != current_num_tokens:
-            inputs[0] = make_dummy_routing_logits(
-                current_num_tokens, inputs[hidden_states_index].device)
+        # Recreate routing logits for every profiled bucket (ConstraintSpec
+        # already resized inputs[0] to current_num_tokens with unseeded values).
+        else:
+            if current_num_tokens == hidden_states.shape[0]:
+                inputs[0] = routing_logits_for_tuner
+            else:
+                inputs[0] = make_dummy_routing_logits(
+                    current_num_tokens, inputs[hidden_states_index].device,
+                    routing_logits_dtype)
 
         return inputs
 
@@ -882,7 +1031,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if decode_tuning:
             # Decode steps run multiples of (1 + draft length) tokens: an exact
             # bucket below 8 and one per multiple of 8 up to 128.
@@ -896,23 +1045,15 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
         def round_rule(x: int) -> int:
-            # See the module-level distribution comment for the use_dp
-            # / ep_size deflation and tune_max_num_tokens fall-through.
-            deflated = x // ep_size if use_dp else x
-            if (deflated > MAX_PROFILE_BUCKET
-                    and tune_max_num_tokens > MAX_PROFILE_BUCKET):
-                return tune_max_num_tokens
-            if decode_tuning and deflated < 8:
-                b = max(1, deflated)
-            elif decode_tuning and deflated <= 128:
-                b = deflated // 8 * 8
-            else:
-                value = last_positive_power_of_2(deflated)
-                b = min(max(1, value), MAX_PROFILE_BUCKET)
-            for r in split_rows:
-                if 0 < r < MAX_PROFILE_BUCKET and b <= r < deflated:
-                    b = r + 1
-            return b
+            return _map_moe_num_tokens_to_bucket(
+                x,
+                ep_size=ep_size,
+                use_dp=use_dp,
+                tune_max_num_tokens=tune_max_num_tokens,
+                max_profile_bucket=MAX_PROFILE_BUCKET,
+                decode_tuning=decode_tuning,
+                split_rows=split_rows,
+            )
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,
@@ -1692,19 +1833,18 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
         def round_rule(x: int) -> int:
-            # See the module-level distribution comment for the use_dp
-            # / ep_size deflation and tune_max_num_tokens fall-through.
-            deflated = x // ep_size if use_dp else x
-            if (deflated > MAX_PROFILE_BUCKET
-                    and tune_max_num_tokens > MAX_PROFILE_BUCKET):
-                return tune_max_num_tokens
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+            return _map_moe_num_tokens_to_bucket(
+                x,
+                ep_size=ep_size,
+                use_dp=use_dp,
+                tune_max_num_tokens=tune_max_num_tokens,
+                max_profile_bucket=MAX_PROFILE_BUCKET,
+            )
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,
@@ -1930,6 +2070,12 @@ class MxE4m3MxE2m1BlockScaleMoEInputs:
 
 class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
 
+    # TRTLLM-Gen config IDs are nonnegative. Keep the tile in the usual
+    # position so the selected tactic also identifies the reusable table.
+    DRAFT_TACTIC = [8, -2]
+    # Include the full DSpark k=5 graph buckets alongside power-of-two rows.
+    DRAFT_ROWS = (8, 10, 16, 20, 32, 40)
+
     runner_dict = dict()
     tuning_config = None
 
@@ -1949,7 +2095,8 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
                  tune_max_num_tokens: int = 8192,
                  use_dp: bool = False,
                  do_finalize: bool = True,
-                 cute_fc2_rows: int = 0):
+                 cute_fc2_rows: int = 0,
+                 sm103_draft_moe: bool = False):
 
         self.num_experts = num_experts
         self.top_k = top_k
@@ -1967,6 +2114,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.use_dp = use_dp
         # MoEDecodeOptions.cute_fc2_rows of the calling model (decode_moe.cute_fc2_opt_in).
         self.cute_fc2_rows = cute_fc2_rows
+        self.sm103_draft_moe = sm103_draft_moe
 
         self.tuning_config = MxE4m3MxE2m1BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
@@ -1986,6 +2134,45 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.act_type,
         )
 
+    def _draft_geometry(self) -> bool:
+        return (self.sm103_draft_moe and not self.use_dp
+                and self.num_experts == self.local_num_experts == 128
+                and self.local_expert_offset == 0 and self.top_k == 3
+                and self.intermediate_size == 640
+                and self.valid_intermediate_size == 576
+                and self.valid_hidden_size in (None, 5120)
+                and self.act_type == ActType_TrtllmGen.SwiGlu)
+
+    def tactic_space_key(self) -> Optional[Tuple]:
+        if not self.do_finalize and self._draft_geometry():
+            return ("sm103_draft_moe", self.cute_fc2_rows)
+        return None
+
+    @classmethod
+    def _draft_bucket(cls, rows: int) -> int:
+        return max((m for m in cls.DRAFT_ROWS if m <= rows),
+                   default=cls.DRAFT_ROWS[0])
+
+    @classmethod
+    def _draft_layout(cls, rows: int, tables: Optional[torch.Tensor],
+                      tiles: Tuple[int, ...]) -> bool:
+        if tables is not None:
+            return rows == 8 and 8 in tiles
+        return cls.DRAFT_ROWS[0] <= rows <= cls.DRAFT_ROWS[-1]
+
+    def _supports_draft(self, args: MxE4m3MxE2m1BlockScaleMoEInputs) -> bool:
+        x = args.hidden_states
+        return (self._draft_geometry() and x.is_cuda and x.ndim == 2
+                and x.shape[1] == 5120 and x.dtype == torch.float8_e4m3fn
+                and args.gemm1_bias is None and args.gemm2_bias is None
+                and args.gemm1_alpha is None and args.gemm1_beta is None
+                and args.topk_ids is not None and args.topk_weights is not None
+                and args.topk_ids.dtype == torch.int32
+                and args.topk_weights.dtype == torch.bfloat16
+                and torch.cuda.get_device_capability(x.device) == (10, 3)
+                and getattr(torch.ops.trtllm, "dsv4_draft_moe_sm103",
+                            None) is not None)
+
     def get_runner(self):
         instance_key = (self.act_type, True)
         if instance_key not in MxE4m3MxE2m1BlockScaleMoERunner.runner_dict:
@@ -2001,6 +2188,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         output: Optional[torch.Tensor] = None,
         routing_tables: Optional[torch.Tensor] = None,
         routing_tiles: Tuple[int, ...] = (),
+        is_profiling: bool = False,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """``run_moe``'s output, or ``run_moe_ext``'s list when un-finalized or
         given ``routing_tables`` ([tiles, 5, width] int32 of local experts)."""
@@ -2012,6 +2200,37 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
 
         args = MxE4m3MxE2m1BlockScaleMoEInputs(*inputs)
 
+        selected = tactic == self.DRAFT_TACTIC
+        if ((selected or tactic == [-1, -1]) and not self.do_finalize
+                and output is None and self._supports_draft(args)
+                and self._draft_layout(args.hidden_states.shape[0],
+                                       routing_tables, routing_tiles)):
+            table = (None if routing_tables is None else
+                     routing_tables[routing_tiles.index(8)])
+            try:
+                return list(
+                    torch.ops.trtllm.dsv4_draft_moe_sm103(
+                        args.hidden_states, args.hidden_states_scale,
+                        args.gemm1_weights, args.gemm1_weights_scale,
+                        args.gemm2_weights, args.gemm2_weights_scale,
+                        args.gemm1_clamp_limit, args.topk_ids,
+                        args.topk_weights, self.local_expert_offset,
+                        self.local_num_experts, table))
+            except NotImplementedError:
+                # A regular forward can reuse a cached tactic inside autotune().
+                # Only candidate profiling must reject the fallback timing.
+                if selected and is_profiling:
+                    raise
+        if selected:
+            # Never pass the private config ID to the TRTLLM-Gen runner.
+            tactic = [-1, -1]
+        if self._draft_geometry():
+            # A cached TRTLLM-Gen tactic also requires TMA-aligned weights.
+            # contiguous() preserves the offset of an already contiguous view.
+            if args.gemm1_weights.data_ptr() % 32:
+                args = replace(args, gemm1_weights=args.gemm1_weights.clone())
+            if args.gemm2_weights.data_ptr() % 32:
+                args = replace(args, gemm2_weights=args.gemm2_weights.clone())
         kernel_runner = self.get_runner()
 
         def layout(num_experts, local_expert_offset, routing=True):
@@ -2102,6 +2321,11 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
             self.valid_intermediate_size or self.intermediate_size,
         )
 
+        if (not self.do_finalize and self._supports_draft(args)
+                and self._draft_layout(num_tokens, None, ())
+                and args.gemm1_weights.data_ptr() % 32 == 0
+                and args.gemm2_weights.data_ptr() % 32 == 0):
+            tactics.append(self.DRAFT_TACTIC)
         return tactics
 
     @classmethod
@@ -2114,19 +2338,18 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
         def round_rule(x: int) -> int:
-            # See the module-level distribution comment for the use_dp
-            # / ep_size deflation and tune_max_num_tokens fall-through.
-            deflated = x // ep_size if use_dp else x
-            if (deflated > MAX_PROFILE_BUCKET
-                    and tune_max_num_tokens > MAX_PROFILE_BUCKET):
-                return tune_max_num_tokens
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+            return _map_moe_num_tokens_to_bucket(
+                x,
+                ep_size=ep_size,
+                use_dp=use_dp,
+                tune_max_num_tokens=tune_max_num_tokens,
+                max_profile_bucket=MAX_PROFILE_BUCKET,
+            )
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,
@@ -2354,9 +2577,10 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         use_dp: bool = False,
         routing_tables: Optional[torch.Tensor] = None,
         routing_tiles: Optional[List[int]] = None,
-        cute_fc2_rows: int = 0) -> List[torch.Tensor]:
+        cute_fc2_rows: int = 0,
+        sm103_draft_moe: bool = False) -> List[torch.Tensor]:
     """The finalizing op with ``do_finalize``, ``routing_tables`` and ``cute_fc2_rows``
-    (``MoEDecodeOptions.cute_fc2_rows``), same tuner key: [output], or
+    (``MoEDecodeOptions.cute_fc2_rows``), [output], or
     un-finalized [gemm2 output, weights, permutation]. When ``topk_weights``
     supplies the weights buffer, its result slot is an empty [0, top_k] tensor.
     """
@@ -2378,6 +2602,7 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         use_dp=use_dp,
         do_finalize=do_finalize,
         cute_fc2_rows=cute_fc2_rows,
+        sm103_draft_moe=sm103_draft_moe,
     )
     routing_logits_for_tuner, topk_weights_for_tuner, topk_ids_for_tuner, tuning_config_with_hook = \
         prepare_dummy_topk_and_hook(
@@ -2414,12 +2639,42 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         topk_weights_for_tuner,
         topk_ids_for_tuner,
     ]
-    kernel_runner, best_tactic = tuner.choose_one(
-        "trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
-        [kernel_runner],
-        tuning_config_with_hook,
-        input_tensors,
-    )
+    op_name = "trtllm::mxe4m3_mxe2m1_block_scale_moe_runner"
+    tiles = tuple(routing_tiles or ())
+    profile_kwargs: dict[str, bool] = {}
+    if kernel_runner._draft_geometry() and (not do_finalize
+                                            or tuner.is_tuning_mode):
+        eligible = kernel_runner._supports_draft(
+            MxE4m3MxE2m1BlockScaleMoEInputs(*input_tensors))
+        if not do_finalize:
+            eligible = eligible and output is None and kernel_runner._draft_layout(
+                hidden_states.shape[0], routing_tables, tiles)
+            # Each invocation owns its runner. Ineligible calls use the
+            # standard buckets and share the standard tactic cache.
+            kernel_runner.sm103_draft_moe = eligible
+        if eligible:
+            draft_spec = DynamicTensorSpec(2, 0, kernel_runner.DRAFT_ROWS,
+                                           kernel_runner._draft_bucket)
+            draft_config = replace(
+                tuning_config_with_hook,
+                dynamic_tensor_specs=(draft_spec, ),
+                tune_max_num_tokens=kernel_runner.DRAFT_ROWS[-1])
+            if do_finalize:
+                # Generation warmup finalizes the MoE. Also time the separate
+                # unfinalized candidates that graph capture will look up.
+                draft = copy(kernel_runner)
+                draft.do_finalize = False
+                tuner.choose_one(op_name, [draft],
+                                 draft_config,
+                                 input_tensors,
+                                 is_profiling=True)
+            else:
+                tuning_config_with_hook = draft_config
+                profile_kwargs["is_profiling"] = True
+    kernel_runner, best_tactic = tuner.choose_one(op_name, [kernel_runner],
+                                                  tuning_config_with_hook,
+                                                  input_tensors,
+                                                  **profile_kwargs)
     input_tensors[0] = routing_logits
     input_tensors[-2] = topk_weights
     input_tensors[-1] = topk_ids
@@ -2428,7 +2683,7 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         tactic=[-1, -1] if best_tactic == -1 else best_tactic,
         output=output,
         routing_tables=routing_tables,
-        routing_tiles=tuple(routing_tiles or ()))
+        routing_tiles=tiles)
     if not isinstance(result, (list, tuple)):
         result = [result]
     if output is not None and do_finalize:
@@ -2474,7 +2729,8 @@ def _(routing_logits,
       use_dp=False,
       routing_tables=None,
       routing_tiles=None,
-      cute_fc2_rows=0) -> List[torch.Tensor]:
+      cute_fc2_rows=0,
+      sm103_draft_moe=False) -> List[torch.Tensor]:
     num_tokens = hidden_states.shape[0]
     hidden_size = hidden_states.shape[1]
     if do_finalize:
@@ -2640,19 +2896,18 @@ class E4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
         def round_rule(x: int) -> int:
-            # See the module-level distribution comment for the use_dp
-            # / ep_size deflation and tune_max_num_tokens fall-through.
-            deflated = x // ep_size if use_dp else x
-            if (deflated > MAX_PROFILE_BUCKET
-                    and tune_max_num_tokens > MAX_PROFILE_BUCKET):
-                return tune_max_num_tokens
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+            return _map_moe_num_tokens_to_bucket(
+                x,
+                ep_size=ep_size,
+                use_dp=use_dp,
+                tune_max_num_tokens=tune_max_num_tokens,
+                max_profile_bucket=MAX_PROFILE_BUCKET,
+            )
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,
@@ -2963,19 +3218,18 @@ class Bf16MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
         def round_rule(x: int) -> int:
-            # See the module-level distribution comment for the use_dp
-            # / ep_size deflation and tune_max_num_tokens fall-through.
-            deflated = x // ep_size if use_dp else x
-            if (deflated > MAX_PROFILE_BUCKET
-                    and tune_max_num_tokens > MAX_PROFILE_BUCKET):
-                return tune_max_num_tokens
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+            return _map_moe_num_tokens_to_bucket(
+                x,
+                ep_size=ep_size,
+                use_dp=use_dp,
+                tune_max_num_tokens=tune_max_num_tokens,
+                max_profile_bucket=MAX_PROFILE_BUCKET,
+            )
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,
@@ -3248,19 +3502,18 @@ class Bf16MoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
         def round_rule(x: int) -> int:
-            # See the module-level distribution comment for the use_dp
-            # / ep_size deflation and tune_max_num_tokens fall-through.
-            deflated = x // ep_size if use_dp else x
-            if (deflated > MAX_PROFILE_BUCKET
-                    and tune_max_num_tokens > MAX_PROFILE_BUCKET):
-                return tune_max_num_tokens
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+            return _map_moe_num_tokens_to_bucket(
+                x,
+                ep_size=ep_size,
+                use_dp=use_dp,
+                tune_max_num_tokens=tune_max_num_tokens,
+                max_profile_bucket=MAX_PROFILE_BUCKET,
+            )
 
         return (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                   TUNED_DIM,
@@ -3555,19 +3808,18 @@ class FP8FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         TUNED_DIM = 0
         MAX_PROFILE_BUCKET = 8192
 
-        m_values = get_last_power_of_2_num_tokens_buckets(MAX_PROFILE_BUCKET)
+        m_values = _get_moe_num_tokens_buckets(MAX_PROFILE_BUCKET)
         if tune_max_num_tokens > MAX_PROFILE_BUCKET:
             m_values = tuple(m_values) + (tune_max_num_tokens, )
 
         def round_rule(x: int) -> int:
-            # See the module-level distribution comment for the use_dp
-            # / ep_size deflation and tune_max_num_tokens fall-through.
-            deflated = x // ep_size if use_dp else x
-            if (deflated > MAX_PROFILE_BUCKET
-                    and tune_max_num_tokens > MAX_PROFILE_BUCKET):
-                return tune_max_num_tokens
-            value = last_positive_power_of_2(deflated)
-            return min(max(1, value), MAX_PROFILE_BUCKET)
+            return _map_moe_num_tokens_to_bucket(
+                x,
+                ep_size=ep_size,
+                use_dp=use_dp,
+                tune_max_num_tokens=tune_max_num_tokens,
+                max_profile_bucket=MAX_PROFILE_BUCKET,
+            )
 
         specs = (DynamicTensorSpec(HIDDEN_STATES_IDX,
                                    TUNED_DIM,

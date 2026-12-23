@@ -39,7 +39,7 @@ pytestmark = pytest.mark.cpu_only
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TESTS_ROOT = REPO_ROOT / "tests"
 
-SERVER_CLASSES = ("OpenAIServer", "OpenAIDisaggServer", "CoordinatorServer")
+SERVER_CLASSES = ("OpenAIServer", "OpenAIDisaggServer", "CoordinatorServer", "VisualGenServer")
 
 # Per-file sites that existed when this ratchet landed, as
 # "<enclosing function or class> <server class>" (see find_new_sites), repeated
@@ -64,7 +64,6 @@ BASELINE = {
     ],
     "tests/unittest/disaggregated/test_openai_disagg_server.py": [
         "test_create_client_does_not_register_with_server_metrics_collector OpenAIDisaggServer",
-        "test_http_cluster_storage_request_is_proxied_to_coordinator OpenAIDisaggServer",
         "test_server_keep_alive_timeout_is_passed_to_uvicorn OpenAIDisaggServer",
     ],
     "tests/unittest/disaggregated/test_openai_disagg_service.py": [
@@ -87,9 +86,6 @@ BASELINE = {
     ],
     "tests/unittest/executor/test_spec_decode_stats_payload.py": [
         "TestServerOptIn._server OpenAIServer",
-    ],
-    "tests/unittest/llmapi/apps/_test_trtllm_serve_profile.py": [
-        "server_with_mock_generator OpenAIServer",
     ],
     "tests/unittest/llmapi/apps/test_anthropic_routes.py": [
         "_batch_client OpenAIServer",

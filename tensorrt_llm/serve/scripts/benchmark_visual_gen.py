@@ -32,18 +32,22 @@ import argparse
 import asyncio
 import base64
 import gc
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
+import subprocess  # nosec B404
 import sys
+import tempfile
 import time
 import traceback
 from argparse import ArgumentParser as FlexibleArgumentParser
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Optional, Union, get_args
+from typing import Any, BinaryIO, Literal, Optional, Union, get_args
 
 import aiohttp
 import numpy as np
@@ -52,19 +56,20 @@ from pydantic import Field, PrivateAttr, ValidationError, create_model, model_va
 from tqdm.asyncio import tqdm
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
-from tensorrt_llm.serve.openai_protocol import (
-    ImageEditRequest,
-    ImageGenerationRequest,
-    MediaReferenceItem,
-    VideoGenerationRequest,
-)
-from tensorrt_llm.serve.visual_gen_metrics import (
+from tensorrt_llm.media.encoding import X264Preset
+from tensorrt_llm.serve.api.visual_gen.metrics import (
     SERVER_TIMING_HEADER,
     VISUAL_GEN_DENOISE_TIMING,
     VISUAL_GEN_GENERATION_TIMING,
     VISUAL_GEN_POST_DENOISE_TIMING,
     VISUAL_GEN_PRE_DENOISE_TIMING,
     VISUAL_GEN_TOTAL_TIMING,
+)
+from tensorrt_llm.serve.api.visual_gen.protocol import (
+    ImageEditRequest,
+    ImageGenerationRequest,
+    MediaReferenceItem,
+    VideoGenerationRequest,
 )
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
@@ -91,7 +96,7 @@ WIRE_MODEL = {
 }
 # Where the OpenAI-compatible wire spells a VisualGenParams field differently.
 # The document keeps the API's name; only the payload uses these.
-WIRE_ALIAS = {"num_images_per_prompt": "n", "image_reference": "image"}
+WIRE_ALIAS = {"num_images_per_prompt": "n"}
 
 # Reference slots the loader resolves itself, so a document can name a local file
 # relative to itself and an unreadable one fails before the run.
@@ -120,10 +125,15 @@ def _scalar_param_fields() -> dict[str, type]:
 
 SCALAR_PARAM_FIELDS = _scalar_param_fields()
 # One flag per common_params key, plus the two that carry a whole part of the document.
+# warmup_requests is workload-document-only.
 CLI_KEYS = (*SCALAR_PARAM_FIELDS, "extra_params", "requests")
 
 STAT_FUNCS = {"mean": np.mean, "median": np.median, "std": np.std, "min": np.min, "max": np.max}
 STAT_COLUMNS = tuple(STAT_FUNCS)
+X264_PRESETS = get_args(X264Preset)
+_MEDIA_CHUNK_BYTES = 1024 * 1024
+_TENSOR_FORMATS = frozenset({"safetensors", "pt"})
+CarriedMedia = tuple[str, Any, Optional[str]]
 
 PATH_DISABLED_HINT = (
     "The server refuses response_format='path' (TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1). "
@@ -165,6 +175,7 @@ class VisualGenBenchWorkload(StrictBaseModel):
 
     backend: str
     common_params: StrictBaseModel
+    warmup_requests: list[VisualGenBenchRequest] = Field(default_factory=list)
     requests: list[VisualGenBenchRequest] = Field(min_length=1)
 
 
@@ -207,8 +218,8 @@ def _reference_fields(backend: str) -> dict[str, Any]:
     """The reference slots this route carries.
 
     One reference or a list of them, in the wire form ``MediaReferenceItem``
-    declares. ``/v1/images/edits`` has a required ``image``, so its slot is
-    required here rather than checked later.
+    declares. ``/v1/images/edits`` requires an input image, which this client
+    sends as ``image_reference``, so its slot is required here.
     """
     one_or_more = Union[MediaReferenceItem, list[MediaReferenceItem]]
     required = backend == "openai-image-edits"
@@ -243,6 +254,7 @@ def _workload_model(backend: str) -> type[VisualGenBenchWorkload]:
         __base__=VisualGenBenchWorkload,
         backend=(Literal[backend], ...),
         common_params=(common, Field(default_factory=common)),
+        warmup_requests=(list[request], Field(default_factory=list)),
         requests=(list[request], Field(min_length=1)),
     )
 
@@ -264,7 +276,9 @@ class VisualGenRequestRecord(StrictBaseModel):
     from the aggregates rather than counted as zero.
     """
 
-    index: int = Field(description="Position of this request in the workload.")
+    index: int = Field(
+        description="Position of this request in the workload's requests or warmup_requests list."
+    )
     prompt: str = Field(description="The prompt text sent.")
     params: dict[str, Any] = Field(
         description="The merged parameters as sent, which is what this request measured."
@@ -296,14 +310,29 @@ class VisualGenRequestRecord(StrictBaseModel):
     end: float = Field(default=0.0, description="Seconds from the run's start to this finish.")
     client_e2e: Optional[float] = Field(
         default=None,
-        description="Seconds from sending the request until its result has been fully read "
-        "from the server. Aggregated as e2e_latency.",
+        description="Seconds from sending the request until the client reads the response, "
+        "including disk persistence under --fsync-media. Aggregated as e2e_latency.",
+    )
+    client_accepted: Optional[float] = Field(
+        default=None,
+        description="Seconds from sending the request until POST /v1/videos returns HTTP 202. "
+        "Video only.",
     )
     client_gen: Optional[float] = Field(
         default=None,
         description="Seconds from sending the request until the job first reports "
         "'postprocessing' or 'completed'. Video only, and its granularity is "
         "--poll-interval. Aggregated as gen_latency.",
+    )
+    client_terminal: Optional[float] = Field(
+        default=None,
+        description="Seconds from sending the request until status polling first reports "
+        "'completed'. Video only.",
+    )
+    client_download: Optional[float] = Field(
+        default=None,
+        description="Seconds from observing 'completed' until the client reads /content, "
+        "including disk persistence under --fsync-media. Video only.",
     )
     server_e2e: Optional[float] = Field(
         default=None,
@@ -340,6 +369,10 @@ class VisualGenRequestRecord(StrictBaseModel):
         "an image request with n > 1 has several and a single shape lets a consumer read "
         "the result without branching on the backend.",
     )
+    sha256: Optional[str] = Field(
+        default=None,
+        description="SHA-256 hex digest of the media file persisted under --fsync-media.",
+    )
     error: Optional[str] = Field(default=None, description="Why the request failed, if it did.")
 
 
@@ -348,6 +381,7 @@ class VisualGenRequestRecord(StrictBaseModel):
 SERVER_TIMING_FIELDS = tuple(
     name for name in VisualGenRequestRecord.model_fields if name.startswith("server_")
 )
+CLIENT_STAGE_TIMING_FIELDS = ("client_accepted", "client_terminal", "client_download")
 
 
 # --------------------------------------------------------------------------- #
@@ -399,7 +433,7 @@ def _merge_extra_params(base: Optional[dict], override: Any) -> Optional[dict]:
 
 
 def _merge_request(
-    common: dict[str, Any], request: VisualGenBenchRequest, index: int
+    common: dict[str, Any], request: VisualGenBenchRequest, label: str
 ) -> dict[str, Any]:
     """Overlay one request onto the common_params layer.
 
@@ -411,7 +445,7 @@ def _merge_request(
     present = sorted({"width", "height"} & set(request_raw))
     if len(present) == 1:
         raise ValueError(
-            f"requests[{index}]: got {present[0]!r} without its pair; width and height must "
+            f"{label}: got {present[0]!r} without its pair; width and height must "
             "be set together, otherwise this request silently pairs with the common_params "
             "value for the other."
         )
@@ -423,7 +457,7 @@ def _merge_request(
     return merged
 
 
-def _resolve_reference(slot: str, reference: Any, base_dir: Path, index: int) -> tuple[str, Any]:
+def _resolve_reference(slot: str, reference: Any, base_dir: Path, label: str) -> tuple[str, Any]:
     """Return ``(label, resolved)`` for one reference slot.
 
     A ``path`` is made absolute against the document's directory and opened
@@ -446,9 +480,9 @@ def _resolve_reference(slot: str, reference: Any, base_dir: Path, index: int) ->
             with path.open("rb") as handle:
                 empty = not handle.read(1)
         except OSError as e:
-            raise ValueError(f"requests[{index}]: cannot read {slot} {str(path)!r}: {e}") from e
+            raise ValueError(f"{label}: cannot read {slot} {str(path)!r}: {e}") from e
         if empty:
-            raise ValueError(f"requests[{index}]: {slot} {str(path)!r} is empty.")
+            raise ValueError(f"{label}: {slot} {str(path)!r} is empty.")
         labels.append(str(path.resolve()))
         resolved.append(item.model_copy(update={"content": str(path.resolve())}))
     return ", ".join(labels), resolved if isinstance(reference, list) else resolved[0]
@@ -472,7 +506,7 @@ def _resize_requests(
     return out
 
 
-def _resolve_prompt_file(reference: Any, base_dir: Path, index: int) -> tuple[str, str]:
+def _resolve_prompt_file(reference: Any, base_dir: Path, label: str) -> tuple[str, str]:
     """Read a prompt file, in the shapes Cosmos3's prompt files come in.
 
     A JSON object carrying ``prompt`` yields that field, serialized when it is
@@ -483,14 +517,14 @@ def _resolve_prompt_file(reference: Any, base_dir: Path, index: int) -> tuple[st
     missing or empty file fails before the run starts.
     """
     if not isinstance(reference, str):
-        raise ValueError(f"requests[{index}]: prompt_file must be a path string.")
+        raise ValueError(f"{label}: prompt_file must be a path string.")
     path = Path(reference).expanduser()
     if not path.is_absolute():
         path = base_dir / path
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as e:
-        raise ValueError(f"requests[{index}]: cannot read prompt_file {str(path)!r}: {e}") from e
+        raise ValueError(f"{label}: cannot read prompt_file {str(path)!r}: {e}") from e
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
@@ -503,20 +537,20 @@ def _resolve_prompt_file(reference: Any, base_dir: Path, index: int) -> tuple[st
         prompt = payload
     else:
         raise ValueError(
-            f"requests[{index}]: prompt_file {str(path)!r} must hold a JSON object or "
+            f"{label}: prompt_file {str(path)!r} must hold a JSON object or "
             f"text, got {type(payload).__name__}."
         )
     if not isinstance(prompt, str):
         raise ValueError(
-            f"requests[{index}]: prompt_file {str(path)!r} carries a "
+            f"{label}: prompt_file {str(path)!r} carries a "
             f"{type(prompt).__name__} 'prompt'; it must be text or a JSON object."
         )
     if not prompt.strip():
-        raise ValueError(f"requests[{index}]: prompt_file {str(path)!r} yields an empty prompt.")
+        raise ValueError(f"{label}: prompt_file {str(path)!r} yields an empty prompt.")
     return str(path.resolve()), prompt
 
 
-def _resolve_action_file(reference: Any, base_dir: Path, index: int) -> tuple[str, list]:
+def _resolve_action_file(reference: Any, base_dir: Path, label: str) -> tuple[str, list]:
     """Read a ``[T, D]`` action trajectory, the shape ``--action_json`` takes.
 
     Resolved into ``extra_params.action`` and dropped, since the server accepts
@@ -524,16 +558,16 @@ def _resolve_action_file(reference: Any, base_dir: Path, index: int) -> tuple[st
     literals out of the document and fails a malformed one before the run.
     """
     if not isinstance(reference, str):
-        raise ValueError(f"requests[{index}]: extra_params.action_file must be a path string.")
+        raise ValueError(f"{label}: extra_params.action_file must be a path string.")
     path = Path(reference).expanduser()
     if not path.is_absolute():
         path = base_dir / path
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except OSError as e:
-        raise ValueError(f"requests[{index}]: cannot read action_file {str(path)!r}: {e}") from e
+        raise ValueError(f"{label}: cannot read action_file {str(path)!r}: {e}") from e
     except json.JSONDecodeError as e:
-        raise ValueError(f"requests[{index}]: action_file {str(path)!r} is not JSON: {e}") from e
+        raise ValueError(f"{label}: action_file {str(path)!r} is not JSON: {e}") from e
     rows = payload if isinstance(payload, list) else []
     rectangular = (
         bool(rows)
@@ -547,14 +581,14 @@ def _resolve_action_file(reference: Any, base_dir: Path, index: int) -> tuple[st
     )
     if not rectangular:
         raise ValueError(
-            f"requests[{index}]: action_file {str(path)!r} must hold a non-empty [T, D] list "
+            f"{label}: action_file {str(path)!r} must hold a non-empty [T, D] list "
             f"of equal-length numeric rows."
         )
     return str(path.resolve()), rows
 
 
 def _resolve_request(
-    merged: dict[str, Any], index: int, base_dir: Path, model: type[VisualGenBenchRequest]
+    merged: dict[str, Any], label: str, base_dir: Path, model: type[VisualGenBenchRequest]
 ) -> VisualGenBenchRequest:
     """Turn one merged request into the dispatchable form.
 
@@ -566,14 +600,12 @@ def _resolve_request(
     if prompt_file is not None:
         if merged.get("prompt") is not None:
             raise ValueError(
-                f"requests[{index}]: set 'prompt' or 'prompt_file', not both — which one "
+                f"{label}: set 'prompt' or 'prompt_file', not both — which one "
                 "the run measured would depend on a precedence rule rather than the document."
             )
-        prompt_file, merged["prompt"] = _resolve_prompt_file(prompt_file, base_dir, index)
+        prompt_file, merged["prompt"] = _resolve_prompt_file(prompt_file, base_dir, label)
     if not isinstance(merged.get("prompt"), str):
-        raise ValueError(
-            f"requests[{index}]: 'prompt' (or 'prompt_file') is required and must be a string."
-        )
+        raise ValueError(f"{label}: 'prompt' (or 'prompt_file') is required and must be a string.")
 
     action_file = None
     if isinstance(merged.get("extra_params"), dict):
@@ -583,26 +615,28 @@ def _resolve_request(
         if action_file is not None:
             if extra.get("action") is not None:
                 raise ValueError(
-                    f"requests[{index}]: set extra_params 'action' or 'action_file', not both — "
+                    f"{label}: set extra_params 'action' or 'action_file', not both — "
                     "which one the run measured would depend on a precedence rule."
                 )
-            action_file, extra["action"] = _resolve_action_file(action_file, base_dir, index)
+            action_file, extra["action"] = _resolve_action_file(action_file, base_dir, label)
 
     try:
         request = model(**merged)
     except ValidationError as e:
-        raise ValueError(f"requests[{index}]: invalid request:\n{e}") from e
+        raise ValueError(f"{label}: invalid request:\n{e}") from e
 
     located: dict[str, str] = {}
     for slot in REFERENCE_KEYS:
         reference = getattr(request, slot, None)
         if reference is not None:
-            located[slot], resolved = _resolve_reference(slot, reference, base_dir, index)
+            located[slot], resolved = _resolve_reference(slot, reference, base_dir, label)
             setattr(request, slot, resolved)
 
-    if (request.width is None) != (request.height is None):
+    width = getattr(request, "width", None)
+    height = getattr(request, "height", None)
+    if (width is None) != (height is None):
         raise ValueError(
-            f"requests[{index}]: resolved width={request.width!r} height={request.height!r}; the "
+            f"{label}: resolved width={width!r} height={height!r}; the "
             "server rejects exactly one of them (HTTP 422). Set both, or neither."
         )
     if prompt_file is not None:
@@ -684,8 +718,22 @@ def load_workload(args: argparse.Namespace) -> VisualGenBenchWorkload:
         raise ValueError(f"invalid workload:\n{e}") from e
 
     common = document.common_params.model_dump(exclude_unset=True)
+    warmup_requests = [
+        _resolve_request(
+            _merge_request(common, request, f"warmup_requests[{index}]"),
+            f"warmup_requests[{index}]",
+            base_dir,
+            type(request),
+        )
+        for index, request in enumerate(document.warmup_requests)
+    ]
     requests = [
-        _resolve_request(_merge_request(common, request, index), index, base_dir, type(request))
+        _resolve_request(
+            _merge_request(common, request, f"requests[{index}]"),
+            f"requests[{index}]",
+            base_dir,
+            type(request),
+        )
         for index, request in enumerate(document.requests)
     ]
 
@@ -693,7 +741,11 @@ def load_workload(args: argparse.Namespace) -> VisualGenBenchWorkload:
         requests = _resize_requests(requests, args.num_requests)
 
     workload = document.model_copy(
-        update={"common_params": type(document.common_params)(), "requests": requests}
+        update={
+            "common_params": type(document.common_params)(),
+            "warmup_requests": warmup_requests,
+            "requests": requests,
+        }
     )
     _validate_workload(workload)
     return workload
@@ -704,22 +756,34 @@ def load_workload(args: argparse.Namespace) -> VisualGenBenchWorkload:
 # --------------------------------------------------------------------------- #
 
 
-def _validate_edit_reference(workload: VisualGenBenchWorkload) -> None:
-    """Reject an image_reference /v1/images/edits cannot take.
+def _labeled_requests(
+    workload: VisualGenBenchWorkload,
+) -> Iterator[tuple[str, VisualGenBenchRequest]]:
+    for index, request in enumerate(workload.warmup_requests):
+        yield f"warmup_requests[{index}]", request
+    for index, request in enumerate(workload.requests):
+        yield f"requests[{index}]", request
 
-    Its ``image`` follows OpenAI's schema: one string with nowhere to declare a
-    wire form, so the server reads it as base64 and refuses a path or a URL.
-    The video route's slot takes those, and a list of them.
+
+def _validate_edit_reference(workload: VisualGenBenchWorkload) -> None:
+    """Reject empty or URL ``image_reference`` entries on ``openai-image-edits``.
+
+    ``/v1/images/edits`` accepts ``image_reference`` items with ``format='path'``
+    or ``format='base64'`` and rejects ``format='url'`` with HTTP 400.
     """
     if workload.backend != "openai-image-edits":
         return
-    for index, request in enumerate(workload.requests):
+    for label, request in _labeled_requests(workload):
         reference = request.image_reference
-        if isinstance(reference, list) or reference.format != "base64":
+        items = reference if isinstance(reference, list) else [reference]
+        if not items:
             raise ValueError(
-                f"requests[{index}]: 'openai-image-edits' takes a single base64 image, so "
-                "image_reference must be one {content, format: base64} object; "
-                "/v1/images/edits accepts neither a path nor the video backend's list form."
+                f"{label}: 'openai-image-edits' requires at least one image_reference item."
+            )
+        if any(item.format == "url" for item in items):
+            raise ValueError(
+                f"{label}: 'openai-image-edits' does not support format='url' "
+                "in image_reference; use format='path' or format='base64'."
             )
 
 
@@ -731,11 +795,11 @@ def _validate_output_type(workload: VisualGenBenchWorkload) -> None:
     modality and must pass through untouched.
     """
     expected = MODALITY_BY_BACKEND[workload.backend]
-    for index, request in enumerate(workload.requests):
+    for label, request in _labeled_requests(workload):
         value = (request.extra_params or {}).get("output_type")
         if value in ("image", "video") and value != expected:
             raise ValueError(
-                f"requests[{index}]: extra_params.output_type={value!r} contradicts backend "
+                f"{label}: extra_params.output_type={value!r} contradicts backend "
                 f"{workload.backend!r} (expects {expected!r})."
             )
 
@@ -743,6 +807,44 @@ def _validate_output_type(workload: VisualGenBenchWorkload) -> None:
 def _validate_workload(workload: VisualGenBenchWorkload) -> None:
     _validate_edit_reference(workload)
     _validate_output_type(workload)
+
+
+def _encoder_params(args: argparse.Namespace) -> dict[str, Any]:
+    """Collect run-level video encoder overrides set on the CLI."""
+    params: dict[str, Any] = {}
+    if args.x264_preset is not None:
+        params["x264_preset"] = args.x264_preset
+    if args.x264_crf is not None:
+        params["x264_crf"] = args.x264_crf
+    return params
+
+
+def _validate_execution_options(args: argparse.Namespace, backend: str) -> None:
+    """Reject execution flags incompatible with the resolved backend or transport."""
+    encoder_params = _encoder_params(args)
+    if encoder_params:
+        if backend != VIDEO_BACKEND:
+            raise ValueError(
+                f"--x264-preset and --x264-crf apply only to {VIDEO_BACKEND!r}, got {backend!r}."
+            )
+        try:
+            VideoGenerationRequest(prompt="validate", **encoder_params)
+        except ValidationError as exc:
+            raise ValueError(f"Invalid x264 options: {exc}") from exc
+        if args.format is not None and args.format not in ("mp4", "auto"):
+            raise ValueError(
+                "--x264-preset and --x264-crf apply to MP4 encoding; "
+                f"incompatible with --format {args.format!r}."
+            )
+    if args.fsync_media:
+        if backend != VIDEO_BACKEND:
+            raise ValueError(f"--fsync-media applies only to {VIDEO_BACKEND!r}, got {backend!r}.")
+        if args.response_format != "file":
+            raise ValueError(
+                f"--fsync-media requires --response-format file, got {args.response_format!r}."
+            )
+        if not args.output_media_dir:
+            raise ValueError("--fsync-media requires --output-media-dir.")
 
 
 # --------------------------------------------------------------------------- #
@@ -769,6 +871,8 @@ def build_payload(
     model: str,
     response_format: str,
     output_format: Optional[str],
+    *,
+    encoder_params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build the HTTP body for one request on one backend.
 
@@ -783,21 +887,23 @@ def build_payload(
     }
     params = _params_dump(request)
 
+    # Typed fields, so the modality is named rather than sniffed.
+    for slot in REFERENCE_KEYS:
+        reference = getattr(request, slot, None)
+        if reference is None:
+            continue
+        payload[slot] = (
+            [item.model_dump(exclude_none=True) for item in reference]
+            if isinstance(reference, list)
+            else reference.model_dump(exclude_none=True)
+        )
+
     if backend == VIDEO_BACKEND:
-        # Typed fields, so the modality is named rather than sniffed.
-        for slot in REFERENCE_KEYS:
-            reference = getattr(request, slot)
-            if reference is None:
-                continue
-            payload[slot] = (
-                [item.model_dump(exclude_none=True) for item in reference]
-                if isinstance(reference, list)
-                else reference.model_dump(exclude_none=True)
-            )
         if output_format is not None:
             payload["format"] = output_format
+        if encoder_params:
+            payload.update(encoder_params)
     elif backend == "openai-image-edits":
-        payload["image"] = request.image_reference.content
         if output_format is not None:
             # ImageEditRequest's canonical name; ``format`` is only an alias.
             payload["output_format"] = output_format
@@ -895,7 +1001,7 @@ async def _dispatch_image(
     api_url: str,
     payload: dict[str, Any],
     record: VisualGenRequestRecord,
-) -> list[tuple[str, Any]]:
+) -> list[CarriedMedia]:
     """POST /v1/images/{generations,edits}: one leg, result in the response body.
 
     Returns what the response carried, for --output-media-dir to write after the
@@ -911,10 +1017,137 @@ async def _dispatch_image(
     record.success = True
     if payload["response_format"] == "path":
         record.output_paths = [item["path"] for item in body["data"]]
-        return [("path", path) for path in record.output_paths]
+        return [("path", path, None) for path in record.output_paths]
     if payload["response_format"] == "b64_json":
-        return [("bytes", base64.b64decode(item["b64_json"])) for item in body["data"]]
-    return [("url", item["url"]) for item in body["data"]]
+        return [("bytes", base64.b64decode(item["b64_json"]), None) for item in body["data"]]
+    return [("url", item["url"], None) for item in body["data"]]
+
+
+def _served_filename(response: aiohttp.ClientResponse) -> Optional[str]:
+    try:
+        disposition = response.content_disposition
+    except (LookupError, ValueError):
+        return None
+    return disposition.filename if disposition is not None else None
+
+
+def _media_suffix(
+    output_format: Optional[str], modality: str, served_name: Optional[str] = None
+) -> str:
+    if output_format and output_format != "auto":
+        return f".{output_format}"
+    if served_name and Path(served_name).suffix:
+        return Path(served_name).suffix
+    return ".mp4" if modality == "video" else ".png"
+
+
+def _open_temp_media(destination: Path) -> tuple[BinaryIO, Path]:
+    handle = tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=destination.parent,
+        prefix=f".{destination.name}.",
+        suffix=".part",
+        delete=False,
+    )
+    return handle, Path(handle.name)
+
+
+def _write_chunk(sink: BinaryIO, update: Callable[[bytes], None], chunk: bytes) -> None:
+    sink.write(chunk)
+    update(chunk)
+
+
+def _finish_media_file(sink: BinaryIO, temporary: Path, destination: Path) -> None:
+    try:
+        sink.flush()
+        os.fsync(sink.fileno())
+    finally:
+        sink.close()
+    temporary.replace(destination)
+
+
+def _discard_media_file(sink: Optional[BinaryIO], temporary: Optional[Path]) -> None:
+    try:
+        if sink is not None:
+            sink.close()
+    except OSError:
+        pass
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _ensure_writable_dir(directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=directory):
+        pass
+
+
+async def _stream_media_with_fsync(response: aiohttp.ClientResponse, destination: Path) -> str:
+    """Stream an HTTP media response to ``destination`` via a ``.part`` file with fsync.
+
+    Rejects non-identity ``Content-Encoding``, mismatched ``Content-Length``, and
+    empty bodies. Calls ``os.fsync`` before atomic rename and removes the
+    temporary file on failure or cancellation. Returns the SHA-256 hex digest.
+    """
+    encoding = response.headers.get("Content-Encoding", "identity").lower()
+    if encoding != "identity":
+        raise ValueError(f"Unsupported Content-Encoding for streamed media: {encoding!r}")
+    length_header = response.headers.get("Content-Length")
+    expected_length: Optional[int] = None
+    if length_header is not None:
+        if not length_header.isdigit():
+            raise ValueError(f"Invalid Content-Length header: {length_header!r}")
+        expected_length = int(length_header)
+
+    await asyncio.to_thread(destination.parent.mkdir, parents=True, exist_ok=True)
+    sink: Optional[BinaryIO] = None
+    temporary: Optional[Path] = None
+    finished = False
+    open_task: Optional[asyncio.Task[tuple[BinaryIO, Path]]] = None
+    io_task: Optional[asyncio.Task[None]] = None
+    hasher = hashlib.sha256()
+    size = 0
+    try:
+        open_task = asyncio.create_task(asyncio.to_thread(_open_temp_media, destination))
+        sink, temporary = await asyncio.shield(open_task)
+        open_task = None
+        async for chunk in response.content.iter_chunked(_MEDIA_CHUNK_BYTES):
+            if not chunk:
+                continue
+            size += len(chunk)
+            io_task = asyncio.create_task(
+                asyncio.to_thread(_write_chunk, sink, hasher.update, chunk)
+            )
+            await asyncio.shield(io_task)
+            io_task = None
+        if expected_length is not None and size != expected_length:
+            raise ValueError(
+                f"Truncated media response: expected {expected_length} bytes, got {size}."
+            )
+        if size == 0:
+            raise ValueError("Empty media response body.")
+        active_sink, sink = sink, None
+        io_task = asyncio.create_task(
+            asyncio.to_thread(_finish_media_file, active_sink, temporary, destination)
+        )
+        await asyncio.shield(io_task)
+        io_task = None
+        finished = True
+        return hasher.hexdigest()
+    finally:
+        if open_task is not None:
+            try:
+                sink, temporary = await open_task
+            except OSError:
+                pass
+        if io_task is not None:
+            try:
+                await io_task
+            except OSError:
+                pass
+        if not finished and (sink is not None or temporary is not None):
+            await asyncio.to_thread(_discard_media_file, sink, temporary)
 
 
 async def _dispatch_video(
@@ -925,7 +1158,8 @@ async def _dispatch_video(
     t0: float,
     poll_interval: float,
     request_timeout: float,
-) -> list[tuple[str, Any]]:
+    fsync_destination: Optional[Callable[[Optional[str]], Path]] = None,
+) -> list[CarriedMedia]:
     """POST /v1/videos -> poll status -> GET /content.
 
     ``/content`` is fetched even for ``response_format='path'``: the status GET
@@ -938,6 +1172,7 @@ async def _dispatch_video(
             record.error = f"HTTP {response.status}: {body}"
             record.poll_count = 0
             return []
+        record.client_accepted = time.perf_counter() - t0
         video_id = json.loads(body)["id"]
 
     status_url = f"{api_url}/{video_id}"
@@ -958,10 +1193,13 @@ async def _dispatch_video(
             job = await response.json()
         record.poll_count += 1
         status = job.get("status")
-        if generated_at is None and status in ("postprocessing", "completed"):
-            generated_at = time.perf_counter() - t0
-        if status == "completed":
-            break
+        if status in ("postprocessing", "completed"):
+            now = time.perf_counter() - t0
+            if generated_at is None:
+                generated_at = now
+            if status == "completed":
+                record.client_terminal = now
+                break
         if status == "failed":
             record.client_gen = time.perf_counter() - t0
             record.error = f"Video job {video_id} failed: {job.get('error')}"
@@ -975,25 +1213,36 @@ async def _dispatch_video(
         await asyncio.sleep(poll_interval)
     record.client_gen = generated_at
 
-    async with session.get(url=f"{status_url}/content", headers=_get_headers()) as response:
+    content_headers = (
+        {**_get_headers(), "Accept-Encoding": "identity"}
+        if fsync_destination is not None
+        else _get_headers()
+    )
+    async with session.get(url=f"{status_url}/content", headers=content_headers) as response:
         if response.status != 200:
             record.error = f"HTTP {response.status}: {await response.text()}"
             return []
+        _record_server_timings(response.headers, record)
         if payload["response_format"] == "path":
             record.output_paths = [(await response.json())["output_path"]]
-            carried: list[tuple[str, Any]] = [("path", record.output_paths[0])]
+            carried: list[CarriedMedia] = [("path", record.output_paths[0], None)]
+        elif fsync_destination is not None:
+            destination = fsync_destination(_served_filename(response))
+            record.sha256 = await _stream_media_with_fsync(response, destination)
+            record.output_paths = [str(destination)]
+            carried = []
         else:
-            carried = [("bytes", await response.read())]
-        _record_server_timings(response.headers, record)
+            carried = [("bytes", await response.read(), _served_filename(response))]
     record.success = True
     return carried
 
 
 async def _write_media(
     session: aiohttp.ClientSession,
-    carried: list[tuple[str, Any]],
+    carried: list[CarriedMedia],
     out_dir: Path,
-    index: int,
+    stem: str,
+    label: str,
     output_format: Optional[str],
     modality: str,
 ) -> list[str]:
@@ -1010,22 +1259,20 @@ async def _write_media(
     """
     await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
     written = []
-    for i, (kind, value) in enumerate(carried):
-        suffix = (
-            f".{output_format}" if output_format else (".mp4" if modality == "video" else ".png")
-        )
-        if kind == "path":
-            source = Path(value)
+    for i, (kind, value, served_name) in enumerate(carried):
+        suffix = _media_suffix(output_format, modality, served_name)
+        source = Path(value) if kind == "path" else None
+        if source is not None:
             if not source.is_file():
                 raise ValueError(
-                    f"--output-media-dir cannot take requests[{index}]: the server answered with "
+                    f"--output-media-dir cannot take {label}: the server answered with "
                     f"{str(source)!r}, which this client cannot read. A path response names a file "
                     "on the server; ask for the bytes instead with --response-format "
                     f"{'file' if modality == 'video' else 'b64_json'}."
                 )
             suffix = source.suffix or suffix
-        destination = out_dir / f"{index:04d}_{i}{suffix}"
-        if kind == "path":
+        destination = out_dir / f"{stem}_{i}{suffix}"
+        if source is not None:
             await asyncio.to_thread(shutil.copyfile, source, destination)
         elif kind == "bytes":
             await asyncio.to_thread(destination.write_bytes, value)
@@ -1033,13 +1280,264 @@ async def _write_media(
             async with session.get(url=value, headers=_get_headers()) as response:
                 if response.status != 200:
                     raise ValueError(
-                        f"--output-media-dir cannot take requests[{index}]: GET {value} returned "
+                        f"--output-media-dir cannot take {label}: GET {value} returned "
                         f"HTTP {response.status}."
                     )
                 body = await response.read()
             await asyncio.to_thread(destination.write_bytes, body)
         written.append(str(destination))
     return written
+
+
+_X264_SEI_RE = re.compile(rb"x264 - core [^\x00]{1,2048}options:\s*([^\x00]{1,4096})\x00")
+_SEI_CHUNK_BYTES = 1024 * 1024
+_SEI_OVERLAP_BYTES = 8192
+_WARMUP_FFPROBE_TIMEOUT_S = 30
+
+
+def _parse_positive_int(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def _extract_x264_sei_options(path: Path) -> Optional[dict[str, str]]:
+    overlap = b""
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_SEI_CHUNK_BYTES)
+            if not chunk:
+                return None
+            buf = overlap + chunk
+            match = _X264_SEI_RE.search(buf)
+            if match is not None:
+                options: dict[str, str] = {}
+                for token in match.group(1).decode("ascii", errors="ignore").split():
+                    if "=" in token:
+                        key, value = token.split("=", 1)
+                        options[key] = value
+                return options
+            overlap = buf[-_SEI_OVERLAP_BYTES:]
+
+
+def _validate_video_artifact(
+    path: Path,
+    *,
+    label: str,
+    output_format: Optional[str],
+    encoder_params: Optional[dict[str, Any]] = None,
+    is_temporary: bool = False,
+    is_probe: bool = False,
+    ffprobe_path: Optional[str] = None,
+) -> None:
+    """Validate a probe or warmup video file with ffprobe and optional x264 SEI checks."""
+    target = f"{label}" if is_temporary else f"{label} ({path})"
+    if not is_temporary:
+        hint = ""
+    elif is_probe:
+        hint = (
+            " Put the request in warmup_requests and use --output-media-dir to keep the artifact."
+        )
+    else:
+        hint = " Pass --output-media-dir to keep the artifact."
+    if not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"Video validation failed for {target}: file is missing or empty.{hint}")
+
+    resolved_ffprobe = ffprobe_path or shutil.which("ffprobe")
+    if resolved_ffprobe is None:
+        raise ValueError(f"Video validation failed for {target}: ffprobe is not on PATH.{hint}")
+
+    def _run_ffprobe(extra_args: list[str]) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(
+                [
+                    resolved_ffprobe,
+                    "-v",
+                    "error",
+                    *extra_args,
+                    "-of",
+                    "json",
+                    str(path.absolute()),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_WARMUP_FFPROBE_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(
+                f"Video validation failed for {target}: ffprobe timed out after "
+                f"{_WARMUP_FFPROBE_TIMEOUT_S}s.{hint}"
+            ) from exc
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit status {proc.returncode}"
+            raise ValueError(
+                f"Video validation failed for {target}: ffprobe failed ({detail}).{hint}"
+            )
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Video validation failed for {target}: invalid ffprobe JSON output.{hint}"
+            ) from exc
+
+    def _probe_stream_frames(stream_spec: str, codec_type: str) -> int:
+        stream_probe = _run_ffprobe(
+            [
+                "-select_streams",
+                stream_spec,
+                "-read_intervals",
+                "%+2",
+                "-count_frames",
+                "-show_entries",
+                "stream=codec_type,nb_read_frames",
+            ]
+        )
+        entry = next(
+            (s for s in stream_probe.get("streams") or [] if s.get("codec_type") == codec_type),
+            {},
+        )
+        return _parse_positive_int(entry.get("nb_read_frames"))
+
+    probe = _run_ffprobe(
+        ["-read_intervals", "%+2", "-count_frames", "-show_format", "-show_streams"]
+    )
+
+    fmt = probe.get("format") or {}
+    streams = probe.get("streams") or []
+    x264_preset = (encoder_params or {}).get("x264_preset")
+    x264_crf = (encoder_params or {}).get("x264_crf")
+    check_x264 = x264_preset is not None or x264_crf is not None
+    errors: list[str] = []
+
+    format_names = {
+        part.strip().lower() for part in str(fmt.get("format_name", "")).split(",") if part.strip()
+    }
+    if output_format == "mp4" or check_x264:
+        if "mp4" not in format_names:
+            errors.append(f"expected mp4 container, got {fmt.get('format_name')!r}")
+    elif output_format == "avi":
+        if "avi" not in format_names:
+            errors.append(f"expected avi container, got {fmt.get('format_name')!r}")
+
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if video is None:
+        errors.append("no video stream")
+    else:
+        frames = _parse_positive_int(video.get("nb_read_frames"))
+        if frames <= 0 and len(streams) > 1:
+            frames = _probe_stream_frames("v:0", "video")
+        if frames <= 0:
+            errors.append(
+                f"video stream has no decodable frames (codec {video.get('codec_name')!r})"
+            )
+        if (
+            _parse_positive_int(video.get("width")) <= 0
+            or _parse_positive_int(video.get("height")) <= 0
+        ):
+            errors.append(
+                f"invalid video dimensions (width={video.get('width')!r}, height={video.get('height')!r})"
+            )
+        if check_x264:
+            codec = str(video.get("codec_name") or "").lower()
+            if codec != "h264":
+                errors.append(f"expected h264 video codec, got {codec!r}")
+            sei = _extract_x264_sei_options(path)
+            if sei is None:
+                errors.append("missing libx264 SEI metadata")
+            elif x264_crf is not None:
+                rc = sei.get("rc")
+                crf_raw = sei.get("crf")
+                qp_raw = sei.get("qp")
+                try:
+                    crf_val = float(crf_raw) if crf_raw is not None else None
+                except ValueError:
+                    crf_val = None
+                lossless_ok = x264_crf == 0 and rc == "cqp" and qp_raw == "0"
+                crf_ok = rc == "crf" and crf_val is not None and abs(crf_val - x264_crf) <= 0.05
+                if not (lossless_ok or crf_ok):
+                    errors.append(
+                        f"x264 SEI rc={rc!r} crf={crf_raw!r} qp={qp_raw!r} != expected crf {x264_crf}"
+                    )
+
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if audio is not None:
+        sample_rate = _parse_positive_int(audio.get("sample_rate"))
+        channels = _parse_positive_int(audio.get("channels"))
+        audio_frames = _parse_positive_int(audio.get("nb_read_frames"))
+        if audio_frames <= 0:
+            audio_frames = _probe_stream_frames("a:0", "audio")
+        if sample_rate <= 0 or channels <= 0:
+            errors.append(
+                f"invalid audio stream (sample_rate={audio.get('sample_rate')!r}, "
+                f"channels={audio.get('channels')!r})"
+            )
+        if audio_frames <= 0:
+            errors.append(
+                f"audio stream has no decodable frames (codec {audio.get('codec_name')!r})"
+            )
+
+    if errors:
+        raise ValueError(f"Video validation failed for {target}: " + "; ".join(errors) + f".{hint}")
+
+
+async def _maybe_validate_video_artifact(
+    record: VisualGenRequestRecord,
+    carried: list[CarriedMedia],
+    *,
+    backend: str,
+    label: str,
+    output_format: Optional[str],
+    encoder_params: Optional[dict[str, Any]] = None,
+    is_probe: bool = False,
+) -> None:
+    """Validate a locally readable non-tensor video artifact when ffprobe is on PATH."""
+    if backend != VIDEO_BACKEND or (output_format or "").lower() in _TENSOR_FORMATS:
+        return
+    ffprobe_path = shutil.which("ffprobe")
+    if ffprobe_path is None:
+        return
+
+    local_path = Path(record.output_paths[0]).absolute() if record.output_paths else None
+    if local_path is not None:
+        if not (os.path.isfile(local_path) and os.access(local_path, os.R_OK)):
+            return
+        if not encoder_params and local_path.suffix.lstrip(".").lower() in _TENSOR_FORMATS:
+            return
+        await asyncio.to_thread(
+            _validate_video_artifact,
+            local_path,
+            label=label,
+            output_format=output_format,
+            encoder_params=encoder_params,
+            ffprobe_path=ffprobe_path,
+        )
+        return
+
+    if carried and carried[0][0] == "bytes":
+        served_name = carried[0][2]
+        suffix = _media_suffix(output_format, "video", served_name)
+        if not encoder_params and suffix.lstrip(".").lower() in _TENSOR_FORMATS:
+            return
+
+        def _validate_bytes(raw: bytes) -> None:
+            with tempfile.TemporaryDirectory(prefix="trtllm-video-check-") as tmpdir:
+                target = Path(tmpdir) / f"probe_0{suffix}"
+                target.write_bytes(raw)
+                _validate_video_artifact(
+                    target,
+                    label=label,
+                    output_format=output_format,
+                    encoder_params=encoder_params,
+                    is_temporary=True,
+                    is_probe=is_probe,
+                    ffprobe_path=ffprobe_path,
+                )
+
+        await asyncio.to_thread(_validate_bytes, carried[0][1])
 
 
 async def dispatch_request(
@@ -1051,19 +1549,28 @@ async def dispatch_request(
     benchmark_start: float,
     poll_interval: Optional[float],
     request_timeout: float,
-) -> tuple[VisualGenRequestRecord, list[tuple[str, Any]]]:
+    *,
+    fsync_destination: Optional[Callable[[Optional[str]], Path]] = None,
+) -> tuple[VisualGenRequestRecord, list[CarriedMedia]]:
     """Run one request end to end; client_e2e is recorded even on failure.
 
-    The media the response carried goes back with the record, so the caller can
-    write it after releasing its concurrency slot.
+    Returns carried media for post-slot writes unless ``fsync_destination``
+    persists the response inside this request.
     """
     t0 = time.perf_counter()
     record.start = t0 - benchmark_start
-    carried: list[tuple[str, Any]] = []
+    carried: list[CarriedMedia] = []
     try:
         if backend == VIDEO_BACKEND:
             carried = await _dispatch_video(
-                session, api_url, payload, record, t0, poll_interval, request_timeout
+                session,
+                api_url,
+                payload,
+                record,
+                t0,
+                poll_interval,
+                request_timeout,
+                fsync_destination=fsync_destination,
             )
         else:
             carried = await _dispatch_image(session, api_url, payload, record)
@@ -1073,12 +1580,14 @@ async def dispatch_request(
     finally:
         record.end = time.perf_counter() - benchmark_start
         record.client_e2e = record.end - record.start
+        if record.success and record.client_terminal is not None:
+            record.client_download = max(0.0, record.client_e2e - record.client_terminal)
     return record, carried
 
 
 # Carried in the payload but not generation parameters; references are recorded
 # separately, by locator rather than by their base64 payload.
-_NON_PARAM_PAYLOAD_KEYS = frozenset({"prompt", "model", "image", *REFERENCE_KEYS})
+_NON_PARAM_PAYLOAD_KEYS = frozenset({"prompt", "model", *REFERENCE_KEYS})
 
 
 def _make_record(
@@ -1116,6 +1625,124 @@ async def _paced(count: int, request_rate: float, burstiness: float) -> AsyncGen
         await asyncio.sleep(np.random.gamma(shape=burstiness, scale=theta))
 
 
+def _fsync_dest_for(
+    output_media_dir: Optional[Path],
+    fsync_media: bool,
+    output_format: Optional[str],
+    modality: str,
+    stem: str,
+) -> Optional[Callable[[Optional[str]], Path]]:
+    if not fsync_media or output_media_dir is None:
+        return None
+
+    def _resolve(served_name: Optional[str]) -> Path:
+        return output_media_dir / f"{stem}_0{_media_suffix(output_format, modality, served_name)}"
+
+    return _resolve
+
+
+async def run_pre_benchmark(
+    *,
+    backend: str,
+    base_url: str,
+    model: str,
+    workload: VisualGenBenchWorkload,
+    response_format: str,
+    output_format: Optional[str],
+    no_test_input: bool,
+    request_timeout: float,
+    poll_interval: Optional[float],
+    output_media_dir: Optional[Path],
+    encoder_params: Optional[dict[str, Any]] = None,
+    fsync_media: bool = False,
+) -> list[VisualGenRequestRecord]:
+    """Run workload warmup requests or the single probe request before measurement."""
+    if fsync_media and output_media_dir is not None:
+        await asyncio.to_thread(_ensure_writable_dir, output_media_dir)
+    if no_test_input:
+        if workload.warmup_requests:
+            _warn("--no-test-input skips the workload's warmup_requests.")
+        print("Skipping initial test run. Starting main benchmark run...")
+        return []
+
+    api_url = f"{base_url}{BACKEND_ENDPOINTS[backend]}"
+    modality = MODALITY_BY_BACKEND[backend]
+    has_warmups = bool(workload.warmup_requests)
+    warmup_records: list[VisualGenRequestRecord] = []
+    timeout = aiohttp.ClientTimeout(total=request_timeout)
+    async with aiohttp.ClientSession(
+        trust_env=True,
+        timeout=timeout,
+        connector=aiohttp.TCPConnector(limit=0, limit_per_host=0, force_close=True),
+    ) as session:
+        if has_warmups:
+            print(f"Starting {len(workload.warmup_requests)} warmup request(s)...")
+            plan = [
+                (index, f"warmup_requests[{index}]", f"warmup{index:04d}", request)
+                for index, request in enumerate(workload.warmup_requests)
+            ]
+        else:
+            print("Starting initial probe request...")
+            plan = [(0, "requests[0]", None, workload.requests[0])]
+
+        for index, label, stem, request in plan:
+            payload = build_payload(
+                request,
+                backend,
+                model,
+                response_format,
+                output_format,
+                encoder_params=encoder_params,
+            )
+            fsync_dest = (
+                _fsync_dest_for(output_media_dir, fsync_media, output_format, modality, stem)
+                if stem is not None
+                else None
+            )
+            record, carried = await dispatch_request(
+                session,
+                backend,
+                api_url,
+                payload,
+                _make_record(index, request, payload),
+                time.perf_counter(),
+                poll_interval,
+                request_timeout,
+                fsync_destination=fsync_dest,
+            )
+            if not record.success:
+                message = (
+                    f"Initial {label} run failed - Please make sure benchmark arguments are "
+                    f"correctly specified. Error: {record.error}"
+                )
+                if "response_format='path' is disabled" in (record.error or ""):
+                    message = f"{message}\n{PATH_DISABLED_HINT}"
+                raise ValueError(message)
+            if stem is not None:
+                if output_media_dir is not None and carried:
+                    record.output_paths = await _write_media(
+                        session,
+                        carried,
+                        output_media_dir,
+                        stem,
+                        label,
+                        output_format,
+                        modality,
+                    )
+                warmup_records.append(record)
+            await _maybe_validate_video_artifact(
+                record,
+                carried,
+                backend=backend,
+                label=label,
+                output_format=output_format,
+                encoder_params=encoder_params,
+                is_probe=stem is None,
+            )
+        print("Initial pre-benchmark run completed. Starting main benchmark run...")
+    return warmup_records
+
+
 async def benchmark(
     *,
     backend: str,
@@ -1126,16 +1753,44 @@ async def benchmark(
     output_format: Optional[str],
     disable_tqdm: bool,
     max_concurrency: Optional[int],
-    no_test_input: bool,
+    no_test_input: bool = True,
     request_timeout: float,
     poll_interval: Optional[float],
     request_rate: float,
     burstiness: float,
     output_media_dir: Optional[Path],
+    encoder_params: Optional[dict[str, Any]] = None,
+    fsync_media: bool = False,
 ) -> tuple[list[VisualGenRequestRecord], float]:
+    if not no_test_input:
+        await run_pre_benchmark(
+            backend=backend,
+            base_url=base_url,
+            model=model,
+            workload=workload,
+            response_format=response_format,
+            output_format=output_format,
+            no_test_input=False,
+            request_timeout=request_timeout,
+            poll_interval=poll_interval,
+            output_media_dir=output_media_dir,
+            encoder_params=encoder_params,
+            fsync_media=fsync_media,
+        )
+    elif fsync_media and output_media_dir is not None:
+        await asyncio.to_thread(_ensure_writable_dir, output_media_dir)
+
     api_url = f"{base_url}{BACKEND_ENDPOINTS[backend]}"
+    modality = MODALITY_BY_BACKEND[backend]
     payloads = [
-        build_payload(request, backend, model, response_format, output_format)
+        build_payload(
+            request,
+            backend,
+            model,
+            response_format,
+            output_format,
+            encoder_params=encoder_params,
+        )
         for request in workload.requests
     ]
 
@@ -1148,16 +1803,17 @@ async def benchmark(
         else:
             async with semaphore:
                 record, carried = await dispatch_request(*args, **kwargs)
-        # Outside the slot: keeping the media is the client's own bookkeeping,
-        # and holding the slot for it would cap concurrency below what was asked.
+        # Default --output-media-dir writes run outside the slot; --fsync-media
+        # persists inside dispatch_request and returns an empty carried list.
         if output_media_dir is not None and record.success and carried:
             record.output_paths = await _write_media(
                 args[0],
                 carried,
                 output_media_dir,
-                record.index,
+                f"{record.index:04d}",
+                f"requests[{record.index}]",
                 output_format,
-                MODALITY_BY_BACKEND[backend],
+                modality,
             )
         if pbar:
             pbar.update(1)
@@ -1169,30 +1825,6 @@ async def benchmark(
         timeout=timeout,
         connector=aiohttp.TCPConnector(limit=0, limit_per_host=0, force_close=True),
     ) as session:
-        if not no_test_input:
-            print("Starting initial single prompt test run...")
-            test_record, _ = await dispatch_request(
-                session,
-                backend,
-                api_url,
-                payloads[0],
-                _make_record(0, workload.requests[0], payloads[0]),
-                time.perf_counter(),
-                poll_interval,
-                request_timeout,
-            )
-            if not test_record.success:
-                message = (
-                    "Initial test run failed - Please make sure benchmark arguments are "
-                    f"correctly specified. Error: {test_record.error}"
-                )
-                if "response_format='path' is disabled" in (test_record.error or ""):
-                    message = f"{message}\n{PATH_DISABLED_HINT}"
-                raise ValueError(message)
-            print("Initial test run completed. Starting main benchmark run...")
-        else:
-            print("Skipping initial test run. Starting main benchmark run...")
-
         print(f"Maximum request concurrency: {max_concurrency}")
         print(f"Traffic request rate: {request_rate}")
         print(f"Burstiness factor: {burstiness}")
@@ -1211,6 +1843,13 @@ async def benchmark(
                         benchmark_start,
                         poll_interval,
                         request_timeout,
+                        fsync_destination=_fsync_dest_for(
+                            output_media_dir,
+                            fsync_media,
+                            output_format,
+                            modality,
+                            f"{index:04d}",
+                        ),
                     )
                 )
             )
@@ -1219,10 +1858,8 @@ async def benchmark(
     if pbar is not None:
         pbar.close()
 
-    # The window closes when the last request did, which each record stamped
-    # before anything was written to disk. Reading the clock here instead would
-    # put --output-media-dir's writes into the duration that request_throughput
-    # and the output rates divide by.
+    # Close the window at the last request's end; post-slot writes stay outside
+    # duration, while --fsync-media persists inside dispatch_request.
     return records, max(record.end for record in records)
 
 
@@ -1288,6 +1925,7 @@ def _record_json(record: VisualGenRequestRecord) -> dict[str, Any]:
         "end": record.end,
         "client_e2e": record.client_e2e,
         "client_gen": record.client_gen,
+        **{name: getattr(record, name) for name in CLIENT_STAGE_TIMING_FIELDS},
         **{name: getattr(record, name) for name in SERVER_TIMING_FIELDS},
         "poll_count": record.poll_count,
     }
@@ -1300,6 +1938,8 @@ def _record_json(record: VisualGenRequestRecord) -> dict[str, Any]:
         if value is not None:
             data[slot] = value
     data["output_paths"] = record.output_paths
+    if record.sha256 is not None:
+        data["sha256"] = record.sha256
     data["error"] = record.error
     return data
 
@@ -1318,7 +1958,7 @@ class VisualGenBenchResult(StrictBaseModel):
     file rather than null, so a reader can tell "this run had no such thing"
     from "nothing reported it": the rate key is whichever the backend produces,
     ``per_gpu_throughput`` needs ``--num-gpus``, ``gen_latency`` is video only,
-    and ``timings`` and ``requests`` need ``--save-detailed``.
+    and ``timings``, ``warmup``, and ``requests`` need ``--save-detailed``.
     """
 
     schema_version: int = Field(
@@ -1348,8 +1988,8 @@ class VisualGenBenchResult(StrictBaseModel):
     )
     e2e_latency: Optional[dict[str, Any]] = Field(
         default=None,
-        description="Whole-request latency as the caller sees it, network and this client's "
-        f"own reads included. {_STATS_SHAPE}",
+        description="Whole-request latency as the caller sees it, including network, client "
+        f"reads, and disk persistence under --fsync-media. {_STATS_SHAPE}",
     )
     per_gpu_throughput: Optional[float] = Field(
         default=None, description="request_throughput divided by --num-gpus."
@@ -1362,8 +2002,13 @@ class VisualGenBenchResult(StrictBaseModel):
     )
     timings: Optional[dict[str, Any]] = Field(
         default=None,
-        description="The server-measured metrics, one per server_* field of a request record, "
-        f"read from the Server-Timing response header. {_STATS_SHAPE}",
+        description="Per-stage timing summaries: server_* fields from the Server-Timing header, "
+        f"plus video client stages ({', '.join(CLIENT_STAGE_TIMING_FIELDS)}). {_STATS_SHAPE}",
+    )
+    warmup: Optional[list[dict[str, Any]]] = Field(
+        default=None,
+        description="Records for the workload's warmup_requests. Measurement excludes these "
+        "requests from duration, counts, and aggregate metrics.",
     )
     requests: Optional[list[dict[str, Any]]] = Field(
         default=None,
@@ -1382,6 +2027,7 @@ def build_visual_gen_result(
     config: dict[str, Any],
     save_detailed: bool,
     num_gpus: Optional[int] = None,
+    warmup_records: Optional[list[VisualGenRequestRecord]] = None,
 ) -> dict[str, Any]:
     """Assemble the result JSON; stdout is printed from this same dict.
 
@@ -1392,6 +2038,11 @@ def build_visual_gen_result(
     completed = sum(1 for record in records if record.success)
     rate_key, rate = _output_rate(records, backend, duration)
     throughput = completed / duration if duration > 0 else 0.0
+    timing_fields = (
+        (*CLIENT_STAGE_TIMING_FIELDS, *SERVER_TIMING_FIELDS)
+        if backend == VIDEO_BACKEND
+        else SERVER_TIMING_FIELDS
+    )
 
     result = VisualGenBenchResult(
         schema_version=RESULT_SCHEMA_VERSION,
@@ -1412,11 +2063,13 @@ def build_visual_gen_result(
             else None
         ),
         timings=(
-            {
-                name: _stats(_samples(records, name), selected_percentiles)
-                for name in SERVER_TIMING_FIELDS
-            }
+            {name: _stats(_samples(records, name), selected_percentiles) for name in timing_fields}
             if save_detailed
+            else None
+        ),
+        warmup=(
+            [_record_json(record) for record in warmup_records]
+            if (save_detailed and warmup_records)
             else None
         ),
         requests=[_record_json(record) for record in records] if save_detailed else None,
@@ -1427,7 +2080,9 @@ def build_visual_gen_result(
     if backend != VIDEO_BACKEND:
         absent.add("gen_latency")
     if not save_detailed:
-        absent |= {"timings", "requests"}
+        absent |= {"timings", "warmup", "requests"}
+    elif not warmup_records:
+        absent.add("warmup")
     return result.model_dump(exclude=absent)
 
 
@@ -1472,6 +2127,8 @@ def print_visual_gen_results(result: dict[str, Any], selected_percentiles: list[
         ),
         ("Max concurrency:", str(result["config"]["max_concurrency"])),
     ]
+    if result["config"].get("fsync_media"):
+        summary.append(("Media persistence:", "in-window (--fsync-media)"))
 
     percentile_keys = [_percentile_key(p) for p in selected_percentiles]
     header = ["Timing (s)", *STAT_COLUMNS, *percentile_keys]
@@ -1569,8 +2226,8 @@ def build_arg_parser() -> FlexibleArgumentParser:
         "Workload",
         "What the run sends. The document arrives one of two ways and never both: "
         "--workload, or the field flags below, which are its common_params, with "
-        "--requests carrying its requests list. --backend and --num-requests apply to "
-        "whichever way it arrived.",
+        "--requests carrying its requests list (warmup_requests is workload-document-only). "
+        "--backend and --num-requests apply to whichever way it arrived.",
     )
     workload_group.add_argument(
         "--workload",
@@ -1578,7 +2235,8 @@ def build_arg_parser() -> FlexibleArgumentParser:
         default=None,
         help="Workload document: a YAML/JSON file path, or inline content starting with "
         "'{' (full mapping) or '[' (bare requests list) -- a path starting with either "
-        "character is not addressable. Top-level keys: backend, common_params, requests.",
+        "character is not addressable. Top-level keys: backend, common_params, "
+        "warmup_requests, requests.",
     )
     workload_group.add_argument(
         "--backend",
@@ -1596,8 +2254,7 @@ def build_arg_parser() -> FlexibleArgumentParser:
         help="Resize the resolved requests list to exactly this many, cycling it in "
         "order or truncating it. Default: send the document as written.",
     )
-    # One flag per document key, same name, so a command line and a file describe a
-    # workload identically.
+    # One flag per common_params key plus --requests; warmup_requests is document-only.
     workload_group.add_argument(
         "--requests",
         type=str,
@@ -1648,8 +2305,9 @@ def build_arg_parser() -> FlexibleArgumentParser:
     exec_group.add_argument(
         "--no-test-input",
         action="store_true",
-        help="Skip the single probe request sent before the measured run. The probe is "
-        "not counted, and it fails fast on a workload the server rejects.",
+        help="Skip pre-benchmark execution. By default the client runs warmup_requests "
+        "when present, else sends requests[0] as a probe request so the server fails fast "
+        "on a rejected workload.",
     )
     exec_group.add_argument(
         "--poll-interval",
@@ -1684,6 +2342,26 @@ def build_arg_parser() -> FlexibleArgumentParser:
         "images. Default: the server's, which for video is 'auto' -- without ffmpeg "
         "that is AVI/MJPEG, a different encode inside the measured window.",
     )
+    exec_group.add_argument(
+        "--x264-preset",
+        type=str,
+        default=None,
+        choices=list(X264_PRESETS),
+        help=f"{VideoGenerationRequest.model_fields['x264_preset'].description} Video backend only.",
+    )
+    exec_group.add_argument(
+        "--x264-crf",
+        type=int,
+        default=None,
+        help=f"{VideoGenerationRequest.model_fields['x264_crf'].description} Video backend only.",
+    )
+    exec_group.add_argument(
+        "--fsync-media",
+        action="store_true",
+        help="Stream video /content directly to --output-media-dir via a .part file with "
+        "SHA-256, os.fsync, and atomic rename inside the timed request window. Requires "
+        "openai-videos, --response-format file, and --output-media-dir.",
+    )
 
     results_group = parser.add_argument_group("Results", "What the run writes down.")
     results_group.add_argument(
@@ -1694,8 +2372,8 @@ def build_arg_parser() -> FlexibleArgumentParser:
     results_group.add_argument(
         "--save-detailed",
         action="store_true",
-        help="Add the timings.server_* metrics and a per-request record to the result "
-        "JSON. A heterogeneous run cannot be attributed without them.",
+        help="Add per-stage timings, warmup records, and per-request records to "
+        "the result JSON. A heterogeneous run cannot be attributed without them.",
     )
     results_group.add_argument(
         "--result-dir", type=str, default=None, help="Directory for result files."
@@ -1707,11 +2385,11 @@ def build_arg_parser() -> FlexibleArgumentParser:
         "--output-media-dir",
         type=str,
         default=None,
-        help="Write each successful request's media here as {index}_{i}{ext}, and record "
-        "where it landed in output_paths. A 'path' response is copied from the server's "
-        "file, which the client has to be able to read; the other transports are written "
-        "from the bytes they carry, a URL after fetching it. Writing happens outside the "
-        "measured window.",
+        help="Write each successful request's media here as {index:04d}_{i}{ext} (and "
+        "warmup{k:04d}_{i}{ext} for warmup_requests), recording paths in output_paths. A "
+        "'path' response is copied from the server's file; other transports write the "
+        "returned bytes. Writing happens outside the measured window unless --fsync-media "
+        "is set.",
     )
     results_group.add_argument(
         "--num-gpus",
@@ -1745,6 +2423,7 @@ def build_arg_parser() -> FlexibleArgumentParser:
 def main(args: argparse.Namespace):
     base_url = f"http://{args.host}:{args.port}"
     workload = load_workload(args)
+    _validate_execution_options(args, workload.backend)
     model = resolve_model(args, asyncio.run(fetch_served_model(base_url)))
     poll_interval = resolve_poll_interval(args, workload.backend)
     selected_percentiles = [float(p) for p in args.metric_percentiles.split(",")]
@@ -1757,8 +2436,25 @@ def main(args: argparse.Namespace):
 
     gc.disable()
 
-    records, duration = asyncio.run(
-        benchmark(
+    encoder_params = _encoder_params(args)
+    output_media_dir = Path(args.output_media_dir) if args.output_media_dir else None
+
+    async def _run() -> tuple[list[VisualGenRequestRecord], float, list[VisualGenRequestRecord]]:
+        warmup_records = await run_pre_benchmark(
+            backend=workload.backend,
+            base_url=base_url,
+            model=model,
+            workload=workload,
+            response_format=args.response_format,
+            output_format=args.format,
+            no_test_input=args.no_test_input,
+            request_timeout=args.request_timeout,
+            poll_interval=poll_interval,
+            output_media_dir=output_media_dir,
+            encoder_params=encoder_params,
+            fsync_media=args.fsync_media,
+        )
+        records, duration = await benchmark(
             backend=workload.backend,
             base_url=base_url,
             model=model,
@@ -1767,14 +2463,18 @@ def main(args: argparse.Namespace):
             output_format=args.format,
             disable_tqdm=args.disable_tqdm,
             max_concurrency=args.max_concurrency,
-            no_test_input=args.no_test_input,
+            no_test_input=True,
             request_timeout=args.request_timeout,
             request_rate=args.request_rate,
             burstiness=args.burstiness,
-            output_media_dir=Path(args.output_media_dir) if args.output_media_dir else None,
+            output_media_dir=output_media_dir,
             poll_interval=poll_interval,
+            encoder_params=encoder_params,
+            fsync_media=args.fsync_media,
         )
-    )
+        return records, duration, warmup_records
+
+    records, duration, warmup_records = asyncio.run(_run())
 
     for record in records:
         if not record.success:
@@ -1800,6 +2500,9 @@ def main(args: argparse.Namespace):
     }
     if workload.backend == VIDEO_BACKEND:
         config["poll_interval"] = poll_interval
+        config["x264_preset"] = args.x264_preset
+        config["x264_crf"] = args.x264_crf
+        config["fsync_media"] = args.fsync_media
 
     result = build_visual_gen_result(
         backend=workload.backend,
@@ -1810,6 +2513,7 @@ def main(args: argparse.Namespace):
         config=config,
         save_detailed=args.save_detailed,
         num_gpus=args.num_gpus,
+        warmup_records=warmup_records,
     )
     print_visual_gen_results(result, selected_percentiles)
 

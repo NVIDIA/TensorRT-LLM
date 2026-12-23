@@ -33,6 +33,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     SparseBackendForwardArgs,
 )
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol import predictor as sol_predictor
+from tensorrt_llm._torch.visual_gen.attention.backends.sparse.sol.backend import SOLTrtllmAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.sparse.vsa.metadata import (
     VSAMetadataBuilder,
     set_vsa_forward_context,
@@ -119,11 +120,13 @@ def _sol(
     phase: _SolPhase = "proxy",
     k_block_size: int | None = None,
     smooth_v: bool = False,
-) -> TrtllmAttention:
+) -> SOLTrtllmAttention:
     sparse_config = SolAttentionConfig(
         tau=-1.0e6 if phase == "exact" else 1.0e6, disabled_until_timestep=0.6
     )
-    return _backend(qk_dtype, sparse_config, k_block_size=k_block_size, smooth_v=smooth_v)
+    backend = _backend(qk_dtype, sparse_config, k_block_size=k_block_size, smooth_v=smooth_v)
+    assert isinstance(backend, SOLTrtllmAttention)
+    return backend
 
 
 def _inputs(seq_len: int, *, seed: int = 20260921) -> tuple[torch.Tensor, ...]:

@@ -19,12 +19,13 @@ The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
 for what it does and does not record.
 
-Tier 2 is evaluated for every eligible CBTS run (`/bot run` and
-`/bot run --post-merge`). Coverage decisions for authors outside
-`CBTS_COVERAGE_PILOT_USERS` are shadow-only: their candidate scope, stages,
-case counts, and skip rate are reported, and the baseline filter chain remains
-active. The candidate decision and narrowed test DB are saved as an artifact.
-Tier 1 decisions continue to apply to all users.
+Tier 1 applies to all PR authors on eligible CBTS runs (`/bot run` and
+`/bot run --post-merge`). Tier 2 applies only to PRs targeting `main`.
+An unknown target branch disables Tier 2. Coverage builds must record `branch=main` in `build_info.txt`.
+Jenkins prepares and audits the touch DB for Tier-2
+residuals, and successful coverage decisions narrow the actual test run.
+If coverage is unavailable or cannot safely narrow the changes, CI keeps the
+command-selected stages. `/bot run --disable-cbts` still disables CBTS.
 
 ## Consumption layers
 
@@ -40,14 +41,15 @@ CBTS narrows the command-selected stage set. If it cannot make a selection, CI k
 
 ## Rules
 
-Nine rules, registered in `cbts/command/main.py::RULE_CLASSES`:
+Eleven rules, registered in `cbts/command/main.py::RULE_CLASSES`:
 
 | Rule | Scope | Files |
 |---|---|---|
+| `PythonFormattingRule` | `noop` | Python files whose patch is a verified pure reformat: identical complete ASTs (docstrings and type comments included) and unchanged comments |
 | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `TestsDefRule` | `testdefonly` | `tests/**/*` (.py via AST; data files via dir walk-up) |
 | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
-| `VisualGenRule` | `visualgenonly` | VG source, the exact VG serve schema, and the native build files VG shares with Modeling V2 (`cpp/cmake/modules/modeling_v2.cmake`, `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`); public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |
+| `VisualGenRule` | `visualgenonly` | VG source, including `tensorrt_llm/serve/api/visual_gen/**`, the exact VG serve schema, and the native build files VG shares with Modeling V2 (`cpp/cmake/modules/modeling_v2.cmake`, `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version`); public VG/media changes also keep full CPU and shared serving tests, package sanity, and performance sanity; missing required validation forces fallback |
 | `SpecDecRule` | `specdeconly` | `tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py` (excl. docs; other suffixes incl. images kept as potential test fixtures) |
 | `ModelingV2Rule` | `modelingv2only` | `tensorrt_llm/_torch/modeling_v2/**`, `cpp/tensorrt_llm/modeling_v2/**`, `cpp/cmake/modules/modeling_v2.cmake` (excl. docs); per target or family for changes under `models/` and `catalog/<category>/`, from paths and imports |
 | `AgentFlowRule` | `agentflowonly` | `agent-flow/**` (excl. docs and out-of-scope metadata) |
@@ -64,7 +66,7 @@ See `cbts/rules/README.md` for per-rule logic.
 | `waiveonly` | `WaivesRule` fired solo: PR only edits `waives.txt`. |
 | `testdefonly` | `TestsDefRule` fired solo: PR only edits files under `tests/**/*`. |
 | `testlistonly` | `TestListRule` fired solo: PR only adds entries under `tests/integration/test_lists/test-db/*.yml`. |
-| `visualgenonly` | `VisualGenRule` fired solo. Migrated VisualGen target changes select the mirrored target suite. Family and catalog changes include importing target suites, including VisualGen consumers of the LLM catalog and OpWrapper. Other internal VG changes select VG test entries; schema changes also retain schema validation. Public VG/media changes additionally retain the complete CPU suite, shared serving integration tests, package sanity, and performance sanity. Missing required validation forces `null` fallback. |
+| `visualgenonly` | `VisualGenRule` fired solo. Migrated VisualGen target changes select the mirrored target suite. Family and catalog changes include importing target suites, including VisualGen consumers of the LLM catalog and OpWrapper. Other internal VG changes, including the isolated HTTP serving package, select VG test entries; schema changes also retain schema validation. Public VG/media changes additionally retain the complete CPU suite, shared serving integration tests, package sanity, and performance sanity. Missing required validation forces `null` fallback. |
 | `specdeconly` | `SpecDecRule` fired solo: PR only touches speculative-decoding source paths (`tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py`; excl. docs). Narrows to blocks containing spec-dec test entries (eagle / medusa / redrafter / ngram / draft-target-model / MTP). |
 | `modelingv2only` | `ModelingV2Rule` fired solo: PR only touches modeling_v2 code -- the subtree (`tensorrt_llm/_torch/modeling_v2/**`, each family's native code in its `csrc/` included: one torch-op library per model family) or what the family libraries share (`cpp/tensorrt_llm/modeling_v2/**`, `cpp/cmake/modules/modeling_v2.cmake`); excl. docs, which are a fifth of the Python subtree — every catalog entry carries a contract document. A file in a target (`models/<family>/<target>/`, a directory the family's `routing.py` returns a target class from) selects that target's unit and accuracy tests; if `routing.py` cannot be read, the whole family counts as family code. Other Python code under `models/<family>/` or `catalog/<category>/` selects its own unit tests plus the tests of every target and every unit test file under `unittest/_torch/modeling_v2/` that imports it, read from the PR head (a deleted or moved module still counts through its importers); family code no target imports selects the whole family in place of its own unit tests, and family native or data files select the whole family. Explicit M3 family-source associations also retain named communication/MoE target tests across component directories, even when a mirror unit directory exists. Whole-tree checks and the shared FP4 test-helper CPU guard always run; shared code selects every modeling_v2 entry. No outward-facing fallback is needed: nothing beyond the resolver module is imported, and no family library is loaded, unless `LLM(modeling_v2=...)` is on; the CPU checks that keep this true run in every scope. The callers outside the subtree (`_torch/pyexecutor/model_loader.py`, `_torch/models/modeling_auto.py`) are left unclaimed, so touching them falls back to baseline. |
 | `agentflowonly` | `AgentFlowRule` fired solo: PR only touches `agent-flow/**` source or test files (excl. docs). Runs `CPU-AgentFlow-UnitTest`. |
@@ -133,7 +135,6 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │       ├── dryrun.py       `dryrun` — replay CBTS over historical commits → per-PR summary.txt + filtered YAMLs + INDEX.md (debug only)
 │       ├── report_decision.py  `report-decision` — post the decision (hit-stage count, case-level skip rate, fallback) to OpenSearch for CI-health monitoring
 │       └── coverage/
-│           ├── pilot.py        `coverage pilot` — resolve the PR author for the coverage pilot policy
 │           ├── selection/
 │           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
@@ -179,13 +180,21 @@ integration conftest, helper modules in dirs no YAML mentions).
 CBTS activates for `/bot run` with any stage-selection or orthogonal flags.
 The command first determines the eligible stage scope (`--stage-list`,
 `--extra-stage`, GPU/backend filters, multi-GPU flags, and `--skip-test`).
-CBTS then selects affected cases and stages within that scope. Sanity and
-coverage-tier multi-GPU stages are retained only if they are in that scope.
+CBTS then selects affected cases and stages within that scope. Stages named
+by `--extra-stage` run with the source test-db, their original stage names,
+and their original shard assignments. Other stages in the scope still use
+CBTS. Sanity and coverage-tier multi-GPU stages are retained only if they
+are in that scope.
 Explicitly selected OnDemand and Post-Merge stages are eligible as well.
 
-`--disable-cbts` remains the explicit kill switch. Official post-merge jobs
-and infrastructure dry runs retain their existing bypasses. Coverage rollout
-and auto-trigger retention policies remain in effect within the selected scope.
+`/bot run --disable-cbts` disables both tiers for one run.
+To disable only Tier 2 for new runs, set `CBTS_DISABLE_COVERAGE_SELECTION=true`
+in the Jenkins job environment. Jenkins skips coverage DB preparation.
+Tier 1 and post-merge coverage collection remain active. Unset the variable
+to restore normal Tier 2 selection.
+
+Official post-merge jobs and infrastructure dry runs bypass CBTS selection. Auto-trigger
+retention policies remain in effect within the selected scope.
 
 A null decision or selector failure runs the full command-selected scope.
 Fallback never expands to stages outside that scope. Narrowed test-db artifact
@@ -193,10 +202,11 @@ failures likewise use the source test-db within the selected stages.
 
 Stage patterns match original stage names even when narrowed stages have a
 `-cbts` suffix. With `--stage-list` or `--extra-stage`, stages retain their
-original shard IDs and split counts. Pytest collects and splits the full source
-test list using the original durations, then intersects each shard with CBTS's
-selected cases. A successful collection that removes every case from a nonempty
-original shard is a successful no-op. The ordinary/agent runner records a skipped
+original shard IDs and split counts. For stages still subject to CBTS, pytest
+collects and splits the full source test list using the original durations,
+then intersects each shard with CBTS's selected cases. A successful collection
+that removes every case from a nonempty original shard is a successful no-op.
+The ordinary/agent runner records a skipped
 CBTS control testcase so normal JUnit reporting still has a result; unexpected
 empty collections and collection failures remain errors. Cases never move
 from an unselected shard into a selected shard.
@@ -305,16 +315,6 @@ If the upload, the read, or the extraction fails, the override directory is
 absent and `renderTestDB` falls back to the source test-db. Layer 2 still
 applies. For applied decisions, the tarball carries only the narrowed YAMLs,
 so no PR diff text travels between jobs.
-
-Shadow coverage decisions use the same `cbts/cbts_test_db.tar.gz` upload path,
-then return `null` to the baseline filter chain. The archive contains the final
-`cbts_shadow_decision.json` and, when present, the narrowed `cbts_test_db/`.
-Downstream stages use the archive only when the CBTS result is applied, so
-neither Layer 2 stage filtering nor Layer 3 test-db narrowing affects a shadow
-run.
-OpenSearch records the artifact path in `s_shadow_selection_artifact_path` after
-a successful upload. `s_scope=coverage` with `b_cbts_applied=false` identifies
-a successful shadow candidate.
 
 ## Split-resize heuristic (Layer 2.5)
 

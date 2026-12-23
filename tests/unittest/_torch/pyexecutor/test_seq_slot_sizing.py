@@ -512,7 +512,9 @@ def test_sleep_keeps_selected_sparse_v2_manager(algorithm: str) -> None:
         sparse_attention_config=SimpleNamespace(algorithm=algorithm),
     )
 
-    manager = util_module.get_sparse_attn_kv_cache_manager(
+    from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
+
+    manager = get_sparse_attn_kv_cache_manager(
         model_config.sparse_attention_config, use_kv_cache_manager_v2=True
     )
     assert issubclass(manager, KVCacheManagerV2)
@@ -838,6 +840,35 @@ def test_sampler_args_require_the_resolved_pool():
     assert "max_batch_size" not in params
 
 
+@pytest.mark.parametrize("pp_size, share_beam_state", [(1, False), (2, True)])
+def test_instantiate_sampler_shares_beam_state_for_pp(pp_size: int, share_beam_state: bool) -> None:
+    engine = SimpleNamespace(
+        max_seq_len=16,
+        spec_config=None,
+        model=SimpleNamespace(model_config=SimpleNamespace(is_generation=True)),
+    )
+    llm_args = SimpleNamespace(
+        sampler_force_async_worker=False,
+        disable_overlap_scheduler=False,
+        enable_speculative_beam_history_d2h=False,
+        load_format=util_module.LoadFormat.AUTO,
+    )
+    mapping = Mapping(world_size=pp_size, tp_size=1, pp_size=pp_size)
+    with patch.object(util_module.TorchSampler, "__init__", return_value=None) as initialize:
+        sampler = util_module.instantiate_sampler(
+            engine,
+            llm_args,
+            mapping,
+            max_batch_size=1,
+            max_beam_width=2,
+            speculative_config=None,
+            max_num_sequences=pp_size,
+        )
+    sampler_args = initialize.call_args.args[0]
+    assert sampler_args.share_beam_search_state is share_beam_state
+    assert sampler.fail_nonfinite_logits is True
+
+
 @pytest.mark.parametrize("slot_factor", [1, 2])
 def test_sampler_uses_executor_slot_pool_capacity(slot_factor):
     max_batch_size = 8
@@ -850,6 +881,7 @@ def test_sampler_uses_executor_slot_pool_capacity(slot_factor):
         enable_async_worker=False,
         enable_speculative_beam_history_d2h=False,
         max_num_sequences=max_num_sequences,
+        share_beam_search_state=False,
     )
     assert args.max_num_sequences == max_num_sequences
 
@@ -877,7 +909,9 @@ def _make_kv_cache_creator(disable_overlap_scheduler: bool, is_v2: bool = True) 
     )
     # Short-circuit the post-construction max_seq_len fixup.
     c._skip_est = True
-    c._get_model_kv_cache_manager_cls = Mock(return_value=Mock())
+    c._get_model_kv_cache_manager_cls = Mock(
+        return_value=KVCacheManagerV2 if is_v2 else KVCacheManager
+    )
     c._should_create_separate_draft_kv_cache = Mock(return_value=False)
     c._enable_kv_cache_stats = Mock(return_value=False)
     return c
@@ -1173,18 +1207,20 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "is_disagg, role, enable_adp, expected_probe",
+    "is_disagg, role, enable_adp, expected_probe, native_admission",
     [
-        (True, "context", False, True),
-        (True, "generation", False, False),
-        (True, "context", True, False),
-        (False, "context", False, False),
+        (True, "context", False, True, False),
+        (True, "generation", False, False, True),
+        (True, "context", True, False, False),
+        (False, "context", False, False, True),
     ],
 )
+@pytest.mark.parametrize("threshold, limit", [(None, None), (0, 0), (24_576, 24)])
 def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
-    monkeypatch, is_disagg, role, enable_adp, expected_probe
-):
+    monkeypatch, is_disagg, role, enable_adp, expected_probe, native_admission, threshold, limit
+) -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, ContextChunkCapConfig
 
     captured = {}
@@ -1213,6 +1249,8 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
             )
         ),
     )
+    if native_admission:
+        engine.model.runtime_hooks = RuntimeHooks(native_generation_admission=True)
     cap = ContextChunkCapConfig(max_tokens_per_request=4096, min_waiting_requests=12)
     scheduler_config = SchedulerConfig(
         use_python_scheduler=True,
@@ -1220,7 +1258,11 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         capacity_scheduler_policy=util_module.CapacitySchedulerPolicy.MAX_UTILIZATION,
         waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
         context_chunk_cap=cap,
+        context_demote_uncached_tokens=threshold,
+        context_demote_max_iters=limit,
     )
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "4096")
+    monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "3")
     mapping = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=enable_adp)
     llm_args = SimpleNamespace(
         extra_resource_managers={},
@@ -1241,4 +1283,70 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         cache_transceiver_config=CacheTransceiverConfig(backend="NIXL") if is_disagg else None,
     )
     assert captured["context_chunk_cap"] == cap
+    assert captured["context_demote_uncached_tokens"] == threshold
+    assert captured["context_demote_max_iters"] == limit
     assert captured["context_demotion_probe"] is expected_probe
+    assert captured["native_generation_admission"] is native_admission
+
+
+@pytest.mark.parametrize(
+    "connector_config",
+    [
+        None,
+        {"connector": "mooncake-store"},
+        {"connector": "mooncake-store", "admission_query": {}},
+        {"connector": "mooncake-store", "admission_query": {"max_uncharged_parks": 2}},
+    ],
+    ids=["no_connector", "unset", "booking_only", "parks"],
+)
+def test_v2_scheduler_wiring_admission_query(monkeypatch, connector_config):
+    """kv_connector_config.admission_query reaches the V2 scheduler through the resource factory."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import KvCacheConnectorAdmissionConfig, KvCacheConnectorConfig
+
+    captured = {}
+
+    class _FakeScheduler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    kv_mgr = object.__new__(KVCacheManagerV2)
+    kv_mgr.enable_block_reuse = False
+    kv_mgr.enable_joint_kv_cache_reuse = False
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", _FakeScheduler)
+    monkeypatch.setattr(util_module, "create_kv_cache_transceiver", Mock(return_value=None))
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+    llm_args = SimpleNamespace(
+        extra_resource_managers={},
+        env_overrides={},
+        cache_transceiver_config=None,
+        # The real config class, so a renamed field fails here.
+        kv_connector_config=(
+            None if connector_config is None else KvCacheConnectorConfig(**connector_config)
+        ),
+    )
+    util_module.create_py_executor_resources(
+        dist=SimpleNamespace(),
+        resources={ResourceManagerType.KV_CACHE_MANAGER: kv_mgr},
+        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+        llm_args=llm_args,
+        ctx_chunk_config=(None, 64),
+        model_engine=engine,
+        max_batch_size=2,
+        max_num_tokens=128,
+        max_num_sequences=4,
+        scheduler_config=SchedulerConfig(use_python_scheduler=True),
+        cache_transceiver_config=None,
+    )
+
+    admission = None if connector_config is None else connector_config.get("admission_query")
+    expected = None if admission is None else KvCacheConnectorAdmissionConfig(**admission)
+    assert captured["connector_admission"] == expected
