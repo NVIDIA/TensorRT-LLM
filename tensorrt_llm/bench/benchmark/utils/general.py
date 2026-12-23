@@ -90,13 +90,14 @@ def _effective_max_seq_len(llm_args_dict: dict, params: dict,
     """Return the ``max_seq_len`` the runtime will use for this benchmark.
 
     The bench passes the CLI value, else the dataset's longest sequence; a
-    YAML ``max_seq_len`` overrides the latter. The runtime then uses the
+    YAML ``max_seq_len`` overrides the latter. A CLI value of zero is unset,
+    as in the throughput and latency commands. The runtime then uses the
     model's context length when the value is None, and clamps a larger value
     to it unless ``TLLM_ALLOW_LONG_MAX_MODEL_LEN`` keeps it. The YAML's
     ``env_overrides`` sets that variable for the run, so its value there
     takes precedence over this process's environment.
     """
-    if params.get("max_seq_len") is not None:
+    if params.get("max_seq_len"):
         max_seq_len = params["max_seq_len"]
     elif "max_seq_len" in llm_args_dict:
         max_seq_len = llm_args_dict["max_seq_len"]

@@ -1195,6 +1195,9 @@ def test_hybrid_model_with_pool_ratio_leaves_avg_seq_len_unset(tmp_path: Path) -
         ("max_seq_len: 300\n", {"max_seq_len": 350}, 350),
         ("max_seq_len: 300\n", {"max_seq_len": 4096}, 456),
         (None, {"max_seq_len": 4096}, 456),
+        # A CLI value of zero is unset, so the YAML value or the dataset applies.
+        (None, {"max_seq_len": 0}, 456),
+        ("max_seq_len: 300\n", {"max_seq_len": 0}, 300),
     ],
 )
 def test_hybrid_model_caps_avg_seq_len_at_max_seq_len(
