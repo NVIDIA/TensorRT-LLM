@@ -2121,12 +2121,13 @@ class TestLTX2TwoStageLoRAHelpers:
             "build",
             staticmethod(_oom_on_second),
         ):
-            with pytest.raises(torch.cuda.OutOfMemoryError, match="second variant"):
+            with pytest.raises(torch.cuda.OutOfMemoryError, match="second variant") as exc_info:
                 ltx2_two_stages.LTX2TwoStagesPipeline._load_two_stage_components(
                     pipe_disp, torch.device("cpu"), torch.bfloat16, "", "lora", fut_disp
                 )
         gc.collect()
         assert built_refs and built_refs[0]() is None
+        assert exc_info.value is not None
         assert torch.equal(m1.weight, orig_m1) and torch.equal(m2.weight, orig_m2)
         assert "weight" in pipe_disp._distilled_lora_deltas
 
