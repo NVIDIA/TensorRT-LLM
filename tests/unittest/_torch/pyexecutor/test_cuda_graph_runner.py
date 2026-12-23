@@ -584,13 +584,9 @@ def test_encoder_capture_discards_warmup_and_capture_outputs(
     assert discarded == [capture_inputs] * (runner.WARMUP_STEPS + 1)
 
 
-@pytest.mark.parametrize(
-    ("token_buckets", "supports_token_graphs", "expected"),
-    [([], True, (2, 39)), ([256], False, (2, 39)), ([256], True, (128, 256))],
-)
-def test_multi_item_extra_input_capacities(
-    token_buckets: list[int], supports_token_graphs: bool, expected: tuple[int, int]
-) -> None:
+def _multi_item_extra_runner(
+    token_buckets: list[int], supports_token_graphs: bool
+) -> EncoderCUDAGraphRunner:
     config = EncoderCUDAGraphRunnerConfig(
         use_cuda_graph=True,
         cuda_graph_padding_enabled=True,
@@ -613,13 +609,50 @@ def test_multi_item_extra_input_capacities(
         return torch.empty(shape, dtype=dtype, device="cpu")
 
     with patch("torch.ones", allocate), patch("torch.zeros", allocate):
-        runner = EncoderCUDAGraphRunner(config)
+        return EncoderCUDAGraphRunner(config)
 
+
+@pytest.mark.parametrize(
+    ("token_buckets", "supports_token_graphs", "expected"),
+    [([], True, (2, 39)), ([256], False, (2, 39)), ([256], True, (128, 256))],
+)
+def test_multi_item_extra_input_capacities(
+    token_buckets: list[int], supports_token_graphs: bool, expected: tuple[int, int]
+) -> None:
+    runner = _multi_item_extra_runner(token_buckets, supports_token_graphs)
     for buffers in (runner.shared_static_tensors, runner.shared_static_tensors_cpu):
         assert (buffers["bias"].size(0), buffers["features"].size(0)) == expected
     views = runner._extra_input_views(MultiItemEncoderKey((4,)).bucket_shape)
     assert views["bias"].shape == (1,)
     assert views["features"].shape == (4,)
+
+
+def test_multi_item_extra_inputs_follow_capture_lifetime() -> None:
+    runner = _multi_item_extra_runner([], False)
+    device, host = runner.shared_static_tensors, runner.shared_static_tensors_cpu
+    key = MultiItemEncoderKey((4,))
+    runner._extra_input_h2d_events["bias"] = Mock()
+    with patch("torch.cuda.synchronize") as sync:
+        runner.release_unused_extra_inputs()
+        sync.assert_called_once_with(device["input_ids"].device)
+    assert not runner._extra_input_h2d_events
+    for buffers in (device, host):
+        assert {"bias", "features"}.isdisjoint(buffers)
+
+    # Retry the short layout first. The larger layout needs the same addresses.
+    with patch.object(cuda_graph_runner_module, "prefer_pinned", return_value=False):
+        views = runner._extra_input_views(key.bucket_shape)
+    assert device["features"].shape == host["features"].shape == (39,)
+    graph = Mock()
+    runner.graphs[key] = graph
+    with patch("torch.cuda.synchronize") as sync, patch("torch.cuda.empty_cache"):
+        runner.release_unused_extra_inputs()
+        sync.assert_not_called()
+        assert views["features"].data_ptr() == device["features"].data_ptr()
+        assert host["bias"].shape == (2,)
+        graph.reset.side_effect = lambda: sync.assert_called_once_with(device["input_ids"].device)
+        runner.clear()
+        graph.reset.assert_called_once_with()
 
 
 def _multi_item_runner() -> EncoderCUDAGraphRunner:

@@ -1183,6 +1183,8 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             self._execute_prepared,
         )
         self._capture_multi_item_cuda_graphs()
+        if graph_runner.config.multi_item_seq_lens:
+            graph_runner.release_unused_extra_inputs()
         self._run_warmup_shapes(
             [
                 (

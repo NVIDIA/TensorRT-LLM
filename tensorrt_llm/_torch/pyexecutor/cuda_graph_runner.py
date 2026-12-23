@@ -3121,27 +3121,30 @@ class EncoderCUDAGraphRunner:
                                 and self.supported_num_tokens
                                 and self.supported_seq_lens):
                 extra_tokens = extra_batch = 0
-            self._create_extra_input_buffers(
+            self._extra_input_capacity = (
                 max(extra_tokens, max(map(sum, layouts), default=0)),
-                max(extra_batch, max(map(len, layouts), default=0)))
+                max(extra_batch, max(map(len, layouts), default=0)),
+            )
+            self._create_extra_input_buffers()
 
         # Cached arange used by replay() to build packed position_ids in-place via slice copies.
         self._arange_max = torch.arange(max_total_tokens, dtype=torch.int32)
 
-    def _create_extra_input_buffers(self, max_total_tokens: int,
-                                    max_batch_size: int) -> None:
+    def _create_extra_input_buffers(self) -> None:
         """Allocate one static buffer per user-declared extra model input.
 
         The symbolic axis is sized at its bucket maximum. The pinned host
         shadow stages host-sourced inputs so their upload stays asynchronous.
         """
+        max_total_tokens, max_batch_size = self._extra_input_capacity
+        device = self.shared_static_tensors["input_ids"].device
         self._extra_input_h2d_events: Dict[str, torch.cuda.Event] = {}
         for spec in self.extra_input_specs:
             max_shape = spec.resolve_shape(num_tokens=max_total_tokens,
                                            batch_size=max_batch_size)
             torch_dtype = spec.torch_dtype()
             self.shared_static_tensors[spec.name] = torch.zeros(
-                max_shape, device="cuda", dtype=torch_dtype)
+                max_shape, device=device, dtype=torch_dtype)
             self.shared_static_tensors_cpu[spec.name] = torch.zeros(
                 max_shape,
                 device="cpu",
@@ -3150,6 +3153,17 @@ class EncoderCUDAGraphRunner:
             if (self.config.multi_item_seq_lens
                     and self.shared_static_tensors_cpu[spec.name].is_pinned()):
                 self._extra_input_h2d_events[spec.name] = torch.cuda.Event()
+
+    def release_unused_extra_inputs(self) -> None:
+        """Drop capture buffers if no graph retained their addresses."""
+        if self.graphs or not self.extra_input_specs or not self.shared_static_tensors:
+            return
+        # A rejected layout can still have a warmup forward in flight.
+        torch.cuda.synchronize(self.shared_static_tensors["input_ids"].device)
+        for spec in self.extra_input_specs:
+            self.shared_static_tensors.pop(spec.name, None)
+            self.shared_static_tensors_cpu.pop(spec.name, None)
+        self._extra_input_h2d_events.clear()
 
     @staticmethod
     def _extra_input_symbolic(spec: EncodeExtraInputSpec) -> Tuple[str, int]:
@@ -3178,6 +3192,9 @@ class EncoderCUDAGraphRunner:
         """Slice the stable extra inputs to the current graph shape."""
         views = {}
         for spec in self.extra_input_specs:
+            if spec.name not in self.shared_static_tensors:
+                # A previous warmup rejected every layout.
+                self._create_extra_input_buffers()
             _, axis = spec.symbolic_dim()
             views[spec.name] = torch.narrow(
                 self.shared_static_tensors[spec.name], axis, 0,
@@ -4175,6 +4192,10 @@ class EncoderCUDAGraphRunner:
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         graph_pool = self.memory_pool
+        # Device logits can return before the graph and its input uploads retire.
+        if any(isinstance(key, MultiItemEncoderKey) for key in self.graphs):
+            torch.cuda.synchronize(
+                self.shared_static_tensors["input_ids"].device)
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()
