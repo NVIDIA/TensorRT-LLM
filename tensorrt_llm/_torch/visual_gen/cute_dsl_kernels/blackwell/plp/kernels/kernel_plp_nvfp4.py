@@ -511,7 +511,6 @@ class BlackwellPlpAttentionForward:
 
     def __init__(
         self,
-        is_persistent: bool,
         kv_multicast: bool = True,
         tail_config=None,
         pack_query_tail: bool = False,
@@ -520,11 +519,10 @@ class BlackwellPlpAttentionForward:
         problem_size: Tuple[int, int, int, int, int],
     ):
         """
-        :param kv_multicast: with persistent CTAs, the two CTAs of a cluster share every K/V
-            tile: the first loads it into both. Requires that the number of 256-row query tiles
+        :param kv_multicast: the two CTAs of a cluster share every K/V tile: the first loads it
+            into both. Requires that the number of 256-row query tiles
             per head times the number of query heads per KV head be even, so that the two CTAs
             always work on the same KV head and the number of work tiles is even.
-        :param is_persistent: one CTA per SM walking the work tiles, instead of one CTA per tile.
         :param wide_qk: for sm_103. The packed K codes are 128-byte swizzled rows,
             the query codes of a stage stay in tensor memory
             for all its key tiles, the score product is two 96-channel and one 64-channel
@@ -545,7 +543,6 @@ class BlackwellPlpAttentionForward:
         self.full_query_tiles = remainder == 0 or (
             pack_query_tail and remainder == PACKED_QUERY_ROWS_PER_HEAD
         )
-        self.is_persistent = is_persistent
         self.head_dim = 128
         self.acc_dtype = Float32
         self.fp4_dtype = cutlass.Float4E2M1FN
@@ -628,7 +625,7 @@ class BlackwellPlpAttentionForward:
 
         self.q_stage = 2
         self.wide_qk = wide_qk
-        self.kv_multicast = self.is_persistent and kv_multicast
+        self.kv_multicast = kv_multicast
         # K and V tiles alternate in one ring and a slot is free once both product warps have
         # released it: with four slots the V tile of a PV product is in flight before the
         # other stage has issued the QK product of the K tile ahead of it.
@@ -726,7 +723,6 @@ class BlackwellPlpAttentionForward:
         self.tile_sched_params, grid = tile_scheduler.compute_grid(
             cute.shape((scheduled_queries, d, heads)),
             self.cta_tiler,
-            self.is_persistent,
             tail_plan=self.tail_config,
             cluster_ctas=TAIL_LIMITS.cluster_ctas,
             packed_tail=packed_tail,

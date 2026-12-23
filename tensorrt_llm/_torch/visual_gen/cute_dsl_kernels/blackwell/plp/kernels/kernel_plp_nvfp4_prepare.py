@@ -1196,14 +1196,13 @@ class _RotatedStatisticsMMA:
                             storage.x_mbar.data_ptr() + self.stages + handle.index
                         )
                     valid = t * MMA_ROWS + row < num_rows
-                    if cutlass.const_expr(self.zero_bound):
-                        if valid:
-                            ends[
-                                cute.arch.grid_dim()[1] * ctas * 2
-                                + Int64(head) * num_rows
-                                + t * MMA_ROWS
-                                + row
-                            ] = product
+                    if valid:
+                        ends[
+                            cute.arch.grid_dim()[1] * ctas * 2
+                            + Int64(head) * num_rows
+                            + t * MMA_ROWS
+                            + row
+                        ] = product
                     high = cute.arch.fmax(high, cutlass.select_(valid, product, Float32(-math.inf)))
                     low = cute.arch.fmax(
                         low, cutlass.select_(valid, Float32(0.0) - product, Float32(-math.inf))
@@ -1344,11 +1343,10 @@ class _RotatedStatisticsMMA:
                 for j in cutlass.range_constexpr(4):
                     q_center[(kv_head * self.group + g) * HEAD_DIM + 4 * lane + j] = plain[j]
 
-        if cutlass.const_expr(self.zero_bound):
-            top = s_ends[0]
-            if tid == 0:
-                ends[kv_head * ctas * 2] = top
-                ends[kv_head * ctas * 2 + 1] = fit * scale
+        top = s_ends[0]
+        if tid == 0:
+            ends[kv_head * ctas * 2] = top
+            ends[kv_head * ctas * 2 + 1] = fit * scale
 
 
 _RotatedStatisticsMMA.kernel.set_name_prefix(
@@ -1415,17 +1413,16 @@ class PlpPrepareKeyCenters(_RotatedStatisticsMMA):
     (`_RotatedStatisticsMMA`); the last CTA of a KV head to finish then computes its centers
     (`_RotatedStatisticsMMA.centers`).
 
-    With `zero_bound`, `ends` also takes, behind the ends of every CTA, the product of every key
-    (KV head by KV head) and, in the first two words of a KV head, its largest product and the
-    factor that turns a distance from it into the logarithm of the key's weight factor.
-    PlpPartitionCounts writes the weight factors themselves behind them, (keys, KV heads)."""
+    `ends` also takes, behind the ends of every CTA, the product of every key (KV head by KV
+    head) and, in the first two words of a KV head, its largest product and the factor that
+    turns a distance from it into the logarithm of the key's weight factor. PlpPartitionCounts
+    writes the weight factors themselves behind them, (keys, KV heads)."""
 
     def __init__(
         self,
         group: int,
         share: float,
         bias_span: float,
-        zero_bound: bool = False,
         splits: int = 2,
         stages: int = 4,
     ):
@@ -1433,7 +1430,6 @@ class PlpPrepareKeyCenters(_RotatedStatisticsMMA):
         self.group = group
         self.share = share
         self.bias_span = bias_span
-        self.zero_bound = zero_bound
 
     @cute.jit
     def __call__(
@@ -2600,14 +2596,10 @@ PlpPartitionOrder.kernel.set_name_prefix(
 
 class PlpPrepareWeightedLargest:
     """Per KV head and channel, raises the value scale (FP32 (H, 128), set to its floor
-    beforehand) to the largest magnitude of the values times their key's weight factor
-    exp(bias - largest bias). One CTA per ROWS_PER_CTA keys: thread t reads the
-    LARGEST_CHANNELS channels from (t % 16) * LARGEST_CHANNELS on of LARGEST_ROWS keys, and
-    every thread computes one key's weight factor. With `gains_ready`, `key_bias` holds the
-    weight factors themselves."""
-
-    def __init__(self, gains_ready=False):
-        self.gains_ready = gains_ready
+    beforehand) to the largest magnitude of the values times their key's weight factor, which
+    `key_bias` holds. One CTA per ROWS_PER_CTA keys: thread t reads the LARGEST_CHANNELS
+    channels from (t % 16) * LARGEST_CHANNELS on of LARGEST_ROWS keys, and every thread reads
+    one key's weight factor. `bias_max` is not read."""
 
     @cute.jit
     def __call__(
@@ -2650,8 +2642,6 @@ class PlpPrepareWeightedLargest:
         # Rows past the last one weigh nothing (their values are those of the last row).
         row = cutlass.select_(first + lane < last, first + lane, last - 1)
         weight = key_bias[Int64(row) * num_heads + head]
-        if cutlass.const_expr(not self.gains_ready):
-            weight = cute.math.exp(weight - bias_max[head])
         s_weight[lane] = cutlass.select_(first + lane < last, weight, Float32(0.0))
         cute.arch.sync_threads()
         # Every load of the thread in flight at once.

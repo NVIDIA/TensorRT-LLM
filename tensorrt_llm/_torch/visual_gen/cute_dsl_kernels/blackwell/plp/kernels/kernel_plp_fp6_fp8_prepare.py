@@ -66,13 +66,13 @@ def store_group_e4m3_r2g(dst, values, gain):
     vector(dst, ROTATION // 4).store(words.load())
 
 
-def round_fp6_word(a, b, c, d, fmt="e2m3"):
-    """Four FP32 values rounded to a 6-bit format, one per byte (two zero MSBs), first value in
-    the low byte."""
+def round_fp6_word(a, b, c, d):
+    """Four FP32 values rounded to E2M3, one per byte (two zero MSBs), first value in the low
+    byte."""
     return cute.arch.inline_ptx(
         "{ .reg .b16 lo, hi;\n"
-        f"cvt.rn.satfinite.{fmt}x2.f32 lo, {{$r1}}, {{$r0}};\n"
-        f"cvt.rn.satfinite.{fmt}x2.f32 hi, {{$r3}}, {{$r2}};\n"
+        "cvt.rn.satfinite.e2m3x2.f32 lo, {$r1}, {$r0};\n"
+        "cvt.rn.satfinite.e2m3x2.f32 hi, {$r3}, {$r2};\n"
         "mov.b32 {$w0}, {lo, hi}; }",
         write_only_types=[Int32],
         read_only_args=[a, b, c, d],
@@ -97,16 +97,16 @@ def _compact_fp6(w0, w1, w2, w3):
     )
 
 
-def store_group_e2m3_r2g(dst, values, gain, fmt):
-    """Multiply the 16 values of one group in registers by `gain`, round them to the 6-bit format
-    `fmt` and store them at `dst` in global memory. The 16 bytes are the tensor-core 6-bit
-    layout: 12 packed bytes, then 4 zero bytes."""
+def store_group_e2m3_r2g(dst, values, gain):
+    """Multiply the 16 values of one group in registers by `gain`, round them to E2M3 and store
+    them at `dst` in global memory. The 16 bytes are the tensor-core 6-bit layout: 12 packed
+    bytes, then 4 zero bytes."""
     padded = []
     for word in range(ROTATION // 4):
         i = 4 * word
         low = cute.arch.mul_packed_f32x2((values[i], values[i + 1]), (gain, gain))
         high = cute.arch.mul_packed_f32x2((values[i + 2], values[i + 3]), (gain, gain))
-        padded.append(round_fp6_word(low[0], low[1], high[0], high[1], fmt))
+        padded.append(round_fp6_word(low[0], low[1], high[0], high[1]))
     words = cute.make_rmem_tensor(ROTATION // 4, Int32)
     words[0], words[1], words[2] = _compact_fp6(*padded)
     words[3] = Int32(0)
@@ -346,7 +346,7 @@ def pack_query(
         to_code = Float32(fmt.q_max) / top
         if cutlass.const_expr(fp6):
             store_group_e2m3_r2g(
-                codes.iterator + cute.assume(offset // 4, divby=4), rotated, to_code, fmt.q_format
+                codes.iterator + cute.assume(offset // 4, divby=4), rotated, to_code
             )
         else:
             store_group_e4m3_r2g(
@@ -614,7 +614,7 @@ def _pack_key_value(
             if cutlass.const_expr(check_range):
                 key_overflow = key_overflow | (fragment_max(values) * k_gain > Float32(E4M3_MAX))
             if cutlass.const_expr(fp6):
-                store_group_e2m3_r2g(target, values, k_gain, fmt.k_format)
+                store_group_e2m3_r2g(target, values, k_gain)
             else:
                 store_group_e4m3_r2g(target, values, k_gain)
         else:

@@ -145,7 +145,6 @@ class PlpInputs:
 
 class _CacheKey(NamedTuple):
     kv_multicast: bool
-    is_persistent: bool
     out_dtype: torch.dtype
     gpu_arch_str: str
     # The kernel is compiled for its problem: (batch, queries, keys, heads, KV heads, SMs), and
@@ -209,13 +208,10 @@ class _Views:
 def cute_dsl_fmha_plp_fwd(
     inputs: PlpInputs,
     o: torch.Tensor,
-    *,
-    is_persistent: bool = True,
 ) -> None:
     """Full attention on `inputs`, written to `o` ((B, S_q, H_q, D), BF16 or FP32).
 
-    `inputs` come from `plp_prepare`. With `is_persistent` one
-    CTA per SM walks the work tiles, instead of one CTA per tile. `o` must not alias any input.
+    `inputs` come from `plp_prepare`. `o` must not alias any input.
     """
     _check_cute_runtime_available()
     view = _Views()
@@ -279,7 +275,7 @@ def cute_dsl_fmha_plp_fwd(
     sms = torch.cuda.get_device_properties(o.device).multi_processor_count
     full_tiles, extra_rows = divmod(num_queries, 2 * TILE)
     query_tiles = full_tiles + int(extra_rows > 0 and not packed_tail)
-    if o.dtype == torch.bfloat16 and is_persistent:
+    if o.dtype == torch.bfloat16:
         tail = tail_config(
             TAIL_LIMITS,
             sms,
@@ -326,7 +322,6 @@ def cute_dsl_fmha_plp_fwd(
     kv_multicast = -(-num_queries // (2 * TILE)) * (heads_q // heads_k) % 2 == 0
     key = _CacheKey(
         kv_multicast,
-        is_persistent,
         o.dtype,
         plp_gpu_arch(o.device),
         (batch, num_queries, num_keys, heads_q, heads_k, sms),
@@ -337,7 +332,6 @@ def cute_dsl_fmha_plp_fwd(
     if compiled is None:
         logger.info(f"Compiling CuTe DSL PLP attention kernel for {key} ...")
         kernel = BlackwellPlpAttentionForward(
-            is_persistent=is_persistent,
             kv_multicast=kv_multicast,
             tail_config=tail,
             pack_query_tail=packed_tail,
@@ -586,7 +580,7 @@ def plp_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
             (
                 "key_statistics",
                 lambda: nvfp4_prepare.PlpPrepareKeyCenters(
-                    group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=True
+                    group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
                 ),
                 (
                     view(k[b]),
@@ -660,7 +654,7 @@ def plp_prepare(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpInputs:
             ),
             (
                 "largest",
-                lambda: nvfp4_prepare.PlpPrepareWeightedLargest(True),
+                lambda: nvfp4_prepare.PlpPrepareWeightedLargest(),
                 (view(v[b]), *bias, view(v_scale[b]), k_size, side_stream),
             ),
             (

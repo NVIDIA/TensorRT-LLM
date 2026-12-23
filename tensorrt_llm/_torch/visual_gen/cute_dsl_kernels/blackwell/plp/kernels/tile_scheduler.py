@@ -26,8 +26,8 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Tile scheduler of the PLP attention kernels: the static FMHA scheduler, whose work items
-also say which part of a split last wave of work tiles (`tail_plan`) and which packed query
+"""Tile scheduler of the PLP attention kernels: the static FMHA scheduler with persistent
+CTAs, whose work items also say which part of a split last wave of work tiles (`tail_plan`) and which packed query
 tile a CTA takes."""
 
 import cutlass
@@ -41,8 +41,8 @@ from .tail_plan import TailPlan, check_cluster_ctas, tail_work
 
 
 class PlpTileSchedulerParams(FmhaStaticTileSchedulerParams):
-    """Parameters of `PlpTileScheduler`: those of the static FMHA scheduler, plus the
-    compile-time description of the work items behind the full waves.
+    """Parameters of `PlpTileScheduler`: those of the static FMHA scheduler with persistent
+    CTAs, plus the compile-time description of the work items behind the full waves.
 
     :ivar tail_plan: The split of the last wave of work tiles, or None.
     :ivar cluster_ctas: CTAs per cluster of the launch. Read only with a `tail_plan`.
@@ -52,7 +52,6 @@ class PlpTileSchedulerParams(FmhaStaticTileSchedulerParams):
 
     def __init__(
         self,
-        is_persistent: bool,
         problem_shape_mhb: cute.Shape,
         *,
         tail_plan: TailPlan | None = None,
@@ -62,7 +61,6 @@ class PlpTileSchedulerParams(FmhaStaticTileSchedulerParams):
         ip=None,
     ):
         """
-        :param is_persistent: Whether to use persistent kernel mode.
         :param problem_shape_mhb: Problem shape in (M, H, B) format.
         :param tail_plan: A `TailPlan`, or its six values in order; None for no split.
         :param cluster_ctas: CTAs per cluster of the launch, a power of two. Required with a
@@ -70,7 +68,7 @@ class PlpTileSchedulerParams(FmhaStaticTileSchedulerParams):
         :param packed_tail: (KV heads, query heads per KV head), or None.
         :raises ValueError: `tail_plan` is of a mode that does not hold for `cluster_ctas`.
         """
-        super().__init__(is_persistent, problem_shape_mhb, loc=loc, ip=ip)
+        super().__init__(True, problem_shape_mhb, loc=loc, ip=ip)
         if tail_plan is not None:
             if not isinstance(tail_plan, TailPlan):
                 tail_plan = TailPlan(*tail_plan)
@@ -82,7 +80,6 @@ class PlpTileSchedulerParams(FmhaStaticTileSchedulerParams):
     def __new_from_mlir_values__(self, values):
         base = super().__new_from_mlir_values__(values)
         return PlpTileSchedulerParams(
-            base.is_persistent,
             base.problem_shape_mhb,
             tail_plan=self.tail_plan,
             cluster_ctas=self.cluster_ctas,
@@ -111,41 +108,33 @@ class PlpTileScheduler(FmhaStaticTileScheduler):
         :return: WorkTileInfo containing the work item and its validity flag.
         :rtype: WorkTileInfo
         """
-        is_valid = (
-            self._current_work_linear_idx < self._num_blocks
-            if self._is_persistent
-            else self._is_first_block
-        )
+        is_valid = self._current_work_linear_idx < self._num_blocks
 
-        blk_coord = (0, 0, 0)
         partial_slot = 0
         tail_head = 0
-        if self._is_persistent:
-            linear_idx = self._current_work_linear_idx
-            if self._params.tail_plan is not None:
-                linear_idx, partial_slot, is_valid = tail_work(
-                    self._params.tail_plan,
-                    self._params.cluster_ctas,
-                    linear_idx,
-                    self._blk_coord[0],
-                    select=cutlass.select_,
-                    int32=Int32,
-                )
-            blk_coord = self._problem_shape_mhb.get_hier_coord(linear_idx, loc=loc, ip=ip)
-            if self._params.packed_tail is not None:
-                kv_heads, group = self._params.packed_tail
-                tail = linear_idx >= self._num_blocks
-                kv_head = linear_idx - self._num_blocks
-                tail_head = Int32(cutlass.select_(tail, kv_head + 1, Int32(0)))
-                blk_coord = (
-                    Int32(cutlass.select_(tail, Int32(0), blk_coord[0])),
-                    Int32(cutlass.select_(tail, kv_head * group, blk_coord[1])),
-                    Int32(cutlass.select_(tail, Int32(0), Int32(blk_coord[2]))),
-                )
-                if self._params.tail_plan is None:
-                    is_valid = linear_idx < self._num_blocks + kv_heads
-        else:
-            blk_coord = self._blk_coord
+        linear_idx = self._current_work_linear_idx
+        if self._params.tail_plan is not None:
+            linear_idx, partial_slot, is_valid = tail_work(
+                self._params.tail_plan,
+                self._params.cluster_ctas,
+                linear_idx,
+                self._blk_coord[0],
+                select=cutlass.select_,
+                int32=Int32,
+            )
+        blk_coord = self._problem_shape_mhb.get_hier_coord(linear_idx, loc=loc, ip=ip)
+        if self._params.packed_tail is not None:
+            kv_heads, group = self._params.packed_tail
+            tail = linear_idx >= self._num_blocks
+            kv_head = linear_idx - self._num_blocks
+            tail_head = Int32(cutlass.select_(tail, kv_head + 1, Int32(0)))
+            blk_coord = (
+                Int32(cutlass.select_(tail, Int32(0), blk_coord[0])),
+                Int32(cutlass.select_(tail, kv_head * group, blk_coord[1])),
+                Int32(cutlass.select_(tail, Int32(0), Int32(blk_coord[2]))),
+            )
+            if self._params.tail_plan is None:
+                is_valid = linear_idx < self._num_blocks + kv_heads
 
         cur_tile_coord = (
             blk_coord[0],
@@ -180,7 +169,6 @@ def create_plp_tile_scheduler(
 def compute_grid(
     o_shape: cute.Shape,
     cta_tiler: tuple[int, int, int],
-    is_persistent: bool,
     *,
     tail_plan: TailPlan | None = None,
     cluster_ctas: int | None = None,
@@ -188,13 +176,12 @@ def compute_grid(
 ) -> tuple[PlpTileSchedulerParams, tuple[int, int, int]]:
     """
     The scheduler parameters and the grid shape `fmha_helpers.compute_grid` gives for
-    `o_shape`, `cta_tiler` and `is_persistent`, the parameters carrying `tail_plan`,
+    `o_shape` and `cta_tiler` with persistent CTAs, the parameters carrying `tail_plan`,
     `cluster_ctas` and `packed_tail` (see `PlpTileSchedulerParams`). The grid shape does not
     depend on those three.
     """
-    base, grid = fmha_helpers.compute_grid(o_shape, cta_tiler, is_persistent)
+    base, grid = fmha_helpers.compute_grid(o_shape, cta_tiler, True)
     params = PlpTileSchedulerParams(
-        base.is_persistent,
         base.problem_shape_mhb,
         tail_plan=tail_plan,
         cluster_ctas=cluster_ctas,

@@ -123,8 +123,8 @@ CODE_OFFSET = 1536.0
 assert CODE_OFFSET % 256 == 0 and 1024 <= CODE_OFFSET and CODE_OFFSET + 256 <= 2048
 # The FP6 kernel stores queries and keys as E2M3: the largest rotated element of a query row,
 # and of a K/V head's keys, at 7.5.
-FP6_MAX = {"e2m3": 7.5, "e3m2": 28.0}
-FP6_TYPE = {"e2m3": 3, "e3m2": 4}
+FP6_MAX = {"e2m3": 7.5}
+FP6_TYPE = {"e2m3": 3}
 FP6_Q_FORMAT = "e2m3"
 FP6_K_FORMAT = "e2m3"
 # FP16 scores (|score| <= 128 * 7.5 * 7.5): one 16-bit score per TMEM column.
@@ -139,8 +139,8 @@ FP6_QK_IDESC = (
 
 def _follower_ready(barrier, phase, wait_ns):
     """Whether the followers of the cluster arrived at `barrier`. `wait_ns` is the time operand
-    of the instruction; None leaves it out."""
-    time = "" if wait_ns is None else f", {wait_ns}"
+    of the instruction."""
+    time = f", {wait_ns}"
     waited = cute.arch.inline_ptx(
         "{ .reg .pred ready; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 "
         "ready, [{$r0}], {$r1}" + time + "; selp.u32 {$w0}, 1, 0, ready; }",
@@ -337,8 +337,9 @@ class _BlackwellRotatedAttention:
     poll_kv_slots: bool
     # Poll interval of the output warps for the accumulators of a stage (None: they block).
     output_poll_ns: int | None
-    # Time operand of the leader's wait for the followers of its cluster (None: none).
-    follower_wait_ns: int | None
+    # Time operand of the leader's wait for the followers of its cluster. Only a class whose
+    # clusters share K/V tiles sets it.
+    follower_wait_ns: int
 
     def __init_subclass__(cls):
         super().__init_subclass__()
@@ -366,9 +367,6 @@ class _BlackwellRotatedAttention:
         self.multicast = multicast
         self.kv_stages = kv_stages
         self.full_queries = queries % (2 * TILE) == 0
-        # The copy engine drops the rows of a box that lie past the end of the output, so the last
-        # query tile needs no separate store path.
-        self.tma_store = True
         self.last_pv_phases = ((keys - 1) % self.key_tile) // KEY_BLOCK + 1
         self.tmem_alloc_barrier = pipeline.NamedBarrier(2, self.threads_per_cta)
         self.tmem_free_barrier = pipeline.NamedBarrier(7, self.threads_per_group)
@@ -415,21 +413,20 @@ class _BlackwellRotatedAttention:
                 (rows, heads), stride=(self.heads, ((1, self.query_group), self.heads * rows))
             ),
         )
-        out_tma = None
-        if cutlass.const_expr(self.tma_store):
-            output_layout = sm100_utils.make_smem_layout_epi(
-                cutlass.BFloat16, utils.LayoutEnum.ROW_MAJOR, output_tile, 1
-            )
-            output_layout = cute.slice_(output_layout, (None, None, 0))
-            atom, tensor = cute.nvgpu.cpasync.make_tiled_tma_atom(
-                cute.nvgpu.cpasync.CopyBulkTensorTileS2GOp(), output, output_layout, output_tile
-            )
-            out_tma = (tensor, atom, output_layout)
+        # The copy engine drops the rows of a box that lie past the end of the output, so the last
+        # query tile needs no separate store path.
+        output_layout = sm100_utils.make_smem_layout_epi(
+            cutlass.BFloat16, utils.LayoutEnum.ROW_MAJOR, output_tile, 1
+        )
+        output_layout = cute.slice_(output_layout, (None, None, 0))
+        atom, tensor = cute.nvgpu.cpasync.make_tiled_tma_atom(
+            cute.nvgpu.cpasync.CopyBulkTensorTileS2GOp(), output, output_layout, output_tile
+        )
+        out_tma = (tensor, atom, output_layout)
 
         params, grid = tile_scheduler.compute_grid(
             cute.shape((rows, TILE, heads)),
             (2 * TILE, TILE, TILE),
-            True,
             tail_plan=self.tail,
             cluster_ctas=self.cluster_ctas,
         )
@@ -561,24 +558,16 @@ class _BlackwellRotatedAttention:
         peer = None
         leader = None
         mc_mask = None
-        cluster_size = None
         if cutlass.const_expr(self.multicast):
             cluster = cute.make_layout((self.cluster_ctas, 1))
-            if cutlass.const_expr(self.fallback_cluster_ctas is None):
-                leader = (cute.arch.block_idx()[0] & Int32(1)) == Int32(0)
-            else:
-                # The launch may fall back to smaller clusters: the cluster size is a run-time
-                # value.
-                cluster_size = Int32(cute.arch.cluster_size())
-                leader = Int32(cute.arch.block_idx_in_cluster()) == Int32(0)
-                mc_mask = (Int32(1) << cluster_size) - Int32(1)
+            # The launch may fall back to smaller clusters: the cluster size is a run-time value.
+            cluster_size = Int32(cute.arch.cluster_size())
+            leader = Int32(cute.arch.block_idx_in_cluster()) == Int32(0)
+            mc_mask = (Int32(1) << cluster_size) - Int32(1)
             peer = s.peer_ready.data_ptr()
             if tid == 0:
                 for slot in cutlass.range_constexpr(self.kv_stages):
-                    if cutlass.const_expr(cluster_size is None):
-                        cute.arch.mbarrier_init(peer + slot, 1)
-                    else:
-                        cute.arch.mbarrier_init(peer + slot, cluster_size - Int32(1))
+                    cute.arch.mbarrier_init(peer + slot, cluster_size - Int32(1))
         if warp == self.load_warp:
             cute.nvgpu.cpasync.prefetch_descriptor(q_atom)
 
@@ -823,36 +812,23 @@ class _BlackwellRotatedAttention:
     def multicast_slot(self, dst, src, full_barrier, arrival, phase, lead, mask):
         """One slot of packed K/V for every CTA of the cluster. The leader waits for its
         followers and issues the copy; a follower tells the leader that its slot is free.
-        `mask` selects the CTAs of the cluster (None: the two CTAs of a pair)."""
+        `mask` selects the CTAs of the cluster."""
         if lead:
             while not _follower_ready(arrival, phase, self.follower_wait_ns):
                 cute.arch.inline_ptx(f"nanosleep.u32 {LOAD_POLL_NS};")
             with cute.arch.elect_one():
-                if cutlass.const_expr(mask is None):
-                    cute.arch.inline_ptx(
-                        "{ .reg .b16 mask; mov.b16 mask, 3; "
-                        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
-                        "[{$r0}], [{$r1}], {$r2}, [{$r3}], mask; }",
-                        read_only_args=[
-                            Int32(dst.toint()),
-                            Int64(src.toint()),
-                            Int32(self.packed_kv_slot),
-                            Int32(full_barrier.toint()),
-                        ],
-                    )
-                else:
-                    cute.arch.inline_ptx(
-                        "{ .reg .b16 mask; cvt.u16.u32 mask, {$r4}; "
-                        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
-                        "[{$r0}], [{$r1}], {$r2}, [{$r3}], mask; }",
-                        read_only_args=[
-                            Int32(dst.toint()),
-                            Int64(src.toint()),
-                            Int32(self.packed_kv_slot),
-                            Int32(full_barrier.toint()),
-                            mask,
-                        ],
-                    )
+                cute.arch.inline_ptx(
+                    "{ .reg .b16 mask; cvt.u16.u32 mask, {$r4}; "
+                    "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
+                    "[{$r0}], [{$r1}], {$r2}, [{$r3}], mask; }",
+                    read_only_args=[
+                        Int32(dst.toint()),
+                        Int64(src.toint()),
+                        Int32(self.packed_kv_slot),
+                        Int32(full_barrier.toint()),
+                        mask,
+                    ],
+                )
         else:
             with cute.arch.elect_one():
                 cute.arch.inline_ptx(
@@ -1646,9 +1622,8 @@ class _BlackwellRotatedAttention:
                 )
             scheduler.advance_to_next_work()
             work = scheduler.get_current_work()
-        if cutlass.const_expr(self.tma_store):
-            if cute.arch.lane_idx() == 0:
-                cute.arch.cp_async_bulk_wait_group(0, read=False)
+        if cute.arch.lane_idx() == 0:
+            cute.arch.cp_async_bulk_wait_group(0, read=False)
 
     @cute.jit
     def store_regular(
@@ -1669,10 +1644,8 @@ class _BlackwellRotatedAttention:
         lane,
         staged,
     ):
-        tma_a, tma_b = None, None
-        if cutlass.const_expr(self.tma_store):
-            tma_a = (out_tma, (rows[0] - (lane % 32), head))
-            tma_b = (out_tma, (rows[1] - (lane % 32), head))
+        tma_a = (out_tma, (rows[0] - (lane % 32), head))
+        tma_b = (out_tma, (rows[1] - (lane % 32), head))
         # This address stays 64-bit even when the sequence size exceeds a 32-bit byte offset.
         offset_a = (Int64(safe_rows[0]) * self.heads + head[0]) * TILE
         offset_b = (Int64(safe_rows[1]) * self.heads + head[0]) * TILE
@@ -1873,7 +1846,6 @@ class BlackwellRotatedFp8Attention(_BlackwellRotatedAttention):
     tail_limits = TailLimits(cluster_ctas=2, min_keys=4, max_splits=32, helpers=True)
     poll_kv_slots = True
     output_poll_ns = 64
-    follower_wait_ns = None
 
     @cute.kernel
     def attention(self, operands):
@@ -1884,8 +1856,6 @@ class BlackwellRotatedFp6Attention(_BlackwellRotatedAttention):
     """E2M3 queries and keys, 160-key tiles, FP16 scores from an MMA issued in PTX. Clusters of
     four CTAs share the K/V tiles, and the launch may fall back to pairs."""
 
-    q_format = FP6_Q_FORMAT
-    k_format = FP6_K_FORMAT
     q_max = FP6_MAX[FP6_Q_FORMAT]
     k_max = FP6_MAX[FP6_K_FORMAT]
     # A 128-channel rotation: q.k = (Hq).(Hk) / 128.
