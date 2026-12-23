@@ -672,6 +672,25 @@ def test_encoder_graph_declines_sparse_inputs_after_validating_all_fields(
         assert prepared.multi_item_graph_key == key
 
 
+def test_disabled_multi_item_graph_skips_declared_inputs() -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.enabled = False
+    graph.extra_input_specs = [
+        EncodeExtraInputSpec(name="score_bias", shape=("batch_size",), dtype="float32")
+    ]
+    graph.multi_item_graph_metadata = Mock()
+    batch = PackedInputs([11, 12, 13, 14], [4], [[1, 1]], gather_context_logits=True)
+
+    with patch.object(runner, "_prepare_encoder_batch") as prepare:
+        runner._prepare_inputs(batch)
+
+    graph.multi_item_graph_metadata.assert_not_called()
+    prepare.assert_called_once_with(
+        batch.input_ids, [4], multi_item_part_lens=[[1, 1]], model_inputs={}, allow_cuda_graph=False
+    )
+
+
 def test_multi_item_batch_runs_eagerly_without_context_logits() -> None:
     runner = _graph_enabled_runner()
     graph = runner._encoder_cuda_graph_runner
