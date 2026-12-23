@@ -46,14 +46,17 @@ Name files and symbols here, never line numbers.
   outermost); do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
 - Import directions between layers are tests; a PR that creates a package adds its contract.
   Check: `tests/unittest/serve/test_layering.py`.
-- VisualGen serving: `serve/api/visual_gen/` (`ImageServing` and `VideoServing` on
-  `VisualGenBaseServing`; routes in `api_router.py`, one `RouterSpec`). The composition root
-  loads the package for the VISUAL_GEN role. The VisualGen launcher checks the media path
-  policy before loading the generator. The routing table, the lazy re-export in
-  `tensorrt_llm.serve.openai_protocol`, and the VisualGen benchmark client also reference the
-  package. CI runs only VisualGen tests for changes under the package.
+- VisualGen serving: `serve/api/visual_gen/` is a standalone HTTP server
+  (`VisualGenServer` in `server.py`, `ImageServing` and `VideoServing` on
+  `VisualGenBaseServing`, routes in `api_router.py`) with no dependency on
+  `OpenAIServer`, `serve/_base`, `serve/middleware`, or `serve/api/ops`. The
+  VisualGen launcher in `commands/serve.py` checks the media path policy before
+  loading the generator and lazily instantiates `VisualGenServer`. Only the
+  VisualGen launcher, the lazy re-export in `tensorrt_llm.serve.openai_protocol`,
+  and the VisualGen benchmark client reference the package. CI runs only
+  VisualGen tests for changes under the package.
   Check: `tests/unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py` (import
-  isolation and test location).
+  isolation in both directions and test location).
 - VisualGen serve tests live under a path that contains `visual_gen/`
   (`tests/unittest/serve/api/visual_gen/`), or CI selection misses them.
 - Environment variables: read them only through `serve/envs.py`, where each one is declared

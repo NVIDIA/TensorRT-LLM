@@ -101,6 +101,13 @@ class MultimodalEncoderRunner(ScheduledModelRunner):
                     release_nccl_window_owners=release_nccl_window_owners
                 )
 
+    def validate_multimodal_request_data(self, mm_data: dict[str, Any]) -> None:
+        """Run the encoder model admission check on one multimodal payload."""
+        model = getattr(self._model, "_orig_mod", self._model)
+        validate_mm = getattr(model, "validate_multimodal_request_data", None)
+        if validate_mm is not None:
+            validate_mm(mm_data)
+
     @torch.inference_mode()
     @with_model_extra_attrs(lambda self: self._model.extra_attrs)
     def forward(

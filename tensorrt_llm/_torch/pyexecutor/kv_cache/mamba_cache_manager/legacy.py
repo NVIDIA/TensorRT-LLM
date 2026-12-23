@@ -1188,6 +1188,8 @@ class MambaCacheManager(BaseResourceManager, BaseMambaCacheManager):
     def all_layer_state_pools(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         return self._impl.all_layer_state_pools()
 
+    supports_dynamic_draft_len = False
+
     def gdn_replay_partitioned(self, num_decodes: int) -> bool:
         return self._impl.gdn_replay_partitioned(num_decodes)
 
@@ -2150,6 +2152,8 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
     def use_gdn_cached_replay_all_layer_commit(self) -> bool:
         return self._use_gdn_cached_replay_all_layer_commit
 
+    supports_dynamic_draft_len = False
+
     def gdn_replay_partitioned(self, num_decodes: int) -> bool:
         """Whether a GDN decode batch of num_decodes requests takes the
         partitioned cached replay and one all-layer checkpoint commit; other
@@ -2366,7 +2370,7 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
                 replay_pnat=self.prev_num_accepted_tokens,
                 replay_cache_buf_idx=self.cache_buf_idx,
                 dummy_request_mask=self._dummy_request_mask[num_contexts : num_contexts + num_gens],
-                replay_step_width=self.replay_step_width,
+                step_width=self.replay_step_width,
                 replay_history_size=self.replay_history_size,
                 position_source_is_token_count=position_source_is_token_count,
             )

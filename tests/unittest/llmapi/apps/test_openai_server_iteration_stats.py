@@ -94,7 +94,6 @@ def _make_server(
     stat_batches: list[list[dict]],
     *,
     with_stats_buffer: bool = True,
-    is_visual_gen: bool = False,
     iter_stats_max_iterations: int | None = None,
     enable_iter_perf_stats: bool = True,
     stats_gate: threading.Event | None = None,
@@ -110,7 +109,6 @@ def _make_server(
     )
     server.generator = generator
     server.metrics_collector = _FakeMetricsCollector()
-    server._is_visual_gen = is_visual_gen
     max_buffer_size = OpenAIServer._iteration_stats_buffer_maxlen(iter_stats_max_iterations)
     server._iteration_stats_buffer = deque(maxlen=max_buffer_size) if with_stats_buffer else None
     # The loop's default executor; a test that checks the dedicated metrics
@@ -356,21 +354,3 @@ async def test_metrics_route_does_not_poll_iteration_stats_queue(
     assert response.status_code == 200
     assert response.json() == []
     assert generator.stats_timeouts == []
-
-
-@pytest.mark.asyncio
-async def test_metrics_endpoint_reads_visual_gen_stats():
-    stats = [
-        {
-            "iter": 7,
-            "numQueuedRequests": 2,
-            "numActiveRequests": 1,
-        }
-    ]
-    server, generator = _make_server([stats], is_visual_gen=True)
-
-    response = await server.get_iteration_stats()
-
-    assert _response_content(response) == stats
-    assert generator.stats_timeouts == [None]
-    assert server.metrics_collector.logged_stats == []

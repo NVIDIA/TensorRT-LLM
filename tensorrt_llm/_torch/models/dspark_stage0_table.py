@@ -491,6 +491,71 @@ def stage0_gather(
     return q, draft_block, rope_table, coeffs
 
 
+def stage0_block_inputs(
+    table: Stage0Table,
+    bonus: torch.Tensor,
+    start_pos: torch.Tensor,
+    embedding: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    noise_id: int,
+    block: int,
+    hc: int,
+) -> tuple | None:
+    """Fuse only validated V4.1 model shapes. The native op checks broader memory safety limits."""
+    from ..flashinfer_utils import get_env_enable_pdl
+
+    modes = table.modes
+    op = getattr(torch.ops.trtllm, "dspark_stage0_sm103", None)
+    if (
+        op is None
+        or not torch.ops.trtllm.dspark_stage0_sm103_supported()
+        or modes is None
+        or not bonus.is_cuda
+        or bonus.shape != (1,)
+        or start_pos.shape != (1,)
+        or bonus.dtype != torch.int64
+        or start_pos.dtype != torch.int64
+        or start_pos.device != bonus.device
+        or not bonus.is_contiguous()
+        or not start_pos.is_contiguous()
+        or embedding.dtype != torch.bfloat16
+        or embedding.device != bonus.device
+        or not embedding.is_contiguous()
+        or embedding.data_ptr() % 16
+        or embedding.shape != (table.vocab, 5120)
+        or freqs_cis.dtype != torch.complex64
+        or freqs_cis.device != bonus.device
+        or not freqs_cis.is_contiguous()
+        or freqs_cis.shape[1] * 2 != table.rope_dim
+        or not 1 <= block <= DRAFT_BLOCK_STORAGE
+        or hc != 4
+    ):
+        return None
+    coefficients = table.coeff if table.coeff_ready else None
+    x, ids, main_freqs, block_freqs, mix, q, kv, rope_table, pre, post, combine = op(
+        bonus,
+        start_pos,
+        embedding,
+        torch.view_as_real(freqs_cis).flatten(1),
+        table.q_nope,
+        table.q_rope,
+        table.kv_nope,
+        table.kv_rope,
+        coefficients,
+        block,
+        hc,
+        noise_id,
+        [modes[key] for key in _RMODE_KEYS],
+        get_env_enable_pdl(),
+    )
+    rope_metadata = (torch.view_as_complex(main_freqs), torch.view_as_complex(block_freqs))
+    return (
+        (x, ids, rope_metadata, mix),
+        (q, kv, (pre, post, combine) if coefficients is not None else None),
+        rope_table,
+    )
+
+
 def _mismatches(
     table: Stage0Table,
     w: Stage0Weights,
