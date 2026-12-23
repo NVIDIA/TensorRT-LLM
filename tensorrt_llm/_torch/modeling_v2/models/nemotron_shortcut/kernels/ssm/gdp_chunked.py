@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Sequence
 
 import torch
@@ -363,7 +364,7 @@ def supports_chunked_prefill(
         and pool.device == q.device
     ):
         return False
-    if torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3)):
+    if torch.cuda.get_device_capability(q.device) not in ((10, 0), (10, 3), (10, 7)):
         return False
     tokens, heads, key_dim = q.shape
     steps, value_dim = v.shape[1], v.shape[-1]
@@ -671,6 +672,72 @@ def _chunked_prefill_with_padding(
     return out
 
 
+# Diagnostic A/B switch (default on): split skewed multi-sequence batches in SM107 chunked GDP prefill.
+_SM107_GDN_SKEW_SPLIT = os.environ.get("TLLM_SHORTCUT_SM107_GDN_SKEW_SPLIT", "1") != "0"
+MIN_CONTEXT_TOKENS_SM107 = 128
+
+
+def _call_maybe_skew_split(
+    q,
+    k,
+    v,
+    log_decay,
+    beta,
+    pool,
+    slots,
+    cu_seqlens,
+    cu_seqlens_cpu,
+    longest,
+    *,
+    use_qk_l2norm=True,
+):
+    if (
+        _SM107_GDN_SKEW_SPLIT
+        and cu_seqlens_cpu is not None
+        and cu_seqlens_cpu.numel() >= 3
+        and torch.cuda.get_device_capability(q.device) == (10, 7)
+    ):
+        lens = cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]
+        max_len = int(longest) if longest > 0 else int(lens.max().item())
+        total = int(q.shape[0])
+        if (
+            int(cu_seqlens_cpu[0].item()) == 0
+            and int(cu_seqlens_cpu[-1].item()) == total
+            and int(cu_seqlens.numel()) == int(cu_seqlens_cpu.numel())
+            and int(slots.numel()) == int(lens.numel())
+            and max_len >= 8192
+            and max_len * 5 > (total - max_len) * 7
+        ):
+            max_idx = int(torch.argmax(lens).item())
+            n_seq = int(lens.numel())
+            ranges = []
+            if max_idx > 0:
+                ranges.append((0, max_idx))
+            ranges.append((max_idx, max_idx + 1))
+            if max_idx + 1 < n_seq:
+                ranges.append((max_idx + 1, n_seq))
+            out = q.new_empty((total, q.shape[1], v.shape[-1]))
+            for s0, s1 in ranges:
+                t0 = int(cu_seqlens_cpu[s0].item())
+                t1 = int(cu_seqlens_cpu[s1].item())
+                if t1 <= t0:
+                    continue
+                cu_sub = cu_seqlens[s0 : s1 + 1] - t0 if s0 > 0 else cu_seqlens[: s1 + 1]
+                slots_sub = slots[s0:s1].clone() if s0 > 0 else slots[:s1]
+                out[t0:t1] = _call_cudnn(
+                    q[t0:t1],
+                    k[t0:t1],
+                    v[t0:t1],
+                    log_decay[t0:t1],
+                    beta[t0:t1],
+                    pool,
+                    slots_sub,
+                    cu_sub,
+                )
+            return out
+    return _call_cudnn(q, k, v, log_decay, beta, pool, slots, cu_seqlens)
+
+
 def chunked_prefill(
     q,
     k,
@@ -689,7 +756,7 @@ def chunked_prefill(
     slots_cpu: Sequence[int] | torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run cuDNN chunked GDP prefill, updating ``pool[slots]`` in place for non-negative slots."""
-    del longest, g_lin
+    del g_lin
     _validate_chunked_prefill_inputs(q, k, v, log_decay, beta, pool, slots, resumed, cu_seqlens)
     if slots.numel() == 0:
         return q.new_empty((q.shape[0], q.shape[1], v.shape[-1]))
@@ -720,4 +787,6 @@ def chunked_prefill(
         return _chunked_prefill_with_padding(
             q, k, v, log_decay, beta, pool, cu_seqlens, slots_list, cu_seqlens_cpu=cu_seqlens_cpu
         )
-    return _call_cudnn(q, k, v, log_decay, beta, pool, slots, cu_seqlens)
+    return _call_maybe_skew_split(
+        q, k, v, log_decay, beta, pool, slots, cu_seqlens, cu_seqlens_cpu, longest
+    )

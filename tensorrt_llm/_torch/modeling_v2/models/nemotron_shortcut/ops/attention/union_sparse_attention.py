@@ -57,7 +57,7 @@ class DecodeKvNvfp4(OpWrapper):
     ``[2, rows, Hkv, D]`` tensor in natural element order when ``natural=True``.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(why="one prompt and a prompt after a cached prefix", spec=dict(lens=(8400, 3000))),
@@ -294,7 +294,7 @@ class UnionSparseAttentionNvfp4(OpWrapper):
     decoded FP16 split-half K/V buffers (``dense_kv``), and runtime split-K merging.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

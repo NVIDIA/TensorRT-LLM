@@ -140,7 +140,7 @@ def _validate_selection_lamport(
 class SelectionLamportAllgather(OpWrapper):
     """One-shot Lamport all-gather + optional row scatter for TP-split int32 selections."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="TP4 split index selection with row scatter",

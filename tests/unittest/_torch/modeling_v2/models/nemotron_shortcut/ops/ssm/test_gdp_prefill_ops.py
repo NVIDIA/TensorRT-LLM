@@ -580,7 +580,8 @@ def test_gdp_ordered_prefill_cells(cell):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("cell", gdp_chunked_prefill.CELLS, ids=lambda c: c.why)
@@ -848,7 +849,8 @@ def test_gdp_replay_bookkeeping_kernels():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("cell", gdp_replay_decode_op.CELLS, ids=lambda c: c.why)
@@ -976,7 +978,8 @@ def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 def test_gdp_replay_decode_partial_accept_and_flush():
@@ -1103,7 +1106,8 @@ def test_gdp_replay_decode_partial_accept_and_flush():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
@@ -1299,7 +1303,8 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="Requires sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("mode", ["fused", "separate_vec", "separate_scalar"])

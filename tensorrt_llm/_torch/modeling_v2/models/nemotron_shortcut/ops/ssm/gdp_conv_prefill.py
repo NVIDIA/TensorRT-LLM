@@ -23,7 +23,7 @@ from ...kernels.ssm.gdp_conv_prefill import (
 class GdpConvPrefill(OpWrapper):
     """Coalesced channel-last causal conv1d (width=4, SiLU) with fused state and conv_ring update."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="mixed fresh and resumed prefill chunks",

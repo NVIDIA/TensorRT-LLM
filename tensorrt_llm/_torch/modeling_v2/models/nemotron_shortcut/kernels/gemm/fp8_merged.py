@@ -18,11 +18,10 @@ import torch
 import triton
 import triton.language as tl
 
-from ..rubin_tcgen05 import is_sm107, tuned_fp8_gemm_sm107
-
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 from ..dense.ptx_math import ENABLE_PDL
+from ..rubin_tcgen05 import is_sm107, tuned_fp8_gemm_sm107
 
 #: The most rows of one launch here; larger steps keep one projection per launch.
 MAX_ROWS = 32
