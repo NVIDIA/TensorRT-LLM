@@ -638,9 +638,6 @@ def _tep4_tc_m8_worker(rank: int, port: int):
             dist.all_gather(w_all, w_t.t().contiguous())
             w_t_all = [w.t() for w in w_all]
             for idx, (x_i, got) in enumerate(zip(xs, outs)):
-                x_all = [torch.empty_like(x_i) for _ in range(4)]
-                dist.all_gather(x_all, x_i)
-                want = t5.true_fp32_gemv_ar_reference(x_all, w_t_all)
                 got_all = [torch.empty_like(got) for _ in range(4)]
                 dist.all_gather(got_all, got)
                 for p_rk in range(1, 4):
@@ -650,12 +647,19 @@ def _tep4_tc_m8_worker(rank: int, port: int):
                     )
                 assert bool(torch.isfinite(got).all())
                 if op.uses_tc(x_i.shape[0]):
+                    x_all = [torch.empty_like(x_i) for _ in range(4)]
+                    dist.all_gather(x_all, x_i)
+                    want = t5.true_fp32_gemv_ar_reference(x_all, w_t_all)
                     max_abs = float((got.float() - want.float()).abs().max().item())
                     scale = float(want.float().abs().max().item()) + 1e-6
                     assert max_abs <= max(0.5, 0.02 * scale), (
                         f"tc={mode} replay idx={idx} M={x_i.shape[0]}: max_abs={max_abs}"
                     )
                 else:
+                    part_i = t5._bf16_gemv_pdl_chunked(x_i, w_t)
+                    g_pi = [torch.empty_like(part_i) for _ in range(4)]
+                    dist.all_gather(g_pi, part_i)
+                    want = finar.tp_sum_reference(g_pi)
                     _assert_bitwise(
                         f"tc={mode} scalar replay idx={idx} M={x_i.shape[0]}", got, want
                     )

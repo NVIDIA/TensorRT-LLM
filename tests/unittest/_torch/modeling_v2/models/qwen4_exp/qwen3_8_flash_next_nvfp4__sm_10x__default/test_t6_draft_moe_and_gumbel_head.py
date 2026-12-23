@@ -226,4 +226,6 @@ def test_draft_fp8_moe_front_certified_cells(cell):
     torch.cuda.synchronize()
     assert torch.equal(xq.view(torch.uint8), ref_xq.view(torch.uint8))
     assert torch.equal(xsf, ref_xsf)
-    assert torch.allclose(logits.float(), ref_logits.float(), atol=2e-2, rtol=2e-2)
+    rowmax = ref_logits.double().abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+    err_ulp = ((logits.double() - ref_logits.double()).abs() / (rowmax * _BF16_ULP)).max().item()
+    assert err_ulp <= 1.5, f"rows={rows}: certified cell logits {err_ulp:.3f} bf16 ULP off"
