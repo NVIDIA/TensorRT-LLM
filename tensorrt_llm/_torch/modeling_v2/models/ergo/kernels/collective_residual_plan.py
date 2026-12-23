@@ -214,7 +214,9 @@ class CollectiveResidualPlan:
             data += 2 * _REGION
             control += ROW_GRID * STATE_STRIDE
         dev = torch.device("cuda", torch.cuda.current_device())
+        row_arena = None
         row_plan = None
+        result = None
         failure = None
         try:
             handle = _make_mnnvl_mcast_buffer(comm, data, mapping, use_mnnvl_fabric_handle(mapping))
@@ -279,7 +281,7 @@ class CollectiveResidualPlan:
                         enable_pdl=enable_pdl,
                     )
                     launchers[a.kind, a.two_shot, fold, quant] = cute.compile(kernel, *signature)
-            if wide:
+            if row_arena is not None:
                 row_launchers = tuple(
                     cute.compile(
                         ErgoCollectiveResidualKernel(
@@ -301,11 +303,25 @@ class CollectiveResidualPlan:
                     for kind in (KIND_ATTN, KIND_MOE)
                 )
                 row_plan = _WholeRows(handle, local, ctl, row_arena, row_launchers)
+            result = cls(
+                rank,
+                ranks,
+                float(eps),
+                offset,
+                local_experts,
+                data,
+                control,
+                (handle, local, multicast, peers, ctl),
+                dev,
+                MappingProxyType(addresses),
+                MappingProxyType(launchers),
+                row_plan,
+            )
         except (
             Exception
         ) as exc:  # All ranks must make the same decision before entering the first exchange.
             failure = exc
-        if not _mnnvl_workspace_all_succeeded(comm, failure is None):
+        if not _mnnvl_workspace_all_succeeded(comm, result is not None):
             if wide:
                 logger.warning(
                     f"Using short joins after TP8 whole-row setup failed on a rank ({failure or 'peer failure'})"
@@ -316,20 +332,8 @@ class CollectiveResidualPlan:
             raise RuntimeError(
                 "collective residual preparation failed on at least one rank"
             ) from failure
-        return cls(
-            rank,
-            ranks,
-            float(eps),
-            offset,
-            local_experts,
-            data,
-            control,
-            (handle, local, multicast, peers, ctl),
-            dev,
-            MappingProxyType(addresses),
-            MappingProxyType(launchers),
-            row_plan,
-        )
+        assert result is not None
+        return result
 
     def for_balanced_slots(self) -> "CollectiveResidualPlan":
         """Routes use local slot IDs once the rank owns both expert windows."""
