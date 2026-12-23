@@ -66,6 +66,13 @@ bool loopedReadWrite(Func&& func, ssize_t size) noexcept
     return true;
 }
 
+bool isFlushSlotRetired(DiskPageSlotState const* slot) noexcept
+{
+    return slot != nullptr
+        && (slot->retiring.load(std::memory_order_acquire) || slot->erased.load(std::memory_order_acquire)
+            || (slot->fileHandle != nullptr && slot->fileHandle->retired.load(std::memory_order_acquire)));
+}
+
 } // namespace
 
 size_t parseDiskIoMaxWriteThreads(char const* env, bool* valid) noexcept
@@ -1083,7 +1090,7 @@ void DiskWriteBehindCore::maybeGcSlotLocked(
     auto const& slot = it->second;
     if (slot->state == DiskPageState::kOnDisk && slot->stagedPage == nullptr && slot->enqueuedWrites == 0
         && slot->activePhysicalThreads == 0 && slot->activeReaders == 0 && slot->activeFailedUntrackedWriters == 0
-        && !slot->retiring)
+        && slot->pendingFlushQueueOps == 0 && !slot->retiring)
     {
         if (slot->ownerInstance != nullptr)
         {
@@ -1504,8 +1511,8 @@ uint64_t DiskWriteBehindCore::activateStagedWrite(
     return seq;
 }
 
-bool DiskWriteBehindCore::publishStagedPage(
-    std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, std::shared_ptr<StagedDiskPage> page) noexcept
+bool DiskWriteBehindCore::publishStagedPage(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
+    std::shared_ptr<StagedDiskPage> page, bool reserveFlushQueueOp) noexcept
 {
     assert(slot != nullptr);
     std::shared_ptr<StagedDiskPage> released;
@@ -1521,6 +1528,10 @@ bool DiskWriteBehindCore::publishStagedPage(
             slot->stagedSeq = seq;
             slot->flushPermanentlyFailed = false;
             slot->retainedFailureReported = false;
+            if (reserveFlushQueueOp)
+            {
+                ++slot->pendingFlushQueueOps;
+            }
             setSlotStateCounters(*slot, DiskPageState::kStaged, mStagedPages, mFailedPages);
             published = true;
             mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1537,6 +1548,23 @@ bool DiskWriteBehindCore::publishStagedPage(
         notifyStateChange();
     }
     return published;
+}
+
+void DiskWriteBehindCore::releasePendingFlushQueueOp(std::shared_ptr<DiskPageSlotState> const& slot) noexcept
+{
+    if (slot == nullptr)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mPageMutex);
+    assert(slot->pendingFlushQueueOps > 0);
+    --slot->pendingFlushQueueOps;
+    auto it = mPages.find(slot->key);
+    if (it != mPages.end() && it->second.get() == slot.get())
+    {
+        maybeGcSlotLocked(it);
+    }
+    mPageCv.notify_all();
 }
 
 bool DiskWriteBehindCore::fallbackStagedToDirect(
@@ -1689,7 +1717,7 @@ void DiskWriteBehindCore::endDirectWritePiece(
 }
 
 DiskPageOpStatus DiskWriteBehindCore::tryBeginFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
-    StagedDiskPage const* page, uint64_t& observedEpochOut) noexcept
+    StagedDiskPage const* page, uint64_t& observedEpochOut, bool reservePendingQueueOpOnWait) noexcept
 {
     assert(slot != nullptr);
     std::lock_guard<std::mutex> lock(mPageMutex);
@@ -1702,6 +1730,10 @@ DiskPageOpStatus DiskWriteBehindCore::tryBeginFlush(std::shared_ptr<DiskPageSlot
     if (slot->activeReaders > 0 || slot->activePhysicalThreads > 0 || slot->activeFailedUntrackedWriters > 0)
     {
         observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
+        if (reservePendingQueueOpOnWait)
+        {
+            ++slot->pendingFlushQueueOps;
+        }
         return DiskPageOpStatus::kWaitOlder;
     }
     slot->activePhysicalSeq = seq;
@@ -1710,13 +1742,17 @@ DiskPageOpStatus DiskWriteBehindCore::tryBeginFlush(std::shared_ptr<DiskPageSlot
 }
 
 void DiskWriteBehindCore::endFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
-    StagedDiskPage const* page, bool written, bool permanentFailure) noexcept
+    StagedDiskPage const* page, bool written, bool permanentFailure, bool keepPendingQueueOp) noexcept
 {
     assert(slot != nullptr);
     std::shared_ptr<StagedDiskPage> released;
     {
         std::lock_guard<std::mutex> lock(mPageMutex);
         assert(slot->activePhysicalThreads > 0);
+        if (keepPendingQueueOp)
+        {
+            ++slot->pendingFlushQueueOps;
+        }
         --slot->activePhysicalThreads;
         if (slot->activePhysicalThreads == 0)
         {
@@ -2677,8 +2713,8 @@ void DiskWriteBehindCore::discardPages(int fd, ssize_t minPos, uint64_t fileGene
                 }
                 auto& slot = it->second;
                 slot->retiring.store(true, std::memory_order_release);
-                if (slot->activePhysicalThreads > 0 || slot->activeReaders > 0
-                    || slot->activeFailedUntrackedWriters > 0)
+                if (slot->activePhysicalThreads > 0 || slot->activeReaders > 0 || slot->activeFailedUntrackedWriters > 0
+                    || slot->pendingFlushQueueOps > 0)
                 {
                     busy = true;
                     ++it;
@@ -2983,6 +3019,7 @@ void DiskIoPoolCore::stop() noexcept
         mFlushDelay = std::chrono::steady_clock::duration{0};
         mWriteHoldGeneration += 1;
         mWriteHoldDeadline = {};
+        mWriteHoldActive.store(false, std::memory_order_release);
         mCv.notify_all();
         mWriteHoldCv.notify_all();
         mIdleCv.wait(lock, [this] { return mInFlight == 0; });
@@ -3024,8 +3061,10 @@ void DiskIoPoolCore::holdWrites(std::chrono::steady_clock::duration duration) no
     {
         std::lock_guard<std::mutex> lock(mMutex);
         ++mWriteHoldGeneration;
-        mWriteHoldDeadline = duration.count() > 0 ? std::chrono::steady_clock::now() + duration
-                                                  : std::chrono::steady_clock::time_point{};
+        bool const active = duration.count() > 0;
+        mWriteHoldDeadline
+            = active ? std::chrono::steady_clock::now() + duration : std::chrono::steady_clock::time_point{};
+        mWriteHoldActive.store(active, std::memory_order_release);
     }
     mWriteHoldCv.notify_all();
 }
@@ -3370,21 +3409,18 @@ void DiskIoPoolCore::promoteSlot(int fd, ssize_t pos) noexcept
 void DiskIoPoolCore::purgeRetiredFlushes() noexcept
 {
     std::list<Piece> discarded;
-    bool notifyIdle = false;
+    size_t removed = 0;
     {
         std::lock_guard<std::mutex> lock(mMutex);
         auto prune = [&](std::list<Piece>& queue)
         {
             for (auto it = queue.begin(); it != queue.end();)
             {
-                if (it->flushSlot != nullptr
-                    && (it->flushSlot->retiring.load(std::memory_order_acquire)
-                        || it->flushSlot->erased.load(std::memory_order_acquire)))
+                if (isFlushSlotRetired(it->flushSlot.get()))
                 {
                     auto cur = it++;
                     discarded.splice(discarded.end(), queue, cur);
-                    assert(mInFlight > 0);
-                    --mInFlight;
+                    ++removed;
                 }
                 else
                 {
@@ -3394,13 +3430,21 @@ void DiskIoPoolCore::purgeRetiredFlushes() noexcept
         };
         prune(mFlush);
         prune(mBlockedFlushes);
-        if (!discarded.empty() && mInFlight == 0)
-        {
-            notifyIdle = true;
-        }
     }
-    // Release StagedDiskPage buffers outside mMutex so buffer/quota locks are never nested with mMutex.
+    if (removed == 0)
+    {
+        return;
+    }
+    // Release StagedDiskPage buffers outside mMutex before decrementing mInFlight so waitIdle() never
+    // observes an idle pool while retired staging buffers are still releasing physical/logical quota.
     discarded.clear();
+    bool notifyIdle = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        assert(mInFlight >= removed);
+        mInFlight -= removed;
+        notifyIdle = mInFlight == 0;
+    }
     if (notifyIdle)
     {
         mIdleCv.notify_all();
@@ -3556,10 +3600,15 @@ void DiskIoPoolCore::popNextPieceLocked(
 
 void DiskIoPoolCore::waitWriteHold() noexcept
 {
+    if (!mWriteHoldActive.load(std::memory_order_acquire))
+    {
+        return;
+    }
     std::unique_lock<std::mutex> lock(mMutex);
     auto const now = std::chrono::steady_clock::now();
     if (mWriteHoldDeadline <= now)
     {
+        mWriteHoldActive.store(false, std::memory_order_release);
         return;
     }
     uint64_t const generation = mWriteHoldGeneration;
@@ -3569,6 +3618,7 @@ void DiskIoPoolCore::waitWriteHold() noexcept
     if (!released && !mStopping && mWriteHoldGeneration == generation)
     {
         ++mExpiredWriteHolds;
+        mWriteHoldActive.store(false, std::memory_order_release);
     }
 }
 
@@ -3607,8 +3657,11 @@ void DiskIoPoolCore::releaseInlineWriter() noexcept
 
 void DiskIoPoolCore::parkBlockedPiece(std::list<Piece>& node, bool isWrite, uint64_t observedEpoch) noexcept
 {
+    QueueKind const kind = node.front().kind;
+    std::shared_ptr<DiskPageSlotState> flushSlot = kind == QueueKind::kFlush ? node.front().flushSlot : nullptr;
     bool wakeInline = false;
     bool wakeWorker = false;
+    bool droppedRetiredFlush = false;
     {
         std::lock_guard<std::mutex> lock(mMutex);
         if (isWrite)
@@ -3620,8 +3673,11 @@ void DiskIoPoolCore::parkBlockedPiece(std::list<Piece>& node, bool isWrite, uint
                 wakeWorker = !mWrites.empty() || !mFlush.empty() || !mBackground.empty();
             }
         }
-        QueueKind const kind = node.front().kind;
-        if (mWriteBehind != nullptr && mWriteBehind->stateEpoch() != observedEpoch)
+        if (kind == QueueKind::kFlush && isFlushSlotRetired(flushSlot.get()))
+        {
+            droppedRetiredFlush = true;
+        }
+        else if (mWriteBehind != nullptr && mWriteBehind->stateEpoch() != observedEpoch)
         {
             auto& ready = queueForKindLocked(kind);
             ready.splice(ready.begin(), node);
@@ -3632,6 +3688,20 @@ void DiskIoPoolCore::parkBlockedPiece(std::list<Piece>& node, bool isWrite, uint
             auto& blocked = blockedQueueForKindLocked(kind);
             blocked.splice(blocked.end(), node);
         }
+    }
+    if (droppedRetiredFlush)
+    {
+        // Release StagedDiskPage outside mMutex before releasing pendingFlushQueueOps or mInFlight.
+        node.clear();
+        if (mWriteBehind != nullptr)
+        {
+            mWriteBehind->releasePendingFlushQueueOp(flushSlot);
+        }
+        finishFlushPiece(/*isWrite=*/false);
+    }
+    else if (kind == QueueKind::kFlush && mWriteBehind != nullptr)
+    {
+        mWriteBehind->releasePendingFlushQueueOp(flushSlot);
     }
     if (wakeInline)
     {
@@ -3645,20 +3715,48 @@ void DiskIoPoolCore::parkBlockedPiece(std::list<Piece>& node, bool isWrite, uint
 
 void DiskIoPoolCore::requeueFlushRetry(std::list<Piece>& node) noexcept
 {
+    std::shared_ptr<DiskPageSlotState> flushSlot = node.front().flushSlot;
     bool wakeInline = false;
     bool wakeWorker = false;
+    bool droppedRetiredFlush = false;
     {
         std::lock_guard<std::mutex> lock(mMutex);
         --mWritersRunning;
-        auto& piece = node.front();
-        piece.queued = std::chrono::steady_clock::now();
-        piece.minDelay = mFlushRetryDelay;
-        mFlush.splice(mFlush.end(), node);
-        if (mWritersRunning < mMaxWriters)
+        if (isFlushSlotRetired(flushSlot.get()))
         {
-            wakeInline = mInlineWriterWaiters > 0;
-            wakeWorker = true;
+            droppedRetiredFlush = true;
+            if (mWritersRunning < mMaxWriters)
+            {
+                wakeInline = mInlineWriterWaiters > 0;
+                wakeWorker = !mWrites.empty() || !mFlush.empty() || !mBackground.empty();
+            }
         }
+        else
+        {
+            auto& piece = node.front();
+            piece.queued = std::chrono::steady_clock::now();
+            piece.minDelay = mFlushRetryDelay;
+            mFlush.splice(mFlush.end(), node);
+            if (mWritersRunning < mMaxWriters)
+            {
+                wakeInline = mInlineWriterWaiters > 0;
+                wakeWorker = true;
+            }
+        }
+    }
+    if (droppedRetiredFlush)
+    {
+        // Release StagedDiskPage outside mMutex before releasing pendingFlushQueueOps or mInFlight.
+        node.clear();
+        if (mWriteBehind != nullptr)
+        {
+            mWriteBehind->releasePendingFlushQueueOp(flushSlot);
+        }
+        finishFlushPiece(/*isWrite=*/false);
+    }
+    else if (mWriteBehind != nullptr)
+    {
+        mWriteBehind->releasePendingFlushQueueOp(flushSlot);
     }
     if (wakeInline)
     {
@@ -3848,18 +3946,17 @@ void DiskIoPoolCore::runStageTaskWorker(std::list<Piece>& node) noexcept
         {
             transfer->unconsumedStagingBytes.fetch_sub(bytes, std::memory_order_acq_rel);
             std::memcpy(page->data(), w.src, bytes);
-            bool const published = mWriteBehind->publishStagedPage(w.slot, w.writeSeq, page);
+            bool const published
+                = mWriteBehind->publishStagedPage(w.slot, w.writeSeq, page, /*reserveFlushQueueOp=*/true);
             if (published)
             {
-                // Complete the staging transfer while this worker still holds mInFlight, then repurpose the existing
-                // list node into kFlush via noexcept splice (zero allocation, never blocks a pool worker).
-                if (transfer->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                {
-                    transfer->finish();
-                }
+                auto flushSlot = w.slot;
+                // Repurpose the existing list node into kFlush and splice it (or drop if retiring) BEFORE running
+                // transfer->finish() so an onComplete callback that calls discardPages()+purgeRetiredFlushes() sees
+                // the queued flush immediately and never deadlocks waiting on pendingFlushQueueOps.
                 auto& p = node.front();
                 p.kind = QueueKind::kFlush;
-                p.flushSlot = w.slot;
+                p.flushSlot = flushSlot;
                 p.flushPage = std::move(page);
                 p.flushSeq = w.writeSeq;
                 p.flushAttempt = 0;
@@ -3869,12 +3966,26 @@ void DiskIoPoolCore::runStageTaskWorker(std::list<Piece>& node) noexcept
                 p.queued = std::chrono::steady_clock::now();
                 p.minDelay = std::chrono::steady_clock::duration{0};
                 p.transfer.reset();
-                transfer.reset();
+                bool spliced = false;
                 {
                     std::lock_guard<std::mutex> lock(mMutex);
-                    mFlush.splice(mFlush.end(), node);
+                    if (!isFlushSlotRetired(flushSlot.get()))
+                    {
+                        ++mInFlight;
+                        mFlush.splice(mFlush.end(), node);
+                        spliced = true;
+                    }
                 }
-                mCv.notify_one();
+                if (!spliced)
+                {
+                    node.clear();
+                }
+                mWriteBehind->releasePendingFlushQueueOp(flushSlot);
+                if (spliced)
+                {
+                    mCv.notify_one();
+                }
+                finishPiece(transfer, /*isWrite=*/false, /*releaseTransfer=*/true);
                 return;
             }
             page.reset();
@@ -3955,41 +4066,59 @@ void DiskIoPoolCore::runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& t
         {
             transfer->unconsumedStagingBytes.fetch_sub(bytes, std::memory_order_acq_rel);
             std::memcpy(page->data(), w.src, bytes);
-            bool const published = mWriteBehind->publishStagedPage(w.slot, w.writeSeq, page);
+            bool const published
+                = mWriteBehind->publishStagedPage(w.slot, w.writeSeq, page, /*reserveFlushQueueOp=*/true);
             if (published)
             {
                 bool flushQueued = false;
+                bool retired = false;
                 {
                     std::lock_guard<std::mutex> lock(mMutex);
-                    try
+                    if (isFlushSlotRetired(w.slot.get()))
                     {
-                        maybeInjectQueueFailure();
-                        Piece fp;
-                        fp.kind = QueueKind::kFlush;
-                        fp.queued = std::chrono::steady_clock::now();
-                        fp.flushSlot = w.slot;
-                        fp.flushPage = page;
-                        fp.flushSeq = w.writeSeq;
-                        fp.flushAttempt = 0;
-                        mFlush.push_back(std::move(fp));
-                        ++mInFlight;
-                        flushQueued = true;
+                        retired = true;
                     }
-                    catch (std::exception const&)
+                    else
                     {
-                        flushQueued = false;
+                        try
+                        {
+                            maybeInjectQueueFailure();
+                            Piece fp;
+                            fp.kind = QueueKind::kFlush;
+                            fp.queued = std::chrono::steady_clock::now();
+                            fp.flushSlot = w.slot;
+                            fp.flushPage = page;
+                            fp.flushSeq = w.writeSeq;
+                            fp.flushAttempt = 0;
+                            mFlush.push_back(std::move(fp));
+                            ++mInFlight;
+                            flushQueued = true;
+                        }
+                        catch (std::exception const&)
+                        {
+                            flushQueued = false;
+                        }
                     }
                 }
-                if (flushQueued)
+                if (retired)
                 {
+                    page.reset();
+                    mWriteBehind->releasePendingFlushQueueOp(w.slot);
+                }
+                else if (flushQueued)
+                {
+                    page.reset();
+                    mWriteBehind->releasePendingFlushQueueOp(w.slot);
                     mCv.notify_one();
                 }
                 else
                 {
+                    mWriteBehind->releasePendingFlushQueueOp(w.slot);
                     // Runs on the caller thread (not a pool worker), so pool workers remain free to drain reads.
                     // Keep the published staged copy alive while attempting an inline flush so a double failure
                     // (flush queue OOM + pwrite error) never drops the valid new copy or exposes stale disk bytes.
                     runFlushInline(w.slot, w.writeSeq, page);
+                    page.reset();
                 }
             }
             page.reset();
@@ -4372,8 +4501,8 @@ bool DiskIoPoolCore::executeFlushPieceWorker(std::list<Piece>& node) noexcept
 {
     auto& piece = node.front();
     uint64_t observedEpoch = 0;
-    DiskPageOpStatus const status
-        = mWriteBehind->tryBeginFlush(piece.flushSlot, piece.flushSeq, piece.flushPage.get(), observedEpoch);
+    DiskPageOpStatus const status = mWriteBehind->tryBeginFlush(
+        piece.flushSlot, piece.flushSeq, piece.flushPage.get(), observedEpoch, /*reservePendingQueueOpOnWait=*/true);
     if (status == DiskPageOpStatus::kSuperseded)
     {
         return true;
@@ -4429,7 +4558,7 @@ bool DiskIoPoolCore::executeFlushPieceWorker(std::list<Piece>& node) noexcept
     if (piece.flushAttempt < maxAttempts)
     {
         mWriteBehind->endFlush(piece.flushSlot, piece.flushSeq, piece.flushPage.get(), /*written=*/false,
-            /*permanentFailure=*/false);
+            /*permanentFailure=*/false, /*keepPendingQueueOp=*/true);
         requeueFlushRetry(node);
         return false;
     }

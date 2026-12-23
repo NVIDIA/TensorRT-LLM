@@ -535,23 +535,15 @@ CUDA_CB void hostFnRunDiskTransfer(CUstream, CUresult status, void* userData) no
     }
     diskIoPool().submit(transfer);
     transfer->wait();
-    if (transfer->isRead && !transfer->ok.load(std::memory_order_acquire))
-    {
-        Poison::set("copyDiskToHost", "async disk read failed; refusing to expose stale or corrupt KV cache");
-    }
 }
 
-CUDA_CB void hostFnWaitDiskTransfer(CUstream, CUresult status, void* userData) noexcept
+CUDA_CB void hostFnWaitDiskTransfer(CUstream, CUresult, void* userData) noexcept
 {
     std::unique_ptr<DiskLaunch> const launch(static_cast<DiskLaunch*>(userData));
     // Always wait for completion: if hostFnSubmitDiskTransfer cancelled on error, wait() returns
     // immediately; if it had already submitted to CPU diskIoPool before the stream faulted, waiting
     // guarantees worker threads finish touching caller host buffers before teardown.
     launch->transfer->wait();
-    if (status == CUDA_SUCCESS && launch->transfer->isRead && !launch->transfer->ok.load(std::memory_order_acquire))
-    {
-        Poison::set("copyDiskToHost", "async disk read failed; refusing to expose stale or corrupt KV cache");
-    }
 }
 
 CUresult launchDiskTransfer(
@@ -563,6 +555,9 @@ CUresult launchDiskTransfer(
     }
     try
     {
+        // Complete all potentially throwing setup (callback assignment and stream-callback payloads)
+        // before claiming a ring ticket or submitting callbacks so a bad_alloc leaves no half-installed state.
+        transfer->onComplete = signalCompletionFlag;
         CompletionFlags* const flags = completionFlags();
         if (flags == nullptr)
         {
@@ -578,10 +573,6 @@ CUresult launchDiskTransfer(
             }
             return result;
         }
-        // Complete all potentially throwing setup (callback assignment and both stream-callback
-        // payloads) before claiming a ring ticket so a bad_alloc never leaks a ticket or leaves
-        // an already-submitted transfer without a stream wait fallback.
-        transfer->onComplete = signalCompletionFlag;
         auto submitLaunch = std::make_unique<DiskLaunch>(DiskLaunch{transfer, flags});
         auto waitLaunch = std::make_unique<DiskLaunch>(DiskLaunch{transfer, flags});
         uint64_t const ticket = flags->nextTicket.fetch_add(1);

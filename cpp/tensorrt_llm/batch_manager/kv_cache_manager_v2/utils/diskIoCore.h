@@ -313,6 +313,7 @@ struct DiskPageSlotState
     size_t activePhysicalThreads = 0;
     size_t activeReaders = 0;
     size_t activeFailedUntrackedWriters = 0;
+    size_t pendingFlushQueueOps = 0;
 
     size_t directWriteRemainingPieces = 0;
     bool directWriteFailed = false;
@@ -498,8 +499,13 @@ public:
         std::shared_ptr<DiskPageSlotState> const& slot, uint64_t writeSeq = 0) noexcept;
 
     //! Publish a completed staged copy for \p seq; returns false if superseded or retiring.
-    [[nodiscard]] bool publishStagedPage(
-        std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, std::shared_ptr<StagedDiskPage> page) noexcept;
+    //! When \p reserveFlushQueueOp is true and publication succeeds, increments slot->pendingFlushQueueOps until
+    //! releasePendingFlushQueueOp() runs after the flush piece is enqueued or dropped.
+    [[nodiscard]] bool publishStagedPage(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
+        std::shared_ptr<StagedDiskPage> page, bool reserveFlushQueueOp = false) noexcept;
+
+    //! Release one pending flush enqueue/requeue guard on \p slot after queue splice or retirement drop.
+    void releasePendingFlushQueueOp(std::shared_ptr<DiskPageSlotState> const& slot) noexcept;
 
     //! Transition an activated staged write at \p seq into kDirectWriting when staging allocation fails.
     [[nodiscard]] bool fallbackStagedToDirect(
@@ -518,12 +524,16 @@ public:
         std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, bool pieceOk, bool ranPhysical) noexcept;
 
     //! Attempt to start executing a physical flush for staged page \p page at \p seq.
+    //! When \p reservePendingQueueOpOnWait is true and status is kWaitOlder, increments slot->pendingFlushQueueOps
+    //! until parkBlockedPiece() finishes re-enqueuing or dropping the retired piece.
     [[nodiscard]] DiskPageOpStatus tryBeginFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
-        StagedDiskPage const* page, uint64_t& observedEpochOut) noexcept;
+        StagedDiskPage const* page, uint64_t& observedEpochOut, bool reservePendingQueueOpOnWait = false) noexcept;
 
     //! Complete a physical flush attempt. On permanent failure, the staged copy stays readable in staging.
+    //! When \p keepPendingQueueOp is true, atomically increments slot->pendingFlushQueueOps before releasing
+    //! activePhysicalThreads so discardPages() waits for requeueFlushRetry() to enqueue or drop the piece.
     void endFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, StagedDiskPage const* page,
-        bool written, bool permanentFailure) noexcept;
+        bool written, bool permanentFailure, bool keepPendingQueueOp = false) noexcept;
 
     //! Attempt to pin and start a read piece using per-task \p pin.
     [[nodiscard]] DiskReadBeginStatus tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
@@ -884,6 +894,7 @@ private:
     uint64_t mExpiredWriteHolds = 0;
     uint64_t mWriteHoldGeneration = 0;
     std::chrono::steady_clock::time_point mWriteHoldDeadline{};
+    std::atomic<bool> mWriteHoldActive{false};
     bool mServedAgedPiece = false;
     std::chrono::steady_clock::duration mBackgroundDelay{0};
     std::chrono::steady_clock::duration mFlushDelay{0};
