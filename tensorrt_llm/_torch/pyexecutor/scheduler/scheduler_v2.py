@@ -307,17 +307,15 @@ class _ContextDemotionPass:
         self,
         pending: RequestList,
         starved: RequestList,
-        released: set[int],
         srpt_aged: Callable[[LlmRequest], bool] | None,
     ) -> tuple[RequestList, RequestList]:
         """Apply both aging policies before reserving tokens or request slots.
 
         Reserving a share for a waiter can leave its holder without a slot
-        or enough tokens for an indivisible chunk. Run the prerequisites,
-        then aged requests across all domains, then fresh arrivals. Aged
-        requests outside the contention case keep their usual shares.
+        or enough tokens for an indivisible chunk. Visit aged requests in
+        order, finishing each domain's prerequisites before its first waiter.
         """
-        if not self.holders or not (self.starters or released):
+        if not self.holders:
             return pending, starved
         aged = list(starved)
         fresh = pending
@@ -334,24 +332,32 @@ class _ContextDemotionPass:
             if rid in self.starters:
                 # Either aging policy can mature before the demotion limit.
                 self.priority.add(rid)
-            if rid in self.priority or rid in released or rid in self.holders:
-                self.draining.add(self.domain(req))
-        # An unrelated domain must not lose the shares it can use.
-        if self.draining.isdisjoint(self.domain(holder) for holder in self.holders.values()):
+            # Even a short prompt may need several chunks. Its reserved
+            # share can block the holder that must finish before it starts.
+            self.draining.add(self.domain(req))
+        if not self.draining:
             return pending, starved
 
-        holders, remaining = [], []
-        for req in aged + fresh:
-            if req.py_request_id in self.holders:
-                holders.append(req)
-            else:
-                remaining.append(req)
-        # Domains have separate pages but share seats and tokens. Removing
-        # the shares affects every holder, including those outside the
-        # waiting domain. Finish the shortest dependencies first.
-        if len(holders) > 1:
-            holders.sort(key=lambda req: req.context_remaining_length)
-        return holders + remaining, []
+        # Pages are local to a domain, seats and token budgets are shared.
+        # Within a domain the shortest continuation can free pages first.
+        # Across domains a stream of short continuations cannot cut ahead
+        # of an older request that requires an indivisible chunk.
+        by_domain: dict[int | None, RequestList] = {}
+        for holder in self.holders.values():
+            by_domain.setdefault(self.domain(holder), []).append(holder)
+        if self.draining.isdisjoint(by_domain):
+            return pending, starved
+        for group in by_domain.values():
+            group.sort(key=lambda req: req.context_remaining_length)
+        ordered = []
+        for req in aged:
+            ordered.extend(by_domain.pop(self.domain(req), ()))
+            if req.py_request_id not in self.holders:
+                ordered.append(req)
+        for group in by_domain.values():
+            ordered.extend(group)
+        ordered.extend(req for req in fresh if req.py_request_id not in self.holders)
+        return ordered, []
 
     def waits(self, req: LlmRequest) -> bool:
         return req.py_request_id in self.starters and self.busy[self.domain(req)] > 0
@@ -3233,7 +3239,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             pending_ctx, starved_ctx = demotion.order_aged(
                 pending_ctx,
                 starved_ctx,
-                self._ctx_demote_released,
                 self._is_ctx_srpt_aged if self._ctx_srpt_aged_slots else None,
             )
         # After any reordering: pre-grown requests go first in each pass so no

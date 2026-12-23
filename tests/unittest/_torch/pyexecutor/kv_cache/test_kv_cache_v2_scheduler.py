@@ -7701,14 +7701,23 @@ class TestLongContextDemotionExact:
         assert [req.context_chunk_size for req in waiting] == [768, 256]
         assert mgr.can_fit_context_prompts.call_count == int(second_domain == 0)
 
-    @pytest.mark.parametrize("max_batch_size, stale", [(1, False), (8, False), (8, True)])
+    @pytest.mark.parametrize(
+        "max_batch_size, length, estimate",
+        [(1, 8192, 8192), (8, 8192, 8192), (8, 8192, 960), (8, 1024, 1024)],
+    )
     def test_starved_starters_cannot_reserve_their_holders_last_slot_or_tokens(
-        self, max_batch_size, stale
+        self, max_batch_size, length, estimate
     ):
+        stale = estimate != length
         sched, mgr = self._make(
             exact=stale,
             enable_recompute_pause=not stale,
             max_batch_size=max_batch_size,
+            context_chunk_cap=(
+                ContextChunkCapConfig(max_tokens_per_request=512, min_waiting_requests=2)
+                if stale
+                else None
+            ),
             context_demote_max_iters=2,
             context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
             context_starvation_iterations=8,
@@ -7717,7 +7726,7 @@ class TestLongContextDemotionExact:
         mgr.can_evict = True
         mgr.any_remote_level_failed = False
         sched._sched_iter = 10
-        waiting = [self._req(i, 8192, 960 if stale else 8192) for i in range(4)]
+        waiting = [self._req(i, length, estimate) for i in range(4)]
         for req in waiting:
             req.py_ctx_sched_since_iter = 0
         holder = self._req(4, 1024, 2048, prompt_len=2048)
@@ -7732,15 +7741,55 @@ class TestLongContextDemotionExact:
         }
         mgr.kv_cache_map[4].is_active = True
         if stale:
-            # A prefix disappeared between the estimate and prepare. After
-            # rolling back the claims the next pass must see the real cost.
+            # The cap leaves half the budget for tentative claims. A prefix
+            # disappeared between the estimate and prepare. Roll back each
+            # claim and keep the actual cost for the next pass.
             mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id)
             first = sched.schedule_request([*waiting, holder], set())
             assert not first.failed_requests
+            assert ids(first.context_requests) == [4] and holder.context_chunk_size == 512
             assert mgr.free_resources.call_count == len(waiting)
+            assert all(req.py_uncached_prefill_tokens == length for req in waiting)
+            holder.context_current_position += holder.context_chunk_size
+            holder.context_remaining_length -= holder.context_chunk_size
         out = sched.schedule_request([*waiting, holder], set())
         assert out.context_requests and out.context_requests[0] is holder
         assert holder.context_chunk_size >= 512 and not out.failed_requests
+
+    def test_shorter_holder_in_other_domain_cannot_split_aged_multimodal_chunk(self, monkeypatch):
+        monkeypatch.setenv("TLLM_CTX_SRPT_MAX_WAIT_PASSES", "2")
+        sched, mgr = self._make(
+            exact=False,
+            enable_recompute_pause=False,
+            context_demote_uncached_tokens=4096,
+            context_demote_max_iters=4,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_chunk_cap=ContextChunkCapConfig(
+                max_tokens_per_request=512, min_waiting_requests=2
+            ),
+            recover_lost_kv_per_rank=False,
+        )
+        mgr.can_evict = True
+        mgr.any_remote_level_failed = False
+        self._limit_pool(mgr, capacity=4096)
+        older = self._req(0, 1920, 1920)
+        older.py_locality_domain_id = 0
+        older.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": TestMultimodalAwareChunkingV2._build_cumsum(
+                1920, [(1024, 1856)]
+            ),
+        }
+        active = [older]
+        assert self._advance(sched, active) == [0]
+        shorter = self._req(1, 768, 768)
+        shorter.py_locality_domain_id = 1
+        active.append(shorter)
+        assert self._advance(sched, active) == [1]
+        # Letting the shorter continuation run first leaves just 768 tokens
+        # for an 832-token block. Fresh arrivals can repeat this indefinitely.
+        assert self._advance(sched, active)[0] == 0
+        assert older.context_current_position == 1856
 
     @pytest.mark.parametrize("room_then_pressure", [False, True])
     def test_short_partial_prefill_must_fit_and_finish_before_a_longer_holder(
