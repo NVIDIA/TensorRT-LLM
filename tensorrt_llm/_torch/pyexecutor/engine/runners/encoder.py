@@ -849,6 +849,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
 
         # Declared specs form a tensor contract that is enforced regardless of
         # whether this particular call ends up using the graph.
+        can_stage = True
         for name, spec in specs_by_name.items():
             value = model_inputs[name]
             if not isinstance(value, torch.Tensor):
@@ -863,6 +864,21 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                     f"{expected_dtype} per EncodeExtraInputSpec.dtype={spec.dtype!r}, "
                     f"got {value.dtype}."
                 )
+            # Nested tensors can lack a global shape. Check each row without densifying.
+            if value.is_nested:
+                expected = spec.resolve_shape(num_tokens=num_packed_tokens, batch_size=batch_size)
+                if (
+                    value.dim() != len(expected)
+                    or value.size(0) != expected[0]
+                    or any(tuple(row.shape) != expected[1:] for row in value.unbind())
+                ):
+                    raise ValueError(
+                        f"Encoder model_kwarg {name!r} nested shape mismatch: expected {expected}."
+                    )
+                can_stage = False
+                continue
+            if value.layout != torch.strided:
+                can_stage = False
             if value.dim() != len(spec.shape):
                 raise ValueError(
                     f"Encoder model_kwarg {name!r} rank mismatch: expected "
@@ -894,8 +910,8 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                         f"expected {int(dim)} per spec, got {value.shape[axis]}."
                     )
 
-        # Dense graph buffers cannot stage sparse tensors. Validate all fields first.
-        if any(model_inputs[name].layout != torch.strided for name in declared_names):
+        # Validate every field before falling back for nested or sparse inputs.
+        if not can_stage:
             return False
 
         undeclared_non_tensor = sorted(undeclared_names - set(undeclared_tensor))
