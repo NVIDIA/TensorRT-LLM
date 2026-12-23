@@ -14,7 +14,7 @@ from tensorrt_llm import LLM
 from tensorrt_llm.executor import RequestError
 from tensorrt_llm.llmapi import KvCacheConfig, RequestOutput
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
-from tensorrt_llm.sampling_params import LogitsProcessor, SamplingParams
+from tensorrt_llm.sampling_params import BatchedLogitsProcessor, LogitsProcessor, SamplingParams
 
 from .model_paths import default_model_name, get_model_path, llama_model_path
 
@@ -153,6 +153,25 @@ def check_logits_processor(llm: LLM) -> None:
     assert output.text == expected_output, output
 
 
+class MyBatchedLogitsProcessor(BatchedLogitsProcessor):
+    def __init__(self, biased_word_id):
+        self.biased_word_id = biased_word_id
+
+    def __call__(
+        self,
+        req_ids: List[int],
+        logits: List[torch.Tensor],
+        ids: List[List[List[int]]],
+        stream_ptr: int,
+        client_ids: List[Optional[int]],
+    ):
+        assert len(req_ids) == len(logits) == len(ids) == len(client_ids)
+        with torch.cuda.stream(torch.cuda.ExternalStream(stream_ptr)):
+            for rows in logits:
+                rows[:] = float("-inf")
+                rows[..., self.biased_word_id] = 0
+
+
 def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
     tp_size = llm_kwargs.get("tensor_parallel_size", 1)
     pp_size = llm_kwargs.get("pipeline_parallel_size", 1)
@@ -179,6 +198,8 @@ def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
         llama_model_path,
         kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.4, enable_block_reuse=False),
         backend=backend,
+        # Forces the same token, for the requests that opt in below.
+        batched_logits_processor=MyBatchedLogitsProcessor(expected_token_ids[0]),
         **llm_kwargs,
     ) as llm:
         # Every token is forced, so the output must match exactly: a fuzzy
@@ -194,26 +215,34 @@ def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
 
         # A processor turns the context-logits plan off, so a step that also
         # gathers context logits holds a row per prompt token. Each request
-        # must still be sampled from its own row, and the processor must not
-        # edit the returned context logits.
-        processed, unprocessed, plain = llm.generate(
-            [prompt] * 3,
+        # must still be sampled from its own row, and neither the request's
+        # own processor nor the batched one may edit the returned context
+        # logits. Only the request that opts in reaches the batched processor.
+        processed, batched, unprocessed, plain = llm.generate(
+            [prompt] * 4,
             [
                 SamplingParams(
                     max_tokens=max_tokens, logits_processor=processor, return_context_logits=True
+                ),
+                SamplingParams(
+                    max_tokens=max_tokens,
+                    apply_batched_logits_processor=True,
+                    return_context_logits=True,
                 ),
                 SamplingParams(max_tokens=max_tokens, return_context_logits=True),
                 SamplingParams(max_tokens=max_tokens),
             ],
         )
         assert processed.outputs[0].token_ids == expected_token_ids
+        assert batched.outputs[0].token_ids == expected_token_ids
         # The prompts sit at different rows of one batch and, with chunked
         # prefill, are split into chunks at different points, so allow BF16
         # rounding: two requests without a processor differ by up to 0.47
         # there, with logits up to 23. An edited row would hold -inf.
-        torch.testing.assert_close(
-            processed.context_logits, unprocessed.context_logits, rtol=0.02, atol=1.0
-        )
+        for edited in (processed, batched):
+            torch.testing.assert_close(
+                edited.context_logits, unprocessed.context_logits, rtol=0.02, atol=1.0
+            )
         assert unprocessed.outputs[0].token_ids == plain.outputs[0].token_ids
 
 

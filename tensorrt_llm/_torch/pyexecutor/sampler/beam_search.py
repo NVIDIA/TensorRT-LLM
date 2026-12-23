@@ -362,6 +362,9 @@ class PendingBeamHistories:
     Made by ``BeamSearchHandler.start_beam_histories``. ``paths`` holds, for each
     request, the generated tokens of every beam, starting at the request's own
     prompt length; it is None when no request has generated a token yet.
+    ``finished`` holds, for each request, whether each beam is latched finished
+    and waiting to be harvested (``BeamSearchStore.pending_harvest``); it is None
+    with ``paths``.
     """
 
     paths: torch.Tensor | None
@@ -369,6 +372,7 @@ class PendingBeamHistories:
     widths: list[int]
     prompt_lens: list[int]
     num_tokens: list[int]
+    finished: torch.Tensor | None = None
 
     def wait(self) -> list[list[list[int]]]:
         """Per request, one list of generated tokens (prompt excluded) per beam.
@@ -387,6 +391,17 @@ class PendingBeamHistories:
                 zip(self.widths, self.prompt_lens, self.num_tokens)
             )
         ]
+
+    def finished_beams(self) -> list[list[bool]]:
+        """Per request, whether each beam already finished; call after ``wait``.
+
+        Such a beam still holds its slot until the next search step harvests it
+        and discards its row, as after a stop word or a disaggregated handoff
+        whose token is the end id.
+        """
+        if self.finished is None:
+            return [[False] * width for width in self.widths]
+        return [self.finished[i, :width].tolist() for i, width in enumerate(self.widths)]
 
 
 @dataclass(kw_only=True)
@@ -1958,6 +1973,9 @@ class BeamSearchHandler:
         )
         paths = torch.empty_like(paths_cuda, device="cpu", pin_memory=prefer_pinned())
         paths.copy_(paths_cuda, non_blocking=True)
+        finished_cuda = store.pending_harvest[slots_cuda, : max(widths)]
+        finished = torch.empty_like(finished_cuda, device="cpu", pin_memory=prefer_pinned())
+        finished.copy_(finished_cuda, non_blocking=True)
         copied = torch.cuda.Event()
         copied.record()
         return PendingBeamHistories(
@@ -1966,6 +1984,7 @@ class BeamSearchHandler:
             widths=widths,
             prompt_lens=prompt_lens,
             num_tokens=num_tokens,
+            finished=finished,
         )
 
     def predict_is_likely_finishing(
