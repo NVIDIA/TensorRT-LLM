@@ -37,6 +37,8 @@ from tensorrt_llm.inputs.registry import (
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.sampling_params import SamplingParams
 
+from .deployment import video_temporal_patch_size
+
 _VIDEO_PLACEHOLDER = "<nemo:video>"
 _MAX_VIDEO_FRAMES = 64
 _DEFAULT_VIDEO_FPS = 2
@@ -187,10 +189,24 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         )
         self.multimodal_hashing_supported = True
         self.video_pruning_rate = video_pruning_rate or 0.0
-        self._supports_video = getattr(config, "video_temporal_patch_size", None) == 1
+        self.video_temporal_patch_size = video_temporal_patch_size(config)
+        self._supports_video = getattr(config, "video_temporal_patch_size", None) is not None
         if self.video_pruning_rate and "video" not in self.supported_modalities:
-            raise ValueError("EVS requires a checkpoint with a single-frame video processor.")
+            raise ValueError("EVS requires a checkpoint with video support.")
         spec = json.loads((Path(model_path) / "processor_config.json").read_text())
+        spec_temporal = spec.get("video_temporal_patch_size")
+        if (
+            spec_temporal is not None
+            and self._supports_video
+            and (
+                isinstance(spec_temporal, bool)
+                or not isinstance(spec_temporal, int)
+                or spec_temporal != self.video_temporal_patch_size
+            )
+        ):
+            raise ValueError(
+                "Video temporal patch size in processor_config.json must match model config."
+            )
         img = spec["image_processor"]
         self.patch = int(spec["patch_size"])
         self.merge = int(spec["spatial_merge_size"])
@@ -257,6 +273,9 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                 self.model_path, trust_remote_code=self._trust_remote_code
             )
 
+    def _num_tubelets(self, num_frames: int) -> int:
+        return math.ceil(num_frames / self.video_temporal_patch_size)
+
     def _video_layout(
         self, frames: Sequence[Any], metadata: Mapping[str, Any] | None
     ) -> tuple[Sequence[Any], tuple[int, int], str, list[int], int]:
@@ -271,21 +290,23 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if len(frames) > _MAX_VIDEO_FRAMES:
             raise ValueError(f"A video accepts at most {_MAX_VIDEO_FRAMES} frames.")
         size = self._resized(frames[0])
+        temporal = self.video_temporal_patch_size
+        num_tubelets = self._num_tubelets(len(frames))
         text = self._video_prompt_processor.get_video_prompt(
-            [float(i) / fps for i in indices], temporal_patch_size=1, frame_size=size
+            [float(i) / fps for i in indices], temporal_patch_size=temporal, frame_size=size
         )
         height, width = (edge // self.unit for edge in size)
         if not self.video_pruning_rate:
-            return frames, size, text, [], len(frames) * height * (width + 1)
+            return frames, size, text, [], num_tubelets * height * (width + 1)
         # The text between the first and last patch includes row ends and timestamps.
         # Its actual positions depend on the encoder's retention mask. Reserve the
         # exact final length and fuse these text embeddings with surviving patches.
         left = text.index(self.image_token)
         right = text.rindex(self.image_end) + len(self.image_end)
         template = self.tokenizer.encode(text[left:right], add_special_tokens=False)
-        num_patches = len(frames) * height * width
+        num_patches = num_tubelets * height * width
         retained = compute_retained_tokens_from_tubelet_budget(
-            len(frames), height * width, self.video_pruning_rate
+            num_tubelets, height * width, self.video_pruning_rate
         )
         count = len(template) - num_patches + retained
         return (
@@ -315,15 +336,22 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             raise ValueError("Video inputs require VideoData with decoded frames and source FPS.")
         frames_all = [frame for video in videos for frame in video.frames]
         gpu_norm = self._can_gpu_normalize(frames_all)
+        temporal = self.video_temporal_patch_size
         expanded, patches, sizes, templates, costs, outputs = [pieces[0]], [], [], [], [], []
         for video, suffix in zip(videos, pieces[1:], strict=True):
             frames, size, text, template, count = self._video_layout(video.frames, video.metadata)
+            frame_patches = []
             for frame in frames:
                 patch_rows, frame_size = self.preprocess_image(frame, gpu_normalize=gpu_norm)
                 if frame_size != size:
                     raise ValueError("All frames of a video must have the same processed size.")
-                patches.append(patch_rows)
-            cost = len(frames) * (size[0] // self.patch) * (size[1] // self.patch)
+                frame_patches.append(patch_rows)
+            num_tubelets = self._num_tubelets(len(frame_patches))
+            if temporal == 1:
+                patches.extend(frame_patches)
+            else:
+                patches.append(frame_patches)
+            cost = num_tubelets * (size[0] // self.patch) * (size[1] // self.patch)
             costs.append(cost)
             outputs.append(count if template else cost // self.merge**2)
             expanded.extend((text, suffix))
@@ -332,9 +360,27 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         ids = self._encode_media_prompt(expanded, sampling_params)
         if ids.count(self._token_ids[0]) != sum(outputs):
             raise ValueError("The tokenized prompt must retain all video embedding positions.")
+        if temporal == 1:
+            packed = torch.cat(patches)
+        else:
+            # Allocate once for the request so T>1 tubelet packing avoids a second host copy.
+            frame_width = 3 * self.patch**2
+            packed = torch.empty((sum(costs), temporal * frame_width), dtype=patches[0][0].dtype)
+            offset = 0
+            for frame_patches, cost in zip(patches, costs, strict=True):
+                rows_per_tubelet = len(frame_patches[0])
+                tubelets = cost // rows_per_tubelet
+                view = packed[offset : offset + cost].view(
+                    tubelets, rows_per_tubelet, temporal, frame_width
+                )
+                for idx in range(tubelets * temporal):
+                    view[idx // temporal, :, idx % temporal, :] = frame_patches[
+                        min(idx, len(frame_patches) - 1)
+                    ]
+                offset += cost
         return ids, {
             "multimodal_data": self._video_payload(
-                torch.cat(patches),
+                packed,
                 sizes,
                 templates,
                 costs,
@@ -526,7 +572,7 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         maximum = (math.ceil(self.longest / self.unit) * self.merge) ** 2
         caps = {"image": maximum}
         if "video" in self.supported_modalities:
-            caps["video"] = _MAX_VIDEO_FRAMES * maximum
+            caps["video"] = self._num_tubelets(_MAX_VIDEO_FRAMES) * maximum
         if max_num_encoder_tokens is None:
             return caps
         budget = max_num_encoder_tokens // self.merge**2 * self.merge**2
@@ -565,24 +611,26 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             raise ValueError("Encoder budget is too small to profile the requested media.")
         size = edge * self.unit
         cost = edge**2 * tile
-        frames = (
-            min(_MAX_VIDEO_FRAMES, max_num_encoder_tokens // (count * cost))
-            if mm_counts.get("video")
-            else 1
-        )
-        rows = torch.zeros(
-            (count * frames * cost, 3 * self.patch**2), dtype=dtype or torch.bfloat16
-        )
         sizes = [(size, size)] * count
         if not mm_counts.get("video"):
+            rows = torch.zeros((count * cost, 3 * self.patch**2), dtype=dtype or torch.bfloat16)
             return self._payload(rows, sizes)
-        template, output = [], frames * edge**2
+        temporal = self.video_temporal_patch_size
+        tubelets = min(
+            self._num_tubelets(_MAX_VIDEO_FRAMES), max_num_encoder_tokens // (count * cost)
+        )
+        rows = torch.zeros(
+            (count * tubelets * cost, 3 * temporal * self.patch**2),
+            dtype=dtype or torch.bfloat16,
+        )
+        template, output = [], tubelets * edge**2
         if self.video_pruning_rate:
             frame = Image.new("RGB", (size, size))
+            num_frames = min(_MAX_VIDEO_FRAMES, tubelets * temporal)
             _, _, _, template, output = self._video_layout(
-                [frame] * frames,
+                [frame] * num_frames,
                 {"fps": _DEFAULT_VIDEO_FPS},
             )
         return self._video_payload(
-            rows, sizes, [template] * count, [frames * cost] * count, [output] * count
+            rows, sizes, [template] * count, [tubelets * cost] * count, [output] * count
         )

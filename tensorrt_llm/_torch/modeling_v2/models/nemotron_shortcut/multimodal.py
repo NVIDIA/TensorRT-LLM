@@ -22,7 +22,7 @@ from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import register_input_processor
 
 from .input_processor import PLACEHOLDER_METADATA, ShortcutInputProcessor, load_vision_normalization
-from .vision import _PROJECTOR_PREFIX, _VISION_PREFIX, ShortcutVisionFrontend
+from .vision import _PROJECTOR_PREFIX, _VIDEO_PATCH_PREFIX, _VISION_PREFIX, ShortcutVisionFrontend
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.models.modeling_multimodal_mixin import PreparedLlmInputs
@@ -35,7 +35,9 @@ class ShortcutMultimodalModel(MultimodalModelForCausalLM):
     supports_multimodal_breakable_cuda_graph = True
     mm_encoder_specs = {
         "vision": MultimodalEncoderSpec(
-            ShortcutVisionFrontend, (_VISION_PREFIX, _PROJECTOR_PREFIX), ("image", "video")
+            ShortcutVisionFrontend,
+            (_VISION_PREFIX, _PROJECTOR_PREFIX, _VIDEO_PATCH_PREFIX),
+            ("image", "video"),
         )
     }
 

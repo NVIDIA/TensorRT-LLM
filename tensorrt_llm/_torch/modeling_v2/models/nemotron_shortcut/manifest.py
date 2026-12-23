@@ -15,7 +15,7 @@ _MTP_PREFIX = _PREFIX + "mtp.layers.0."
 
 
 def excluded_prefixes(mtp_enabled: bool) -> tuple[str, ...]:
-    prefixes = ("model.vision_tower.", "model.multi_modal_projector.")
+    prefixes = ("model.vision_tower.", "model.multi_modal_projector.", "model.video_patch_conv.")
     return prefixes if mtp_enabled else (*prefixes, _PREFIX + "mtp.")
 
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 import torch
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
+from torch.nn import functional as F
 from transformers import PreTrainedTokenizerFast
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import (
@@ -19,6 +21,17 @@ from tensorrt_llm._torch.configs.nemotron_shortcut import (
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.input_processor import (
     ShortcutInputProcessor,
     load_vision_normalization,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.vision import (
+    _PROJECTOR_PREFIX,
+    _VIDEO_PATCH_PREFIX,
+    _VISION_PREFIX,
+    ShortcutVisionFrontend,
+    fuse_video_template,
+)
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    EncoderGroup,
+    encode_multimodal_by_groups,
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
@@ -414,9 +427,17 @@ def test_chat_placeholder_and_disabled_encoder(
     from tensorrt_llm.mapping import Mapping
 
     path = Path(processor.model_path)
-    config = NemotronShortcutConfig(vision_config={}, dtype="bfloat16", image_token_id=1)
+    config = NemotronShortcutConfig(
+        vision_config={},
+        dtype="bfloat16",
+        image_token_id=1,
+        video_temporal_patch_size=2,
+        separate_video_embedder=True,
+    )
     config.save_pretrained(path)
     chat_config = load_pretrained_config(str(path))
+    assert chat_config.media_config["video_temporal_patch_size"] == 2
+    assert chat_config.media_config["separate_video_embedder"] is True
     enabled = create_input_processor(str(path), processor.tokenizer)
     assert isinstance(enabled, ShortcutInputProcessor)
     assert not enabled._vision_gpu_normalize
@@ -496,6 +517,7 @@ def test_chat_placeholder_and_disabled_encoder(
         {
             "model.vision_tower.patch_conv.weight": object(),
             "model.multi_modal_projector.linear_1.weight": object(),
+            "model.video_patch_conv.weight": object(),
             "model.language_model.layers.0.input_layernorm.weight": object(),
         }
     )
@@ -746,11 +768,12 @@ def test_grouped_encoding_restores_prompt_order() -> None:
     image1_rows = _sequential_features(frontend, "image", image1_patches, (4, 4))
     image2_rows = _sequential_features(frontend, "image", image2_patches, (4, 8))
     video_rows = _sequential_features(frontend, "video", video_patches, (4, 4), frames=2)
+    # Projector weights use 0.05 scale, so projected rows are ~4e-3; atol=1e-4 detects row swaps.
     torch.testing.assert_close(
         modality_major,
         torch.cat([image1_rows, image2_rows, video_rows], dim=0),
         rtol=1e-2,
-        atol=1e-2,
+        atol=1e-4,
     )
 
     group = EncoderGroup(("image", "video"), frontend, frontend.build_batched_input)
@@ -803,11 +826,12 @@ def test_grouped_encoding_restores_prompt_order() -> None:
     assert reversed_packed["image_sizes"] == [(4, 4), (4, 8)]
     assert reversed_packed["video_specs"] == [((4, 4), 2, [], 0.0), ((4, 4), 1, [], 0.0)]
     reversed_modality_major = frontend(**reversed_packed)
+    # Projector weights use 0.05 scale, so projected rows are ~4e-3; atol=1e-4 detects row swaps.
     torch.testing.assert_close(
         reversed_modality_major,
         torch.cat([image1_rows, image2_rows, video_rows, video2_rows], dim=0),
         rtol=1e-2,
-        atol=1e-2,
+        atol=1e-4,
     )
     img1_b, img2_b, vid1_b, vid2_b = reversed_modality_major.split([1, 2, 2, 1], dim=0)
     torch.testing.assert_close(
@@ -921,6 +945,7 @@ def test_pp2_non_first_rank_v2_composite_multimodal(monkeypatch: pytest.MonkeyPa
         {
             "model.vision_tower.patch_conv.weight": object(),
             "model.multi_modal_projector.linear_1.weight": object(),
+            "model.video_patch_conv.weight": object(),
             "model.language_model.layers.1.input_layernorm.weight": object(),
         }
     )
@@ -989,7 +1014,8 @@ def test_batched_video_template_matches_sequential_items() -> None:
         ],
         dim=0,
     )
-    torch.testing.assert_close(batched, expected, rtol=1e-2, atol=1e-2)
+    # Projector weights use 0.05 scale, so projected rows are ~4e-3; atol=1e-4 detects row swaps.
+    torch.testing.assert_close(batched, expected, rtol=1e-2, atol=1e-4)
 
 
 def test_encoder_mixin_metadata_and_backend_selection() -> None:
@@ -1124,3 +1150,325 @@ def test_small_tower_matches_independent_conv2d_and_axial_rope_reference() -> No
     )
     # Reference runs in FP32 while the vision tower runs in BF16.
     torch.testing.assert_close(actual.float(), expected, rtol=2e-2, atol=2e-2)
+
+
+def _small_frontend_weights(frontend: ShortcutVisionFrontend) -> dict[str, torch.Tensor]:
+    h, il, p, m = (
+        frontend.num_heads * frontend.head_dim,
+        frontend.intermediate_size,
+        frontend.patch,
+        frontend.merge_size,
+    )
+    tw = frontend.w["proj_1"].shape[0]
+    gen = torch.Generator().manual_seed(23)
+
+    def rand(*s: int) -> torch.Tensor:
+        return (torch.randn(s, generator=gen, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+
+    def norm(n: int) -> torch.Tensor:
+        return (torch.ones(n, dtype=torch.float32) + rand(n).float()).to(torch.bfloat16)
+
+    weights = {
+        _VISION_PREFIX + "patch_conv.weight": rand(h, 3, p, p),
+        _VISION_PREFIX + "ln_pre.weight": norm(h),
+        _PROJECTOR_PREFIX + "norm.weight": norm(h),
+        _PROJECTOR_PREFIX + "patch_merger.merging_layer.weight": rand(h, h * m * m),
+        _PROJECTOR_PREFIX + "linear_1.weight": rand(tw, h),
+        _PROJECTOR_PREFIX + "linear_2.weight": rand(tw, tw),
+    }
+    if frontend.has_video_patch_conv:
+        weights[_VIDEO_PATCH_PREFIX + "weight"] = rand(
+            h, 3 * frontend.video_temporal_patch_size, p, p
+        )
+    pref = f"{_VISION_PREFIX}transformer.layers.0."
+    weights.update(
+        {
+            pref + "attention_norm.weight": norm(h),
+            pref + "ffn_norm.weight": norm(h),
+            pref + "attention.q_proj.weight": rand(h, h),
+            pref + "attention.k_proj.weight": rand(h, h),
+            pref + "attention.v_proj.weight": rand(h, h),
+            pref + "attention.o_proj.weight": rand(h, h),
+            pref + "feed_forward.gate_proj.weight": rand(il, h),
+            pref + "feed_forward.up_proj.weight": rand(il, h),
+            pref + "feed_forward.down_proj.weight": rand(h, il),
+        }
+    )
+    return weights
+
+
+def _small_video_frontend(temporal_patch_size: int = 2) -> ShortcutVisionFrontend:
+    cfg = _small_media_config()
+    cfg.video_temporal_patch_size = temporal_patch_size
+    cfg.separate_video_embedder = True
+    return ShortcutVisionFrontend(cfg)
+
+
+@pytest.mark.parametrize(
+    ("temporal_patch_size", "include_video_conv"),
+    [
+        pytest.param(2, False, id="missing_video_patch_conv_for_t2"),
+        pytest.param(1, True, id="unexpected_video_patch_conv_for_t1"),
+    ],
+)
+def test_video_patch_conv_weight_mismatch(
+    temporal_patch_size: int, include_video_conv: bool
+) -> None:
+    frontend = _small_video_frontend(temporal_patch_size)
+    weights = _small_frontend_weights(_small_video_frontend(2))
+    if not include_video_conv:
+        weights.pop(_VIDEO_PATCH_PREFIX + "weight")
+    with pytest.raises(
+        ValueError, match=r"Vision weight mismatch.*model\.video_patch_conv\.weight"
+    ):
+        frontend.load_weights(weights)
+
+
+def test_video_patch_conv_matches_conv2d_and_mixed_batching() -> None:
+    frontend = _small_video_frontend(2)
+    weights = _small_frontend_weights(frontend)
+    frontend.load_weights(weights)
+    frontend.post_load_weights()
+
+    # Flattened video_patch_conv matches Conv2d on a 2-frame (6-channel) tubelet.
+    gen = torch.Generator().manual_seed(29)
+    p, m = frontend.patch, frontend.merge_size
+    frames = torch.randn((2, 3, 8, 8), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    video_rows = (
+        frames.reshape(2, 3, 8 // (p * m), m, p, 8 // (p * m), m, p)
+        .permute(2, 5, 3, 6, 0, 1, 4, 7)
+        .reshape(-1, 6 * p * p)
+    )
+    conv_out = (
+        F.conv2d(
+            frames.reshape(1, 6, 8, 8).float(),
+            weights[_VIDEO_PATCH_PREFIX + "weight"].float(),
+            stride=p,
+        )
+        .squeeze(0)
+        .permute(1, 2, 0)
+        .reshape(2, m, 2, m, -1)
+        .permute(0, 2, 1, 3, 4)
+        .reshape(-1, 8)
+    )
+    torch.testing.assert_close(
+        frontend._embed_slice(None, video_rows, 0, len(video_rows)).float(),
+        conv_out,
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+    # Mixed image + T=2 video batch with EVS and chunking straddling the modality boundary.
+    embedding = torch.nn.Embedding(8, 8, dtype=torch.bfloat16)
+    frontend.set_text_embedding(embedding)
+    img_patches = torch.randn((4, 12), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    vid1_patches = torch.randn((4, 24), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    vid2_patches = torch.randn((8, 24), generator=gen, dtype=torch.float32).to(torch.bfloat16)
+    template, rate = [5, 6, 5, 7], 0.5
+    params = [
+        _param("video", vid1_patches, size=(4, 4), frames=1),
+        _param(
+            "video",
+            vid2_patches,
+            size=(4, 4),
+            frames=2,
+            template=template,
+            rate=rate,
+            output_length=3,
+        ),
+        _param("image", img_patches, size=(4, 4)),
+    ]
+    group = EncoderGroup(("image", "video"), frontend, frontend.build_batched_input)
+    grouped = encode_multimodal_by_groups([group], params)
+    # Call 0 [0, 8) straddles image_rows=4; call 1 [8, 16) exercises vid_start=4 > 0.
+    frontend.max_call_tokens = 8
+    chunked = encode_multimodal_by_groups([group], params)
+    # Projector weights use 0.05 scale, so projected rows are ~4e-3; atol=1e-4 detects offset bugs.
+    torch.testing.assert_close(chunked, grouped, rtol=1e-2, atol=1e-4)
+
+    img_solo = frontend(patches=img_patches, image_sizes=[(4, 4)])
+    vid1_solo = frontend(video_patches=vid1_patches, video_specs=[((4, 4), 1, [], 0.0)])
+    vid2_raw = frontend(video_patches=vid2_patches, video_specs=[((4, 4), 2, [], 0.0)])
+    vid2_evs = fuse_video_template(vid2_raw, (2, 2, 2), m, rate, template, embedding.forward)
+    torch.testing.assert_close(
+        grouped, torch.cat([vid1_solo, vid2_evs, img_solo], dim=0), rtol=1e-2, atol=1e-4
+    )
+
+    # T>1 rejects wrong video patch width in both build_batched_input and forward.
+    with pytest.raises(ValueError, match="Video patches and frame dimensions are inconsistent"):
+        frontend.build_batched_input([_param("video", img_patches, size=(4, 4), frames=1)])
+    with pytest.raises(ValueError, match="Visual patches and grid dimensions are inconsistent"):
+        frontend(video_patches=img_patches, video_specs=[((4, 4), 1, [], 0.0)])
+
+
+class _LocalVideoInputProcessor(ShortcutInputProcessor):
+    """ShortcutInputProcessor with a local video prompt formatter for offline unit tests."""
+
+    @property
+    def _video_prompt_processor(self) -> "_LocalVideoInputProcessor":
+        return self
+
+    def get_video_prompt(
+        self,
+        timestamps: Sequence[float],
+        *,
+        temporal_patch_size: int,
+        frame_size: tuple[int, int],
+    ) -> str:
+        h, w = (edge // self.unit for edge in frame_size)
+        row = self.image_token * w
+        block = (row + self.image_break) * (h - 1) + row + self.image_end
+        count = (len(timestamps) + temporal_patch_size - 1) // temporal_patch_size
+        return " ".join([block] * count)
+
+
+def test_temporal_video_input_processor_and_evs(processor: ShortcutInputProcessor) -> None:
+    path = Path(processor.model_path)
+    spec = json.loads((path / "processor_config.json").read_text())
+    spec["video_temporal_patch_size"] = 2
+    spec["image_processor"]["image_mean"] = [0.2, 0.5, 0.8]
+    spec["image_processor"]["image_std"] = [0.25, 0.5, 0.75]
+    (path / "processor_config.json").write_text(json.dumps(spec))
+
+    cfg = NemotronShortcutConfig(
+        dtype="bfloat16",
+        image_token_id=1,
+        video_temporal_patch_size=2,
+        separate_video_embedder=True,
+    )
+    unpruned = _LocalVideoInputProcessor(str(path), cfg, processor.tokenizer)
+    pruned = _LocalVideoInputProcessor(str(path), cfg, processor.tokenizer, video_pruning_rate=0.5)
+    # Text-only disable_mm_encoder deployments still construct the processor without vision checks.
+    no_separate_cfg = NemotronShortcutConfig(
+        dtype="bfloat16",
+        image_token_id=1,
+        video_temporal_patch_size=2,
+        separate_video_embedder=False,
+    )
+    assert (
+        ShortcutInputProcessor(
+            str(path), no_separate_cfg, processor.tokenizer
+        ).video_temporal_patch_size
+        == 2
+    )
+
+    assert unpruned.supported_modalities == frozenset(("image", "video"))
+    assert unpruned.get_mm_max_tokens_per_item()["video"] == 32 * 16
+
+    # 3 frames at T=2 pad the last frame to 2 tubelets -> [8, 24] patches.
+    frames = [Image.new("RGB", (4, 4), c) for c in ((0, 0, 0), (255, 0, 0), (0, 255, 0))]
+    ids_u, extra_u = unpruned(
+        {
+            "prompt": "<nemo:video>",
+            "multi_modal_data": {"video": VideoData(frames=frames, metadata={"fps": 2.0})},
+        },
+        SamplingParams(add_special_tokens=False),
+    )
+    vid_u = extra_u["multimodal_data"]["video"]
+    assert vid_u["patches"].shape == (8, 24) and ids_u.count(1) == 2
+    f0, _ = unpruned.preprocess_image(frames[0])
+    f1, _ = unpruned.preprocess_image(frames[1])
+    f2, _ = unpruned.preprocess_image(frames[2])
+    torch.testing.assert_close(vid_u["patches"][:4], torch.cat([f0, f1], dim=-1))
+    torch.testing.assert_close(vid_u["patches"][4:], torch.cat([f2, f2], dim=-1))
+
+    # GPU normalization path preserves per-channel T=2 tubelet patch values and rejects raw uint8.
+    gpu_unpruned = _LocalVideoInputProcessor(
+        str(path), cfg, processor.tokenizer, vision_gpu_normalize=True
+    )
+    _, extra_g = gpu_unpruned(
+        {
+            "prompt": "<nemo:video>",
+            "multi_modal_data": {"video": VideoData(frames=frames, metadata={"fps": 2.0})},
+        },
+        SamplingParams(add_special_tokens=False),
+    )
+    raw_vid = extra_g["multimodal_data"]["video"]["patches"]
+    assert raw_vid.dtype == torch.uint8
+    frontend = _small_video_frontend(2)
+    with pytest.raises(ValueError, match="normalized to bfloat16"):
+        frontend(video_patches=raw_vid, video_specs=[((4, 4), 2, [], 0.0)])
+    batched_g = frontend.build_batched_input(
+        [MultimodalParams(multimodal_data=extra_g["multimodal_data"])]
+    )
+    torch.testing.assert_close(batched_g["video_patches"], vid_u["patches"])
+
+    # EVS (rate=0.5) on 4 frames (2 tubelets of 2x2 merged patches) cuts visual tokens in half.
+    big_frames = [Image.new("RGB", (8, 8), (i * 50, 0, 255 - i * 50)) for i in range(4)]
+    ids_p, extra_p = pruned(
+        {
+            "prompt": "<nemo:video>",
+            "multi_modal_data": {"video": VideoData(frames=big_frames, metadata={"fps": 2.0})},
+        },
+        SamplingParams(add_special_tokens=False),
+    )
+    meta_p = extra_p["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    unpruned_count = unpruned.get_num_tokens_per_video(
+        video=big_frames, video_metadata={"fps": 2.0}
+    )
+    pruned_count = pruned.get_num_tokens_per_video(video=big_frames, video_metadata={"fps": 2.0})
+    assert unpruned_count == 12
+    assert pruned_count == 8
+    assert ids_p.count(1) == meta_p.output_embedding_lengths[0] == pruned_count
+
+
+@pytest.mark.parametrize(
+    ("temporal", "count", "budget", "rate", "expected_shape", "enc_lens", "out_lens"),
+    [
+        pytest.param(2, 1, 32, 0.5, (32, 24), [32], [8], id="t2_evs_budget_limited"),
+        pytest.param(
+            3, 2, 1024, 0.0, (704, 36), [352, 352], [88, 88], id="t3_multi_video_frame_capped"
+        ),
+    ],
+)
+def test_temporal_video_dummy_mm_data(
+    processor: ShortcutInputProcessor,
+    temporal: int,
+    count: int,
+    budget: int,
+    rate: float,
+    expected_shape: tuple[int, int],
+    enc_lens: list[int],
+    out_lens: list[int],
+) -> None:
+    path = Path(processor.model_path)
+    spec = json.loads((path / "processor_config.json").read_text())
+    spec["video_temporal_patch_size"] = temporal
+    (path / "processor_config.json").write_text(json.dumps(spec))
+    cfg = NemotronShortcutConfig(
+        dtype="bfloat16",
+        image_token_id=1,
+        video_temporal_patch_size=temporal,
+        separate_video_embedder=True,
+    )
+    proc = _LocalVideoInputProcessor(str(path), cfg, processor.tokenizer, video_pruning_rate=rate)
+    dummy = proc.get_dummy_mm_data(max_num_encoder_tokens=budget, mm_counts={"video": count})
+    meta = dummy[MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert dummy["video"]["patches"].shape == expected_shape
+    assert list(meta.encoder_token_lengths) == enc_lens
+    assert list(meta.output_embedding_lengths) == out_lens
+
+
+@pytest.mark.parametrize(
+    ("spec_temporal", "model_temporal"),
+    [
+        pytest.param(2, 1, id="int_mismatch"),
+        pytest.param(2.5, 2, id="float_truncation"),
+        pytest.param(True, 1, id="bool_value"),
+    ],
+)
+def test_temporal_video_processor_rejects_config_mismatch(
+    processor: ShortcutInputProcessor, spec_temporal: Any, model_temporal: int
+) -> None:
+    path = Path(processor.model_path)
+    spec = json.loads((path / "processor_config.json").read_text())
+    spec["video_temporal_patch_size"] = spec_temporal
+    (path / "processor_config.json").write_text(json.dumps(spec))
+    mismatch_cfg = NemotronShortcutConfig(
+        dtype="bfloat16",
+        image_token_id=1,
+        video_temporal_patch_size=model_temporal,
+        separate_video_embedder=model_temporal > 1,
+    )
+    with pytest.raises(ValueError, match="must match model config"):
+        ShortcutInputProcessor(str(path), mismatch_cfg, processor.tokenizer)

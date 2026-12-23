@@ -1651,34 +1651,76 @@ def test_rejects_non_covering_static_expert_placement():
         _route(None, 4, 2, moe_load_balancer=MoeLoadBalancerConfig(layer_updates_per_iter=0))
 
 
-def test_rejects_incompatible_vision_before_encoder_construction():
-    media = {
-        "vision_config": {"hidden_act": "gelu"},
-        "vision_feature_layer": -1,
-        "multimodal_projector_bias": False,
-        "projector_hidden_act": "gelu",
-    }
-    with pytest.raises(NoTarget, match="Pixtral axial image tower"):
-        _route(None, 4, 2, settings={"media_config": media})
+_VALID_SMALL_VISION = {
+    "vision_config": {
+        "model_type": "pixtral",
+        "hidden_size": 8,
+        "num_attention_heads": 2,
+        "head_dim": 4,
+        "num_channels": 3,
+        "hidden_act": "silu",
+        "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+        "image_size": 8,
+        "patch_size": 2,
+    },
+    "vision_feature_layer": -1,
+    "multimodal_projector_bias": False,
+    "projector_hidden_act": "gelu",
+}
 
-    oversized_frame = {
-        "vision_config": {
-            "model_type": "pixtral",
-            "hidden_size": 8,
-            "num_attention_heads": 2,
-            "head_dim": 4,
-            "num_channels": 3,
-            "hidden_act": "silu",
-            "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
-            "image_size": 364,
-            "patch_size": 2,
-        },
-        "vision_feature_layer": -1,
-        "multimodal_projector_bias": False,
-        "projector_hidden_act": "gelu",
+
+@pytest.mark.parametrize(
+    ("media_config", "expected_error"),
+    [
+        pytest.param(
+            {
+                "vision_config": {"hidden_act": "gelu"},
+                "vision_feature_layer": -1,
+                "multimodal_projector_bias": False,
+                "projector_hidden_act": "gelu",
+            },
+            "Pixtral axial image tower",
+            id="non_silu_activation",
+        ),
+        pytest.param(
+            {
+                **_VALID_SMALL_VISION,
+                "vision_config": {**_VALID_SMALL_VISION["vision_config"], "image_size": 364},
+            },
+            "max_call_tokens",
+            id="oversized_frame",
+        ),
+        pytest.param(
+            {
+                **_VALID_SMALL_VISION,
+                "video_temporal_patch_size": 2,
+                "separate_video_embedder": False,
+            },
+            "separate_video_embedder=True",
+            id="temporal_without_separate_embedder",
+        ),
+        pytest.param(
+            {**_VALID_SMALL_VISION, "video_temporal_patch_size": 0},
+            "positive integer",
+            id="non_positive_temporal_patch_size",
+        ),
+    ],
+)
+def test_rejects_incompatible_vision_before_encoder_construction(
+    media_config: dict, expected_error: str
+) -> None:
+    with pytest.raises(NoTarget, match=expected_error):
+        _route(None, 4, 2, settings={"media_config": media_config})
+
+
+def test_routes_temporal_video_config() -> None:
+    media = {
+        **_VALID_SMALL_VISION,
+        "video_temporal_patch_size": 2,
+        "separate_video_embedder": True,
     }
-    with pytest.raises(NoTarget, match="max_call_tokens"):
-        _route(None, 4, 2, settings={"media_config": oversized_frame})
+    vlm_cls = _route(None, 4, 2, settings={"media_config": media})
+    assert vlm_cls.__name__.endswith("ForConditionalGenerationV2")
 
 
 def test_served_archs_sets_agree(monkeypatch: pytest.MonkeyPatch) -> None:
