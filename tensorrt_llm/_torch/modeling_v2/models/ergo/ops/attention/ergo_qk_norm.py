@@ -8,7 +8,7 @@ each `head_dim` wide. Every q head and every k head is normalized on its own:
     head = weight * head / rms(head)                       (eps), back to the activation dtype
 
 with one fp32 `[head_dim]` weight for all q heads and another for all k heads. v is not read.
-One program normalizes one head of one row, so the kernel replaces two slices, two norms, two
+One program normalizes a head in one or four rows. This replaces two slices, two norms, two
 casts and the concatenation that would rebuild the row.
 """
 
@@ -20,7 +20,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-# Warps per program. One program holds one head of `head_dim` values.
+# Warps per program. Each row reduces one head independently.
 _HEAD_WARPS = 4
 
 
@@ -30,32 +30,44 @@ def _qk_norm_kernel(
     weight_ptr,  # [2, HEAD_DIM] fp32: the q weight, then the k weight
     eps,
     row_stride,
+    rows,
     pos_ptr,
     pos_stride,
     base,
+    TILE: tl.constexpr,
     HEADS_Q: tl.constexpr,
     HEADS: tl.constexpr,  # q heads + k heads
     HEAD_DIM: tl.constexpr,
 ):
-    """RMSNorm of one q or k head of one row, in place."""
+    """Normalize the same head across a row tile. The reduction order can differ by tile size."""
     pid = tl.program_id(0)
     # 64-bit after the 32-bit division: `row * row_stride` passes 2**31 elements on a long
     # prefill step.
     row = (pid // HEADS).to(tl.int64)
     head = pid % HEADS
     offs = tl.arange(0, HEAD_DIM)
+    if TILE > 1:
+        row = row * TILE + tl.arange(0, TILE)[:, None]
+    valid = row < rows if TILE > 1 else True
     ptr = qkv_ptr + row * row_stride + head * HEAD_DIM + offs
-    x = tl.load(ptr).to(tl.float32)
-    mean_square = tl.sum(x * x, axis=0) / HEAD_DIM
+    x = tl.load(ptr, mask=valid, other=0).to(tl.float32)
+    if TILE > 1:
+        mean_square = tl.sum(x * x, axis=1)[:, None] / HEAD_DIM
+    else:
+        mean_square = tl.sum(x * x, axis=0) / HEAD_DIM
     which = tl.where(head < HEADS_Q, 0, HEAD_DIM)
     weight = tl.load(weight_ptr + which + offs)
     normed = x * tl.rsqrt(mean_square + eps) * weight
     if pos_ptr is not None:
         # Rotate the rounded head, as when the norm writes BF16 before RoPE reads it.
         value = normed.to(tl.bfloat16).to(tl.float32)
-        partner = tl.gather(value, offs ^ 1, 0)
+        if TILE > 1:
+            pairs = tl.broadcast_to((offs ^ 1)[None, :], (TILE, HEAD_DIM))
+            partner = tl.gather(value, pairs, 1)
+        else:
+            partner = tl.gather(value, offs ^ 1, 0)
         pair = (offs // 2).to(tl.float32)
-        pos = tl.load(pos_ptr + row * pos_stride).to(tl.float32)
+        pos = tl.load(pos_ptr + row * pos_stride, mask=valid, other=0).to(tl.float32)
         log_base = tl.inline_asm_elementwise(
             "lg2.approx.f32 $0, $1;", "=f,f", [base], dtype=tl.float32, is_pure=True, pack=1
         )
@@ -80,7 +92,7 @@ def _qk_norm_kernel(
             pack=1,
         )
         normed = tl.fma(value, cos, tl.where((offs & 1) == 1, ps, -ps))
-    tl.store(ptr, normed)
+    tl.store(ptr, normed, mask=valid)
 
 
 class ErgoQkNorm(OpWrapper):
@@ -111,6 +123,18 @@ class ErgoQkNorm(OpWrapper):
             why="a TP8 rank: 8 q heads and one KV head",
             spec=dict(tokens=9, heads_q=8, heads_k=1, heads_v=1, head_dim=128),
         ),
+        Cell(
+            why="a partial four-row tile in DEP16 verification",
+            spec=dict(
+                tokens=45,
+                heads_q=64,
+                heads_k=8,
+                heads_v=8,
+                head_dim=128,
+                rotate=True,
+                group_rows=True,
+            ),
+        ),
     )
 
     note = """
@@ -129,16 +153,20 @@ class ErgoQkNorm(OpWrapper):
         *,
         position_ids: torch.Tensor | None = None,
         base: float = 1_000_000.0,
+        group_rows: bool = False,
     ) -> torch.Tensor:
         heads = heads_q + heads_k
-        _qk_norm_kernel[(qkv.shape[0] * heads,)](
+        tile = 4 if group_rows else 1
+        _qk_norm_kernel[(triton.cdiv(qkv.shape[0], tile) * heads,)](
             qkv,
             qk_weight,
             eps,
             qkv.stride(0),
+            qkv.shape[0],
             position_ids,
             position_ids.stride(0) if position_ids is not None else 0,
             base,
+            TILE=tile,
             HEADS_Q=heads_q,
             HEADS=heads,
             HEAD_DIM=head_dim,
@@ -157,6 +185,7 @@ class ErgoQkNorm(OpWrapper):
         *,
         position_ids: torch.Tensor | None = None,
         base: float = 1_000_000.0,
+        group_rows: bool = False,
     ) -> torch.Tensor:
         """fp64 per head, rounded once to `qkv`'s dtype; a new tensor, `qkv` is not written."""
         tokens = qkv.shape[0]
@@ -194,6 +223,7 @@ class ErgoQkNorm(OpWrapper):
         *,
         position_ids: torch.Tensor | None = None,
         base: float = 1_000_000.0,
+        group_rows: bool = False,
     ) -> None:
         assert qkv.dim() == 2 and qkv.stride(1) == 1, "qkv is [T, row] with dense rows"
         assert qkv.shape[0] <= 1 or qkv.stride(0) >= qkv.shape[1], (
@@ -209,6 +239,8 @@ class ErgoQkNorm(OpWrapper):
             "the kernel reads the k weight head_dim after the q weight"
         )
         assert head_dim & (head_dim - 1) == 0, "head_dim is a power of two"
+        if group_rows:
+            assert (heads_q, heads_k, head_dim, qkv.dtype) == (64, 8, 128, torch.bfloat16)
         if position_ids is not None:
             assert position_ids.shape == (qkv.shape[0],) and position_ids.device == qkv.device
             assert position_ids.dtype in (torch.int32, torch.int64)

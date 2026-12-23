@@ -683,6 +683,7 @@ class LayerTarget:
     _bind_context_batch = False
     _use_prefill_experts = False
     _pdl_join_rows = range(0)
+    _verify_rows = range(0)
 
     def __init__(
         self,
@@ -1009,6 +1010,18 @@ class LayerTarget:
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
         projected = self._projected_attention(attn_metadata, x, pos)
         attention = projected or self._body_attention(attn_metadata, spec_metadata)
+        # A full-head verification step can share the Q/K weights and RoPE frequencies across rows.
+        group_qk_rows = (
+            core.attention_dp
+            and captured
+            and not attn_metadata.num_contexts
+            and not attn_metadata.is_spec_dec_tree
+            and num_tokens in self._verify_rows
+            and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
+            and (d.heads_q, d.heads_kv, head_dim, d.dtype) == (64, 8, 128, torch.bfloat16)
+            and core.theta == 1_000_000.0
+        )
+        fuse_local_rope = self._fuse_local_rope or group_qk_rows
         for i, L in enumerate(self._layers):
             # --- attention
             if projected is not None:
@@ -1021,10 +1034,11 @@ class LayerTarget:
                     d.heads_q,
                     d.heads_kv,
                     head_dim,
-                    position_ids=pos if L.is_local and self._fuse_local_rope else None,
+                    position_ids=pos if L.is_local and fuse_local_rope else None,
                     base=core.theta,
+                    group_rows=group_qk_rows,
                 )
-                if L.is_local and not self._fuse_local_rope:
+                if L.is_local and not fuse_local_rope:
                     qkv = fused_qk_norm_rope(
                         qkv,
                         num_heads_q=d.heads_q,
