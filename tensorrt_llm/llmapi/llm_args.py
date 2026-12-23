@@ -7906,11 +7906,12 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         default=True,
         status="prototype",
         description=
-        "Whether to use the KV cache manager v2 (experimental). Defaults to "
-        "True. Set False to select V1 for models that support it. 'auto' uses "
-        "the model-specific preference and falls back to False when the model "
-        "does not declare one. V1 is deprecated as of TensorRT-LLM 1.4 "
-        "(2026-11) and will be removed after the 3-month migration period.")
+        "True (default) selects KV cache manager V2. False requests V1 on "
+        "models that support it. 'auto' follows the model preference and "
+        "can select V1, including when the model has no preference. Models "
+        "that declare a V2 requirement reject False. Some cache layouts "
+        "always use V2. TensorRT-LLM 1.4 (2026-11) deprecated V1 and will "
+        "remove it after the 3-month migration period.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     enable_swa_scratch_reuse: bool = Field(
@@ -7934,9 +7935,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         gt=0,
         le=1,
         status="prototype",
-        description=
-        "The maximum utilization of the KV cache for resume. Default is 95%. Only used when using KV cache manager v2 (experimental)."
-    )
+        description="Maximum KV cache utilization when V2 resumes a request. "
+        "The default is 0.95 (95%).")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     defer_generation_only_release: bool = Field(
@@ -7971,15 +7971,13 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         default=False,
         status="prototype",
         description=
-        "Opt in to the KVCacheManagerV2 auto-tuner (``adjust()``) for "
-        "rebalancing pool-group ratios between iterations. When True the "
-        "PyExecutor calls ``adjust()`` opportunistically; the auto-tuner "
-        "itself remains gated by the ``kv_pool_rebalance_config`` thresholds "
-        "(2000 samples / 120s by default). When False (default) the rebalance "
-        "hook is skipped entirely and pool ratios remain at their "
-        "warmup-derived values. Beta: enable at your own risk. Only used when "
-        "using KV cache manager v2 (experimental). This option is incompatible "
-        "with dtype='fp8_ds_mla' and with CSA2 sparse attention.")
+        "Enable experimental pool rebalancing in KV cache manager V2. "
+        "The executor calls adjust() between iterations. The auto-tuner "
+        "checks the thresholds in kv_pool_rebalance_config before changing "
+        "ratios (2000 samples and a 120-second cooldown by default). "
+        "When disabled (default), pool ratios retain their "
+        "warmup values. Rebalancing is incompatible with dtype='fp8_ds_mla' "
+        "and CSA2 sparse attention.")
 
     kv_pool_rebalance_config: KvPoolRebalanceConfig = Field(
         default_factory=KvPoolRebalanceConfig,
@@ -8443,21 +8441,17 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     transceiver_runtime: Optional[Literal["CPP", "PYTHON", "auto"]] = Field(
         default="PYTHON",
         description=
-        "The runtime implementation. 'PYTHON' (default) selects the Python "
-        "transceiver, while 'CPP' selects the C++ transceiver and requires "
-        "kv_cache_config.use_kv_cache_manager_v2=False with a model that "
-        "supports V1. 'auto' adopts "
-        "the model's preferred runtime when it declares one; otherwise it "
-        "selects the Python transceiver, falling back to the C++ transceiver "
-        "only when this config itself rules it out (non-NIXL backend or a "
-        "null kv_transfer_timeout_ms) — any other incompatibility fails at "
-        "transceiver creation. The fallback is decided independently on "
-        "each server and is only logged, not surfaced, so keep context and "
-        "generation server configurations consistent. None is equivalent "
-        "to 'CPP'. 'auto' is resolved on the PyTorch backend's standard "
-        "model-loading path. The C++ transceiver ('CPP' and None) is "
-        "deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed "
-        "after the 3-month migration period.")
+        "Use 'PYTHON' (default) with the NIXL backend and KV cache manager V2 "
+        "on both context and generation workers. On the standard PyTorch "
+        "model-loading path, 'auto' follows the model's runtime preference. "
+        "Without a preference, it selects Python unless a non-NIXL backend "
+        "or a null kv_transfer_timeout_ms requires the C++ transceiver. "
+        "Each server resolves 'auto' independently. Other incompatible "
+        "settings cause an error at startup. 'CPP' and None normally select "
+        "the C++ transceiver, which requires V1. With pipelined transfer "
+        "over NIXL, None selects Python and 'CPP' causes an error. "
+        "TensorRT-LLM 1.4 (2026-11) deprecated the C++ transceiver and "
+        "will remove it after the 3-month migration period.")
 
     max_tokens_in_buffer: Optional[int] = Field(
         default=None,
@@ -10626,7 +10620,8 @@ class TorchLlmArgs(BaseLlmArgs):
 
     reorder_policy_config: Optional[ReorderRequestPolicyConfig] = Field(
         default=None,
-        description="The request reordering policy to use.",
+        description="The AgentTree policy applies only to the C++ scheduler with "
+        "deprecated KV cache manager V1. The V2 scheduler ignores this setting.",
         status="prototype",
     )
 

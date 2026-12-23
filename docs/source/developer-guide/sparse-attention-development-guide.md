@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Sparse Attention Development Guide
 
 This guide is for contributors adding a new sparse attention algorithm
@@ -280,28 +283,25 @@ compressed-history pools use a separate cache path.
 
 ### Auxiliary memory pools
 
-Two paths exist for managing auxiliary tensors today; new algorithms
-should prefer **`KVCacheManagerV2`** when starting fresh.
+Use `KVCacheManagerV2` for new sparse attention algorithms. It groups layers
+by lifecycle and coalesces compatible buffers into pools.
 
-- **`KVCacheManagerV2` (recommended for new work)**: Python-side,
-  hierarchical, supports heterogeneous pools per layer with automatic
-  coalescing within a lifecycle group. Adding an auxiliary pool only
-  requires defining a per-layer `AttentionLayerConfig` and `BufferConfig`.
-  `RocketKVCacheManagerV2` registers a per-layer KT `BufferConfig` with its
-  own `coalescing_group`: the KT page shares each K/V slot's lifecycle and
-  the KV budget but not the K/V pool, which the attention op addresses at a
-  fixed stride. It also overrides `get_layer_bytes_per_token` and
-  `get_cache_size_per_token` so the budget counts KT.
-- **`KVCacheManager` (V1 path)**: either
-  inherit from it at the Python level (RocketKV's `RocketKVCacheManager`),
-  or integrate directly into the C++ `KVCacheManager` (DSA's indexer K
-  cache). The Python path is faster to iterate on; the C++ path is
-  required for KV cache reuse and disaggregated serving.
+For example, `RocketKVCacheManagerV2` registers a KT buffer for each layer
+to store key landmarks. Each KT page follows the lifecycle of its K/V slot.
+A separate `coalescing_group` keeps KT pages out of the K/V pool so the
+attention operator can address K/V pages at a fixed stride. The manager
+includes KT storage in `get_layer_bytes_per_token` and
+`get_cache_size_per_token`.
 
-Note: algorithms that evict KV blocks generally cannot coexist with the
-standard KV cache block reuse, because eviction changes block contents
-per request. Low-rank-only approaches like DSA's indexer K cache can
-still reuse blocks.
+Block reuse and disaggregated serving depend on the algorithm and its cache
+layout. RocketKV requires block reuse to be off because it retains a
+request-specific subset of the prompt. DSA can reuse blocks with its
+indexer K cache. See [Sparse Attention](../features/sparse-attention.md)
+for algorithm-specific restrictions.
+
+The older `RocketKVCacheManager` and `DSACacheManager` implementations use
+the deprecated V1 `KVCacheManager`. See
+[Migrating from V1](../features/kvcache.md#migrating-from-v1).
 
 ## Adding a new framework-level algorithm
 
@@ -391,22 +391,13 @@ than relying on generic PyTorch ops.
 
 ### 3. Auxiliary memory
 
-If the algorithm needs extra tensors beyond the main KV cache:
-
-- **`KVCacheManagerV2` (preferred for new algorithms)**: define a
-  per-layer `AttentionLayerConfig` and a `BufferConfig` for the
-  auxiliary buffer; the V2 manager groups layers by lifecycle and
-  coalesces buffers automatically. No C++ changes required.
-- **Python-level custom manager (legacy `KVCacheManager`)**: subclass
-  `KVCacheManager`, reuse `BlockManager` for the auxiliary pool, and
-  override `get_cache_size_per_token` / `get_cache_bytes_per_token` so
-  the runtime allocates enough GPU memory, plus
-  `add_dummy_requests` / `prepare_resources` so the pool gets the right
-  resources at request time. Easier to iterate; no KV cache reuse or
-  disagg-serving.
-- **C++ integrated manager**: extend the C++ `KVCacheManager` itself.
-  Required for advanced features (KV cache reuse, disaggregated
-  serving). Significantly higher implementation cost.
+For buffers that share the K/V slot lifecycle, override
+`_extra_buffers_per_layer` in your `KVCacheManagerV2` subclass.
+Return a dictionary that maps each affected local layer index to a list
+of `BufferConfig` objects. Set each buffer's size in bytes per block.
+V2 includes these buffers in the layer's `AttentionLayerConfig`.
+Account for the additional bytes in the cache budget.
+See [Auxiliary memory pools](#auxiliary-memory-pools) for the RocketKV example.
 
 ### 4. Registration and dispatch
 
@@ -437,10 +428,10 @@ framework wiring is:
   the kernel-side fast path.
 
 Because the KV cache keeps the dense layout, the config subclass sets
-`uses_dense_kv_cache = True`. The KV cache manager selection then treats the
-model as a dense model: `use_kv_cache_manager_v2` selects V1 or V2, a model with
-variable per-layer KV geometry always uses V2, and the dense V2 compatibility
-rules apply. The algorithm still needs a branch in
+`uses_dense_kv_cache = True`. The model follows the
+[dense KV cache manager selection rules](../features/kvcache.md#selecting-the-kv-cache-manager).
+V2 is the default. Models with variable per-layer KV geometry always use V2.
+The algorithm still needs a branch in
 `get_trtllm_sparse_attn_attention_backend`
 (`_torch/attention/backends/sparse/registry.py`) that returns its attention
 backend class.

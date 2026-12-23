@@ -142,6 +142,11 @@ EXTRA_LLM_API_FILE=${TRTLLM_DIR}/examples/configs/curated/qwen3.8-low-latency.ya
 | Qwen3.8-2.4T-A95B MoE FP8 | High throughput with MTP3 | [`qwen3.8-high-throughput-mtp3.yaml`](../../../examples/configs/curated/qwen3.8-high-throughput-mtp3.yaml) |
 | Qwen3.5-397B-A17B MoE NVFP4 | General deployment | [`qwen3.5.yaml`](../../../examples/configs/curated/qwen3.5.yaml) |
 
+The two Qwen3.8 MTP3 profiles in this table explicitly select the deprecated
+KV cache manager V1. For V2, omit `use_kv_cache_manager_v2` from
+`kv_cache_config` or set it to `true`. Measure latency and throughput again
+with your workload. See [Migrating from V1](../features/kvcache.md#migrating-from-v1).
+
 The MTP draft length is configurable through `speculative_config.max_draft_len`; the MTP3 profiles set it to 3. The high-throughput profiles use the following static expert placements:
 
 | Profile | Static EPLB configuration |

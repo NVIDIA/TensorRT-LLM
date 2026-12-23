@@ -3,41 +3,58 @@
 
 # KV Cache System
 
-The KV cache stores previously computed key-value pairs for reuse during generation in order to avoid redundant calculations. The TensorRT LLM KV cache system also supports reuse across requests and uses a suite of tools like offloading and prioritized eviction to increase reuse. It supports variable attention window sizes and Multi-Head Attention (MHA) optimization techniques such as MQA and GQA.
+TensorRT LLM uses **KV cache manager V2** by default. The KV cache stores
+keys and values so that generation can reuse earlier computations. For
+existing V1 deployments, see [Migrating from V1](#migrating-from-v1).
 
 ## The Basics
 
-The KV cache is a pool of blocks that can hold KV state for a fixed number of tokens. Multiple layers are packed within a single block, which requires all the layers to have the same number of heads and the same attention window size. A separate pool is created for each combination of attention window size and number of heads to support variable attention window size and optimization techniques like GQA.
+The manager allocates KV storage in blocks. Set the block size with
+`kv_cache_config.tokens_per_block`. Each block covers a range of token positions.
+The default is 32 tokens. Use a block size that the model and attention
+backend support.
 
-The number of tokens that can be stored in a single block can be set by user when the model engine is created. It must be a power of two greater than 1. Blocks are assigned to requests as needed. Blocks are stored in a search structure as they are filled by requests, this allows later requests to reuse KV state if they have a matching prefix.
-
-If more than one pool is created, available memory is divided among the pools. The fraction to assign to each pool is determined during initialization and is static. This is not optimal and we are working on providing a better solution.
+V2 groups layers by their storage and retention requirements. For example,
+full-attention and sliding-window layers can keep different amounts of history
+for the same tokens. V2 divides memory among their pools at startup.
+On supported layouts, `enable_kv_pool_rebalance` can adjust the pool ratios
+during inference.
 
 ## Reuse Across Requests
 
-Blocks containing KV state computed for previous requests are stored in a radix search tree as soon as they are filled. A search is performed when a new request is added, and matched blocks are reused instead of calculated. Blocks that are reused can be shared among multiple requests, so reuse saves memory as well as computations.
+When block reuse is enabled, the manager looks for a matching prefix in the
+cache. Requests can share the pages for that prefix. A matching token sequence
+alone does not guarantee reuse. The cache must also contain the required state
+for the model and [reuse scope](#kv-cache-salting-for-secure-reuse).
 
-Blocks remain reusable until they are evicted from the search tree. Eviction happens when a new (blank) block is needed. The core eviction scheme is prioritized LRU. All blocks are assigned a priority between 0 and 100 (100 being most important). All blocks of the lowest priority must be evicted before any blocks of the next priority can be evicted. If all blocks have the same priority, the least recently used block is evicted.
-
-When a block is evicted from primary memory, its KV state is copied to a block in secondary memory. The secondary memory block remains in the search tree, so the block remains reusable until it is evicted from secondary memory. Eviction from secondary memory happens when a new block in secondary memory is needed to offload a primary block. The eviction scheme is the same for primary and secondary blocks.
-
-One caveat in the current code is that only leaf blocks can be evicted (leaves are blocks with no descendants in the radix tree). This design works well for full attention layers, but not for limited attention layers. This will be fixed in a future version.
+V2 tracks which pages each layer group still needs. It can release a page
+outside a sliding window while keeping the full-attention page for the same
+tokens. When a pool needs space, eviction favors lower-priority pages and
+uses recency within a priority. With [offloading](#enable-offloading-to-host-memory),
+eligible pages can remain available for reuse on a lower tier.
 
 ### Retention Policy
 
 Blocks are assigned priority in line with the [retention policy](https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.KvCacheRetentionConfig) of the request. Blocks with lower priority scores will be freed preferentially to blocks with higher priority. The retention policy is a list of [TokenRangeRetentionConfig](https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.KvCacheRetentionConfig.TokenRangeRetentionConfig) objects, each specifying priority for a given range of tokens, such as "assign priority X to tokens 10 through 61". You can also assign a duration in milliseconds for this to remain in effect. Priority reverts to the default of 35 after a period of ```duration_ms``` has elapsed from the first time the block was made available for reuse. TokenRangeRetentionConfig only applies to input (prompt) tokens. The property ```decode_retention_priority``` specifies what priority to assign to blocks with generated (decoded) tokens and ```decode_duration_ms``` specifies how long this should remain in effect. Priority reverts to the default after expiration. Any property that expects a duration can be set to None. This indicates that particular part of the retention policy never expires.
 
-Not in use: ```transfer_mode``` is a debug option and should not be used.
+V2 accepts only the default `DRAM` value for the per-request
+`KvCacheRetentionConfig.transfer_mode`. It rejects `GDS` and
+`POSIX_DEBUG_FALLBACK`. Configure [disk offloading](#offloading-to-disk-kv-cache-manager-v2)
+on the manager instead.
 
 See [this example](../examples/kvcacheretentionconfig.md) for an example of how to change block priorities of specific requests by altering their retention policy.
 
 ### Speculative Decoding
 
-Reuse across requests is supported by all speculative decoding models. Please see [speculative decoding](speculative-decoding.md) for more details.
+Block reuse depends on the model and the [speculative decoding method](speculative-decoding.md).
+A [KV cache connector](kv-cache-connector.md#speculative-decoding-on-a-disaggregated-context-server)
+adds restrictions on speculative prefill and draft layers.
 
 ## Limited Attention Window Size
 
-TensorRT LLM takes advantage of layers with limited attention window size in order to reduce computations and memory usage. Blocks that leave the attention window are freed and placed on the radix search tree so they can be reused.
+Sliding-window layers only need recent KV state. V2 can release pages
+outside the window. See [SWA endpoint retention](#swa-endpoint-retention)
+for the rules that control reuse.
 
 ## MQA / GQA
 
@@ -59,7 +76,10 @@ Property ```free_gpu_memory_fraction``` is a ratio > 0 and < 1 that specifies ho
 
 ### Enable/Disable Cross Request Reuse
 
-Block reuse across requests is enabled by default, but can be disabled by setting ```enable_block_reuse``` to False.
+The default value of `kv_cache_config.enable_block_reuse` is `true`.
+Set it to `false` to disable reuse. Some models and cache layouts disable
+reuse even when you request it. For example, V2 disables reuse for both
+[encoder-decoder pools](../models/encoder-decoder.md#configure-the-kv-cache-pools).
 
 `scheduler_config.enable_prefix_aware_scheduling` controls only scheduler-side use of prefix-reuse estimates. When it is
 `True` (the default), schedulers can use estimated reusable KV tokens to defer duplicate first-chunk context requests and
@@ -80,18 +100,56 @@ scheduler_config:
 ### Selecting the KV Cache Manager
 
 ```{warning}
-KV cache manager V1 (`use_kv_cache_manager_v2: false`, or `auto` when it resolves to V1) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use KV cache manager V2, the default, for supported features. V2 supports sleep with the restrictions listed in [Sleep and wakeup with V2](#sleep-and-wakeup-with-v2).
+TensorRT LLM 1.4 (2026-11) deprecated KV cache manager V1 and the C++ cache
+transceiver. TensorRT LLM will remove them after the three-month migration
+period. During this period, constructing either component logs a one-time
+warning. This includes selection through `auto`.
 ```
 
-TensorRT LLM ships two KV cache manager implementations. `use_kv_cache_manager_v2`
-selects between them and defaults to `true`, which selects the V2 manager. Set it
-to `false` to select the V1 C++ manager for models that support it. Set it to
-`auto` to adopt the model's own preference instead; `auto` falls back to the V1
-C++ manager for models that do not declare one. With `auto`, disaggregated
-serving keeps a V2 preference only with the Python NIXL transceiver
-(`transceiver_runtime: PYTHON`, `backend: NIXL`) and otherwise falls back to V1.
+#### Migrating from V1
 
-Models whose preference selects the V2 manager when the setting is `auto`:
+Omit `use_kv_cache_manager_v2` from `kv_cache_config` or set it to `true`.
+For [disaggregated serving](disagg-serving.md#multi-backend-support),
+configure **both** context and generation workers as follows.
+
+```yaml
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+cache_transceiver_config:
+  transceiver_runtime: PYTHON
+  backend: NIXL
+```
+
+The native V2 manager and the C++ NIXL transfer agent used by the Python
+transceiver remain supported.
+
+Check these differences before you migrate.
+
+| Feature | V2 behavior |
+| --- | --- |
+| Scheduling | V2 uses [its own capacity policy](#capacity-scheduling-policy-with-kv-cache-manager-v2). It ignores the V1 C++ scheduler's `AgentTree` reorder policy. Recheck latency and throughput with your workload. |
+| Encoder-decoder models | V2 supports [beam search](../models/encoder-decoder.md#use-beam-search). It disables cross-request block reuse for both cache pools. |
+| KV cache connectors | A connector that serves prefixes needs block reuse. Check [layer groups](kv-cache-connector.md#running-under-vswa) and [cache tier requirements](kv-cache-connector.md#kv-cache-tiers-with-a-connector). |
+| Offloading | Configure host and disk tiers on the manager. Request-level [retention settings](#retention-policy) cannot select GDS or POSIX transfers. |
+| Sleep | Enabling sleep keeps V2 selected. Check the [restrictions on releasing KV memory](#sleep-and-wakeup-with-v2). |
+
+#### Manager selection
+
+`kv_cache_config.use_kv_cache_manager_v2` defaults to `true`. The value
+`false` requests the deprecated V1 manager on models that support it.
+Models that explicitly declare a V2 requirement reject `false`.
+
+For managers that follow this setting, `auto` uses the model's preference
+on the standard PyTorch loading path. Without a preference or requirement,
+it selects V1. For disaggregated serving, `auto` keeps a V2 preference only
+with the Python transceiver and NIXL. Other transceivers cause a fallback
+to V1 or a startup error if the model requires V2.
+
+Some layouts override manager selection. For example, FP4 MLA resolves
+`auto` to V2 and rejects `false`. A fixed V2 manager still requires Python
+and NIXL for disaggregated serving, regardless of the flag.
+
+Examples of models that prefer V2 with `auto` include the following.
 
 | Model | Reason |
 | --- | --- |
@@ -101,10 +159,9 @@ Models whose preference selects the V2 manager when the setting is `auto`:
 | Gemma3 / Gemma4 (text and multimodal) | Alternating sliding-window and full-attention layers (VSWA); same independent pool sizing |
 | Llama / Llama4 | Uniform KV pool layout; chunked attention does not partition the pools |
 
-Separately, Gemma4 hybrid attention models are routed to V2 unconditionally:
-their layers have different head sizes, which V1's unified pool cannot
-represent, so `use_kv_cache_manager_v2` does not apply to them. Sparse attention
-algorithms select their KV cache manager per algorithm:
+Gemma4 hybrid attention uses V2 regardless of the flag. Its layers have
+different head sizes, which V1's unified pool cannot represent.
+Sparse attention algorithms select their KV cache manager as follows.
 
 | Algorithm | KV cache manager |
 | --- | --- |
@@ -114,14 +171,9 @@ algorithms select their KV cache manager per algorithm:
 | RocketKV | Follows the setting (`RocketKVCacheManagerV2` or `RocketKVCacheManager`) |
 | Skip Softmax Attention | The manager a dense model would get |
 
-Skip Softmax Attention changes only the attention kernel and keeps the dense KV
-cache layout, so `use_kv_cache_manager_v2` applies to it as to a dense model,
-and a Gemma4 hybrid attention model with Skip Softmax still uses V2. With the
-default `true`, Skip Softmax therefore runs on V2, and the V2 requirements apply:
-disaggregated serving needs the Python transceiver with NIXL (set
-`use_kv_cache_manager_v2: false` to keep the C++ transceiver), a KV cache
-connector that serves prefixes needs block reuse, and `reorder_policy_config`
-has no effect.
+Skip Softmax Attention keeps the dense KV layout. It follows the dense
+manager selection rules, including the V2 requirement for variable per-layer
+KV geometry.
 
 For a model whose `layer_types` mixes sliding-window and full-attention layers
 and that publishes a single `sliding_window` (GPT-OSS, Gemma3), the V2 manager
@@ -136,19 +188,17 @@ configured `pool_ratio` does not match the derived group count, the manager
 logs a warning and keeps the single-window default, so existing configurations
 continue to run.
 
-The C++ implementation of V2 supports beam search for dense-attention models,
-including context-first disaggregated serving with the Python transceiver
-(`cache_transceiver_config.transceiver_runtime: PYTHON`, `backend: NIXL`).
-Select V2 on both workers and configure their `max_beam_width` for the requested
-beam width. The transceiver transfers the shared prompt KV once; the generation
-worker expands the beams after the transfer completes. Block reuse remains
-supported. The Python implementation selected by
-`TLLM_KV_CACHE_MANAGER_V2_BACKEND=python` is separate from the Python transceiver
-and does not support beam search. Hybrid Mamba, sparse attention other than
-Skip Softmax Attention, KV connectors, and pipelined KV transfer remain
-unsupported with V2 beam search. With `max_beam_width > 1`, Skip Softmax decode
-runs the dense MMHA kernel on either manager, so only the prefill threshold
-applies.
+#### Beam search
+
+The native V2 manager supports beam search for dense attention. With
+[context-first disaggregated serving](sampling.md#with-disaggregated-serving),
+set the same `max_beam_width` on both workers. The Python transceiver transfers
+the shared prompt once. The generation worker then expands the beams.
+
+V2 does not support beam search with recurrent hybrid models, dedicated
+sparse KV managers, FP4 MLA KV caches, KV connectors, or pipelined KV transfer.
+Skip Softmax Attention uses the dense manager. With `max_beam_width > 1`,
+decode uses the dense MMHA kernel, so only the prefill threshold applies.
 
 For the native V2 cold-storage representation and codec extension contract, see
 [KVCacheManagerV2 Cold-Page Codec Design](../developer-guide/kv-cache-cold-page-codec.md).
@@ -370,13 +420,9 @@ layer group in layer-group ID order.
 If neither `avg_seq_len` nor an explicit `pool_ratio` is configured, hybrid
 Mamba models warn and fall back to half of `max_seq_len`, which can produce a
 suboptimal pool split. Exact explicit boundaries currently require
-`MambaHybridCacheManagerV2` and `max_beam_width=1`. Hybrid
-Mamba models select V2 by default (see
-[Selecting the KV Cache Manager](#selecting-the-kv-cache-manager)); set
-`use_kv_cache_manager_v2` to `false` to select the V1 C++
-compatibility manager. In disaggregated serving, V2 Mamba requires the Python
-NIXL transceiver (`transceiver_runtime: PYTHON`); V1 routes support periodic
-snapshots only.
+`MambaHybridCacheManagerV2` and `max_beam_width=1`. Hybrid Mamba models
+use V2 by default. Disaggregated V2 deployments require the Python transceiver
+with NIXL. The deprecated V1 path supports periodic snapshots only.
 
 For hybrid Mamba models, `block_reuse_config.enable_branch_snapshot` also
 snapshots the recurrent state at the fork. The deprecated
@@ -454,7 +500,10 @@ storage scale: a peer with another `TRTLLM_CSA2_SWA_FP8_AMAX` exponent is reject
 
 ### Enable Offloading to Host Memory
 
-Before a block is evicted from GPU memory, it can optionally be offloaded to host (CPU) memory. The block remains reusable until it is evicted from host memory. When an offloaded block is reused, it is first copied back into GPU memory. Offloading is controlled with property ```host_cache_size``` which specifies how much host memory (in bytes) should be allocated for offloading. The default is 0.
+Set `kv_cache_config.host_cache_size` in bytes to allocate a host tier.
+If you leave the field unset, V2 can allocate a host tier automatically.
+Set it to `0` to disable host offloading. A [KV cache connector](kv-cache-connector.md#kv-cache-tiers-with-a-connector)
+can restrict the available tiers.
 
 When offloading is enabled, `KvCacheConfig.cold_tier_offload_min_priority` controls which unreferenced blocks can be offloaded. Blocks below the threshold are discarded from GPU memory; blocks at or above it can move to a cold tier. The default threshold is 30. The old name, `secondary_offload_min_priority`, remains accepted as a deprecated alias.
 

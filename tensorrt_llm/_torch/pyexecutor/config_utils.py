@@ -76,12 +76,8 @@ def resolve_cache_transceiver_config(
                 f"transceiver, which does not support pipelined transfer. Use NIXL backend to "
                 f"enable pipelined transfer.")
         logger.warning(
-            "enable_pipelined_transfer is set; auto-selecting the Python "
-            "transceiver instead of the C++ transceiver to enable "
-            "pipelined KV cache transfer. "
-            "Set transceiver_runtime='CPP' and "
-            "kv_cache_config.use_kv_cache_manager_v2=False to select C++ "
-            "with a model that supports V1; disable pipelined transfer too.")
+            "Auto-selecting the Python transceiver for pipelined KV cache "
+            "transfer. This requires the NIXL backend and KV cache manager V2.")
         cache_transceiver_config.transceiver_runtime = "PYTHON"
     elif runtime == "CPP" and enable_pipelined_transfer:
         raise ValueError(
@@ -94,9 +90,10 @@ def resolve_cache_transceiver_config(
         raise ValueError(
             f"Python transceiver currently only supports NIXL backend, "
             f"got {effective_backend}. "
-            "Please use transceiver_runtime='CPP' with "
-            "kv_cache_config.use_kv_cache_manager_v2=False for MPI, UCX, "
-            "or MOONCAKE backends, with a model that supports V1.")
+            "Use backend='NIXL' with KV cache manager V2. "
+            "MPI, UCX, and MOONCAKE require the deprecated C++ transceiver "
+            "and V1 (transceiver_runtime='CPP', "
+            "kv_cache_config.use_kv_cache_manager_v2=False).")
 
 
 def uses_vswa_kv_cache_layout(
