@@ -16022,23 +16022,27 @@ class KVCacheManagerV2(BaseResourceManager):
                 key=("kv_sleep_host_shortfall", weakref.ref(self), gpu_quota, host_quota),
             )
 
-    def drain_host_helper_work(self) -> None:
-        """Flush helper-deferred closes and drain queued or running prefetches before native bulk
-        state transitions (rebalance, reuse clear, sleep preflight, memory release)."""
-        self.flush_deferred_closes()
+    def _quiesce_host_helper(self) -> None:
+        """Settle both queues. Only an error with no outstanding close may be deferred."""
         helper = self._host_helper
         if helper is not None:
+            helper.quiesce()
+            self._late_helper_closes_reported = self._num_late_helper_closes
+            while self._prefetch_refunds:
+                self._refund_prefetch(self._prefetch_refunds.popleft())
+        for request_id in list(self._prefetches):
+            self._end_prefetch(request_id, drained=True)
+        self._flush_deferred_closes_here()
+        if self._failed_deferred_closes:
+            if helper is not None:
+                helper.raise_pending_error()
+            raise RuntimeError("A failed deferred KV cache close still owns a cache")
 
-            def _clear_prefetches() -> None:
-                for request_id in list(self._prefetches):
-                    self._end_prefetch(request_id, drained=True)
-                while self._prefetch_refunds:
-                    self._refund_prefetch(self._prefetch_refunds.popleft())
-
-            helper.drain(PREFETCH, _clear_prefetches)
-        else:
-            for request_id in list(self._prefetches):
-                self._end_prefetch(request_id)
+    def drain_host_helper_work(self) -> None:
+        """Drain the host helper before a native bulk transition."""
+        self._quiesce_host_helper()
+        if self._host_helper is not None:
+            self._host_helper.raise_pending_error()
 
     def validate_memory_release(
         self, mode: RestoreMode, *, retiring_padding_ids: set[int] | None = None
@@ -16261,9 +16265,12 @@ class KVCacheManagerV2(BaseResourceManager):
     ):
         # A deferred close can publish pages for reuse. Drain it and any prefetch before
         # clearing the tree. A failed close can leave a cache open and must abort the reset.
-        self.drain_host_helper_work()
+        self._quiesce_host_helper()
         try:
             self.impl.clear_reusable_blocks()
+            # A failed prefetch may have migrated pages. Only a successful clear
+            # releases the charge for these uncertain reservations.
+            self._prefetch_blocks = 0
             self._clear_reuse_metadata(on_cleared)
             if self._sharing is not None:
                 # Explicit reuse resets can follow a weight update. Old names
@@ -16274,3 +16281,5 @@ class KVCacheManagerV2(BaseResourceManager):
             # even while inference is paused, without starting a buffered ADP gather.
             if isinstance(self.event_manager, StreamingKVCacheEventManager):
                 self.flush_iteration_events()
+        if self._host_helper is not None:
+            self._host_helper.raise_pending_error()

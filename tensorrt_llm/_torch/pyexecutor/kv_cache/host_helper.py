@@ -172,6 +172,17 @@ class KvHostHelper:
         run_inline()
         self.raise_pending_error()
 
+    def quiesce(self) -> None:
+        """Withdraw all queued work and wait for both kinds before bulk cleanup.
+
+        The executor owns the deferred handles and reservations. It must settle
+        them before consuming any error from the worker.
+        """
+        with self._cond:
+            for queue in self._queues:
+                queue.clear()
+            self._cond.wait_for(lambda: self._running is None)
+
     def raise_pending_error(self) -> None:
         """Re-raise, on the executor thread, the first error an item raised on the helper."""
         with self._cond:

@@ -465,7 +465,7 @@ def test_committed_prompt_depth() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _prefetch_manager(limit, cls=KVCacheManagerV2):
+def _prefetch_manager(limit, cls=KVCacheManagerV2, *, releases=False):
     manager, _ = _manager(cls=cls)
     # req.tokens represents the evidence after excluding the final prompt token.
     manager._reuse_token_source = lambda req: range(len(req.tokens) + 1)
@@ -476,7 +476,9 @@ def _prefetch_manager(limit, cls=KVCacheManagerV2):
     manager.kv_cache_manager_py_config = None
     manager._derive_reuse_salt = lambda salt: None
     manager._can_evict = True  # a host or disk tier below the GPU
-    helper = manager.enable_host_helper(None, prefetch_blocks=limit, start_thread=False)
+    helper = manager.enable_host_helper(
+        None, releases=releases, prefetch_blocks=limit, start_thread=False
+    )
     return manager, helper
 
 
@@ -749,6 +751,34 @@ def test_failed_helper_close_aborts_reuse_reset_before_publication() -> None:
     manager.impl.clear_reusable_blocks.assert_not_called()
     on_cleared.assert_not_called()
     assert list(manager._failed_deferred_closes) == [caches[7]]
+    # Consuming the worker error does not release the failed handle.
+    with pytest.raises(RuntimeError, match="failed deferred"):
+        manager.reset_reuse_state()
+    manager.impl.clear_reusable_blocks.assert_not_called()
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_prefetch_error_surfaces_after_both_queues_are_settled(reset: bool) -> None:
+    manager, helper = _prefetch_manager(limit=8, releases=True)
+    manager.event_manager = None
+    manager.impl._prefetch_reuse_to_gpu.side_effect = RuntimeError("prefetch failed")
+    assert manager.offer_context_prefetch([_context_request(5), _context_request(6)]) == 2
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one()
+    helper.end_forward()
+    on_cleared = Mock()
+    with pytest.raises(RuntimeError, match="prefetch failed"):
+        if reset:
+            manager.reset_reuse_state(on_cleared=on_cleared)
+        else:
+            manager.drain_host_helper_work()
+
+    assert not manager._prefetches and not manager._prefetch_refunds
+    assert helper.num_pending(PREFETCH) == 0
+    assert manager._prefetch_blocks == (0 if reset else 4)
+    assert manager.impl.clear_reusable_blocks.call_count == int(reset)
+    assert on_cleared.call_count == int(reset)
+    helper.raise_pending_error()
 
 
 def test_a_reuse_reset_withdraws_queued_prefetches_first() -> None:
