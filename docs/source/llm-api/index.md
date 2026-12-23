@@ -319,12 +319,23 @@ directory), on an executable mount, and under trusted ancestors; otherwise
 TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
 Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
 worker claims its own local slot while preserving explicit overrides.
-When you also set `TRTLLM_CACHE_DIR` without overriding `TRITON_CACHE_DIR`,
-each worker seeds settled validated entries (valid JSON metadata and complete
-ELF binaries, up to 300 s) from `<TRTLLM_CACHE_DIR>/triton`. One elected
-worker per node publishes new settled entries back once every 60 s for 45
-minutes through atomic renames. Driver processes release their publisher lock
-before spawning MPI pool or Ray workers so an active GPU worker publishes.
+When you also set `TRTLLM_CACHE_DIR` without setting `TRITON_CACHE_DIR`, each
+importing process copies valid entries older than 60 s (JSON metadata and
+complete ELF binaries) from `<TRTLLM_CACHE_DIR>/triton` into its local slot.
+Seeding stops after 300 s, when free space falls below 512 MiB, or when the
+disk fills. Set `TRTLLM_MPI_IDENTITY_TIMEOUT` above the seed time when running
+`MpiPoolSession(wait_shutdown=True)` with a large shared cache. Each importing
+process publishes only entries compiled after startup (older than 5 s during
+the 45-minute window, plus a final flush on clean exit) through atomic renames
+every 60 s. Processes serialize writes per node and target with `fcntl.lockf`,
+stop on target-wide read-only or quota errors, replace empty shared key
+directories older than 60 s, and delete `.trtllm.*` temp directories older
+than 1 hour. Seeded entries, including native `.so` modules and cubins, run as
+code in each process, so only trusted accounts may write to
+`<TRTLLM_CACHE_DIR>/triton`. Seeded copies stay in `worker-<N>/triton` until
+you delete them. To disable shared Triton seeding and publishing, unset
+`TRTLLM_CACHE_DIR` (which also disables its other cache defaults) or set
+`TRITON_CACHE_DIR` explicitly (which disables the local Triton slot).
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its
