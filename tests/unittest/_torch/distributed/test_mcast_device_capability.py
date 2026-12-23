@@ -29,10 +29,12 @@ def _fake_cuda_driver(
     fabric_supported: int,
     *,
     cu_init_result: int = 0,
+    fabric_attr_result: int = 0,
 ):
     class _CUresult:
         CUDA_SUCCESS = 0
         CUDA_ERROR_NOT_INITIALIZED = 3
+        CUDA_ERROR_UNKNOWN = 999
 
     class _CUdeviceAttribute:
         CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED = 132
@@ -43,7 +45,7 @@ def _fake_cuda_driver(
         if attr == _CUdeviceAttribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED:
             return (_CUresult.CUDA_SUCCESS, multicast_supported)
         if attr == _CUdeviceAttribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED:
-            return (_CUresult.CUDA_SUCCESS, fabric_supported)
+            return (fabric_attr_result, fabric_supported)
         raise AssertionError(f"Unexpected attribute query: {attr}")
 
     return SimpleNamespace(
@@ -90,7 +92,6 @@ def _setup_mnnvl_env(monkeypatch, parent) -> None:
     ("multicast_attr", "fabric_attr", "use_fabric", "expected"),
     [
         (0, 0, False, False),
-        (0, 1, False, False),
         (1, 0, False, True),
         (1, 0, True, False),
         (1, 1, True, True),
@@ -115,6 +116,15 @@ def test_mcast_device_supported_preserves_driver_errors_without_caching(monkeypa
     healthy_driver = _fake_cuda_driver(1, 1, cu_init_result=0)
     _install_fake_cuda_driver(monkeypatch, healthy_driver)
     assert dist_ops.mcast_device_supported(0, use_fabric_handle=False) is True
+
+    # Multicast succeeds but fabric attribute query errors -> propagates error without caching.
+    fabric_fail_driver = _fake_cuda_driver(1, 1, fabric_attr_result=999)
+    _install_fake_cuda_driver(monkeypatch, fabric_fail_driver)
+    with pytest.raises(RuntimeError, match="CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED"):
+        dist_ops.mcast_device_supported(0, use_fabric_handle=True)
+
+    _install_fake_cuda_driver(monkeypatch, healthy_driver)
+    assert dist_ops.mcast_device_supported(0, use_fabric_handle=True) is True
 
 
 @pytest.mark.parametrize(
@@ -306,28 +316,20 @@ def test_is_mnnvl_overlapping_vs_sequential_calls_never_strand_ranks(monkeypatch
     monkeypatch.setattr(
         dist_ops,
         "mcast_device_supported",
-        lambda device_idx, use_fabric_handle=False: True,
+        lambda device_idx, use_fabric_handle=False: not use_fabric_handle,
         raising=False,
     )
 
-    m0 = SimpleNamespace(
-        tp_size=2,
-        tp_rank=0,
-        tp_group=[0, 1],
-        enable_attention_dp=False,
-        tp_group_pg=pg0,
-        has_cp=lambda: False,
-        is_multi_node=lambda: False,
-    )
-    m1 = SimpleNamespace(
-        tp_size=2,
-        tp_rank=1,
-        tp_group=[0, 1],
-        enable_attention_dp=False,
-        tp_group_pg=pg1,
-        has_cp=lambda: False,
-        is_multi_node=lambda: False,
-    )
+    def _make_mapping(rank: int, rank_pg, *, multi_node: bool):
+        return SimpleNamespace(
+            tp_size=2,
+            tp_rank=rank,
+            tp_group=[0, 1],
+            enable_attention_dp=False,
+            tp_group_pg=rank_pg,
+            has_cp=lambda: False,
+            is_multi_node=lambda: multi_node,
+        )
 
     entered = threading.Barrier(2, timeout=5.0)
     orig_probe = dist_ops.mcast_device_supported
@@ -339,38 +341,47 @@ def test_is_mnnvl_overlapping_vs_sequential_calls_never_strand_ranks(monkeypatch
 
     monkeypatch.setattr(dist_ops, "mcast_device_supported", _overlap_probe)
 
-    def _r0():
-        r0_out = [None, None]
-        r0_err = [None, None]
+    for multi_node, expected in ((False, True), (True, False)):
+        entered.reset()
+        m0 = _make_mapping(0, pg0, multi_node=multi_node)
+        m1 = _make_mapping(1, pg1, multi_node=multi_node)
 
-        def _call(idx):
-            try:
-                r0_out[idx] = dist_ops.MNNVLAllReduce.is_mnnvl(
-                    m0, torch.bfloat16, explicitly_requested=True
-                )
-            except BaseException as exc:  # noqa: BLE001
-                r0_err[idx] = exc
-                pg.abort()
-                entered.abort()
+        def _r0(mapping=m0):
+            r0_out = [None, None]
+            r0_err = [None, None]
 
-        t0 = threading.Thread(target=_call, args=(0,), name="r0-a", daemon=True)
-        t1 = threading.Thread(target=_call, args=(1,), name="r0-b", daemon=True)
-        t0.start()
-        t1.start()
-        t0.join(timeout=10.0)
-        t1.join(timeout=10.0)
-        assert not t0.is_alive() and not t1.is_alive()
-        assert r0_err == [None, None]
-        return r0_out
+            def _call(idx):
+                try:
+                    r0_out[idx] = dist_ops.MNNVLAllReduce.is_mnnvl(
+                        mapping, torch.bfloat16, explicitly_requested=True
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    r0_err[idx] = exc
+                    pg.abort()
+                    entered.abort()
 
-    def _r1():
-        first = dist_ops.MNNVLAllReduce.is_mnnvl(m1, torch.bfloat16, explicitly_requested=True)
-        second = dist_ops.MNNVLAllReduce.is_mnnvl(m1, torch.bfloat16, explicitly_requested=True)
-        return [first, second]
+            t0 = threading.Thread(target=_call, args=(0,), name="r0-a", daemon=True)
+            t1 = threading.Thread(target=_call, args=(1,), name="r0-b", daemon=True)
+            t0.start()
+            t1.start()
+            t0.join(timeout=10.0)
+            t1.join(timeout=10.0)
+            assert not t0.is_alive() and not t1.is_alive()
+            assert r0_err == [None, None]
+            return r0_out
 
-    out = run_ranks([_r0, _r1], on_error=lambda: (pg.abort(), entered.abort()))
-    assert out == [[True, True], [True, True]]
-    assert pg.allreduce_calls == 4
+        def _r1(mapping=m1):
+            first = dist_ops.MNNVLAllReduce.is_mnnvl(
+                mapping, torch.bfloat16, explicitly_requested=True
+            )
+            second = dist_ops.MNNVLAllReduce.is_mnnvl(
+                mapping, torch.bfloat16, explicitly_requested=True
+            )
+            return [first, second]
+
+        out = run_ranks([_r0, _r1], on_error=lambda: (pg.abort(), entered.abort()))
+        assert out == [[expected, expected], [expected, expected]]
+    assert pg.allreduce_calls == 8
 
 
 def test_mcast_group_supported_tracks_cuda_device_switches_and_releases_owners(monkeypatch):
@@ -521,6 +532,165 @@ def test_full_world_mpi_reuses_parent_and_rejects_singleton(monkeypatch):
         dist_ops.MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16, explicitly_requested=True)
         is False
     )
+
+    # Validate MPI participant invariants: duplicate tp_group ranks, non-member caller, and
+    # mismatched tp_rank must be rejected by both _resolve_tp_collective_comm (zero Create_group)
+    # and _get_mnnvl_workspace_comm.
+    bad_parent = FullWorldMpiParent(4)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: bad_parent)
+
+    bad_parent.set_rank(0)
+    m_dup = SimpleNamespace(
+        tp_size=2,
+        tp_rank=0,
+        tp_group=[0, 0],
+        enable_attention_dp=False,
+        is_multi_node=lambda: False,
+    )
+    assert dist_ops._resolve_tp_collective_comm(m_dup) == (None, False)
+    with pytest.raises(RuntimeError, match="cannot form TP group"):
+        dist_ops._get_mnnvl_workspace_comm(m_dup)
+
+    bad_parent.set_rank(2)
+    m_non_member = SimpleNamespace(
+        tp_size=2,
+        tp_rank=0,
+        tp_group=[0, 1],
+        enable_attention_dp=False,
+        is_multi_node=lambda: False,
+    )
+    assert dist_ops._resolve_tp_collective_comm(m_non_member) == (None, False)
+    with pytest.raises(RuntimeError, match="cannot form TP group"):
+        dist_ops._get_mnnvl_workspace_comm(m_non_member)
+
+    full2 = FullWorldMpiParent(2)
+    full2.set_rank(0)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: full2)
+    m_bad_tp_rank = SimpleNamespace(
+        tp_size=2,
+        tp_rank=1,
+        local_rank=0,
+        tp_group=[0, 1],
+        enable_attention_dp=False,
+        is_multi_node=lambda: False,
+    )
+    assert dist_ops._borrow_tp_collective_comm(m_bad_tp_rank) is None
+    assert dist_ops._resolve_tp_collective_comm(m_bad_tp_rank) == (full2, False)
+    assert full2.create_group_calls == 0
+    assert bad_parent.create_group_calls == 0
+
+    # Asymmetric mismatched tp_rank on full-world TP2: rank 0 has wrong tp_rank=1 while rank 1 is
+    # valid (tp_rank=1). Both ranks agree on False on full2 with zero Create_group calls and no hang.
+    m_valid_r1 = Mapping(world_size=2, rank=1, gpus_per_node=2, tp_size=2)
+    asym_out = run_ranks(
+        [
+            lambda: (full2.set_rank(0), dist_ops.mcast_group_supported(m_bad_tp_rank, False))[1],
+            lambda: (full2.set_rank(1), dist_ops.mcast_group_supported(m_valid_r1, False))[1],
+        ],
+        on_error=full2.abort,
+    )
+    assert asym_out == [False, False]
+    assert full2.create_group_calls == 0
+    assert full2.allreduce_calls == 2
+
+    # World-4 mapping requesting TP group [2, 3] on a size-2 parent whose caller is rank 0 must
+    # return False with zero parent collectives and zero subgroup creations (never falling back to
+    # parent.allreduce by parent.Get_size() == tp_size alone).
+    size2_parent = FullWorldMpiParent(2)
+    size2_parent.set_rank(0)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: size2_parent)
+    m_world4_other_stage = SimpleNamespace(
+        world_size=4,
+        rank=2,
+        tp_size=2,
+        tp_rank=0,
+        local_rank=0,
+        tp_group=[2, 3],
+        enable_attention_dp=False,
+        is_multi_node=lambda: False,
+    )
+    assert dist_ops.mcast_group_supported(m_world4_other_stage, False) is False
+    assert size2_parent.create_group_calls == 0
+    assert size2_parent.allreduce_calls == 0
+
+    # Asymmetric mismatched tp_rank on sub-world TP2-in-world4 (PP2): ranks [0, 1] agree on False
+    # via their TP-scoped subgroup without hanging or touching pipeline stage [2, 3].
+    class _RankedSubWorldMpiParent(BoundedMpiParent):
+        def __init__(self, world_size: int) -> None:
+            super().__init__(world_size)
+            self._rank_tls = threading.local()
+
+        def set_rank(self, rank: int) -> None:
+            self._rank_tls.rank = rank
+
+        def Get_rank(self) -> int:  # noqa: N802
+            return self._rank_tls.rank
+
+    sub4 = _RankedSubWorldMpiParent(4)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: sub4)
+    m_sub_bad_r0 = SimpleNamespace(
+        tp_size=2,
+        tp_rank=1,
+        local_rank=0,
+        tp_group=[0, 1],
+        enable_attention_dp=False,
+        is_multi_node=lambda: False,
+    )
+    m_sub_valid_r1 = Mapping(world_size=4, rank=1, gpus_per_node=4, tp_size=2, pp_size=2)
+    sub_asym_out = run_ranks(
+        [
+            lambda: (sub4.set_rank(0), dist_ops.mcast_group_supported(m_sub_bad_r0, False))[1],
+            lambda: (sub4.set_rank(1), dist_ops.mcast_group_supported(m_sub_valid_r1, False))[1],
+        ],
+        on_error=sub4.abort,
+    )
+    assert sub_asym_out == [False, False]
+    assert sub4.created_groups == [(0, 1), (0, 1)]
+    assert sub4.free_calls == 2
+
+    # Direct _get_mnnvl_workspace_comm caller with shared valid tp_group=[0, 1] and rank 0
+    # reporting mismatched tp_rank=1: both ranks coordinate on the TP-scoped comm, free it,
+    # and raise RuntimeError without stranding the healthy peer in Create_group.
+    ws2 = _RankedSubWorldMpiParent(2)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: ws2)
+    _, ws_errs = run_ranks(
+        [
+            lambda: (ws2.set_rank(0), dist_ops._get_mnnvl_workspace_comm(m_bad_tp_rank))[1],
+            lambda: (ws2.set_rank(1), dist_ops._get_mnnvl_workspace_comm(m_valid_r1))[1],
+        ],
+        on_error=ws2.abort,
+        allow_errors=True,
+    )
+    assert all(isinstance(e, RuntimeError) and "TP rank mismatch" in str(e) for e in ws_errs)
+    assert ws2.created_groups == [(0, 1), (0, 1)]
+    assert ws2.free_calls == 2
+
+    # If the rank-index validation allreduce itself raises, _get_mnnvl_workspace_comm must free
+    # the newly created owned communicator on every participant before propagating the error.
+    class _FailingAllreduceParent(_RankedSubWorldMpiParent):
+        def Create_group(self, group):  # noqa: N802
+            comm = super().Create_group(group)
+            comm.allreduce = lambda value: (_ for _ in ()).throw(
+                RuntimeError("MPI allreduce transport fault")
+            )
+            return comm
+
+    ws2_err = _FailingAllreduceParent(2)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: ws2_err)
+    m_valid_r0 = Mapping(world_size=2, rank=0, gpus_per_node=2, tp_size=2)
+    _, ws_ar_errs = run_ranks(
+        [
+            lambda: (ws2_err.set_rank(0), dist_ops._get_mnnvl_workspace_comm(m_valid_r0))[1],
+            lambda: (ws2_err.set_rank(1), dist_ops._get_mnnvl_workspace_comm(m_valid_r1))[1],
+        ],
+        on_error=ws2_err.abort,
+        allow_errors=True,
+    )
+    assert all(
+        isinstance(e, RuntimeError) and "MPI allreduce transport fault" in str(e)
+        for e in ws_ar_errs
+    )
+    assert ws2_err.free_calls == 2
 
 
 def test_peer_buffers_preserves_unicast_mnnvl_when_fabric_works_without_multicast(
@@ -758,3 +928,401 @@ def test_adp_vocab_parallel_head_preserves_nvml_fallback_and_propagates_cuda_err
             assert isinstance(errs32_place[r], RuntimeError) and "another rank" in str(
                 errs32_place[r]
             )
+
+
+def test_sibling_kimi_helix16_mnnvl_serves_gates_multicast(monkeypatch):
+    """Kimi-K3 helix16 mnnvl_serves delegates to MNNVLAllReduce.is_mnnvl and respects multicast."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1 import (
+        modeling as kimi_h16,
+    )
+    from tensorrt_llm.functional import AllReduceStrategy
+
+    parent16 = FullWorldMpiParent(16)
+    monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(dist_ops.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: parent16)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    tp16_maps = [Mapping(world_size=16, rank=r, gpus_per_node=4, tp_size=16) for r in range(16)]
+    monkeypatch.setattr(
+        dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: False
+    )
+    assert (
+        run_ranks(
+            [
+                lambda r=r: (
+                    parent16.set_rank(r),
+                    kimi_h16.mnnvl_serves(tp16_maps[r], torch.bfloat16, AllReduceStrategy.AUTO),
+                )[1]
+                for r in range(16)
+            ],
+            on_error=parent16.abort,
+        )
+        == [False] * 16
+    )
+
+    monkeypatch.setattr(
+        dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: True
+    )
+    assert (
+        run_ranks(
+            [
+                lambda r=r: (
+                    parent16.set_rank(r),
+                    kimi_h16.mnnvl_serves(tp16_maps[r], torch.bfloat16, AllReduceStrategy.AUTO),
+                )[1]
+                for r in range(16)
+            ],
+            on_error=parent16.abort,
+        )
+        == [True] * 16
+    )
+
+
+def test_glm52_sm107_low_latency_gates_multicast_workspaces(monkeypatch):
+    """GLM-5.2 sm107 low-latency preserves TP4 IPC decode while gating multicast workspaces."""
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency import (
+        modeling as glm_ll,
+    )
+
+    monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(dist_ops.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: SimpleNamespace())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace())
+    monkeypatch.setattr(glm_ll.DecodeTarget, "_check_attention", lambda self, layer: None)
+    monkeypatch.setattr(glm_ll.DecodeTarget, "_check_shared_expert", lambda self, layer: None)
+
+    fold_calls: list[int] = []
+    logits_ws_calls: list[int] = []
+    monkeypatch.setattr(
+        glm_ll.DecodeTarget,
+        "_fold_attention_weights",
+        lambda self, layer: fold_calls.append(self.mapping.rank),
+    )
+    monkeypatch.setattr(
+        glm_ll,
+        "LamportExchangeWorkspace",
+        lambda m, nbytes: (
+            logits_ws_calls.append(m.rank),
+            SimpleNamespace(comm_buffer=None, buffer_flags=None),
+        )[1],
+    )
+    ipc_sentinel = SimpleNamespace(supported=lambda rows, finalize=False: True)
+    monkeypatch.setattr(
+        glm_ll.IpcCollectives, "bind", classmethod(lambda cls, *a, **kw: (ipc_sentinel, ""))
+    )
+    monkeypatch.setattr(glm_ll, "FullContextIndexer", lambda *a, **kw: SimpleNamespace())
+
+    parent4 = FullWorldMpiParent(4)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: parent4)
+
+    def _build_decode(rank: int, tp_size: int = 4, parent=parent4):
+        parent.set_rank(rank)
+        m = Mapping(world_size=tp_size, rank=rank, gpus_per_node=tp_size, tp_size=tp_size)
+        mlp = glm_ll.GatedMLP.__new__(glm_ll.GatedMLP)
+        mlp.gate_up_proj = SimpleNamespace(
+            weight=SimpleNamespace(shape=(3072, glm_ll.DRAFT_HIDDEN_SIZE))
+        )
+        mlp.down_proj = SimpleNamespace(
+            weight=SimpleNamespace(shape=(glm_ll.DRAFT_HIDDEN_SIZE, 1536))
+        )
+        layer = SimpleNamespace(
+            layer_idx=0,
+            mlp=mlp,
+            mlp_tp_size=tp_size,
+            disable_attn_allreduce=False,
+            fusion_config=SimpleNamespace(PRE_MLP_FUSION=False, POST_MLP_FUSION=True),
+            post_attention_layernorm=SimpleNamespace(nvfp4_scale=None),
+            next_layer_layernorm=SimpleNamespace(),
+            allreduce=SimpleNamespace(workspace=None),
+            moe_allreduce=None,
+        )
+        core = SimpleNamespace(
+            model_config=SimpleNamespace(
+                mapping=m,
+                pretrained_config=SimpleNamespace(
+                    hidden_size=glm_ll.DRAFT_HIDDEN_SIZE,
+                    index_topk=2048,
+                    n_routed_experts=256,
+                    first_k_dense_replace=0,
+                    num_hidden_layers=1,
+                    moe_layer_freq=1,
+                ),
+            ),
+            layers=[layer],
+            num_hidden_layers=1,
+            _decode_context_capacity=1,
+            embed_tokens=SimpleNamespace(weight=torch.zeros((1, 1))),
+        )
+        return glm_ll.DecodeTarget(core)
+
+    # TP4 without multicast: folds weights and binds IPC decode, skips LamportExchangeWorkspace
+    # and logits() returns None cleanly.
+    monkeypatch.setattr(
+        dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: False
+    )
+    tp4_decodes = run_ranks(
+        [lambda r=r: _build_decode(r, 4, parent4) for r in range(4)],
+        on_error=parent4.abort,
+    )
+    assert all(
+        not d._logits_mc_supported and d._ipc is ipc_sentinel and d._logits_workspace is None
+        for d in tp4_decodes
+    )
+    assert len(fold_calls) == 4
+    assert logits_ws_calls == []
+    lm_head = SimpleNamespace(
+        weight=torch.zeros((8, 16), dtype=torch.bfloat16), num_embeddings=8 * 4
+    )
+    assert tp4_decodes[0].logits(lm_head, torch.zeros((1, 16), dtype=torch.bfloat16)) is None
+
+    # Single-node TP4 with TRTLLM_FORCE_MNNVL_AR=1, multicast supported, and fabric unsupported
+    # (or raising on fabric query): LamportExchangeWorkspace uses use_fabric_handle=is_multi_node()
+    # (False), so DecodeTarget.__init__ must NOT query fabric and must construct _logits_workspace.
+    monkeypatch.setenv("TRTLLM_FORCE_MNNVL_AR", "1")
+    seen_fabric_flags: list[bool] = []
+
+    def _probe_no_fabric(device_idx: int, use_fabric_handle: bool = False) -> bool:
+        seen_fabric_flags.append(use_fabric_handle)
+        if use_fabric_handle:
+            raise RuntimeError("unexpected fabric query for single-node LamportExchangeWorkspace")
+        return True
+
+    monkeypatch.setattr(dist_ops, "mcast_device_supported", _probe_no_fabric)
+    tp4_force_on = run_ranks(
+        [lambda r=r: _build_decode(r, 4, parent4) for r in range(4)],
+        on_error=parent4.abort,
+    )
+    assert all(
+        d._logits_mc_supported and d._ipc is ipc_sentinel and d._logits_workspace is not None
+        for d in tp4_force_on
+    )
+    assert seen_fabric_flags == [False] * 4
+    assert len(logits_ws_calls) == 4
+
+    # TP4 capable control (flag off): constructs _logits_workspace on all 4 ranks alongside IPC decode.
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    logits_ws_calls.clear()
+    monkeypatch.setattr(
+        dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: True
+    )
+    tp4_capable = run_ranks(
+        [lambda r=r: _build_decode(r, 4, parent4) for r in range(4)],
+        on_error=parent4.abort,
+    )
+    assert all(
+        d._logits_mc_supported and d._ipc is ipc_sentinel and d._logits_workspace is not None
+        for d in tp4_capable
+    )
+    assert len(logits_ws_calls) == 4
+
+
+def test_mistral_hist_topk_supported_agrees_when_rank0_lacks_optional_op(monkeypatch):
+    """Mistral hist_topk_supported agrees across all TP ranks when rank 0 lacks optional native ops."""
+    import importlib
+
+    hist_mod = importlib.import_module(
+        "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+        "mistral_large_4_nvfp4__sm_107__tp.ops.dsa._hist_topk"
+    )
+    rank_tls = threading.local()
+    parent = FullWorldMpiParent(8)
+    _setup_mnnvl_env(monkeypatch, parent)
+
+    def _run_all(gpus_per_node: int = 4) -> list[bool]:
+        def _worker(rank: int) -> bool:
+            rank_tls.rank = rank
+            parent.set_rank(rank)
+            return hist_mod.hist_topk_supported(
+                Mapping(world_size=8, rank=rank, gpus_per_node=gpus_per_node, tp_size=8)
+            )
+
+        return run_ranks([lambda r=r: _worker(r) for r in range(8)], on_error=parent.abort)
+
+    # Rank 0 missing ml4_dsa_hist_shard_meta must still participate in the vote (both NVLink off/on).
+    for nvlink_ok in (False, True):
+        monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda ok=nvlink_ok: ok))
+        monkeypatch.setattr(dist_ops, "mcast_device_supported", lambda *a, **k: True)
+        monkeypatch.setattr(
+            hist_mod,
+            "load_dsa_native_ops",
+            lambda: SimpleNamespace(ml4_dsa_hist_topk=object())
+            if rank_tls.rank == 0
+            else SimpleNamespace(ml4_dsa_hist_topk=object(), ml4_dsa_hist_shard_meta=object()),
+        )
+        calls_before = parent.allreduce_calls
+        assert _run_all() == [False] * 8
+        assert parent.allreduce_calls == calls_before + 8
+
+    # Rank 0 raising NoTarget from load_dsa_native_ops must also converge cleanly on False.
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        hist_mod,
+        "load_dsa_native_ops",
+        lambda: (_ for _ in ()).throw(hist_mod.NoTarget("missing native op on rank 0"))
+        if rank_tls.rank == 0
+        else SimpleNamespace(ml4_dsa_hist_topk=object(), ml4_dsa_hist_shard_meta=object()),
+    )
+    calls_before = parent.allreduce_calls
+    assert _run_all() == [False] * 8
+    assert parent.allreduce_calls == calls_before + 8
+
+    # Capable control: all 8 ranks have both ops and multi-node multicast -> True.
+    monkeypatch.setattr(
+        hist_mod,
+        "load_dsa_native_ops",
+        lambda: SimpleNamespace(ml4_dsa_hist_topk=object(), ml4_dsa_hist_shard_meta=object()),
+    )
+    assert _run_all() == [True] * 8
+
+    # Single-node TP8 skips load_dsa_native_ops when local transport already rules ISS out (so a
+    # broken optional DSO on rank 0 never aborts single-node startup), while split visibility still
+    # participates in the single vote and converges on False without stranding peers.
+    monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
+    native_lookups: list[int] = []
+
+    def _broken_on_rank0():
+        native_lookups.append(rank_tls.rank)
+        if rank_tls.rank == 0:
+            raise RuntimeError("optional histogram shared library failed to load")
+        return SimpleNamespace(ml4_dsa_hist_topk=object(), ml4_dsa_hist_shard_meta=object())
+
+    monkeypatch.setattr(hist_mod, "load_dsa_native_ops", _broken_on_rank0)
+    calls_before = parent.allreduce_calls
+    assert _run_all(gpus_per_node=8) == [False] * 8
+    assert parent.allreduce_calls == calls_before + 8
+    assert native_lookups == []
+    monkeypatch.setattr(
+        hist_mod,
+        "load_dsa_native_ops",
+        lambda: SimpleNamespace(ml4_dsa_hist_topk=object(), ml4_dsa_hist_shard_meta=object()),
+    )
+    split_out = run_ranks(
+        [
+            lambda r=r: (
+                parent.set_rank(r),
+                hist_mod.hist_topk_supported(
+                    Mapping(world_size=8, rank=r, gpus_per_node=8 if r == 0 else 4, tp_size=8)
+                ),
+            )[1]
+            for r in range(8)
+        ],
+        on_error=parent.abort,
+    )
+    assert split_out == [False] * 8
+    assert parent.allreduce_calls == calls_before + 16
+
+    # Mistral post_load_weights (through normal __init__) completes both ISS eligibility agreement
+    # and collective workspace allocation before rank-local compilation, so a rank-0 failure in
+    # build_lamport_workspace never strands healthy peers on either denied or enabled paths.
+    mistral_mod = importlib.import_module(
+        "tensorrt_llm._torch.modeling_v2.models.mistral_large4."
+        "mistral_large_4_nvfp4__sm_107__tp.modeling"
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        mistral_mod._weights,
+        "MODEL_WEIGHTS",
+        SimpleNamespace(dims=lambda core: {}, declare=lambda dims: {}),
+    )
+    monkeypatch.setattr(mistral_mod, "atexit", SimpleNamespace(register=lambda fn: None))
+    mistral_cfg = SimpleNamespace(
+        torch_dtype=torch.bfloat16,
+        num_hidden_layers=1,
+        hidden_size=6144,
+        rms_norm_eps=1e-6,
+        num_attention_heads=64,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        kv_lora_rank=512,
+        nope_layer_flags=[False],
+        indexer_nope_layer_flags=[False],
+        kv_source_layers=[0],
+        index_sharing=["full"],
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=2048,
+        indexer_norm_eps=1e-6,
+        first_k_dense_replace=0,
+        n_routed_experts=256,
+        num_experts_per_tok=8,
+        moe_intermediate_size=2048,
+        max_position_embeddings=524288,
+    )
+
+    def _fake_build_lamport(hidden, eps, max_num_tokens, tp_rank, tp_size, add_second_input=True):
+        del hidden, eps, max_num_tokens, tp_size, add_second_input
+        if tp_rank == 0:
+            raise RuntimeError("late Lamport kernel compile failed")
+        return SimpleNamespace()
+
+    monkeypatch.setattr(mistral_mod, "build_lamport_workspace", _fake_build_lamport)
+    monkeypatch.setattr(mistral_mod, "DecodeTarget", lambda core: object())
+    monkeypatch.setattr(mistral_mod, "LowMDecodeTarget", lambda core, dec: object())
+
+    for enabled in (False, True):
+        reached_prefill: list[int] = []
+        ws_entrants: list[int] = []
+        ws_group = BoundedGroupComm(8)
+
+        def _fake_get_hist_ws(mapping, g=ws_group, entrants=ws_entrants):
+            entrants.append(mapping.tp_rank)
+            assert g.allreduce(1) == 8
+            return hist_mod.HistTopkWorkspace(
+                group_size=8,
+                handle=None,
+                comm_buffer=torch.zeros(1, dtype=torch.int32),
+                state=torch.zeros(4, dtype=torch.int32),
+                comm=None,
+            )
+
+        monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+        monkeypatch.setattr(dist_ops, "mcast_device_supported", lambda *a, e=enabled, **k: e)
+        monkeypatch.setattr(mistral_mod, "get_hist_topk_workspace", _fake_get_hist_ws)
+        monkeypatch.setattr(
+            mistral_mod,
+            "PrefillTarget",
+            lambda core, arr=reached_prefill: (arr.append(core.tp_rank), object())[1],
+        )
+
+        def _run_post_load(rank: int) -> bool:
+            rank_tls.rank = rank
+            parent.set_rank(rank)
+            core = mistral_mod.MistralLarge4TpModelingV2(
+                SimpleNamespace(
+                    mapping=Mapping(world_size=8, rank=rank, gpus_per_node=4, tp_size=8),
+                    pretrained_config=mistral_cfg,
+                    max_num_tokens=128,
+                    max_seq_len=524288,
+                    spec_config=None,
+                    quant_config=None,
+                    quant_config_dict=None,
+                    extra_attrs={},
+                )
+            )
+            core.build_kernels = lambda dev: None
+            core.post_load_weights()
+            return core._hist_workspace is not None
+
+        vals, errs = run_ranks(
+            [lambda r=r: _run_post_load(r) for r in range(8)],
+            on_error=lambda: (parent.abort(), ws_group.abort()),
+            allow_errors=True,
+        )
+        assert isinstance(errs[0], RuntimeError) and "late Lamport kernel compile failed" in str(
+            errs[0]
+        )
+        assert errs[1:] == [None] * 7
+        assert vals[1:] == [enabled] * 7
+        assert sorted(reached_prefill) == list(range(1, 8))
+        assert sorted(ws_entrants) == (list(range(8)) if enabled else [])

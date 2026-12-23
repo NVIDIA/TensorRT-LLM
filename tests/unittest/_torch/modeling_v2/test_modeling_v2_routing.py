@@ -2551,6 +2551,10 @@ _TP16 = dict(world_size=16, tp_size=16, moe_ep_size=1, moe_tp_size=16)
 def _on_sm107(monkeypatch):
     """Route as if this were a Rubin GPU."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.ops.mcast_device_supported",
+        lambda *a, **k: True,
+    )
 
 
 def _glm52_tp16_config(moe_tactic=None, draft_moe_tactic=None) -> ModelConfig:

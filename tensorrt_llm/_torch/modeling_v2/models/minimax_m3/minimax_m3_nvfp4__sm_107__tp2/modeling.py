@@ -5651,7 +5651,7 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         80.6 / 80.7 at 12 / 16; in-model the decode step is ~45 us shorter at one request and ~90 us at two. False
         (nothing changed) when the head or device does not qualify (see m3_ugpu_head.prepare_head)."""
         self._m3_ugpu_head = None
-        if not UGPU_HEAD.keys or not _sharded_head(lm_head):
+        if not self._mc_supported or not UGPU_HEAD.keys or not _sharded_head(lm_head):
             return False
         self._m3_ugpu_head = m3_ugpu_head_op.prepare_head(lm_head)
         return self._m3_ugpu_head is not None

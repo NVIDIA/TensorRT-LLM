@@ -295,6 +295,105 @@ def test_deployment_workspace_ownership_and_lifecycle(monkeypatch):
         lambda self, cluster: torch.zeros(8, dtype=torch.int32),
     )
 
+    # Local buffer-initialization failure on rank 0 during the second bucket (uc.fill_ raises):
+    # both ranks still participate in McAllReduceWorkspace.create's vote without stranding peers.
+    r0_bucket_allocs = 0
+
+    def _second_bucket_fill_fail(comm, nbytes, mapping, use_fabric):
+        nonlocal r0_bucket_allocs
+        del nbytes, use_fabric
+        is_second = False
+        if mapping.tp_rank == 0:
+            r0_bucket_allocs += 1
+            is_second = r0_bucket_allocs == 2
+        buf = torch.zeros(64, dtype=torch.int32)
+        if is_second:
+
+            class _FailingBuf:
+                def fill_(self, value):
+                    del value
+                    raise RuntimeError("simulated uc.fill_ failure on bucket 2")
+
+            uc_buf = _FailingBuf()
+        else:
+            uc_buf = buf
+        return SimpleNamespace(
+            comm=comm,
+            get_uc_buffer=lambda rank, shape, dtype, offset: uc_buf,
+            get_mc_buffer=lambda shape, dtype, offset: buf,
+        )
+
+    monkeypatch.setattr(dist_ops, "_make_mnnvl_mcast_buffer", _second_bucket_fill_fail)
+    init_fail_stores = [{}, {}]
+    _, init_errs = run_ranks(
+        [
+            lambda r=r, m=full_ranks[r], s=init_fail_stores[r]: (
+                full_parent.set_rank(r),
+                tp2_mc.get_workspace(m, 6144, store=s, mc_supported=True),
+            )[1]
+            for r in (0, 1)
+        ],
+        on_error=full_parent.abort,
+        allow_errors=True,
+    )
+    assert isinstance(init_errs[0], RuntimeError) and "uc.fill_ failure" in str(init_errs[0])
+    assert isinstance(init_errs[1], RuntimeError) and "another rank" in str(init_errs[1])
+    assert init_fail_stores == [{}, {}]
+    assert full_parent.create_group_calls == 0
+    monkeypatch.setattr(dist_ops, "_make_mnnvl_mcast_buffer", _fake_make_buffer)
+
+    # Cross-node cold lookup forwards use_fabric_handle=True: multicast supported on both ranks but
+    # fabric handles denied on rank 1 -> both return None without calling allocator; capable control
+    # passes use_fabric=True to _make_mnnvl_mcast_buffer.
+    cross_ranks = [Mapping(world_size=2, rank=r, gpus_per_node=1, tp_size=2) for r in (0, 1)]
+    fabric_seen: list[bool] = []
+
+    def _recording_make_buffer(comm, nbytes, mapping, use_fabric):
+        fabric_seen.append(bool(use_fabric))
+        return _fake_make_buffer(comm, nbytes, mapping, use_fabric)
+
+    monkeypatch.setattr(dist_ops, "_make_mnnvl_mcast_buffer", _recording_make_buffer)
+    monkeypatch.setattr(
+        dist_ops,
+        "mcast_device_supported",
+        lambda device_idx, use_fabric_handle=False: (
+            not use_fabric_handle or full_parent.Get_rank() == 0
+        ),
+        raising=False,
+    )
+    cross_declined = run_ranks(
+        [
+            lambda r=r, m=cross_ranks[r]: (
+                full_parent.set_rank(r),
+                tp2_mc.get_workspace(m, 6144, store={}),
+            )[1]
+            for r in (0, 1)
+        ],
+        on_error=full_parent.abort,
+    )
+    assert cross_declined == [None, None]
+    assert fabric_seen == []
+
+    monkeypatch.setattr(
+        dist_ops,
+        "mcast_device_supported",
+        lambda device_idx, use_fabric_handle=False: True,
+        raising=False,
+    )
+    cross_capable = run_ranks(
+        [
+            lambda r=r, m=cross_ranks[r]: (
+                full_parent.set_rank(r),
+                tp2_mc.get_workspace(m, 6144, store={}),
+            )[1]
+            for r in (0, 1)
+        ],
+        on_error=full_parent.abort,
+    )
+    assert all(ws is not None for ws in cross_capable)
+    assert fabric_seen == [True] * (2 * len(tp2_mc.BUCKETS))
+    monkeypatch.setattr(dist_ops, "_make_mnnvl_mcast_buffer", _fake_make_buffer)
+
     # No-store fallback binds to the active MPI parent: replacing parent A with unsupported parent B
     # using the same rank numbers (0, 1) must decline instead of returning parent A's handle.
     parent_a = FullWorldMpiParent(2)
@@ -590,6 +689,14 @@ def test_decode_target_forward_selects_native_vs_multicast_collective(
             mapping=Mapping(world_size=tp_size, rank=0, gpus_per_node=tp_size, tp_size=tp_size),
         )
         target = mod.DecodeTarget(core)
+        seen_plans = []
+        orig_layer = target._layer
+
+        def _spy_layer(*args, **kwargs):
+            seen_plans.append(args[1])
+            return orig_layer(*args, **kwargs)
+
+        monkeypatch.setattr(target, "_layer", _spy_layer)
         monkeypatch.setattr(target, "_check_step_contract", lambda md: None)
         monkeypatch.setattr(target, "step_args", lambda md: {"num_tokens": 1})
         monkeypatch.setattr(target, "_embed", lambda ids, n: (hidden, residual))
@@ -609,13 +716,21 @@ def test_decode_target_forward_selects_native_vs_multicast_collective(
             lambda *a, **kw: None,
             None,
         )
-        return mc_calls, native_calls
+        return mc_calls, native_calls, seen_plans
 
-    assert _run_forward(mc_supported=False) == (0, 2)
-    assert _run_forward(mc_supported=True) == (2, 0)
+    mc_off, nat_off, plans_off = _run_forward(mc_supported=False)
+    assert (mc_off, nat_off) == (0, 2)
+    assert plans_off and all(
+        not p.attn_mc_ar and not p.moe_mc_ar and not p.qkv_prequant for p in plans_off
+    )
+    mc_on, nat_on, plans_on = _run_forward(mc_supported=True)
+    assert (mc_on, nat_on) == (2, 0)
+    assert plans_on and all(p.attn_mc_ar and p.moe_mc_ar and p.qkv_prequant for p in plans_on)
 
 
 def test_tp2_boundaries_and_eagle3_worker_fallback_under_require_mode(monkeypatch):
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+
     tp2_modeling.set_require(True)
     tp2_modeling.reset_logged()
     try:
@@ -644,13 +759,27 @@ def test_tp2_boundaries_and_eagle3_worker_fallback_under_require_mode(monkeypatc
         prefill = tp2_modeling.PrefillTarget(core)
         decode = tp2_modeling.DecodeTarget(core)
 
-        hidden = torch.zeros((4, 64), dtype=torch.bfloat16)
-        residual = torch.zeros((4, 64), dtype=torch.bfloat16)
+        # Use 33 rows (> DECODE_MAX_TOKENS) so _generic_mc_finalize genuinely distinguishes
+        # mc_supported=False from mc_supported=True rather than failing the row-count threshold.
+        hidden = torch.zeros((33, 64), dtype=torch.bfloat16)
+        residual = torch.zeros((33, 64), dtype=torch.bfloat16)
         norm_w = torch.ones((64,), dtype=torch.bfloat16)
+        monkeypatch.setattr(decode, "_bucket_flags", lambda rows: (object(), object()))
+        mc_finalize_calls = []
+        monkeypatch.setattr(
+            decode,
+            "_mc_finalize",
+            lambda *a, **kw: (mc_finalize_calls.append(a[1].shape[0]), (hidden, residual))[1],
+        )
 
         prefill._generic_boundary(hidden, None, residual, norm_w)
         decode._generic_boundary(hidden, None, residual, norm_w)
         assert decode._generic_mc_finalize(0, hidden, residual, norm_w) is None
+        assert mc_finalize_calls == []
+        core.mc_supported = True
+        assert decode._generic_mc_finalize(0, hidden, residual, norm_w) is not None
+        assert mc_finalize_calls == [33]
+        core.mc_supported = False
         assert len(native_calls) == 2
 
         parent = BoundedMpiParent(2)
@@ -675,18 +804,74 @@ def test_tp2_boundaries_and_eagle3_worker_fallback_under_require_mode(monkeypatc
         )
         worker = workers[0]
         monkeypatch.setattr(worker, "_m3_structural_ok", lambda attn_md, spec_md: True)
-        spec_greedy = SimpleNamespace(is_all_greedy_sample=True)
-        spec_sampled = SimpleNamespace(is_all_greedy_sample=False)
-        assert worker.tail_eligible(SimpleNamespace(), spec_greedy, SimpleNamespace()) is False
-        assert worker.tail_eligible(SimpleNamespace(), spec_sampled, SimpleNamespace()) is False
-        assert worker._m3_drafter_supported(SimpleNamespace(lm_head=SimpleNamespace())) is False
+        monkeypatch.setattr(worker, "_m3_sampled_verify_ok", lambda *a, **kw: True)
+        monkeypatch.setattr(tp2_modeling.m3_draft_step_kernel, "head_supported", lambda head: True)
 
-        draft_model = SimpleNamespace(
-            lm_head=SimpleNamespace(tp_size=2, gather_output=False, bias=None),
-            logits_processor=SimpleNamespace(),
+        class _ShardedHead(torch.nn.Module):
+            tp_mode = TensorParallelMode.COLUMN
+            padding_size = 0
+            tp_size = 2
+            bias = None
+
+        sharded_head = _ShardedHead()
+        greedy_key = next(iter(tp2_modeling.SHARD_ACCEPT.keys))
+        sampled_key = next(iter(tp2_modeling.SAMPLED_ACCEPT.keys))
+        attn_greedy = SimpleNamespace(num_seqs=greedy_key[1])
+        spec_greedy = SimpleNamespace(
+            is_all_greedy_sample=True, runtime_draft_len=greedy_key[0], enable_penalty=False
         )
+        attn_sampled = SimpleNamespace(num_seqs=sampled_key[1])
+        spec_sampled = SimpleNamespace(
+            is_all_greedy_sample=False, runtime_draft_len=sampled_key[0], enable_penalty=False
+        )
+        draft_model = SimpleNamespace(lm_head=sharded_head, logits_processor=SimpleNamespace())
         spec_draft = SimpleNamespace(wants_advanced_draft_sampling=False)
+
+        assert worker.tail_eligible(attn_greedy, spec_greedy, sharded_head) is False
+        assert worker.tail_eligible(attn_sampled, spec_sampled, sharded_head) is False
+        assert worker._m3_drafter_supported(draft_model) is False
         assert worker._m3_wide_draft_logits_ok(spec_draft, draft_model) is False
+
+        # Capable control on the exact same eligible inputs confirms every gate is active.
+        worker._mc_supported = True
+        assert worker.tail_eligible(attn_greedy, spec_greedy, sharded_head) is True
+        assert worker.tail_eligible(attn_sampled, spec_sampled, sharded_head) is True
+        assert worker._m3_drafter_supported(draft_model) is True
+        assert worker._m3_wide_draft_logits_ok(spec_draft, draft_model) is True
+        worker._mc_supported = False
+
+        # Prebuild target-head copies must be skipped when _mc_supported=False (and built when True).
+        ugpu_calls = []
+        monkeypatch.setattr(
+            tp2_modeling.m3_ugpu_head_op,
+            "prepare_head",
+            lambda head: (ugpu_calls.append(head), object())[1],
+        )
+        assert worker.prebuild_ugpu_head(sharded_head) is False
+        assert ugpu_calls == []
+        worker._mc_supported = True
+        assert worker.prebuild_ugpu_head(sharded_head) is True
+        assert len(ugpu_calls) == 1
+        worker._mc_supported = False
+
+        from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp4 import (
+            modeling as tp4_modeling,
+        )
+
+        tp4_worker = tp4_modeling.M3Eagle3Worker.__new__(tp4_modeling.M3Eagle3Worker)
+        tp4_worker._mc_supported = False
+        tp4_head_calls = []
+        monkeypatch.setattr(tp4_modeling.m3_target_head_kernel, "head_supported", lambda head: True)
+        monkeypatch.setattr(
+            tp4_modeling.m3_target_head_kernel,
+            "prepare_head",
+            lambda head: (tp4_head_calls.append(head), SimpleNamespace(coded=True))[1],
+        )
+        assert tp4_worker.prebuild_target_head(sharded_head) is False
+        assert tp4_head_calls == []
+        tp4_worker._mc_supported = True
+        assert tp4_worker.prebuild_target_head(sharded_head) is True
+        assert len(tp4_head_calls) == 1
 
         monkeypatch.setattr(tp2_modeling.m3_shard_accept_kernel, "shard_accept", _forbid_mc)
         super_calls = []
@@ -796,3 +981,308 @@ def test_flash_tp4_prebuild_agrees_and_propagates_driver_errors(monkeypatch):
     assert isinstance(errs[1], RuntimeError) and "driver fault" in str(errs[1])
     for r in (0, 2, 3):
         assert isinstance(errs[r], RuntimeError) and "another TP rank" in str(errs[r])
+
+    # Bounded 2-rank Flash TP2 prebuild_s4 check: both workers share valid tp_group=[0, 1] while
+    # rank 0 reports mismatched tp_rank=1. _get_mnnvl_workspace_comm coordinates rank-index
+    # validation across both workers, frees the comm, and raises RuntimeError on both (no hang).
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp2 import (
+        dspark_markov_worker as flash_tp2_markov,
+    )
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+
+    class _RankedParent2(BoundedMpiParent):
+        def __init__(self) -> None:
+            super().__init__(2)
+            self._rank_tls = threading.local()
+
+        def set_rank(self, rank: int) -> None:
+            self._rank_tls.rank = rank
+
+        def Get_rank(self) -> int:  # noqa: N802
+            return self._rank_tls.rank
+
+    s4_parent = _RankedParent2()
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: s4_parent)
+    monkeypatch.setattr(flash_tp2_markov, "disabled", lambda: False)
+    monkeypatch.setattr(flash_tp2_markov.chain, "padded_rows", lambda *a, **kw: 1024)
+    w1 = torch.zeros((64, flash_tp2_markov.MARKOV_RANK), dtype=torch.bfloat16)
+    w2 = torch.zeros((64, flash_tp2_markov.MARKOV_RANK), dtype=torch.bfloat16)
+    lm_head = SimpleNamespace(
+        tp_mode=TensorParallelMode.COLUMN,
+        padding_size=0,
+        bias=None,
+        out_features=32,
+        weight=torch.zeros((32, 8), dtype=torch.bfloat16),
+    )
+    draft_model = SimpleNamespace(has_markov_head=True, markov_w1=w1, markov_w2=w2)
+    m_bad_r0 = SimpleNamespace(
+        tp_size=2,
+        tp_rank=1,
+        local_rank=0,
+        tp_group=[0, 1],
+        enable_attention_dp=False,
+        is_multi_node=lambda: False,
+    )
+    m_ok_r1 = Mapping(world_size=2, rank=1, gpus_per_node=2, tp_size=2)
+
+    def _run_s4(rank: int):
+        s4_parent.set_rank(rank)
+        worker = flash_tp2_markov.S4WorkerMixin()
+        worker.mapping = m_bad_r0 if rank == 0 else m_ok_r1
+        worker.max_draft_len = 3
+        worker._mc_supported = False
+        return worker.prebuild_s4(lm_head, draft_model)
+
+    _, s4_errs = run_ranks(
+        [lambda r=r: _run_s4(r) for r in (0, 1)],
+        on_error=s4_parent.abort,
+        allow_errors=True,
+    )
+    assert all(isinstance(e, RuntimeError) and "TP rank mismatch" in str(e) for e in s4_errs), (
+        s4_errs
+    )
+    assert s4_parent.created_groups == [(0, 1), (0, 1)]
+    assert s4_parent.free_calls == 2
+
+
+def test_flash_tp4_prebuild_hoist_declines_without_multicast(monkeypatch):
+    """Flash TP4 ModelCore._prebuild_hoist declines collectively before hoist install when mc_supported=False."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4 import (
+        modeling as flash_tp4_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels import (
+        m3_mc_allreduce as flash_tp4_mc,
+    )
+
+    parent = FullWorldMpiParent(4)
+    monkeypatch.setattr(dist_ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(dist_ops, "mpi_comm", lambda: parent)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(flash_tp4_modeling, "TP4WC_HOIST", True)
+    monkeypatch.setattr(
+        flash_tp4_mc,
+        "tp_agree",
+        lambda mapping, ok: dist_ops._mnnvl_workspace_all_succeeded(parent, bool(ok)),
+    )
+    monkeypatch.setattr(flash_tp4_mc, "_tp_comm", lambda mapping: parent)
+    monkeypatch.setattr(
+        flash_tp4_modeling,
+        "native_ops",
+        SimpleNamespace(
+            minimax_m3_sm107tp4_hoist_post=lambda *a, **kw: pytest.fail(
+                "hoist must not install when mc_supported=False"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4.kernels.hoist.seams.install",
+        lambda *a, **kw: pytest.fail("hoist seams.install must not run when mc_supported=False"),
+    )
+
+    def _run(r: int):
+        parent.set_rank(r)
+        core = SimpleNamespace(
+            mapping=Mapping(world_size=4, rank=r, gpus_per_node=4, tp_size=4),
+            mc_supported=False,
+            hoist_blocks={},
+        )
+        flash_tp4_modeling.MiniMaxM3Tp4ModelingV2._prebuild_hoist(core)
+        return core.hoist_blocks
+
+    out = run_ranks([lambda r=r: _run(r) for r in range(4)], on_error=parent.abort)
+    assert out == [{}, {}, {}, {}]
+    assert parent.allreduce_calls == 4
+
+
+def test_flash_tp2_graph_mode_moe_decode_disables_multicast_pushes(monkeypatch):
+    """Flash TP2 graph-mode MoE decode skips multicast push/workspace calls when mc_supported=False."""
+    hidden = torch.zeros((1, 16), dtype=torch.bfloat16)
+    residual = torch.zeros((1, 16), dtype=torch.bfloat16)
+    norm_w = torch.ones((16,), dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        flash_tp2_modeling, "flashinfer_mxfp8_decode_graph_capture_active", lambda: True
+    )
+    monkeypatch.setattr(flash_tp2_modeling.m3_report, "work", lambda *a, **kw: None)
+
+    def _run(mc_supported: bool) -> tuple[int, int]:
+        mc_calls = 0
+        native_calls = 0
+        monkeypatch.setattr(
+            flash_tp2_modeling,
+            "_mc_allreduce_norm",
+            lambda core, x, x2, res, nw, **kw: (
+                pytest.fail("multicast allreduce must not run when unsupported")
+                if not mc_supported
+                else (x, res)
+            ),
+        )
+        if mc_supported:
+
+            def _count_mc(core, x, x2, res, nw, **kw):
+                nonlocal mc_calls
+                del core, x2, nw, kw
+                mc_calls += 1
+                return x, res
+
+            monkeypatch.setattr(flash_tp2_modeling, "_mc_allreduce_norm", _count_mc)
+
+        def _count_native(core, x, res, nw):
+            nonlocal native_calls
+            del core, nw
+            native_calls += 1
+            return x, res
+
+        monkeypatch.setattr(flash_tp2_modeling, "_native_allreduce_norm", _count_native)
+        if not mc_supported:
+            monkeypatch.setattr(
+                flash_tp2_mc,
+                "get_workspace",
+                lambda *a, **kw: pytest.fail("get_workspace must not run when mc_supported=False"),
+            )
+        core = SimpleNamespace(
+            mc_supported=mc_supported,
+            _mc_workspaces={},
+            num_layers=1,
+            moe_layers=frozenset({0}),
+            sparse_layers=frozenset(),
+            hidden=16,
+            w={"l0_post_norm": norm_w, "final_norm": norm_w},
+            rms_eps=1e-6,
+            mapping=Mapping(world_size=2, rank=0, gpus_per_node=2, tp_size=2),
+            engine=lambda i, n, shared=True: object(),
+        )
+        target = flash_tp2_modeling.DecodeTarget(core)
+        monkeypatch.setattr(target, "_check_step_contract", lambda md: None)
+        monkeypatch.setattr(target, "step_args", lambda md: {"num_tokens": 1})
+        monkeypatch.setattr(target, "_embed", lambda ids, n: (hidden, residual))
+        monkeypatch.setattr(target, "_attention", lambda *a, **kw: (hidden, False))
+        monkeypatch.setattr(target, "_moe", lambda *a, **kw: (hidden, None, False, False))
+        monkeypatch.setattr(target, "_push_gemm_target", lambda *a, **kw: None)
+        if not mc_supported:
+            monkeypatch.setattr(
+                target,
+                "_attn_push_target",
+                lambda *a, **kw: pytest.fail("_attn_push_target must not run when unsupported"),
+            )
+            monkeypatch.setattr(
+                target,
+                "_moe_push_targets",
+                lambda *a, **kw: pytest.fail("_moe_push_targets must not run when unsupported"),
+            )
+        else:
+            monkeypatch.setattr(target, "_attn_push_target", lambda *a, **kw: None)
+            monkeypatch.setattr(target, "_moe_push_targets", lambda *a, **kw: None)
+        ids = torch.zeros((1,), dtype=torch.int32)
+        target.forward(SimpleNamespace(), ids, ids, None, None, lambda *a, **kw: None, None)
+        return mc_calls, native_calls
+
+    assert _run(mc_supported=False) == (0, 2)
+    assert _run(mc_supported=True) == (2, 0)
+
+
+def test_flash_tp8_generic_moe_folded_sum_fallback_and_control(monkeypatch):
+    """Flash TP8 prefill and generic decode pass combined MoE sum natively when mc_supported=False."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8 import (
+        modeling as flash_tp8_modeling,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp8.kernels import (
+        m3_mc_allreduce as flash_tp8_mc,
+    )
+
+    shared_val = torch.full((4, 64), 1.0, dtype=torch.bfloat16)
+    routed_val = torch.full((4, 64), 2.0, dtype=torch.bfloat16)
+    residual = torch.zeros((4, 64), dtype=torch.bfloat16)
+    norm_w = torch.ones((64,), dtype=torch.bfloat16)
+    monkeypatch.setattr(flash_tp8_modeling, "_ctxnormq_allreduce_norm", lambda *a, **kw: None)
+
+    for mode in ("prefill", "decode"):
+        for mc_supported in (False, True):
+            native_inputs: list[torch.Tensor] = []
+            mc_folded: list[tuple[torch.Tensor, torch.Tensor]] = []
+            return_parts_seen: list[bool] = []
+
+            if not mc_supported:
+                monkeypatch.setattr(
+                    flash_tp8_mc,
+                    "get_workspace",
+                    lambda *a, **kw: pytest.fail("get_workspace must not run when unsupported"),
+                )
+                monkeypatch.setattr(
+                    flash_tp8_modeling,
+                    "_mc_allreduce_norm",
+                    lambda *a, **kw: pytest.fail(
+                        "_mc_allreduce_norm must not run when unsupported"
+                    ),
+                )
+            else:
+
+                def _record_mc(core, x, x2, res, nw, **kw):
+                    del core, nw, kw
+                    if x2 is not None:
+                        mc_folded.append((x.clone(), x2.clone()))
+                    return x, res
+
+                monkeypatch.setattr(flash_tp8_modeling, "_mc_allreduce_norm", _record_mc)
+
+            def _record_native(core, x, res, nw):
+                del core, nw
+                native_inputs.append(x.clone())
+                return x, res
+
+            monkeypatch.setattr(flash_tp8_modeling, "_native_allreduce_norm", _record_native)
+            core = SimpleNamespace(
+                mc_supported=mc_supported,
+                _mc_workspaces={},
+                num_layers=1,
+                moe_layers=frozenset({0}),
+                moe={0: SimpleNamespace(fc31_input_scale=None)},
+                w={"l0_post_norm": norm_w, "final_norm": norm_w},
+                rms_eps=1e-6,
+                mapping=Mapping(world_size=8, rank=0, gpus_per_node=8, tp_size=8),
+            )
+            if mode == "prefill":
+                target = flash_tp8_modeling.PrefillTarget(core)
+                monkeypatch.setattr(
+                    target, "_attention", lambda *a, **kw: (shared_val.clone(), False)
+                )
+                monkeypatch.setattr(
+                    target,
+                    "_moe",
+                    lambda i, h, return_parts=False: (
+                        return_parts_seen.append(bool(return_parts)),
+                        (shared_val.clone(), routed_val.clone())
+                        if return_parts
+                        else (shared_val + routed_val, None),
+                    )[1],
+                )
+                target._layer(
+                    0, None, shared_val.clone(), residual.clone(), {}, None, lambda *a, **kw: None
+                )
+            else:
+                target = flash_tp8_modeling.DecodeTarget(core)
+                monkeypatch.setattr(
+                    target, "_attention", lambda *a, **kw: (shared_val.clone(), False)
+                )
+                monkeypatch.setattr(
+                    target,
+                    "_moe",
+                    lambda i, h, return_parts=False: (
+                        return_parts_seen.append(bool(return_parts)),
+                        (shared_val.clone(), routed_val.clone(), False, False)
+                        if return_parts
+                        else (shared_val + routed_val, None, False, False),
+                    )[1],
+                )
+                target._generic_layer(
+                    0, None, shared_val.clone(), residual.clone(), {}, None, lambda *a, **kw: None
+                )
+
+            if not mc_supported:
+                assert return_parts_seen == [False]
+                assert len(native_inputs) == 2
+                assert torch.equal(native_inputs[-1], shared_val + routed_val)
+            else:
+                assert return_parts_seen == [True]
+                assert len(mc_folded) == 1
+                assert torch.equal(mc_folded[0][0], shared_val)
+                assert torch.equal(mc_folded[0][1], routed_val)

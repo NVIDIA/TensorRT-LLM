@@ -135,6 +135,22 @@ def test_workspace_comm_splits_mpi_comm_by_tp_rank(mpi_mode, monkeypatch):
         def Free(self):
             self.freed = True
 
+    class _FakeGroupComm:
+        def __init__(self, size: int):
+            self._size = size
+            self.freed = False
+
+        def Get_size(self):
+            return self._size
+
+        def allreduce(self, value):
+            return int(value) * self._size
+
+        def Free(self):
+            self.freed = True
+
+    created_comm = _FakeGroupComm(2)
+
     class _FakeMpiComm:
         def Get_size(self):
             return 4
@@ -144,7 +160,7 @@ def test_workspace_comm_splits_mpi_comm_by_tp_rank(mpi_mode, monkeypatch):
 
         def Create_group(self, group):
             recorded["group"] = group.ranks
-            return "tp-group-comm"
+            return created_comm
 
         def Split(self, color, key):
             pytest.fail("parent-wide Split must not be used for TP workspace comm")
@@ -152,7 +168,8 @@ def test_workspace_comm_splits_mpi_comm_by_tp_rank(mpi_mode, monkeypatch):
     monkeypatch.setattr(ops, "mpi_comm", lambda: _FakeMpiComm())
 
     mapping = _FakeMapping()
-    assert ops._get_mnnvl_workspace_comm(mapping) == "tp-group-comm"
+    assert ops._get_mnnvl_workspace_comm(mapping) is created_comm
+    assert created_comm.freed is False
     assert recorded == {"incl": mapping.tp_group, "group": mapping.tp_group}
 
 
@@ -379,3 +396,298 @@ def test_minimax_workspace_constructors_use_tp_process_group(
         synchronize.assert_called_once()
     no_mpi.assert_not_called()
     assert pg.requested_devices == [torch.device("cpu")] * pg.backend.allreduces
+
+
+@pytest.mark.cpu_only
+def test_allreduce_auto_falls_back_on_coordinated_mcast_probe_error(monkeypatch) -> None:
+    """AllReduce(AUTO) falls back cleanly on all TP ranks when is_mnnvl() raises a probe error."""
+    from test_common.rank_barrier import FullWorldMpiParent, run_ranks
+
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm.functional import AllReduceStrategy
+    from tensorrt_llm.mapping import Mapping
+
+    parent = FullWorldMpiParent(2)
+    monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
+    monkeypatch.delenv("TRTLLM_FORCE_MNNVL_AR", raising=False)
+    monkeypatch.setattr(ops.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+    monkeypatch.setattr(ops, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(ops, "mpi_comm", lambda: parent)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    orig_get_allreduce_workspace = ops.get_allreduce_workspace
+    monkeypatch.setattr(ops, "get_allreduce_workspace", lambda mapping: None)
+
+    mnnvl_init_calls = []
+    orig_mnnvl_init = ops.MNNVLAllReduce.__init__
+
+    def _fake_mnnvl_init(self, mapping, dtype, **kwargs):
+        torch.nn.Module.__init__(self)
+        mnnvl_init_calls.append((mapping.tp_rank, dtype))
+
+    monkeypatch.setattr(ops.MNNVLAllReduce, "__init__", _fake_mnnvl_init)
+    assert orig_mnnvl_init is not None
+
+    ranks = [Mapping(world_size=2, rank=r, gpus_per_node=1, tp_size=2) for r in (0, 1)]
+
+    def _failing_probe(device_idx: int, use_fabric_handle: bool = False) -> bool:
+        del device_idx, use_fabric_handle
+        if parent.Get_rank() == 0:
+            raise RuntimeError("CUDA Driver API error in cuDeviceGetAttribute: fault")
+        return True
+
+    monkeypatch.setattr(ops, "mcast_device_supported", _failing_probe, raising=False)
+
+    def _build(r: int):
+        parent.set_rank(r)
+        return ops.AllReduce(ranks[r], strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16)
+
+    ars = run_ranks([lambda r=r: _build(r) for r in (0, 1)], on_error=parent.abort)
+    assert all(ar.mnnvl_allreduce is None for ar in ars)
+    assert mnnvl_init_calls == []
+
+    # Healthy probe control still constructs MNNVLAllReduce under AUTO.
+    monkeypatch.setattr(
+        ops,
+        "mcast_device_supported",
+        lambda device_idx, use_fabric_handle=False: True,
+        raising=False,
+    )
+    ars_ok = run_ranks([lambda r=r: _build(r) for r in (0, 1)], on_error=parent.abort)
+    assert all(ar.mnnvl_allreduce is not None for ar in ars_ok)
+    assert sorted(mnnvl_init_calls) == [(0, torch.bfloat16), (1, torch.bfloat16)]
+
+    # Explicit MNNVL strategy still propagates coordinated device-probe errors.
+    monkeypatch.setattr(ops, "mcast_device_supported", _failing_probe, raising=False)
+    _, explicit_errs = run_ranks(
+        [
+            lambda r=r: (
+                parent.set_rank(r),
+                ops.AllReduce(ranks[r], strategy=AllReduceStrategy.MNNVL, dtype=torch.bfloat16),
+            )[1]
+            for r in (0, 1)
+        ],
+        on_error=parent.abort,
+        allow_errors=True,
+    )
+    assert isinstance(explicit_errs[0], RuntimeError) and "cuDeviceGetAttribute: fault" in str(
+        explicit_errs[0]
+    )
+    assert isinstance(explicit_errs[1], RuntimeError) and "another TP rank" in str(explicit_errs[1])
+
+    # Vote transport error under AUTO must propagate rather than silently falling back on one rank.
+    monkeypatch.setattr(
+        ops,
+        "mcast_device_supported",
+        lambda device_idx, use_fabric_handle=False: True,
+        raising=False,
+    )
+    orig_allreduce = parent.allreduce
+
+    def _transport_fail_r0(value: int) -> int:
+        if parent.Get_rank() == 0:
+            parent.abort()
+            raise RuntimeError("MPI allreduce transport error")
+        return orig_allreduce(value)
+
+    monkeypatch.setattr(parent, "allreduce", _transport_fail_r0)
+    _, transport_errs = run_ranks(
+        [lambda r=r: _build(r) for r in (0, 1)],
+        on_error=parent.abort,
+        allow_errors=True,
+    )
+    assert isinstance(transport_errs[0], RuntimeError) and "transport error" in str(
+        transport_errs[0]
+    )
+
+    # Outside-capture precondition must still propagate under AUTO without calling the probe.
+    capture_parent = FullWorldMpiParent(2)
+    monkeypatch.setattr(ops, "mpi_comm", lambda: capture_parent)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        ops,
+        "mcast_device_supported",
+        lambda *a, **kw: pytest.fail("capability probe must not run during CUDA-graph capture"),
+        raising=False,
+    )
+    _, capture_errs = run_ranks(
+        [
+            lambda r=r: (
+                capture_parent.set_rank(r),
+                ops.AllReduce(ranks[r], strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16),
+            )[1]
+            for r in (0, 1)
+        ],
+        on_error=capture_parent.abort,
+        allow_errors=True,
+    )
+    assert all(
+        isinstance(e, RuntimeError) and "outside CUDA-graph capture" in str(e) for e in capture_errs
+    )
+
+    # Simultaneous capture error on rank 0 and probe error on rank 1 under explicit MNNVL: each
+    # rank preserves its own original exception rather than overwriting it with a generic message.
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda: capture_parent.Get_rank() == 0,
+    )
+    monkeypatch.setattr(
+        ops,
+        "mcast_device_supported",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("rank1 driver query error")),
+        raising=False,
+    )
+    _, dual_errs = run_ranks(
+        [
+            lambda r=r: (
+                capture_parent.set_rank(r),
+                ops.AllReduce(ranks[r], strategy=AllReduceStrategy.MNNVL, dtype=torch.bfloat16),
+            )[1]
+            for r in (0, 1)
+        ],
+        on_error=capture_parent.abort,
+        allow_errors=True,
+    )
+    assert isinstance(dual_errs[0], RuntimeError) and "outside CUDA-graph capture" in str(
+        dual_errs[0]
+    )
+    assert isinstance(dual_errs[1], RuntimeError) and "rank1 driver query error" in str(
+        dual_errs[1]
+    )
+
+    # AUTO must NOT suppress a probe error when no TP agreement vote completes (singleton MPI).
+    # Exercise the real get_allreduce_workspace path (with CPU tensor construction for 0-GPU hosts)
+    # so the standalone inter-node TP2 layout reaches MNNVLAllReduce.is_mnnvl both on error and
+    # on the healthy fallback control.
+    from test_common.rank_barrier import BoundedMpiParent
+
+    from tensorrt_llm._torch.distributed import allreduce_helper as ar_helper
+
+    singleton = BoundedMpiParent(1)
+    monkeypatch.setattr(ops, "mpi_comm", lambda: singleton)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    with monkeypatch.context() as mp:
+        mp.setattr(ops, "get_allreduce_workspace", orig_get_allreduce_workspace)
+        mp.setattr(ops, "_allreduce_workspaces", {})
+        mp.setattr(
+            ar_helper.torch,
+            "tensor",
+            lambda data, dtype=None, device=None: torch.as_tensor(data, dtype=dtype),
+        )
+        mp.setattr(
+            ops,
+            "mcast_device_supported",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("singleton driver query error")),
+            raising=False,
+        )
+        with pytest.raises(RuntimeError, match="singleton driver query error"):
+            ops.AllReduce(ranks[0], strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16)
+
+        mp.setattr(ops, "_allreduce_workspaces", {})
+        mp.setattr(ops, "mcast_device_supported", lambda *a, **kw: False, raising=False)
+        healthy_singleton = ops.AllReduce(
+            ranks[0], strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16
+        )
+        assert healthy_singleton.mnnvl_allreduce is None
+
+    # Uniform multi-node AllReduce(AUTO) participates on all 8 ranks (whether supports_mnnvl is
+    # False or True), while single-node AllReduce(AUTO) makes zero collective votes.
+    monkeypatch.setattr(ops, "mcast_device_supported", lambda *a, **kw: False, raising=False)
+    monkeypatch.setattr(
+        ops,
+        "get_allreduce_workspace",
+        lambda mapping: torch.zeros(1, dtype=torch.int64),
+    )
+    for supports_mnnvl, gpns, expected_calls in (
+        (False, [4] * 8, 8),
+        (False, [8] * 8, 0),
+        (True, [4] * 8, 8),
+        (True, [8] * 8, 0),
+    ):
+        monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda v=supports_mnnvl: v))
+        tp8_parent = FullWorldMpiParent(8)
+        monkeypatch.setattr(ops, "mpi_comm", lambda p=tp8_parent: p)
+        tp8_maps = [
+            Mapping(world_size=8, rank=r, gpus_per_node=gpns[r], tp_size=8) for r in range(8)
+        ]
+        tp8_ars = run_ranks(
+            [
+                lambda r=r: (
+                    tp8_parent.set_rank(r),
+                    ops.AllReduce(
+                        tp8_maps[r], strategy=AllReduceStrategy.AUTO, dtype=torch.bfloat16
+                    ),
+                )[1]
+                for r in range(8)
+            ],
+            on_error=tp8_parent.abort,
+        )
+        assert all(ar.mnnvl_allreduce is None for ar in tp8_ars)
+        assert tp8_parent.allreduce_calls == expected_calls
+
+    # Both mcast_group_supported and explicit MNNVLAllReduce.is_mnnvl reject asymmetric
+    # TRTLLM_FORCE_MNNVL_AR handle modes (only rank 0 forces & supports fabric) while approving
+    # uniform NVLS on single-node TP4.
+    import threading
+
+    rank_tls = threading.local()
+    tp4_parent = FullWorldMpiParent(4)
+    tp4_maps = [Mapping(world_size=4, rank=r, gpus_per_node=4, tp_size=4) for r in range(4)]
+    with monkeypatch.context() as mp:
+        mp.setattr(ops, "mpi_comm", lambda: tp4_parent)
+        mp.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: True))
+        mp.setattr(ops, "use_mnnvl_fabric_handle", lambda m: rank_tls.rank == 0)
+        mp.setattr(
+            ops,
+            "mcast_device_supported",
+            lambda dev, use_fabric_handle=False: rank_tls.rank == 0 if use_fabric_handle else True,
+        )
+        assert (
+            run_ranks(
+                [
+                    lambda r=r: (
+                        setattr(rank_tls, "rank", r),
+                        tp4_parent.set_rank(r),
+                        ops.mcast_group_supported(tp4_maps[r]),
+                    )[2]
+                    for r in range(4)
+                ],
+                on_error=tp4_parent.abort,
+            )
+            == [False] * 4
+        )
+        assert (
+            run_ranks(
+                [
+                    lambda r=r: (
+                        setattr(rank_tls, "rank", r),
+                        tp4_parent.set_rank(r),
+                        ops.MNNVLAllReduce.is_mnnvl(
+                            tp4_maps[r], torch.bfloat16, explicitly_requested=True
+                        ),
+                    )[2]
+                    for r in range(4)
+                ],
+                on_error=tp4_parent.abort,
+            )
+            == [False] * 4
+        )
+        mp.setattr(ops, "use_mnnvl_fabric_handle", lambda m: False)
+        assert (
+            run_ranks(
+                [
+                    lambda r=r: (
+                        setattr(rank_tls, "rank", r),
+                        tp4_parent.set_rank(r),
+                        ops.MNNVLAllReduce.is_mnnvl(
+                            tp4_maps[r], torch.bfloat16, explicitly_requested=True
+                        ),
+                    )[2]
+                    for r in range(4)
+                ],
+                on_error=tp4_parent.abort,
+            )
+            == [True] * 4
+        )

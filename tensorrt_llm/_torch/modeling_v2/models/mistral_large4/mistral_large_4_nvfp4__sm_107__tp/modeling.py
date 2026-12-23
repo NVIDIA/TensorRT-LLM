@@ -489,22 +489,13 @@ class MistralLarge4TpModelingV2(DecoderModel):
         """Build kernels, collectives, ISS workspace, and Targets once at load."""
         if self._prefill is not None:
             return
-        dev = torch.cuda.current_device()
-        self.build_kernels(dev)
-        self._lamport = build_lamport_workspace(
-            self.hidden,
-            self.eps,
-            self.max_num_tokens,
-            self.tp_rank,
-            self.tp_size,
-            add_second_input=True,
-        )
         mapping = self.model_config.mapping
-        self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
         iss_l_thresh = default_iss_min_ctx_len(self.tp_size)
         spec_cfg = self.model_config.spec_config
         draft_headroom = int(spec_cfg.max_draft_len or 0) if spec_cfg is not None else 0
         iss_reachable = self.rope_rows <= 0 or (self.rope_rows + draft_headroom) > iss_l_thresh
+        # Agree on ISS eligibility and allocate its collective workspace while every TP worker is
+        # present, before rank-local kernel compilation can fail and leave healthy peers waiting.
         if self.tp_size in ISS_WORLD_SIZES and iss_reachable and hist_topk_supported(mapping):
             self._hist_workspace = get_hist_topk_workspace(mapping)
             if self.tp_rank == 0:
@@ -534,6 +525,17 @@ class MistralLarge4TpModelingV2(DecoderModel):
                         pass
 
                 atexit.register(_log_iss_exit)
+        dev = torch.cuda.current_device()
+        self.build_kernels(dev)
+        self._lamport = build_lamport_workspace(
+            self.hidden,
+            self.eps,
+            self.max_num_tokens,
+            self.tp_rank,
+            self.tp_size,
+            add_second_input=True,
+        )
+        self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
         self._decode_low_m = LowMDecodeTarget(self, self._decode)

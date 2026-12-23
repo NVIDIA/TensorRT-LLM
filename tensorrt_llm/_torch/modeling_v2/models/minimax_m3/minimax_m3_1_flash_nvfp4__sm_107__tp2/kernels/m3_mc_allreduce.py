@@ -127,12 +127,21 @@ class McAllReduceWorkspace:
                 "McAllReduceWorkspace.create must run outside CUDA-graph capture on every rank"
             )
         handle = _make_mnnvl_mcast_buffer(comm, words * 4, mapping, mapping.is_multi_node())
-        uc = handle.get_uc_buffer(mapping.tp_rank, (words,), torch.int32, 0)
-        mc = handle.get_mc_buffer((words,), torch.int32, 0)
-        uc.fill_(EMPTY_WORD)
-        torch.cuda.synchronize()
-        if not _mnnvl_workspace_all_succeeded(comm, True):
+        init_err = None
+        uc = None
+        mc = None
+        try:
+            uc = handle.get_uc_buffer(mapping.tp_rank, (words,), torch.int32, 0)
+            mc = handle.get_mc_buffer((words,), torch.int32, 0)
+            uc.fill_(EMPTY_WORD)
+            torch.cuda.synchronize()
+        except Exception as exc:
+            init_err = exc
+        if not _mnnvl_workspace_all_succeeded(comm, init_err is None):
+            if init_err is not None:
+                raise init_err
             raise RuntimeError("McAllReduceWorkspace.create failed on another rank")
+        assert uc is not None and mc is not None
         return cls(
             uc=uc,
             mc=mc,

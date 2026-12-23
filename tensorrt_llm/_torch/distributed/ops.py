@@ -18,6 +18,7 @@ import os
 import platform
 import threading
 import typing
+from contextvars import ContextVar
 from typing import (Any, Dict, List, Optional, Protocol, Tuple, TypedDict,
                     Union, overload)
 
@@ -244,6 +245,57 @@ def _is_valid_tp_group_pg(mapping: Mapping, pg: Any) -> bool:
     return True
 
 
+def _is_valid_mpi_tp_membership(mapping: Mapping, parent: Any) -> bool:
+    """Whether ``parent`` can validly form a collective over ``mapping.tp_group`` with this rank."""
+    if parent is None:
+        return False
+    tp_group = tuple(getattr(mapping, "tp_group", ()))
+    tp_size = getattr(mapping, "tp_size", len(tp_group))
+    if tp_size <= 0 or len(tp_group) != tp_size or len(
+            set(tp_group)) != tp_size:
+        return False
+    parent_size = parent.Get_size()
+    if parent_size < tp_size or min(tp_group) < 0 or max(
+            tp_group) >= parent_size:
+        return False
+    if hasattr(parent, "Get_rank") and parent.Get_rank() not in tp_group:
+        return False
+    return True
+
+
+def _mpi_tp_rank_matches(mapping: Mapping, parent: Any) -> bool:
+    """Whether ``mapping.tp_rank`` validly indexes this rank inside ``mapping.tp_group``."""
+    tp_group = tuple(getattr(mapping, "tp_group", ()))
+    tp_size = getattr(mapping, "tp_size", len(tp_group))
+    tp_rank = getattr(mapping, "tp_rank", None)
+    if tp_rank is None or not (0 <= tp_rank <
+                               tp_size) or len(tp_group) != tp_size:
+        return False
+    if (parent is not None and hasattr(parent, "Get_rank")
+            and tp_group[tp_rank] != parent.Get_rank()):
+        return False
+    return True
+
+
+def _is_valid_mpi_tp_group(mapping: Mapping, parent: Any) -> bool:
+    """Whether ``parent`` is an MPI communicator validly covering ``mapping.tp_group`` at ``mapping.tp_rank``."""
+    return (_is_valid_mpi_tp_membership(mapping, parent)
+            and _mpi_tp_rank_matches(mapping, parent))
+
+
+def _create_mpi_tp_group_comm(session: Any, tp_group: List[int]):
+    """Create a TP-scoped MPI communicator over ``tp_group`` via ``Create_group``."""
+    session_group = session.Get_group()
+    try:
+        group = session_group.Incl(tp_group)
+    finally:
+        session_group.Free()
+    try:
+        return session.Create_group(group)
+    finally:
+        group.Free()
+
+
 def _get_mnnvl_workspace_comm(mapping: Mapping):
     """Return a TP-group-scoped communicator for MNNVL workspace setup and agreement.
 
@@ -262,21 +314,25 @@ def _get_mnnvl_workspace_comm(mapping: Mapping):
         return pg
     session = mpi_comm()
     tp_group = list(mapping.tp_group)
-    session_size = session.Get_size()
-    if (not tp_group or session_size < len(tp_group) or min(tp_group) < 0
-            or max(tp_group) >= session_size):
+    if not _is_valid_mpi_tp_membership(mapping, session):
+        session_size = session.Get_size() if session is not None else 0
         raise RuntimeError(
             f"MPI communicator size ({session_size}) cannot form TP group {tp_group}"
-        )
-    session_group = session.Get_group()
+            f" for tp_rank={getattr(mapping, 'tp_rank', None)}")
+    comm = _create_mpi_tp_group_comm(session, tp_group)
+    local_rank_ok = _mpi_tp_rank_matches(mapping, session)
     try:
-        group = session_group.Incl(tp_group)
-    finally:
-        session_group.Free()
-    try:
-        return session.Create_group(group)
-    finally:
-        group.Free()
+        all_rank_ok = _mnnvl_workspace_all_succeeded(comm, local_rank_ok)
+    except Exception:
+        if hasattr(comm, "Free"):
+            comm.Free()
+        raise
+    if not all_rank_ok:
+        if hasattr(comm, "Free"):
+            comm.Free()
+        raise RuntimeError(f"MPI TP rank mismatch for TP group {tp_group}"
+                           f" (tp_rank={getattr(mapping, 'tp_rank', None)})")
+    return comm
 
 
 def _mnnvl_device_index(mapping: Mapping) -> int:
@@ -366,8 +422,7 @@ def _borrow_tp_collective_comm(mapping: Mapping) -> Any:
             pg = None
         return pg if _is_valid_tp_group_pg(mapping, pg) else None
     parent = mpi_comm()
-    if (parent is not None and bool(tp_group) and len(tp_group) == tp_size
-            and parent.Get_size() == tp_size
+    if (_is_valid_mpi_tp_group(mapping, parent) and parent.Get_size() == tp_size
             and tp_group == tuple(range(tp_size))
             and hasattr(parent, "Get_rank") and hasattr(parent, "allreduce")
             and parent.Get_rank() == getattr(mapping, "tp_rank", -1)):
@@ -388,22 +443,25 @@ def _resolve_tp_collective_comm(mapping: Mapping) -> Tuple[Any, bool]:
         return borrowed, False
     if mpi_disabled():
         return None, False
+    parent = mpi_comm()
+    if not _is_valid_mpi_tp_membership(mapping, parent):
+        return None, False
     tp_size = getattr(mapping, "tp_size", 1)
     tp_group = tuple(getattr(mapping, "tp_group", ()))
-    parent = mpi_comm()
-    parent_valid = (parent is not None and bool(tp_group)
-                    and len(tp_group) == tp_size
-                    and parent.Get_size() >= len(tp_group)
-                    and min(tp_group) >= 0
-                    and max(tp_group) < parent.Get_size())
-    if not parent_valid:
-        return None, False
-    return _get_mnnvl_workspace_comm(mapping), True
+    if (parent.Get_size() == tp_size and tp_group == tuple(range(tp_size))
+            and hasattr(parent, "Get_rank") and hasattr(parent, "allreduce")):
+        return parent, False
+    return _create_mpi_tp_group_comm(parent, list(tp_group)), True
+
+
+_AUTO_PROBE_ERROR_FALLBACK: ContextVar[bool] = ContextVar(
+    "_AUTO_PROBE_ERROR_FALLBACK", default=False)
 
 
 def _tp_group_agree_or_raise(mapping: Mapping,
                              local_probe: typing.Callable[[], bool],
-                             error_context: str) -> bool:
+                             error_context: str,
+                             mode_bit: Optional[bool] = None) -> bool:
     """Evaluate ``local_probe`` across ``mapping``'s TP group with consistent participation.
 
     Every rank in the TP group enters the collective whether ``local_probe`` returns True,
@@ -416,25 +474,57 @@ def _tp_group_agree_or_raise(mapping: Mapping,
         return bool(local_probe())
 
     local_ok = False
-    local_err: Optional[Exception] = None
+    capture_err: Optional[Exception] = None
+    probe_err: Optional[Exception] = None
     try:
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing(
         ):
-            raise RuntimeError(
+            capture_err = RuntimeError(
                 f"{error_context} must run outside CUDA-graph capture")
-        local_ok = bool(local_probe())
     except Exception as exc:
-        local_err = exc
+        capture_err = exc
+    if capture_err is None:
+        try:
+            local_ok = bool(local_probe())
+        except Exception as exc:
+            probe_err = exc
 
     comm, owns_comm = _resolve_tp_collective_comm(mapping)
     if comm is None:
-        if local_err is not None:
-            raise local_err
+        err = capture_err if capture_err is not None else probe_err
+        if err is not None:
+            raise err
         return False
+
+    # Only once a real TP collective communicator exists may AUTO turn an optional capability
+    # probe failure into a coordinated decline vote (0). Capture errors and non-AUTO callers
+    # preserve their original exception and vote negative.
+    if capture_err is not None:
+        local_err: Optional[Exception] = capture_err
+    elif probe_err is not None and _AUTO_PROBE_ERROR_FALLBACK.get():
+        logger.debug(
+            f"{error_context} probe failed ({probe_err!r}); falling back.")
+        local_err = None
+        local_ok = False
+    else:
+        local_err = probe_err
+
+    if not mpi_disabled() and not _mpi_tp_rank_matches(mapping, mpi_comm()):
+        local_ok = False
 
     try:
         size = _mnnvl_workspace_size(comm)
-        vote = -(size + 1) if local_err is not None else (1 if local_ok else 0)
+        if mode_bit is None:
+            vote = -(size + 1) if local_err is not None else (
+                1 if local_ok else 0)
+        else:
+            base = size + 1
+            if local_err is not None:
+                vote = -(base * base)
+            elif not local_ok:
+                vote = 0
+            else:
+                vote = base if mode_bit else 1
         total = _mnnvl_workspace_allreduce_int(comm, vote)
     finally:
         if owns_comm and hasattr(comm, "Free"):
@@ -444,7 +534,10 @@ def _tp_group_agree_or_raise(mapping: Mapping,
         if local_err is not None:
             raise local_err
         raise RuntimeError(f"{error_context} failed on another TP rank")
-    return total == size
+    if mode_bit is None:
+        return total == size
+    base = size + 1
+    return total == size or total == size * base
 
 
 def mcast_group_supported(mapping: Mapping,
@@ -456,6 +549,7 @@ def mcast_group_supported(mapping: Mapping,
         mapping,
         lambda: mcast_device_supported(_mnnvl_device_index(mapping), fabric),
         "mcast_group_supported",
+        mode_bit=fabric,
     )
 
 
@@ -1246,6 +1340,14 @@ class MNNVLAllReduce(nn.Module):
                  local_only: bool = False) -> bool:
         """Whether MNNVL AllReduce can and should be used for this mapping.
 
+        When ``require_multicast=True``, ``local_only=False``, ``mapping.tp_size > 1``,
+        ``not mapping.enable_attention_dp``, and ``(explicitly_requested or
+        mapping.is_multi_node())`` holds, this performs a blocking TP-group collective
+        (``_tp_group_agree_or_raise``): every participating rank must supply the same valid
+        ``mapping.tp_group`` membership and call ``is_mnnvl`` in the same order outside
+        CUDA-graph capture (otherwise pass ``local_only=True`` and reconcile across ranks
+        externally).
+
         Args:
             explicitly_requested: True when the caller asked for AllReduceStrategy.MNNVL by name
                 rather than letting AUTO decide. AUTO only opts in when the group spans nodes,
@@ -1284,6 +1386,7 @@ class MNNVLAllReduce(nn.Module):
             mapping,
             _local_eligible,
             "MNNVLAllReduce.is_mnnvl",
+            mode_bit=fabric,
         )
 
     @staticmethod
@@ -1747,10 +1850,19 @@ class AllReduce(nn.Module):
             if self.strategy in (AllReduceStrategy.AUTO,
                                  AllReduceStrategy.MNNVL):
                 # Try to initialize MNNVL
-                if MNNVLAllReduce.is_mnnvl(self.mapping,
-                                           dtype,
-                                           explicitly_requested=self.strategy ==
-                                           AllReduceStrategy.MNNVL):
+                if self.strategy == AllReduceStrategy.AUTO:
+                    # Only a completed TP agreement vote observing a local probe failure falls
+                    # back under AUTO; vote transport errors and explicit MNNVL errors propagate.
+                    token = _AUTO_PROBE_ERROR_FALLBACK.set(True)
+                    try:
+                        use_mnnvl = MNNVLAllReduce.is_mnnvl(
+                            self.mapping, dtype, explicitly_requested=False)
+                    finally:
+                        _AUTO_PROBE_ERROR_FALLBACK.reset(token)
+                else:
+                    use_mnnvl = MNNVLAllReduce.is_mnnvl(
+                        self.mapping, dtype, explicitly_requested=True)
+                if use_mnnvl:
                     # ALWAYS capture the exception when creating this instance
                     try:
                         self.mnnvl_allreduce = MNNVLAllReduce(

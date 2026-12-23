@@ -5216,7 +5216,11 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         to the BF16 weight bit for bit; otherwise (or for a head the fused verify does not read) nothing is kept and
         the head's own GEMM runs."""
         self._m3_target_head = None
-        if not _sharded_head(lm_head) or not m3_target_head_kernel.head_supported(lm_head):
+        if (
+            not self._mc_supported
+            or not _sharded_head(lm_head)
+            or not m3_target_head_kernel.head_supported(lm_head)
+        ):
             return False
         head = m3_target_head_kernel.prepare_head(lm_head)
         self._m3_target_head = head

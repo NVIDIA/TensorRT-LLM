@@ -186,6 +186,9 @@ class FullWorldMpiParent:
     def allreduce(self, value: int) -> int:
         return self._group.allreduce(value)
 
+    def Free(self) -> None:  # noqa: N802
+        self._group.Free()
+
     @property
     def allreduce_calls(self) -> int:
         return self._group.allreduce_calls

@@ -29,6 +29,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSABackendForwardArgs
 from tensorrt_llm._torch.distributed import AllReduceFusionOp, AllReduceParams
+from tensorrt_llm._torch.distributed.ops import mcast_group_supported
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
@@ -278,7 +279,19 @@ class DecodeTarget:
             else None
         )
         self._hist_buffers = None
-        self._logits_workspace = LamportExchangeWorkspace(self.mapping, _LOGITS_EXCHANGE_BYTES)
+        # TP8/TP16 require multicast and are gated in glm_moe_dsa/routing.py before import.
+        # TP4 runs IPC decode and only uses multicast for LamportExchangeWorkspace (which selects
+        # fabric handles via is_multi_node(), not TRTLLM_FORCE_MNNVL_AR) and optional MTP draft.
+        self._logits_mc_supported = (
+            mcast_group_supported(self.mapping, use_fabric_handle=self.mapping.is_multi_node())
+            if self.mapping.tp_size == 4
+            else True
+        )
+        self._logits_workspace = (
+            LamportExchangeWorkspace(self.mapping, _LOGITS_EXCHANGE_BYTES)
+            if self._logits_mc_supported
+            else None
+        )
         self._k_tail_stream = torch.cuda.Stream()
         self._k_tail_fork = torch.cuda.Event()
         self._k_tail_done = torch.cuda.Event()
@@ -695,7 +708,8 @@ class DecodeTarget:
         rows = hidden_states.shape[0]
         weight = lm_head.weight
         if (
-            not 1 <= rows <= 24
+            self._logits_workspace is None
+            or not 1 <= rows <= 24
             or torch.compiler.is_compiling()
             or weight.shape[0] * self.mapping.tp_size != lm_head.num_embeddings
         ):
@@ -1721,10 +1735,18 @@ class Glm52Nvfp4Sm107LowLatencyCore(Glm52Model):
             self.post_load_weights()
         if self.model_config.mapping.tp_size in (4, 8):
             decode = self._decode
-            decode._check_attention(layer)
-            decode._check_shared_expert(layer)
-            decode._fold_attention_weights(layer)
-            decode._small_batch_draft = build_small_batch_draft(decode, layer, lm_head, weights)
+            if self.model_config.mapping.tp_size == 4 and not decode._logits_mc_supported:
+                decode._small_batch_draft = None
+                return
+
+            def _prepare_draft_layer() -> None:
+                decode._check_attention(layer)
+                decode._check_shared_expert(layer)
+                decode._fold_attention_weights(layer)
+
+            decode._small_batch_draft = build_small_batch_draft(
+                decode, layer, lm_head, weights, prepare_layer=_prepare_draft_layer
+            )
         else:
             self._decode.build_draft(layer, lm_head, weights)
 
