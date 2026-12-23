@@ -1616,10 +1616,13 @@ class ConversationAwareADPRouter(ADPRouter):
             )
         tp_size = len(all_rank_states)
         num_active = [0] * tp_size
+        capacity = 0
         for state in all_rank_states:
             num_active[state.rank] = state.num_active_requests
+            capacity += max(0, max_num_active_requests - state.num_active_requests)
         ages = self._home_wait_age
-        budget = max_new_requests
+        limit = max_new_requests
+        admitted = 0
         chosen_idx: List[int] = []
         placement: Dict[int, int] = {}
         # Admission group of the request last examined, and the home ranks of the requests held in it.
@@ -1645,14 +1648,18 @@ class ConversationAwareADPRouter(ADPRouter):
                     group = groups[idx]
                     if held_homes:
                         for rank in held_homes:
+                            capacity -= max(0, max_num_active_requests - num_active[rank])
                             num_active[rank] = max(num_active[rank], max_num_active_requests)
+                        # A held home reduces physical capacity. The caller's limit
+                        # may already be smaller, and unplanned requests also use slots.
+                        limit = min(max_new_requests, capacity)
                         blocked |= held_homes
                         held_homes.clear()
                         if all(n >= max_num_active_requests for n in num_active):
                             stopped = True
                             break
                 need = 1 + (len(item.child_req_ids) if item.child_req_ids else 0)
-                if need > budget or passed >= self.HOME_WAIT_MAX_PASSED:
+                if admitted + need > limit or passed >= self.HOME_WAIT_MAX_PASSED:
                     stopped = True
                     break
                 conv_id = self._conversation_id(item)
@@ -1661,13 +1668,13 @@ class ConversationAwareADPRouter(ADPRouter):
                     # Not bound: admitted as without home-wait (an explicit strict rank needs room; without it, set
                     # aside as by the base pop).
                     if can_process_attention_dp_request(item, num_active, max_num_active_requests):
-                        budget -= need
+                        admitted += need
                         chosen_idx.append(idx)
                         if blocked:
                             avoid[item.id] = frozenset(blocked)
                 elif num_active[home] + need <= max_num_active_requests:
                     num_active[home] += need
-                    budget -= need
+                    admitted += need
                     placement[item.id] = home
                     chosen_idx.append(idx)
                 else:
@@ -1680,7 +1687,7 @@ class ConversationAwareADPRouter(ADPRouter):
                     if need > max_num_active_requests or (
                         other_room and ages.get(item.id, 0) >= self._home_wait_rounds
                     ):
-                        budget -= need
+                        admitted += need
                         chosen_idx.append(idx)
                         if blocked:
                             avoid[item.id] = frozenset(blocked)
@@ -1690,7 +1697,7 @@ class ConversationAwareADPRouter(ADPRouter):
                         held_homes.add(home)
                         passed += 1
                 idx += 1
-            if stopped or len(window) < size or budget <= 0:
+            if stopped or len(window) < size or admitted >= limit:
                 break
             if all(n >= max_num_active_requests for n in num_active):
                 break

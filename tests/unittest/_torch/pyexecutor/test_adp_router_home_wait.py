@@ -300,6 +300,41 @@ def test_continuous_priorities_do_not_block_other_ranks():
     assert [x.id for x in queue] == [4]
 
 
+def test_unbound_requests_share_only_the_capacity_outside_a_held_home():
+    router = _router(tp_size=2)
+    _bind(router, {"A": 0}, tp_size=2, cap=4)
+    queue = PriorityWaitingQueue()
+    queue.add_requests(
+        [
+            _item(1, "A", priority=0.9, children=1),
+            _item(2, "B", priority=0.5),
+            _item(3, "C", priority=0.5),
+        ]
+    )
+
+    assert _round(router, queue, [3, 3], 4) == {2: 1}
+    assert [item.id for item in queue] == [1, 3]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("max_new", [2, 3])
+def test_held_home_counts_earlier_admissions_once(strict, max_new):
+    router = _router(tp_size=2)
+    _bind(router, {"A": 0}, tp_size=2, cap=4)
+    queue = PriorityWaitingQueue()
+    queue.add_requests(
+        [
+            _item(2, "A", priority=0.9, children=1),
+            _item(1, "B", target=1, relax=not strict, priority=0.9),
+            _item(3, "C", priority=0.5),
+            _item(4, "D", priority=0.5),
+        ]
+    )
+
+    assert _round(router, queue, [3, 2], 4, max_new=max_new) == {1: 1, 3: 1}
+    assert [item.id for item in queue] == [2, 4]
+
+
 def test_an_aged_lower_priority_request_does_not_take_a_held_requests_home():
     """Once aged, a lower-priority request is admitted unplanned; route_requests must still keep it off the home rank
     of a higher-priority request held in the same round, so each rank admits in priority order."""
