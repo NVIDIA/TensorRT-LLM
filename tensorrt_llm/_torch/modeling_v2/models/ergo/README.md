@@ -163,30 +163,37 @@ launcher requires equal attention TP sizes for explicit draft sharing.
 The TP4 context worker stores two KV heads per rank. The TP8 generation
 worker receives one per rank. Both managers must support resharding the draft KV layers.
 
-Use the worker settings above in `context.yaml` and `generation.yaml`.
-Set `cache_transceiver_config.backend: NIXL` and
-`cache_transceiver_config.transceiver_runtime: PYTHON` in both files.
-Set `prefill_cuda_graph_backend` to `breakable` for context and `disabled` for generation.
+In both `context.yaml` and `generation.yaml`, set `gpus_per_node: 4`
+and choose a `max_batch_size` within the worker's limit above.
+Under `cache_transceiver_config`, set `backend: NIXL` and
+`transceiver_runtime: PYTHON`. Keep `kv_transfer_timeout_ms` positive.
+Set `prefill_cuda_graph_backend` to `breakable` for TP4 context and `disabled`
+for TP8 generation. Pass `--server_role` so the server forwards the role
+to MPI workers during model selection.
+
 Set `MODEL` to the local checkpoint directory. Run the following commands in
 separate Slurm allocations with access to the checkpoint and drafter.
 
 ```bash
 # Context, one tray
-TRTLLM_DISAGG_ROLE=context TRTLLM_DISAGG_SHARED_DRAFT_KV=1 TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8 \
+TRTLLM_DISAGG_SHARED_DRAFT_KV=1 TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8 \
   srun -N1 -n4 --ntasks-per-node=4 --mpi=pmix trtllm-llmapi-launch trtllm-serve "$MODEL" \
-  --tp_size 4 --ep_size 4 --host 0.0.0.0 --port 8001 --config context.yaml
+  --server_role CONTEXT --tp_size 4 --ep_size 4 --host 0.0.0.0 --port 8001 --config context.yaml
 
 # Generation, two trays
-TRTLLM_DISAGG_ROLE=generation TRTLLM_DISAGG_SHARED_DRAFT_KV=1 TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8 \
+TRTLLM_DISAGG_SHARED_DRAFT_KV=1 TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8 \
   srun -N2 -n8 --ntasks-per-node=4 --mpi=pmix trtllm-llmapi-launch trtllm-serve "$MODEL" \
-  --tp_size 8 --ep_size 8 --host 0.0.0.0 --port 8002 --config generation.yaml
+  --server_role GENERATION --tp_size 8 --ep_size 8 --host 0.0.0.0 --port 8002 --config generation.yaml
 ```
 
 Point the [disaggregated frontend](../../../../../docs/source/features/disagg-serving.md#trtllm-serve)
 at the two server URLs. Start it with `trtllm-serve disaggregated --config disagg.yaml`.
-For separate Dynamo workers, set the same role and KV controls on each worker.
+For separate Dynamo workers, set `TRTLLM_DISAGG_ROLE` to `context` or
+`generation` and apply the same KV settings to all ranks of each worker.
 
-**Attention DP.** Each rank holds all eight KV heads for its requests.
+**Attention DP.** Set `enable_attention_dp: true` and
+`prefill_cuda_graph_backend: disabled` on both DP8 context and DP16 generation
+workers. Each rank holds all eight KV heads for its requests.
 Size the host cache per rank. Keep window recovery disabled. With KV-aware
 routing, the DP8 context worker prefers a rank with a long cached prefix
 when that rank has a free slot. With `all_reusable` block reuse and a positive
