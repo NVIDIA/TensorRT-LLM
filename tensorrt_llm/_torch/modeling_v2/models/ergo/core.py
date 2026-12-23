@@ -105,6 +105,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import mnnvl_workspace_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 from tensorrt_llm._torch.models.modeling_speculative import (
     SpecDecOneEngineForCausalLM,
@@ -453,6 +454,8 @@ class _TargetEmbedding(nn.Module):
 
 
 class ErgoDecoder(DecoderModel):
+    _shared_group: list[int] | None = None
+
     def __init__(
         self,
         model_config: ModelConfig,
@@ -518,7 +521,7 @@ class ErgoDecoder(DecoderModel):
         if prepare_global_attention is not None:
             self._declare_global_storage()
 
-        self.dims = _weights.MODEL_WEIGHTS.dims(self)
+        self.dims = _weights.MODEL_WEIGHTS.dims(self, self._shared_group)
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
         if model_config.moe_load_balancer is not None:
             from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbSlots
@@ -1200,13 +1203,15 @@ class LayerTarget:
         dtype = d.dtype
 
         pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
-        # Both branches read the normalized rows. Under attention DP the shared
-        # expert runs on local rows while the main stream gathers the routed rows.
+        group = core._shared_group
         joint = self._shared_projection if captured and pdl else None
         if joint is not None and num_tokens not in joint.rows:
             joint = None
         # The fused context exchange requires full device residency on every rank.
         side = self._shared_stream if joint is None and context_plan is None else None
+        if group is not None and (core.comm is None or self._dp_verify_experts is None):
+            # Serialize the pair and world collectives when both use NCCL.
+            side = None
         if side is not None and not self._overlap_shared(
             num_tokens, dp_sizes, captured, collective
         ):
@@ -1223,11 +1228,17 @@ class LayerTarget:
         routes = None
         fused_prefill = self._tp16_prefill and num_tokens > 0
         with torch.cuda.stream(side) if side is not None else nullcontext():
+            sizes = None
+            shared_input = x
+            if group is not None:
+                sizes = [dp_sizes[r] for r in group] if dp_sizes is not None else None
+                shared_input = allgather(x, sizes, group)
             up = (
                 L.shared_up
                 if joint is not None
-                else self._project(x, L.shared_up, "shared_up", captured, pdl)
+                else self._project(shared_input, L.shared_up, "shared_up", captured, pdl)
             )
+            del shared_input
             if fused_prefill or joint is not None:
                 ids, weights, up = ergo_prefill_router(
                     x,
@@ -1245,6 +1256,10 @@ class LayerTarget:
                 shared = ergo_decode_projection(
                     up, L.shared_down, "shared_down", joint, captured, pdl
                 )
+            elif group is not None:
+                partial = cublas_mm(up, L.shared_down, out_dtype=torch.float32)
+                shared = reducescatter(partial, sizes, group).to(dtype)
+                del partial
             else:
                 shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
         # The DP exchange routes local rows and sends each row to its expert owners.
@@ -1693,7 +1708,9 @@ class StagedDecoder(ErgoDecoder):
         mixed_global: bool,
         share_heads: bool = False,
         generation_only: bool = False,
+        shared_group: list[int] | None = None,
     ) -> None:
+        self._shared_group = shared_group
         super().__init__(model_config, step_targets=step_targets)
         self._mixed_global = mixed_global
         self._share_heads = share_heads

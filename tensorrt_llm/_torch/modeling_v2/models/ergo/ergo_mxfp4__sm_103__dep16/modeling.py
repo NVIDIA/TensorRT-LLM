@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 from ..core import (
@@ -143,6 +145,40 @@ class ModelingV2ErgoDep16(ErgoModel):
     step_targets = (PlainPrefillTarget, PlainDecodeTarget)
 
 
+def _shared_expert_group(config: ModelConfig) -> list[int] | None:
+    """Use a fixed shared-expert partition for the lifetime of the generation worker."""
+    mapping = config.mapping
+    if (
+        not mapping.enable_attention_dp
+        or mapping.world_size != 16
+        or mapping.tp_size != 16
+        or mapping.gpus_per_node != 4
+        or mpi_disabled()
+    ):
+        return None
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import nvlink_domain_error
+
+    comm = MnnvlMemory.get_comm(mapping)
+    enabled = (
+        comm.Get_size() == 16
+        and comm.Get_rank() == mapping.rank == mapping.tp_rank
+        and get_env_enable_pdl()
+        and config.use_cuda_graph
+        and config.moe_load_balancer is None
+        and config.pretrained_config is not None
+        and config.pretrained_config.shared_intermediate_size == 8192
+        and not os.environ.get("TRTLLM_FORCE_COMM_METHOD")
+        and not torch.are_deterministic_algorithms_enabled()
+        and os.environ.get("FORCE_DETERMINISTIC") != "1"
+        and os.environ.get("TLLM_FAULT_TOLERANCE_MODE") != "1"
+    )
+    if not all(comm.allgather(enabled)) or nvlink_domain_error(comm)[0] is not None:
+        return None
+    first = mapping.rank // 2 * 2
+    return list(range(first, first + 2))
+
+
 class ModelingV2ErgoPagedAttentionDP(PagedModel):
     """Use compact prefill scratch for generation and allow larger direct requests."""
 
@@ -186,5 +222,9 @@ class ModelingV2ErgoPagedAttentionDP(PagedModel):
     @classmethod
     def _build_decoder(cls, model_config: ModelConfig) -> StagedDecoder:
         return StagedDecoder(
-            model_config, step_targets=cls.step_targets, mixed_global=True, generation_only=True
+            model_config,
+            step_targets=cls.step_targets,
+            mixed_global=True,
+            generation_only=True,
+            shared_group=_shared_expert_group(model_config),
         )
