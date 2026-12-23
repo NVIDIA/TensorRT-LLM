@@ -2676,6 +2676,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not manager.context_prefetch_block_limit:
             self.context_prefetch_candidates = None
             return
+        counters = self._prefetch_hold_counters
         room = manager.context_prefetch_block_room()
         picked: RequestList = []
         left = self.max_num_tokens
@@ -2697,6 +2698,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     blocked_by_wait = True
                     break
                 if rid in demoted_ids:
+                    counters["demoted"] += 1
                     continue
                 if rid in scheduled or not req.is_first_context_chunk:
                     remaining = req.context_remaining_length - (
@@ -2714,12 +2716,26 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 if not manager.has_context_prefetch(rid):
                     req_blocks = self._prefetch_blocks_for(req)
-                    if 0 < req_blocks <= room:
+                    if req_blocks <= 0:
+                        counters["unclaimable"] += 1
+                    elif req_blocks > room:
+                        counters["over_block_budget"] += 1
+                    else:
                         picked.append(req)
                         room -= req_blocks
                 if left is not None:
                     left -= self._prefetch_estimate(req)
-        counters = self._prefetch_hold_counters
+        if not picked:
+            if blocked_by_wait:
+                counters["prefix_wait"] += 1
+            elif room <= 0:
+                counters["no_room"] += 1
+            elif seats <= 0:
+                counters["no_seats"] += 1
+            elif left is not None and left <= 0:
+                counters["no_tokens"] += 1
+            else:
+                counters["no_candidate"] += 1
         counters["passes"] += 1
         counters["picked"] += len(picked)
         if counters["passes"] % _PREFETCH_HOLD_LOG_EVERY == 0:

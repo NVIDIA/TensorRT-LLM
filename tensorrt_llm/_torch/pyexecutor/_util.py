@@ -6146,13 +6146,14 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
         "shortfall means one of them was re-derived from max_batch_size.")
 
 
-def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
+def _disagg_role(llm_args: Optional[TorchLlmArgs],
+                 *,
+                 default: Optional[str] = "generation") -> Optional[str]:
     overrides = llm_args.env_overrides if llm_args is not None else None
     role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
     if role is None:
         role = os.environ.get("TRTLLM_DISAGG_ROLE")
-    return "context" if normalize_disagg_role(
-        role) == "context" else "generation"
+    return normalize_disagg_role(role) or default
 
 
 def create_py_executor_resources(
@@ -6436,13 +6437,13 @@ def create_py_executor_resources(
             "needs the KV cache manager V2 scheduler")
     gen_handoff_seat = (scheduler_config is not None
                         and scheduler_config.gen_handoff_seat)
-    if gen_handoff_seat and not (isinstance(kv_cache_manager, KVCacheManagerV2)
-                                 and is_disagg and _disagg_role(llm_args)
-                                 == "generation" and not mapping.has_pp()
-                                 and not mapping.enable_attention_dp):
+    if gen_handoff_seat and not (
+            isinstance(kv_cache_manager, KVCacheManagerV2) and is_disagg
+            and _disagg_role(llm_args, default=None) == "generation"
+            and not mapping.has_pp() and not mapping.enable_attention_dp):
         logger.warning(
             "scheduler_config.gen_handoff_seat is ignored: it needs a "
-            "disaggregated generation server, the KV cache manager V2 scheduler, no "
+            "disaggregated server with an explicit generation role, the KV cache manager V2 scheduler, no "
             "pipeline parallelism and no attention DP")
         gen_handoff_seat = False
     gen_init_pause_after_release = (

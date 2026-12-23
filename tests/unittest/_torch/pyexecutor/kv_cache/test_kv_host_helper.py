@@ -795,22 +795,12 @@ def test_stopping_the_helper_surfaces_pending_error_without_releases() -> None:
     assert manager._host_helper is None and helper._stopped
 
 
-@pytest.mark.parametrize("offsets", [[], [2, 5]])
-def test_committed_prompt_depth_returns_zero_for_recurrent_caches(offsets) -> None:
-    from types import SimpleNamespace
-
+def test_committed_prompt_depth_returns_zero_for_recurrent_caches() -> None:
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
         MambaHybridCacheManagerV2,
     )
 
     mgr = object.__new__(MambaHybridCacheManagerV2)
-    mgr.kv_cache_config = SimpleNamespace(
-        enable_block_reuse=True,
-        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=offsets),
-    )
-    mgr._has_cp_helix = False
-    mgr._ledger_tokens_per_block = 128
-    mgr._attention_cache_layout_policy = None
     assert mgr.committed_prompt_depth(258) == 0
 
 

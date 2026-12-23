@@ -3787,19 +3787,6 @@ class TestDeadlockDetection:
         out = sched.schedule_request(reqs, set())
         assert ids(out.failed_requests) == [req.py_request_id for req in reqs]
 
-    def test_handoff_retry_does_not_change_the_newest_stall_victim(self):
-        mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
-        sched = make_scheduler(
-            mgr, max_batch_size=2, gen_handoff_seat=True, enable_recompute_pause=False
-        )
-        sched._DEADLOCK_STALL_ITERS = 2
-        reqs = [make_gen_request(11), make_gen_request(22)]
-        for _ in range(len(reqs) + sched._DEADLOCK_STALL_ITERS - 1):
-            assert not sched.schedule_request(reqs, set()).failed_requests
-        out = sched.schedule_request(reqs, set())
-        assert mgr.try_allocate_generation.call_args.args[0] is reqs[1]
-        assert ids(out.failed_requests) == [22]
-
     def test_two_context_init_failures_do_not_poison_the_next_request(self):
         mgr = make_kv_cache_manager(
             resize_context_fn=lambda req, n: req.py_request_id == 2,
@@ -5024,6 +5011,8 @@ class TestGenHandoffSeat:
         out = sched.schedule_request(requests, set())
         assert not out.generation_requests and out.paused_requests
         assert ids(out.failed_requests) == [33]
+        if not received:
+            assert mgr.try_allocate_generation.call_args.args[0] is requests[-1]
         assert sched._stalled_schedules == 0
 
     def test_non_stop_empty_pass_does_not_reset_handoff_rotation(self):
@@ -7953,124 +7942,6 @@ class TestLongContextDemotion:
             assert ids(out.recompute_paused_requests) == [long_id]
 
 
-class TestContextDemoteProbe:
-    """context_demotion_probe: a request without a router estimate is measured by
-    the scheduler's reuse probe, once while it waits, instead of never being demoted."""
-
-    def _make(self, probe=True, reused=None, prepared_remaining=None, **demote):
-        """`reused`: probe result per request id. `prepared_remaining`: the exact
-        remainder prepare_context leaves per request id (its claimed reuse)."""
-        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
-        reused = reused or {}
-        prepared_remaining = prepared_remaining or {}
-
-        def prepare(req, reuse_limit=None):
-            if req.py_request_id in prepared_remaining:
-                req.context_remaining_length = prepared_remaining[req.py_request_id]
-            return True
-
-        mgr.prepare_context.side_effect = prepare
-        mgr.probe_context_reuse.side_effect = lambda req: reused.get(req.py_request_id)
-        demote.setdefault("context_demote_uncached_tokens", 1024)
-        demote.setdefault("context_demote_max_iters", 0)
-        with patch.dict("os.environ", {"TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS": "0"}):
-            sched = make_scheduler(
-                mgr,
-                max_num_tokens=1024,
-                ctx_chunk_config=(None, 64),
-                context_demotion_probe=probe,
-                **demote,
-            )
-        return sched, mgr
-
-    def _req(self, request_id, remaining, kv_start=0):
-        req = make_ctx_request(
-            request_id, context_remaining_length=remaining, is_first_context_chunk=kv_start == 0
-        )
-        req.context_current_position = kv_start
-        req.py_uncached_prefill_tokens = None  # no conversation router
-        req.py_uncached_prefill_probed = False
-        return req
-
-    def _probes_of(self, mgr, request_id):
-        return [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list].count(
-            request_id
-        )
-
-    def test_probe_is_inactive_without_demotion(self):
-        sched, mgr = self._make(reused={1: 9_800}, context_demote_uncached_tokens=0)
-        long_req, forked = self._req(0, 10_000), self._req(1, 10_000)
-        out = sched.schedule_request([long_req, forked], set())
-        assert ids(out.context_requests) == [0]
-        mgr.probe_context_reuse.assert_not_called()
-
-    def test_probe_demotes_a_request_without_an_estimate(self):
-        """Neither request has an estimate; the probe finds 9800 of the second's
-        10000 tokens cached, so the first one goes behind it."""
-        sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 200})
-        long_req, forked = self._req(0, 10_000), self._req(1, 10_000)
-        out = sched.schedule_request([long_req, forked], set())
-        assert ids(out.context_requests) == [1, 0]
-        assert forked.context_chunk_size == 200
-        assert long_req.context_chunk_size == 768  # leftover 824, rounded to the chunk unit
-        assert long_req.py_uncached_prefill_tokens == 10_000
-        assert long_req.py_uncached_prefill_probed is True
-
-    def test_one_probe_per_waiting_request_bounded_by_max_iters(self):
-        """Behind short requests that fill the budget, a long request without an
-        estimate is demoted context_demote_max_iters iterations, then let
-        through, and is probed once in all."""
-        sched, mgr = self._make(reused={0: 0}, context_demote_max_iters=2)
-        long_req = self._req(0, 10_000)
-        for iteration in range(1, 4):
-            short = self._req(100 + iteration, 1024)  # at the threshold: short
-            out = sched.schedule_request([long_req, short], set())
-            assert ids(out.context_requests) == ([0] if iteration == 3 else [100 + iteration])
-        assert long_req.context_chunk_size == 1024
-        assert self._probes_of(mgr, 0) == 1
-        assert 0 in sched._ctx_demote_released
-
-    def test_started_prefill_is_judged_by_its_exact_remainder(self):
-        sched, mgr = self._make()
-        tail, short = self._req(0, 512, kv_start=9_600), self._req(1, 256)
-        out = sched.schedule_request([tail, short], set())
-        assert ids(out.context_requests) == [0, 1]
-        still_long = self._req(2, 5_000, kv_start=5_000)
-        out = sched.schedule_request([still_long, short], set())
-        assert ids(out.context_requests) == [1, 2]
-        assert self._probes_of(mgr, 0) == self._probes_of(mgr, 2) == 0
-
-    def test_probed_request_is_judged_by_its_remainder_once_started(self):
-        """The probe taken while a request waited is not reused once its prefill
-        has started: a short remainder keeps the request's arrival order."""
-        sched, mgr = self._make(reused={0: 0})
-        long_req = self._req(0, 10_000)
-        assert ids(sched.schedule_request([long_req], set()).context_requests) == [0]
-        assert long_req.py_uncached_prefill_tokens == 10_000
-        long_req.context_current_position = 9_600
-        long_req.context_remaining_length = 400
-        long_req.is_first_context_chunk = False
-        out = sched.schedule_request([long_req, self._req(1, 256)], set())
-        assert ids(out.context_requests) == [0, 1]
-        assert self._probes_of(mgr, 0) == 1
-
-    def test_nonexact_waiter_reuses_its_probe_until_admission(self):
-        """Preparation claims the published prefix without a second ranking walk."""
-        reused = {1: 0}
-        sched, mgr = self._make(reused=reused, prepared_remaining={1: 200})
-        waits = {1: None}
-        sched._prefix_wait_planner = Mock()
-        sched._prefix_wait_planner.plan.side_effect = lambda reqs: dict(waits)
-        waiting = self._req(1, 10_000)
-        assert ids(sched.schedule_request([waiting], set()).context_requests) == []
-        reused[1] = 9_800
-        waits.clear()
-        out = sched.schedule_request([waiting], set())
-        assert ids(out.context_requests) == [1]
-        assert waiting.context_chunk_size == 200
-        assert self._probes_of(mgr, 1) == 1
-
-
 # ===========================================================================
 # Shortest-uncached-first context order and its starvation limit
 # ===========================================================================
@@ -8776,6 +8647,7 @@ class TestContextPrefetchHold:
         out = sched.schedule_request([long_req, running, older, newer], set())
         assert ids(out.context_requests) == [1]
         assert ids(sched.context_prefetch_candidates) == [2]
+        assert sched._prefetch_hold_counters["over_block_budget"] == 1
 
     def test_no_candidates_without_room(self):
         sched, _ = self._make(room=0, max_num_tokens=1024)
@@ -8783,6 +8655,7 @@ class TestContextPrefetchHold:
         out = sched.schedule_request([long_req, running, waiting], set())
         assert ids(out.context_requests) == [1]
         assert sched.context_prefetch_candidates == []
+        assert sched._prefetch_hold_counters["no_room"] == 1
 
     def test_candidates_are_what_the_next_pass_admits(self):
         """Demoted and prefix-waiting requests are not picked; one already prefetched takes
@@ -9376,9 +9249,19 @@ class TestContextChunkCap:
 class TestLongContextDemotionProbe:
     """context_demotion_probe: unrouted context servers probe uncached prefill once."""
 
-    def _make(self, probe=True, exact=False, reused=None, **demote):
+    def _make(self, probe=True, exact=False, reused=None, prepared_remaining=None, **demote):
+        """`reused`: probe result per request id. `prepared_remaining`: the exact
+        remainder prepare_context leaves per request id (its claimed reuse)."""
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
         reused = reused or {}
+        prepared_remaining = prepared_remaining or {}
+
+        def prepare(req, reuse_limit=None):
+            if req.py_request_id in prepared_remaining:
+                req.context_remaining_length = prepared_remaining[req.py_request_id]
+            return True
+
+        mgr.prepare_context.side_effect = prepare
         mgr.probe_context_reuse.side_effect = lambda req: reused.get(req.py_request_id)
         demote.setdefault("context_demote_uncached_tokens", 1024)
         demote.setdefault("context_demote_max_iters", 0)
@@ -9393,13 +9276,81 @@ class TestLongContextDemotionProbe:
             )
         return sched, mgr
 
-    def _req(self, request_id, remaining, estimate=None, prompt_len=None):
+    def _req(self, request_id, remaining, estimate=None, prompt_len=None, kv_start=0):
         req = make_ctx_request(
-            request_id, context_remaining_length=remaining, prompt_len=prompt_len
+            request_id,
+            context_remaining_length=remaining,
+            prompt_len=prompt_len,
+            is_first_context_chunk=kv_start == 0,
         )
+        req.context_current_position = kv_start
         req.py_uncached_prefill_tokens = estimate
         req.py_uncached_prefill_probed = False
         return req
+
+    def _probes_of(self, mgr, request_id):
+        return [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list].count(
+            request_id
+        )
+
+    def test_probe_is_inactive_without_demotion(self):
+        sched, mgr = self._make(reused={1: 9_800}, context_demote_uncached_tokens=0)
+        long_req, forked = self._req(0, 10_000), self._req(1, 10_000)
+        out = sched.schedule_request([long_req, forked], set())
+        assert ids(out.context_requests) == [0]
+        mgr.probe_context_reuse.assert_not_called()
+
+    def test_probe_demotes_a_request_without_an_estimate(self):
+        """Neither request has an estimate; the probe finds 9800 of the second's
+        10000 tokens cached, so the first one goes behind it."""
+        sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 200})
+        long_req, forked = self._req(0, 10_000), self._req(1, 10_000)
+        out = sched.schedule_request([long_req, forked], set())
+        assert ids(out.context_requests) == [1, 0]
+        assert forked.context_chunk_size == 200
+        assert long_req.context_chunk_size == 768  # leftover 824, rounded to the chunk unit
+        assert long_req.py_uncached_prefill_tokens == 10_000
+        assert long_req.py_uncached_prefill_probed is True
+
+    def test_started_prefill_is_judged_by_its_exact_remainder(self):
+        sched, mgr = self._make()
+        tail, short = self._req(0, 512, kv_start=9_600), self._req(1, 256)
+        out = sched.schedule_request([tail, short], set())
+        assert ids(out.context_requests) == [0, 1]
+        still_long = self._req(2, 5_000, kv_start=5_000)
+        out = sched.schedule_request([still_long, short], set())
+        assert ids(out.context_requests) == [1, 2]
+        assert self._probes_of(mgr, 0) == self._probes_of(mgr, 2) == 0
+
+    def test_probed_request_is_judged_by_its_remainder_once_started(self):
+        """The probe taken while a request waited is not reused once its prefill
+        has started: a short remainder keeps the request's arrival order."""
+        sched, mgr = self._make(reused={0: 0})
+        long_req = self._req(0, 10_000)
+        assert ids(sched.schedule_request([long_req], set()).context_requests) == [0]
+        assert long_req.py_uncached_prefill_tokens == 10_000
+        long_req.context_current_position = 9_600
+        long_req.context_remaining_length = 400
+        long_req.is_first_context_chunk = False
+        out = sched.schedule_request([long_req, self._req(1, 256)], set())
+        assert ids(out.context_requests) == [0, 1]
+        assert self._probes_of(mgr, 0) == 1
+
+    def test_nonexact_waiter_reuses_its_probe_until_admission(self):
+        """Preparation claims the published prefix without a second ranking walk."""
+        reused = {1: 0}
+        sched, mgr = self._make(reused=reused, prepared_remaining={1: 200})
+        waits = {1: None}
+        sched._prefix_wait_planner = Mock()
+        sched._prefix_wait_planner.plan.side_effect = lambda reqs: dict(waits)
+        waiting = self._req(1, 10_000)
+        assert ids(sched.schedule_request([waiting], set()).context_requests) == []
+        reused[1] = 9_800
+        waits.clear()
+        out = sched.schedule_request([waiting], set())
+        assert ids(out.context_requests) == [1]
+        assert waiting.context_chunk_size == 200
+        assert self._probes_of(mgr, 1) == 1
 
     def test_probes_unestimated_requests_and_demotes_cold_behind_cached(self):
         sched, mgr = self._make(probe=True, reused={0: 0, 1: 9_800})
@@ -9461,9 +9412,10 @@ class TestLongContextDemotionProbe:
         assert waiting.py_uncached_prefill_tokens == 200
         assert mgr.probe_context_reuse.call_count == 2
 
-    def test_probe_with_aging_bound_releases_for_good(self):
+    @pytest.mark.parametrize("exact", [False, True])
+    def test_probe_with_aging_bound_releases_for_good(self, exact):
         sched, mgr = self._make(
-            probe=True, exact=True, reused={0: 0, 1: 0}, context_demote_max_iters=2
+            probe=True, exact=exact, reused={0: 0, 1: 0}, context_demote_max_iters=2
         )
         cold = self._req(0, 10_000, estimate=None, prompt_len=10_000)
         hog = self._req(1, 960, estimate=None, prompt_len=960)
@@ -9476,11 +9428,16 @@ class TestLongContextDemotionProbe:
             assert ids(out.context_requests) == [0]
             assert cold.context_chunk_size == 1024
         assert mgr.probe_context_reuse.call_count == 2
+        assert 0 in sched._ctx_demote_released
 
     def test_disagg_role_helper_prefers_env_overrides_over_environ(self):
         from tensorrt_llm._torch.pyexecutor._util import _disagg_role
 
+        with patch.dict("os.environ", {}, clear=True):
+            assert _disagg_role(None) == "generation"
+            assert _disagg_role(None, default=None) is None
         with patch.dict("os.environ", {"TRTLLM_DISAGG_ROLE": "generation"}, clear=False):
+            assert _disagg_role(None, default=None) == "generation"
             assert (
                 _disagg_role(SimpleNamespace(env_overrides={"TRTLLM_DISAGG_ROLE": "CONTEXT"}))
                 == "context"

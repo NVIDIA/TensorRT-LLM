@@ -2564,6 +2564,15 @@ class TestKvCacheManagerV2AutoResolution:
                            match="disagg_gen_prealloc_tokens requires"):
             _resolve_kv_cache_manager_v2_auto(v1_args)
 
+        helper_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto",
+                                          defer_context_only_release=True),
+        )
+        with pytest.raises(ValueError,
+                           match="defer_context_only_release requires"):
+            _resolve_kv_cache_manager_v2_auto(helper_args)
+
         v2_args = TorchLlmArgs(
             model="/tmp/dummy_model",
             kv_cache_config=KvCacheConfig(

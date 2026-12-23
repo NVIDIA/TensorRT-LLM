@@ -9941,7 +9941,10 @@ def per_request_reuse_manager() -> KVCacheManagerV2:
         manager.shutdown()
 
 
+@pytest.mark.timeout(60)
 def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_manager) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.host_helper import PREFETCH, RELEASE
+
     manager = per_request_reuse_manager
     prompt = list(range(1, 14))
     first = _make_context_request(1, prompt, "c1")
@@ -9950,23 +9953,27 @@ def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_
 
     # Private pages evict the entire prefix without introducing another reusable key.
     core = manager.impl
+    request = _make_context_request(2, prompt, "c2")
+    helper = manager.enable_host_helper(
+        torch.cuda.current_device(), releases=True, prefetch_blocks=8
+    )
+    assert helper is not None
     filler = core.create_kv_cache()
     try:
         assert filler.resume(CudaStream(torch.cuda.current_stream().cuda_stream))
         assert filler.resize(core.get_storage_statistics(GPU_LEVEL)[0].total * TOKENS_PER_BLOCK)
-    finally:
-        filler.close()
-    assert core.probe_reuse(ReuseScope(), prompt[:-1]) == len(prompt) - 1
-    before = core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks
-    request = _make_context_request(2, prompt, "c2")
-    helper = manager.enable_host_helper(
-        torch.cuda.current_device(), prefetch_blocks=8, start_thread=False
-    )
-    try:
+        assert core.probe_reuse(ReuseScope(), prompt[:-1]) == len(prompt) - 1
+        before = core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks
+        # Only the worker can free the GPU pages needed by the queued restore.
+        helper.submit(RELEASE, filler.close)
         assert manager.offer_context_prefetch([request]) == 1
         helper.begin_forward(may_capture=False)
         try:
-            assert helper.run_one()
+            deadline = time.monotonic() + 10
+            while not helper.num_run[PREFETCH] and time.monotonic() < deadline:
+                time.sleep(0.001)
+            helper.raise_pending_error()
+            assert helper.num_run[RELEASE] == helper.num_run[PREFETCH] == 1
         finally:
             helper.end_forward()
         # Inline admission could otherwise hide a skipped or failed prefetch.
@@ -9986,8 +9993,10 @@ def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_
         assert BAD_PAGE_INDEX not in reused_pages
         assert len(set(reused_pages)) == len(reused_pages)
     finally:
-        manager.free_resources(request)
         manager.stop_host_helper()
+        if not helper.num_run[RELEASE]:
+            filler.close()
+        manager.free_resources(request)
 
 
 # Ranks 1 through 5 have the same history and active state for these lengths.

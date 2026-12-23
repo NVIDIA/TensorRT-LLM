@@ -630,6 +630,33 @@ configurations are rejected at startup. It affects only generation-only
 requests, so it has no effect on context servers or aggregated serving (startup
 logs a warning when the server has no cache transceiver).
 
+### Overlapping context cache work with inference
+
+On a context server, `kv_cache_config.defer_context_only_release: true`
+defers the close of a finished context request until the next forward.
+Its KV transfer must have finished first. The same V2, overlap and pipeline
+requirements as for generation releases apply.
+
+With either release option, set `kv_cache_config.deferred_release_thread: true`
+to move closes into GPU wait periods and eager context forwards. A KV cache
+lender keeps closes on the executor. Workers that schedule in lockstep
+(context parallelism or tensor parallelism without attention DP) keep both
+releases and prefetch on the executor's normal path.
+
+For repeated prefixes with a host or disk tier, `kv_cache_config.context_prefetch_blocks`
+bounds the number of unclaimed blocks the worker can restore ahead of time.
+It needs V2, block reuse, overlap and eager context forwards. A prefix whose
+whole charge exceeds the remaining budget is skipped. Check the number of
+restored and subsequently used blocks before increasing this budget.
+
+* With FCFS and long-prefill demotion, `scheduler_config.context_prefetch_hold`
+  selects waiting prompts likely to run on the next pass. The periodic
+  candidate log distinguishes token and seat limits from block budget misses.
+* With `context_demotion_probe` enabled, `scheduler_config.context_demote_no_walk`
+  can estimate a short continuation from the conversation's previous prompts.
+  Prompt buffers retain at most 256 MiB per rank. This changes scheduling order
+  only. Admission still verifies the actual reusable prefix.
+
 ### Bounding the graceful stop of a server
 
 A server can still have request handlers running when it is told to stop, for
@@ -660,7 +687,9 @@ Generation servers support these prototype options.
   the default, admits all that fit; KV cache manager V1 ignores it with a warning.
 * With `scheduler_config.gen_handoff_seat: true`, the V2 scheduler reserves one slot for the next KV transfer.
   It schedules decoding before newly received requests. With `max_batch_size=4`, it forwards at most three requests even with an extra receive-only slot.
-  Set this only on generation servers with `max_batch_size >= 2` and no pipeline parallelism.
+  Set an explicit generation role (`TRTLLM_DISAGG_ROLE=generation`), use
+  `max_batch_size >= 2` and disable pipeline parallelism. With an unset or
+  unrecognized role the scheduler keeps all forward slots.
   Attention DP and `TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1` disable the option.
 * With `scheduler_config.gen_init_pause_after_release: true`, V2 skips new generation admissions for one pass after terminal cleanup detaches a primary KV cache.
   Ranks must schedule independently. Pipeline parallelism, context parallelism and tensor parallelism without attention DP disable this option.
