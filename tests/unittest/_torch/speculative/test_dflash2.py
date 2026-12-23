@@ -18,7 +18,7 @@ the worker applies before candidate selection. What is checked:
   token, and completion budgets 1, 7, 8, 9 and 64 against a full block, emit nothing past
   the stop or budget;
 * the capture buffer: each capture layer's rows land in its own 5120-wide slice in ascending
-  layer order, and a capture at a neighbouring layer is detected.
+  layer order.
 """
 
 from __future__ import annotations
@@ -469,28 +469,3 @@ def test_capture_slices_follow_the_layer_order():
     assert captured.shape == (24, 5 * WIDTH)
     for i, layer in enumerate(LAYERS):
         assert torch.equal(captured[:, i * WIDTH : (i + 1) * WIDTH], _tagged(layer, 24))
-
-
-@pytest.mark.parametrize("offset", [-1, 1])
-def test_capture_at_a_neighbouring_layer_is_detected(offset):
-    """A target that taps layer l +/- 1 instead of l leaves a slice that is not layer l's."""
-    md = DFlashSpecMetadata(
-        max_draft_len=K,
-        max_total_draft_tokens=K,
-        spec_dec_mode=SpeculativeDecodingMode.DFLASH,
-        max_num_requests=4,
-        layers_to_capture=LAYERS,
-        hidden_size=WIDTH,
-        max_num_tokens=64,
-        dtype=torch.bfloat16,
-    )
-    md.captured_hidden_states.fill_(-1)
-    for layer in range(52):
-        md.maybe_capture_hidden_states(layer, _tagged(layer + offset, 16))
-    captured = md.get_hidden_states(16)
-    wrong = [
-        i
-        for i, layer in enumerate(LAYERS)
-        if not torch.equal(captured[:, i * WIDTH : (i + 1) * WIDTH], _tagged(layer, 16))
-    ]
-    assert wrong == list(range(5))

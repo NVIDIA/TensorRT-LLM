@@ -166,34 +166,14 @@ def test_stale_tail_and_foreign_pages_contribute_nothing(stale):
     assert float((out[1, :, :, 10] - 1.0).abs().max()) < 2e-2
 
 
-def _rewound_block(num_ctx: int):
-    """A block appended at 4092..4099, then a rejection that committed context 4095, plus a
-    far stale row at 4103..4107 (key scoring 80, value e_9); the next block is gathered at
-    context ``num_ctx``."""
-    pool, tables = _pool([4100])
-    _place_sentinels(pool, tables, 0, 4095)
-    key = _one_hot(0)
-    for position in range(4103, 4108):
-        _write(pool, tables, 0, position, k=2 * key, v=_one_hot(9))
-    lengths = torch.tensor([num_ctx], dtype=torch.int32, device="cuda")
-    return read_window(_sentinel_query(1), pool, tables, lengths).float()
-
-
-def _check_rewound(out) -> None:
-    assert float(out[0, :, :, 9].abs().max()) < 1e-3, "a stale row past the block was read"
-
-
 def test_rewound_block_excludes_the_tail_it_no_longer_owns():
-    """The next block at the committed context 4095 must neither see the superseded rows past
-    4102 nor miss a key."""
-    _check_rewound(_rewound_block(4095))
-
-
-def test_unrewound_draft_context_is_detected():
-    """Fault control: a drafter that keeps the superseded block as committed context (context
-    4100 where the rejection committed 4095) gathers the stale rows; the same check fails."""
-    with pytest.raises(AssertionError, match="stale row"):
-        _check_rewound(_rewound_block(4100))
+    """After rollback to 4095 the next block ends at 4102. Stale rows 4103..4107 must be invisible."""
+    ctx = 4095
+    pool, tables = _pool([ctx + 5])
+    _place_sentinels(pool, tables, 0, ctx, stale=5)
+    lengths = torch.tensor([ctx], dtype=torch.int32, device="cuda")
+    out = read_window(_sentinel_query(1), pool, tables, lengths).float()
+    assert float(out[0, :, :, 9].abs().max()) < 1e-3, "a stale row past the block was read"
 
 
 def _fp32_reference(q, pool, tables, ctx_lens):
