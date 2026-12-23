@@ -62,6 +62,7 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         norm_eps: float,
         allreduce,
         nvfp4_scale: Optional[torch.Tensor] = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from tensorrt_llm._torch.modules.mhc.mhc_lowm import mhc_allreduce_post_collapse_norm
 
@@ -75,6 +76,7 @@ class HcAllreducePostCollapseNorm(OpWrapper):
             norm_eps,
             allreduce,
             nvfp4_scale=nvfp4_scale,
+            l2_prefetch=l2_prefetch,
         )
 
     def reference(
@@ -88,6 +90,7 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         norm_eps: float,
         allreduce,
         nvfp4_scale: Optional[torch.Tensor] = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The group's sum (`allreduce.reference_sum`, finalizing a `MoeUnfinalized` first), then the split boundary."""
         part = x_partial.finalize() if hasattr(x_partial, "finalize") else x_partial
@@ -116,6 +119,7 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         norm_eps: float,
         allreduce,
         nvfp4_scale: Optional[torch.Tensor] = None,
+        l2_prefetch: tuple[torch.Tensor, ...] = (),
     ) -> None:
         part = x_partial.shared if hasattr(x_partial, "finalize") else x_partial
         hc_post_collapse_norm.is_valid(
@@ -128,6 +132,9 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         assert nvfp4_scale is None or (
             nvfp4_scale.dtype == torch.float32 and nvfp4_scale.numel() == 1
         ), "nvfp4_scale is the fp32 [1] global scale of the NVFP4 copy"
+        assert len(l2_prefetch) <= 2 and all(
+            t.is_contiguous() and (t.numel() * t.element_size()) % 16 == 0 for t in l2_prefetch
+        ), "l2_prefetch accepts up to two contiguous 16-byte-multiple tensors"
         if hasattr(x_partial, "finalize"):
             m = x_partial
             assert (

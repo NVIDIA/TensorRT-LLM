@@ -47,6 +47,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rows
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (  # noqa: E501
     csa2_direct_decode,
+    csa2_direct_decode_carveout,
+    csa2_direct_decode_rows_bytes,
     csa2_direct_decode_supported,
     csa2_sparse_decode,
     csa2_sparse_decode_workspace,
@@ -351,6 +353,72 @@ def test_direct_decode_exported_slots_feed_a_later_layer(ratio):
     with validating(csa2_direct_decode):
         got = csa2_direct_decode(later, *args[1:], reads, visible, main_slots=slots)
     assert torch.equal(got, csa2_direct_decode(later, *args[1:], reads, visible))
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_direct_decode_rows_image_and_output_rope(ratio):
+    """`rows_out` / `rows_in`, `main_ready`, `inputs_ready`, `plain_edge`, and `output_rope`."""
+    if not csa2_direct_decode_supported(8, 6, DEV):
+        pytest.skip("direct decode unsupported here")
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
+        csa2_rope_table,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+        csa2_rope_inplace,
+        csa2_stock_rope_table,
+    )
+
+    reqs = [(1500, 2), (300, 2), (40, 2)]
+    c = _build(reqs, ratio, 128, gen=True, heads=8)
+    args = _args(c, ratio, None)[1:]
+    reads, visible = _step_slots(c, ratio)
+    table = csa2_stock_rope_table(csa2_rope_table(64, 2048, 0, 10000.0, 1.0, 32, 1, DEV))
+    n = c["q"].shape[0]
+    assert csa2_direct_decode_carveout(8, 128, DEV) >= 0
+    rbytes = csa2_direct_decode_rows_bytes(8, WIN, 128, DEV)
+    slots = torch.full((n, 128), -2, dtype=torch.int64, device=DEV)
+    rows_buf = torch.empty(n, rbytes, dtype=torch.uint8, device=DEV) if rbytes else None
+    with validating(csa2_direct_decode):
+        exported = csa2_direct_decode(
+            c["q"],
+            *args[1:],
+            reads,
+            visible,
+            q_rope=(c["pos"], table),
+            slots_out=slots,
+            inputs_ready=True,
+            plain_edge=True,
+            output_rope=True,
+            rows_out=rows_buf,
+        )
+    rot_q = csa2_rope_inplace(c["q"].clone(), c["pos"], table)
+    want = csa2_rope_inplace(
+        csa2_direct_decode(rot_q, *args[1:], reads, visible), c["pos"], table, inverse=True
+    )
+    _check(exported, want)
+    later = torch.randn_like(c["q"])
+    with validating(csa2_direct_decode):
+        got = csa2_direct_decode(
+            later,
+            *args[1:],
+            reads,
+            visible,
+            q_rope=(c["pos"], table),
+            main_slots=slots,
+            inputs_ready=True,
+            main_ready=True,
+            output_rope=True,
+            rows_in=rows_buf,
+        )
+    want_later = csa2_rope_inplace(
+        csa2_direct_decode(
+            csa2_rope_inplace(later.clone(), c["pos"], table), *args[1:], reads, visible
+        ),
+        c["pos"],
+        table,
+        inverse=True,
+    )
+    _check(got, want_later)
 
 
 def test_rejections():

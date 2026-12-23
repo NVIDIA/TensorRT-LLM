@@ -354,6 +354,15 @@ def csa2_mxfp8_gemm_prewarm(device: torch.device, n: int = 1024, k: int = 1024) 
     return _PREWARM_ROWS
 
 
+def csa2_lowm_query_tiles(n: int, rows: int) -> int:
+    """8-column tiles per CTA for small-M Q-A + KV and Q-B projections (as stock's `_lowm_tiles`)."""
+    if rows >= 16 and n % 16 == 0:
+        return 2
+    from tensorrt_llm._torch.modules.low_m_gemm import lowm_tiles
+
+    return lowm_tiles(n, rows)
+
+
 class Csa2Mxfp8Linear(OpWrapper):
     """`y = x @ W.T` for the checkpoint's MXFP8 `W`, bf16 out; with
     `split_n` the pair `(y[:, :split_n], y[:, split_n:])`.
@@ -445,6 +454,8 @@ class Csa2Mxfp8Linear(OpWrapper):
         rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
         x_mxfp8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         native_eager: bool = False,
+        n_tiles: int = 1,
+        smem_carveout: int = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         m, k = x.shape
         n = weight.shape[0]
@@ -464,9 +475,18 @@ class Csa2Mxfp8Linear(OpWrapper):
                     split_n=split_n,
                     rope=rope if fold_rope else None,
                     rms_norm=rms_norm,
+                    n_tiles=n_tiles,
+                    smem_carveout=smem_carveout,
                 )
             # a separate RoPE rotates the whole output, then it is split (as the eager path and the reference do)
-            y = mxfp8_lowm_linear(x, weight, scale, rms_norm=rms_norm)
+            y = mxfp8_lowm_linear(
+                x,
+                weight,
+                scale,
+                rms_norm=rms_norm,
+                n_tiles=n_tiles,
+                smem_carveout=smem_carveout,
+            )
             csa2_rope_inplace(
                 y.view(m, n // rope[2], rope[2]), rope[0], rope[1].reshape(rope[1].shape[0], -1)
             )
@@ -510,6 +530,8 @@ class Csa2Mxfp8Linear(OpWrapper):
         rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
         x_mxfp8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         native_eager: bool = False,
+        n_tiles: int = 1,
+        smem_carveout: int = 0,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """fp32 product with the dequantized weight (activation unquantized),
         then the RoPE of `csa2_rope_tail.reference`."""
@@ -540,6 +562,8 @@ class Csa2Mxfp8Linear(OpWrapper):
         rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
         x_mxfp8: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         native_eager: bool = False,
+        n_tiles: int = 1,
+        smem_carveout: int = 0,
     ) -> None:
         m, k = x.shape
         n = weight.shape[0]

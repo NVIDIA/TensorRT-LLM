@@ -150,6 +150,7 @@ class Csa2StoreRows(OpWrapper):
         main: Optional[tuple] = None,
         index: Optional[tuple] = None,
         index_q: Optional[torch.Tensor] = None,
+        release_after_wait: bool = False,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import (
             footer_job,
@@ -180,7 +181,7 @@ class Csa2StoreRows(OpWrapper):
             packed = (data.view(torch.int8), scales)
         first = next(t for t in (swa, main, index) if t is not None)
         with torch.cuda.device(first[2].device):
-            quantize_scatter_jobs(jobs)
+            quantize_scatter_jobs(jobs, release_after_wait=release_after_wait)
         return packed
 
     def reference(
@@ -191,6 +192,7 @@ class Csa2StoreRows(OpWrapper):
         main: Optional[tuple] = None,
         index: Optional[tuple] = None,
         index_q: Optional[torch.Tensor] = None,
+        release_after_wait: bool = False,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """RMS-norm, rope (the checkpoint's complex form), `csa2_pack_rows`, then the masked scatter,
         written into the pools passed in (pass copies) exactly like the op."""
@@ -236,6 +238,7 @@ class Csa2StoreRows(OpWrapper):
         main: Optional[tuple] = None,
         index: Optional[tuple] = None,
         index_q: Optional[torch.Tensor] = None,
+        release_after_wait: bool = False,
     ) -> None:
         assert any(t is not None for t in (swa, main, index)), "nothing to store"
         for name, spec, width in (("swa", swa, 512), ("main", main, 512), ("index", index, 128)):

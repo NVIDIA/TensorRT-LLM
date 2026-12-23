@@ -25,6 +25,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (  # noqa: E501
+    csa2_o_a_lowm_fits,
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
     csa2_o_projection_fp8_in,
@@ -34,6 +35,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope
     csa2_rope_table,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+    csa2_rope_inplace,
     csa2_stock_rope_table,
 )
 from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
@@ -116,3 +118,31 @@ def test_fp8_in_cells(cell, certifying):  # noqa: F811
     assert got.shape == ref.shape == (m, s["n"]) and got.dtype == torch.bfloat16
     print(f"csa2_o_projection_fp8_in rel RMS {cell.why}: {_rel(got, ref):.4f}")
     assert _rel(got, ref) < 3e-2, _rel(got, ref)
+
+
+def test_lowm_rotated_back_matches_unrotated() -> None:
+    """`rotated_back=True` skips the inverse RoPE when direct decode already applied it."""
+    s = dict(m=4, g=1, r=1024, d=4096, n=5120)
+    gen = torch.Generator(device=DEV).manual_seed(17)
+    args, wo_b_scale = _inputs(s, gen)
+    att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, wo_b, wo_b_sw, alpha = args
+    with flashinfer_mxfp8_decode_graph_capture():
+        assert csa2_o_a_lowm_fits(s["m"], wo_a, wo_b)
+        want = csa2_o_projection(*args, wo_b_scale=wo_b_scale)
+        rot = csa2_rope_inplace(att.clone().view(s["m"], -1, 512), pos, cos_sin, inverse=True).view(
+            s["m"], -1
+        )
+        got = csa2_o_projection(
+            rot,
+            pos,
+            cos_sin,
+            wo_a,
+            wo_a_scale,
+            wo_a_mx,
+            wo_b,
+            wo_b_sw,
+            alpha,
+            wo_b_scale=wo_b_scale,
+            rotated_back=True,
+        )
+    assert _rel(got, want) < 1e-2, _rel(got, want)

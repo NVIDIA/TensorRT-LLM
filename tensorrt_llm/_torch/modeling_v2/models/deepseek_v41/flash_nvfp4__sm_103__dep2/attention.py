@@ -61,6 +61,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_shared_stage,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (
+    csa2_sparse_context,
     csa2_sparse_context_o_a_input,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
@@ -527,17 +528,20 @@ class _Attention(nn.Module):
             ),
         )
 
-    def _index_topk(self, ctx, x, qr, pos):
-        o = self.owner
-        q = qr  # (data, scales): the fused store quantized the index queries
+    def _project_index_weights(self, x: torch.Tensor) -> torch.Tensor:
         proj = cublas_mm(
             x, self.i_wproj.t()
         )  # one launch for `(proj * scale).float()`, bit for bit
-        w = torch.mul(
+        return torch.mul(
             proj,
             self.index_hd**-0.5 * self.index_heads**-0.5,
             out=torch.empty(proj.shape, dtype=torch.float32, device=proj.device),
         )
+
+    def _index_topk(self, ctx, x, qr, pos, index_w: Optional[torch.Tensor] = None):
+        o = self.owner
+        q = qr  # (data, scales): the fused store quantized the index queries
+        w = self._project_index_weights(x) if index_w is None else index_w
         if ctx.paged:
             idx, cands = csa2_indexer_topk_decode(
                 q,
@@ -738,11 +742,78 @@ class _Attention(nn.Module):
             ).view(n, self.index_heads, self.index_hd)
         return q, kv_raw, index_q
 
+    def project_rows(
+        self, x: torch.Tensor, pos: torch.Tensor, rope: Dict[int, torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Row-wise projections for a decoder pass graph (`row_split`): read no metadata so CUDA graphs hold them."""
+        rope_q = csa2_stock_rope_table(rope[1 if self.ratio else 0])
+        rope_c = csa2_stock_rope_table(rope[1]) if self.ratio else None
+        q, kv_raw, index_q = self._project(
+            x, pos, rope_q, rope_c, fused_query=x.shape[0] >= _QUERY_ROPE_GEMM_MIN_ROWS
+        )
+        index_w = self._project_index_weights(x) if self.ratio and self.is_index_source else None
+        return q, kv_raw, index_q, index_w
+
+    def attend_rows(
+        self,
+        x: torch.Tensor,
+        ctx: StepCtx,
+        q: torch.Tensor,
+        kv_raw: torch.Tensor,
+        index_q: Optional[torch.Tensor],
+        index_w: Optional[torch.Tensor],
+        out: torch.Tensor,
+    ) -> None:
+        """Metadata-driven cache writes, indexer and sparse attention over live rows, writing bf16 `[rows, hl, hd]`
+        into `out` (the caller's `project_output` follows inside the CUDA graph)."""
+        n = x.shape[0]
+        rope_q = csa2_stock_rope_table(ctx.rope[1 if self.ratio else 0])
+        rope_c = csa2_stock_rope_table(ctx.rope[1]) if self.ratio else None
+        shared = (
+            not ctx.paged
+            and ctx.live is None
+            and n > 0
+            and self.window == 128
+            and _shared_bank_fits(ctx, self.window, self.ratio, self.index_topk, n)
+        )
+        att = self._attend(
+            x,
+            ctx,
+            q,
+            kv_raw,
+            index_q,
+            rope_q,
+            rope_c,
+            shared,
+            index_w=index_w,
+            raw_output=True,
+        )
+        out.copy_(att)
+
+    def project_output(
+        self, att: torch.Tensor, pos: torch.Tensor, rope: Dict[int, torch.Tensor]
+    ) -> torch.Tensor:
+        """Row-wise output projection for a decoder pass graph (`row_split`): runs inside the CUDA graph."""
+        rope_q = csa2_stock_rope_table(rope[1 if self.ratio else 0])
+        return self._output(att, pos, rope_q)
+
     def _attend(
-        self, x, ctx: StepCtx, q, kv_raw, index_q, rope_q, rope_c, shared: bool, out=None
+        self,
+        x,
+        ctx: StepCtx,
+        q,
+        kv_raw,
+        index_q,
+        rope_q,
+        rope_c,
+        shared: bool,
+        out=None,
+        *,
+        index_w: Optional[torch.Tensor] = None,
+        raw_output: bool = False,
     ) -> torch.Tensor:
         """The rows' cache writes, the indexer and the sparse attention of `ctx`'s rows: the attention `[n, hl, hd]`
-        bf16 (still rotated), or with `shared` the shared-bank path's projected output `[n, dim]`."""
+        bf16 (still rotated), or with `shared` and not `raw_output` the shared-bank path's projected output `[n, dim]`."""
         L, pos, n, dev = self.layer, ctx.pos, x.shape[0], x.device
         swa_pool = _pool(ctx, L, SWA).view(-1, 528)
         plan = None
@@ -779,13 +850,13 @@ class _Attention(nn.Module):
         main_pool = main_table = topk = None
         if self.ratio:
             if self.is_index_source:
-                self._index_topk(ctx, x, packed_q, pos)
+                self._index_topk(ctx, x, packed_q, pos, index_w)
             o = self.owner
             main_pool, main_table, topk = _pool(ctx, o, GLOBAL), _table(ctx, o, GLOBAL), ctx.topk
         if plan is not None:
             _note(self, ctx, "shared_context", "fused-rows")
             return self._shared_context(
-                ctx, q, plan, swa_target, main_pool, main_table, topk, rope_q, out
+                ctx, q, plan, swa_target, main_pool, main_table, topk, rope_q, out, raw_output
             )
         _note(self, ctx, "sparse_decode", "fused-rows")
         slots = (
@@ -839,11 +910,23 @@ class _Attention(nn.Module):
         )
 
     def _shared_context(
-        self, ctx, q, plan, local, main_pool, main_table, topk, rope_q, out=None
+        self,
+        ctx,
+        q,
+        plan,
+        local,
+        main_pool,
+        main_table,
+        topk,
+        rope_q,
+        out=None,
+        raw_output: bool = False,
     ) -> torch.Tensor:
         """Stock's context attention (`forward_fused_context` with `output_fp8`) over the step's shared bank: stage this
         layer's rows (compacting only on the first layer of a KV owner and index source), attend with the FP8 context
-        kernel, which writes the O-A input rotated back and quantized per 128 channels, then O-A and O-B."""
+        kernel, which writes the O-A input rotated back and quantized per 128 channels, then O-A and O-B. With
+        `raw_output` (decoder-pass `row_split`), returns the unprojected `[n, 64, 512]` bf16 attention for the graph's
+        output projection."""
         L, pos = self.layer, ctx.pos
         key = (main_pool, topk) if self.ratio else (_SWA_ONLY,)
         compact, parity = _shared_group(ctx, key)
@@ -878,6 +961,8 @@ class _Attention(nn.Module):
         q_scale = (
             None if q.dtype == torch.float8_e4m3fn else q_scale
         )  # an E4M3 query is already at unit scale
+        if raw_output:
+            return csa2_sparse_context(q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink)
         data, scale = csa2_sparse_context_o_a_input(
             q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
         )

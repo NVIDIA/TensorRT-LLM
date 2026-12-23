@@ -53,6 +53,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
     SMALL_M_ROWS,
+    csa2_lowm_query_tiles,
     csa2_mxfp8_epilogue_rope,
     csa2_mxfp8_linear,
     mxfp8_swizzled_scales,
@@ -61,6 +62,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_pr
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
     csa2_o_projection_fp8_in,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_output_prefetch import (
+    csa2_output_prefetch,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_query_gemm_rope import (
     csa2_query_gemm_fp8,
@@ -83,6 +87,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_spar
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_direct_decode,
+    csa2_direct_decode_carveout,
+    csa2_direct_decode_rows_bytes,
     csa2_direct_decode_supported,
     csa2_sparse_decode,
     csa2_sparse_decode_supported,
@@ -97,7 +103,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
 )
 from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture_active
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import is_blackwell_datacenter, maybe_pin_memory
 
 from ...swa_tables import swa_table_static
 
@@ -603,6 +609,7 @@ class _Attention(nn.Module):
         # (`limits.dep_refused` declines another head count), and its output needs no reduction.
         self.side_stream = None  # the layer's side stream for generation-step overlap (set by the layer), None: inline
         self._side_events = (torch.cuda.Event(), torch.cuda.Event())  # (fork, side work done)
+        self._prefetch_events = (torch.cuda.Event(), torch.cuda.Event())  # (decode start, L2 prefetch done)
         self.query_stream = (
             None  # an index-source layer's q_b stream (set by the layer), next to the index q_b
         )
@@ -982,13 +989,28 @@ class _Attention(nn.Module):
                     side_w = self._index_weights(x) if self.is_index_source else None
                 comp = self._compress(ctx, x, pos) if owns else None
                 done.record()
+        # generation steps of at most 16 rows run the single-launch direct decode (as the engine's CSA2 module does)
+        sparse = not ctx.paged or not (0 < n <= _DIRECT_MAX_ROWS and self.direct_decode)
+        side_q = side is not None and not full
+        extra_width = self.index_topk if self.ratio else 0
+        carveout = (
+            csa2_direct_decode_carveout(self.hl, -(-extra_width // 128) * 128, dev)
+            if (not sparse and side_q)
+            else 0
+        )
         # q_a | kv in one projection; the q_norm is folded into q_b's input (and the index q_b's); the query RoPE is
         # applied by q_b's epilogue (small steps) or right after it, so every attention kernel reads a rotated query
         qr_raw, kv_raw = csa2_mxfp8_linear(
-            x, self.w_qkv, self.w_qkv_s, self.sw["qkv"], self.alpha, self.q_rank, x_mxfp8=x_mxfp8
+            x,
+            self.w_qkv,
+            self.w_qkv_s,
+            self.sw["qkv"],
+            self.alpha,
+            self.q_rank,
+            x_mxfp8=x_mxfp8,
+            n_tiles=csa2_lowm_query_tiles(self.w_qkv.shape[0], n) if ctx.paged else 1,
+            smem_carveout=carveout,
         )
-        # generation steps of at most 16 rows run the single-launch direct decode (as the engine's CSA2 module does)
-        sparse = not ctx.paged or not (0 < n <= _DIRECT_MAX_ROWS and self.direct_decode)
         # the direct decode rotates the query as it loads it; unless q_b's
         # own epilogue already did (never with the folded q_norm)
         rope_in_decode = (
@@ -997,7 +1019,6 @@ class _Attention(nn.Module):
             and n <= _DIRECT_MAX_ROWS
             and not csa2_mxfp8_epilogue_rope(n, self.wq_b, rms_norm=True)
         )
-        side_q = side is not None and not full
         # An index-source step past the low-M rows normalizes and quantizes the latent once for q_b and the index q_b,
         # and (up to _LATE_QUERY_MAX_ROWS) projects q_b on its own stream next to the index q_b, as the engine's decode
         # does (its late query). Past those rows both GEMMs may take the FlashInfer GEMM, whose launches share one
@@ -1134,7 +1155,13 @@ class _Attention(nn.Module):
                 None if qn is not None else (self.q_norm, self.eps),
                 qn,
             ).view(n, self.index_heads, self.index_hd)
-        packed_q = csa2_store_rows(swa, main, index, index_q)
+        packed_q = csa2_store_rows(
+            swa,
+            main,
+            index,
+            index_q,
+            release_after_wait=not sparse and not full and is_blackwell_datacenter(),
+        )
         if side_q:
             torch.cuda.current_stream().wait_event(self._side_events[1])
         if late is not None:
@@ -1174,6 +1201,7 @@ class _Attention(nn.Module):
         slots = (
             (reads[L], visible[L]) if ctx.paged else (None, None)
         )  # window rows / visible length of this layer
+        prefetch = 0
         if sparse:
             # a generation step past the low-M rows: the combine writes the grouped O-A input itself (inverse RoPE +
             # MXFP8), as the engine's fused decode does, instead of a bf16
@@ -1208,6 +1236,13 @@ class _Attention(nn.Module):
                     mxfp8_out=(pos, rope_q),
                 )
             else:
+                prefetch = (
+                    csa2_output_prefetch.ctas(n, self.o_a_w, self.wo_b)
+                    if o_mx and do_multi_stream()
+                    else 0
+                )
+                if prefetch:
+                    self._prefetch_events[0].record()
                 att = csa2_sparse_decode(
                     _sparse_workspace(dev),
                     q,
@@ -1229,9 +1264,26 @@ class _Attention(nn.Module):
                     req_cs=None if ctx.paged or ctx.floor is None else _req_cs(ctx),
                     mxfp8_out=(pos, rope_q) if o_mx else None,
                 )
+                if prefetch:
+                    csa2_output_prefetch(self.o_a_w, self.wo_b, prefetch, *self._prefetch_events)
             if o_mx:
                 att, att_mx = None, att
         else:  # a generation step of 1.._DIRECT_MAX_ROWS rows: the direct decode
+            slots_out = main_slots = rows_out = rows_in = None
+            main_ready = False
+            if self.ratio:
+                k64 = -(-topk.shape[1] // 64) * 64
+                rbytes = csa2_direct_decode_rows_bytes(self.hl, self.window, k64, dev)
+                if self.is_index_source:
+                    slots_out = torch.empty(n, k64, dtype=torch.int64, device=dev)
+                    rows_out = torch.empty(n, rbytes, dtype=torch.uint8, device=dev) if rbytes else None
+                    ctx.cache["slots"] = (self.owner, self.ratio, slots_out, rows_out)
+                else:
+                    owner, ratio, s_rows, r_img = ctx.cache.get("slots", (None, None, None, None))
+                    if (owner, ratio) == (self.owner, self.ratio):
+                        main_slots = s_rows
+                        main_ready = (not side_q) or is_blackwell_datacenter()
+                        rows_in = r_img if main_ready else None
             att = csa2_direct_decode(
                 q,
                 self.attn_sink,
@@ -1247,6 +1299,12 @@ class _Attention(nn.Module):
                 self.ratio,
                 *slots,
                 q_rope=(pos, rope_q) if rope_in_decode else None,
+                slots_out=slots_out,
+                main_slots=main_slots,
+                inputs_ready=not side_q and late is None,
+                main_ready=main_ready,
+                rows_out=rows_out,
+                rows_in=rows_in,
             )
         # inverse RoPE + grouped o_a + o_b over an MXFP8 latent (the engine's decode projection)
         if att is None:  # the combine's MXFP8 O-A input
@@ -1278,6 +1336,8 @@ class _Attention(nn.Module):
                 if n
                 else att.new_empty(0, self.dim)
             )
+        if prefetch:
+            torch.cuda.current_stream().wait_event(self._prefetch_events[1])
         return out
 
     def _shared_context(
