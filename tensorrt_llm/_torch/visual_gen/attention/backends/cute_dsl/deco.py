@@ -180,9 +180,7 @@ class DeCoAttention(AttentionBackend):
             deco_attention.capture_graph(q.device)
         return self._delegate(q, k, v, **kwargs)
 
-    def _shares_qk_sequence(
-        self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: object
-    ) -> bool:
+    def _shares_qk_sequence(self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: object) -> bool:
         """Only rows of the same sequence share modality tags and padding."""
         return not self.is_cross_attention and q.shape[1] == k.shape[1] and kv_token_tags is None
 

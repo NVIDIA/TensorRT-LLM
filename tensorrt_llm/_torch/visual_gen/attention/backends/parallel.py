@@ -684,7 +684,9 @@ class UlyssesAttention(AttentionBackend):
             return None
         # Head-group backends (Vanilla, cuDNN, CuTe) ignore modality tags.
         ce_kwargs = {
-            key: value for key, value in kwargs.items() if key not in ("token_tags", "kv_token_tags")
+            key: value
+            for key, value in kwargs.items()
+            if key not in ("token_tags", "kv_token_tags")
         }
         output = ulysses_ce_exchange(
             transport,
