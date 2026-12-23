@@ -368,6 +368,8 @@ def basis_kernel(
         separate,
         head_groups,
         (tr_p, k_mean_p) if cutlass.const_expr(qk_smoothing) else None,
+        pages,
+        page_size,
     )
 
 

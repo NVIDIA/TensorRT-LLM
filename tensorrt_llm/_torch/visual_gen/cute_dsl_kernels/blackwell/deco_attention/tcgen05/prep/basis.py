@@ -64,6 +64,7 @@ from ...common.mem import (
     load_invariant,
     load_vector,
     mbar_wait,
+    paged_row_addr,
     sptr,
     store_vector,
 )
@@ -265,6 +266,8 @@ def _smooth_ht512(
     record: Int64,
     hadamard: cute.Tensor,
     write_record: Int32,
+    page_table,
+    PAGE_SIZE: cutlass.Constexpr,
 ):
     """Compute safe K-centering and token-normalized peak equalization factors for (batch, head) `bh`, publish
     (d_q, d_k, m_safe) into (sTau, sD, sE) for Gram centering/scaling, and write (d, 1/d, c = (m_safe / d) Hd) to
@@ -299,9 +302,14 @@ def _smooth_ht512(
     tt0 = st.tidx >> 4
     cc = st.tidx & 15
     q_h_off = Int64(head * 256 + cc * 16)
-    k_h_off = Int64((head // HEAD_GROUPS) * 256 + cc * 16)
+    k_head = head // HEAD_GROUPS
     q_batch_base = Int64(batch) * Int64(SQ)
-    k_batch_base = Int64(batch) * Int64(SK)
+    if cutlass.const_expr(PAGE_SIZE):
+        # The K plane shares its page stride with V in the combined BF16 pool.
+        pages = (page_table, Int64(ktens.stride[0]) * 2, ktens.shape[0])
+    else:
+        k_h_off = Int64(k_head * 256 + cc * 16)
+        k_batch_base = Int64(batch) * Int64(SK)
 
     for ch in cutlass.range_constexpr(QK_SMOOTHING_SAMPLE_ROWS // 256):
         k_smem = st.zbb if ch == 0 else st.vhb
@@ -319,11 +327,13 @@ def _smooth_ht512(
                     qb + (q_batch_base + Int64(q_tok)) * Int64(QP) + q_h_off,
                     nb_q,
                 )
-                cp_async16(
-                    k_smem + dst,
-                    kb + (k_batch_base + Int64(k_tok)) * Int64(KP) + k_h_off,
-                    nb_k,
-                )
+                if cutlass.const_expr(PAGE_SIZE):
+                    row, valid = paged_row_addr(kb, batch, k_tok, k_head, SK, pages, PAGE_SIZE)
+                    k_src = row + Int64(cc * 16)
+                    nb_k = nb_k * valid
+                else:
+                    k_src = kb + (k_batch_base + Int64(k_tok)) * Int64(KP) + k_h_off
+                cp_async16(k_smem + dst, k_src, nb_k)
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
@@ -1917,6 +1927,8 @@ def _eig_body(
     grams,
     HEAD_GROUPS,
     smoothing=None,
+    page_table=None,
+    PAGE_SIZE: cutlass.Constexpr = 0,
 ):
     """Solve one eigenproblem per CTA: CTA c writes basis c of uT, U^T [B, H, DIRECTIONS, 128] of the weighted Gram
     sum of (batch, head) c, or with SEPARATE U^T [2, B, H, DIRECTIONS, 128]: the basis of Gk, then that of Gq (module
@@ -1961,6 +1973,8 @@ def _eig_body(
             record,
             hadamard,
             write_record,
+            page_table,
+            PAGE_SIZE,
         )
         if cutlass.const_expr(DIRECTIONS == 0):
             return
@@ -2131,9 +2145,12 @@ def eig_smooth_kernel(
     SEPARATE: cutlass.Constexpr,
     GRAMS: cutlass.Constexpr,
     HEAD_GROUPS: cutlass.Constexpr,
+    page_table: Int64,
+    PAGE_SIZE: cutlass.Constexpr,
 ):
     """Run _eig_body with fused Q/K smoothing, writing per-(batch, head) records at `records`. When DIRECTIONS == 0,
     writes records and skips the eigensolve. With GRAMS, reads the caller's K means, FP32 [B, H, 128], from `k_mean`.
+    With PAGE_SIZE, smoothing reads sampled K rows through page_table even when the caller supplies Grams.
     The other arguments as in eig_kernel."""
     lens_arg = (lens, ROWS_MODE[0], ROWS_MODE[1]) if ROWS_MODE else None
     _eig_body(
@@ -2157,4 +2174,6 @@ def eig_smooth_kernel(
         rows_q if GRAMS else None,
         HEAD_GROUPS,
         (records, k_mean),
+        page_table,
+        PAGE_SIZE,
     )

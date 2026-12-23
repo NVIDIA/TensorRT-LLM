@@ -36,6 +36,7 @@ from diffusers.utils.torch_utils import randn_tensor
 
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 from ...attention.backends.deco_basis import DenoiseBasis
 from ...attention.backends.interface import AttentionBackend
@@ -424,10 +425,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError("pipeline_config.deco_reuse_basis must be a boolean.")
         if reuse:
             recipe = pipeline_config.model_configs["transformer"].attention.quant_attention_config
-            if getattr(recipe, "algorithm", None) != "deco_attention":
+            if not isinstance(recipe, DeCoQuantAttentionConfig):
                 raise ValueError("deco_reuse_basis requires DeCo attention.")
-            if recipe.qk_smoothing or (recipe.q_channels == 0 and recipe.k_channels == 0):
-                raise ValueError("deco_reuse_basis requires compensation without QK smoothing.")
+            if recipe.qk_smoothing:
+                raise ValueError("deco_reuse_basis requires qk_smoothing=False.")
+            if recipe.q_channels == 0 and recipe.k_channels == 0:
+                raise ValueError("deco_reuse_basis requires nonzero compensation rank.")
         fraction = settings["kv_cache_free_gpu_memory_fraction"]
         if (
             isinstance(fraction, bool)

@@ -215,7 +215,7 @@ class DeCoAttention(AttentionBackend):
         kernels = deco_attention
         assert kernels is not None
         kernels.capture_graph(q.device)
-        q = _as_kernel_input(q)
+        q = kernels._as_kernel_input(q)
         config = self.quant_attention_config
         with torch.cuda.device(q.device):
             operands = DenoiseBasis.prepare(

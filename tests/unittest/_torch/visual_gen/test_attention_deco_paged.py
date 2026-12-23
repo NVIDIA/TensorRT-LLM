@@ -17,6 +17,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
 
@@ -44,9 +45,13 @@ def _reference(q, pool, table, lengths):
     k, v = pool[table.long()].transpose(1, 3).unbind(2)
     k, v = k.flatten(2, 3), v.flatten(2, 3)
     mask = torch.arange(k.size(2), device=q.device) < lengths[:, None, None, None]
-    return F.scaled_dot_product_attention(
-        q.transpose(1, 2), k, v, attn_mask=mask, enable_gqa=True
-    ).transpose(1, 2)
+    # Keep the oracle independent of the fused BF16 GQA backend selected on each GPU.
+    with sdpa_kernel(SDPBackend.MATH):
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2).float(), k.float(), v.float(), attn_mask=mask, enable_gqa=True
+        )
+    assert torch.isfinite(out).all()
+    return out.transpose(1, 2)
 
 
 @pytest.mark.parametrize("qk,pv", [("nvfp4", "fp8"), ("mxfp8", "fp8"), ("nvfp4", "nvfp4")])
@@ -74,9 +79,16 @@ def test_deco_paged_grouped(require_deco_kernels, qk, pv):
     table[1, pages // 2 + 1 :] = -1
     out = run()
     similarity = F.cosine_similarity(
-        out.transpose(1, 2).float().flatten(2), ref.transpose(1, 2).float().flatten(2), dim=-1
+        out.transpose(1, 2).float().flatten(2), ref.transpose(1, 2).flatten(2), dim=-1
     )
     assert (similarity > 0.9).all(), similarity
+
+    # Remap every physical page without changing any logical K/V row. Smoothing
+    # samples the original K directly, even with externally computed Grams.
+    pool = pool.flip(0)
+    table = torch.where(table >= 0, pool.size(0) - 1 - table, table)
+    assert torch.equal(out, run())
+
     # One extreme head cannot change the basis or tensor scales of its neighbors.
     pool[table[0].long(), :, 1] *= 64
     q[0, :, 3:] *= 32
@@ -90,11 +102,13 @@ def test_deco_paged_grouped(require_deco_kernels, qk, pv):
 def test_deco_paged_replay(require_deco_kernels, group):
     device = require_deco_kernels()
     q, pool, table, lengths = _inputs(device, page_size=8, pages=3, seq_len=7, group=group)
-    workspace = _workspace(q, pool, table, rank=0, pv="fp8")
+    kwargs = dict(rank=0, pv="fp8", qk_smoothing=group > 1)
+    workspace = _workspace(q, pool, table, **kwargs)
     out = torch.empty_like(q)
 
     def run(workspace=None):
-        ops = deco_attention.prepare_paged(q, pool, table, lengths, workspace, rank=0, pv="fp8")
+        ops = deco_attention.prepare_paged(q, pool, table, lengths, workspace, **kwargs)
+        assert ops.basis is None
         deco_attention.attention(ops, out)
 
     # Grouped queries may need padding to a whole tile. Both workspace modes
@@ -104,7 +118,7 @@ def test_deco_paged_replay(require_deco_kernels, group):
     run()
     assert torch.equal(out, explicit)
     ref = _reference(q, pool, table, lengths)
-    assert (F.cosine_similarity(out.float(), ref.float(), dim=-1) > 0.9).all()
+    assert (F.cosine_similarity(out.float(), ref, dim=-1) > 0.9).all()
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

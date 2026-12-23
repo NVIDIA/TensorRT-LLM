@@ -89,7 +89,7 @@ def run_attention(
         qk: QK quantization format (``"nvfp4"`` or ``"mxfp8"``; ``None`` uses the target default).
         rank: Compensation channels ``(r_q, r_k)``, single ``int``, or ``None`` for the target default.
         bases: Compensation basis mode (``"shared"`` or ``"separate"``).
-        qk_smoothing: Whether to apply fused Q/K channel centering and RMS smoothing.
+        qk_smoothing: Whether to center K and equalize token-normalized Q/K channel peaks.
         q_sample_rate: Fraction of Q rows sampled for Gram/basis estimation.
         k_sample_rate: Fraction of K rows sampled for Gram/basis estimation.
         min_sample_rows: Minimum row count for basis estimation.

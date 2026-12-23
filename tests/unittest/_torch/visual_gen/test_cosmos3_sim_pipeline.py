@@ -2093,7 +2093,7 @@ def test_rollout_chunk_records_each_generated_chunk_once(commit):
     assert pipe._tf.forward_causal.call_count == commit
 
 
-def test_deco_basis_cache_exists_when_parent_wraps_graphs(monkeypatch):
+def test_deco_basis_cache_exists_when_parent_wraps_graphs(monkeypatch, deco_recipe):
     """The parent installs the graph keys before returning to the Sim constructor."""
     from tensorrt_llm._torch.visual_gen.attention.backends.deco_basis import DenoiseBasis
 
@@ -2108,13 +2108,7 @@ def test_deco_basis_cache_exists_when_parent_wraps_graphs(monkeypatch):
     monkeypatch.setattr(Cosmos3OmniMoTPipeline, "__init__", setup)
     monkeypatch.setattr(Cosmos3SimPipeline, "_check_attention_backend", lambda self: None)
     monkeypatch.setattr(Cosmos3SimPipeline, "_check_decode_device", lambda self: None)
-    recipe = SimpleNamespace(
-        algorithm="deco_attention",
-        qk_smoothing=False,
-        q_channels=32,
-        k_channels=32,
-        ignore_steps=[],
-    )
+    recipe = deco_recipe(qk_smoothing=False)
     transformer = SimpleNamespace(
         quant_config=None,
         force_dynamic_quantization=False,
@@ -2141,10 +2135,14 @@ def test_deco_basis_cache_exists_when_parent_wraps_graphs(monkeypatch):
     with pytest.raises(ValueError, match="boolean"):
         Cosmos3SimPipeline(config)
     config.extra_attrs["deco_reuse_basis"] = True
-    recipe.algorithm = "fp8"
+    transformer.attention.quant_attention_config = None
     with pytest.raises(ValueError, match="requires DeCo"):
         Cosmos3SimPipeline(config)
-    recipe.algorithm = "deco_attention"
-    recipe.qk_smoothing = True
-    with pytest.raises(ValueError, match="smoothing"):
+    transformer.attention.quant_attention_config = deco_recipe()
+    with pytest.raises(ValueError, match="qk_smoothing"):
+        Cosmos3SimPipeline(config)
+    transformer.attention.quant_attention_config = deco_recipe(
+        q_channels=0, k_channels=0, qk_smoothing=False
+    )
+    with pytest.raises(ValueError, match="compensation"):
         Cosmos3SimPipeline(config)

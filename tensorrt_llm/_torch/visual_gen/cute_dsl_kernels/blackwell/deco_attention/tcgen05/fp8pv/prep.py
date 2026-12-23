@@ -177,7 +177,7 @@ def _launch_chain(
         )
         eig_build = (eig_directions(rank), rows_mode, two_row_sets, separate, grams, head_groups)
         if qk_smoothing:
-            eigs = eig_smooth_kernel(*eig_args, records, k_mean, *eig_build)
+            eigs = eig_smooth_kernel(*eig_args, records, k_mean, *eig_build, page_table, page_size)
         else:
             eigs = eig_kernel(*eig_args, *eig_build)
         eigs.launch(
@@ -317,7 +317,7 @@ def _make_host(config: tuple) -> Callable:
     config: (rank, separate, eig, two_row_sets, rows_mode, pdl, grams, qk_dtype, qk_smoothing, head_groups,
     hot, grouped, page_size). Grouped Q already folds each KV head's query heads into its token dimension. Its
     Q/K and V reductions keep independent maxima for each (batch, KV head). Nonzero page_size selects HND
-    planes and physical page lookup in the K TMA and V passes.
+    planes and physical page lookup for K smoothing, K TMA and both V passes.
     head_groups: the Q heads per K/V head; k and v hold H / head_groups heads, and the eigensolver, the V scan and
     encode and the Q/K pass read their head h // head_groups for head h of q. Every operand keeps H heads.
     """

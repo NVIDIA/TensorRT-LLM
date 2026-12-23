@@ -237,10 +237,13 @@ out = attention(operands, torch.empty(q.shape, dtype=q.dtype, device=q.device))
   sampled token. The K Gram samples the visible prefix of that row. K and V are
   packed once per pair. The output uses the original head order. The limit is
   `B * Hkv <= 65535`.
-- Preparation packs BF16 pages on every call. It sizes the workspace and draws K
-  samples using the page table capacity, then maps the samples to the live prefix.
-  Changing the table width can change the sampled keys even for the same prefix.
-  A warmed graph can replay with different page IDs and lengths at fixed shapes.
+- Preparation packs BF16 pages on every call. The page table width determines
+  the workspace size and K Gram sample budget, so changing it can change the
+  sampled keys. A warmed graph can replay with different page IDs and lengths.
+- Q/K smoothing samples folded Q rows and visible K rows in page table order.
+  It uses all rows up to 512. For longer inputs it takes the first 64, 384
+  evenly spaced interior rows and the last 64. This sampling is independent of
+  Gram sampling and also runs at rank zero, where no Grams are needed.
 - By default, `prepare_paged` allocates the workspace. To reuse storage across calls,
   pass a contiguous uint8 `workspace` of `paged_workspace_size` bytes. The folded Q
   storage doubles as the folded output after packing. Keep the workspace intact
@@ -256,8 +259,10 @@ first denoising step saves a basis for each layer, batch row and KV head. Later
 steps skip the Gram matrices and eigensolve, but still pack the current Q and
 visible KV and recompute the active compensation terms. Clean passes and the
 first step of the next chunk compute fresh bases. The option defaults to
-`False` because reusing directions can change the output. It requires nonzero
-compensation rank and `qk_smoothing=False`.
+`False` because reusing directions can change the output. Use nonzero compensation
+rank and explicitly set `qk_smoothing=False` in the VisualGen DeCo recipe. The
+default smoothing transform depends on the current inputs, so a saved basis
+may no longer match the transformed channels on a later step.
 
 With the kernel API, pass `basis=operands.basis` to `prepare_paged` on subsequent
 steps with the same layer, batch order, KV heads, rank and basis mode. Each FP32

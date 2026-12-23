@@ -182,10 +182,10 @@ def _plan(
     if sk != max_pages * page_size:
         layout["table"] = torch.int32, (batch, sk // page_size)
         layout["kv_lens"] = torch.int32, (batch,)
-    if any(rank) or smoothing:
+    if any(rank):
         layout["grams"] = torch.float32, (2, batch, num_kv_heads, HEAD_DIM, HEAD_DIM)
-    if smoothing:
-        layout["k_mean"] = torch.float32, (batch, num_kv_heads, HEAD_DIM)
+        if smoothing:
+            layout["k_mean"] = torch.float32, (batch, num_kv_heads, HEAD_DIM)
     size = family.workspace_size(
         batch, sq, sk, num_kv_heads, device, pv, rank, bases, qk, smoothing, grouped=True
     )

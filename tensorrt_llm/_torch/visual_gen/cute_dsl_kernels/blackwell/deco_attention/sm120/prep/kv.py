@@ -14,10 +14,9 @@
 # limitations under the License.
 """SM120 preparation helpers for KV addressing and per-head V scales."""
 
-import cutlass
 from cutlass import Int32, Int64
 
-from ...common.mem import load_invariant
+from ...common.mem import paged_row_addr
 from ...constants import KEY_TILE, key_tiles
 from ..valid_len import valid_len
 
@@ -39,19 +38,12 @@ def kv_rows(p, bb, row, hh, sk, pitch, offset, pages, page_size):
         base = tok_addr(p, bb, row, hh, sk, pitch) + offset
         return base, base + Int64(pitch) * 8, Int32(1), Int32(1)
 
-    table_p, page_stride, num_pages = pages
-
-    def address(r):
-        logical = Int64(bb) * (sk // page_size) + cutlass.min(r, sk - 1) // page_size
-        physical = load_invariant(Int32, table_p + logical * 4)
-        valid = (physical >= 0) & (physical < num_pages)
-        page = Int64(cutlass.select_(valid, physical, Int32(0)))
-        in_page = hh * page_size + r % page_size
-        return p + page * page_stride + Int64(in_page) * 256 + offset, Int32(valid)
-
-    base, valid = address(row)
-    base8, valid8 = address(row + 8) if page_size == 8 else (base + 8 * 256, valid)
-    return base, base8, valid, valid8
+    base, valid = paged_row_addr(p, bb, row, hh, sk, pages, page_size)
+    if page_size == 8:
+        base8, valid8 = paged_row_addr(p, bb, row + 8, hh, sk, pages, page_size)
+    else:
+        base8, valid8 = base + 8 * 256, valid
+    return base + offset, base8 + offset, valid, valid8
 
 
 def live_key_tiles(lens, batch, tiles):

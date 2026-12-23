@@ -75,15 +75,15 @@ class Compensation(NamedTuple):
     k_mean: torch.Tensor | None = None
 
     def check_paged(self, grouped: bool, page_size: int) -> None:
-        """The raw-row eigensolver expects contiguous K. Paged calls supply their statistics."""
+        """Paged compensation supplies its own Grams. Smoothing samples the live pages directly."""
         if not grouped or page_size not in PAGE_SIZES:
             raise ValueError(
                 f"Paged preparation requires grouped scales and page size in {PAGE_SIZES}"
             )
-        if self.qk_smoothing and (
-            self.basis is not None or self.grams is None or self.k_mean is None
-        ):
-            raise ValueError("Paged QK smoothing requires Grams and K mean, without a caller basis")
+        if self.qk_smoothing and self.basis is not None:
+            raise ValueError("Paged QK smoothing cannot use a caller basis")
+        if self.qk_smoothing and any(self.rank) and self.k_mean is None:
+            raise ValueError("Paged QK smoothing with compensation requires a sampled K mean")
         if self.grams is None and self.basis is None and any(self.rank):
             raise ValueError("Paged preparation requires caller Grams or a basis")
 
