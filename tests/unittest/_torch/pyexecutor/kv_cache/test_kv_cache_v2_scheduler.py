@@ -7417,6 +7417,77 @@ def test_shortest_first_order(lengths, chunks):
     assert [r.context_chunk_size if r.request_id in scheduled else 0 for r in reqs] == chunks
 
 
+def _make_aging_scheduler(from_progress, max_wait_passes):
+    """Shortest-uncached-first with aging after ``max_wait_passes`` passes, from arrival or from progress."""
+    return make_scheduler(
+        make_kv_cache_manager(tokens_per_block=64),
+        max_num_tokens=8192,
+        ctx_chunk_config=(None, 64),
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        srpt_aging=True,
+        srpt_max_wait_passes=max_wait_passes,
+        srpt_aging_from_progress=from_progress,
+    )
+
+
+def _aging_pass(sched, reqs):
+    """One scheduling pass of the aging clock; the request ids in context order."""
+    sched._advance_ctx_srpt_clock(reqs)
+    return ids(sched._order_ctx_shortest_first(reqs))
+
+
+@pytest.mark.parametrize("from_progress", [False, True])
+def test_a_request_that_gets_a_chunk_every_pass_ages_only_from_arrival(from_progress):
+    """A long prompt that advances every pass is aged 4 passes after its arrival and then runs ahead of the
+    shorter requests that keep arriving; aged from progress it never ages and stays behind them."""
+    sched = _make_aging_scheduler(from_progress, max_wait_passes=4)
+    long_req = make_ctx_request(0, context_remaining_length=50000, is_first_context_chunk=False)
+    firsts = []
+    for n in range(8):
+        long_req.context_current_position = 4096 * n
+        short_req = make_ctx_request(
+            10 + n, context_remaining_length=3000, is_first_context_chunk=False
+        )
+        firsts.append(_aging_pass(sched, [long_req, short_req])[0])
+    expected_long_first = [False] * 8 if from_progress else [n >= 4 for n in range(8)]
+    assert [first == 0 for first in firsts] == expected_long_first
+    if from_progress:
+        # Only the requests of the last pass are tracked.
+        assert set(sched._ctx_srpt_positions) == {0, 17}
+
+
+@pytest.mark.parametrize("from_progress, order", [(False, [0, 2, 1]), (True, [0, 1, 2])])
+def test_aged_requests_order(from_progress, order):
+    """Two stalled requests age 2 passes after they last advanced. Aged from arrival, one goes ahead of the
+    shortest-first order and the other behind it; aged from progress, both go ahead, longest wait first."""
+    sched = _make_aging_scheduler(from_progress, max_wait_passes=2)
+    stalled_a = make_ctx_request(0, context_remaining_length=40000, is_first_context_chunk=False)
+    stalled_b = make_ctx_request(1, context_remaining_length=30000, is_first_context_chunk=False)
+    stalled_a.context_current_position = stalled_b.context_current_position = 16384
+    _aging_pass(sched, [stalled_a])
+    _aging_pass(sched, [stalled_a, stalled_b])
+    _aging_pass(sched, [stalled_a, stalled_b])
+    fresh = make_ctx_request(2, context_remaining_length=1000, is_first_context_chunk=False)
+    assert _aging_pass(sched, [stalled_a, stalled_b, fresh]) == order
+
+
+def test_aging_from_progress_keeps_the_wait_of_a_request_that_moved_back():
+    """A request whose prefill position moves back (preempted) keeps its wait; its next advance restarts it."""
+    sched = _make_aging_scheduler(True, max_wait_passes=2)
+    stalled = make_ctx_request(0, context_remaining_length=40000, is_first_context_chunk=False)
+    stalled.context_current_position = 8192
+    fresh = [
+        make_ctx_request(10 + n, context_remaining_length=1000, is_first_context_chunk=False)
+        for n in range(5)
+    ]
+    _aging_pass(sched, [stalled, fresh[0]])
+    stalled.context_current_position = 0
+    _aging_pass(sched, [stalled, fresh[1]])
+    assert _aging_pass(sched, [stalled, fresh[2]]) == [0, 12]
+    stalled.context_current_position = 4096
+    assert _aging_pass(sched, [stalled, fresh[3]]) == [13, 0]
+
+
 def test_shortest_first_reusable_prefix_is_probed_every_pass():
     """A mostly-cached first chunk sorts ahead of a shorter uncached prompt until its prefix is
     evicted; the probe claims nothing."""

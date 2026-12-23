@@ -160,3 +160,36 @@ def test_feature_off_retains_existing_lm_head_tp_group_sync(enabled):
     exchange.assert_called_once_with([True])
     assert not metadata.group_all_greedy_sample
     assert not metadata.is_all_greedy_sample
+
+
+@pytest.mark.parametrize("model_requires_agreement", [False, True])
+def test_model_declared_agreement_opens_the_mode_exchange_under_attention_dp(
+    model_requires_agreement,
+):
+    mapping = SimpleNamespace(
+        enable_attention_dp=True, enable_lm_head_tp_in_adp=False, tp_size=2, tp_rank=0
+    )
+    # Rank 0 is all greedy; rank 1 samples.
+    exchange = Mock(return_value=torch.tensor([[1], [0]], dtype=torch.int64))
+    dist = SimpleNamespace(tp_allgather_int64=exchange)
+    metadata = object.__new__(SpecMetadata)
+    metadata.use_rejection_sampling = True
+    metadata.is_all_greedy_sample = True
+    metadata.group_all_greedy_sample = None
+
+    sync_group_all_greedy_sample(
+        metadata,
+        mapping,
+        dist,
+        confidence_enabled=False,
+        model_requires_agreement=model_requires_agreement,
+    )
+
+    if model_requires_agreement:
+        exchange.assert_called_once_with([1])
+        assert metadata.group_all_greedy_sample is False
+        assert metadata.is_all_greedy_sample is False
+    else:
+        exchange.assert_not_called()
+        assert metadata.group_all_greedy_sample is None
+        assert metadata.is_all_greedy_sample is True

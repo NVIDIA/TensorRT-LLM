@@ -306,6 +306,8 @@ class CacheTierConfig(Protocol):
 class GpuCacheTierConfig:
     quota: int
     enable_locality_domains: bool = False
+    # Largest GPU physical piece as 2 MiB << exponent (4: 32 MiB, the default; at most 8: 512 MiB).
+    max_phys_piece_exponent: int = 4
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...

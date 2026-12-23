@@ -1853,6 +1853,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             include_kv_cache_load=False,
             num_pending_new_requests=0,
             iter_stats_enabled=False,
+            num_inflight_kv_sends=0,
         ):
             states = orig_gather_rank_states(
                 self,
@@ -1865,6 +1866,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 include_kv_cache_load=include_kv_cache_load,
                 num_pending_new_requests=num_pending_new_requests,
                 iter_stats_enabled=iter_stats_enabled,
+                num_inflight_kv_sends=num_inflight_kv_sends,
             )
             dist = self.dist
             if not _PP_RUNTIME_CFG["pipeline_overlap"] or not _has_real_pp(dist) or not states:

@@ -1891,8 +1891,10 @@ public:
 
     /// @brief Check if the (user-provided) tokens fall within the vocabulary range.
     /// @details Currently only supports invocation before context phase is completed.
+    /// @param singlePass Check every token with one unsigned maximum (a negative token wraps above vocabSize)
+    /// instead of two comparisons per token; the result is the same.
     /// @return True if tokens are within range.
-    bool checkTokenIdRange(SizeType32 vocabSize);
+    bool checkTokenIdRange(SizeType32 vocabSize, bool singlePass = false);
 
     void validate(
         SizeType32 maxInputLen, SizeType32 maxSequenceLen, SizeType32 maxDraftLen, bool enableKVCacheReuse = false);
