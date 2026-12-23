@@ -640,7 +640,7 @@ class ErgoDecoder(DecoderModel):
 
     def forward(
         self,
-        attn_metadata: AttentionMetadata,
+        attn_metadata: TrtllmAttentionMetadata,
         *args,
         **kwargs,
     ) -> torch.Tensor:
@@ -969,7 +969,7 @@ class LayerTarget:
 
     def forward(
         self,
-        attn_metadata: AttentionMetadata,
+        attn_metadata: TrtllmAttentionMetadata,
         input_ids: torch.IntTensor | None = None,
         position_ids: torch.IntTensor | None = None,
         inputs_embeds: torch.FloatTensor | None = None,

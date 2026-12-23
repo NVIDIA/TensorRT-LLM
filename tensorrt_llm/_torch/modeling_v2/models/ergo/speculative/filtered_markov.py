@@ -125,30 +125,46 @@ class FilteredMarkovSampler:
         if mapping.tp_size != _TP or mapping.world_size != _TP:
             return None
         comm = TpMnnvlMemory.get_comm(mapping)
-        usable = (
-            IS_CUTLASS_DSL_AVAILABLE
-            and not (mapping.enable_attention_dp and torch.are_deterministic_algorithms_enabled())
-            and _supported_weights(w1, w2)
-            and torch.cuda.get_device_capability(w1.device) == (10, 3)
-        )
-        capable = (
-            usable
-            # Attention-DP ranks own different requests. Each rank must project its own full rows.
-            and not mapping.enable_attention_dp
-            and not mpi_disabled()
-            and mapping.is_multi_node()
-            and MnnvlMemory.supports_mnnvl()
-            and torch.cuda.get_device_properties(w1.device).multi_processor_count >= 64
-        )
-        ranks = comm.allgather((mapping.tp_rank, usable, capable, get_env_enable_pdl()))
+        vote = None
+        try:
+            usable = (
+                IS_CUTLASS_DSL_AVAILABLE
+                and not (
+                    mapping.enable_attention_dp and torch.are_deterministic_algorithms_enabled()
+                )
+                and _supported_weights(w1, w2)
+                and torch.cuda.get_device_capability(w1.device) == (10, 3)
+            )
+            if usable:
+                try:
+                    from cutlass.base_dsl.common import DSLBaseError
+                except (ImportError, OSError, RuntimeError, MemoryError) as exc:
+                    logger.warning(
+                        f"Cannot load the Markov sampler on rank {mapping.tp_rank}: {exc}"
+                    )
+                    usable = False
+            capable = (
+                usable
+                # Attention-DP ranks own different requests. Each rank must project its own full rows.
+                and not mapping.enable_attention_dp
+                and not mpi_disabled()
+                and mapping.is_multi_node()
+                and MnnvlMemory.supports_mnnvl()
+                and torch.cuda.get_device_properties(w1.device).multi_processor_count >= 64
+            )
+            vote = (mapping.tp_rank, usable, capable, get_env_enable_pdl())
+        finally:
+            ranks = comm.allgather(vote)
+        if None in ranks:
+            raise RuntimeError("Unexpected error preparing the Markov sampler on a peer")
         if [r[0] for r in ranks] != list(range(_TP)) or not all(r[1] for r in ranks):
             return None
-        from cutlass.base_dsl.common import DSLBaseError
 
         pdl = all(r[3] for r in ranks)
 
         def compile_plan(buffers: _PeerBuffers | None) -> FilteredMarkovSampler | None:
             # Every rank must use the same sampler, including after a local compile failure.
+            compiled = None
             plan = None
             try:
                 if buffers is not None:
@@ -160,11 +176,25 @@ class FilteredMarkovSampler:
                     mapping.tp_rank if buffers else 0,
                     max_rows=_MAX_DP_ROWS if mapping.enable_attention_dp else 1,
                 )
-            except (DSLBaseError, ImportError, OSError, RuntimeError, ValueError) as exc:
+                compiled = True
+            except (
+                DSLBaseError,
+                ImportError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                MemoryError,
+            ) as exc:
+                compiled = False
                 logger.warning(
                     f"Cannot prepare the Markov sampler on rank {mapping.tp_rank}: {exc}"
                 )
-            return plan if all(comm.allgather(plan is not None)) else None
+            finally:
+                # A known failure allows a collective fallback. Unexpected errors abort all ranks.
+                results = comm.allgather(compiled)
+            if None in results:
+                raise RuntimeError("Unexpected error compiling the Markov sampler on a peer")
+            return plan if all(results) else None
 
         with torch.cuda.device(w1.device):
             if torch.cuda.is_current_stream_capturing():

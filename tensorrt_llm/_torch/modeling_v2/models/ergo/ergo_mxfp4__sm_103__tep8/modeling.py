@@ -83,54 +83,61 @@ class DecodeTarget(PagedTarget):
     ) -> None:
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
         if self._collective is not None and self._replica_plan is None:
-            from ..kernels.small_projection import SharedProjectionPlan
+            self._prepare_projections(core, layers)
 
-            device = core.w["final_norm"].device
-            self._shared_stream = torch.cuda.Stream(device=device)
-            self._shared_projection = SharedProjectionPlan.build(
-                device, core.model_config.mapping, layers, self._enable_pdl
-            )
-            self._prepare_balance(core, layers)
-
-    def _prepare_balance(self, core: ErgoDecoder, layers: list[LayerWeights]) -> None:
-        """Use owner-only collectives for short batches, even when replicas are present."""
+    def _prepare_projections(self, core: ErgoDecoder, layers: list[LayerWeights]) -> None:
+        """Choose the same router accumulation order and expert assignment on all ranks."""
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
-        d = core.dims
-        mapping = core.model_config.mapping
+        config = core.model_config
+        mapping = config.mapping
         comm = MnnvlMemory.get_comm(mapping)
-        enabled = d.replica_offset is not None and self._enable_pdl
-        valid = (
-            comm.Get_size() == mapping.moe_ep_size == 8
-            and comm.Get_rank() == mapping.moe_ep_rank == mapping.tp_rank
-            and d.expert_offset == 32 * mapping.moe_ep_rank
-            and d.replica_offset == 32 * ((mapping.moe_ep_rank - 1) % 8)
-            and d.local_slots == 64
-            and all(
-                layer.slots is not None and all(t.shape[0] == 64 for t in layer.slots)
-                for layer in layers
-                if layer.router is not None
-            )
-        )
-        # A local fallback could duplicate or drop routes. Vote before capture.
-        if not all(comm.allgather(enabled and valid)):
-            return
-        plans = None
+        ready = False
         try:
-            from ..kernels.replica_router import BalancedSlotPlan
-            from ..kernels.routed_experts import DecodeExpertPlan
-
             device = core.w["final_norm"].device
-            plans = (
-                BalancedSlotPlan.build(device),
-                DecodeExpertPlan.build(device, d.local_slots, enable_pdl=True),
-            )
+            self._shared_stream = torch.cuda.Stream(device=device)
+            capacity = config.max_batch_size
+            if (
+                self._enable_pdl
+                and config.use_cuda_graph
+                and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0])
+            ):
+                from ..kernels.small_projection import SharedProjectionPlan
+
+                self._shared_projection = SharedProjectionPlan.build(device, layers)
+                d = core.dims
+                if (
+                    d.replica_offset is not None
+                    and comm.Get_size() == mapping.moe_ep_size == 8
+                    and comm.Get_rank() == mapping.moe_ep_rank == mapping.tp_rank
+                    and d.expert_offset == 32 * mapping.moe_ep_rank
+                    and d.replica_offset == 32 * ((mapping.moe_ep_rank - 1) % 8)
+                    and d.local_slots == 64
+                    and all(
+                        layer.slots is not None and all(t.shape[0] == 64 for t in layer.slots)
+                        for layer in layers
+                        if layer.router is not None
+                    )
+                ):
+                    from ..kernels.replica_router import BalancedSlotPlan
+                    from ..kernels.routed_experts import DecodeExpertPlan
+
+                    self._balance_plan = (
+                        BalancedSlotPlan.build(device),
+                        DecodeExpertPlan.build(device, d.local_slots, enable_pdl=True),
+                    )
+            ready = True
         finally:
-            # A rank that failed to compile must still notify its peers.
-            ready = all(comm.allgather(plans is not None))
-        if not ready:
-            raise RuntimeError("Could not prepare TEP8 replica routing on all ranks")
-        self._balance_plan = plans
+            # A rank that failed during import, allocation or compilation must notify its peers.
+            votes = comm.allgather(
+                (ready, self._shared_projection is not None, self._balance_plan is not None)
+            )
+        if not all(ok for ok, _, _ in votes):
+            raise RuntimeError("Could not prepare TEP8 decode plans on all ranks")
+        if not all(joint for _, joint, _ in votes):
+            self._shared_projection = None
+        if not all(balance for _, _, balance in votes):
+            self._balance_plan = None
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
         # Above the 64-row tile, pass the normalized MXFP8 rows directly to the experts.
