@@ -7599,6 +7599,38 @@ class TestLongContextDemotionExact:
         # Only the pass that kept it waiting counts a prefix wait.
         mgr.count_prefix_waits.assert_called_once_with(1)
 
+    @staticmethod
+    def _limit_pool(mgr, capacity):
+        """Hold allocated tokens across passes until a request actually releases its pages."""
+        held = {}
+
+        def resize(req, num_tokens):
+            if sum(held.values()) + num_tokens > capacity:
+                return False  # out of pages; a started chunk is not suspended
+            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
+            return True
+
+        def free(req):
+            held.pop(req.py_request_id, None)
+            mgr.kv_cache_map.pop(req.py_request_id, None)
+
+        mgr.resize_context.side_effect = resize
+        mgr.free_resources.side_effect = free
+
+    @staticmethod
+    def _advance(sched, active):
+        out = sched.schedule_request(list(active), set())
+        assert not out.failed_requests
+        for req in out.context_requests:
+            req.context_current_position += req.context_chunk_size
+            req.context_remaining_length -= req.context_chunk_size
+            req.is_first_context_chunk = False
+            req.is_last_context_chunk = req.context_remaining_length <= sched.max_num_tokens
+            if req.context_remaining_length == 0:
+                active.remove(req)
+                sched.kv_cache_manager.free_resources(req)
+        return ids(out.context_requests)
+
     @pytest.mark.parametrize("on_crumbs", [False, True])
     @pytest.mark.parametrize("exact", [True, False])
     def test_request_without_estimate_waits_behind_a_started_demoted_prefill(
@@ -7614,20 +7646,7 @@ class TestLongContextDemotionExact:
         sched, mgr = self._make(
             exact=exact, context_demote_max_iters=8, enable_recompute_pause=False
         )
-        capacity, held = 12_000, {}
-
-        def resize(req, num_tokens):
-            if sum(held.values()) + num_tokens > capacity:
-                return False  # out of pages; a started chunk is not suspended
-            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
-            return True
-
-        def free(req):
-            held.pop(req.py_request_id, None)
-            mgr.kv_cache_map.pop(req.py_request_id, None)
-
-        mgr.resize_context.side_effect = resize
-        mgr.free_resources.side_effect = free
+        self._limit_pool(mgr, capacity=12_000)
         older = self._req(0, 8_000, 8_000)  # long by its estimate
         newer = self._req(1, 8_000, None)  # no estimate: never long
         for req in (older, newer):
@@ -7635,22 +7654,10 @@ class TestLongContextDemotionExact:
         short = self._req(2, 512, 512)  # known short: runs ahead of `older`
         active = [older, short] if on_crumbs else [older]
 
-        def run_iteration():
-            out = sched.schedule_request(list(active), set())
-            for req in out.context_requests:
-                req.context_current_position += req.context_chunk_size
-                req.context_remaining_length -= req.context_chunk_size
-                req.is_first_context_chunk = False
-                req.is_last_context_chunk = req.context_remaining_length <= 1024
-                if req.context_remaining_length == 0:
-                    active.remove(req)
-                    free(req)
-            return ids(out.context_requests)
-
         # `older` starts while demoted: alone, or on what the short request leaves.
-        assert sorted(run_iteration()) == ([0, 2] if on_crumbs else [0])
+        assert sorted(self._advance(sched, active)) == ([0, 2] if on_crumbs else [0])
         active.append(newer)
-        order = [run_iteration() for _ in range(64) if active]
+        order = [self._advance(sched, active) for _ in range(64) if active]
         assert not active, f"both prefills should finish; order {order}"
         # The started prefill keeps its place: the newer request takes only the
         # budget its last chunk leaves.
@@ -7697,6 +7704,46 @@ class TestLongContextDemotionExact:
         out = sched.schedule_request([*waiting, holder], set())
         assert out.context_requests and out.context_requests[0] is holder
         assert holder.context_chunk_size >= 512 and not out.failed_requests
+
+    def test_aged_starter_does_not_reverse_shortest_first_among_holders(self):
+        # With nine pages left, giving the older holder eight strands both.
+        # The shorter holder can finish on four and release twelve.
+        mgr = make_kv_cache_manager(can_evict=True, has_cache_tier_below_gpu=True)
+        mgr.probe_context_reuse.return_value = 0
+        mgr.can_fit_context_prompts.return_value = False
+
+        def prepare(req, reuse_limit=None):
+            mgr.kv_cache_map[req.py_request_id].is_active = True
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        sched = make_scheduler(
+            mgr,
+            max_batch_size=3,
+            max_num_tokens=512,
+            ctx_chunk_config=(None, 64),
+            context_demotion_probe=True,
+            context_demote_uncached_tokens=768,
+            context_demote_max_iters=1,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+            enable_recompute_pause=False,
+        )
+        active = [self._req(0, 1344, None), self._req(1, 1408, None)]
+        short = self._req(2, 768, None)
+        for req in [*active, short]:
+            req.is_context_only_request = True
+        self._limit_pool(mgr, capacity=25 * 64)
+        assert self._advance(sched, active) == [0]
+        active.append(short)
+        assert self._advance(sched, active) == [2]
+        assert 2 in self._advance(sched, active)
+        assert short.context_chunk_size == 256 and short not in active
+        for _ in range(7):
+            if not active:
+                break
+            assert self._advance(sched, active)
+        assert not active
 
     @pytest.mark.parametrize("srpt_aging", [False, True])
     def test_aged_starter_keeps_progress_without_blocking_complete_prompts(
@@ -7893,25 +7940,13 @@ class TestLongContextDemotionExact:
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
         mgr.committed_prompt_depth.side_effect = lambda prompt_len: prompt_len - 200
         mgr.probe_context_reuse.side_effect = lambda req: reused_live.get(req.py_request_id, 0)
-        capacity, held = 8_960, {}
-
-        def resize(req, num_tokens):
-            if sum(held.values()) + num_tokens > capacity:
-                return False
-            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
-            return True
-
-        def free(req):
-            held.pop(req.py_request_id, None)
-            mgr.kv_cache_map.pop(req.py_request_id, None)
+        self._limit_pool(mgr, capacity=8_960)
 
         def prepare_ctx(req, reuse_limit=None):
             mgr.kv_cache_map[req.py_request_id] = Mock()
             return True
 
         mgr.prepare_context.side_effect = prepare_ctx
-        mgr.resize_context.side_effect = resize
-        mgr.free_resources.side_effect = free
 
         sched = make_scheduler(
             mgr,
@@ -7960,30 +7995,18 @@ class TestLongContextDemotionExact:
             short = self._req(2, 1024, 1024)
             assert ids(sched.schedule_request([short, newer], set()).context_requests) == [2]
             assert newer.py_uncached_prefill_tokens == 200
-            free(short)
+            mgr.free_resources(short)
             reused_live[1] = 0
         active = [older]
 
-        def run_iteration():
-            out = sched.schedule_request(list(active), set())
-            for req in out.context_requests:
-                req.context_current_position += req.context_chunk_size
-                req.context_remaining_length -= req.context_chunk_size
-                req.is_first_context_chunk = False
-                req.is_last_context_chunk = req.context_remaining_length <= 1024
-                if req.context_remaining_length == 0:
-                    active.remove(req)
-                    free(req)
-            return ids(out.context_requests)
-
         if mode != "stale_older":
-            assert run_iteration() == [0]
+            assert self._advance(sched, active) == [0]
         active.append(newer)
         mgr.probe_context_reuse.reset_mock()
-        order = [run_iteration()]
+        order = [self._advance(sched, active)]
         assert mgr.probe_context_reuse.call_count == int(mode in ("mid_pass_evict", "stale_older"))
         reused_live.clear()
-        order.extend(run_iteration() for _ in range(15) if active)
+        order.extend(self._advance(sched, active) for _ in range(15) if active)
         assert not active, f"both prefills should finish serially; order {order}"
         if mode == "no_walk":
             assert sched._ctx_prompt_records.stats["no_walk"] == 1

@@ -324,6 +324,11 @@ class _ContextDemotionPass:
                 holders.append(req)
             else:
                 remaining.append(req)
+        # Aging orders the waiters. Among their dependencies, finish the
+        # shortest remaining prefill first so it can give its pages back.
+        # An older, longer holder could otherwise consume those last pages.
+        if len(holders) > 1:
+            holders.sort(key=lambda req: req.context_remaining_length)
         return holders + remaining, []
 
     def needs_final_chunk(self, req: LlmRequest) -> bool:
