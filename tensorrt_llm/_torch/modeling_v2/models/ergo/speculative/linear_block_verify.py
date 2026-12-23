@@ -261,8 +261,9 @@ def zero_padding_rows_inplace(
 @triton.jit
 def _draft_offsets(src, dst, first, span: tl.constexpr, steps: tl.constexpr):
     k = tl.arange(0, steps)
-    base = tl.load(src) + first
-    tl.store(dst + k, base + k.to(tl.int64) * span)
+    row = tl.program_id(0)
+    base = tl.load(src + row) + first
+    tl.store(dst + row * steps + k, base + k.to(tl.int64) * span)
 
 
 def draft_rng_offsets(
@@ -273,7 +274,7 @@ def draft_rng_offsets(
     slot: int,
     span: int,
 ) -> torch.Tensor | None:
-    """Expand one request's int64 RNG offset to eight consecutive draft slots, shape [8, 1]."""
+    """Expand each int64 RNG offset to eight draft slots in request order."""
     if (
         request_offsets is None
         or not request_offsets.is_cuda
@@ -281,13 +282,12 @@ def draft_rng_offsets(
         or request_offsets.dtype != torch.int64
         or not request_offsets.is_contiguous()
         or not 0 <= start < end <= request_offsets.numel()
-        or end != start + 1
         or repeat != 8
         or span <= 0
     ):
         return None
-    offsets = request_offsets.new_empty((repeat, 1))
-    _draft_offsets[(1,)](
+    offsets = request_offsets.new_empty(((end - start) * repeat, 1))
+    _draft_offsets[(end - start,)](
         request_offsets[start:end], offsets, slot * span, span, repeat, num_warps=1
     )
     return offsets

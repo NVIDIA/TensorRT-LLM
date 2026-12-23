@@ -40,17 +40,19 @@ _VOCAB = 262144
 _DIM = 256
 _STEPS = 8
 _TP = 16
+_MAX_DP_ROWS = 12
 _TIMEOUT = CommTimeout("ErgoFilteredMarkov", 20)
 
 
 @triton.jit
 def _gather_anchor(token, weight, out, vocab: tl.constexpr, width: tl.constexpr):
-    index = tl.load(token).to(tl.int64)
+    request = tl.program_id(0)
+    index = tl.load(token + request).to(tl.int64)
     valid = (index >= 0) & (index < vocab)
     columns = tl.arange(0, width)
     row = tl.where(valid, index, 0)
     values = tl.load(weight + row * width + columns)
-    tl.store(out + columns, tl.where(valid, values, tl.zeros_like(values)))
+    tl.store(out + request * width + columns, tl.where(valid, values, tl.zeros_like(values)))
 
 
 def _supported_weights(w1: torch.Tensor, w2: torch.Tensor) -> bool:
@@ -65,11 +67,11 @@ def _supported_weights(w1: torch.Tensor, w2: torch.Tensor) -> bool:
 
 
 class FilteredMarkovSampler:
-    """Sample one eight-token draft block with shared BF16 Markov tables.
+    """Sample eight-token draft blocks with shared BF16 Markov tables.
 
     A worker owns this plan and orders its calls on the decode stream. The distributed
     launch projects a vocabulary shard on each rank. Without peer buffers each rank
-    computes the full projection with cuBLAS and runs one cluster per position.
+    computes the full projection with cuBLAS and runs one cluster per request at each position.
     """
 
     def __init__(
@@ -78,6 +80,8 @@ class FilteredMarkovSampler:
         pdl: bool,
         buffers: _PeerBuffers | None = None,
         rank: int = 0,
+        *,
+        max_rows: int = 1,
     ) -> None:
         import cuda.bindings.driver as cuda
         import cutlass
@@ -88,6 +92,9 @@ class FilteredMarkovSampler:
         self.device = device
         self.pdl = pdl
         self.distributed = buffers is not None
+        if not 1 <= max_rows <= (1 if self.distributed else _MAX_DP_ROWS):
+            raise ValueError("Unsupported batch limit for the Markov sampler")
+        self.max_rows = max_rows
         self.buffers = buffers
         self.start = rank * (_VOCAB // _TP)
         self.control = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
@@ -95,11 +102,13 @@ class FilteredMarkovSampler:
         self.peers = torch.tensor(
             buffers.peer_ptrs if buffers is not None else [], dtype=torch.int64, device=device
         )
-        kernel = FilteredMarkovKernel(self.distributed, pdl, GREEDY_TEMPERATURE_THRESHOLD)
+        kernel = FilteredMarkovKernel(
+            self.distributed, pdl, GREEDY_TEMPERATURE_THRESHOLD, split_neutral=max_rows > 1
+        )
         self._launch: Callable = cute.compile(
             kernel,
             *([cutlass.Int64(0)] * 18),
-            *([cutlass.Int32(0)] * 3),
+            *([cutlass.Int32(0)] * 4),
             cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
         )
 
@@ -113,16 +122,19 @@ class FilteredMarkovSampler:
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
         from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
-        if mapping.tp_size != _TP or mapping.enable_attention_dp or mapping.world_size != _TP:
+        if mapping.tp_size != _TP or mapping.world_size != _TP:
             return None
         comm = TpMnnvlMemory.get_comm(mapping)
         usable = (
             IS_CUTLASS_DSL_AVAILABLE
+            and not (mapping.enable_attention_dp and torch.are_deterministic_algorithms_enabled())
             and _supported_weights(w1, w2)
             and torch.cuda.get_device_capability(w1.device) == (10, 3)
         )
         capable = (
             usable
+            # Attention-DP ranks own different requests. Each rank must project its own full rows.
+            and not mapping.enable_attention_dp
             and not mpi_disabled()
             and mapping.is_multi_node()
             and MnnvlMemory.supports_mnnvl()
@@ -141,7 +153,13 @@ class FilteredMarkovSampler:
             try:
                 if buffers is not None:
                     _TIMEOUT.register()
-                plan = cls(w1.device, pdl, buffers, mapping.tp_rank if buffers else 0)
+                plan = cls(
+                    w1.device,
+                    pdl,
+                    buffers,
+                    mapping.tp_rank if buffers else 0,
+                    max_rows=_MAX_DP_ROWS if mapping.enable_attention_dp else 1,
+                )
             except (DSLBaseError, ImportError, OSError, RuntimeError, ValueError) as exc:
                 logger.warning(
                     f"Cannot prepare the Markov sampler on rank {mapping.tp_rank}: {exc}"
@@ -180,13 +198,16 @@ class FilteredMarkovSampler:
         metadata: SpecMetadata,
         params: tuple[torch.Tensor | None, ...],
     ) -> torch.Tensor | None:
-        """Read one request's filters and store each conditional proposal in its live slot.
+        """Read each request's filters and store each conditional proposal in its live slot.
 
         The caller owns the private FP32 draft logits after vocabulary gather. Only padding
         can be overwritten. All rank-local addresses are read again for each graph capture.
         """
         # The decode window is common to all ranks. Local addresses and strides are not.
-        if logits.shape != (1, _STEPS, _VOCAB):
+        if logits.ndim != 3 or logits.shape[1:] != (_STEPS, _VOCAB):
+            return None
+        rows = logits.shape[0]
+        if not 1 <= rows <= self.max_rows:
             return None
         slots, out = metadata.batch_slot_ids, metadata.draft_probs
         if (
@@ -197,26 +218,33 @@ class FilteredMarkovSampler:
             or out.shape[0] <= metadata.dummy_slot_row
             or out.shape[1:] != (_STEPS, _VOCAB)
             or not _supported_weights(w1, w2)
-            or previous.numel() != 1
+            or previous.numel() != rows
+            or logits.dtype != torch.float32
             or previous.dtype not in (torch.int32, torch.int64)
             or metadata.request_seeds is None
             or metadata.request_offsets is None
         ):
             return self._decline_layout("proposal or weight")
-        slots = slots[:1]
-        seeds = metadata.request_seeds[:1]
+        slots = slots[:rows]
+        seeds = metadata.request_seeds[:rows]
+        filters = tuple(p for p in params if p is not None)
         if (
-            not all(
-                p is not None and p.device == self.device and p.dtype == dtype and p.numel() == 1
+            len(filters) != 4
+            or not all(
+                p.device == self.device
+                and p.dtype == dtype
+                and p.numel() == rows
+                and p.is_contiguous()
                 for p, dtype in zip(
-                    params, (torch.float32, torch.int32, torch.float32, torch.float32), strict=True
+                    filters, (torch.float32, torch.int32, torch.float32, torch.float32), strict=True
                 )
             )
             or not all(
                 x.device == self.device and x.is_contiguous()
                 for x in (logits, previous, w1, w2, out, slots, seeds, metadata.request_offsets)
             )
-            or seeds.shape != (1,)
+            or seeds.shape != (rows,)
+            or slots.shape != (rows,)
             or seeds.dtype != torch.int64
             or out.dtype != torch.float32
             or out.data_ptr() % 16
@@ -224,12 +252,12 @@ class FilteredMarkovSampler:
         ):
             return self._decline_layout("input or output")
         offsets = draft_rng_offsets(
-            metadata.request_offsets, 0, 1, _STEPS, metadata.rng_draft_slot(0), _RNG_SLOT_SPAN
+            metadata.request_offsets, 0, rows, _STEPS, metadata.rng_draft_slot(0), _RNG_SLOT_SPAN
         )
         if (
             offsets is None
             or zero_padding_rows_inplace(
-                logits.view(_STEPS, _VOCAB), slots, metadata.dummy_slot_row, _STEPS
+                logits.view(rows * _STEPS, _VOCAB), slots, metadata.dummy_slot_row, _STEPS
             )
             is None
         ):
@@ -237,9 +265,9 @@ class FilteredMarkovSampler:
         import cuda.bindings.driver as cuda
         import cutlass
 
-        anchor = w1.new_empty((1, _DIM))
-        _gather_anchor[(1,)](previous, w1, anchor, _VOCAB, _DIM, num_warps=1)
-        tokens = logits.new_empty((1, _STEPS), dtype=torch.int32)
+        anchor = w1.new_empty((rows, _DIM))
+        _gather_anchor[(rows,)](previous, w1, anchor, _VOCAB, _DIM, num_warps=1)
+        tokens = logits.new_empty((rows, _STEPS), dtype=torch.int32)
         i64, i32 = cutlass.Int64, cutlass.Int32
         stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
         args = (
@@ -248,7 +276,7 @@ class FilteredMarkovSampler:
             i64(self.buffers.local_ptr if self.buffers is not None else 0),
             i64(self.control.data_ptr()),
             i64(self.flag.data_ptr()),
-            *(i64(t.data_ptr()) for t in params),
+            *(i64(t.data_ptr()) for t in filters),
             i64(seeds.data_ptr()),
             i64(offsets.data_ptr()),
             i64(slots.data_ptr()),
@@ -265,10 +293,11 @@ class FilteredMarkovSampler:
                 *args,
                 i32(0),
                 i32(out.size(0)),
+                i32(1),
                 stream,
             )
         else:
-            embeddings = w1.new_empty((2, 1, _DIM))
+            embeddings = w1.new_empty((2, rows, _DIM))
             for step in range(_STEPS):
                 bias = torch.nn.functional.linear(anchor, w2)
                 anchor = embeddings[step % 2]
@@ -278,7 +307,9 @@ class FilteredMarkovSampler:
                     i64(anchor.data_ptr()),
                     *args,
                     i32(step),
-                    i32(out.size(0)),
+                    # Padding rows can share a scratch slot. Only live slots have a unique writer.
+                    i32(metadata.dummy_slot_row if rows > 1 else out.size(0)),
+                    i32(rows),
                     stream,
                 )
         return tokens
