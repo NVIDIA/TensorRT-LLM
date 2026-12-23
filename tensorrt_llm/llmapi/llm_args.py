@@ -9733,6 +9733,74 @@ _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
 _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
+class EngramFabricConfig(StrictBaseModel):
+    """Share DeepSeek-V4.1 host Engram tables across one NVLink domain."""
+
+    role: Optional[Literal["gen_export", "ctx_import"]] = Field(
+        default=None,
+        description=
+        "Infer the direction from the server role. Set it explicitly outside serving."
+    )
+    # Require literal, nonempty components other than "." and "..".
+    directory: str = Field(
+        pattern=r"^(?:/(?:\.{0,2}[^./$\x00]|\.\.\.)[^/$\x00]*)+/?$",
+        description=
+        "Absolute path to a private shared directory for this launch.")
+    num_export_shards: Optional[int] = Field(
+        default=None,
+        strict=True,
+        ge=1,
+        description=
+        "Generation shard count. Context workers use their Engram exchange size."
+    )
+    discovery_timeout_s: float = Field(
+        default=60.0,
+        strict=True,
+        ge=0,
+        le=3600,
+        allow_inf_nan=False,
+        description=
+        "Maximum polling time per context table in seconds. Zero checks once.")
+
+    def for_server(self, server_role: Optional[str]) -> "EngramFabricConfig":
+        """Resolve the role without changing a shared configuration."""
+        if server_role is None:
+            if self.role is None:
+                raise ValueError(
+                    "Set engram_config.fabric_sharing.role outside disaggregated serving"
+                )
+            return self
+        expected = "gen_export" if server_role == "generation" else "ctx_import"
+        if self.role is not None and self.role != expected:
+            raise ValueError(
+                f"engram_config.fabric_sharing.role={self.role} conflicts with --server_role {server_role}"
+            )
+        return self if self.role else self.model_copy(update={"role": expected})
+
+    def shard_count(self, exchange_size: int) -> int:
+        """Check the layout before allocating the table."""
+        count = self.num_export_shards
+        if self.role == "ctx_import":
+            if count is not None and count != exchange_size:
+                raise ValueError(
+                    f"num_export_shards={count} must match context Engram exchange size {exchange_size}"
+                )
+            return exchange_size
+        if self.role != "gen_export" or count is None or exchange_size % count:
+            raise ValueError(
+                f"Set num_export_shards to a divisor of generation Engram exchange size {exchange_size}"
+            )
+        return count
+
+
+class EngramRuntimeConfig(StrictBaseModel):
+    """Runtime settings for the Engram module."""
+
+    fabric_sharing: Optional[EngramFabricConfig] = Field(
+        default=None,
+        description="Share host Engram tables over MNNVL. Disabled by default.")
+
+
 class TorchCompileConfig(StrictBaseModel):
     """Configuration for torch.compile."""
     enable_fullgraph: bool = Field(
@@ -10269,6 +10337,11 @@ class TorchLlmArgs(BaseLlmArgs):
         "iteration. Early first tokens bypass staging. A positive "
         "executor_runtime_config.rank0_io_gate_ms replaces the intake wait "
         "but preserves response staging.",
+        status="prototype")
+
+    engram_config: Optional[EngramRuntimeConfig] = Field(
+        default=None,
+        description="Runtime settings for DeepSeek-V4.1 Engram tables.",
         status="prototype")
 
     gen_prompt_tail_tokens: Optional[int] = Field(

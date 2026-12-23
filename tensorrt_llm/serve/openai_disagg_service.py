@@ -35,7 +35,7 @@ from tensorrt_llm.serve._base.service_types import (
     UCompletionResponseOrGenerator,
     done_generator,
 )
-from tensorrt_llm.serve.anthropic_protocol import (
+from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
 )

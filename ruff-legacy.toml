@@ -449,6 +449,8 @@ include = [
     "tensorrt_llm/serve/_base/responses_stream.py",
     "tensorrt_llm/serve/_base/service_types.py",
     "tensorrt_llm/serve/_base/serving.py",
+    "tensorrt_llm/serve/_base/sse.py",
+    "tensorrt_llm/serve/api/anthropic/serving.py",
     "tensorrt_llm/serve/api/visual_gen/media.py",
     "tensorrt_llm/serve/api/visual_gen/protocol.py",
     "tensorrt_llm/serve/api/visual_gen/serving_base.py",

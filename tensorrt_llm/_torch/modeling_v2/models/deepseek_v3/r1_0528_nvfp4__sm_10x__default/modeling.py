@@ -42,7 +42,7 @@ their views (`post_load_weights`), and each engine step runs inside the layers' 
 steps). A layer starts waiting for the balancer before its router (`prepare`), each routed call
 records which experts its tokens chose, and a trunk layer goes back to the balancer after its
 last expert call (`release`); the MTP layer goes back when the scope ends, after the last draft
-step. See `catalog/moe/eplb.py`.
+step. See `eplb/eplb.py`.
 
 The MTP layer (one-model MTP-Eagle) is one more decoder layer, cut per rank like the others,
 and runs through the same two layout-dependent blocks: its two residual-norm slots are the
@@ -104,14 +104,6 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducesca
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
-    EplbLayer,
-    EplbLayers,
-    Rows,
-    TokenView,
-    eplb_call,
-    rows_within,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.moe.trtllm_gen_nvfp4_moe import trtllm_gen_nvfp4_moe
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
@@ -119,6 +111,14 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.eplb.eplb import (
+    EplbLayer,
+    EplbLayers,
+    Rows,
+    TokenView,
+    eplb_call,
+    rows_within,
+)
 from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
     assert_mla_attention_weights_match_layout,
 )
@@ -1229,7 +1229,7 @@ def _static_or_online_eplb(feature: MoeLoadBalancer) -> bool:
     """Static and online EPLB: the core registers its MoE layers with the engine's load
     balancer, loads its experts by slot and routes expert ids to slots; under online EPLB it
     also hands the balancer host copies of its experts, binds its slot weights and hands every
-    layer back once per forward (`catalog/moe/eplb.py`)."""
+    layer back once per forward (`eplb/eplb.py`)."""
     return feature.mode in ("static", "online")
 
 

@@ -38,7 +38,7 @@ from fastapi.responses import JSONResponse
 
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_counts
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.anthropic_protocol import (
+from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicContentBlockDeltaEvent,
     AnthropicContentBlockStartEvent,
     AnthropicContentBlockStopEvent,
@@ -374,6 +374,7 @@ def _convert_messages(request: AnthropicMessagesRequest) -> List[Dict[str, Any]]
                 parts.clear()
 
         for block in message.content:
+            # The protocol discriminator maps known tags to concrete block models.
             block_type = block.type
             if block_type == "text" and isinstance(block, AnthropicTextBlock):
                 parts.append({"type": "text", "text": block.text})
