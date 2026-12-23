@@ -338,7 +338,7 @@ not protect this connection.
 
 ## Multiple frontend processes
 
-On Linux, the classic IPC PyTorch executor supports multiple OpenEngine frontend processes sharing one model instance:
+On Linux, the classic IPC PyTorch executor and external gRPC engines (`TLLM_ENGINE_ENDPOINT`) support multiple OpenEngine frontend processes sharing one model instance:
 
 ```bash
 trtllm-serve Qwen/Qwen3-0.6B \

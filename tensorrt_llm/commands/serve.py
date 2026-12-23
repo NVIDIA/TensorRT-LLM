@@ -643,8 +643,9 @@ def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     meant for context servers. The role is the one the server's ranks see in
     ``TRTLLM_DISAGG_ROLE`` (read by :func:`_serving_role`): ``launch_server``
     publishes it from ``--server_role``, the disaggregated MPI worker from its
-    server's type, and a gRPC server, which takes no ``--server_role``, keeps
-    the one its environment holds. A server without the context role gets a
+    server's type, and a local gRPC server, which takes no ``--server_role``,
+    keeps the one its environment holds (external gRPC servers publish
+    ``--server_role``). A server without the context role gets a
     warning that names the remedy. Runs before the LLM is built, so a refused
     launch fails before the model loads.
 
@@ -1566,9 +1567,9 @@ def _validate_parser_choice(value: str, choices: list[str],
     default=8,
     help="Number of HTTP or OpenEngine frontend processes serving one "
     "executor; values > 1 share the serving port via "
-    "SO_REUSEPORT (classic IPC executor path only). Without an explicit "
-    "value, --grpc and configurations that support a single frontend only "
-    "use 1 and log why.",
+    "SO_REUSEPORT (classic IPC or external gRPC executor path). Without an "
+    "explicit value, --grpc and configurations that support a single frontend "
+    "only use 1 and log why.",
     status="beta")
 @stability_option("--num_input_processor_workers",
                   type=click.IntRange(min=1),

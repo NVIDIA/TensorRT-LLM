@@ -38,6 +38,7 @@ from tensorrt_llm.serve.perf_metrics import (
     build_metrics_record_from_headers,
     build_request_metrics_record,
     clock_sync_error_bound_from_headers,
+    clock_sync_from_headers,
 )
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -501,6 +502,15 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
                         "queuedRequests": 3,
                     },
                 ]
+                # Multi-DP targeting with empty per_dp_rank must leave ranks=[] instead of
+                # fabricating a single aggregate rank=0 entry.
+                dp_caps.parallel.attention_dp_enabled = True
+                dp_caps.parallel.attention_dp_size = 2
+                proxy._capabilities.update(dp_caps)
+                st.per_dp_rank = []
+                missing_rank_load = proxy.get_kv_cache_load()
+                assert missing_rank_load["totalKvBlocks"] == 64
+                assert missing_rank_load["ranks"] == []
             finally:
                 proxy._capabilities.update(prev_caps)
                 st.per_dp_rank = []
@@ -540,6 +550,11 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
             assert abs((first_tok_s - arrival_s) - 0.005) < 1e-5
             # Unreached KV transfer timestamps remain 0.0.
             assert rpm.timing_metrics.kv_cache_transfer_start.total_seconds() == 0.0
+            # submit() pre-seeds a shared 1-slot _grpc_clock_calibration cell on RequestOutput.
+            assert (
+                out.__dict__["_grpc_clock_calibration"] is res.__dict__["_grpc_clock_calibration"]
+            )
+            assert out.__dict__["_grpc_clock_calibration"][0]["calibrated"] is True
         finally:
             proxy.shutdown()
 
@@ -582,6 +597,14 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
             assert abs(res.metrics_dict[MetricNames.PREFILL_TIME] - 0.003) < 1e-4
             assert abs(res.metrics_dict[MetricNames.TTFT] - 0.005) < 1e-4
             assert abs(res.metrics_dict[MetricNames.E2E] - 0.009) < 1e-4
+            assert (
+                out.__dict__["_grpc_clock_calibration"] is res.__dict__["_grpc_clock_calibration"]
+            )
+            uncal_slot = out.__dict__["_grpc_clock_calibration"][0]
+            assert uncal_slot["calibrated"] is False
+            assert uncal_slot["offset_ms"] is None
+            assert uncal_slot["rtt_ms"] is None
+            assert uncal_slot["error_bound_ms"] is None
 
             # Without an explicit arrival_time, anchor at frontend submit time and keep durations.
             t_sub_before = get_steady_clock_now_in_seconds()
@@ -983,3 +1006,288 @@ def test_grpc_proxy_postproc_terminal_published_barrier_and_single_shutdown_erro
             assert len(errors) == 1 and isinstance(errors[0], EngineDeadError)
         finally:
             proxy.shutdown()
+
+
+def test_grpc_proxy_postproc_pool_backpressure_and_front_of_queue_overflow() -> None:
+    from queue import Queue
+
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse
+    from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
+    from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError
+    from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
+
+    # Block the single shard thread so submitted items pile up inside shard.queue while
+    # result.queue stays empty.
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def _blocking_creator(inp: object, tok: object) -> object:
+        del inp, tok
+        entered.set()
+        gate.wait(timeout=5.0)
+        return SimpleNamespace(
+            _handle_response=lambda *_a, **_kw: None,
+            close=lambda: None,
+        )
+
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1),
+        tokenizer=_MockTok(),
+    )
+    pool._shards[0].processor._record_creator = _blocking_creator
+
+    try:
+        proxy = object.__new__(GenerationExecutorGrpcProxy)
+        proxy._results_lock = threading.Lock()
+        proxy._results = {}
+        proxy._closing = False
+        proxy._max_queued_responses = 2
+        proxy._frontend_postproc_pool = pool
+        proxy._loop = None
+        proxy._thread = None
+        proxy._clear_client_state_locked = lambda cid: proxy._results.pop(cid, None) and None  # type: ignore[assignment]
+        proxy._handoff_tracker = lambda: SimpleNamespace(  # type: ignore[assignment]
+            phase_for=lambda _cid: None,
+            claim_release=lambda _cid: None,
+        )
+        proxy._schedule_handoff_release = lambda _key: None  # type: ignore[assignment]
+
+        def _non_final_step(cid: int) -> ZmqStepResponse:
+            return ZmqStepResponse(
+                client_id=cid,
+                request_id=cid,
+                result=SimpleNamespace(is_final=False),
+            )
+
+        class _FakeResult:
+            def __init__(self, req_id: int, queue_obj: object) -> None:
+                self.request_id = req_id
+                self.queue = queue_obj
+                self.sampling_params = SamplingParams(max_tokens=4)
+                self.postproc_params = None
+                self.disaggregated_params = None
+                self._streaming = True
+                self._generation_request = None
+                self._aborted = False
+
+            def abort(self) -> None:
+                self._aborted = True
+
+        # 1a. Queue has 1 unread item and 1 pending item in shard.queue -> next non-terminal
+        # response overflows (1 + 1 >= 2) and must land at queue FRONT ahead of unread items.
+        q: Queue[object] = Queue()
+        q.put("earlier-unread-item")
+        res = _FakeResult(7, q)
+        proxy._results[7] = res  # type: ignore[assignment]
+        proxy._deliver_responses([_non_final_step(7)])
+        assert entered.wait(timeout=5.0)
+        assert pool.pending_count(res) == 1  # type: ignore[arg-type]
+
+        proxy._deliver_responses([_non_final_step(7)])
+        first_item = q.get(timeout=5.0)
+        assert isinstance(first_item, ErrorResponse)
+        assert isinstance(first_item.error_msg, EngineRequestError)
+        assert first_item.error_msg.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+        assert q.get(timeout=5.0) == "earlier-unread-item"
+        assert pool.pending_count(res) == 0  # type: ignore[arg-type]
+
+        # 1b. Empty result.queue with a single 3-item batch triggers overflow on the 3rd item via
+        # batch_postproc_counts (0 in queue + 2 in batch >= 2) and discards earlier batch items.
+        q_empty: Queue[object] = Queue()
+        res_batch = _FakeResult(9, q_empty)
+        proxy._results[9] = res_batch  # type: ignore[assignment]
+        proxy._deliver_responses([_non_final_step(9), _non_final_step(9), _non_final_step(9)])
+        batch_err = q_empty.get(timeout=5.0)
+        assert isinstance(batch_err, ErrorResponse)
+        assert isinstance(batch_err.error_msg, EngineRequestError)
+        assert batch_err.error_msg.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+        assert pool.pending_count(res_batch) == 0  # type: ignore[arg-type]
+
+        # 2. Verify front=True delivery on _SyncQueue places the error ahead of buffered items
+        # and notifies the asyncio loop.
+        async def _verify_sync_queue_front() -> None:
+            loop = asyncio.get_running_loop()
+            aq = AsyncQueue()
+            sq = _SyncQueue(aq, loop=loop)
+            sq.put("buffered-chunk")
+            sync_res = _FakeResult(8, sq)
+            err = ErrorResponse(8, RuntimeError("overflow"), 8)
+            pool.fail(sync_res, err, lambda _cid, _r: None, reason="slow_consumer", front=True)  # type: ignore[arg-type]
+            got_first = await asyncio.wait_for(aq.get(), timeout=2.0)
+            got_second = await asyncio.wait_for(aq.get(), timeout=2.0)
+            assert got_first is err
+            assert got_second == "buffered-chunk"
+
+        asyncio.run(_verify_sync_queue_front())
+    finally:
+        gate.set()
+        pool.shutdown(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_per_request_fallback_clock_calibration_and_single_pass_header_parse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
+    from tensorrt_llm.serve.openai_server import OpenAIServer
+    from tensorrt_llm.serve.perf_metrics import logger as pm_logger
+
+    # 1. Calibrated remote proxy falling back to frontend anchor (host_accept_ns=0 or underflow)
+    # must update the pre-seeded 1-slot _grpc_clock_calibration cell atomically so a RequestOutput
+    # created via RequestOutput._from_generation_result at submit() time observes calibrated=False
+    # in OpenAIServer._extract_metrics without falling back to the global proxy snapshot.
+    proxy = object.__new__(GenerationExecutorGrpcProxy)
+    proxy._clock_calibrator = MonotonicClockCalibrator(is_local=False)
+    proxy._clock_calibrator.record_sample(
+        t_send_ns=1_000_000_000_000,
+        t_recv_ns=1_000_002_000_000,
+        engine_clock_ns=2_000_001_000_000,
+    )
+    snap = proxy.clock_calibration
+    assert snap.calibrated is True
+
+    req_zero = GenerationRequest(
+        prompt_token_ids=[10],
+        sampling_params=SamplingParams(max_tokens=4, return_perf_metrics=True),
+        streaming=False,
+    )
+    req_zero.set_id(1)
+    gen_zero = GenerationResult(req_zero, executor=proxy)
+    gen_zero.__dict__.setdefault("_grpc_clock_calibration", [None])
+    gen_zero.__dict__["_grpc_submit_time_s"] = 50.0
+    # Shallow-copy GenerationResult.__dict__ before responses arrive, mirroring LLM.generate_async.
+    req_out_zero = RequestOutput._from_generation_result(gen_zero)
+
+    res_underflow = SimpleNamespace(
+        request_id=2,
+        _grpc_submit_time_s=50.0,
+        _grpc_clock_calibration=[None],
+    )
+    timing_zero = {"host_accept_ns": 0}
+    timing_underflow = {"host_accept_ns": 100}  # 100 + (-1e12) <= 0 -> underflow fallback
+    steps = [
+        ZmqStepResponse(
+            client_id=1, request_id=1, result=SimpleNamespace(request_perf_metrics=timing_zero)
+        ),
+        ZmqStepResponse(
+            client_id=2,
+            request_id=2,
+            result=SimpleNamespace(request_perf_metrics=timing_underflow),
+        ),
+    ]
+    proxy._anchor_step_timing_to_frontend_clock(
+        steps,
+        {1: gen_zero, 2: res_underflow},
+        snap,  # type: ignore[arg-type]
+    )
+    # Fallback anchor uses _grpc_submit_time_s=50.0 and propagates atomically via the shared slot.
+    assert timing_zero["host_accept_ns"] == int(round(50.0 * 1e9))
+    assert timing_underflow["host_accept_ns"] == int(round(50.0 * 1e9))
+    cal_zero = req_out_zero.__dict__["_grpc_clock_calibration"][0]
+    cal_underflow = res_underflow.__dict__["_grpc_clock_calibration"][0]
+    assert cal_zero["calibrated"] is False
+    assert cal_zero["offset_ms"] is None
+    assert cal_zero["rtt_ms"] is None
+    assert cal_zero["error_bound_ms"] is None
+    assert cal_underflow["calibrated"] is False
+    assert cal_underflow["error_bound_ms"] is None
+
+    # A late frame arriving after early frontend termination (RequestOutput._done=True +
+    # abort_request, where shallow-copied gen_zero._done stays False) must not overwrite calibration.
+    proxy._results_lock = threading.Lock()
+    proxy._results = {1: gen_zero}
+    proxy._client_to_handle = {}
+    proxy._client_session_gen = {}
+    proxy._handoff_tracker = lambda: SimpleNamespace(on_abort=lambda _rid: None)  # type: ignore[method-assign,assignment]
+    req_out_zero._done = True
+    proxy.abort_request(1)
+    assert gen_zero._done is False
+    late_step = ZmqStepResponse(
+        client_id=1,
+        request_id=1,
+        result=SimpleNamespace(request_perf_metrics={"host_accept_ns": 2_000_005_000_000}),
+    )
+    proxy._anchor_step_timing_to_frontend_clock(
+        [late_step],
+        {1: gen_zero},
+        snap,
+    )
+    assert req_out_zero.__dict__["_grpc_clock_calibration"][0] is cal_zero
+
+    # OpenAIServer._extract_metrics must see calibrated=False on the real RequestOutput without
+    # manual copying, even though the proxy-wide clock_calibration_info() reports calibrated=True.
+    fake_server = SimpleNamespace(
+        _collect_perf_metrics=True,
+        _adjusted_steady_clock=AdjustedSteadyClock(),
+        metrics_collector=None,
+        _iteration_stats_collector_task=None,
+        generator=SimpleNamespace(_executor=proxy),
+        _is_external_grpc_engine=lambda: True,
+    )
+
+    perf = SimpleNamespace(
+        first_iter=1,
+        last_iter=2,
+        timing_metrics=SimpleNamespace(
+            arrival_time=SimpleNamespace(total_seconds=lambda: 50.0),
+            first_scheduled_time=SimpleNamespace(total_seconds=lambda: 50.01),
+            first_token_time=SimpleNamespace(total_seconds=lambda: 50.02),
+            last_token_time=SimpleNamespace(total_seconds=lambda: 50.05),
+            kv_cache_transfer_start=SimpleNamespace(total_seconds=lambda: 0.0),
+            kv_cache_transfer_end=SimpleNamespace(total_seconds=lambda: 0.0),
+            kv_cache_size=0,
+        ),
+        kv_cache_metrics=SimpleNamespace(
+            num_total_allocated_blocks=0,
+            num_new_allocated_blocks=0,
+            num_reused_blocks=0,
+            num_missed_blocks=0,
+            kv_cache_hit_rate=0.0,
+        ),
+        speculative_decoding=SimpleNamespace(total_draft_tokens=0),
+    )
+    req_out_zero._done = True
+    req_out_zero._outputs = [
+        SimpleNamespace(request_perf_metrics=perf, disaggregated_params=None)  # type: ignore[list-item]
+    ]
+    raw_req = SimpleNamespace(
+        state=SimpleNamespace(
+            server_arrival_time=49.99,
+            server_first_token_time=50.025,
+            perf_metrics_records=[],
+            input_processing_metrics=None,
+        )
+    )
+    await OpenAIServer._extract_metrics(fake_server, req_out_zero, raw_req)  # type: ignore[arg-type]
+    assert len(raw_req.state.perf_metrics_records) == 1
+    clock_sync = raw_req.state.perf_metrics_records[0]["phases"]["server"]["clock_sync"]
+    assert clock_sync["calibrated"] is False
+    assert clock_sync["error_bound_ms"] is None
+
+    # An unpopulated pre-seeded slot [None] falls back to proxy.clock_calibration_info().
+    req_out_zero.__dict__["_grpc_clock_calibration"] = [None]
+    raw_req.state.perf_metrics_records.clear()
+    await OpenAIServer._extract_metrics(fake_server, req_out_zero, raw_req)  # type: ignore[arg-type]
+    assert len(raw_req.state.perf_metrics_records) == 1
+    assert (
+        raw_req.state.perf_metrics_records[0]["phases"]["server"]["clock_sync"]["calibrated"]
+        is True
+    )
+
+    # 2. clock_sync_from_headers parses X-TRTLLM-Clock-Sync once and logs only one warning on
+    # malformed input.
+    warnings: list[tuple[object, ...]] = []
+    monkeypatch.setattr(pm_logger, "warning", lambda *args, **kwargs: warnings.append(args))
+    clk, bound = clock_sync_from_headers({CLOCK_SYNC_HEADER: "malformed"}, 10.0, 11.0)
+    assert clk.to_reference_time(5.0) == 5.0
+    assert bound is None
+    assert len(warnings) == 1
+
+    valid_headers = {CLOCK_SYNC_HEADER: build_clock_sync_header(100.01, 100.03)}
+    clk2, bound2 = clock_sync_from_headers(valid_headers, 50.0, 50.04)
+    assert clk2.to_reference_time(100.01) == pytest.approx(
+        adjusted_clock_from_headers(valid_headers, 50.0, 50.04).to_reference_time(100.01)
+    )
+    assert bound2 == pytest.approx(clock_sync_error_bound_from_headers(valid_headers, 50.0, 50.04))

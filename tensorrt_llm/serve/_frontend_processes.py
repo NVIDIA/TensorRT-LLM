@@ -67,8 +67,8 @@ def _init_multi_frontend_mode(llm_args: dict, enabled: bool) -> MultiFrontendMod
     mode = MultiFrontendMode(llm_args.get("num_serve_frontends", 1), is_attached)
     if mode.is_launcher and llm_args.get("orchestrator_type") is not None:
         raise ValueError(
-            "num_serve_frontends > 1 requires the default (classic IPC) "
-            "executor path, not orchestrator_type="
+            "num_serve_frontends > 1 requires the default (classic IPC or "
+            "external gRPC) executor path, not orchestrator_type="
             f"{llm_args.get('orchestrator_type')!r}"
         )
     return mode

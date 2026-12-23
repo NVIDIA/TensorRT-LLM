@@ -125,7 +125,24 @@ def _deserialize_first_gen_log_probs(positions: Sequence[Any]) -> list[Any]:
 
 _MAX_EXACT_FLOAT64_INT = 1 << 53
 _MAX_GLOBAL_DISAGG_ID = (1 << 63) - 1
+_MAX_GLOBAL_DISAGG_ID_DIGITS = len(str(_MAX_GLOBAL_DISAGG_ID))
+_MAX_INT32 = (1 << 31) - 1
 _MAX_UINT32 = (1 << 32) - 1
+
+
+def _preview_repr(value: object, limit: int = 32) -> str:
+    if isinstance(value, str):
+        return repr(f"{value[:limit]}... (len={len(value)})") if len(value) > limit else repr(value)
+    if isinstance(value, (bytes, bytearray)):
+        return (
+            f"{type(value).__name__}({bytes(value[:limit])!r}..., len={len(value)})"
+            if len(value) > limit
+            else repr(value)
+        )
+    if isinstance(value, (Mapping, Sequence, set, frozenset)):
+        return f"{type(value).__name__}(len={len(value)})"
+    text = repr(value)
+    return text if len(text) <= limit + 16 else f"{text[:limit]}... (len={len(text)})"
 
 
 def _parse_strict_int(
@@ -140,10 +157,15 @@ def _parse_strict_int(
         raise ValueError(f"{field_name} must be an integer, got bool")
     if isinstance(value, int):
         parsed = value
-    elif isinstance(value, float) and value.is_integer():
+    elif isinstance(value, float):
+        if not value.is_integer() or abs(value) >= _MAX_EXACT_FLOAT64_INT:
+            raise ValueError(
+                f"{field_name} float exceeds exact 53-bit precision or is non-integer, "
+                f"got {_preview_repr(value)}"
+            )
         parsed = int(value)
     else:
-        raise ValueError(f"{field_name} must be an integer, got {value!r}")
+        raise ValueError(f"{field_name} must be an integer, got {_preview_repr(value)}")
     if minimum is not None and parsed < minimum:
         raise ValueError(f"{field_name} must be >= {minimum}, got {parsed}")
     if maximum is not None and parsed > maximum:
@@ -151,8 +173,8 @@ def _parse_strict_int(
     return parsed
 
 
-def _parse_global_disagg_id(value: object, field_name: str) -> int:
-    """Parse a global disaggregated request id in ``[MIN_GLOBAL_ID, 2**63 - 1]``.
+def _parse_disagg_id(value: object, field_name: str, *, minimum: int = 0) -> int:
+    """Parse a 63-bit disaggregated request id in ``[minimum, 2**63 - 1]``.
 
     Accepts unsigned decimal strings (lossless for 63-bit IDs across protobuf Struct
     doubles) or exact integers. Rejects float values at or above ``2**53`` because
@@ -161,23 +183,28 @@ def _parse_global_disagg_id(value: object, field_name: str) -> int:
     if isinstance(value, str):
         if not value or not value.isascii() or not value.isdigit():
             raise ValueError(
-                f"{field_name} string must be an unsigned decimal integer, got {value!r}"
+                f"{field_name} string must be an unsigned decimal integer, "
+                f"got {_preview_repr(value)}"
             )
-        parsed = int(value)
-    elif isinstance(value, float):
-        if not value.is_integer() or abs(value) >= _MAX_EXACT_FLOAT64_INT:
+        stripped = value.lstrip("0") or "0"
+        if len(stripped) > _MAX_GLOBAL_DISAGG_ID_DIGITS:
             raise ValueError(
-                f"{field_name} float exceeds exact 53-bit precision or is non-integer "
-                "(pass 64-bit IDs as a decimal string)"
+                f"{field_name} must be in [{minimum}, {_MAX_GLOBAL_DISAGG_ID}], "
+                f"got {len(stripped)}-digit value"
             )
-        parsed = int(value)
+        parsed = int(stripped)
     else:
         parsed = _parse_strict_int(value, field_name)
-    if parsed < MIN_GLOBAL_ID or parsed > _MAX_GLOBAL_DISAGG_ID:
+    if parsed < minimum or parsed > _MAX_GLOBAL_DISAGG_ID:
         raise ValueError(
-            f"{field_name} must be in [{MIN_GLOBAL_ID}, {_MAX_GLOBAL_DISAGG_ID}], got {parsed}"
+            f"{field_name} must be in [{minimum}, {_MAX_GLOBAL_DISAGG_ID}], got {parsed}"
         )
     return parsed
+
+
+def _parse_global_disagg_id(value: object, field_name: str) -> int:
+    """Parse a global disaggregated request id in ``[MIN_GLOBAL_ID, 2**63 - 1]``."""
+    return _parse_disagg_id(value, field_name, minimum=MIN_GLOBAL_ID)
 
 
 def _is_signed_handoff_opaque_attr(opaque_attr: object) -> bool:
@@ -263,16 +290,35 @@ def disaggregated_params_from_request(
             params.draft_tokens = [int(token) for token in draft_tokens]
         disagg_request_id = attrs.get("disagg_request_id")
         if disagg_request_id is not None:
-            params.disagg_request_id = int(disagg_request_id)
+            params.disagg_request_id = _parse_disagg_id(
+                disagg_request_id,
+                "kv.session.attributes_struct.disagg_request_id",
+                minimum=0,
+            )
         # ctx_dp_rank: prefer the attribute (preserves an explicit 0 and, by its
         # absence, an unset None) and fall back to the native dp_rank field.
         if "ctx_dp_rank" in attrs:
-            params.ctx_dp_rank = int(attrs["ctx_dp_rank"])
+            params.ctx_dp_rank = _parse_strict_int(
+                attrs["ctx_dp_rank"],
+                "kv.session.attributes_struct.ctx_dp_rank",
+                minimum=0,
+                maximum=_MAX_INT32,
+            )
         elif session.dp_rank:
-            params.ctx_dp_rank = session.dp_rank
+            params.ctx_dp_rank = _parse_strict_int(
+                session.dp_rank,
+                "kv.session.dp_rank",
+                minimum=0,
+                maximum=_MAX_INT32,
+            )
         schedule_style = attrs.get("schedule_style")
         if schedule_style is not None:
-            params.schedule_style = DisaggScheduleStyle(int(schedule_style))
+            params.schedule_style = DisaggScheduleStyle(
+                _parse_strict_int(
+                    schedule_style,
+                    "kv.session.attributes_struct.schedule_style",
+                )
+            )
         ctx_usage = attrs.get("ctx_usage")
         if ctx_usage is not None:
             # Struct has only a double number type, so token counts come back as

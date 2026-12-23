@@ -772,10 +772,10 @@ _INTERNAL: tuple[EnvVar, ...] = (
     EnvVar(
         "TLLM_REMOTE_FRONTEND_ATTACHED",
         "internal",
-        lambda: os.getenv("TLLM_REMOTE_FRONTEND_ATTACHED") is not None,
-        default="unset: process is not a launcher-spawned remote attached frontend",
+        _flag("TLLM_REMOTE_FRONTEND_ATTACHED", "0"),
+        default="0",
         description=(
-            "Set by the multi-frontend launcher when spawning attached frontends against "
+            "Set to '1' by the multi-frontend launcher when spawning attached frontends against "
             "TLLM_ENGINE_ENDPOINT so child frontends attach to the shared remote engine "
             "without using classic IPC attach info."
         ),

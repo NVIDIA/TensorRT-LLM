@@ -25,6 +25,7 @@ from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Dict, Iterable,
                     List, Optional)
 
@@ -32,7 +33,8 @@ import aiohttp
 import msgpack
 from blake3 import blake3
 
-from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
+from tensorrt_llm.llmapi.disagg_utils import (BUILTIN_ROUTER_TYPES,
+                                              MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
@@ -418,6 +420,7 @@ class Router(ABC):
         self._server_preparation_func = server_preparation_func
         self._prepared_ready_servers: set[str] = set()
         self._server_reg_tokens: dict[str, int] = {}
+        self._active_prepares: dict[tuple[str, int], int] = {}
         self._next_server_reg_token: int = 0
 
     async def close(self):
@@ -516,10 +519,13 @@ class Router(ABC):
         token = self._server_reg_tokens.get(server)
         if token is None:
             # Overlapping prepares of one registration share its token;
-            # only the removal paths drop it.
+            # only the removal paths (or the last failing unstaged prepare) drop it.
             self._next_server_reg_token += 1
             token = self._next_server_reg_token
             self._server_reg_tokens[server] = token
+        prep_key = (server, token)
+        self._active_prepares[prep_key] = self._active_prepares.get(
+            prep_key, 0) + 1
         try:
             if self._server_preparation_func:
                 await self._server_preparation_func(server)
@@ -535,6 +541,16 @@ class Router(ABC):
         except RuntimeError as e:
             # swallow the error, if the server becomes ready or is added later, it will be prepared again
             logger.warning(f"Error preparing server {server}: {e}")
+        finally:
+            remaining = self._active_prepares.get(prep_key, 1) - 1
+            if remaining <= 0:
+                self._active_prepares.pop(prep_key, None)
+                if (server not in self._prepared_ready_servers
+                        and server not in self._servers
+                        and self._server_reg_tokens.get(server) == token):
+                    self._server_reg_tokens.pop(server, None)
+            else:
+                self._active_prepares[prep_key] = remaining
 
     async def refresh_server_infos(self) -> None:
         """Refresh cached ``/server_info`` snapshots for already-prepared servers.
@@ -1606,6 +1622,15 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         worker_tpb = self._server_info.get(server, {}).get("tokens_per_block")
         return worker_tpb is None or worker_tpb == self._tokens_per_block
 
+    def _reject_prepared_server(self, server: str) -> None:
+        self._prepared_ready_servers.discard(server)
+        self._server_info.pop(server, None)
+        if server not in self._servers:
+            token = self._server_reg_tokens.get(server)
+            if token is not None and (server,
+                                      token) not in self._active_prepares:
+                self._server_reg_tokens.pop(server, None)
+
     async def _prepare_server(self, server: str):
         await super()._prepare_server(server)
         if server not in self._prepared_ready_servers:
@@ -1623,8 +1648,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             larger = max(worker_tpb, self._tokens_per_block)
             smaller = min(worker_tpb, self._tokens_per_block)
             if larger % smaller != 0:
-                self._prepared_ready_servers.discard(server)
-                self._server_info.pop(server, None)
+                self._reject_prepared_server(server)
                 raise RuntimeError(
                     f"tokens_per_block mismatch on {server}: "
                     f"router={self._tokens_per_block} worker={worker_tpb} are not divisible. "
@@ -1647,8 +1671,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 f"{server} did not expose kv_cache_hash_algo in /server_info; "
                 f"router will assume {KV_CACHE_HASH_ALGO_DEFAULT}.")
         elif worker_algo not in known_algos:
-            self._prepared_ready_servers.discard(server)
-            self._server_info.pop(server, None)
+            self._reject_prepared_server(server)
             raise RuntimeError(
                 f"Unknown kv_cache_hash_algo on {server}: {worker_algo!r}. "
                 f"Router supports {sorted(known_algos)}.")
@@ -3755,8 +3778,16 @@ class CoordinatorDelegatingRouter(Router):
         await self._local.close()
 
 
-_BUILTIN_ROUTER_NAMES = frozenset(
-    {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+_BUILTIN_ROUTERS: MappingProxyType[str, type[Router]] = MappingProxyType({
+    "round_robin":
+    RoundRobinRouter,
+    "load_balancing":
+    LoadBalancingRouter,
+    "kv_cache_aware":
+    KvCacheAwareRouter,
+    "conversation":
+    ConversationRouter,
+})
 _CUSTOM_ROUTERS_LOCK = threading.RLock()
 _CUSTOM_ROUTERS: dict[str, type[Router]] = {}
 
@@ -3772,6 +3803,18 @@ def _validate_custom_router_cls(router_cls: object, name: str) -> type[Router]:
             f"Custom router {name!r} must be a concrete subclass of Router, "
             f"got {router_cls!r}")
     return router_cls
+
+
+def _accepts_kwarg(router_cls: type[Router], name: str) -> bool:
+    try:
+        params = inspect.signature(router_cls.__init__).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD or (
+        p.name == name and p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )) for p in params)
 
 
 def register_router(
@@ -3792,7 +3835,7 @@ def register_router(
     if ":" in normalized:
         raise ValueError(f"Custom router name {name!r} must not contain ':' "
                          "(reserved for module:Class plugin specs)")
-    if normalized in _BUILTIN_ROUTER_NAMES:
+    if normalized in BUILTIN_ROUTER_TYPES:
         raise ValueError(f"Cannot override built-in router type {normalized!r}")
 
     def _register(cls: type[Router]) -> type[Router]:
@@ -3836,6 +3879,10 @@ def _load_router_plugin(spec: str) -> type[Router]:
         raise ValueError(
             f"Invalid custom router plugin spec {spec!r}; expected "
             "'package.module:ClassName'")
+    if module_path == __name__:
+        raise ValueError(
+            f"Built-in router module {module_path!r} cannot be loaded as a "
+            "custom router plugin; use a built-in router type name instead")
     try:
         module = importlib.import_module(module_path)
     except Exception as exc:
@@ -3846,7 +3893,13 @@ def _load_router_plugin(spec: str) -> type[Router]:
         raise ValueError(
             f"Custom router class {class_name!r} not found in module "
             f"{module_path!r}")
-    return _validate_custom_router_cls(getattr(module, class_name), spec)
+    validated = _validate_custom_router_cls(getattr(module, class_name), spec)
+    if validated.__module__ == __name__:
+        raise ValueError(
+            f"Built-in router class {validated.__name__!r} cannot be loaded "
+            "via a custom router plugin spec; use a built-in router type name "
+            "instead")
+    return validated
 
 
 def create_router(
@@ -3875,26 +3928,20 @@ def create_router(
     Raises:
         ValueError: If an unsupported or invalid router type/configuration is provided.
     """
-    router_map: dict[str, type[Router]] = {
-        "round_robin": RoundRobinRouter,
-        "load_balancing": LoadBalancingRouter,
-        "kv_cache_aware": KvCacheAwareRouter,
-        "conversation": ConversationRouter,
-    }
     router_type = router_config.type if router_config else "round_robin"
     if not isinstance(router_type, str) or not router_type.strip():
         raise ValueError(f"Unsupported router type: {router_type!r}")
     router_type_stripped = router_type.strip()
     router_key = router_type_stripped.lower()
     with _CUSTOM_ROUTERS_LOCK:
-        router_class = router_map.get(router_key) or _CUSTOM_ROUTERS.get(
+        router_class = _BUILTIN_ROUTERS.get(router_key) or _CUSTOM_ROUTERS.get(
             router_key)
         custom_names = sorted(_CUSTOM_ROUTERS.keys())
     if router_class is None and ":" in router_type_stripped:
         router_class = _load_router_plugin(router_type_stripped)
 
     if router_class is None:
-        supported = list(router_map.keys()) + custom_names
+        supported = list(_BUILTIN_ROUTERS.keys()) + custom_names
         raise ValueError(
             f"Unsupported router type: {router_type}. "
             f"Supported types are: {supported} (or 'module.path:ClassName')")
@@ -3902,8 +3949,7 @@ def create_router(
     if "args" in extra_args:
         raise ValueError("Place router options directly under router, "
                          "without a nested args mapping")
-    if not (isinstance(router_class, type)
-            and issubclass(router_class, ConversationRouter)):
+    if not issubclass(router_class, ConversationRouter):
         for key in ("active_kv_ttl_s", "active_kv_inflight_weight"):
             if key in extra_args:
                 raise ValueError(f"{key} requires the conversation router, "
@@ -3913,7 +3959,8 @@ def create_router(
             raise ValueError("max_requests_per_server needs the load_balancing "
                              f"router, not {router_type}")
         router_class = PooledLoadBalancingRouter
-    extra_args["disagg_node_id"] = disagg_node_id
+    if _accepts_kwarg(router_class, "disagg_node_id"):
+        extra_args["disagg_node_id"] = disagg_node_id
 
     return router_class(router_config.server_role if router_config else None,
                         servers,

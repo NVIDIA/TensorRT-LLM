@@ -18,6 +18,7 @@ import time
 import traceback
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import copy_context
@@ -2439,10 +2440,17 @@ class OpenAIServer:
                     self._adjusted_steady_clock.now())
             engine_clock_cal = None
             if self._is_external_grpc_engine():
-                executor = getattr(self.generator, "_executor", None)
-                cal_getter = getattr(executor, "clock_calibration_info", None)
-                if callable(cal_getter):
-                    engine_clock_cal = cal_getter()
+                res_cal = res.__dict__.get("_grpc_clock_calibration")
+                if isinstance(res_cal, list):
+                    res_cal = res_cal[0] if res_cal else None
+                if isinstance(res_cal, Mapping) and res_cal:
+                    engine_clock_cal = res_cal
+                else:
+                    executor = getattr(self.generator, "_executor", None)
+                    cal_getter = getattr(executor, "clock_calibration_info",
+                                         None)
+                    if callable(cal_getter):
+                        engine_clock_cal = cal_getter()
             record = build_request_metrics_record(
                 res,
                 raw_request,

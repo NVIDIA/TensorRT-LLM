@@ -16,6 +16,7 @@ Event delivery is direct ZMQ; ``SubscribeKvEvents`` remains unimplemented.
 import asyncio
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 
 import grpc
@@ -57,6 +58,20 @@ def _nonneg_int(value: object, *, max_value: int = _MAX_UINT32) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= max_value:
         return value
     return None
+
+
+def _remote_snapshot_count(
+    snapshot: Mapping[str, object],
+    snapshot_ranks: Sequence[Mapping[str, object]],
+    key: str,
+) -> int | None:
+    top = _nonneg_int(snapshot.get(key))
+    if top is not None or not snapshot_ranks:
+        return top
+    per_rank = [_nonneg_int(rank.get(key)) for rank in snapshot_ranks]
+    if any(count is None for count in per_rank):
+        return None
+    return min(sum(count for count in per_rank if count is not None), _MAX_UINT32)
 
 
 _ENGINE_NAME = "tensorrt_llm"
@@ -441,23 +456,17 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             frontend_running = status["count"]
 
         snapshot_ranks = snapshot.get("ranks") or []
-        remote_running = _nonneg_int(snapshot.get("runningRequests")) if is_remote else None
-        if remote_running is None and is_remote and snapshot_ranks:
-            rank_runs = [_nonneg_int(rank.get("runningRequests")) for rank in snapshot_ranks]
-            if all(count is not None for count in rank_runs):
-                remote_running = min(
-                    sum(count for count in rank_runs if count is not None), _MAX_UINT32
-                )
+        remote_running = (
+            _remote_snapshot_count(snapshot, snapshot_ranks, "runningRequests")
+            if is_remote
+            else None
+        )
         running_requests = remote_running if remote_running is not None else frontend_running
-        queued_requests = _nonneg_int(snapshot.get("queuedRequests")) if is_remote else None
-        if queued_requests is None and is_remote and snapshot_ranks:
-            rank_queued_counts = [
-                _nonneg_int(rank.get("queuedRequests")) for rank in snapshot_ranks
-            ]
-            if all(count is not None for count in rank_queued_counts):
-                queued_requests = min(
-                    sum(count for count in rank_queued_counts if count is not None), _MAX_UINT32
-                )
+        queued_requests = (
+            _remote_snapshot_count(snapshot, snapshot_ranks, "queuedRequests")
+            if is_remote
+            else None
+        )
         sample_time = snapshot.get("timestampUnixNanos", 0)
         if (
             self._load_reporting_enabled

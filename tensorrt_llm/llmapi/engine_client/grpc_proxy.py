@@ -109,7 +109,7 @@ from tensorrt_llm.llmapi.engine_client.zmq_wire import (
     _is_not_finished_reason,
     finalize_step_responses,
 )
-from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue
+from tensorrt_llm.llmapi.utils import AsyncQueue, _SyncQueue, put_queue_front
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.enums import RequestEventTiming
 
@@ -1045,27 +1045,6 @@ def _log_engine_lost_close_error(task: asyncio.Task[None]) -> None:
     exc = task.exception()
     if exc is not None:
         logger.debug(f"Session close after engine loss failed: {exc!r}")
-
-
-def _put_front(queue: object, item: object) -> None:
-    """Queue ``item`` ahead of unread responses in a ``_SyncQueue`` or ``queue.Queue``.
-
-    The consumer pops from the left without a lock, so the backlog is never cleared:
-    ``appendleft`` keeps the deque non-empty for a consumer that already saw it non-empty.
-    The caller notifies a ``_SyncQueue``; a ``queue.Queue`` is notified here.
-    """
-    if isinstance(queue, _SyncQueue):
-        queue._aq._q.appendleft(item)
-        return
-    if isinstance(queue, stdlib_queue.Queue):
-        with queue.not_empty:
-            queue.queue.appendleft(item)
-            queue.unfinished_tasks += 1
-            queue.not_empty.notify()
-        return
-    put = getattr(queue, "put", None)
-    if callable(put):
-        put(item)
 
 
 def _mark_postproc_terminal_published(result: GenerationResult) -> None:
@@ -2425,6 +2404,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             tuple[ZmqStepResponse | ErrorResponse | ResponseWrapper, GenerationResult]
         ] = []
         postproc_failures: list[tuple[GenerationResult, ErrorResponse]] = []
+        batch_postproc_counts: dict[int, int] = {}
         pool = getattr(self, "_frontend_postproc_pool", None)
         for res in items:
             client_id = int(res.client_id)
@@ -2444,7 +2424,18 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     )
                 )
                 queue = result.queue
-                if not is_terminal and _queue_depth(queue) >= self._max_queued_responses:
+                if not is_terminal:
+                    # Sample the downstream consumer queue before the upstream pool so
+                    # items moving from pool -> result.queue between reads are never
+                    # double-counted into a false ERROR_CODE_SLOW_CONSUMER abort.
+                    buffered = _queue_depth(queue)
+                    if pool is not None:
+                        buffered += pool.pending_count(result) + batch_postproc_counts.get(
+                            client_id, 0
+                        )
+                else:
+                    buffered = 0
+                if not is_terminal and buffered >= self._max_queued_responses:
                     tracker = self._handoff_tracker()
                     req_phase = tracker.phase_for(client_id)
                     ho_key = tracker.claim_release(client_id)
@@ -2467,7 +2458,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         postproc_failures.append((result, overflow_err))
                     else:
                         # The request is failed, so deliver the error ahead of the backlog.
-                        _put_front(queue, overflow_err)
+                        put_queue_front(queue, overflow_err, notify=False)
                         _mark_postproc_terminal_published(result)
                         if isinstance(queue, _SyncQueue):
                             async_queues_by_loop.setdefault(queue.loop, []).append(queue)
@@ -2478,6 +2469,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
                 if pool is not None:
                     postproc_submits.append((res, result))
+                    batch_postproc_counts[client_id] = batch_postproc_counts.get(client_id, 0) + 1
                 else:
                     if isinstance(queue, _SyncQueue):
                         queue.put_nowait(res)
@@ -2489,7 +2481,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
         for result, overflow_err in postproc_failures:
             assert pool is not None
-            pool.fail(result, overflow_err, self._retire_postprocessed_result)
+            pool.fail(
+                result,
+                overflow_err,
+                self._retire_postprocessed_result,
+                reason="slow_consumer",
+                front=True,
+            )
 
         for res, result in postproc_submits:
             assert pool is not None
@@ -2975,24 +2973,47 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         is_local = clock_snap is None or clock_snap.is_local
         calibrated = True if clock_snap is None else clock_snap.calibrated
         offset_ns = 0 if (clock_snap is None or is_local) else clock_snap.offset_ns
+        pool = getattr(self, "_frontend_postproc_pool", None)
         for sr in step_rsps:
             if sr.has_error() or sr.result is None:
                 continue
             res = cast("_StepResultLike", sr.result)
             timing_dict = res.request_perf_metrics
-            if isinstance(timing_dict, dict):
-                raw_accept_ns = int(timing_dict.get("host_accept_ns", 0) or 0)
-                if is_local and raw_accept_ns > 0:
-                    continue
-                if not is_local and calibrated and raw_accept_ns > 0:
-                    translated_ns = raw_accept_ns + offset_ns
-                    if translated_ns > 0:
-                        timing_dict["host_accept_ns"] = translated_ns
-                        continue
-                anchor_s = self._resolve_frontend_timing_anchor_s(
-                    results_snapshot.get(sr.client_id)
-                )
+            if not isinstance(timing_dict, dict):
+                continue
+            gen_res = results_snapshot.get(sr.client_id)
+            raw_accept_ns = int(timing_dict.get("host_accept_ns", 0) or 0)
+            cal_info: dict[str, object] | None
+            if is_local and raw_accept_ns > 0:
+                cal_info = clock_snap.to_dict() if clock_snap is not None else None
+            elif (
+                not is_local and calibrated and raw_accept_ns > 0 and raw_accept_ns + offset_ns > 0
+            ):
+                timing_dict["host_accept_ns"] = raw_accept_ns + offset_ns
+                cal_info = clock_snap.to_dict() if clock_snap is not None else None
+            else:
+                anchor_s = self._resolve_frontend_timing_anchor_s(gen_res)
                 timing_dict["host_accept_ns"] = max(1, int(round(anchor_s * 1e9)))
+                cal_info = {
+                    "calibrated": False,
+                    "is_local": is_local,
+                    "offset_ms": None,
+                    "rtt_ms": None,
+                    "error_bound_ms": None,
+                    "sample_count": clock_snap.sample_count if clock_snap is not None else 0,
+                }
+            if (
+                gen_res is not None
+                and cal_info is not None
+                and not getattr(gen_res, "_done", False)
+                and not gen_res.__dict__.get("_grpc_cal_frozen", False)
+                and not (pool is not None and pool.is_finished(gen_res))
+            ):
+                shared_cal = gen_res.__dict__.get("_grpc_clock_calibration")
+                if isinstance(shared_cal, list) and shared_cal:
+                    shared_cal[0] = cal_info
+                else:
+                    gen_res.__dict__["_grpc_clock_calibration"] = [cal_info]
 
     def _attach_frontend_perf_metrics(
         self,
@@ -3385,10 +3406,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             disaggregated_params=request.disaggregated_params,
             logprob_params=logprob_params,
         )
-        # Pre-seed the stop-string tracking dict so RequestOutput._from_generation_result
-        # shares the same dict reference when copying generation_result.__dict__, allowing
-        # abort_request() to distinguish frontend stop-string aborts from client disconnects.
+        # Pre-seed mutable tracking containers so RequestOutput._from_generation_result shares
+        # the same references when shallow-copying generation_result.__dict__ (used by
+        # stop-string abort classification and atomic per-request clock calibration snapshots).
         result.__dict__.setdefault("_str_stopped_outputs", {})
+        result.__dict__.setdefault("_grpc_clock_calibration", [None])
         result.__dict__["_grpc_submit_time_s"] = get_steady_clock_now_in_seconds()
         pool = getattr(self, "_frontend_postproc_pool", None)
         if pool is not None:
@@ -3444,6 +3466,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         """Send a CancelBatch for ``request_id`` with stop-string or disconnect reason."""
         with self._results_lock:
             result = self._results.get(request_id)
+            if result is not None:
+                result.__dict__["_grpc_cal_frozen"] = True
             handle = self._client_to_handle.get(request_id)
             session_gen = self._client_session_gen.get(request_id)
             ho_key = self._handoff_tracker().on_abort(request_id)
@@ -4093,7 +4117,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             # against the engine cannot make fresh RPC responses appear stale.
             sample_ts = time.time_ns()
             per_rank = list(load.per_dp_rank)
-            if per_rank and self._capabilities.parallelism.dp_targeting:
+            parallelism = self._capabilities.parallelism
+            if per_rank and parallelism.dp_targeting:
                 ranks: list[dict[str, int]] = [
                     {
                         "rank": max(0, int(item.dp_rank)),
@@ -4104,6 +4129,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     }
                     for item in per_rank
                 ]
+            elif parallelism.dp_targeting and (
+                parallelism.attention_dp_size is None or parallelism.attention_dp_size > 1
+            ):
+                ranks = []
             else:
                 ranks = [
                     {
