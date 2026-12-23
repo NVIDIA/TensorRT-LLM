@@ -5146,8 +5146,7 @@ class AggrGenOnlyNoContextCmds(NamedTuple):
             for proc, name in ((proxy_proc, "disagg proxy"), (gen_proc, "gen worker")):
                 if proc:
                     print_info(f"Stopping {name}")
-                    proc.terminate()
-                    proc.wait()
+                    stop_server_tree(proc, name)
 
         append_gen_worker_device_step_time(
             self.test_output_dir,
