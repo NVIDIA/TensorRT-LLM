@@ -95,7 +95,7 @@ def parse_maintenance_config(content, source='<maintenance>'):
                 raise ValueError(f'{location}: Invalid pipeline scope.')
             pipelines.sort()
             line = line.strip()
-        if not line or any(char in line for char in '[]?'):
+        if not re.fullmatch(r'[-+\w*]+', line, re.ASCII):
             raise ValueError(f'{location}: Invalid stage pattern: {line!r}.')
         rule = dict(pipelines=pipelines, pattern=line, reason=reason)
         if rule in rules:
@@ -173,9 +173,11 @@ def _merge_maintenance_rules(base_rules, pr_rules, target_rules):
         merged.pop(key, None)
     for key, reasons in pr.items():
         if key not in base:
-            merged[key] = reasons
+            merged.setdefault(key, set()).update(reasons)
         elif key in merged and reasons != base[key]:
-            merged[key] = reasons
+            removed = base[key] - reasons
+            added = reasons - base[key]
+            merged[key] = (merged[key] - removed) | added
 
     # Keep PR order for matching entries, then append target-only entries.
     ordered = []

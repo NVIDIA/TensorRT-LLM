@@ -4064,21 +4064,22 @@ List maintenanceReasons(String stageName, List rules) {
     }.collect { it.reason }.unique()
 }
 
-def failMaintenanceStage(String stageName, List reasons) {
-    reasons.each { reason ->
-        GlobalState.maintenanceSkips.add([stage: stageName, reason: reason])
-    }
-    echo "Skip - Resource maintenance is in progress. No test agent was launched."
-    echo "Skip reason: ${reasons.join('; ')}"
-    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-        error "Stage '${stageName}' was not executed because of resource maintenance."
+def skipForMaintenance(String stageName, List reasons) {
+    stage(stageName) {
+        stage("Skip - Maintenance") {
+            echo "Skip - Resource maintenance is in progress. No test agent was launched."
+            echo "Skip reason: ${reasons.join('; ')}"
+            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                error "Stage '${stageName}' was not executed because of resource maintenance."
+            }
+        }
     }
 }
 
 def warnUnmatchedMaintenancePatterns(Collection stageNames, List patterns) {
     (patterns ?: []).findAll { pattern ->
         !stageNames.any { stageName ->
-            stageMatchesPattern(stageName.toString(), pattern.toString())
+            stageMatchesAnyPattern(stageName, [pattern])
         }
     }.each { pattern ->
         echo "WARNING: Maintenance pattern '${pattern}' matched no selected stage in this job."
@@ -4094,12 +4095,8 @@ def escapeMaintenanceHtml(def value) {
         .replace('"', '&quot;')
 }
 
-def appendMaintenanceSummary(Map globalVars) {
+def appendMaintenanceSummary(Map globalVars, Map stagesByReason) {
     try {
-        if (!GlobalState.maintenanceSkips) {
-            return
-        }
-
         def parents = globalVars[ACTION_INFO]?.get('parents') ?: []
         if (parents.size() < 2) {
             echo "WARNING: No parent job found to append the maintenance summary."
@@ -4109,11 +4106,10 @@ def appendMaintenanceSummary(Map globalVars) {
         def parentJob = parents[-2]
         def buildLabel = "${escapeMaintenanceHtml(env.JOB_NAME)} #${escapeMaintenanceHtml(env.BUILD_NUMBER)}"
         def buildUrl = escapeMaintenanceHtml(env.BUILD_URL)
-        def skipsByReason = GlobalState.maintenanceSkips.groupBy { it.reason }
-        def groups = skipsByReason.collect { reason, entries ->
-            def stages = entries.collect { entry ->
-                "&bull; ${escapeMaintenanceHtml(entry.stage)}"
-            }.unique().join('<br/>')
+        def groups = stagesByReason.collect { reason, names ->
+            def stages = names.collect { name ->
+                "&bull; ${escapeMaintenanceHtml(name)}"
+            }.join('<br/>')
             "<b>Reason:</b> ${escapeMaintenanceHtml(reason)}<br/>${stages}"
         }.join('<br/><br/>')
         def summary = "<span data-maintenance-warning='true'>" +
@@ -4127,6 +4123,34 @@ def appendMaintenanceSummary(Map globalVars) {
     } catch (Exception e) {
         echo "WARNING: Failed to append maintenance summary: ${e.toString()}"
     }
+}
+
+def runTestBranches(Map jobs, Map stageScopes) {
+    def rules = globalVars[MAINTENANCE_ENTRIES]?.rules ?: []
+    def stagesByReason = [:]
+    boolean hasRunnableStage = false
+    def branches = jobs.collectEntries { name, runner ->
+        if (name in testFilter[REUSE_STAGE_LIST]) {
+            return [name, runner]
+        }
+        def reasons = maintenanceReasons(name, rules)
+        if (!reasons) {
+            hasRunnableStage = true
+            return [name, runner]
+        }
+        reasons.each { reason -> stagesByReason.get(reason, []).add(name) }
+        [name, { skipForMaintenance(name, reasons) }]
+    }
+
+    if (stagesByReason) {
+        // The parent can finish before an aborted child completes cleanup.
+        appendMaintenanceSummary(globalVars, stagesByReason)
+        if (isInfraDryRun() && !hasRunnableStage) {
+            unstable("Maintenance skipped all pending infrastructure dry-run stages.")
+        }
+    }
+    trtllm_utils.runBranchesWithInfraDefer(this, branches, params.enableFailFast,
+        ENABLE_INFRA_SCOPED_FAILFAST, infraDeferPredicate(this, stageScopes))
 }
 
 // Test filter flags
@@ -4279,7 +4303,6 @@ class GlobalState {
     static def uploadResultStageNames = []
     static def stageAttemptEstimateMs = [:]
     static def stageAttemptEstimateDetails = [:]
-    static def maintenanceSkips = []
 
     // HOST_NODE_NAME to starting port section map
     // This map maintains the next available starting port for each host node
@@ -8496,11 +8519,6 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     echo "Check the passed GitLab bot testFilter parameters."
     def keysStr = parallelJobsFiltered.keySet().join(",\n")
     pipeline.echo "Now we will run stages: [\n${keysStr}\n]"
-    def maintenanceConfig = globalVars[MAINTENANCE_ENTRIES] ?: [rules: []]
-    def maintenanceRules = maintenanceConfig.rules ?: []
-    def maintenancePatterns = maintenanceRules.collect { it.pattern }.unique()
-    warnUnmatchedMaintenancePatterns(
-        parallelJobsFiltered.keySet(), maintenancePatterns)
 
     // Per-stage execution scope for infra-scoped fail-fast (runBranchesWithInfraDefer).
     // A stage carrying opts.slurmDispatcher runs its work through a SLURM dispatcher
@@ -8516,10 +8534,6 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             if (key in testFilter[REUSE_STAGE_LIST]) {
                 stage("Skip - Reused") {
                     echo "Skip - Passed in the previous pipelines."
-                }
-            } else if (stageMatchesAnyPattern(key, maintenancePatterns)) {
-                stage("Skip - Maintenance") {
-                    failMaintenanceStage(key, maintenanceReasons(key, maintenanceRules))
                 }
             } else if (values instanceof List) {
                 // parallelJobs entries are either [podSpec, runner] or
@@ -8600,23 +8614,12 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
     testConfigs = testConfigs.findAll { key, config ->
         return config.image != null
     }
-    def maintenanceConfig = globalVars[MAINTENANCE_ENTRIES] ?: [rules: []]
-    def maintenanceRules = maintenanceConfig.rules ?: []
-    def maintenancePatterns = maintenanceRules.collect { it.pattern }.unique()
-    warnUnmatchedMaintenancePatterns(
-        testConfigs.values()*.name, maintenancePatterns)
 
     echo "Filtered test configs with images:"
     println testConfigs
 
     def testJobs = testConfigs.collectEntries { key, values -> [values.name, {
-        if (stageMatchesAnyPattern(values.name, maintenancePatterns)) {
-            stage(values.name) {
-                stage("Skip - Maintenance") {
-                    failMaintenanceStage(values.name, maintenanceReasons(values.name, maintenanceRules))
-                }
-            }
-        } else if (values.wheelInstalled) {
+        if (values.wheelInstalled) {
             stage(values.name) {
                 echo "Run ${values.name} sanity test."
                 def imageSanitySpec = createKubernetesPodConfig(values.image, values.gpuType, values.k8sArch)
@@ -8703,6 +8706,8 @@ pipeline {
                             parallelJobs = launchTestJobs(this, testFilter, globalVars)
                         }
 
+                        def rules = globalVars[MAINTENANCE_ENTRIES]?.rules ?: []
+                        warnUnmatchedMaintenancePatterns(parallelJobs.keySet(), rules.collect { it.pattern }.unique())
                         singleGpuJobs = parallelJobs
                         dgxJobs = [:]
 
@@ -8743,8 +8748,7 @@ pipeline {
                                 echo "Skip multi-GPU testing. No test to run."
                             }
                             if (singleGpuJobs.size() > 0) {
-                                trtllm_utils.runBranchesWithInfraDefer(this, singleGpuJobs, params.enableFailFast,
-                                    ENABLE_INFRA_SCOPED_FAILFAST, infraDeferPredicate(this, stageInfraScope))
+                                runTestBranches(singleGpuJobs, stageInfraScope)
                             } else if (isInfraDryRun()) {
                                 error "Skip single-GPU testing. No test to run for infrastructure dry run."
                             } else {
@@ -8753,23 +8757,20 @@ pipeline {
                         } else if (env.JOB_NAME ==~ /.*Multi-GPU.*/) {
                             echo "Only run multi-GPU tests."
                             if (dgxJobs.size() > 0) {
-                                trtllm_utils.runBranchesWithInfraDefer(this, dgxJobs, params.enableFailFast,
-                                    ENABLE_INFRA_SCOPED_FAILFAST, infraDeferPredicate(this, stageInfraScope))
+                                runTestBranches(dgxJobs, stageInfraScope)
                             } else {
                                 error "Skip multi-GPU testing. No test to run."
                             }
                         } else {
                             if (singleGpuJobs.size() > 0) {
-                                trtllm_utils.runBranchesWithInfraDefer(this, singleGpuJobs, params.enableFailFast,
-                                    ENABLE_INFRA_SCOPED_FAILFAST, infraDeferPredicate(this, stageInfraScope))
+                                runTestBranches(singleGpuJobs, stageInfraScope)
                             } else {
                                 echo "Skip single-GPU testing. No test to run."
                             }
 
                             if (dgxJobs.size() > 0) {
                                 stage(testPhase2StageName) {
-                                    trtllm_utils.runBranchesWithInfraDefer(this, dgxJobs, params.enableFailFast,
-                                    ENABLE_INFRA_SCOPED_FAILFAST, infraDeferPredicate(this, stageInfraScope))
+                                    runTestBranches(dgxJobs, stageInfraScope)
                                 }
                             }
                         }
@@ -8782,7 +8783,6 @@ pipeline {
                         } catch (Exception sweepErr) {
                             echo "[SLURM-FINALIZER] post-build sweep error: ${sweepErr}"
                         }
-                        appendMaintenanceSummary(globalVars)
                     }
                 }
             }
