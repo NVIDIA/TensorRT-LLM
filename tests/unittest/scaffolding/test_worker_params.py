@@ -212,6 +212,7 @@ def test_native_generation_controller_preserves_explicit_default_overrides():
     )
     ctor_explicit = GenerationTask(
         input_str="ctor",
+        temperature=None,
         ignore_eos=False,
         stop=[],
         n=1,
@@ -231,7 +232,7 @@ def test_native_generation_controller_preserves_explicit_default_overrides():
     worker = _make_worker()
 
     ctor_params = worker.convert_task_params(t_ctor)
-    assert ctor_params.temperature == 0.7  # omitted -> inherited
+    assert ctor_params.temperature == 0.7  # explicit None -> inherited
     assert ctor_params.ignore_eos is False
     assert ctor_params.stop is None
     assert ctor_params.n == 1

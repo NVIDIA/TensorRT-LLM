@@ -111,14 +111,12 @@ class NativeGenerationController(Controller):
 
     @staticmethod
     def _is_unset_task_field(task: Task, key: str) -> bool:
-        explicit_fields = getattr(task, "_explicit_fields", None)
-        if explicit_fields is None:
-            return getattr(task, key) is None
-        if key in explicit_fields:
-            return False
         current = getattr(task, key)
         if current is None:
             return True
+        explicit_fields = getattr(task, "_explicit_fields", None)
+        if explicit_fields is None or key in explicit_fields:
+            return False
         field_info = GenerationTask.__dataclass_fields__.get(key)
         if field_info is None:
             return False
