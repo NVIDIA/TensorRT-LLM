@@ -171,7 +171,7 @@ python TensorRT-LLM/examples/scaffolding/contrib/TreeInference/run_tot_example.p
 Notes:
 - Reward model is optional. If provided, PRM-based scoring is used.
 - Increase `num_thoughts_per_step`, `max_depth`, or `max_iterations` for broader/deeper search.
-- For long outputs, raise generation `max_tokens` and consider adding a stop sequence (e.g., `</think>`).
+- For long outputs, raise generation `max_tokens`. Do not use `</think>` as a stop sequence. The final answer comes after this tag.
 - kv_cache_free_gpu_memory_fraction: when sharing a GPU between gen and reward, allocating explicit KV headroom reduces OOMs and allocator pressure. Values like 0.1 (gen) and 0.2 (reward) worked well in small-scale runs; adjust to your model size and memory.
 - reward overlap: disabling overlap on reward is a pragmatic choice for spiky PRM scoring; it lowers contention with the gen worker. It’s safe to enable if reward is isolated on another GPU or you have sufficient headroom.
 

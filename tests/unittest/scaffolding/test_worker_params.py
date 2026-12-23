@@ -19,6 +19,8 @@ from unittest.mock import patch
 
 import pytest
 
+from tensorrt_llm.scaffolding.contrib.TreeInference import TOTController
+from tensorrt_llm.scaffolding.controller import NativeGenerationController
 from tensorrt_llm.scaffolding.task import GenerationTask
 from tensorrt_llm.scaffolding.worker import TRTLLMWorker
 
@@ -199,3 +201,15 @@ def test_fill_task_with_result_warns_on_multiple_outputs():
     assert task.output_str == "first"
     assert task.output_tokens == [1]
     mock_warning.assert_called_once()
+
+
+def test_tot_final_answer_does_not_stop_at_think_tag():
+    """The final answer comes after </think>, so this tag must not stop generation."""
+    controller = TOTController(NativeGenerationController(), max_depth=0)
+    task = GenerationTask.create_from_prompt("hello")
+
+    # A search depth of 0 makes the final answer task the first yield.
+    [final_task] = next(controller.process([task]))
+    params = _make_worker().convert_task_params(final_task)
+
+    assert params.stop is None
