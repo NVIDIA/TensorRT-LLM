@@ -28,7 +28,7 @@ from ..core import (
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_sliding_attention import SlidingAttention
-from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
+from ..ops.moe.ergo_mxfp4_experts import DEP16_NARROW_TILE_BLOCKS, ergo_mxfp4_experts
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -41,6 +41,7 @@ class DecodeTarget(StagedDecodeTarget):
     """Overlap the shared expert with a uniform captured generation batch."""
 
     overlap = True
+    _verify_sms = 0
     _verify_rows = range(QUERY_ROWS, 12 * QUERY_ROWS + 1, QUERY_ROWS)
 
     def __init__(
@@ -90,6 +91,7 @@ class DecodeTarget(StagedDecodeTarget):
             core, plan is not None, self._verify_rows[-1], plan_error=error
         )
         if plan is not None:
+            self._verify_sms = plan.num_sms
             self._dp_verify_experts = functools.partial(
                 ergo_mxfp4_experts, decode_plan=plan, dep16_verify=True, exchange=core.comm
             )
@@ -122,6 +124,18 @@ class DecodeTarget(StagedDecodeTarget):
                 md.kv_lens_cuda_runtime[: md.num_seqs],
             )
         return global_attention, local
+
+    def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
+        # Stage MXFP8 for the large expert tile only when this rank dispatches its own rows.
+        if (
+            rows > DEP16_NARROW_TILE_BLOCKS * QUERY_ROWS
+            and self.core.comm is not None
+            and self._dp_verify_experts is not None
+            and self._shared_stream is not None
+            and self._overlap_shared(rows, dp_sizes, captured, None)
+        ):
+            return self._verify_sms
+        return 0
 
     def _overlap_shared(
         self,

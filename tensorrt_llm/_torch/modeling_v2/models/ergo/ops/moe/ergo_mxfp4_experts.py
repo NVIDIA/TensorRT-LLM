@@ -54,6 +54,8 @@ _COMBINE_WARPS = 16
 
 # Each verification block contributes nine tokens from each of the 16 DP ranks.
 _DEP16_BLOCK_ROWS = 16 * 9
+# The two smaller expert tiles cover up to this many verification blocks per rank.
+DEP16_NARROW_TILE_BLOCKS = 6
 
 #: FlashInfer's epilogue tile for the trtllm-gen MoE weight layout.
 EPILOGUE_TILE_M = 128
@@ -114,7 +116,7 @@ def _dep16_tile(rows: int) -> int:
     """Select the FlashInfer token tile from the gathered row count."""
     if rows <= 3 * _DEP16_BLOCK_ROWS:
         return 32
-    if rows <= 6 * _DEP16_BLOCK_ROWS:
+    if rows <= DEP16_NARROW_TILE_BLOCKS * _DEP16_BLOCK_ROWS:
         return 64
     return 128
 
