@@ -318,7 +318,8 @@ def allocate_gpus(
 
 
 # Router options of pooled generation dispatch; a context router rejects them.
-GEN_ONLY_ROUTER_KEYS = ("max_requests_per_server", "max_queue_wait_s")
+GEN_ONLY_ROUTER_KEYS = ("max_requests_per_server", "max_queue_wait_s",
+                        "queue_order")
 
 
 def convert_allocations_to_server_config(

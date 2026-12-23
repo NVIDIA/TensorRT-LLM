@@ -1076,3 +1076,25 @@ def test_resolve_remote_cache_accounts_for_donor_ranks(
                 {"ctx": (1, 4), "gen": (1, 4)},
                 "/shared/kvcm2_remote",
             )
+
+
+def test_example_server_config_keeps_pooled_router_keys_off_the_context_router(
+    example_submit_module: ModuleType,
+):
+    """One router config serves both roles; the context router gets none of the pooled keys."""
+    allocations = {
+        "CTX": {0: {"nodes": {"n0": [0]}, "port": 8001}},
+        "GEN": {0: {"nodes": {"n1": [0]}, "port": 8002}},
+    }
+    router = {
+        "type": "load_balancing",
+        "max_requests_per_server": 4,
+        "max_queue_wait_s": 30,
+        "queue_order": "shortest_previous_turn",
+    }
+    config = example_submit_module.convert_allocations_to_server_config(
+        allocations, router_config=router
+    )
+    assert config["generation_servers"]["router"] == router
+    assert config["context_servers"]["router"] == {"type": "load_balancing"}
+    assert set(example_submit_module.GEN_ONLY_ROUTER_KEYS) == set(router) - {"type"}

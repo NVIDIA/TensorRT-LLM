@@ -4312,6 +4312,43 @@
             {
               "if": {
                 "properties": {
+                  "queue_order": {
+                    "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "queue_order"
+                ]
+              },
+              "then": {
+                "allOf": [
+                  {
+                    "properties": {
+                      "max_requests_per_server": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "max_requests_per_server"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "max_queue_wait_s": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "max_queue_wait_s"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
                   "max_requests_per_server": {
                     "type": "integer"
                   }
@@ -4370,6 +4407,14 @@
               "minimum": 1,
               "type": [
                 "integer",
+                "null"
+              ]
+            },
+            "queue_order": {
+              "description": "Pooled generation dispatch: the order waiting requests get a seat in, in any case. 'priority' (the default): highest request priority first. 'shortest_previous_turn': shortest seat time of the conversation's previous request first, a request without one at its arrival position (needs max_requests_per_server and max_queue_wait_s).",
+              "pattern": "^(?:[pP][rR][iI][oO][rR][iI][tT][yY]|[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+              "type": [
+                "string",
                 "null"
               ]
             },
@@ -12911,6 +12956,36 @@
           "schedule_style": {
             "not": {
               "const": "generation_first"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "output_length_prediction": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "output_length_prediction"
+        ]
+      },
+      "then": {
+        "properties": {
+          "generation_servers": {
+            "properties": {
+              "router": {
+                "properties": {
+                  "queue_order": {
+                    "not": {
+                      "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                      "type": "string"
+                    }
+                  }
+                }
+              }
             }
           }
         }

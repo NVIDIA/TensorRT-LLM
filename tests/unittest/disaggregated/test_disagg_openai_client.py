@@ -71,6 +71,7 @@ from tensorrt_llm.serve.router import (
     LoadBalancingRouter,
     Router,
 )
+from tensorrt_llm.serve.seat_pool import ORDER_SHORTEST_PREVIOUS_TURN, SeatPool
 
 pytestmark = pytest.mark.cpu_only
 
@@ -115,6 +116,52 @@ async def test_worker_clock_calibration_uses_global_clock():
     }
     assert global_clock.call_count == 2
     delay.assert_awaited_once_with(0.2)
+
+
+_RESPONSES_DELTA = b"event: response.output_text.delta\ndata: {}\n\n"
+
+
+def _responses_event(kind: str) -> bytes:
+    return f'event: response.{kind}\ndata: {{"type": "response.{kind}"}}\n\n'.encode()
+
+
+class _SeatClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def _pool_with_a_turn_in_flight(router) -> SeatPool:
+    """Previous turns of 10 s (conversation a) and 5 s (b), then a 2 s turn of a whose finish the router reports."""
+    clock = _SeatClock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order=ORDER_SHORTEST_PREVIOUS_TURN)
+    for rid, conversation, seconds in ((1, "a", 10.0), (2, "b", 5.0), (3, "a", 2.0)):
+        pool.add(rid, None, None, None, conversation_id=conversation)
+        pool.record_grant(pool.pick(["s"])[0])
+        clock.now += seconds
+        if rid != 3:
+            pool.record_finish(rid, success=True)
+    router.pooled = True
+    router.finish_request.side_effect = lambda request, session, success: pool.record_finish(
+        3, success
+    )
+    return pool
+
+
+def _next_grant(pool: SeatPool) -> str:
+    """The conversation the next seat goes to, between a new turn of a and one of b."""
+    pool.add(4, None, None, None, conversation_id="a")
+    pool.add(5, None, None, None, conversation_id="b")
+    return {4: "a", 5: "b"}[pool.pick(["s"])[0].rid]
+
+
+class _ResponsesStandIn:
+    """Stands in for ResponsesResponse: the client reads only its status."""
+
+    def __init__(self, **fields):
+        self.status = fields["status"]
 
 
 @pytest.fixture
@@ -548,6 +595,225 @@ class TestOpenAIHttpClient:
         mock_router.finish_request.assert_called_once_with(
             streaming_completion_request, mock_session, success=True
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "dummy_data",
+        [
+            [b'data: "Hello"\n\n', b"data: [DONE]\n\n"],
+            [b'data: "Hello"\n\ndata: [DO', b"NE]\n\n"],
+            [b'data: "Hello"\n\ndata: [DONE]\n\n'],
+            [b"data: [DONE]", b"\n", b"\n"],
+        ],
+        ids=["own_chunk", "split", "with_last_event", "split_at_the_delimiter"],
+    )
+    async def test_stream_closed_right_after_done_succeeds(
+        self, openai_client, streaming_completion_request, mock_session, mock_router, dummy_data
+    ):
+        """A consumer that closes the stream as soon as it reads [DONE] finishes it successfully."""
+        mock_http_response = AsyncMock()
+        mock_http_response.status = 200
+        mock_http_response.headers = {"Content-Type": "text/event-stream"}
+
+        async def mock_iter_any():
+            for data in dummy_data:
+                yield data
+            # Never read: the consumer closes the stream first.
+            yield b": trailer\n\n"
+
+        mock_http_response.content = AsyncMock()
+        mock_http_response.content.iter_any = mock_iter_any
+        mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
+        mock_http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = mock_http_response
+
+        response_generator = await openai_client.send_request(streaming_completion_request)
+        received = b""
+        async for chunk in response_generator:
+            received += chunk
+            if received.endswith(b"data: [DONE]\n\n"):
+                break
+        await response_generator.aclose()
+
+        assert received == b"".join(dummy_data)
+        mock_router.finish_request.assert_called_once_with(
+            streaming_completion_request, mock_session, success=True
+        )
+
+    @pytest.mark.asyncio
+    async def test_stream_closed_before_done_fails(
+        self, openai_client, streaming_completion_request, mock_session, mock_router
+    ):
+        """[DONE] inside an event's data, or without its closing blank line, does not end the stream."""
+        mock_http_response = AsyncMock()
+        mock_http_response.status = 200
+        mock_http_response.headers = {"Content-Type": "text/event-stream"}
+        dummy_data = [b'data: "x data: [DONE]\n\n"\n\n', b"data: [DONE]\n"]
+
+        async def mock_iter_any():
+            for data in dummy_data:
+                yield data
+            yield b"\n"
+
+        mock_http_response.content = AsyncMock()
+        mock_http_response.content.iter_any = mock_iter_any
+        mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
+        mock_http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = mock_http_response
+
+        response_generator = await openai_client.send_request(streaming_completion_request)
+        for _ in dummy_data:
+            await response_generator.__anext__()
+        await response_generator.aclose()
+
+        mock_router.finish_request.assert_called_once_with(
+            streaming_completion_request, mock_session, success=False
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "read_to_eof", [False, True], ids=["closed_after_event", "read_to_eof"]
+    )
+    @pytest.mark.parametrize(
+        "dummy_data, sized, ended",
+        [
+            ([_RESPONSES_DELTA, _responses_event("completed")], True, True),
+            (
+                [
+                    _RESPONSES_DELTA + _responses_event("completed")[:20],
+                    _responses_event("completed")[20:],
+                ],
+                True,
+                True,
+            ),
+            ([_responses_event("completed")[:-1], b"\n"], True, True),
+            ([_RESPONSES_DELTA, _responses_event("incomplete")], False, True),
+            ([_RESPONSES_DELTA, _responses_event("failed")], False, True),
+            ([_RESPONSES_DELTA, _responses_event("completed")[:-1]], False, False),
+            (
+                [
+                    b'event: response.output_text.delta\ndata: {"t": "event: response.completed"}\n\n'
+                ],
+                False,
+                False,
+            ),
+        ],
+        ids=[
+            "completed",
+            "split",
+            "split_at_the_delimiter",
+            "incomplete",
+            "failed",
+            "partial",
+            "in_payload",
+        ],
+    )
+    async def test_responses_turn_sizes_its_conversation_only_when_completed(
+        self, openai_client, mock_session, mock_router, dummy_data, sized, ended, read_to_eof
+    ):
+        """A Responses turn sizes its conversation only from a whole response.completed event.
+
+        The rule is the same whether the consumer closes the stream right after the event or reads it to the end.
+        Previous turns of 10 s (conversation a) and 5 s (b), then a turn of a that takes 2 s: the next seat goes to
+        a only if that turn sized it.
+        """
+        pool = _pool_with_a_turn_in_flight(mock_router)
+        request = ResponsesRequest(model="test-model", input="hi", stream=True)
+        mock_http_response = AsyncMock()
+        mock_http_response.status = 200
+        mock_http_response.headers = {"Content-Type": "text/event-stream"}
+
+        async def mock_iter_any():
+            for data in dummy_data:
+                yield data
+
+        mock_http_response.content = AsyncMock()
+        mock_http_response.content.iter_any = mock_iter_any
+        mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
+        mock_http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = mock_http_response
+        openai_client._metrics_collector = MagicMock()
+
+        response_generator = await openai_client.send_request(request)
+        if read_to_eof:
+            async for _ in response_generator:
+                pass
+        else:
+            for _ in dummy_data:
+                await response_generator.__anext__()
+            await response_generator.aclose()
+
+        mock_router.finish_request.assert_called_once_with(request, mock_session, success=sized)
+        # A stream cut off before its terminal event counts as an error only when it was not read to the end.
+        assert openai_client._metrics_collector.error_requests.inc.called is not (
+            ended or read_to_eof
+        )
+        assert _next_grant(pool) == ("a" if sized else "b")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "incomplete", "failed"])
+    async def test_responses_json_turn_sizes_its_conversation_only_when_completed(
+        self, openai_client, mock_session, mock_router, monkeypatch, status
+    ):
+        """A non-streamed Responses turn follows the streamed rule: only a completed one sizes its conversation."""
+        import tensorrt_llm.serve.openai_client as openai_client_mod
+
+        monkeypatch.setattr(openai_client_mod, "ResponsesResponse", _ResponsesStandIn)
+        pool = _pool_with_a_turn_in_flight(mock_router)
+        request = ResponsesRequest(model="test-model", input="hi", stream=False)
+        mock_http_response = AsyncMock()
+        mock_http_response.status = 200
+        mock_http_response.headers = {"Content-Type": "application/json"}
+        mock_http_response.json = AsyncMock(return_value={"status": status})
+        mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
+        mock_http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = mock_http_response
+        openai_client._metrics_collector = MagicMock()
+
+        response = await openai_client.send_request(request)
+
+        assert response.status == status
+        sized = status == "completed"
+        mock_router.finish_request.assert_called_once_with(request, mock_session, success=sized)
+        openai_client._metrics_collector.error_requests.inc.assert_not_called()
+        assert _next_grant(pool) == ("a" if sized else "b")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["incomplete", "failed"])
+    @pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+    async def test_a_router_that_does_not_size_turns_gets_a_normal_finish(
+        self, openai_client, mock_session, mock_router, monkeypatch, status, stream
+    ):
+        """Only a pooled router reads the terminal status; others get success for a response that ended normally."""
+        import tensorrt_llm.serve.openai_client as openai_client_mod
+
+        monkeypatch.setattr(openai_client_mod, "ResponsesResponse", _ResponsesStandIn)
+        mock_router.pooled = False
+        request = ResponsesRequest(model="test-model", input="hi", stream=stream)
+        mock_http_response = AsyncMock()
+        mock_http_response.status = 200
+        if stream:
+            mock_http_response.headers = {"Content-Type": "text/event-stream"}
+
+            async def mock_iter_any():
+                yield _RESPONSES_DELTA
+                yield _responses_event(status)
+
+            mock_http_response.content = AsyncMock()
+            mock_http_response.content.iter_any = mock_iter_any
+        else:
+            mock_http_response.headers = {"Content-Type": "application/json"}
+            mock_http_response.json = AsyncMock(return_value={"status": status})
+        mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
+        mock_http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = mock_http_response
+
+        response = await openai_client.send_request(request)
+        if stream:
+            async for _ in response:
+                pass
+
+        mock_router.finish_request.assert_called_once_with(request, mock_session, success=True)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("together", [False, True], ids=["separate", "same-chunk"])
