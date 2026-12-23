@@ -87,3 +87,45 @@ def is_sm100_or_sm103(device: Any = None) -> bool:
     except (AttributeError, RuntimeError, ValueError):
         return False
     return cap in (SM_100, SM_103)
+
+
+def is_sm10x(device: Any = None) -> bool:
+    """Return whether the active CUDA device is SM100, SM103, or SM107."""
+    if not torch.cuda.is_available():
+        return False
+    if isinstance(device, torch.device) and device.type != "cuda":
+        return False
+    try:
+        cap = (
+            torch.cuda.get_device_capability(device)
+            if device is not None
+            else torch.cuda.get_device_capability()
+        )
+    except (AttributeError, RuntimeError, ValueError):
+        return False
+    return tuple(cap) in SM10X
+
+
+_SM107_CACHE: dict[int, bool] = {}
+
+
+def is_sm107(device: Any = None) -> bool:
+    """Return whether the given or active CUDA device is Rubin (SM107)."""
+    if not torch.cuda.is_available():
+        return False
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return False
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    elif isinstance(device, int):
+        idx = device
+    else:
+        idx = torch.cuda.current_device()
+    ok = _SM107_CACHE.get(idx)
+    if ok is None:
+        try:
+            ok = tuple(torch.cuda.get_device_capability(idx)) == SM_107
+        except (AttributeError, RuntimeError, ValueError):
+            return False
+        _SM107_CACHE[idx] = ok
+    return ok

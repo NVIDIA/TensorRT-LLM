@@ -630,6 +630,10 @@ accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.p
 test_e2e.py::test_nemotron_shortcut_serving[nvfp4] TIMEOUT (90)
 accuracy/modeling_v2/nemotron_shortcut/bf16__sm_10x__default/test_accuracy.py::TestShortcutBf16::test_gsm8k
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k
+# MV2-EXCEPTION(accuracy-test): post-merge runs sm_10x; these QA entries verify the Rubin sm_107 ModelCore on 4x VR200
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_107__default/test_accuracy.py::TestShortcutNvfp4Sm107::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_107__default/test_accuracy.py::TestShortcutNvfp4Sm107::test_gsm8k_dep4_mtp3_long_context
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_107__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode
 # MV2-EXCEPTION(accuracy-test): post-merge runs this case on GB300; this QA entry covers GB200 and release qualification for DEP4 + MTP2 + breakable prefill
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k_dep4_mtp2_long_context TIMEOUT (60)
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode

@@ -752,7 +752,7 @@ def test_rejects_unsupported_cache_layout(kwargs, requirement) -> None:
         (QuantAlgo.MXFP8, 2, 2, None, "MXFP8 Nemotron Shortcut checkpoint requires"),
         (QuantAlgo.MXFP8, 4, 2, "mxfp8__sm_10x__default", None),
         (QuantAlgo.MIXED_PRECISION, 1, 1, None, "NVFP4 Nemotron Shortcut checkpoint requires"),
-        (QuantAlgo.MIXED_PRECISION, 2, 2, "nvfp4__sm_10x__default", None),
+        (QuantAlgo.MIXED_PRECISION, 2, 2, "nvfp4__sm_107__default", None),
     ],
 )
 def test_sm107_parts_under_256gib_take_gb200_layouts(
@@ -1640,10 +1640,12 @@ def test_fp16_gdp_state_requires_linear_mtp_replay(monkeypatch: pytest.MonkeyPat
     spec = MTPDecodingConfig(max_draft_len=2)
     target = _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec)
     assert target.__name__ == "ShortcutNvfp4ForCausalLM"
-    for cap in (archs.SM_90, archs.SM_107):
-        with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
-            _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec, capability=cap)
-    # Unmet static GDP replay geometry must be rejected at routing with the field named.
+    sm107_target = _route(
+        QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec, capability=archs.SM_107
+    )
+    assert sm107_target.__name__ == "ShortcutNvfp4Sm107ForCausalLM"
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec, capability=archs.SM_90)
     for overrides, field_name in (
         ({"gdp_conv_kernel": 3}, "gdp_conv_kernel=3"),
         ({"gdp_num_householder": 2}, "gdp_num_householder=2"),
@@ -1658,7 +1660,6 @@ def test_fp16_gdp_state_requires_linear_mtp_replay(monkeypatch: pytest.MonkeyPat
                 spec=spec,
                 settings=overrides,
             )
-    # Plain TP acceptance-rate cutoffs (both threshold=0.0 and >0) stay replay-eligible via T=1.
     for threshold in (0.0, 0.5):
         cutoff_spec = MTPDecodingConfig(
             max_draft_len=2, acceptance_rate_window_size=16, acceptance_rate_threshold=threshold
@@ -1667,7 +1668,6 @@ def test_fp16_gdp_state_requires_linear_mtp_replay(monkeypatch: pytest.MonkeyPat
             _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=cutoff_spec).__name__
             == "ShortcutNvfp4ForCausalLM"
         )
-    # Attention-DP with threshold=0.0 stays replay-eligible while threshold>0 remains rejected.
     dp_zero_cutoff = MTPDecodingConfig(
         max_draft_len=2, acceptance_rate_window_size=4, acceptance_rate_threshold=0.0
     )

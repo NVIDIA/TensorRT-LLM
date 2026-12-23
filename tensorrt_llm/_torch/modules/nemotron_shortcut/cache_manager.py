@@ -56,11 +56,11 @@ NVFP4_INDEX_KEY_DIMS = (64, 128, 256)
 NVFP4_INDEX_KEY_TOKENS_PER_BLOCK = (32, 64, 128)
 
 
-def _is_sm100_or_sm103() -> bool:
+def _is_sm10x() -> bool:
     if not torch.cuda.is_available():
         return False
     try:
-        return torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        return torch.cuda.get_device_capability() in ((10, 0), (10, 3), (10, 7))
     except (AttributeError, RuntimeError):
         return False
 
@@ -73,7 +73,7 @@ def nvfp4_index_key_enabled() -> bool:
     ``FORCE_DETERMINISTIC=1`` to store BF16 index keys.
     """
     return (
-        _is_sm100_or_sm103()
+        _is_sm10x()
         and os.environ.get("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "1") == "1"
         and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
     )
@@ -87,7 +87,7 @@ def auto_fp16_gdp_state_enabled() -> bool:
     ``TLLM_SHORTCUT_GDP_STATE_FP16=0`` or ``FORCE_DETERMINISTIC=1`` to retain FP32 state.
     """
     return (
-        _is_sm100_or_sm103()
+        _is_sm10x()
         and os.environ.get("TLLM_SHORTCUT_GDP_STATE_FP16", "1") == "1"
         and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
     )

@@ -19,7 +19,7 @@ _PLAIN_ALLREDUCE = int(AllReduceFusionOp.NONE)
 class MnnvlPlainAllreduce(OpWrapper):
     """Run plain NVLink all-reduce through an MNNVL workspace without residual/norm fusion."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="small TP decode plain MNNVL allreduce", spec=dict(tokens=64, hidden=512, world=4)

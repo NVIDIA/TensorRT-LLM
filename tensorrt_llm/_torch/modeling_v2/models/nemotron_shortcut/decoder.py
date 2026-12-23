@@ -984,7 +984,7 @@ class ShortcutDecoder(DecoderModel):
         dev = next(iter(self.w.values())).device
         if self.index is not None:
             self.index.bind(md, dev)
-        sm100_103 = not isinstance(self, Sm90ShortcutDecoder) and archs.is_sm100_or_sm103(dev)
+        sm100_103 = not isinstance(self, Sm90ShortcutDecoder) and archs.is_sm10x(dev)
         row_cap = self._dep_lamport_row_cap(md)
         if sm100_103 and self.attn_dp and not self.batch_invariant and self._dep_lam is None:
             uniform_rows = (
@@ -1001,12 +1001,19 @@ class ShortcutDecoder(DecoderModel):
             self._dep_lam = build_dep_lamport(
                 self._mapping, self.latent, self.topk, max_rows=uniform_rows, device=dev
             )
+            sm107_rag = archs.is_sm107(dev)
             self._dep_lam_rag = build_dep_lamport_ragged(
                 self._mapping,
                 self.latent,
                 self.topk,
-                max_rank_rows=rag_rank_rows,
-                max_total_rows=rag_total_rows,
+                max_rank_rows=(16384 if row_cap is None else min(16384, row_cap))
+                if sm107_rag
+                else rag_rank_rows,
+                max_total_rows=min(
+                    65536, self.dp_size * (16384 if row_cap is None else min(16384, row_cap))
+                )
+                if sm107_rag
+                else rag_total_rows,
                 device=dev,
             )
         if (
@@ -1022,6 +1029,10 @@ class ShortcutDecoder(DecoderModel):
         if dev.type == "cuda" and not self.batch_invariant and self._moe_stream is None:
             n_layers = self.num_layers
             self._moe_stream = torch.cuda.Stream(device=dev)
+            if torch.cuda.get_device_capability(dev) == archs.SM_107:
+                from .kernels.rubin_tcgen05 import register_fi_side_stream
+
+                register_fi_side_stream(self._moe_stream)
             self._fork_evs = [torch.cuda.Event() for _ in range(n_layers)]
             self._join_evs = [torch.cuda.Event() for _ in range(n_layers)]
             self._ar1_evs = [torch.cuda.Event() for _ in range(n_layers)]
@@ -1216,24 +1227,67 @@ class ShortcutDecoder(DecoderModel):
         lora_params: Any = None,
         *,
         x_q: Any = None,
+        pick_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Store every index key and use the selected causal keys on sparse steps."""
-        qkv = self.mm(x, p["qkv"], quantized=x_q)
-        if lora_params:
-            adapters = self.adapters[str(layer)]
-            start = 0
-            for name in ("q", "k", "v"):
-                adapter = adapters[name]
-                width = adapter.output_hidden_sizes[0]
-                delta = adapter(x, lora_params, layer)
-                if delta is not None:
-                    qkv[:, start : start + width].add_(delta)
-                start += width
-        iq = None
-        if plan is not None:
-            iq, ik = self.mm(x, p["idx"], quantized=x_q).split(self.index_dim, dim=-1)
+        q_picked = None
+        iq_picked = False
+        qkv_bound = p["qkv"]
+        qkv_w = (
+            qkv_bound.keywords.get("weight")
+            if isinstance(getattr(qkv_bound, "keywords", None), dict)
+            else None
+        )
+        split_res = None
+        if (
+            self.nvfp4_kv
+            and not lora_params
+            and plan is not None
+            and pick_rows is not None
+            and not torch.cuda.is_current_stream_capturing()
+            and pick_rows.numel() * 4 < x.shape[0]
+            and hasattr(qkv_w, "apply_picked_split")
+        ):
+            split_res = qkv_w.apply_picked_split(x, pick_rows, quantized=x_q)
+        if split_res is not None:
+            qkv, q_picked, iq, ik = split_res
+            iq_picked = True
             plan.store(layer, ik)
-        out, out_q = self._attend(local_layer, p, qkv, iq, step, md, plan, layer)
+        else:
+            qkv = self.mm(x, qkv_bound, quantized=x_q)
+            if lora_params:
+                adapters = self.adapters[str(layer)]
+                start = 0
+                for name in ("q", "k", "v"):
+                    adapter = adapters[name]
+                    width = adapter.output_hidden_sizes[0]
+                    delta = adapter(x, lora_params, layer)
+                    if delta is not None:
+                        qkv[:, start : start + width].add_(delta)
+                    start += width
+            iq = None
+            if plan is not None:
+                iq, ik = self.mm(x, p["idx"], quantized=x_q).split(self.index_dim, dim=-1)
+                plan.store(layer, ik)
+        if pick_rows is not None and self.nvfp4_kv and plan is not None:
+            out, out_q = self._attention_nvfp4(
+                local_layer,
+                p,
+                qkv,
+                iq,
+                step,
+                md,
+                plan,
+                layer,
+                pick_rows=pick_rows,
+                q_picked=q_picked,
+                iq_picked=iq_picked,
+            )
+        else:
+            out, out_q = self._attend(local_layer, p, qkv, iq, step, md, plan, layer)
+            if pick_rows is not None and pick_rows.numel() < out.shape[0]:
+                out = out.index_select(0, pick_rows)
+                out_q = None
         return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params, quantized=out_q))
 
     @staticmethod
@@ -1248,6 +1302,9 @@ class ShortcutDecoder(DecoderModel):
         layer: int,
         *,
         return_quantized: bool = True,
+        pick_rows: torch.Tensor | None = None,
+        q_picked: torch.Tensor | None = None,
+        iq_picked: bool = False,
     ) -> tuple[torch.Tensor, Any]:
         return plan.attend_nvfp4(
             layer,
@@ -1255,8 +1312,11 @@ class ShortcutDecoder(DecoderModel):
             iq,
             p["kv_scales"],
             p["inv_kv_scales"],
-            plan_o=p.get("plan_o") if return_quantized else None,
+            plan_o=None if (pick_rows is not None or not return_quantized) else p.get("plan_o"),
             return_quantized=True,
+            pick_rows=pick_rows,
+            q_picked=q_picked,
+            iq_picked=iq_picked,
         )
 
     @staticmethod
@@ -1408,7 +1468,7 @@ class ShortcutDecoder(DecoderModel):
         want_plan = plan is not None and plan.wants(rows)
         if rag_sizes is not None:
             lam = self._dep_lam_rag
-            wire_bf16 = sum(rag_sizes) > 1024
+            wire_bf16 = sum(rag_sizes) > 1024 or archs.is_sm107(mixed.device)
             if want_plan and plan.kind == "fp8":
                 return dep_lamport_reducescatter_ragged_rmsnorm_fp8(
                     mixed,
@@ -2394,23 +2454,25 @@ class DepShardedLmHead(nn.Module):
 
 
 class DepDraftHead:
-    """Zero-A2A local-shard greedy head for DEP vocab-sharded FP8 LMHead inside CUDA graphs."""
+    """Zero-A2A local-shard greedy head for DEP vocab-sharded FP8 LMHead (CUDA graphs + eager ragged)."""
 
     def __init__(self, lm_head: DepShardedLmHead) -> None:
         self._lm_head = lm_head
         self._group_greedy_allowed = False
+        self._eager_max_m: int | None = None
 
-    def set_group_greedy_allowed(self, allowed: bool) -> None:
+    def set_group_greedy_allowed(self, allowed: bool, eager_max_m: int | None = None) -> None:
         """Gate draft-head execution on the cross-DP-rank synchronized greedy decision."""
         self._group_greedy_allowed = allowed
+        self._eager_max_m = eager_max_m
 
     def supports(self, rows: int) -> bool:
         lam = self._lm_head._lam
-        if (
-            lam is None
-            or not self._group_greedy_allowed
-            or not torch.cuda.is_current_stream_capturing()
-        ):
+        if lam is None or not self._group_greedy_allowed:
+            return False
+        capturing = torch.cuda.is_current_stream_capturing()
+        max_m = rows if capturing else self._eager_max_m
+        if max_m is None or max_m <= 0:
             return False
         head = self._lm_head._head
         out_dt = head.dtype or torch.bfloat16
@@ -2418,11 +2480,16 @@ class DepDraftHead:
             head.weight.dtype == torch.float8_e4m3fn
             and head.input_scale is not None
             and head.weight_scale is not None
-            and lam.fits_rows(rows, 4 if out_dt == torch.float32 else 2)
+            and lam.fits_rows(max_m, 4 if out_dt == torch.float32 else 2)
         )
 
     def sample(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         x_in = x.reshape(-1, x.shape[-1]).contiguous()
+        m = x_in.shape[0]
+        capturing = torch.cuda.is_current_stream_capturing()
+        max_m = m if capturing else int(self._eager_max_m)
+        if m < max_m:
+            x_in = torch.cat([x_in, x_in.new_zeros((max_m - m, x_in.shape[1]))], dim=0)
         lam = self._lm_head._lam
         head = self._lm_head._head
         out_dt = head.dtype or x_in.dtype
@@ -2434,7 +2501,13 @@ class DepDraftHead:
             head.weight_scale,
             out_dtype=out_dt,
         )
-        return dep_lmhead_argmax_exchange(shard_out, lam, out=out)
+        if m == max_m:
+            return dep_lmhead_argmax_exchange(shard_out, lam, out=out)
+        ids = dep_lmhead_argmax_exchange(shard_out, lam, out=None)[:m]
+        if out is not None:
+            out[:m].copy_(ids)
+            return out[:m]
+        return ids
 
 
 class FixedRowsLogitsProcessor(LogitsProcessor):
@@ -2542,7 +2615,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
-        sm100_103 = not isinstance(self, ShortcutSm90ForCausalLM) and archs.is_sm100_or_sm103()
+        sm100_103 = not isinstance(self, ShortcutSm90ForCausalLM) and archs.is_sm10x()
         if (
             sm100_103
             and getattr(self.model, "is_last_pp", False)
@@ -2794,23 +2867,25 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 )
                 dep_draft_head = getattr(self, "_dep_draft_head", None)
                 if dep_draft_head is not None:
-                    # Without rejection sampling, draft steps take greedy argmax on both greedy
-                    # and advanced graphs; keep draft collectives enabled whenever the group ran
-                    # the synchronized sampling vote.
-                    draft_allowed = group_greedy_ok or (
-                        group_greedy is not None
-                        and not bool(getattr(spec_metadata, "use_rejection_sampling", False))
+                    draft_greedy_ok = (
+                        not bool(getattr(spec_metadata, "use_rejection_sampling", False))
+                    ) or group_greedy_ok
+                    all_seqs = getattr(spec_metadata, "all_rank_num_seqs", None)
+                    eager_max_m = (
+                        max(int(s) for s in all_seqs)
+                        if (not torch.cuda.is_current_stream_capturing() and all_seqs)
+                        else None
                     )
-                    dep_draft_head.set_group_greedy_allowed(draft_allowed)
+                    dep_draft_head.set_group_greedy_allowed(group_greedy_ok, None)
+                else:
+                    draft_greedy_ok = False
+                    eager_max_m = None
                 logprob_state = getattr(spec_metadata, "_logprob_state", None)
                 wants_logprobs = bool(
                     isinstance(logprob_state, (tuple, list))
                     and len(logprob_state) > 1
                     and logprob_state[1]
                 )
-                # Ignore runner.py's internal return_context_logits=True gather marker on
-                # decode-only group-greedy steps; real score requests disable group_greedy_ok
-                # or set return_generation_logits / logprob_state.
                 use_dep_verify_argmax = (
                     dep_draft_head is not None
                     and group_greedy_ok
@@ -2829,6 +2904,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     logits = torch.empty((0, 0), dtype=hidden.dtype, device=hidden.device)
                 else:
                     logits = self.logits_processor(gather_hidden, self.lm_head, attn_metadata, True)
+                if dep_draft_head is not None:
+                    dep_draft_head.set_group_greedy_allowed(draft_greedy_ok, eager_max_m)
                 try:
                     return self.spec_worker(
                         input_ids=input_ids if input_ids is not None else raw_input_ids,
@@ -2844,7 +2921,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     if hasattr(self.spec_worker, "_dep_precomputed_tokens"):
                         self.spec_worker._dep_precomputed_tokens = None
                     if dep_draft_head is not None:
-                        dep_draft_head.set_group_greedy_allowed(False)
+                        dep_draft_head.set_group_greedy_allowed(False, None)
         finally:
             if in_bcg:
                 self.model._bcg_state = None
