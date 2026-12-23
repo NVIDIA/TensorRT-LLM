@@ -5577,7 +5577,7 @@ def _check_adversarial_exact(
         pytest.param(64, 180231, 2048, torch.float32, True, id="main_unsplit_f32_det"),
         pytest.param(16, 131079, 1024, torch.float32, True, id="clus_f32_det"),
         pytest.param(16, 131079, 1024, torch.bfloat16, False, id="clus_bf16"),
-        pytest.param(16, 131079, 1024, torch.float16, False, id="clus_fp16"),
+        pytest.param(20, 81927, 1024, torch.float16, False, id="clus_fp16"),
         pytest.param(400, 40003, 2048, torch.float32, False, id="tall_ws_f32"),
         pytest.param(512, 65543, 2048, torch.bfloat16, False, id="tall_ws_bf16"),
     ],
@@ -5612,7 +5612,7 @@ def test_selfsampling_topk_varlen_adversarial_distributions(
         launches.append(out)
     torch.cuda.synchronize()
     if not deterministic and _routes_as_picked():
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        props = torch.cuda.get_device_properties(logits.device)
         if ss_host._tallws_gate(
             rows,
             n_valid,
@@ -5628,6 +5628,9 @@ def test_selfsampling_topk_varlen_adversarial_distributions(
             else:
                 family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
             assert family == "tallws", f"expected tallws routing, got {family}"
+        elif dtype is torch.float16 and top_k == 1024 and rows == 20 and n_valid == 81927:
+            family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
+            assert family == "clus", f"expected clus routing for clus_fp16, got {family}"
     if deterministic:
         assert torch.equal(launches[0], launches[1]), "deterministic replay mismatch"
     check_rows = (
@@ -6038,6 +6041,62 @@ def _check_varlen_rows_exact(
         )
 
 
+def test_selfsampling_adaptive_split_routing_gate(monkeypatch) -> None:
+    """Verify explicit adaptive_split opt-in and exact 262144 envelope cutoff with fixed stride."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    compile_spy = Mock(return_value=Mock())
+    fake_device = SimpleNamespace(
+        get_compiled=compile_spy,
+        get_compiled__reg=compile_spy,
+        get_compiled__regclus=compile_spy,
+        get_compiled__clus=compile_spy,
+        get_compiled_complement=compile_spy,
+    )
+    monkeypatch.setattr(ss_host, "_dev_mod", fake_device)
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {})
+
+    def _plan(rows, n_env, npad, k, sms, sm, *, adaptive_split=False, det=True):
+        compile_spy.reset_mock()
+        lc = ss_host._varlen_launcher(
+            rows,
+            npad,
+            k,
+            n_env,
+            1,
+            1,
+            sms,
+            sm,
+            det=det,
+            adaptive_split=adaptive_split,
+        )
+        assert compile_spy.call_count == 1
+        return lc, compile_spy.call_args.args[0], compile_spy.call_args.kwargs
+
+    # Fixed stride npad=262152 isolates envelope vs stride at the 262144 gate on 212 SMs.
+    lc_base, key_base, kw_base = _plan(64, 262145, 262152, 2048, 212, 107, adaptive_split=False)
+    assert lc_base[0] == "main" and key_base[-1] == 1
+    assert "adaptive_split" not in kw_base
+
+    lc_at, key_at, kw_at = _plan(64, 262144, 262152, 2048, 212, 107, adaptive_split=True)
+    assert lc_at[0] == "main" and key_at[-1] == 1
+    assert "adaptive_split" not in kw_at
+
+    lc_over, key_over, kw_over = _plan(64, 262145, 262152, 2048, 212, 107, adaptive_split=True)
+    assert lc_over[0] == "main" and key_over[-1] == 5
+    assert kw_over["adaptive_split"] == 262144
+    assert kw_over["adaptive_sms"] == 212
+
+    # Base schedule keeps 96 rows unsplit on 148 SMs unless caller explicitly opts in.
+    _, key_b200_base, kw_b200_base = _plan(96, 524288, 524288, 2048, 148, 100, adaptive_split=False)
+    assert key_b200_base[-1] == 1 and "adaptive_split" not in kw_b200_base
+    _, key_b200_as, kw_b200_as = _plan(96, 524288, 524288, 2048, 148, 100, adaptive_split=True)
+    assert key_b200_as[-1] == 6
+    assert kw_b200_as["adaptive_split"] == 262144
+    assert kw_b200_as["adaptive_sms"] == 148
+
+
 def test_selfsampling_topk_adaptive_split_and_ties() -> None:
     """Verify per-row adaptive split (R_eff(n)), parallel degen A, fast par_tie, and dynamic CUDA
     Graph replay across short, non-split, and multi-CTA long rows."""
@@ -6045,7 +6104,7 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
     rows = batch * next_n
     max_seq_len = 524288
     npad = max_seq_len
-    # Mix short (<= K), non-split (<= 196608), boundary, and multi-CTA long rows (> 196608).
+    # Mix short (<= K), non-split (<= 262144), boundary, and multi-CTA long rows (> 262144).
     req_lens_a = [
         0,
         1024,
@@ -6053,8 +6112,8 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
         2049,
         65537,
         180224,
-        196608,
-        196609,
+        262144,
+        262145,
         262147,
         393219,
         524285,
@@ -6066,6 +6125,7 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
     logits = torch.empty((rows, npad), dtype=torch.float32, device=_DEV)
     _populate_adaptive_split_mixed_logits(logits, row_lens_a, top_k, seed=401)
     kv_lens = torch.tensor(req_lens_a, dtype=torch.int32, device=_DEV)
+    private_ws = torch.zeros(ss_host.WS_BYTES, dtype=torch.uint8, device=_DEV)
     check_rows = sorted(
         {
             r
@@ -6081,6 +6141,17 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
         }
     )
 
+    with pytest.raises(RuntimeError, match="private workspace"):
+        ss_host.run_varlen(
+            logits,
+            kv_lens,
+            torch.empty((rows, top_k), dtype=torch.int32, device=_DEV),
+            next_n=next_n,
+            max_seq_len=max_seq_len,
+            deterministic=True,
+            adaptive_split=True,
+        )
+
     for det, sorting in ((True, None), (True, "ascending"), (False, None)):
         out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
         ss_host.run_varlen(
@@ -6089,8 +6160,10 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
             out,
             next_n=next_n,
             max_seq_len=max_seq_len,
+            workspace=private_ws,
             deterministic=det,
             sorting=sorting,
+            adaptive_split=True,
         )
         torch.cuda.synchronize()
         _check_varlen_rows_exact(logits, out, row_lens_a, check_rows, deterministic=det)
@@ -6104,14 +6177,26 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
                     assert bool((out[r, valid_n:] == -1).all())
 
     # Poisoned CUDA Graph replay: capture with R_eff=1 lengths, then replay with long-tail R_eff>1
-    # and reversed short/long assignments to verify gdon/goff reset and dynamic R_eff(n).
+    # and reversed short/long assignments using a retained private workspace.
     kv_graph = torch.tensor([163840] * batch, dtype=torch.int32, device=_DEV)
     out_graph = torch.full((rows, top_k), -9, dtype=torch.int32, device=_DEV)
-    # Warm up before capture.
-    ss_host.run_varlen(
-        logits, kv_graph, out_graph, next_n=next_n, max_seq_len=max_seq_len, deterministic=True
+    ss_host.warmup_varlen(
+        top_k=top_k,
+        max_seq_len=max_seq_len,
+        next_n=next_n,
+        num_rows_list=[rows],
+        row_stride=npad,
+        deterministic=True,
+        adaptive_split=True,
     )
-    torch.cuda.synchronize()
+    assert ss_host.varlen_ready(
+        logits,
+        out_graph,
+        next_n=next_n,
+        max_seq_len=max_seq_len,
+        deterministic=True,
+        adaptive_split=True,
+    )
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         ss_host.run_varlen(
@@ -6120,14 +6205,16 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
             out_graph,
             next_n=next_n,
             max_seq_len=max_seq_len,
+            workspace=private_ws,
             deterministic=True,
+            adaptive_split=True,
         )
     req_lens_b = [
         524288,
         524285,
         393219,
-        196609,
-        196608,
+        262145,
+        262144,
         180224,
         2049,
         2048,
@@ -6147,6 +6234,22 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
         g.replay()
         torch.cuda.synchronize()
         _check_varlen_rows_exact(logits, out_graph, row_lens, check_rows, deterministic=True)
+
+
+def test_selfsampling_topk_par_tie_large_k_bypass() -> None:
+    """When K exceeds par_tie staging capacity (e.g. K=18432 > 16384), bypass staging and emit
+    all strict winners plus tie-plateau elements via exact full-row selection."""
+    rows, n_valid, top_k = 2, 24576, 18432
+    logits = torch.full((rows, n_valid), -1.0, dtype=torch.float32, device=_DEV)
+    # 17000 strict winners (> 16384 staging cap, < K=18432), rest on tie plateau at 0.0.
+    logits[:, :17000] = torch.linspace(1.0, 2.0, 17000, dtype=torch.float32, device=_DEV)
+    logits[:, 17000:22000] = 0.0
+    kv_lens = torch.full((rows,), n_valid, dtype=torch.int32, device=_DEV)
+    for det in (False, True):
+        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=det)
+        torch.cuda.synchronize()
+        _check_varlen_rows_exact(logits, out, [n_valid] * rows, [0, 1], deterministic=det)
 
 
 def test_selfsampling_topk_fused_page_table_remap() -> None:
@@ -6194,7 +6297,9 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             deterministic=det,
             sorting=sorting,
         )
-        expect_fused = bool(det or getSMVersion() >= 100)
+        props = torch.cuda.get_device_properties(logits.device)
+        is_sm90_132 = props.major * 10 + props.minor == 90 and props.multi_processor_count == 132
+        expect_fused = bool(det or not is_sm90_132)
         remap_cfg = {
             "req_id": req_id,
             "block_table": block_table,
@@ -6254,13 +6359,17 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
     )
     inv_req = torch.tensor([r // next_n for r in range(rows)], dtype=torch.int32, device=_DEV)
     inv_glob = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    props_inv = torch.cuda.get_device_properties(logits.device)
+    inv_is_sm90_132 = (
+        props_inv.major * 10 + props_inv.minor == 90 and props_inv.multi_processor_count == 132
+    )
     inv_remap = {
         "req_id": inv_req,
         "block_table": inv_bt,
         "block_size": inv_bs,
         "stride_factor": inv_sf,
         "layer_id": inv_lid,
-        "fused_only": bool(getSMVersion() >= 100),
+        "fused_only": not inv_is_sm90_132,
         "done": False,
     }
     ss_host.run_varlen(

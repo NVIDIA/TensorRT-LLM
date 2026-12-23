@@ -168,6 +168,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # cross-step state).
     needs_gvr_prior: bool = field(default=False, init=False)
     gvr_prior_indices: Optional[torch.Tensor] = field(default=None, init=False)
+    # Per-executor zeroed scratch for adaptive-split self-sampling GVR (>256K).
+    gvr_workspace: Optional[torch.Tensor] = field(default=None, init=False)
     # Query tokens per generation request for a uniform runtime tier. Zero
     # falls back to the static draft-token ceiling.
     runtime_tokens_per_gen_step: int = 0
@@ -583,6 +585,17 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             num_sms=self.num_sms,
         )
 
+    def ensure_gvr_workspace(self, device: torch.device) -> torch.Tensor:
+        """Allocate and keep one zeroed GVR workspace per executor."""
+        if self.gvr_workspace is not None and self.gvr_workspace.device == device:
+            return self.gvr_workspace
+        from tensorrt_llm._torch.kernels.blackwell.top_k import (
+            gvr_topk_decode_self_sampling_host as _ss_host,
+        )
+
+        self.gvr_workspace = torch.zeros(_ss_host.WS_BYTES, dtype=torch.uint8, device=device)
+        return self.gvr_workspace
+
     def warmup_selfsampling_topk(
         self, next_n: int, batch_sizes: Optional[List[int]] = None
     ) -> None:
@@ -657,7 +670,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # The helper takes max_seq_len in KV-token space;
         # get_indexer_max_seq_len is compressed, so multiply it back as at
         # the dispatch seam.
+        use_adaptive = msl_c > _ss_host._ADAPTIVE_SPLIT_MIN_N
+        adaptive_kw = {"adaptive_split": True} if use_adaptive else {}
         try:
+            if use_adaptive:
+                ensure_ws = getattr(self, "ensure_gvr_workspace", None)
+                if callable(ensure_ws):
+                    ensure_ws(torch.device("cuda", torch.cuda.current_device()))
             _ss_host.warmup_varlen(
                 int(top_k),
                 msl_c * cr,
@@ -666,11 +685,13 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 num_rows_list=tuple(sorted(rows)),
                 row_stride=row_stride,
                 **det_kw,
+                **adaptive_kw,
             )
             remap_bs = int(getattr(self.kv_cache_manager, "tokens_per_block", 0))
             if (
                 remap_bs > 0
                 and getattr(self, "shared_topk_indices", None) is None
+                and not getattr(self, "enable_helix", False)
                 and not getattr(self.sparse_metadata_params, "enable_kv_cache_offload", False)
             ):
                 _ss_host.warmup_varlen(
@@ -682,6 +703,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                     row_stride=row_stride,
                     remap_block_size=remap_bs,
                     **det_kw,
+                    **adaptive_kw,
                 )
         except torch.cuda.OutOfMemoryError:
             # warmup is best-effort: the dispatch works without it (engines

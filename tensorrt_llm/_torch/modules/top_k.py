@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -130,7 +131,7 @@ class TopK(nn.Module):
         row_kv_lens: torch.Tensor | None = None,
         next_n: int = 1,
         max_seq_len: int | None = None,
-        gvr_ext_kwargs: dict[str, torch.Tensor | None] | None = None,
+        gvr_ext_kwargs: dict[str, Any] | None = None,
         radix_aux_indices: torch.Tensor | None = None,
         radix_aux_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -329,10 +330,15 @@ class TopK(nn.Module):
         output_indices: torch.Tensor,
         next_n: int,
         max_seq_len: int | None,
-        gvr_ext_kwargs: dict[str, torch.Tensor | None] | None,
+        gvr_ext_kwargs: dict[str, Any] | None,
         radix_aux_indices: torch.Tensor | None,
         radix_aux_logits: torch.Tensor | None,
     ) -> torch.Tensor:
+        if gvr_ext_kwargs is not None:
+            gvr_remap = gvr_ext_kwargs.get("gvr_remap")
+            if isinstance(gvr_remap, dict):
+                gvr_remap["done"] = False
+
         if row_kv_lens is not None:
             if (
                 self.decode_implementation != TopKImplementation.CUDA_RADIX
@@ -459,7 +465,11 @@ class TopK(nn.Module):
         gvr_r_cap: int = 0,
         gvr_finalize: dict | None = None,
         gvr_remap: dict | None = None,
+        gvr_workspace: torch.Tensor | None = None,
+        gvr_adaptive_split: bool = False,
     ) -> torch.Tensor:
+        if gvr_remap is not None:
+            gvr_remap["done"] = False
         if self.decode_implementation == TopKImplementation.CUTE_DSL_GVR and self.gvr_self_sampling:
             assert max_seq_len is not None
             alignment_elements = 16 // scores.element_size()
@@ -502,26 +512,28 @@ class TopK(nn.Module):
                 # so multiply it back by the compression ratio.
                 kv_max_seq_len = max_seq_len * self.compress_ratio
                 active_remap = gvr_remap
-                remap_bs = int(active_remap["block_size"]) if active_remap is not None else 0
-                remap_sort = (
-                    bool(
-                        self.gvr_deterministic
-                        and self._gvr_det_kwargs.get("sorting") == "ascending"
-                    )
-                    if remap_bs > 0
-                    else False
-                )
-                ready_common = {
-                    "next_n": next_n,
-                    "compress_ratio": self.compress_ratio,
-                    "max_seq_len": kv_max_seq_len,
-                    **({"deterministic": True} if self.gvr_deterministic else {}),
-                    **({"wide_cta_rows": True} if self.wide_cta_rows else {}),
-                    **({"pdl": True} if gvr_pdl else {}),
-                    **({"r_cap": gvr_r_cap} if gvr_r_cap else {}),
-                }
+                use_adaptive_split = bool(gvr_adaptive_split) and gvr_workspace is not None
                 capture_blocked = False
                 if self._decode_capturing(scores):
+                    remap_bs = int(active_remap["block_size"]) if active_remap is not None else 0
+                    remap_sort = (
+                        bool(
+                            self.gvr_deterministic
+                            and self._gvr_det_kwargs.get("sorting") == "ascending"
+                        )
+                        if remap_bs > 0
+                        else False
+                    )
+                    ready_common = {
+                        "next_n": next_n,
+                        "compress_ratio": self.compress_ratio,
+                        "max_seq_len": kv_max_seq_len,
+                        **({"deterministic": True} if self.gvr_deterministic else {}),
+                        **({"wide_cta_rows": True} if self.wide_cta_rows else {}),
+                        **({"pdl": True} if gvr_pdl else {}),
+                        **({"r_cap": gvr_r_cap} if gvr_r_cap else {}),
+                        **({"adaptive_split": True} if use_adaptive_split else {}),
+                    }
                     if remap_bs > 0 and selfsampling_topk_varlen_ready(
                         scores,
                         output_indices,
@@ -570,12 +582,14 @@ class TopK(nn.Module):
                         next_n=next_n,
                         compress_ratio=self.compress_ratio,
                         max_seq_len=kv_max_seq_len,
+                        **({"workspace": gvr_workspace} if gvr_workspace is not None else {}),
                         **self._gvr_det_kwargs,
                         **({"wide_cta_rows": True} if self.wide_cta_rows else {}),
                         **({"pdl": True} if gvr_pdl else {}),
                         **({"r_cap": gvr_r_cap} if gvr_r_cap else {}),
                         **({"finalize": gvr_finalize} if gvr_finalize is not None else {}),
                         **({"remap": active_remap} if active_remap is not None else {}),
+                        **({"adaptive_split": True} if use_adaptive_split else {}),
                     )
                     return output_indices
             else:

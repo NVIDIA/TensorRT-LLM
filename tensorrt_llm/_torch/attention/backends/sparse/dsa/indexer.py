@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -2546,19 +2546,40 @@ class Indexer(nn.Module):
             scan_lengths = metadata.gen_indexer_kv_lens_cuda_runtime
             assert scan_lengths is not None
 
-            gvr_ext_kwargs = None
+            gvr_ext_kwargs: Optional[dict[str, Any]] = None
             if gvr_prior_indices is not None:
                 gvr_ext_kwargs = {
                     "gvr_prior_indices": gvr_prior_indices[:num_generations],
                     "gvr_row_order": metadata.kv_lens_row_reorder,
                 }
-            elif (
-                gvr_remap is not None
-                and is_generation is True
-                and not metadata.is_ragged_verify
-                and not (self.mtp_index_share and metadata.in_mtp_draft_loop)
-            ):
-                gvr_ext_kwargs = {"gvr_remap": gvr_remap}
+            else:
+                ext: dict[str, Any] = {}
+                if (
+                    gvr_remap is not None
+                    and is_generation is True
+                    and not metadata.is_ragged_verify
+                    and not (self.mtp_index_share and metadata.in_mtp_draft_loop)
+                ):
+                    ext["gvr_remap"] = gvr_remap
+                if (
+                    getattr(self, "_use_self_sampling_topk", False)
+                    and indexer_max_seq_len > 262144
+                    and not metadata.is_ragged_verify
+                ):
+                    gvr_ws = getattr(metadata, "gvr_workspace", None)
+                    if (
+                        gvr_ws is None
+                        and logits_decode.is_cuda
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        ensure_ws = getattr(metadata, "ensure_gvr_workspace", None)
+                        if callable(ensure_ws):
+                            gvr_ws = ensure_ws(logits_decode.device)
+                    if gvr_ws is not None:
+                        ext["gvr_workspace"] = gvr_ws
+                        ext["gvr_adaptive_split"] = True
+                if ext:
+                    gvr_ext_kwargs = ext
             assert metadata.radix_aux_indices is not None
             assert metadata.radix_aux_logits is not None
             if decode_topk_start_event is not None:
@@ -2850,6 +2871,7 @@ class Indexer(nn.Module):
         weights_phase = weights[phase_start:phase_end]
         q_scale_phase = q_scale[phase_start:phase_end] if q_scale is not None else None
 
+        remap_kwargs = {"gvr_remap": gvr_remap} if gvr_remap is not None else {}
         return self.sparse_attn_indexer(
             metadata,
             hidden_states,
@@ -2859,7 +2881,7 @@ class Indexer(nn.Module):
             weights_phase,
             q_scale=q_scale_phase,
             is_generation=is_generation,
-            gvr_remap=gvr_remap,
+            **remap_kwargs,
         )
 
     @torch.inference_mode()

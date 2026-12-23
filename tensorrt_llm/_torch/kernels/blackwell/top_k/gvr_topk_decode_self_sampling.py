@@ -9516,11 +9516,19 @@ class GvrMainKernel:
                 tie_done = cutlass.Int32(0)
                 if dga == cutlass.Int32(0):
                     if cutlass.const_expr(self.tie_fix):
-                        if s_res[6] != cutlass.Int32(0):
-                            pt_u64 = (
-                                self.dtype == cutlass.Float32 and self.vstg and not self.prefill
+                        pt_u64 = self.dtype == cutlass.Float32 and self.vstg and not self.prefill
+                        pt_smem_cap = min(SCPB - alias_res, self.tie_stg_bytes // 8)
+                        pt_ti_cap = min(SCPB, self.tie_stg_bytes // 4)
+                        pt_cap = (
+                            min(pt_smem_cap, GCAP__main)
+                            if (pt_u64 and self.split)
+                            else (
+                                pt_smem_cap
+                                if pt_u64
+                                else (min(pt_ti_cap, GCAP__main) if self.split else pt_ti_cap)
                             )
-                            pt_smem_cap = min(SCPB - alias_res, self.tie_stg_bytes // 8)
+                        )
+                        if s_res[6] != cutlass.Int32(0) and k <= cutlass.Int32(pt_cap):
                             pt_multi = cutlass.Int32(0)
                             if cutlass.const_expr(self.split):
                                 if cutlass.const_expr(self.adaptive_split > 0):
@@ -9539,7 +9547,7 @@ class GvrMainKernel:
                                     cute.AddressSpace.smem,
                                     assumed_align=16,
                                 ),
-                                cute.make_layout((min(SCPB, self.tie_stg_bytes // 4),)),
+                                cute.make_layout((pt_ti_cap,)),
                             )
                             if tidx == cutlass.Int32(0):
                                 s_scal[0] = cutlass.Int32(0)

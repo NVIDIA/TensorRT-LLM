@@ -2169,9 +2169,11 @@ def _adaptive_split_enabled(
     wide_cta_rows: bool,
     num_sms: int,
     plan_free: dict[str, object],
+    adaptive_split: bool = False,
 ) -> bool:
     return (
-        r_const == 1
+        bool(adaptive_split)
+        and r_const == 1
         and r_cap == 0
         and not wide_cta_rows
         and 32 < num_rows <= min(_ADAPTIVE_SPLIT_MAX_ROWS, num_sms)
@@ -2195,6 +2197,7 @@ def _varlen_key_flags(
     fuse_remap: bool = False,
     remap_bs_shift: int = 0,
     remap_sort: bool = False,
+    adaptive_split: bool = False,
 ) -> tuple:
     """``_VARLEN_CACHE`` key suffix of the opt-in launch flags (empty for the default launch)."""
     return (
@@ -2203,6 +2206,7 @@ def _varlen_key_flags(
         + (("pdl",) if pdl else ())
         + ((("r_cap", r_cap),) if r_cap else ())
         + ((("remap", int(remap_bs_shift), bool(remap_sort)),) if fuse_remap else ())
+        + (("adaptive_split",) if adaptive_split else ())
     )
 
 
@@ -2748,6 +2752,7 @@ def _varlen_launcher(
     fuse_remap: bool = False,
     remap_bs_shift: int = 0,
     remap_sort: bool = False,
+    adaptive_split: bool = False,
 ) -> tuple:
     """Capture-time varlen plan + compiled launcher for one logits dtype.
 
@@ -2770,7 +2775,14 @@ def _varlen_launcher(
         key = (num_rows, npad, k, n_env, next_n, cr, device_index, profile)
     else:
         key = (num_rows, npad, k, n_env, next_n, cr, profile) + _varlen_key_flags(
-            det, wide_cta_rows, pdl, r_cap, fuse_remap, remap_bs_shift, remap_sort
+            det,
+            wide_cta_rows,
+            pdl,
+            r_cap,
+            fuse_remap,
+            remap_bs_shift,
+            remap_sort,
+            adaptive_split,
         )
     if not use_rubin_tuning:
         key += ("original_route",)
@@ -3683,6 +3695,7 @@ def _varlen_launcher(
         rt = plan["rt"]
         r_const = rt["R"]
         main_options = dict(dtype_options)
+        adaptive_split_n = 0
         if low:
             if plan.get("vec4"):
                 main_options["vector_elems"] = 4
@@ -3747,7 +3760,6 @@ def _varlen_launcher(
                             k == 2048 or main_options["v16"] or (k == 1024 and int(tpl[0]) == 512)
                         ):
                             main_options["staged_k"] = k
-        adaptive_split = 0
         can_fuse_remap = False
         if not low:
             if k == 512 and num_rows > 2 * num_sms and sm_version in _TUNED_SM_VERSIONS:
@@ -3778,9 +3790,17 @@ def _varlen_launcher(
             ):
                 tpl = (tpl[0], min(tpl[1], 4), *tpl[2:])
             if _adaptive_split_enabled(
-                num_rows, n_kernel, k, r_const, r_cap, wide_cta_rows, num_sms, plan_free
+                num_rows,
+                n_kernel,
+                k,
+                r_const,
+                r_cap,
+                wide_cta_rows,
+                num_sms,
+                plan_free,
+                adaptive_split=adaptive_split,
             ):
-                adaptive_split = _ADAPTIVE_SPLIT_MIN_N
+                adaptive_split_n = _ADAPTIVE_SPLIT_MIN_N
                 r_const = _adaptive_split_r(num_rows, n_kernel, num_sms)
                 kpt = 1 if k <= 1024 else 2
                 tpl = (1024, 8, 1, tpl[3], kpt, True, False)
@@ -3795,15 +3815,15 @@ def _varlen_launcher(
                 else 0,
                 pdl=pdl and not det,
             )
-            if adaptive_split > 0:
-                main_options["adaptive_split"] = adaptive_split
+            if adaptive_split_n > 0:
+                main_options["adaptive_split"] = adaptive_split_n
                 main_options["adaptive_sms"] = int(num_sms)
             if can_fuse_remap:
                 main_options["fuse_remap"] = True
                 main_options["remap_bs_shift"] = int(remap_bs_shift)
                 if det and remap_sort:
                     main_options["remap_sort"] = True
-        big = True if adaptive_split > 0 else (num_rows * r_const <= wave)
+        big = True if adaptive_split_n > 0 else (num_rows * r_const <= wave)
         if (
             sm_version not in _BLACKWELL_SM_VERSIONS
             and num_sms not in _HOPPER_BLACKWELL_BANDWIDTH_SMS
@@ -3847,9 +3867,9 @@ def _varlen_launcher(
             # num_rows > 15 would strand small batches in SPLIT-main without the
             # staged floor (a distribution-dependent tail regression); the kernel
             # gates TSH per row at runtime anyway.
-            tsh_en = 0 if adaptive_split > 0 else (1 if tpl[5] and k <= 1024 else 0)
+            tsh_en = 0 if adaptive_split_n > 0 else (1 if tpl[5] and k <= 1024 else 0)
         aim_base = (
-            (unsplit_aim if (r_const == 1 or adaptive_split > 0) else split_aim)
+            (unsplit_aim if (r_const == 1 or adaptive_split_n > 0) else split_aim)
             if big
             else 11 * k // 8
             if k >= 1024
@@ -3886,7 +3906,7 @@ def _varlen_launcher(
             aim_base = 7 * k // 4 if (n_env <= 16400 or 65536 < n_env <= 131100) else 2 * k
         if lowp_tuning is not None and r_const == 1 and lowp_tuning.unsplit_aim is not None:
             aim_base = lowp_tuning.unsplit_aim
-        sfac = split_sfac if (r_const > 1 and adaptive_split == 0) else 64 if k >= 1024 else 32
+        sfac = split_sfac if (r_const > 1 and adaptive_split_n == 0) else 64 if k >= 1024 else 32
         sd_en = 1 if k > 1024 and not big else 0
         if dtype is torch.float16:
             main_options["samp_rounds"] = _main_samp_rounds_fp16(
@@ -4510,6 +4530,7 @@ def run_varlen(
     r_cap: int = 0,
     finalize: dict | None = None,
     remap: dict | None = None,
+    adaptive_split: bool = False,
 ) -> None:
     """Run hint-free self-sampling Top-K with per-request device KV lengths.
 
@@ -4562,6 +4583,8 @@ def run_varlen(
     """
     if remap is not None:
         remap["done"] = False
+    if adaptive_split and workspace is None:
+        raise RuntimeError("adaptive_split requires a caller-provided private workspace")
     if logits.dtype is not torch.float32:
         if logits.dtype in _DTYPES_16BIT:
             if deterministic or sorting is not None:
@@ -4708,9 +4731,17 @@ def run_varlen(
     remap_sort = bool(det and sorting == "ascending") if fuse_remap else False
     pdl = bool(pdl) and not det
     r_cap = max(0, int(r_cap))
+    adaptive_split_flag = bool(adaptive_split)
     profile = _device_profile_key(d)
     key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
-        det, wide_cta_rows, pdl, r_cap, fuse_remap, remap_bs_shift, remap_sort
+        det,
+        wide_cta_rows,
+        pdl,
+        r_cap,
+        fuse_remap,
+        remap_bs_shift,
+        remap_sort,
+        adaptive_split_flag,
     )
     lc = _VARLEN_CACHE.get(key)
     if lc is None:
@@ -4735,6 +4766,7 @@ def run_varlen(
             fuse_remap=fuse_remap,
             remap_bs_shift=remap_bs_shift,
             remap_sort=remap_sort,
+            adaptive_split=adaptive_split_flag,
         )
     idx = indices
     if idx.shape[1] != k:
@@ -5137,14 +5169,16 @@ def varlen_ready(
     r_cap: int = 0,
     remap_block_size: int = 0,
     remap_sort: bool = False,
+    adaptive_split: bool = False,
 ) -> bool:
     """True iff ``run_varlen(logits, kv_lens, indices, next_n, compress_ratio,
     max_seq_len=max_seq_len, deterministic=deterministic, wide_cta_rows=wide_cta_rows, pdl=pdl,
-    r_cap=r_cap)`` without a workspace would launch without compiling: the launcher key it looks
-    up (rows, row stride, k, envelope, next_n, compression, device profile, dtype, det,
-    wide_cta_rows, pdl, r_cap, remap) is cached and the device's default workspace exists, so a
-    caller can route around the engine under CUDA graph capture. Host-only. Without ``max_seq_len``
-    run_varlen reads ``kv_lens.max()`` on the host, so the answer is False."""
+    r_cap=r_cap, adaptive_split=adaptive_split)`` would launch without compiling: the launcher key
+    it looks up (rows, row stride, k, envelope, next_n, compression, device profile, dtype, det,
+    wide_cta_rows, pdl, r_cap, remap, adaptive_split) is cached and, when ``adaptive_split`` is
+    False, the device's default workspace exists, so a caller can route around the engine under
+    CUDA graph capture. Host-only. Without ``max_seq_len`` run_varlen reads ``kv_lens.max()`` on
+    the host, so the answer is False."""
     if logits.dim() != 2 or indices.dim() != 2:
         return False
     num_rows = logits.shape[0]
@@ -5176,8 +5210,10 @@ def varlen_ready(
             fuse_remap,
             bs_shift,
             rm_sort,
+            bool(adaptive_split),
         )
-    return key in _varlen_cache_for(logits.dtype) and d in _ws_hot
+    key_ready = key in _varlen_cache_for(logits.dtype)
+    return key_ready if adaptive_split else (key_ready and d in _ws_hot)
 
 
 __all__ = [
@@ -5232,6 +5268,7 @@ def warmup_varlen(
     wide_cta_rows: bool = False,
     remap_block_size: int = 0,
     remap_sort: bool = False,
+    adaptive_split: bool = False,
 ) -> None:
     """TESTING/INIT ONLY — compile the varlen engine's envelope tuples.
 
@@ -5354,6 +5391,7 @@ def warmup_varlen(
                     wide_cta_rows,
                     num_sms,
                     plan_free,
+                    adaptive_split=adaptive_split,
                 )
                 r_key = _adaptive_split_r(r, n_c, num_sms) if as_on else p["rt"]["R"]
                 ekey = ("main", tuple(p["tpl"][:6]), r_key, as_on)
@@ -5387,6 +5425,7 @@ def warmup_varlen(
             bool(deterministic),
             bool(wide_cta_rows),
             *(("remap", bs_shift, rm_sort) if fuse_remap else ()),
+            *(("adaptive_split",) if adaptive_split else ()),
         )
         # The done key covers the GPU band launches only (one per engine compile
         # key). The exact-row launcher population below is keyed by the requested
@@ -5402,6 +5441,11 @@ def warmup_varlen(
         logits = torch.zeros((rows_max, npad), dtype=dtype, device=dev)
         kv_lens = torch.full((rows_max // nn,), int(max_seq_len), dtype=torch.int32, device=dev)
         out = torch.empty((rows_max, int(top_k)), dtype=torch.int32, device=dev)
+        warmup_ws = (
+            torch.zeros(WS_BYTES, dtype=torch.uint8, device=dev)
+            if not low and adaptive_split
+            else None
+        )
         warmup_remap = None
         if not low and fuse_remap:
             warmup_remap = {
@@ -5420,6 +5464,7 @@ def warmup_varlen(
                 next_n=nn,
                 compress_ratio=int(compress_ratio),
                 max_seq_len=int(max_seq_len),
+                workspace=warmup_ws,
                 deterministic=deterministic,
                 sorting="ascending" if (not low and rm_sort) else None,
                 wide_cta_rows=wide_cta_rows,
@@ -5428,8 +5473,11 @@ def warmup_varlen(
                     if warmup_remap is not None
                     else None
                 ),
+                adaptive_split=bool(adaptive_split) and not low,
             )
         del logits, kv_lens, out
+        if warmup_ws is not None:
+            del warmup_ws
         if warmup_remap is not None:
             del warmup_remap
         torch.cuda.synchronize()
@@ -5455,6 +5503,7 @@ def warmup_varlen(
             fuse_remap=fuse_remap,
             remap_bs_shift=bs_shift,
             remap_sort=rm_sort,
+            adaptive_split=bool(adaptive_split),
         )
     if not bands_done:
         with _VARLEN_WARMUP_LOCK:
