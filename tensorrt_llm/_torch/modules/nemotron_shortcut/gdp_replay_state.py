@@ -223,10 +223,10 @@ def gdp_replay_spec(
         torch.float16 if ssm_dtype == torch.float16 else _CHECKPOINT_DTYPES[requested]
     )
     if not torch.cuda.is_available():
-        return off("the kernels need an sm_100 or sm_103 GPU")
+        return off("the kernels need an sm_100, sm_103, or sm_107 GPU")
     dev = torch.cuda.current_device() if device is None else device
-    if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3)):
-        return off("the kernels need an sm_100 or sm_103 GPU")
+    if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3), (10, 7)):
+        return off("the kernels need an sm_100, sm_103, or sm_107 GPU")
     try:
         gdp_nc, geom = get_gdp_replay_kernels()
     except ModuleNotFoundError as error:

@@ -2,20 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hardware tcgen05.mma.kind::mxf4nvf4 paged NVFP4 index-key scoring kernel (CuTe DSL).
 
-Computes ``logits[row0 + r, pos] = sum_d Q_nvfp4(q[row0 + r, d]) * K_nvfp4(req, pos, d)`` using
-Blackwell SM100/SM103 native block-scaled FP4 Tensor Cores (``tcgen05.mma.kind::mxf4nvf4``,
-M=128, N=tile_n, K=64) in a 3-stage SMEM + 2-stage TMEM warp-specialized pipeline:
-  - Warps 0..3 (128 threads): quantize BF16 query rows online into ``sB``/``sSFB``, then stream
-    128-token paged NVFP4 key tiles (for any ``tpb in {32, 64, 128}`` and ``dim in {64, 128, 256}``)
-    into 3-stage swizzled ``sA``/``sSFA``.
-  - Warps 4..7 (128 threads): drain TMEM FP32 scores directly to FP16 or FP32 ``logits``.
-  - Warp 8 (32 threads): allocate 2-stage TMEM accumulators + scale columns, copy ``sSFB`` once,
-    then issue ``s2t_copy(sSFA)`` + ``dim // 64`` ``tcgen05.mma.kind::mxf4nvf4`` phases per tile.
+Computes `logits[row0 + r, pos] = sum_d Q_nvfp4(q[row0 + r, d]) * K_nvfp4(req, pos, d)` using
+Blackwell/Rubin native block-scaled FP4 Tensor Cores (`tcgen05.mma.kind::mxf4nvf4`, M=128,
+N=tile_n, K=64 on SM100/SM103 or K=128 on SM107) in a 3-stage SMEM + 2-stage TMEM warp-specialized
+pipeline:
+  - Warps 0..3 (128 threads): quantize query rows once into `sB`/`sSFB`, then stream 128-token
+    paged NVFP4 key tiles (4 x 32-token pages) into 3-stage swizzled `sA`/`sSFA`.
+  - Warp 4 (32 threads): allocate 2-stage TMEM accumulators + scale columns, copy `sSFB` once,
+    then issue `s2t_copy(sSFA)` + `k_phases` x `tcgen05.mma.kind::mxf4nvf4` per 128-token tile.
+  - Warps 5..8 (128 threads): drain TMEM FP32 scores directly to `logits`.
 """
 
 from __future__ import annotations
 
 import functools
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -23,126 +24,60 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import torch
-from cutlass import Float32, Int32, Int64
+from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import _bar_sync, _rcp, s2t_copy
-
-
-@dsl_user_op
-def _quantize_block(
-    w0, w1, w2, w3, w4, w5, w6, w7, sf_scale, rcp_sf_scale, rcp_six, *, loc=None, ip=None
-):
-    """NVFP4 codes of 16 BF16 values (eight bf16x2 words, element 0 in the low half), and scale.
-
-    Matches ``cvt_warp_fp16_to_fp4`` (``fp4_quantize`` with E4M3 scales): takes the block's
-    absolute maximum in BF16, computes ``sf = e4m3(sf_scale * (vmax * rcp(6)))``, computes the
-    output scale ``rcp(f32(sf) * rcp(sf_scale))`` (0 when vmax is 0), and converts each scaled
-    element in pairs to E2M1 with element 0 in the low nibble.
-    """
-    out = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 3),
-        [Int32(v).ir_value(loc=loc, ip=ip) for v in (w0, w1, w2, w3, w4, w5, w6, w7)]
-        + [Float32(v).ir_value(loc=loc, ip=ip) for v in (sf_scale, rcp_sf_scale, rcp_six)],
-        "{\n\t"
-        ".reg .b32 a0, a1, a2, a3, a4, a5, a6, a7, mx, vb, sfh;\n\t"
-        ".reg .b16 ml, mh, zz, sfp, sl, sh;\n\t"
-        ".reg .f32 vmax, t, sfv, sfb, os, l0, h0;\n\t"
-        ".reg .pred pz;\n\t"
-        ".reg .b8 q0, q1, q2, q3, q4, q5, q6, q7;\n\t"
-        "abs.bf16x2 a0, $3;\n\t"
-        "abs.bf16x2 a1, $4;\n\t"
-        "abs.bf16x2 a2, $5;\n\t"
-        "abs.bf16x2 a3, $6;\n\t"
-        "abs.bf16x2 a4, $7;\n\t"
-        "abs.bf16x2 a5, $8;\n\t"
-        "abs.bf16x2 a6, $9;\n\t"
-        "abs.bf16x2 a7, $10;\n\t"
-        "max.bf16x2 mx, a0, a1;\n\t"
-        "max.bf16x2 mx, mx, a2;\n\t"
-        "max.bf16x2 mx, mx, a3;\n\t"
-        "max.bf16x2 mx, mx, a4;\n\t"
-        "max.bf16x2 mx, mx, a5;\n\t"
-        "max.bf16x2 mx, mx, a6;\n\t"
-        "max.bf16x2 mx, mx, a7;\n\t"
-        "mov.b32 {ml, mh}, mx;\n\t"
-        "max.bf16 ml, ml, mh;\n\t"
-        "mov.b16 zz, 0;\n\t"
-        "mov.b32 vb, {zz, ml};\n\t"
-        "mov.b32 vmax, vb;\n\t"
-        "mul.rn.f32 t, vmax, $13;\n\t"
-        "mul.rn.f32 sfv, $11, t;\n\t"
-        "cvt.rn.satfinite.e4m3x2.f32 sfp, 0f00000000, sfv;\n\t"
-        "cvt.rn.f16x2.e4m3x2 sfh, sfp;\n\t"
-        "mov.b32 {sl, sh}, sfh;\n\t"
-        "cvt.f32.f16 sfb, sl;\n\t"
-        "mul.rn.f32 t, sfb, $12;\n\t"
-        "rcp.approx.ftz.f32 os, t;\n\t"
-        "setp.eq.f32 pz, vmax, 0f00000000;\n\t"
-        "selp.f32 os, 0f00000000, os, pz;\n\t"
-        + "".join(
-            f"shl.b32 vb, ${3 + i}, 16;\n\t"
-            "mov.b32 l0, vb;\n\t"
-            f"and.b32 vb, ${3 + i}, 0xFFFF0000;\n\t"
-            "mov.b32 h0, vb;\n\t"
-            "mul.rn.f32 l0, l0, os;\n\t"
-            "mul.rn.f32 h0, h0, os;\n\t"
-            f"cvt.rn.satfinite.e2m1x2.f32 q{i}, h0, l0;\n\t"
-            for i in range(8)
-        )
-        + "mov.b32 $0, {q0, q1, q2, q3};\n\t"
-        "mov.b32 $1, {q4, q5, q6, q7};\n\t"
-        "cvt.u32.u16 $2, sfp;\n\t"
-        "and.b32 $2, $2, 0xFF;\n\t"
-        "}\n",
-        "=r,=r,=r,r,r,r,r,r,r,r,r,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(3))
-
-
-def _st_shared_v2(addr, a, b):
-    cute.arch.inline_ptx(
-        "st.shared.v2.b32 [{$r0}], {{$r1}, {$r2}};",
-        read_only_args=[Int32(addr), Int32(a), Int32(b)],
-    )
-
-
-def _st_shared_v4_zero(addr):
-    cute.arch.inline_ptx(
-        "st.shared.v4.b32 [{$r0}], {{$r1}, {$r1}, {$r1}, {$r1}};",
-        read_only_args=[Int32(addr), Int32(0)],
-    )
-
-
-def _st_shared_u8(addr, v):
-    cute.arch.inline_ptx(
-        "{ .reg .b16 t; cvt.u16.u32 t, {$r1}; st.shared.u8 [{$r0}], t; }",
-        read_only_args=[Int32(addr), Int32(v)],
-    )
-
-
-def _fence_proxy_async_smem():
-    cute.arch.inline_ptx("fence.proxy.async.shared::cta;")
-
+from ..gemm.nvfp4_low_m import (
+    _bar_sync,
+    _fence_proxy_async_smem,
+    _quantize_block,
+    _rcp_approx_ftz,
+    _st_shared_u8,
+    _st_shared_v2,
+    _st_shared_v4_zero,
+)
+from ._sm107_mma import (
+    blockscaled_gemm,
+    device_sm_count,
+    is_sm107,
+    make_blockscaled_tiled_mma,
+    s2t_copy_arch,
+    tmem_alloc_cols,
+    tmem_sf_cols,
+)
 
 TILE_M = 128
-TILE_K = 256
+TILE_K = 256  # 128-byte swizzle stage (same atom as nvfp4_low_m); D=128 runs first 2 k-phases
 SF_VEC = 16
-ROW_BYTES = TILE_K // 2
+BLOCKS_STAGE = TILE_K // SF_VEC  # 16
+ROW_BYTES = TILE_K // 2  # 128 bytes
+A_STAGE_BYTES = TILE_M * ROW_BYTES  # 16,384 bytes
 SFB_ROWS = 128
+SF_STAGE_BYTES = SFB_ROWS * BLOCKS_STAGE  # 2,048 bytes
+# Diagnostic A/B switches (defaults tuned on SM107): control cache-streaming,
+# split layout, pipeline stages, and vectorized epilogue.
+_ENV_INDEX_CS = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_CS")
+_ENV_INDEX_CONTIG = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_CONTIG")
+_ENV_INDEX_ASYNC = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_ASYNC")
+_ENV_INDEX_STAGES = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_STAGES")
+_ENV_INDEX_KEEP_L2 = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_KEEP_L2")
+_ENV_INDEX_VECEPI = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_VECEPI", "1") != "0"
+
 STAGES = 3
 LOADER_THREADS = 128
-EPI_WARP0 = 4
+EPI_WARP0 = (
+    4  # Must be a multiple of 4 so hardware tcgen05.ld maps warp_idx % 4 -> rows 0..127 in order
+)
+MMA_WARP = 8
 EPI_THREADS = 128
-MMA_WARP = EPI_WARP0 + EPI_THREADS // 32
-THREADS = LOADER_THREADS + EPI_THREADS + 32
+THREADS = 288  # Warps 0..3 loader, 4..7 epilogue, 8 mma
+TMEM_COLS = 64
+ACC0_COL = 0
+ACC1_COL = 16
+SFA_COL = 32
+SFB_COL = 48
 
 
 @dsl_user_op
@@ -190,6 +125,36 @@ def _ld_global_nc_u32(addr, *, loc=None, ip=None):
     return Int32(out)
 
 
+@dsl_user_op
+def _ld_global_cs_v4(addr, *, loc=None, ip=None):
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _ld_global_cs_v2(addr, *, loc=None, ip=None):
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Int32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(2))
+
+
 def _st_shared_v4(addr, v0, v1, v2, v3):
     cute.arch.inline_ptx(
         "st.shared.v4.u32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
@@ -201,6 +166,64 @@ def _st_shared_u32(addr, v):
     cute.arch.inline_ptx(
         "st.shared.u32 [{$r0}], {$r1};",
         read_only_args=[Int32(addr), Int32(v)],
+    )
+
+
+@dsl_user_op
+def _cp_async_cg_16(dst, src, *, loc=None, ip=None):
+    llvm.inline_asm(
+        T.i32(),
+        [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
+        "{ cp.async.cg.shared.global [$1], [$2], 16; mov.u32 $0, 0; }",
+        "=r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_cg_16_evict(dst, src, *, loc=None, ip=None):
+    llvm.inline_asm(
+        T.i32(),
+        [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+        "cp.async.cg.shared.global.L2::cache_hint [$1], [$2], 16, pol; mov.u32 $0, 0; }",
+        "=r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_ca_4(dst, src, *, loc=None, ip=None):
+    llvm.inline_asm(
+        T.i32(),
+        [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
+        "{ cp.async.ca.shared.global [$1], [$2], 4; mov.u32 $0, 0; }",
+        "=r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _cp_async_ca_4_evict(dst, src, *, loc=None, ip=None):
+    llvm.inline_asm(
+        T.i32(),
+        [Int32(dst).ir_value(loc=loc, ip=ip), Int64(src).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+        "cp.async.ca.shared.global.L2::cache_hint [$1], [$2], 4, pol; mov.u32 $0, 0; }",
+        "=r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -218,15 +241,129 @@ def _st_global_cs_f16(addr, v):
     )
 
 
-class Nvfp4IndexTcgen05Kernel:
-    """Warp-specialized SM100/SM103 tcgen05.mma.kind::mxf4nvf4 paged index scoring kernel."""
+def _st_global_wb_f32(addr, v):
+    cute.arch.inline_ptx(
+        "st.global.wb.f32 [{$r0}], {$r1};",
+        read_only_args=[Int64(addr), Float32(v)],
+    )
 
-    def __init__(self, dim: int, tpb: int, tile_n: int, out_fp16: bool = False):
+
+def _st_global_wb_f16(addr, v):
+    cute.arch.inline_ptx(
+        "{ .reg .b16 h; cvt.rn.f16.f32 h, {$r1}; st.global.wb.u16 [{$r0}], h; }",
+        read_only_args=[Int64(addr), Float32(v)],
+    )
+
+
+@dsl_user_op
+def _st_shared_f16_from_f32(saddr, val, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int32(saddr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; st.shared.u16 [$0], h; }",
+        "r,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_shared_v4(saddr, *, loc=None, ip=None):
+    st = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int32(saddr).ir_value(loc=loc, ip=ip)],
+        "ld.shared.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Int32(llvm.extractvalue(T.i32(), st, [0], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), st, [1], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), st, [2], loc=loc, ip=ip)),
+        Int32(llvm.extractvalue(T.i32(), st, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _st_global_cs_v4(addr, v0, v1, v2, v3, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int32(v0).ir_value(loc=loc, ip=ip),
+            Int32(v1).ir_value(loc=loc, ip=ip),
+            Int32(v2).ir_value(loc=loc, ip=ip),
+            Int32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_global_wb_v4(addr, v0, v1, v2, v3, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Int32(v0).ir_value(loc=loc, ip=ip),
+            Int32(v1).ir_value(loc=loc, ip=ip),
+            Int32(v2).ir_value(loc=loc, ip=ip),
+            Int32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.wb.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+class Nvfp4IndexTcgen05Kernel:
+    """Warp-specialized SM100/SM103/SM107 tcgen05.mma.kind::mxf4nvf4 paged index scoring kernel."""
+
+    def __init__(
+        self,
+        dim: int,
+        tpb: int,
+        tile_n: int,
+        out_fp16: bool = False,
+        use_cs: bool = False,
+        contig_splits: bool = False,
+        stages: int = STAGES,
+        async_copy: int = 0,
+        keep_logits_l2: bool = False,
+        vec_epi: bool = False,
+    ):
         assert dim in (64, 128, 256) and tpb in (32, 64, 128) and tile_n in (8, 16, 32, 64)
+        assert stages >= 2
         self.dim = dim
         self.tpb = tpb
         self.tile_n = tile_n
         self.out_fp16 = out_fp16
+        self.use_cs = bool(use_cs)
+        self.contig_splits = bool(contig_splits)
+        self.stages = int(stages)
+        self.async_copy = int(async_copy)
+        self.keep_logits_l2 = bool(keep_logits_l2)
+        self.vec_epi = bool(vec_epi and out_fp16 and tile_n >= 8)
+        self.sm107 = is_sm107()
+        # Use 64-byte swizzled TILE_K=128 for D<=128: halves SMEM per CTA (2x resident occupancy,
+        # ~5.1 TB/s HBM3e on GB300) with bitwise-identical output (max_diff=0.0).
         self.tile_k = 128 if dim <= 128 else TILE_K
         self.row_bytes = self.tile_k // 2
         self.blocks_stage = self.tile_k // SF_VEC
@@ -238,7 +375,7 @@ class Nvfp4IndexTcgen05Kernel:
         self.sfa_col = 2 * acc_cols
         self.sfb_col = 2 * acc_cols + 16
         self.tmem_cols = 64 if tile_n <= 16 else (128 if tile_n == 32 else 256)
-        self.k_phases = dim // 64
+        self.k_phases = max(1, dim // (128 if self.sm107 else 64))
         self.blocks_d = dim // SF_VEC
         self.chunks_16b = (dim // 2) // 16
         self.ab_dtype = cutlass.Float4E2M1FN
@@ -249,7 +386,7 @@ class Nvfp4IndexTcgen05Kernel:
 
     def _setup(self):
         tiler = (TILE_M, self.tile_n, self.tile_k)
-        self.tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+        self.tiled_mma = make_blockscaled_tiled_mma(
             self.ab_dtype,
             self.ab_dtype,
             self.major,
@@ -258,8 +395,20 @@ class Nvfp4IndexTcgen05Kernel:
             SF_VEC,
             self.cta_group,
             (TILE_M, self.tile_n),
+            sm107=self.sm107,
         )
-        self.tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
+        self.tiled_mma_epi = make_blockscaled_tiled_mma(
+            self.ab_dtype,
+            self.ab_dtype,
+            self.major,
+            self.major,
+            self.sf_dtype,
+            SF_VEC,
+            self.cta_group,
+            (TILE_M, self.tile_n),
+            sm107=self.sm107,
+        )
+        self.tiled_mma_sfb = make_blockscaled_tiled_mma(
             self.ab_dtype,
             self.ab_dtype,
             self.major,
@@ -268,19 +417,39 @@ class Nvfp4IndexTcgen05Kernel:
             SF_VEC,
             self.cta_group,
             (TILE_M, SFB_ROWS),
+            sm107=self.sm107,
         )
+        mma_inst_k = cute.size(self.tiled_mma.shape_mnk, mode=[2])
+        self.k_phases = max(1, self.dim // mma_inst_k)
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
-            self.tiled_mma, tiler, self.ab_dtype, STAGES
+            self.tiled_mma, tiler, self.ab_dtype, self.stages
         )
         self.b_smem_layout_staged = sm100_utils.make_smem_layout_b(
             self.tiled_mma, tiler, self.ab_dtype, 1
         )
         self.sfa_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
-            self.tiled_mma, tiler, SF_VEC, STAGES
+            self.tiled_mma, tiler, SF_VEC, self.stages
         )
         self.sfb_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
             self.tiled_mma_sfb, (TILE_M, SFB_ROWS, self.tile_k), SF_VEC, 1
         )
+        sfa_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
+            self.tiled_mma,
+            tiler,
+            SF_VEC,
+            cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0)),
+        )
+        sfb_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
+            self.tiled_mma,
+            tiler,
+            SF_VEC,
+            cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0)),
+        )
+        sfa_cols = tmem_sf_cols(sfa_tmem_layout, self.sf_dtype)
+        sfb_cols = tmem_sf_cols(sfb_tmem_layout, self.sf_dtype)
+        self.sfb_col = self.sfa_col + sfa_cols
+        total_cols = self.sfb_col + sfb_cols
+        self.tmem_cols = tmem_alloc_cols(total_cols, sm107=self.sm107)
 
     @cute.jit
     def __call__(
@@ -304,6 +473,7 @@ class Nvfp4IndexTcgen05Kernel:
         self._setup()
         self.kernel(
             self.tiled_mma,
+            self.tiled_mma_epi,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
             self.sfa_smem_layout_staged,
@@ -331,6 +501,7 @@ class Nvfp4IndexTcgen05Kernel:
     def kernel(
         self,
         tiled_mma: cute.TiledMma,
+        tiled_mma_epi: cute.TiledMma,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
         sfa_smem_layout_staged: cute.Layout,
@@ -358,19 +529,29 @@ class Nvfp4IndexTcgen05Kernel:
         b = Int64(row_req[row0])
         extent = Int32(row_len[row0 + nrows - 1])
         num_kt = (extent + TILE_M - 1) // TILE_M
-        num_steps = Int32(0)
-        if split < num_kt:
-            num_steps = (num_kt - 1 - split) // num_splits + 1
+        if cutlass.const_expr(self.contig_splits):
+            kt0 = (split * num_kt) // num_splits
+            kt1 = ((split + 1) * num_kt) // num_splits
+            num_steps = kt1 - kt0
+        else:
+            kt0 = split
+            num_steps = Int32(0)
+            if split < num_kt:
+                num_steps = (num_kt - 1 - split) // num_splits + 1
+
+        n_stages = self.stages
+        epi_words = (self.tile_n * TILE_M) // 2 if self.vec_epi else 4
 
         @cute.struct
         class SharedStorage:
-            a_full: cute.struct.MemRange[cutlass.Int64, STAGES]
-            a_empty: cute.struct.MemRange[cutlass.Int64, STAGES]
+            a_full: cute.struct.MemRange[cutlass.Int64, n_stages]
+            a_empty: cute.struct.MemRange[cutlass.Int64, n_stages]
             acc_full: cute.struct.MemRange[cutlass.Int64, 2]
             acc_empty: cute.struct.MemRange[cutlass.Int64, 2]
             b_full: cutlass.Int64
             tmem_bar: cutlass.Int64
             tmem_base: cutlass.Int32
+            epi_buf: cute.struct.Align[cute.struct.MemRange[Uint32, epi_words], 16]
 
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
@@ -381,10 +562,11 @@ class Nvfp4IndexTcgen05Kernel:
         b_full = storage.b_full.ptr
         tmem_bar = storage.tmem_bar.ptr
         tmem_base_smem_ptr = storage.tmem_base.ptr
+        epi_base = storage.epi_buf.data_ptr().toint()
 
         if warp_idx == 0:
             with cute.arch.elect_one():
-                for s in cutlass.range_constexpr(STAGES):
+                for s in cutlass.range_constexpr(self.stages):
                     cute.arch.mbarrier_init(a_full + s, LOADER_THREADS)
                     cute.arch.mbarrier_init(a_empty + s, 1)
                 for ab in cutlass.range_constexpr(2):
@@ -422,7 +604,7 @@ class Nvfp4IndexTcgen05Kernel:
                     row0,
                     nrows,
                     extent,
-                    split,
+                    kt0,
                     num_splits,
                     num_steps,
                     q_addr,
@@ -444,17 +626,18 @@ class Nvfp4IndexTcgen05Kernel:
                     tidx - EPI_WARP0 * 32,
                     row0,
                     nrows,
-                    split,
+                    kt0,
                     num_splits,
                     num_steps,
                     row_len,
                     logits_addr,
                     logits_stride,
+                    epi_base,
                     acc_full,
                     acc_empty,
                     tmem_bar,
                     tmem_base_smem_ptr,
-                    tiled_mma,
+                    tiled_mma_epi,
                 )
             else:
                 self._mma(
@@ -505,16 +688,16 @@ class Nvfp4IndexTcgen05Kernel:
         a_full,
         a_empty,
     ):
+        # 1. Zero sB and sSFB, then quantize query rows [row0..row0+nrows) once with gs=1.0.
         for off in cutlass.range(lt * 16, self.b_stage_bytes, LOADER_THREADS * 16, unroll=1):
             _st_shared_v4_zero(sb_base + off)
         for off in cutlass.range(lt * 16, self.sf_stage_bytes, LOADER_THREADS * 16, unroll=1):
             _st_shared_v4_zero(sfb_base + off)
-        _bar_sync(Int32(1), LOADER_THREADS)
+        _bar_sync(1, LOADER_THREADS)
 
-        rcp_six = _rcp(Float32(6.0))
+        rcp_six = _rcp_approx_ftz(Float32(6.0))
         one_f32 = Float32(1.0)
-        eff_rows = cutlass.select_(nrows < self.tile_n, nrows, Int32(self.tile_n))
-        total_qb = eff_rows * self.blocks_d
+        total_qb = nrows * self.blocks_d
         for qb in cutlass.range(lt, total_qb, LOADER_THREADS, unroll=1):
             m = qb // self.blocks_d
             jb = qb - m * self.blocks_d
@@ -534,8 +717,9 @@ class Nvfp4IndexTcgen05Kernel:
         _fence_proxy_async_smem()
         cute.arch.mbarrier_arrive(b_full)
 
+        # 2. Stream 128-token NVFP4 key tiles into 3-stage sA/sSFA.
         # Page SoA layout: [0, TPB*HALF) packed E2M1 (16-B aligned),
-        # [TPB*HALF, TPB*(HALF+GROUPS)) E4M3 scales (4-B aligned for D=64, 8-B+ for D>=128).
+        # [TPB*HALF, TPB*(HALF+GROUPS)) E4M3 scales (8-B aligned).
         HALF = self.dim // 2
         GROUPS = self.dim // SF_VEC
         TPB = self.tpb
@@ -551,6 +735,9 @@ class Nvfp4IndexTcgen05Kernel:
         m_sw = ((m // 2) % 4) if cutlass.const_expr(self.tile_k == 128) else m_mod8
 
         if cutlass.const_expr(self.chunks_16b == 4 and TPB == 32):
+            # Coalesced warp-per-page fast path (D=128, TPB=32, SW64 TILE_K=128):
+            # Each warp owns one 32-token page (2048B data + 256B scales).
+            # 32 lanes read 4 x 512B contiguous bursts -> 100% HBM sector coalescing.
             w_id = lt // 32
             lane = lt % 32
             sub_tok = lane // 4
@@ -561,60 +748,139 @@ class Nvfp4IndexTcgen05Kernel:
             w_a_base = w_id * 2048 + a_off_base
 
             for step in cutlass.range(num_steps, unroll=1):
-                s = step % STAGES
-                if step >= STAGES:
-                    cute.arch.mbarrier_wait(a_empty + s, ((step // STAGES) - 1) % 2)
-                kt = split + step * num_splits
+                s = step % self.stages
+                if step >= self.stages:
+                    cute.arch.mbarrier_wait(a_empty + s, ((step // self.stages) - 1) % 2)
+                kt = (
+                    (split + step)
+                    if cutlass.const_expr(self.contig_splits)
+                    else (split + step * num_splits)
+                )
                 w_pos0 = kt * TILE_M + w_id * 32
                 a_s = sa_base + s * self.a_stage_bytes + w_a_base
                 sf_s = sfa_base + s * self.sf_stage_bytes + m_sf_row
 
-                if w_pos0 + 32 <= extent:
-                    pg = kt * 4 + w_id
-                    slot = Int64(Int32(offsets[b, pg]) // slot_scale)
-                    page_ptr = cache_addr + slot * cache_slot_stride
-                    a0, a1, a2, a3 = _ld_global_nc_v4(page_ptr + lane_byte)
-                    b0, b1, b2, b3 = _ld_global_nc_v4(page_ptr + Int64(512) + lane_byte)
-                    c0, c1, c2, c3 = _ld_global_nc_v4(page_ptr + Int64(1024) + lane_byte)
-                    d0, d1, d2, d3 = _ld_global_nc_v4(page_ptr + Int64(1536) + lane_byte)
-                    s0, s1 = _ld_global_nc_v2(page_ptr + sf_byte)
-                    _st_shared_v4(a_s, a0, a1, a2, a3)
-                    _st_shared_v4(a_s + 512, b0, b1, b2, b3)
-                    _st_shared_v4(a_s + 1024, c0, c1, c2, c3)
-                    _st_shared_v4(a_s + 1536, d0, d1, d2, d3)
-                    _st_shared_u32(sf_s, s0)
-                    _st_shared_u32(sf_s + 512, s1)
-                elif w_pos0 < extent:
-                    pg = kt * 4 + w_id
-                    slot = Int64(Int32(offsets[b, pg]) // slot_scale)
-                    page_ptr = cache_addr + slot * cache_slot_stride
-                    for p in cutlass.range_constexpr(4):
-                        if w_pos0 + p * 8 + sub_tok < extent:
-                            v0, v1, v2, v3 = _ld_global_nc_v4(page_ptr + Int64(p * 512) + lane_byte)
-                            _st_shared_v4(a_s + p * 512, v0, v1, v2, v3)
+                if cutlass.const_expr(self.async_copy > 0):
+                    if w_pos0 + 32 <= extent:
+                        pg = kt * 4 + w_id
+                        slot = Int64(Int32(offsets[b, pg]) // slot_scale)
+                        page_ptr = cache_addr + slot * cache_slot_stride
+                        if cutlass.const_expr(self.async_copy == 2):
+                            _cp_async_cg_16_evict(a_s, page_ptr + lane_byte)
+                            _cp_async_cg_16_evict(a_s + 512, page_ptr + Int64(512) + lane_byte)
+                            _cp_async_cg_16_evict(a_s + 1024, page_ptr + Int64(1024) + lane_byte)
+                            _cp_async_cg_16_evict(a_s + 1536, page_ptr + Int64(1536) + lane_byte)
+                            _cp_async_ca_4_evict(sf_s, page_ptr + sf_byte)
+                            _cp_async_ca_4_evict(sf_s + 512, page_ptr + sf_byte + Int64(4))
                         else:
-                            _st_shared_v4_zero(a_s + p * 512)
-                    if w_pos0 + lane < extent:
-                        s0, s1 = _ld_global_nc_v2(page_ptr + sf_byte)
-                        _st_shared_u32(sf_s, s0)
-                        _st_shared_u32(sf_s + 512, s1)
+                            _cp_async_cg_16(a_s, page_ptr + lane_byte)
+                            _cp_async_cg_16(a_s + 512, page_ptr + Int64(512) + lane_byte)
+                            _cp_async_cg_16(a_s + 1024, page_ptr + Int64(1024) + lane_byte)
+                            _cp_async_cg_16(a_s + 1536, page_ptr + Int64(1536) + lane_byte)
+                            _cp_async_ca_4(sf_s, page_ptr + sf_byte)
+                            _cp_async_ca_4(sf_s + 512, page_ptr + sf_byte + Int64(4))
+                    elif w_pos0 < extent:
+                        pg = kt * 4 + w_id
+                        slot = Int64(Int32(offsets[b, pg]) // slot_scale)
+                        page_ptr = cache_addr + slot * cache_slot_stride
+                        for p in cutlass.range_constexpr(4):
+                            if w_pos0 + p * 8 + sub_tok < extent:
+                                if cutlass.const_expr(self.async_copy == 2):
+                                    _cp_async_cg_16_evict(
+                                        a_s + p * 512, page_ptr + Int64(p * 512) + lane_byte
+                                    )
+                                else:
+                                    _cp_async_cg_16(
+                                        a_s + p * 512, page_ptr + Int64(p * 512) + lane_byte
+                                    )
+                            else:
+                                _st_shared_v4_zero(a_s + p * 512)
+                        if w_pos0 + lane < extent:
+                            if cutlass.const_expr(self.async_copy == 2):
+                                _cp_async_ca_4_evict(sf_s, page_ptr + sf_byte)
+                                _cp_async_ca_4_evict(sf_s + 512, page_ptr + sf_byte + Int64(4))
+                            else:
+                                _cp_async_ca_4(sf_s, page_ptr + sf_byte)
+                                _cp_async_ca_4(sf_s + 512, page_ptr + sf_byte + Int64(4))
+                        else:
+                            _st_shared_u32(sf_s, Int32(0))
+                            _st_shared_u32(sf_s + 512, Int32(0))
+                        _fence_proxy_async_smem()
                     else:
+                        for p in cutlass.range_constexpr(4):
+                            _st_shared_v4_zero(a_s + p * 512)
                         _st_shared_u32(sf_s, Int32(0))
                         _st_shared_u32(sf_s + 512, Int32(0))
+                        _fence_proxy_async_smem()
+                    cute.arch.cp_async_mbarrier_arrive_noinc(a_full + s)
                 else:
-                    for p in cutlass.range_constexpr(4):
-                        _st_shared_v4_zero(a_s + p * 512)
-                    _st_shared_u32(sf_s, Int32(0))
-                    _st_shared_u32(sf_s + 512, Int32(0))
+                    if w_pos0 + 32 <= extent:
+                        pg = kt * 4 + w_id
+                        slot = Int64(Int32(offsets[b, pg]) // slot_scale)
+                        page_ptr = cache_addr + slot * cache_slot_stride
+                        if cutlass.const_expr(self.use_cs):
+                            a0, a1, a2, a3 = _ld_global_cs_v4(page_ptr + lane_byte)
+                            b0, b1, b2, b3 = _ld_global_cs_v4(page_ptr + Int64(512) + lane_byte)
+                            c0, c1, c2, c3 = _ld_global_cs_v4(page_ptr + Int64(1024) + lane_byte)
+                            d0, d1, d2, d3 = _ld_global_cs_v4(page_ptr + Int64(1536) + lane_byte)
+                            s0, s1 = _ld_global_cs_v2(page_ptr + sf_byte)
+                        else:
+                            a0, a1, a2, a3 = _ld_global_nc_v4(page_ptr + lane_byte)
+                            b0, b1, b2, b3 = _ld_global_nc_v4(page_ptr + Int64(512) + lane_byte)
+                            c0, c1, c2, c3 = _ld_global_nc_v4(page_ptr + Int64(1024) + lane_byte)
+                            d0, d1, d2, d3 = _ld_global_nc_v4(page_ptr + Int64(1536) + lane_byte)
+                            s0, s1 = _ld_global_nc_v2(page_ptr + sf_byte)
+                        _st_shared_v4(a_s, a0, a1, a2, a3)
+                        _st_shared_v4(a_s + 512, b0, b1, b2, b3)
+                        _st_shared_v4(a_s + 1024, c0, c1, c2, c3)
+                        _st_shared_v4(a_s + 1536, d0, d1, d2, d3)
+                        _st_shared_u32(sf_s, s0)
+                        _st_shared_u32(sf_s + 512, s1)
+                    elif w_pos0 < extent:
+                        pg = kt * 4 + w_id
+                        slot = Int64(Int32(offsets[b, pg]) // slot_scale)
+                        page_ptr = cache_addr + slot * cache_slot_stride
+                        for p in cutlass.range_constexpr(4):
+                            if w_pos0 + p * 8 + sub_tok < extent:
+                                if cutlass.const_expr(self.use_cs):
+                                    v0, v1, v2, v3 = _ld_global_cs_v4(
+                                        page_ptr + Int64(p * 512) + lane_byte
+                                    )
+                                else:
+                                    v0, v1, v2, v3 = _ld_global_nc_v4(
+                                        page_ptr + Int64(p * 512) + lane_byte
+                                    )
+                                _st_shared_v4(a_s + p * 512, v0, v1, v2, v3)
+                            else:
+                                _st_shared_v4_zero(a_s + p * 512)
+                        if w_pos0 + lane < extent:
+                            if cutlass.const_expr(self.use_cs):
+                                s0, s1 = _ld_global_cs_v2(page_ptr + sf_byte)
+                            else:
+                                s0, s1 = _ld_global_nc_v2(page_ptr + sf_byte)
+                            _st_shared_u32(sf_s, s0)
+                            _st_shared_u32(sf_s + 512, s1)
+                        else:
+                            _st_shared_u32(sf_s, Int32(0))
+                            _st_shared_u32(sf_s + 512, Int32(0))
+                    else:
+                        for p in cutlass.range_constexpr(4):
+                            _st_shared_v4_zero(a_s + p * 512)
+                        _st_shared_u32(sf_s, Int32(0))
+                        _st_shared_u32(sf_s + 512, Int32(0))
 
-                _fence_proxy_async_smem()
-                cute.arch.mbarrier_arrive(a_full + s)
+                    _fence_proxy_async_smem()
+                    cute.arch.mbarrier_arrive(a_full + s)
         else:
             for step in cutlass.range(num_steps, unroll=1):
-                s = step % STAGES
-                if step >= STAGES:
-                    cute.arch.mbarrier_wait(a_empty + s, ((step // STAGES) - 1) % 2)
-                kt = split + step * num_splits
+                s = step % self.stages
+                if step >= self.stages:
+                    cute.arch.mbarrier_wait(a_empty + s, ((step // self.stages) - 1) % 2)
+                kt = (
+                    (split + step)
+                    if cutlass.const_expr(self.contig_splits)
+                    else (split + step * num_splits)
+                )
                 n0 = kt * TILE_M
                 pos = n0 + m
                 a_stage = sa_base + s * self.a_stage_bytes + m_a_row
@@ -647,6 +913,8 @@ class Nvfp4IndexTcgen05Kernel:
                         if cutlass.const_expr(self.blocks_d == 4):
                             s0 = _ld_global_nc_u32(sf_ptr)
                             _st_shared_u32(sf_stage, s0)
+                            if cutlass.const_expr(self.sm107):
+                                _st_shared_u32(sf_stage + 512, Int32(0))
                         else:
                             s0, s1 = _ld_global_nc_v2(sf_ptr)
                             s2, s3 = _ld_global_nc_v2(sf_ptr + 8)
@@ -657,7 +925,7 @@ class Nvfp4IndexTcgen05Kernel:
                 else:
                     for c in cutlass.range_constexpr(self.chunks_16b):
                         _st_shared_v4_zero(a_stage + (c ^ m_sw) * 16)
-                    for g in cutlass.range_constexpr(self.blocks_d // 4):
+                    for g in cutlass.range_constexpr(self.blocks_stage // 4):
                         _st_shared_u32(sf_stage + g * 512, Int32(0))
 
                 _fence_proxy_async_smem()
@@ -710,8 +978,12 @@ class Nvfp4IndexTcgen05Kernel:
         tCtSFB = cute.make_tensor(
             cute.recast_ptr(tmem_ptr + self.sfb_col, dtype=self.sf_dtype), tCtSFB_layout
         )
-        copy_sfa, tCsSFA_s2t, tCtSFA_s2t = s2t_copy(sSFA, tCtSFA, self.cta_group, self.sf_dtype)
-        copy_sfb, tCsSFB_s2t, tCtSFB_s2t = s2t_copy(sSFB, tCtSFB, self.cta_group, self.sf_dtype)
+        copy_sfa, tCsSFA_s2t, tCtSFA_s2t = s2t_copy_arch(
+            sSFA, tCtSFA, self.cta_group, self.sf_dtype, sm107=self.sm107
+        )
+        copy_sfb, tCsSFB_s2t, tCtSFB_s2t = s2t_copy_arch(
+            sSFB, tCtSFB, self.cta_group, self.sf_dtype, sm107=self.sm107
+        )
 
         tCtAcc0 = cute.make_tensor(tmem_ptr + self.acc0_col, tCtAcc_fake.layout)
         tCtAcc1 = cute.make_tensor(tmem_ptr + self.acc1_col, tCtAcc_fake.layout)
@@ -720,35 +992,37 @@ class Nvfp4IndexTcgen05Kernel:
         cute.copy(copy_sfb, tCsSFB_s2t[(None, None, None, None, 0)], tCtSFB_s2t)
 
         for step in cutlass.range(num_steps, unroll=1):
-            s = step % STAGES
+            s = step % self.stages
             ab = step % 2
-            cute.arch.mbarrier_wait(a_full + s, (step // STAGES) % 2)
+            cute.arch.mbarrier_wait(a_full + s, (step // self.stages) % 2)
+            if cutlass.const_expr(self.async_copy > 0):
+                _fence_proxy_async_smem()
             if step >= 2:
                 cute.arch.mbarrier_wait(acc_empty + ab, ((step // 2) - 1) % 2)
             cute.copy(copy_sfa, tCsSFA_s2t[(None, None, None, None, s)], tCtSFA_s2t)
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             if ab == 0:
                 for kp in cutlass.range_constexpr(self.k_phases):
-                    tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                    tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
-                    cute.gemm(
+                    blockscaled_gemm(
                         tiled_mma,
                         tCtAcc0,
                         tCrA[(None, None, kp, s)],
+                        tCtSFA[(None, None, kp)],
                         tCrB[(None, None, kp, 0)],
-                        tCtAcc0,
+                        tCtSFB[(None, None, kp)],
+                        sm107=self.sm107,
                     )
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
             else:
                 for kp in cutlass.range_constexpr(self.k_phases):
-                    tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                    tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
-                    cute.gemm(
+                    blockscaled_gemm(
                         tiled_mma,
                         tCtAcc1,
                         tCrA[(None, None, kp, s)],
+                        tCtSFA[(None, None, kp)],
                         tCrB[(None, None, kp, 0)],
-                        tCtAcc1,
+                        tCtSFB[(None, None, kp)],
+                        sm107=self.sm107,
                     )
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
             with cute.arch.elect_one():
@@ -767,6 +1041,7 @@ class Nvfp4IndexTcgen05Kernel:
         row_len: cute.Tensor,
         logits_addr: Int64,
         logits_stride: Int64,
+        epi_base: Int32,
         acc_full,
         acc_empty,
         tmem_bar,
@@ -778,10 +1053,16 @@ class Nvfp4IndexTcgen05Kernel:
         tCtAcc_fake = tiled_mma.make_fragment_C(acc_shape)
         tCcL = thr_mma.partition_C(cute.make_identity_tensor((TILE_M, self.tile_n)))
 
-        r_lens = []
-        for j in cutlass.range_constexpr(self.tile_n):
-            r_idx = cutlass.select_(j < nrows, row0 + j, row0)
-            r_lens.append(Int32(row_len[r_idx]))
+        if cutlass.const_expr(self.vec_epi or self.tile_n >= 32):
+            min_len = Int32(0x7FFFFFFF)
+            for j in cutlass.range(nrows, unroll=1):
+                rj = Int32(row_len[row0 + j])
+                min_len = cutlass.select_(rj < min_len, rj, min_len)
+        else:
+            r_lens = []
+            for j in cutlass.range_constexpr(self.tile_n):
+                r_idx = cutlass.select_(j < nrows, row0 + j, row0)
+                r_lens.append(Int32(row_len[r_idx]))
 
         cute.arch.mbarrier_arrive(tmem_bar)
         cute.arch.mbarrier_wait(tmem_bar, 0)
@@ -824,19 +1105,150 @@ class Nvfp4IndexTcgen05Kernel:
             cute.arch.fence_view_async_tmem_load()
             cute.arch.mbarrier_arrive(acc_empty + ab)
 
-            pos = (split + step * num_splits) * TILE_M + tok_in_tile
-            for j in cutlass.range_constexpr(self.tile_n):
-                if (j < nrows) & (pos < r_lens[j]):
-                    if cutlass.const_expr(self.out_fp16):
-                        _st_global_cs_f16(
-                            logits_addr + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
-                            rAcc[j],
-                        )
-                    else:
-                        _st_global_cs_f32(
-                            logits_addr + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
-                            rAcc[j],
-                        )
+            kt_e = (
+                (split + step)
+                if cutlass.const_expr(self.contig_splits)
+                else (split + step * num_splits)
+            )
+            tile_pos0 = kt_e * TILE_M
+            pos = tile_pos0 + tok_in_tile
+            if cutlass.const_expr(self.vec_epi):
+                chunk_id = epi_tid & Int32(15)
+                row_lane = epi_tid >> Int32(4)
+                n_passes = self.tile_n // 8
+                if tile_pos0 + TILE_M <= min_len:
+                    for j in cutlass.range_constexpr(self.tile_n):
+                        if j < nrows:
+                            _st_shared_f16_from_f32(
+                                epi_base + j * Int32(256) + (tok_in_tile << 1), rAcc[j]
+                            )
+                    _bar_sync(2, EPI_THREADS)
+                    for p in cutlass.range_constexpr(n_passes):
+                        j = Int32(p * 8) + row_lane
+                        if j < nrows:
+                            v0, v1, v2, v3 = _ld_shared_v4(
+                                epi_base + j * Int32(256) + (chunk_id << 4)
+                            )
+                            dst = (
+                                logits_addr
+                                + (
+                                    Int64(row0 + j) * logits_stride
+                                    + Int64(tile_pos0 + (chunk_id << 3))
+                                )
+                                * 2
+                            )
+                            if cutlass.const_expr(self.keep_logits_l2):
+                                _st_global_wb_v4(dst, v0, v1, v2, v3)
+                            else:
+                                _st_global_cs_v4(dst, v0, v1, v2, v3)
+                    _bar_sync(2, EPI_THREADS)
+                else:
+                    for j in cutlass.range_constexpr(self.tile_n):
+                        if j < nrows:
+                            rj = Int32(row_len[row0 + j])
+                            if pos < rj:
+                                if cutlass.const_expr(self.keep_logits_l2):
+                                    _st_global_wb_f16(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                        rAcc[j],
+                                    )
+                                else:
+                                    _st_global_cs_f16(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                        rAcc[j],
+                                    )
+            elif cutlass.const_expr(self.tile_n >= 32):
+                if pos < min_len:
+                    for j in cutlass.range_constexpr(self.tile_n):
+                        if j < nrows:
+                            if cutlass.const_expr(self.out_fp16):
+                                if cutlass.const_expr(self.keep_logits_l2):
+                                    _st_global_wb_f16(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                        rAcc[j],
+                                    )
+                                else:
+                                    _st_global_cs_f16(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                        rAcc[j],
+                                    )
+                            else:
+                                if cutlass.const_expr(self.keep_logits_l2):
+                                    _st_global_wb_f32(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                        rAcc[j],
+                                    )
+                                else:
+                                    _st_global_cs_f32(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                        rAcc[j],
+                                    )
+                else:
+                    for j in cutlass.range_constexpr(self.tile_n):
+                        if j < nrows:
+                            rj = Int32(row_len[row0 + j])
+                            if pos < rj:
+                                if cutlass.const_expr(self.out_fp16):
+                                    if cutlass.const_expr(self.keep_logits_l2):
+                                        _st_global_wb_f16(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                            rAcc[j],
+                                        )
+                                    else:
+                                        _st_global_cs_f16(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                            rAcc[j],
+                                        )
+                                else:
+                                    if cutlass.const_expr(self.keep_logits_l2):
+                                        _st_global_wb_f32(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                            rAcc[j],
+                                        )
+                                    else:
+                                        _st_global_cs_f32(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                            rAcc[j],
+                                        )
+            else:
+                for j in cutlass.range_constexpr(self.tile_n):
+                    if (j < nrows) & (pos < r_lens[j]):
+                        if cutlass.const_expr(self.out_fp16):
+                            if cutlass.const_expr(self.keep_logits_l2):
+                                _st_global_wb_f16(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                    rAcc[j],
+                                )
+                            else:
+                                _st_global_cs_f16(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                    rAcc[j],
+                                )
+                        else:
+                            if cutlass.const_expr(self.keep_logits_l2):
+                                _st_global_wb_f32(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                    rAcc[j],
+                                )
+                            else:
+                                _st_global_cs_f32(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                    rAcc[j],
+                                )
 
 
 Nvfp4IndexTcgen05Kernel.kernel.set_name_prefix(
@@ -847,8 +1259,30 @@ Nvfp4IndexTcgen05Kernel.kernel.set_name_prefix(
 
 
 @functools.cache
-def _compile_tcgen05(dim: int, tpb: int, tile_n: int, out_fp16: bool = False):
-    k = Nvfp4IndexTcgen05Kernel(dim, tpb, tile_n, out_fp16=out_fp16)
+def _compile_tcgen05(
+    dim: int,
+    tpb: int,
+    tile_n: int,
+    out_fp16: bool = False,
+    use_cs: bool = False,
+    contig_splits: bool = False,
+    stages: int = STAGES,
+    async_copy: int = 0,
+    keep_logits_l2: bool = False,
+    vec_epi: bool = False,
+):
+    k = Nvfp4IndexTcgen05Kernel(
+        dim,
+        tpb,
+        tile_n,
+        out_fp16=out_fp16,
+        use_cs=use_cs,
+        contig_splits=contig_splits,
+        stages=stages,
+        async_copy=async_copy,
+        keep_logits_l2=keep_logits_l2,
+        vec_epi=vec_epi,
+    )
     return cute.compile(
         k,
         Int64(0),
@@ -883,17 +1317,93 @@ def index_scores_nvfp4_tcgen05(
     tile_rows: torch.Tensor,
     logits: torch.Tensor,
     splits: int = 1,
-    tile_n: int = 16,
+    tile_n: int = 8,
+    *,
+    use_cs: bool | None = None,
+    contig_splits: bool | None = None,
+    stages: int | None = None,
+    async_copy: int | None = None,
+    keep_logits_l2: bool | None = None,
+    target_ctas_override: int | None = None,
 ) -> torch.Tensor:
-    """Launch the compiled SM100/SM103 tcgen05 NVFP4 index-scoring kernel."""
     num_tiles = tile_row0.numel()
     if num_tiles == 0:
         return logits
     d = q.shape[1]
     tpb = cache.shape[1]
-    eff_splits = max(1, int(splits))
+    sms = device_sm_count(q.device)
+    sm107_dev = is_sm107(q.device)
+    if target_ctas_override is not None:
+        target_ctas = int(target_ctas_override)
+        max_splits = max(1, (target_ctas + num_tiles - 1) // num_tiles)
+        eff_splits = max(1, min(int(splits), max_splits))
+    elif sm107_dev:
+        if d <= 128:
+            if tile_n == 64:
+                target_ctas = (6 * sms) if num_tiles >= 32 else (4 * sms)
+            elif tile_n == 32:
+                target_ctas = (8 * sms) if num_tiles >= 32 else (6 * sms)
+            elif tile_n == 8:
+                target_ctas = 8 * sms
+            elif tile_n == 16:
+                target_ctas = (16 * sms) if num_tiles >= 64 else (8 * sms)
+            else:
+                target_ctas = (6 * sms) if num_tiles >= 16 else (4 * sms)
+        else:
+            target_ctas = 3 * sms
+        max_splits = max(1, (target_ctas + num_tiles - 1) // num_tiles)
+        eff_splits = max(1, min(int(splits), max_splits))
+    else:
+        eff_splits = max(1, int(splits))
     out_fp16 = logits.dtype == torch.float16
-    fn = _compile_tcgen05(d, tpb, tile_n, out_fp16=out_fp16)
+    sm107_async_fast = sm107_dev and d == 128 and tpb == 32
+    if use_cs is None:
+        env_cs = _ENV_INDEX_CS
+        use_cs = (env_cs == "1") if env_cs is not None else (sm107_dev and tile_n in (8, 16))
+    if contig_splits is None:
+        env_cg = _ENV_INDEX_CONTIG
+        contig_splits = (env_cg == "1") if env_cg is not None else sm107_dev
+    if async_copy is None:
+        env_ac = _ENV_INDEX_ASYNC
+        if env_ac is not None:
+            async_copy = int(env_ac)
+        elif sm107_async_fast and tile_n in (16, 32, 64):
+            async_copy = 2
+        elif sm107_async_fast and tile_n == 8:
+            async_copy = 1
+        else:
+            async_copy = 0
+    if stages is None:
+        env_st = _ENV_INDEX_STAGES
+        if env_st is not None:
+            stages = int(env_st)
+        elif async_copy > 0:
+            stages = 4
+        else:
+            stages = STAGES
+    if keep_logits_l2 is None:
+        env_l2 = _ENV_INDEX_KEEP_L2
+        keep_logits_l2 = env_l2 == "1" if env_l2 is not None else False
+    vec_epi = (
+        _ENV_INDEX_VECEPI
+        and sm107_dev
+        and out_fp16
+        and tile_n >= 8
+        and (int(logits.stride(0)) & 7) == 0
+        and (int(logits.data_ptr()) & 15) == 0
+    )
+    fn = _compile_tcgen05(
+        d,
+        tpb,
+        tile_n,
+        out_fp16=out_fp16,
+        use_cs=bool(use_cs),
+        contig_splits=bool(contig_splits),
+        stages=int(stages),
+        async_copy=int(async_copy),
+        keep_logits_l2=bool(keep_logits_l2),
+        vec_epi=bool(vec_epi),
+    )
     fn(
         int(q.data_ptr()),
         int(q.stride(0)),
