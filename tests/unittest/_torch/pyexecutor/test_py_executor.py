@@ -1911,6 +1911,60 @@ def test_update_requests_raises_corrupted_error_when_disk_kv_cache_poisoned(
         executor._update_requests(state)
     executor._handle_errors.assert_not_called()
 
+    # Non-ADP TP>1 coordinates single-rank disk poison on CPU transport before publishing results:
+    # rank 0 (locally clean) observes rank 1's poison flag and aborts with CorruptedError.
+    executor.sampler = Mock(update_requests=Mock())
+    executor._sync_kv_cache_disk_poison_tp = True
+    allgather_mock = Mock(return_value=np.array([[0], [1]], dtype=np.int64))
+    executor.dist = types.SimpleNamespace(
+        rank=0, tp_size=2, pp_size=1, world_size=2, tp_allgather_int64=allgather_mock
+    )
+    monkeypatch.setattr(py_executor_mod, "poison_reason", Mock(return_value=None))
+    with pytest.raises(CorruptedError, match=r"TP peer rank\(s\) \[1\]"):
+        executor._update_requests(state)
+    allgather_mock.assert_called_once_with([0], prefer_cpu=True)
+    executor._handle_errors.assert_not_called()
+
+    # Single-rank sampler CorruptedError (even with poison_reason() == None) is also propagated in the TP vote.
+    allgather_mock.reset_mock()
+    allgather_mock.return_value = np.array([[1], [0]], dtype=np.int64)
+    executor.sampler = Mock(
+        update_requests=Mock(side_effect=CorruptedError("direct sampler corruption"))
+    )
+    with pytest.raises(CorruptedError, match="direct sampler corruption"):
+        executor._update_requests(state)
+    allgather_mock.assert_called_once_with([1], prefer_cpu=True)
+    executor._handle_errors.assert_not_called()
+
+    # Non-CorruptedError sampler exception on clean TP>1 logs the real exception traceback and calls _handle_errors.
+    allgather_mock.reset_mock()
+    allgather_mock.return_value = np.array([[0], [0]], dtype=np.int64)
+    executor.sampler = Mock(
+        update_requests=Mock(side_effect=RuntimeError("ordinary sampler error"))
+    )
+    print_exc_mock = Mock()
+    monkeypatch.setattr(py_executor_mod.traceback, "print_exception", print_exc_mock)
+    executor._update_requests(state)
+    allgather_mock.assert_called_once_with([0], prefer_cpu=True)
+    print_exc_mock.assert_called_once()
+    assert print_exc_mock.call_args.args[0] is RuntimeError
+    executor._handle_errors.assert_called_once_with("ordinary sampler error")
+    executor._handle_errors.reset_mock()
+
+    # Healthy TP>1 with disk tier passes cleanly after the vote and calls no error handler.
+    executor.sampler = Mock(update_requests=Mock())
+    allgather_mock.reset_mock()
+    allgather_mock.return_value = np.array([[0], [0]], dtype=np.int64)
+    executor._update_requests(state)
+    allgather_mock.assert_called_once_with([0], prefer_cpu=True)
+    executor._handle_errors.assert_not_called()
+
+    # When TP poison sync is disabled (TP1 or attention DP), no TP collective is invoked.
+    allgather_mock.reset_mock()
+    executor._sync_kv_cache_disk_poison_tp = False
+    executor._update_requests(state)
+    allgather_mock.assert_not_called()
+
 
 # Memory profiling gathers every response; serving does not.
 @pytest.mark.parametrize("gather_all_responses", [False, True])

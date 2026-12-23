@@ -1662,6 +1662,10 @@ class PyExecutor:
                 self.draft_kv_cache_manager,
                 cross_kv_cache_manager,
             ))
+        self._sync_kv_cache_disk_poison_tp = (self._check_kv_cache_disk_poison
+                                              and getattr(
+                                                  self.dist, "tp_size", 1) > 1
+                                              and not self.enable_attention_dp)
         self.track_unique_tokens = self._should_track_unique_tokens(
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
@@ -6917,8 +6921,9 @@ class PyExecutor:
                 scheduled_requests = executed_batch.scheduled_requests
                 resource_batch = scheduled_requests
                 relay_errors = [executed_batch.relay_error]
-                if (self.dist.tp_size > 1
-                        or self.dist.cp_size > 1) and self.max_beam_width > 1:
+                if (self.dist.tp_size > 1 or self.dist.cp_size
+                        > 1) and (self.max_beam_width > 1
+                                  or self._sync_kv_cache_disk_poison_tp):
                     if not self.enable_attention_dp:
                         relay_errors = self.dist.tp_cp_allgather(
                             executed_batch.relay_error, small_payload=True)
@@ -15243,7 +15248,7 @@ class PyExecutor:
                 self._scheduler_progress_since_vote = True
 
             return outputs
-        except SegmentReplayError:
+        except (SegmentReplayError, CorruptedError):
             # The rank-crash watchdog releases peers waiting for this rank's generation.
             raise
         except Exception as e:
@@ -15424,32 +15429,66 @@ class PyExecutor:
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
 
+    def _check_kv_cache_disk_poison_after_sample(
+            self, sampler_error: Optional[Exception] = None) -> Optional[str]:
+        if not getattr(self, "_check_kv_cache_disk_poison", False):
+            return None
+        local_reason = poison_reason()
+        local_corrupted = local_reason is not None or isinstance(
+            sampler_error, CorruptedError)
+        if getattr(self, "_sync_kv_cache_disk_poison_tp", False):
+            local_flag = 1 if local_corrupted else 0
+            gathered = self.dist.tp_allgather_int64([local_flag],
+                                                    prefer_cpu=True)
+            poisoned_ranks = [
+                rank for rank, row in enumerate(gathered.tolist()) if row[0]
+            ]
+            if poisoned_ranks:
+                if local_reason is not None:
+                    return local_reason
+                if isinstance(sampler_error, CorruptedError):
+                    return None
+                return (
+                    f"disk KV cache poisoned on TP peer rank(s) {poisoned_ranks}"
+                )
+        return local_reason
+
     @nvtx_range("_update_requests")
     @record_workflow_scope("trtllm::update_requests")
     def _update_requests(self,
                          sample_state: SampleState,
                          resource_manager: Optional[ResourceManager] = None):
         """Apply sampled results and route sampling errors to the executor."""
+        sampler_error: Optional[Exception] = None
         try:
             self.sampler.update_requests(sample_state, resource_manager)
-            if getattr(self, "_check_kv_cache_disk_poison", False):
-                reason = poison_reason()
-                if reason is not None:
-                    raise CorruptedError(
-                        f"KV cache manager is poisoned: {reason}")
+        except Exception as e:
+            sampler_error = e
+
+        reason = self._check_kv_cache_disk_poison_after_sample(sampler_error)
+        if reason is not None:
+            if sampler_error is not None:
+                raise CorruptedError(f"KV cache manager is poisoned: {reason}"
+                                     ) from sampler_error
+            raise CorruptedError(f"KV cache manager is poisoned: {reason}")
+
+        if isinstance(sampler_error, CorruptedError):
+            raise sampler_error
+        if sampler_error is not None:
+            traceback.print_exception(type(sampler_error), sampler_error,
+                                      sampler_error.__traceback__)
+            error_msg = str(sampler_error)
+            logger.error(f"Encountered an error in sampling: {error_msg}")
+            self._handle_errors(error_msg)
+            return
+
+        try:
             failing = self._nonfinite_failing_ids(sample_state)
             for request in sample_state.requests if failing else ():
                 if request.py_request_id in failing:
                     request.py_nonfinite_logits = True
             self._accumulate_spec_dec_stats(sample_state)
-        except CorruptedError:
-            raise
         except Exception as e:
-            if getattr(self, "_check_kv_cache_disk_poison", False):
-                reason = poison_reason()
-                if reason is not None:
-                    raise CorruptedError(
-                        f"KV cache manager is poisoned: {reason}") from e
             traceback.print_exc()
             error_msg = str(e)
             logger.error(f"Encountered an error in sampling: {error_msg}")
