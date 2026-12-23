@@ -66,6 +66,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.mapping.Mapping",
     "tensorrt_llm.mapping.MpiTopology",
     "tensorrt_llm.models.modeling_utils.QuantConfig",
+    "tensorrt_llm.models.modeling_utils.module_name_matches",
     "tensorrt_llm.quantization.mode.QuantAlgo",
     "tensorrt_llm.visual_gen.args.AttentionConfig",
     "tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig",
