@@ -30,7 +30,7 @@ from ..core import (
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
-from ..ops.moe.ergo_mxfp4_experts import DEP16_NARROW_TILE_BLOCKS, ergo_mxfp4_experts
+from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -118,9 +118,10 @@ class DecodeTarget(StagedDecodeTarget):
         return global_attention, ergo_sliding_attention.bind_verify(self._sliding, md, local)
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
-        # Stage MXFP8 for the large expert tile only when this rank dispatches its own rows.
+        # Paired shared experts can hide the input quantization at six requests.
+        minimum = 6 if self.core._shared_group is not None else 7
         if (
-            rows > DEP16_NARROW_TILE_BLOCKS * QUERY_ROWS
+            rows >= minimum * QUERY_ROWS
             and self.core.comm is not None
             and self._dp_verify_experts is not None
             and self._shared_stream is not None

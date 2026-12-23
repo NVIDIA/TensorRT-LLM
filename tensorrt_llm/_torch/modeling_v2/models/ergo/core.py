@@ -104,7 +104,6 @@ from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import mnnvl_workspace_args
-from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 from tensorrt_llm._torch.models.modeling_speculative import (
@@ -132,6 +131,7 @@ from .ops.comm.ergo_collective_join import (
     ergo_collective_join,
 )
 from .ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
+from .ops.comm.ergo_reduce_scatter import ergo_reduce_scatter
 from .ops.gemm.ergo_decode_projection import DecodeProjectionPlan, ergo_decode_projection
 from .ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from .ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
@@ -1257,8 +1257,8 @@ class LayerTarget:
                     up, L.shared_down, "shared_down", joint, captured, pdl
                 )
             elif group is not None:
-                partial = cublas_mm(up, L.shared_down, out_dtype=torch.float32)
-                shared = reducescatter(partial, sizes, group).to(dtype)
+                partial = cublas_mm(up, L.shared_down)
+                shared = ergo_reduce_scatter(partial, sizes, group, core.rank - group[0])
                 del partial
             else:
                 shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
@@ -1388,7 +1388,9 @@ class LayerTarget:
             # The exchange returns complete sums. Gathered inputs still need reduce-scatter.
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
             if not exchange:
-                routed = reducescatter(routed, dp_sizes, core.dp_group, core.dp_process_group)
+                routed = ergo_reduce_scatter(
+                    routed, dp_sizes, core.dp_group, core.rank, core.dp_process_group
+                )
             if side is not None:
                 torch.cuda.current_stream(x.device).wait_stream(side)
         else:

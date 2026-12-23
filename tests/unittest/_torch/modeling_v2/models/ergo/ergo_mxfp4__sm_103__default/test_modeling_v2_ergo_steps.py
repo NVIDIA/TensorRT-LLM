@@ -211,7 +211,7 @@ class _MoeStandIns:
         monkeypatch.setattr(modeling, "ergo_router", lambda logits, *args: (logits.long(), logits))
         monkeypatch.setattr(modeling, "ergo_mxfp4_experts", self._experts)
         monkeypatch.setattr(modeling, "allgather", self._allgather)
-        monkeypatch.setattr(modeling, "reducescatter", self._reducescatter)
+        monkeypatch.setattr(modeling, "ergo_reduce_scatter", self._reducescatter)
         monkeypatch.setattr(
             modeling, "ergo_feed_forward_join", lambda routed, shared, *args: (routed, shared)
         )
@@ -238,8 +238,9 @@ class _MoeStandIns:
         self.gathered = torch.cat(blocks)
         return self.gathered
 
-    def _reducescatter(self, x, sizes, group, process_group):
+    def _reducescatter(self, x, sizes, group, rank, process_group):
         """This rank's block of the summed rows."""
+        assert rank == self.rank
         counts = [x.shape[0] // len(group)] * len(group) if sizes is None else sizes
         assert sum(counts) == x.shape[0]
         start = sum(counts[: self.rank])
@@ -361,7 +362,7 @@ def _drafter_config_as_built(monkeypatch, **declared) -> tuple:
     spec_config = SimpleNamespace(
         spec_dec_mode=SimpleNamespace(is_dspark=lambda: True),
         draft_is_embedded_in_target=False,
-        speculative_model="/tmp/dummy_drafter",
+        speculative_model="dummy_drafter",
     )
     # The parts of the shell the method reads; the shell's constructor needs the LM head.
     shell = SimpleNamespace(
