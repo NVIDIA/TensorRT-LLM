@@ -4401,7 +4401,8 @@ def _run_mla_decode_body(
                     q_tma_phase=q_stage_idx,
                     manage_mbarrier=False,
                 )
-            qk0_handle = qk_smem_producer.acquire_and_advance()
+            # The leader can finish the first tile before its peer checks the initial empty phase.
+            qk0_handle = qk_smem_producer.acquire_and_advance(ctm.Boolean(True))
             qk0_tma_mbar = ctm.Array(qk0_handle.barrier, shape=1)
             if is_leader_cta:
                 if cutlass.const_expr(use_smem_page_plan):
