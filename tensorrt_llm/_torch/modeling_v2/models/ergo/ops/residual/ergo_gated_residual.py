@@ -419,8 +419,8 @@ class ErgoGatedResidualForExperts(OpWrapper):
             spec=dict(tokens=32, hidden=8192, branch_dtype=torch.bfloat16, pdl=True),
         ),
         Cell(
-            why="a partial wave in a long TEP8 prefill entering routed experts",
-            spec=dict(tokens=1025, hidden=8192, branch_dtype=torch.bfloat16),
+            why="a partial wave writing directly to the expert exchange buffers",
+            spec=dict(tokens=1025, hidden=8192, branch_dtype=torch.bfloat16, direct=True),
         ),
     )
 
@@ -436,11 +436,15 @@ class ErgoGatedResidualForExperts(OpWrapper):
         prefill_sms: int,
         *,
         enable_pdl: bool = False,
+        expert_output: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         out = torch.empty_like(residual)
         nxt = torch.empty_like(branch)
-        data = torch.empty_like(branch, dtype=torch.float8_e4m3fn)
-        scales = torch.empty(branch.numel() // 32, device=branch.device, dtype=torch.uint8)
+        if expert_output is None:
+            data = torch.empty_like(branch, dtype=torch.float8_e4m3fn)
+            scales = torch.empty(branch.numel() // 32, device=branch.device, dtype=torch.uint8)
+        else:
+            data, scales = expert_output
         _launch_gated_residual(
             prefill_sms,
             out,
@@ -472,6 +476,7 @@ class ErgoGatedResidualForExperts(OpWrapper):
         prefill_sms: int,
         *,
         enable_pdl: bool = False,
+        expert_output: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         out, nxt = ergo_gated_residual.reference(
             branch,
@@ -504,6 +509,7 @@ class ErgoGatedResidualForExperts(OpWrapper):
         prefill_sms: int,
         *,
         enable_pdl: bool = False,
+        expert_output: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         ergo_gated_residual.is_valid(
             branch,
@@ -519,6 +525,12 @@ class ErgoGatedResidualForExperts(OpWrapper):
             prefill_sms > 0 and branch.ndim == 2 and branch.shape[0] > 0 and branch.shape[1] == 8192
         )
         assert branch.dtype == torch.bfloat16 and branch.device == residual.device
+        if expert_output is not None:
+            data, scales = expert_output
+            assert data.shape == branch.shape and data.dtype == torch.float8_e4m3fn
+            assert scales.shape == (branch.numel() // 32,) and scales.dtype == torch.uint8
+            assert data.device == scales.device == branch.device
+            assert data.is_contiguous() and scales.is_contiguous()
         for w in (norm_weight, branch_coeff, residual_coeff, next_weight):
             assert w.shape == (8192,) and w.is_contiguous() and w.device == branch.device
 

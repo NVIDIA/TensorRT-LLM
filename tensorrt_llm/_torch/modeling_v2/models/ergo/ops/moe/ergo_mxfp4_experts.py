@@ -44,6 +44,8 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 
+from .context_experts import ContextExperts
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 
@@ -532,7 +534,7 @@ class ErgoMxfp4Experts(OpWrapper):
         *,
         decode_plan: DecodeExpertPlan | None = None,
         dep16_verify: bool = False,
-        exchange: NVLinkOneSided | None = None,
+        exchange: NVLinkOneSided | ContextExperts | None = None,
         exchange_rows: list[int] | None = None,
         append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
@@ -543,6 +545,23 @@ class ErgoMxfp4Experts(OpWrapper):
             if isinstance(x, tuple)
             else flashinfer.mxfp8_quantize(x, False, enable_pdl=enable_pdl)
         )
+        if isinstance(exchange, ContextExperts):
+            # The residual join places both local tensors directly in the exchange.
+            tokens = data.shape[0]
+            exchange.ids[:tokens].copy_(topk_ids)
+            exchange.weights[:tokens].copy_(topk_weights)
+            return exchange.launch(
+                exchange.peer_buffers,
+                exchange.ep_rank,
+                fc1_w,
+                fc1_s,
+                fc2_w,
+                fc2_s,
+                expert_norm_scale,
+                tokens,
+                eps,
+                exchange.timeout.timeout_ns // 1_000_000_000,
+            )
         if exchange is not None:
             # Source-major slots keep the gathered shape. The receiver skips unaddressed rows
             # because the transport fills their expert IDs with -1.
@@ -644,7 +663,7 @@ class ErgoMxfp4Experts(OpWrapper):
         *,
         decode_plan: DecodeExpertPlan | None = None,
         dep16_verify: bool = False,
-        exchange: NVLinkOneSided | None = None,
+        exchange: NVLinkOneSided | ContextExperts | None = None,
         exchange_rows: list[int] | None = None,
         append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
@@ -728,12 +747,16 @@ class ErgoMxfp4Experts(OpWrapper):
         *,
         decode_plan: DecodeExpertPlan | None = None,
         dep16_verify: bool = False,
-        exchange: NVLinkOneSided | None = None,
+        exchange: NVLinkOneSided | ContextExperts | None = None,
         exchange_rows: list[int] | None = None,
         append_stream: torch.cuda.Stream | None = None,
     ) -> None:
         if exchange_rows is not None:
             assert exchange is not None and isinstance(x, tuple)
+        if isinstance(exchange, ContextExperts):
+            assert isinstance(x, tuple)
+            assert x[0].data_ptr() == exchange.data.data_ptr()
+            assert x[1].data_ptr() == exchange.scales.data_ptr()
         if isinstance(x, tuple):
             x, scales = x
             assert x.dtype == torch.float8_e4m3fn and x.ndim == 2 and x.shape[1] % 32 == 0
@@ -749,7 +772,26 @@ class ErgoMxfp4Experts(OpWrapper):
             assert x.dtype == torch.bfloat16, "unquantized expert input must be bf16"
         assert x.ndim == 2
         tokens, hidden = x.shape
-        if exchange is not None:
+        if isinstance(exchange, ContextExperts):
+            assert exchange_rows is not None and len(exchange_rows) == exchange.ep_size
+            assert 0 < min(exchange_rows) <= max(exchange_rows) <= exchange.max_num_tokens_per_rank
+            assert tokens == exchange_rows[exchange.ep_rank]
+            assert exchange.ep_rank * local_num_experts == local_expert_offset
+            assert (hidden, intermediate_size, top_k, local_num_experts, num_experts) == (
+                8192,
+                4096,
+                8,
+                32,
+                256,
+            )
+            assert enable_pdl and out_dtype == torch.bfloat16 and append is None and eps > 0
+            assert decode_plan is None and not dep16_verify
+            assert topk_ids.device == topk_weights.device == x.device
+            assert all(
+                t.device == x.device and t.is_contiguous() and t.data_ptr() % 128 == 0
+                for t in (fc1_w, fc1_s, fc2_w, fc2_s, expert_norm_scale)
+            )
+        elif exchange is not None:
             assert enable_pdl and out_dtype == torch.bfloat16 and append is None
             workspace = exchange.workspace
             assert (

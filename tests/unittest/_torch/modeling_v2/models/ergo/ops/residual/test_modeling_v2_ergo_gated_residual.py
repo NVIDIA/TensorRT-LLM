@@ -164,7 +164,17 @@ def test_quantized_join(
     certifying(expert_op)
     branch, residual, norm, b, r, next_weight, eps, _ = _build(cell.spec, _seed(cell.why))
     args = branch, residual, norm, b, r, next_weight, eps, SMS
-    stream, nxt, data, scales = expert_op(*args, enable_pdl=cell.spec.get("pdl", False))
+    output = None
+    if cell.spec.get("direct"):
+        output = (
+            torch.empty_like(branch, dtype=torch.float8_e4m3fn),
+            torch.empty(branch.numel() // 32, dtype=torch.uint8, device=branch.device),
+        )
+    stream, nxt, data, scales = expert_op(
+        *args, enable_pdl=cell.spec.get("pdl", False), expert_output=output
+    )
+    if output is not None:
+        assert data is output[0] and scales is output[1]
     ref_stream, ref_next, _, _ = expert_op.reference(*args)
     assert_within_ulp(stream, ref_stream, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
     assert_within_ulp(nxt, ref_next, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
