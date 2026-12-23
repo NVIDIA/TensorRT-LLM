@@ -100,7 +100,13 @@ _HARDLINK_FS_UNSUPPORTED_ERRNOS = frozenset(
 YOUNG = "young"
 INCOMPLETE = "incomplete"
 INVALID = "invalid"
+_CHANGED = "changed"
 _OVER_BUDGET = "over_budget"
+
+_INVENTORY_OK = "ok"
+_INVENTORY_VANISHED = "vanished"
+_INVENTORY_ERROR = "error"
+_INVENTORY_TIMEOUT = "timeout"
 
 _DST_MISSING = "missing"
 _DST_EMPTY_DIR = "empty_dir"
@@ -123,12 +129,21 @@ class _SeedDeadlineError(Exception):
     """Raised when the cooperative seeding deadline expires while waiting for the pool lock."""
 
 
+class _SeedLockError(Exception):
+    """Raised when the local seed admission lock cannot be opened or acquired."""
+
+    def __init__(self, exc: OSError) -> None:
+        super().__init__(exc)
+        self.exc = exc
+
+
 class _PublisherHandle:
     __slots__ = (
         "thread",
         "stop",
         "local_root",
         "target_root",
+        "manifest_root",
         "done",
         "skip_markers",
         "invalid_markers",
@@ -143,6 +158,7 @@ class _PublisherHandle:
         stop: threading.Event,
         local_root: str,
         target_root: str,
+        manifest_root: str,
         done: set[str],
         skip_markers: dict[str, _StartupMarker | None],
         failures: dict[str, int],
@@ -151,6 +167,7 @@ class _PublisherHandle:
         self.stop = stop
         self.local_root = local_root
         self.target_root = target_root
+        self.manifest_root = manifest_root
         self.done = done
         self.skip_markers = skip_markers
         self.invalid_markers: dict[str, _KeyMarker] = {}
@@ -404,6 +421,53 @@ def _loads_utf8_json(data: bytes) -> object | None:
         return None
 
 
+def _is_valid_tensordesc_meta(backend: str, td_meta: object) -> bool:
+    """Validate Triton 3.9 ``tensordesc_meta`` list elements for ``backend``."""
+    if not isinstance(td_meta, list):
+        return False
+    for item in td_meta:
+        if not isinstance(item, dict):
+            return False
+        block_size = item.get("block_size")
+        if (
+            not isinstance(block_size, list)
+            or not (1 <= len(block_size) <= 5)
+            or not all(_is_pos_int(v) for v in block_size)
+        ):
+            return False
+        if backend == "cuda":
+            swizzle = item.get("swizzle")
+            elem_type = item.get("elem_type")
+            is_im2col = item.get("is_im2col", False)
+            if not (
+                _is_nonneg_int(swizzle)
+                and isinstance(swizzle, int)
+                and swizzle <= 6
+                and _is_pos_int(item.get("elem_size"))
+                and _is_nonneg_int(elem_type)
+                and isinstance(elem_type, int)
+                and elem_type <= 15
+                and isinstance(item.get("fp4_padded"), bool)
+                and isinstance(is_im2col, bool)
+            ):
+                return False
+            if is_im2col and len(block_size) != 2:
+                return False
+        else:
+            if not _is_pos_int(item.get("elem_bits")):
+                return False
+            pairs = item.get("interval_padding_pairs", [])
+            if not isinstance(pairs, list) or len(pairs) > 1:
+                return False
+            if pairs and (
+                not isinstance(pairs[0], list)
+                or len(pairs[0]) != 2
+                or not all(_is_nonneg_int(v) for v in pairs[0])
+            ):
+                return False
+    return True
+
+
 def _is_valid_triton_metadata(
     parsed: object,
     group_files: set[str],
@@ -466,9 +530,9 @@ def _is_valid_triton_metadata(
     tmem_size = parsed.get("tmem_size")
     if tmem_size is not None and not _is_nonneg_int(tmem_size):
         return False
-    td_meta = parsed.get("tensordesc_meta")
-    if td_meta is not None and not isinstance(td_meta, list):
-        return False
+    if "tensordesc_meta" in parsed:
+        if not _is_valid_tensordesc_meta(backend, parsed["tensordesc_meta"]):
+            return False
 
     expected_ext = _BACKEND_BINARY_EXT[backend]
     elf_files = [fname for fname in group_files if fname.endswith(_ELF_SUFFIXES)]
@@ -494,6 +558,10 @@ def _read_bounded(path: str, limit: int) -> bytes | None:
     return b"".join(chunks)
 
 
+def _stat_id(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _read_stable_bounded(
     path: str,
     limit: int,
@@ -504,35 +572,34 @@ def _read_stable_bounded(
     """Read up to ``limit`` bytes from ``path``, checking fstat age and file identity.
 
     Returns ``(data, None)`` on success, ``(None, YOUNG)`` if younger than ``min_age_s``,
-    ``(None, INCOMPLETE)`` if replaced during read, or ``(None, None)`` if over ``limit``.
+    ``(None, _CHANGED)`` if replaced during read, or ``(None, None)`` if over ``limit``.
     """
-
-    def _id(st: os.stat_result) -> tuple[int, int, int, int, int]:
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-
     chunks: list[bytes] = []
     total = 0
-    with open(path, "rb") as f:
-        fst = os.fstat(f.fileno())
-        if not stat.S_ISREG(fst.st_mode):
-            return None, INCOMPLETE
-        if _id(fst) != _id(expected_st):
-            return None, INCOMPLETE
-        if min_age_s > 0 and now - max(fst.st_mtime, fst.st_ctime) < min_age_s:
-            return None, YOUNG
-        while True:
-            step = min(_READ_CHUNK_BYTES, limit - total + 1)
-            chunk = f.read(step)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                return None, None
-            chunks.append(chunk)
-        fst_after = os.fstat(f.fileno())
-    cur_st = os.lstat(path)
-    if _id(fst_after) != _id(fst) or _id(cur_st) != _id(fst):
-        return None, INCOMPLETE
+    try:
+        with open(path, "rb") as f:
+            fst = os.fstat(f.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                return None, _CHANGED
+            if _stat_id(fst) != _stat_id(expected_st):
+                return None, _CHANGED
+            if min_age_s > 0 and now - max(fst.st_mtime, fst.st_ctime) < min_age_s:
+                return None, YOUNG
+            while True:
+                step = min(_READ_CHUNK_BYTES, limit - total + 1)
+                chunk = f.read(step)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    return None, None
+                chunks.append(chunk)
+            fst_after = os.fstat(f.fileno())
+        cur_st = os.lstat(path)
+    except FileNotFoundError:
+        return None, _CHANGED
+    if _stat_id(fst_after) != _stat_id(fst) or _stat_id(cur_st) != _stat_id(fst):
+        return None, _CHANGED
     return b"".join(chunks), None
 
 
@@ -661,14 +728,30 @@ def _read_entry(
     now: float | None = None,
     max_entry_bytes: int = SEED_MAX_ENTRY_BYTES,
     budget_bytes: int | None = None,
+    expected_dir_st: os.stat_result | None = None,
+    expected_child_stats: Mapping[str, os.stat_result] | None = None,
 ) -> dict[str, bytes] | str:
     """Read and validate the entry in ``src_dir`` for installation at ``dst_dir``.
 
     Checks timestamps, manifest references, file identity, and final byte limits before
-    loading binary payloads.
+    loading binary payloads. Returns ``_CHANGED`` when a file or bound directory changes
+    identity during reading.
     """
-    if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
+    dir_st = os.lstat(src_dir)
+    if not stat.S_ISDIR(dir_st.st_mode):
         return INVALID
+    if expected_dir_st is not None and (
+        dir_st.st_dev,
+        dir_st.st_ino,
+        dir_st.st_mtime_ns,
+        dir_st.st_ctime_ns,
+    ) != (
+        expected_dir_st.st_dev,
+        expected_dir_st.st_ino,
+        expected_dir_st.st_mtime_ns,
+        expected_dir_st.st_ctime_ns,
+    ):
+        return _CHANGED
     now = time.time() if now is None else now
     reg_stats: dict[str, os.stat_result] = {}
     newest = 0.0
@@ -683,6 +766,11 @@ def _read_entry(
             continue
         newest = max(newest, st.st_mtime, st.st_ctime)
         reg_stats[name] = st
+    if expected_child_stats is not None:
+        if set(reg_stats) != set(expected_child_stats) or any(
+            _stat_id(reg_stats[n]) != _stat_id(expected_child_stats[n]) for n in reg_stats
+        ):
+            return _CHANGED
     if not reg_stats:
         return INCOMPLETE
     if min_age_s > 0 and now - newest < min_age_s:
@@ -774,6 +862,15 @@ def _read_entry(
         if budget_bytes is not None and rewritten_manifest_bytes + total_payload > budget_bytes:
             return _OVER_BUDGET
         files[name] = data
+    if expected_dir_st is not None:
+        after_dir = os.lstat(src_dir)
+        if (after_dir.st_dev, after_dir.st_ino, after_dir.st_mtime_ns, after_dir.st_ctime_ns) != (
+            dir_st.st_dev,
+            dir_st.st_ino,
+            dir_st.st_mtime_ns,
+            dir_st.st_ctime_ns,
+        ):
+            return _CHANGED
     return _validate_entry(files, dst_dir, max_entry_bytes=max_entry_bytes)
 
 
@@ -902,34 +999,39 @@ def _walk_dir_inodes(
     deadline: float | None,
     *,
     allow_missing_root: bool = False,
-) -> bool:
+) -> str:
     """Collect unique regular-file inode sizes under ``root_dir``, including hidden staging.
 
-    Returns False on any read/stat error or deadline expiry so callers never act on a
-    partial inventory.
+    Returns ``_INVENTORY_OK``, ``_INVENTORY_VANISHED`` (when a listed child vanished),
+    ``_INVENTORY_TIMEOUT`` (when ``deadline`` expired), or ``_INVENTORY_ERROR``.
     """
     try:
         entries = os.listdir(root_dir)
     except FileNotFoundError:
-        return allow_missing_root
+        return _INVENTORY_OK if allow_missing_root else _INVENTORY_VANISHED
     except OSError:
-        return False
+        return _INVENTORY_ERROR
     for name in entries:
         if deadline is not None and time.monotonic() > deadline:
-            return False
+            return _INVENTORY_TIMEOUT
         if name in (_LOCK_FILE, _SEED_LOCK_FILE, _MARKER_FILE):
             continue
         path = os.path.join(root_dir, name)
         try:
             st = os.lstat(path)
+        except FileNotFoundError:
+            return _INVENTORY_VANISHED
         except OSError:
-            return False
+            return _INVENTORY_ERROR
         if stat.S_ISREG(st.st_mode):
             seen_inodes.setdefault((st.st_dev, st.st_ino), st.st_size)
         elif stat.S_ISDIR(st.st_mode):
-            if not _walk_dir_inodes(path, seen_inodes, deadline, allow_missing_root=False):
-                return False
-    return True
+            sub_status = _walk_dir_inodes(path, seen_inodes, deadline, allow_missing_root=False)
+            if sub_status != _INVENTORY_OK:
+                return sub_status
+    if deadline is not None and time.monotonic() > deadline:
+        return _INVENTORY_TIMEOUT
+    return _INVENTORY_OK
 
 
 def _node_cache_bytes(
@@ -937,33 +1039,38 @@ def _node_cache_bytes(
     dst_root: str,
     budget_root: str | None,
     deadline: float | None = None,
-) -> int | None:
+) -> int | str:
     """Count unique regular-file bytes across ``pool_root`` and managed local Triton slots.
 
-    Includes surviving hidden staging files. Returns ``None`` on any listing/stat error
-    or deadline expiry so admissions fail closed.
+    Includes surviving hidden staging files. Returns an ``int`` on complete inventory, or
+    ``_INVENTORY_VANISHED``, ``_INVENTORY_TIMEOUT``, or ``_INVENTORY_ERROR``.
     """
     seen_inodes: dict[tuple[int, int], int] = {}
     if pool_root is not None:
-        if not _walk_dir_inodes(pool_root, seen_inodes, deadline, allow_missing_root=True):
-            return None
-    if not _walk_dir_inodes(dst_root, seen_inodes, deadline, allow_missing_root=False):
-        return None
+        status = _walk_dir_inodes(pool_root, seen_inodes, deadline, allow_missing_root=True)
+        if status != _INVENTORY_OK:
+            return status
+    status = _walk_dir_inodes(dst_root, seen_inodes, deadline, allow_missing_root=False)
+    if status != _INVENTORY_OK:
+        return status
     if budget_root is not None:
         try:
             names = os.listdir(budget_root)
         except OSError:
-            return None
+            return _INVENTORY_ERROR
         for name in names:
             if deadline is not None and time.monotonic() > deadline:
-                return None
+                return _INVENTORY_TIMEOUT
             if not (name.startswith(_SLOT_PREFIX) and name[len(_SLOT_PREFIX) :].isdigit()):
                 continue
             triton_dir = os.path.join(budget_root, name, "triton")
             if triton_dir == dst_root:
                 continue
-            if not _walk_dir_inodes(triton_dir, seen_inodes, deadline, allow_missing_root=True):
-                return None
+            status = _walk_dir_inodes(triton_dir, seen_inodes, deadline, allow_missing_root=True)
+            if status != _INVENTORY_OK:
+                return status
+    if deadline is not None and time.monotonic() > deadline:
+        return _INVENTORY_TIMEOUT
     return sum(seen_inodes.values())
 
 
@@ -971,7 +1078,10 @@ def _node_cache_bytes(
 def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
     """Serialize node-wide seed admission on ``lock_path`` and unlock explicitly on exit."""
     open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, open_flags, 0o600)
+    try:
+        fd = os.open(lock_path, open_flags, 0o600)
+    except OSError as exc:
+        raise _SeedLockError(exc) from exc
     locked = False
     try:
         while True:
@@ -981,7 +1091,7 @@ def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
                 break
             except OSError as exc:
                 if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    raise
+                    raise _SeedLockError(exc) from exc
                 if deadline is not None and time.monotonic() > deadline:
                     raise _SeedDeadlineError("seed pool lock timed out") from exc
                 time.sleep(0.005)
@@ -997,8 +1107,15 @@ def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
         os.close(fd)
 
 
-def _sweep_pool_temps_if_uncontended(pool_root: str, lock_path: str, now: float) -> None:
-    """Remove aged ``.trtllm.*`` staging dirs in ``pool_root`` only if the pool lock is free."""
+def _sweep_pool_temps_if_uncontended(
+    pool_root: str,
+    lock_path: str,
+    now: float,
+    deadline: float | None = None,
+) -> None:
+    """Remove aged ``.trtllm.*`` dirs in ``pool_root`` if the pool lock is free and time remains."""
+    if deadline is not None and time.monotonic() > deadline:
+        return
     open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(lock_path, open_flags, 0o600)
@@ -1016,11 +1133,15 @@ def _sweep_pool_temps_if_uncontended(pool_root: str, lock_path: str, now: float)
         except OSError:
             return
         for name in names:
+            if deadline is not None and time.monotonic() > deadline:
+                return
             if not name.startswith(".trtllm."):
                 continue
             path = os.path.join(pool_root, name)
             try:
                 st = os.lstat(path)
+                if deadline is not None and time.monotonic() > deadline:
+                    return
                 if stat.S_ISDIR(st.st_mode) and now - st.st_mtime >= STALE_TMP_AGE_S:
                     shutil.rmtree(path, ignore_errors=True)
             except OSError:
@@ -1034,26 +1155,26 @@ def _sweep_pool_temps_if_uncontended(pool_root: str, lock_path: str, now: float)
         os.close(fd)
 
 
-def _pool_entry_name(key: str, src_real_root: str, src_dir: str, src_st: os.stat_result) -> str:
-    """Return an immutable provenance-scoped directory name for ``key`` inside ``.seed/``.
-
-    Includes child file identities and change times so in-place repairs of a shared key
-    produce a new generation name.
-    """
+def _pool_entry_name(
+    key: str, src_real_root: str, src_dir: str, src_st: os.stat_result
+) -> tuple[str, dict[str, os.stat_result]]:
+    """Return an immutable provenance-scoped pool name and the child stat snapshot it hashes."""
     h = hashlib.sha256()
     h.update(os.fsencode(src_real_root))
     h.update(f":{src_st.st_dev}:{src_st.st_ino}:{src_st.st_mtime_ns}:{src_st.st_ctime_ns}".encode())
+    child_stats: dict[str, os.stat_result] = {}
     for fname in sorted(os.listdir(src_dir)):
         if fname.startswith(_SKIP_PREFIXES):
             continue
         fst = os.lstat(os.path.join(src_dir, fname))
         if stat.S_ISREG(fst.st_mode):
+            child_stats[fname] = fst
             h.update(b"\0")
             h.update(os.fsencode(fname))
             h.update(
                 f":{fst.st_dev}:{fst.st_ino}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}".encode()
             )
-    return f"{key}.{h.hexdigest()[:12]}"
+    return f"{key}.{h.hexdigest()[:12]}", child_stats
 
 
 def _unlinked_old_pool_gens(pool_root: str, key: str, keep_name: str) -> list[tuple[str, int]]:
@@ -1087,9 +1208,9 @@ def _unlinked_old_pool_gens(pool_root: str, key: str, keep_name: str) -> list[tu
 
 
 def _retire_pool_dirs(pool_root: str, dirs: list[tuple[str, int]]) -> None:
-    """Hide old pool directories atomically by rename, then remove them."""
+    """Hide old pool directories atomically under ``.trtllm.retiring.*``, then remove them."""
     for pdir, _ in dirs:
-        hidden = os.path.join(pool_root, f".retiring.{os.getpid()}.{uuid.uuid4().hex}")
+        hidden = os.path.join(pool_root, f".trtllm.retiring.{os.getpid()}.{uuid.uuid4().hex}")
         try:
             os.rename(pdir, hidden)
         except OSError:
@@ -1301,8 +1422,9 @@ def _seed(
     t0 = time.monotonic()
     deadline = t0 + time_cap_s
     stats: dict[str, int] = {"copied": 0, "present": 0, YOUNG: 0, INCOMPLETE: 0, INVALID: 0}
+    src_real_root = os.path.realpath(src_root)
     try:
-        keys = sorted(os.listdir(src_root))
+        keys = sorted(os.listdir(src_real_root))
     except OSError:
         stats["missing"] = 1
         return stats
@@ -1310,7 +1432,6 @@ def _seed(
         stats["time_capped"] = 1
         return stats
     now = time.time() if now is None else now
-    src_real_root = os.path.realpath(src_root)
 
     lock_path: str | None = None
     if pool_root is not None:
@@ -1318,19 +1439,16 @@ def _seed(
         lock_path = os.path.join(lock_base, _SEED_LOCK_FILE)
         try:
             pool_root = _ensure_private_dir(pool_root)
-            # Fail closed when the admission lock cannot be opened.
-            with _pool_lock(lock_path, deadline=deadline):
-                pass
-        except _SeedDeadlineError:
-            stats["time_capped"] = 1
-            return stats
         except OSError as exc:
             if exc.errno in (errno.ENOSPC, errno.EDQUOT):
                 stats["disk_full"] = 1
             else:
                 stats["seed_unavailable"] = 1
             return stats
-        _sweep_pool_temps_if_uncontended(pool_root, lock_path, now)
+        _sweep_pool_temps_if_uncontended(pool_root, lock_path, now, deadline=deadline)
+        if time.monotonic() > deadline:
+            stats["time_capped"] = 1
+            return stats
 
     hardlink_supported = pool_root is not None
 
@@ -1350,7 +1468,7 @@ def _seed(
             stats["disk_low"] = 1
             break
 
-        src = os.path.join(src_root, key)
+        src = os.path.join(src_real_root, key)
         try:
             st = os.lstat(src)
             if stat.S_ISLNK(st.st_mode):
@@ -1359,9 +1477,10 @@ def _seed(
             if not stat.S_ISDIR(st.st_mode):
                 continue
 
-            pool_name = (
-                _pool_entry_name(key, src_real_root, src, st) if pool_root is not None else None
-            )
+            pool_name: str | None = None
+            expected_child_stats: dict[str, os.stat_result] | None = None
+            if pool_root is not None:
+                pool_name, expected_child_stats = _pool_entry_name(key, src_real_root, src, st)
             pool_dir = (
                 os.path.join(pool_root, pool_name)
                 if (pool_root is not None and pool_name is not None)
@@ -1392,12 +1511,16 @@ def _seed(
                         used = _node_cache_bytes(
                             pool_root, dst_root, budget_root, deadline=deadline
                         )
-                        if used is None:
-                            if time.monotonic() > deadline:
-                                stats["time_capped"] = 1
+                        if not isinstance(used, int):
+                            if used == _INVENTORY_VANISHED:
+                                handled_in_lock = True
                             else:
-                                stats["seed_unavailable"] = 1
-                            stop_in_lock = True
+                                stats[
+                                    "time_capped"
+                                    if used == _INVENTORY_TIMEOUT
+                                    else "seed_unavailable"
+                                ] = 1
+                                stop_in_lock = True
                         elif max_bytes > 0 and used + manifest_bytes > max_bytes:
                             stats["budget_capped"] = 1
                             handled_in_lock = True
@@ -1421,12 +1544,16 @@ def _seed(
                     est_used = _node_cache_bytes(
                         pool_root, dst_root, budget_root, deadline=deadline
                     )
-                    if est_used is None:
-                        if time.monotonic() > deadline:
-                            stats["time_capped"] = 1
+                    if not isinstance(est_used, int):
+                        if est_used == _INVENTORY_VANISHED:
+                            handled_in_lock = True
                         else:
-                            stats["seed_unavailable"] = 1
-                        stop_in_lock = True
+                            stats[
+                                "time_capped"
+                                if est_used == _INVENTORY_TIMEOUT
+                                else "seed_unavailable"
+                            ] = 1
+                            stop_in_lock = True
                     else:
                         reclaim_est = (
                             sum(sz for _, sz in _unlinked_old_pool_gens(pool_root, key, pool_name))
@@ -1448,9 +1575,14 @@ def _seed(
                 min_age_s=min_age_s,
                 now=now,
                 budget_bytes=read_budget,
+                expected_dir_st=st if pool_root is not None else None,
+                expected_child_stats=expected_child_stats,
             )
             if entry == _OVER_BUDGET:
                 stats["budget_capped"] = 1
+                continue
+            if entry == _CHANGED:
+                stats[INCOMPLETE] += 1
                 continue
             if not isinstance(entry, dict):
                 stats[entry] += 1
@@ -1464,6 +1596,7 @@ def _seed(
             )
             try:
                 stop_loop = False
+                skip_key = False
                 with lock_ctx:
                     # Recheck whether a peer promoted this exact generation while we read src.
                     if (
@@ -1479,14 +1612,19 @@ def _seed(
                             used = _node_cache_bytes(
                                 pool_root, dst_root, budget_root, deadline=deadline
                             )
-                            if used is None:
-                                if time.monotonic() > deadline:
-                                    stats["time_capped"] = 1
+                            if not isinstance(used, int):
+                                if used == _INVENTORY_VANISHED:
+                                    skip_key = True
                                 else:
-                                    stats["seed_unavailable"] = 1
-                                stop_loop = True
+                                    stats[
+                                        "time_capped"
+                                        if used == _INVENTORY_TIMEOUT
+                                        else "seed_unavailable"
+                                    ] = 1
+                                    stop_loop = True
                             elif max_bytes > 0 and used + manifest_bytes > max_bytes:
                                 stats["budget_capped"] = 1
+                                skip_key = True
                             elif not _has_free_space(
                                 dst_root, manifest_bytes, free_space_reserve_bytes
                             ):
@@ -1499,27 +1637,24 @@ def _seed(
                                 if res == "linked":
                                     stats["copied"] += 1
                                     stats["linked"] = stats.get("linked", 0) + 1
-                                    continue
-                                if res == "present":
+                                    skip_key = True
+                                elif res == "present":
                                     stats["present"] += 1
-                                    continue
-                                if res == "no_hardlink":
+                                    skip_key = True
+                                elif res == "no_hardlink":
                                     hardlink_supported = False
                             if stop_loop:
                                 break
-                            if (
-                                max_bytes > 0
-                                and used is not None
-                                and used + manifest_bytes > max_bytes
-                            ):
+                            if skip_key:
                                 continue
 
                     used = _node_cache_bytes(pool_root, dst_root, budget_root, deadline=deadline)
-                    if used is None:
-                        if time.monotonic() > deadline:
-                            stats["time_capped"] = 1
-                        else:
-                            stats["seed_unavailable"] = 1
+                    if not isinstance(used, int):
+                        if used == _INVENTORY_VANISHED:
+                            continue
+                        stats[
+                            "time_capped" if used == _INVENTORY_TIMEOUT else "seed_unavailable"
+                        ] = 1
                         break
 
                     if max_bytes > 0 and used + entry_bytes > max_bytes:
@@ -1536,11 +1671,14 @@ def _seed(
                             used = _node_cache_bytes(
                                 pool_root, dst_root, budget_root, deadline=deadline
                             )
-                            if used is None:
-                                if time.monotonic() > deadline:
-                                    stats["time_capped"] = 1
-                                else:
-                                    stats["seed_unavailable"] = 1
+                            if not isinstance(used, int):
+                                if used == _INVENTORY_VANISHED:
+                                    continue
+                                stats[
+                                    "time_capped"
+                                    if used == _INVENTORY_TIMEOUT
+                                    else "seed_unavailable"
+                                ] = 1
                                 break
                         if used + entry_bytes > max_bytes:
                             stats["budget_capped"] = 1
@@ -1573,6 +1711,12 @@ def _seed(
                 entry = None
         except _SeedDeadlineError:
             stats["time_capped"] = 1
+            break
+        except _SeedLockError as err:
+            if err.exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                stats["disk_full"] = 1
+            else:
+                stats["seed_unavailable"] = 1
             break
         except OSError as exc:
             if exc.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -1608,13 +1752,20 @@ def _publish_pass(
     empty_dst_min_age_s: float = SEED_MIN_AGE_S,
     skip_markers: dict[str, _StartupMarker | None] | None = None,
     invalid_markers: dict[str, _KeyMarker] | None = None,
+    manifest_root: str | None = None,
 ) -> int:
     """Publish complete local entries that ``target_root`` lacks and return the count added.
 
+    Performs filesystem I/O against ``target_root`` while serializing ``manifest_root`` into
+    group ``child_paths`` when the alias still resolves to ``target_root``.
     Streams one candidate key at a time in random order.
-    Replaces an empty shared key directory once it reaches ``empty_dst_min_age_s``.
     Raises target-wide ``OSError`` codes (``EROFS``, ``EACCES``).
     """
+    child_root = target_root if manifest_root is None else manifest_root
+    check_alias = child_root != target_root
+    backing_real = os.path.realpath(target_root) if check_alias else target_root
+    if check_alias and os.path.realpath(child_root) != backing_real:
+        return 0
     try:
         keys = os.listdir(local_root)
     except OSError:
@@ -1628,8 +1779,11 @@ def _publish_pass(
 
     published = 0
     for key in candidates:
+        if check_alias and os.path.realpath(child_root) != backing_real:
+            break
         src = os.path.join(local_root, key)
         dst = os.path.join(target_root, key)
+        manifest_dst = os.path.join(child_root, key)
         pre_sig: _KeyMarker | None = None
         try:
             st = os.lstat(src)
@@ -1671,10 +1825,14 @@ def _publish_pass(
                     continue  # Destination age unknown; defer replacement to a later pass.
                 if now - dst_mtime < empty_dst_min_age_s:
                     continue  # Recently created empty dir; retry on a later pass.
-            entry = _read_entry(src, dst, min_age_s=settle_s, now=now)
+            entry = _read_entry(src, manifest_dst, min_age_s=settle_s, now=now)
         except OSError:
             continue
         if entry in (YOUNG, INCOMPLETE):
+            continue
+        if entry == _CHANGED:
+            # Observed a referenced file swap mid-read; leave this key private for this launch.
+            done.add(key)
             continue
         if not isinstance(entry, dict):
             if invalid_markers is None:
@@ -1682,8 +1840,20 @@ def _publish_pass(
             elif pre_sig is not None and _key_dir_sig(src) == pre_sig:
                 invalid_markers[key] = pre_sig
             continue
+        if check_alias and os.path.realpath(child_root) != backing_real:
+            break
         try:
             try:
+                if check_alias:
+                    if ".." in child_root.split(os.sep):
+                        try:
+                            os.mkdir(child_root)
+                        except FileExistsError:
+                            pass
+                    else:
+                        os.makedirs(child_root, exist_ok=True)
+                    if not os.path.samefile(child_root, target_root):
+                        break
                 installed = _install_entry(entry, target_root, key)
             finally:
                 entry = None
@@ -1724,12 +1894,14 @@ def _start_publisher(
     target_root: str,
     every_s: float,
     initial_skip_markers: dict[str, _StartupMarker | None] | None = None,
+    manifest_root: str | None = None,
 ) -> bool:
     """Start the background publisher thread; return False if one already runs.
 
     Raises ``RuntimeError`` when thread creation fails.
     """
     global _publisher, _atexit_registered, _at_fork_registered
+    child_root = target_root if manifest_root is None else manifest_root
     with _publisher_guard:
         if _publisher is not None:
             return False
@@ -1758,6 +1930,7 @@ def _start_publisher(
                         failures=failures,
                         skip_markers=skip_markers,
                         invalid_markers=handle.invalid_markers,
+                        manifest_root=child_root,
                     )
                 except OSError as exc:
                     handle.target_failed = True
@@ -1781,6 +1954,7 @@ def _start_publisher(
             stop=stop,
             local_root=local_root,
             target_root=target_root,
+            manifest_root=child_root,
             done=done,
             skip_markers=skip_markers,
             failures=failures,
@@ -1849,23 +2023,30 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
 
     shared_root = env.get(_UNIFIED_CACHE_ROOT_ENV) or ""
     local_triton = paths.get("TRITON_CACHE_DIR")
-    shared_triton: str | None = None
+    shared_manifest_root: str | None = None
+    shared_backing_root: str | None = None
     if shared_root and local_triton:
         try:
             candidate = _resolve_shared_triton_dir(shared_root)
+            backing = os.path.realpath(candidate)
         except OSError as exc:
             _log(
                 f"WARNING: cannot resolve {_UNIFIED_CACHE_ROOT_ENV}={shared_root!r} ({exc!r}); "
                 "skipping shared Triton cache sync"
             )
         else:
-            if os.path.realpath(candidate) != os.path.realpath(local_triton):
-                shared_triton = candidate
+            if backing != os.path.realpath(local_triton):
+                shared_manifest_root = candidate
+                shared_backing_root = backing
 
-    if shared_triton is not None and local_triton is not None:
+    if (
+        shared_backing_root is not None
+        and shared_manifest_root is not None
+        and local_triton is not None
+    ):
         seed_deadline = t0 + SEED_TIME_CAP_S
         stats = _seed(
-            shared_triton,
+            shared_backing_root,
             local_triton,
             min_age_s=SEED_MIN_AGE_S,
             time_cap_s=SEED_TIME_CAP_S,
@@ -1883,20 +2064,21 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
             try:
                 started = _start_publisher(
                     local_triton,
-                    shared_triton,
+                    shared_backing_root,
                     PUBLISH_EVERY_S,
                     initial_skip_markers=initial_markers,
+                    manifest_root=shared_manifest_root,
                 )
             except RuntimeError as exc:
                 publish_msg = f"disabled (thread failed to start: {exc!r})"
             else:
                 if started:
-                    publish_msg = f"{shared_triton} every {PUBLISH_EVERY_S:g}s"
+                    publish_msg = f"{shared_manifest_root} every {PUBLISH_EVERY_S:g}s"
                 else:
                     publish_msg = "disabled (already running)"
         _log(
             f"{os.path.basename(workspace)} on {socket.gethostname()}: "
-            f"seed {shared_triton} {stats}; publish {publish_msg}; {time.monotonic() - t0:.2f}s"
+            f"seed {shared_manifest_root} {stats}; publish {publish_msg}; {time.monotonic() - t0:.2f}s"
         )
     return workspace
 

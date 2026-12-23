@@ -325,25 +325,25 @@ Seeding copies valid entries older than 60 s (Triton metadata, UTF-8 IR text,
 and ELF binaries) into the slot and promotes them into `<local_root>/.seed/`.
 Later `worker-<N>/triton` slots hard-link provenance-matched files from
 `.seed/` and write only their own group manifests. Seeding enforces a
-cooperative 300 s limit, keeps 512 MiB free, and stops on disk-full errors. It
-also caps total unique Triton bytes across `.seed/` and all `worker-*/triton`
-slots (including prior compilations and leftover staging files) at 1 GiB. Prior
-compilations totaling 1 GiB suppress new seed admissions until you clean the
-local root offline. Reserve at least 1.5 GiB locally for seeded files and free
-headroom, plus space for each slot's newly compiled caches. Set
-`TRTLLM_MPI_IDENTITY_TIMEOUT` above the seed time plus worker startup when
-running `MpiPoolSession(wait_shutdown=True)` with a large shared cache. At
-startup, each importing process records existing completion markers
-(`__grp__*.json` or standalone binaries) and publishes only new or
-marker-replaced entries every 60 s. This suppresses unchanged leftovers and
-child-only edits, while an external marker replacement can still publish a
+cooperative 300 s limit, keeps 512 MiB free, and stops on disk-full errors. Seeding stops admitting new entries once unique Triton bytes across `.seed/`
+and all `worker-*/triton` slots (including prior compilations and staging
+files) reach 1 GiB. This limit gates seed admissions only, not new Triton
+compilations, so size local disk for both seeded and compiled caches. Reserve
+at least 1.5 GiB locally for seeded files and free headroom, plus space for
+each slot's newly compiled caches. Set `TRTLLM_MPI_IDENTITY_TIMEOUT` above the
+seed time plus worker startup when running `MpiPoolSession(wait_shutdown=True)`
+with a large shared cache. At startup, each importing process records existing
+completion markers (`__grp__*.json` or standalone binaries) and publishes only
+new or marker-replaced entries every 60 s. This suppresses unchanged leftovers
+and child-only edits, while an external marker replacement can still publish a
 reused key. At clean Python exit, it runs one best-effort pass without the 5 s
 limit and waits up to 5 s. Forced kills such as `SIGKILL` or `ray.kill()` skip
 that exit pass and rely on the 60 s passes. Publishing uses atomic renames in
 random key order, stops on target-wide read-only or permission errors, and
 replaces empty shared key directories older than 60 s. Published manifests
-store the configured absolute `<TRTLLM_CACHE_DIR>/triton` path, so direct
-readers without `TRTLLM_LOCAL_CACHE_DIR` must resolve that exact path or common
+store the configured absolute `<TRTLLM_CACHE_DIR>/triton` path, so keep that
+alias pointing to the same backing store while publishers run. Direct readers
+without `TRTLLM_LOCAL_CACHE_DIR` must resolve that exact path or common
 symlink. Each writer cleans its own `.trtllm.*` temp directory; remove
 abandoned shared temp directories during maintenance after all writers stop.
 Seeded entries, including native `.so` modules and cubins, run as code in each
