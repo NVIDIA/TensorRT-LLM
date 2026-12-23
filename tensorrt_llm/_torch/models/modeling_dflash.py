@@ -2164,6 +2164,7 @@ class DFlashForCausalLM(nn.Module):
         ctx_kv_cache: Optional[torch.Tensor] = None,
         ctx_page_table: Optional[torch.Tensor] = None,
         block_placement: Optional[DraftBlockPlacement] = None,
+        block_mlp: Optional[Callable] = None,
     ) -> torch.Tensor:
         """DFlash draft forward with cross-attention over a pooled K/V buffer.
 
@@ -2176,6 +2177,7 @@ class DFlashForCausalLM(nn.Module):
             ctx_k_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_v_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_cache_batch_idx: [B] — slot index into the pool per batch entry
+            block_mlp: optional projection for a layer's MLP and its [B * block_size, H] input.
             block_placement: where the block's own positions sit in the
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
@@ -2688,6 +2690,8 @@ class DFlashForCausalLM(nn.Module):
                 # down_proj's partial sum is reduced into the next norm (next layer or the final norm).
                 hidden_out = layer.mlp(hidden_out, final_all_reduce_params=_NO_ALLREDUCE)
                 pending_ar = layer.mlp.down_proj
+            elif block_mlp is not None:
+                hidden_out = block_mlp(layer.mlp, hidden_out)
             else:
                 hidden_out = layer.mlp(hidden_out)
             if has_block_conv:
