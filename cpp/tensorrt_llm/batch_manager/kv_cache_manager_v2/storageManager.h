@@ -275,9 +275,28 @@ public:
     void adjustCacheLevel(CacheLevel level, std::optional<size_t> newQuota,
         TypedVec<PoolGroupIndex, float> const& ratioList,
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages);
+    //! Best-effort non-relocating resize of \p level toward \p targetQuota (rounded down to the
+    //! allocation granularity). Safe while ACTIVE KvCaches exist: shrinking only drops tail
+    //! DROPPABLE pages (regardless of retention priority and without offloading them to colder
+    //! tiers) and free slots above the highest non-droppable local slot index (respecting each pool
+    //! group's minimum slot floor and optional \p extraMinSlots floor), and expanding grows tail
+    //! backing without relocating pages, stepping down on allocation failure and zeroing newly
+    //! exposed GPU slots before publishing them. Returns true if the level quota reached
+    //! \p targetQuota or moved toward it.
+    bool adjustCacheLevelBestEfforts(CacheLevel level, size_t targetQuota,
+        TypedVec<PoolGroupIndex, float> const& ratioList,
+        TypedVec<PoolGroupIndex, SlotCount> const& extraMinSlots = {});
     void shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
         std::vector<SharedPtr<Page>> const& persistentPages, LocalityDomainId localityDomainId = LocalityDomainId{0});
+    //! Non-relocating tail shrink of one (poolGroup, localityDomain) toward \p minTargetSlots. Drops only tail
+    //! DROPPABLE pages above the highest non-droppable local slot index and returns the resulting slot count.
+    SlotCount shrinkPoolGroupTailNoRelocate(CacheLevel level, PoolGroupIndex pgIdx, SlotCount minTargetSlots,
+        LocalityDomainId localityDomainId = LocalityDomainId{0});
     void expandPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
+        LocalityDomainId localityDomainId = LocalityDomainId{0});
+    //! Best-effort expand of one (poolGroup, localityDomain) toward \p targetNumSlots, stepping down on OOM.
+    //! Returns the resulting slot count.
+    SlotCount expandPoolGroupBestEfforts(CacheLevel level, PoolGroupIndex pgIdx, SlotCount targetNumSlots,
         LocalityDomainId localityDomainId = LocalityDomainId{0});
 
     // ---- Migration ---------------------------------------------------------
@@ -743,12 +762,11 @@ private:
     [[nodiscard]] size_t backgroundRemoteWriteBudget() const noexcept;
     //! The client of a remote tier's rendezvous directory, created on first use; null for any other tier.
     SharedPtr<RemoteMemClient> remoteClientFor(CacheTierConfig const& tier);
-    //! A hot-to-remote or remote-to-hot migration: the cold-page codec runs against the page-staging buffer and the
-    //! remote level's client moves the bytes. Separate from the disk path.
+    //! Copy hot pools directly for mapped memory with the default codec. Otherwise run the codec on staging.
     void submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
         PageIndexPair const* pageIndices, size_t numPages, CUstream stream, bool requireRemoteWriteConfirm = false);
-    //! A cold-to-cold migration where either side is a remote level, through the page-staging buffer. A failed
-    //! transfer on the host throws RemoteMemError before any page is pointed at its new slot.
+    //! Copy encoded pages directly within one mapped client or between that client and local memory.
+    //! Stage transfers across clients so a failed read or write retires only the affected client.
     void submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
         PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
         bool requireRemoteWriteConfirm = false);
@@ -778,6 +796,7 @@ private:
     void recordDroppedPage(Page const& page, bool belowPriorityThreshold = false);
 
     bool mEnableStats;
+    bool const mUsesDefaultConcatCodec;
     std::map<std::pair<CacheLevel, PoolGroupIndex>, StorageMovementStatistics> mMovementStats;
     LifeCycleRegistry const& mLifeCycles;
     std::shared_ptr<EventSink> mEventSink;
@@ -901,6 +920,11 @@ private:
     //! slot counts those pools follow, so the bound has to be reapplied rather than assumed
     //! still satisfied.
     size_t mHostSparsePoolQuota = 0;
+
+    //! Per-level pre-shrink slot counts saved by adjustCacheLevelBestEfforts when a live shrink
+    //! runs, so a subsequent best-effort expand restores the exact pool groups and locality domains
+    //! that actually lent memory instead of re-proportioning with the post-shrink ratio.
+    std::map<CacheLevel, TypedVec<PoolGroupIndex, TypedVec<LocalityDomainId, SlotCount>>> mBestEffortRestoreTargets;
 
     // All GPU cache levels borrow this allocator. It must outlive mLevels.
     std::unique_ptr<PooledPhysMemAllocator> mGpuPhysMemAllocator;
