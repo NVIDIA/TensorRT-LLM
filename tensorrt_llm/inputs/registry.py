@@ -394,7 +394,8 @@ class BaseMultimodalInputProcessor(ABC):
         self._prefix_token_cache = (create_prefix_token_cache(tokenizer)
                                     if enable_tokenization_cache else None)
 
-    def _init_media_tokenization_cache(self, processor: "ProcessorMixin") -> None:
+    def _init_media_tokenization_cache(self,
+                                       processor: "ProcessorMixin") -> None:
         """Cache expanded media text with the processor's own tokenizer."""
         if (not self._tokenization_cache_requested
                 or self.media_tokenizer is None):

@@ -195,7 +195,8 @@ def test_multimodal_encoder_build_passes_model_dir_to_executor(
 
     encoder._build_model()
 
-    assert create_processor.call_args.kwargs["enable_tokenization_cache"] is True
+    assert create_processor.call_args.kwargs[
+        "enable_tokenization_cache"] is True
     create_call = encoder._executor_cls.create.call_args
     assert create_call.args == ()
     assert create_call.kwargs["hf_model_dir"] == tmp_path
