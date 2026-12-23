@@ -266,6 +266,8 @@ def _node_gpu_numa(own_dev: int) -> tuple:
         import torch
 
         props = torch.cuda.get_device_properties(own_dev)
+        if not hasattr(props, "pci_bus_id") or not hasattr(props, "pci_device_id"):
+            return {}, None
         own_key = (
             int(getattr(props, "pci_domain_id", 0) or 0),
             int(props.pci_bus_id),

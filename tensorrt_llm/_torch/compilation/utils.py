@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+from collections import defaultdict
 from typing import Callable, List, Optional, Union
 
 import torch
-from torch.fx import Node
+from torch.fx import Graph, Node
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.utils._pytree import tree_leaves
 
 from ..cuda_tile_utils import IS_CUDA_TILE_AVAILABLE
+
+ADD_NORM_WRITEBACK = "trtllm_add_norm_writeback"
 
 
 def get_symint_val(i: Union[torch.SymInt | int]):
@@ -27,6 +31,74 @@ def get_symint_val(i: Union[torch.SymInt | int]):
 
 def get_arg(node, idx, arg_name):
     return node.args[idx] if len(node.args) > idx else node.kwargs[arg_name]
+
+
+def _example_value(node: Node):
+    # AOT uses val. Dynamo uses example_value.
+    return node.meta.get("val", node.meta.get("example_value"))
+
+
+def _storages(node: Node) -> set[torch.UntypedStorage | None]:
+    value = _example_value(node)
+    # A missing result can hide a view. Ignore control nodes without tensor inputs.
+    if value is None and any(
+            isinstance(_example_value(arg), torch.Tensor)
+            for arg in node.all_input_nodes):
+        return {None}
+    return {
+        t.untyped_storage() if t.layout == torch.strided else None
+        for t in tree_leaves(value) if isinstance(t, torch.Tensor)
+    }
+
+
+def add_norm_aliases(
+        graph: Graph,
+        writes: dict[Node, tuple[Node, Node]]) -> dict[Node, tuple[bool, bool]]:
+    """Find live aliases of the hidden and residual operands before any rewrite."""
+    if not writes:
+        return {}
+    live: dict[Node, set[torch.UntypedStorage | None]] = {}
+    readers: dict[torch.UntypedStorage | None, set[Node]] = defaultdict(set)
+    aliases = {}
+
+    def may_have_alias(operand: Node, write: Node) -> bool:
+        if operand.op == "get_attr":
+            return True
+        value = _example_value(operand)
+        if not isinstance(value, torch.Tensor):
+            return operand.op != "placeholder" or any(user < write
+                                                      for user in operand.users)
+        if value.layout != torch.strided or readers[None]:
+            return True
+        return any(other is not operand
+                   for other in readers[value.untyped_storage()])
+
+    def mark_live(node: Node) -> None:
+        if node not in live:
+            live[node] = _storages(node)
+            for storage in live[node]:
+                readers[storage].add(node)
+
+    # Callers can observe writes through views of inputs and module state
+    # even after the last FX use of the base tensor.
+    for node in graph.nodes:
+        if node.op in ("placeholder", "get_attr"):
+            mark_live(node)
+
+    # Walk backward from the last use of each value to its definition.
+    for node in reversed(graph.nodes):
+        for storage in live.pop(node, ()):
+            readers[storage].remove(node)
+        if node in writes:
+            hidden, residual = writes[node]
+            if hidden is residual or _storages(hidden) & _storages(residual):
+                aliases[node] = (True, True)
+            else:
+                aliases[node] = (may_have_alias(hidden, node),
+                                 may_have_alias(residual, node))
+        for arg in node.all_input_nodes:
+            mark_live(arg)
+    return aliases
 
 
 def is_call_function(node: Node, target: Union[List[Callable], Callable]):

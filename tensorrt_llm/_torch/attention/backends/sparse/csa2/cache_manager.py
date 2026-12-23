@@ -179,10 +179,11 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SpeculativeConfig
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, KvCacheConfig, SpeculativeConfig
     from tensorrt_llm.mapping import Mapping
 
     from .....pyexecutor.llm_request import LlmRequest
+    from ..dsa.throwaway_topk import ThrowawayPrefillTopK
 
 
 def _get_replay_capture_window(
@@ -205,7 +206,10 @@ def _get_replay_capture_window(
         return 0
     if spec_config is None:
         return layout.window_size
-    if not (spec_config.spec_dec_mode.is_dspark() and spec_config.draft_is_embedded_in_target):
+    if not spec_config.spec_dec_mode.is_dspark():
+        return 0
+    dspark_config: DSparkDecodingConfig = spec_config
+    if not dspark_config.draft_is_embedded_in_target:
         return 0
     return max(layout.window_size, pretrained_config.sliding_window)
 
@@ -346,6 +350,8 @@ class CSA2CacheManager(KVCacheManagerV2):
     SWA belongs to the uncompressed family regardless of the layer's GLOBAL ratio.
     """
 
+    # Full layers on the model stream share one prewarmed workspace per cache.
+    throwaway_topk: ThrowawayPrefillTopK | None = None
     _changed_uploader: HostUploader | None = None
 
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
@@ -538,7 +544,9 @@ class CSA2CacheManager(KVCacheManagerV2):
                 optional_pages = sum(policies[lc] == ReusePolicy.OPTIONAL for lc in members)
                 names = sorted({ReusePolicy(policies[lc]).name for lc in members})
                 slot_bytes = sum(
-                    stats.slot_sizes if hasattr(stats, "slot_sizes") else stats.slot_size
+                    stats.slot_sizes
+                    if hasattr(stats, "slot_sizes")
+                    else getattr(stats, "slot_size")
                 )
                 logger.info(
                     f"DeepSeek-V4.1 KV pool: tier={tier}, group={group}, policy={names}, "
@@ -582,7 +590,11 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     def _resume_context_cache(self, req: LlmRequest, cache) -> bool:
         """Select Encoder reuse before the normal context-cache activation."""
-        from .....pyexecutor.ced_replay import EncoderCheckpoint, EncoderReplay
+        from .....pyexecutor.ced_replay import (
+            EncoderCheckpoint,
+            EncoderReplay,
+            encoder_replay_tokens,
+        )
 
         if self._encoder_replay_enabled and req.is_disagg_generation_init_state:
             groups = [
@@ -698,7 +710,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         if replay_start is not None and replay_start < reused:
             logger.debug(
                 f"DeepSeek-V4.1 encoder checkpoint restored: S={replay_start}, "
-                f"P={reused}; encoder replay rows={req.py_ced_replay.num_tokens}"
+                f"P={reused}; encoder replay rows={encoder_replay_tokens(req)}"
             )
         elif restore:
             label = (
@@ -713,7 +725,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         elif available and req.prompt_len - reused < self._decoder_replay_window:
             logger.debug(
                 f"DeepSeek-V4.1 encoder snapshot bypassed: P={reused}, "
-                f"suffix={req.prompt_len - reused}; encoder replay rows={req.py_ced_replay.num_tokens}"
+                f"suffix={req.prompt_len - reused}; encoder replay rows={encoder_replay_tokens(req)}"
             )
         return True
 

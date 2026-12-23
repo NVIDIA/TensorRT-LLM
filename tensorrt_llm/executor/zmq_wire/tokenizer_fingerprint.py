@@ -11,8 +11,6 @@ import os
 from collections.abc import Mapping, Sized
 from pathlib import Path
 
-from google.protobuf.message import Message as ProtoMessage
-
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
 __all__ = [
@@ -66,7 +64,7 @@ class LocalTokenizerFingerprint:
     files_sha256: bytes
     file_hashes: tuple[tuple[str, str], ...] = ()
 
-    def to_proto(self) -> ProtoMessage:
+    def to_proto(self) -> pb.capabilities_pb2.TokenizerFingerprint:
         msg = pb.capabilities_pb2.TokenizerFingerprint(
             vocab_size=self.vocab_size,
             eos_token_ids=list(self.eos_token_ids),

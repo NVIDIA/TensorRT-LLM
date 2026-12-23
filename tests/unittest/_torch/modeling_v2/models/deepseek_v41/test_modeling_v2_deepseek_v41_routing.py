@@ -283,6 +283,12 @@ CASES = [
           env={"TRTLLM_V41_BOUNDED_REPLAY_TOKENS": "512"}),
     _case("tep8-trtllm-backend", "tep8", args=dict(moe_config={"backend": "TRTLLM"})),
     _case("dep8-megamoe", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True), args=_megamoe(max_num_tokens=1280)),
+    _case("dep8-megamoe-fp8-override", "dep8", args=_megamoe(),
+          env={"MEGAMOE_COMBINE_FORMAT": "32e4m3xe8m0"},
+          pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2304))),
+    _case("dep8-megamoe-fp4-override", "dep8", args=_megamoe(megamoe_fuse_shared_expert=True),
+          env={"MEGAMOE_COMBINE_FORMAT": "16e2m1xbf16"},
+          pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2176))),
     _case("dep8-megamoe-fused-shared-expert", "dep8", args=_megamoe(megamoe_fuse_shared_expert=True),
           pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2304))),
     _case("dep32-megamoe-gen-b-balancer", "dep32", args=_megamoe(load_balancer=_GEN_B_BALANCER),
@@ -407,8 +413,14 @@ CASES = [
     _case("megamoe-slots-not-multiple", "dep8", "num_slots 390", args=_megamoe(load_balancer={"num_slots": 390})),
     _case("megamoe-moe-cap-below-engine-cap", "dep8", "moe_config.max_num_tokens 1024 below max_num_tokens 1280",
           args=_megamoe(max_num_tokens=1024)),
-    _case("megamoe-combine-format-env", "dep8", "MEGAMOE_COMBINE_FORMAT", args=_megamoe(),
-          env={"MEGAMOE_COMBINE_FORMAT": "32e4m3xe8m0"}),
+    _case("megamoe-invalid-combine-format", "dep8", "MEGAMOE_COMBINE_FORMAT", args=_megamoe(),
+          env={"MEGAMOE_COMBINE_FORMAT": "invalid"}),
+    _case("megamoe-fp4-partial-shared-tile", "dep8", "moe_intermediate_size 2240",
+          args=_megamoe(megamoe_fuse_shared_expert=False, use_low_precision_moe_combine=True),
+          pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2240))),
+    _case("megamoe-fp4-two-shared-experts", "dep8", "n_shared_experts 2",
+          args=_megamoe(megamoe_fuse_shared_expert=False, use_low_precision_moe_combine=True),
+          pretrained=lambda: _config(dict(n_shared_experts=2, moe_intermediate_size=2304))),
     _case("megamoe-unfusable-shared-expert", "dep8", "megamoe_fuse_shared_expert with n_shared_experts 2",
           args=_megamoe(megamoe_fuse_shared_expert=True),
           pretrained=lambda: _config(dict(n_shared_experts=2, moe_intermediate_size=2304))),
@@ -501,6 +513,7 @@ def test_routing(case, monkeypatch):
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 
     monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: case["mnnvl"]))
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
     for name, value in case["env"].items():
         monkeypatch.setenv(name, value)
     config = _model_config(case)

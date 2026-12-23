@@ -372,6 +372,9 @@ class RuntimeHooks:
     merge_tuned_tactics_across_ranks: bool = False
     # Stage one-model MTP batches with padding, admissions and same-bucket request changes.
     steady_decode_prepare: bool = False
+    # None skips the multi-step protocol. Participating models report their
+    # local opt-in so TP ranks can agree before graph capture and scheduling.
+    multistep_decode_graph: Optional[bool] = None
     # Streaming: also emit a response on decoding iterations 2..N, so the first
     # counted text reaches the client one step after the first token instead of
     # one stream interval later (a reasoning parser holds a leading reasoning
@@ -448,7 +451,7 @@ class RuntimeHooks:
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
     # engine's default margin (1 GiB). The KV cache budget does not change.
     torch_mem_safety_margin: Optional[int] = None
-    # With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0), the
+    # With long-prefill demotion enabled by config or environment, the
     # KV cache manager V2 scheduler classifies context requests by the prefix cache rather than
     # the router's estimate alone: an estimate above the threshold is checked once against the
     # radix tree (read-only probe), a request that already holds its cache is judged by its exact

@@ -671,10 +671,9 @@ class BlobBackend:
 
     def _checked_group_rows(self, group: LayerGroupRows) -> _GroupRows:
         where = f"layer group {group.layer_group_index}"
-        if group.object_keys is None or group.addresses is None or group.region_index is None:
-            raise InvalidSubmission(f"{where}: rows need object keys, addresses and a region")
+        if group.object_keys is None:
+            raise InvalidSubmission(f"{where}: rows need object keys")
         keys = np.asarray(group.object_keys)
-        addresses = np.asarray(group.addresses)
         rows = len(group)
         if keys.dtype != np.uint8 or keys.ndim != 2 or keys.shape[0] != rows or keys.shape[1] == 0:
             raise InvalidSubmission(
@@ -682,21 +681,55 @@ class BlobBackend:
                 f"{keys.shape}"
             )
         keys = np.ascontiguousarray(keys)  # one key twice is allowed: _call_bounds cuts there
+        slots = getattr(group, "slots", None)
+        indices = getattr(group, "region_indices", None)
+        if slots is not None or indices is not None:
+            if slots is None or not isinstance(indices, tuple) or len(indices) != 1:
+                raise InvalidSubmission(f"{where}: blob rows need slots in exactly one region")
+            region_index = indices[0]
+            if (
+                not isinstance(region_index, (int, np.integer))
+                or region_index not in self._binding.served_region_indices
+            ):
+                raise InvalidSubmission(f"{where}: region {region_index} is not registered")
+            slots = np.asarray(slots)
+            if slots.dtype != np.int64 or slots.shape != (rows,):
+                raise InvalidSubmission(f"{where}: slots must be int64 [{rows}]")
+            region = self._regions[region_index]
+            # Check the range with Python integers before NumPy can wrap an address.
+            base, stride = int(region.address), int(region.slot_bytes)
+            last = np.iinfo(np.int64).max
+            if not 0 <= base <= last or not 0 < stride <= last:
+                raise InvalidSubmission(f"{where}: invalid region address or slot size")
+            if rows:
+                max_slot = int(slots.max())
+                if slots.min() < 0 or max_slot >= region.slot_count:
+                    raise InvalidSubmission(f"{where}: a slot is outside its region")
+                if base + (max_slot + 1) * stride - 1 > last:
+                    raise InvalidSubmission(f"{where}: a slot address exceeds int64")
+            return _GroupRows(keys, base + slots * stride, region_index)
+
+        # The staging lender supplies virtual addresses directly.
+        row_addresses = getattr(group, "addresses", None)
+        region_index = getattr(group, "region_index", None)
+        if row_addresses is None or region_index is None:
+            raise InvalidSubmission(f"{where}: rows need addresses and a region")
+        addresses = np.asarray(row_addresses)
         if addresses.dtype != np.int64 or addresses.shape != (rows,):
             raise InvalidSubmission(
                 f"{where}: addresses must be int64 [{rows}], got {addresses.dtype} "
                 f"{addresses.shape}"
             )
         # Refused, never skipped: the driver must not be handed memory it never registered.
-        if group.region_index not in self._binding.served_region_indices:
-            raise InvalidSubmission(f"{where}: region {group.region_index} is not registered")
-        region = self._regions[group.region_index]
+        if region_index not in self._binding.served_region_indices:
+            raise InvalidSubmission(f"{where}: region {region_index} is not registered")
+        region = self._regions[region_index]
         # Known limit: numpy lets go of the GIL for arrays of more than about 500 elements, so a
         # group that large may wait here behind a busy thread.
         slot, misalignment = np.divmod(addresses - region.address, region.slot_bytes)
         if np.any((slot < 0) | (slot >= region.slot_count) | (misalignment != 0)):
             raise InvalidSubmission(f"{where}: an address is not a slot of its region")
-        return _GroupRows(keys, addresses, group.region_index)
+        return _GroupRows(keys, addresses, region_index)
 
     def _call_ranges(self, groups: list[_GroupRows]) -> list[tuple[int, int, int]]:
         """``(group position, start, stop)`` of each call: one per group, split where the driver

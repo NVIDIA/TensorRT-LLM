@@ -456,6 +456,10 @@ class AsyncQueue:
     def empty(self) -> bool:
         return not self._q
 
+    def qsize(self) -> int:
+        """Return the number of items available at this instant."""
+        return len(self._q)
+
     def put(self, item) -> None:
         self._q.append(item)
         self._event.set()

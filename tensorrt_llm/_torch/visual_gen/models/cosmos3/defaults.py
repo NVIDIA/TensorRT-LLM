@@ -439,7 +439,7 @@ COSMOS3_DEFAULT_CONDITION_VIDEO_KEEP = "first"
 
 
 def _normalize_condition_video_latent_indexes(
-    indexes: Iterable[int] | None,
+    indexes: Iterable[int | float] | None,
 ) -> tuple[int, ...]:
     if indexes is None:
         return COSMOS3_DEFAULT_CONDITION_VIDEO_LATENT_INDEXES
@@ -452,7 +452,7 @@ def _normalize_condition_video_latent_indexes(
                 f"Cosmos3 condition_video_latent_indexes must be integers, got {index!r}."
             )
         if isinstance(index, float):
-            if not index.is_integer():
+            if not float(index).is_integer():
                 raise ValueError(
                     f"Cosmos3 condition_video_latent_indexes must be integers, got {index!r}."
                 )

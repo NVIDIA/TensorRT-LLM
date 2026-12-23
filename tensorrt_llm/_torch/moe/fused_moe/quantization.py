@@ -4321,9 +4321,10 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             fc2_input_scale_b12x = None
             input_global_scale_b12x = None
         else:
-            fc2_input_scale_b12x = (1.0 / module.fc2_input_scale).to(
-                torch.float32)
-            input_global_scale_b12x = (1.0 / module.fc31_input_scale).to(
+            fc31_input_scale: torch.Tensor = module.fc31_input_scale
+            fc2_input_scale: torch.Tensor = module.fc2_input_scale
+            fc2_input_scale_b12x = (1.0 / fc2_input_scale).to(torch.float32)
+            input_global_scale_b12x = (1.0 / fc31_input_scale).to(
                 torch.float32).expand(num_local_experts).contiguous()
             w2_alpha_b12x = w2_w_scale_2 * fc2_input_scale_b12x
 
