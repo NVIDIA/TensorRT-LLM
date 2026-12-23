@@ -4963,19 +4963,21 @@ class TestGenHandoffSeat:
         assert sched._stalled_schedules == 0
 
     @pytest.mark.parametrize(
-        "tiered, fits, pending_init, pauses",
+        "tiered, fits, pending_init, pauses, handoff",
         [
-            (False, True, False, 1),
-            (False, True, True, 1),
-            (False, False, False, 1),
-            (True, True, False, 1),
-            (True, True, True, 2),
-            (True, False, False, 1),
-            (True, False, True, 2),
+            (False, True, False, 1, True),
+            (False, True, True, 1, True),
+            (False, False, False, 1, True),
+            (True, True, False, 1, True),
+            (True, True, True, 2, True),
+            (True, False, False, 1, True),
+            (True, False, True, 2, True),
+            (True, True, False, 1, False),
+            (True, False, True, 2, False),
         ],
     )
     def test_retry_paused_holder_before_failing_blocked_decode(
-        self, tiered, fits, pending_init, pauses
+        self, tiered, fits, pending_init, pauses, handoff
     ):
         from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
             GenPreemption,
@@ -5001,12 +5003,14 @@ class TestGenHandoffSeat:
         )
         for req in requests:
             mgr.kv_cache_map[req.py_request_id].is_active = True
+        # Prefetch adds an admission slot without reserving a handoff seat.
+        batch_size = capacity if handoff else forward
         sched = make_scheduler(
-            mgr, max_batch_size=capacity, gen_handoff_seat=True, enable_recompute_pause=False
+            mgr, max_batch_size=batch_size, gen_handoff_seat=handoff, enable_recompute_pause=False
         )
         sched._DEADLOCK_STALL_ITERS = 1
         policy = GenPreemption(
-            GenPreemptionConfig(tpot_budget=0.1), capacity, forward_capacity=forward
+            GenPreemptionConfig(tpot_budget=0.1), batch_size, forward_capacity=forward
         )
         policy.observe(requests, 0.0)
         for req in requests[forward:]:

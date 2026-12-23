@@ -2353,7 +2353,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             or scheduled_encoder
             or disagg_candidates
             # A full lower tier can let the same decode resume and suspend forever.
-            or (evicted and not self._gen_handoff_seat)
+            or (evicted and not (self._gen_handoff_seat or self._gen_preemption_enabled))
             or recompute_paused
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
@@ -2476,13 +2476,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._handoff_last_attempt[key] = self._sched_iter
 
         if self._gen_preemption_enabled:
-            # With a lower tier a failed handoff decode can suspend itself
-            # and stop the pass without entering the GPU-only blocked set.
-            # A paused holder may still fit its current page.
+            # Both handoff and GEN prefetch can fill admission without
+            # filling the forward. A tiered STOP leaves the same opportunity
+            # to resume a resident on its current page as a GPU-only refusal.
             retry = bool(
                 self._gen_paused_ids
                 and not made_progress
-                and (kv_blocked or (self._gen_handoff_seat and stalled_gen is not None))
+                and (kv_blocked or stalled_gen is not None)
             )
             # A retry resumes at least one holder and cannot pause another
             # until a forward runs. Only a shrinking queue earns another try.
