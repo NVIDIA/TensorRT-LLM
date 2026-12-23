@@ -329,6 +329,32 @@ def is_disagg_enabled(
             and cache_transceiver_config.backend is not None)
 
 
+def get_kv_cache_bounce_reserve_bytes(
+        cache_transceiver_config: Optional[CacheTransceiverConfig]) -> int:
+    """Device bytes to reserve for the Python NIXL transfer-agent bounce buffer.
+
+    ``create_kv_cache_transceiver`` allocates the C++ ``BounceArena`` and
+    ``ExecPool`` device scratch after KV cache sizing completes, so reserving
+    their footprint keeps ``kv_cache_bounce_size_mb`` from oversubscribing GPU
+    memory. Returns 0 when bounce is disabled or the C++ transceiver is used.
+    """
+    if not is_disagg_enabled(cache_transceiver_config):
+        return 0
+    bounce_mb = int(
+        getattr(cache_transceiver_config, "kv_cache_bounce_size_mb", 0) or 0)
+    if bounce_mb <= 0:
+        return 0
+    backend, runtime = _resolve_disagg_transceiver_route(
+        cache_transceiver_config)
+    if (backend, runtime) != ("NIXL", "PYTHON"):
+        return 0
+    from ..disaggregation.nixl.bounce_knobs import estimate_bounce_device_bytes
+
+    bounce_params = getattr(cache_transceiver_config, "agent_bounce_params",
+                            None)
+    return estimate_bounce_device_bytes(bounce_mb, bounce_params)
+
+
 def _require_python_nixl(model: str,
                          config: Optional[CacheTransceiverConfig]) -> None:
     backend, runtime = _resolve_disagg_transceiver_route(config)
@@ -1343,6 +1369,7 @@ class KvCacheCreator:
     # Paired-reuse protocol flag. ``build_managers`` resolves it once and hands
     # it to both constructors; the managers must not re-derive it.
     _joint_kv_cache_reuse = False
+    _cache_transceiver_config: Optional[CacheTransceiverConfig] = None
     _gen_preemption_headroom: int = 0
     _encoder_profile_output: Optional[torch.Tensor] = None
     _encoder_transient_bytes: int = 0
@@ -2403,7 +2430,13 @@ class KvCacheCreator:
                 "activations. Set kv_cache_config.max_tokens or "
                 "max_gpu_total_bytes to override.")
         free_mem, _total = torch.cuda.mem_get_info()
-        budget_bytes = int(free_mem * fraction)
+        bounce_reserve = get_kv_cache_bounce_reserve_bytes(
+            self._cache_transceiver_config)
+        if bounce_reserve > 0:
+            logger.info(
+                f"Helix CP: reserving {bounce_reserve / GB:.2f} GiB for the "
+                "NIXL transfer-agent bounce buffer.")
+        budget_bytes = int((free_mem - bounce_reserve) * fraction)
         if budget_bytes <= 0:
             raise ValueError(
                 "Helix CP: fraction-based KV sizing found no usable free "
@@ -2596,6 +2629,14 @@ class KvCacheCreator:
                 f"Reserving {penalty_workspace_reserve / GB:.2f} GiB for the penalty "
                 "workspace of the overlap-headroom seats, which is allocated on "
                 "the first penalized request.")
+
+        bounce_reserve = get_kv_cache_bounce_reserve_bytes(
+            self._cache_transceiver_config)
+        peak_memory += bounce_reserve
+        if bounce_reserve:
+            logger.info(
+                f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
+                "transfer-agent bounce buffer allocated after KV cache sizing.")
 
         # calculate max memory from peak memory and free gpu memory fraction
         before_fraction, fraction_budget = self._cal_max_memory(

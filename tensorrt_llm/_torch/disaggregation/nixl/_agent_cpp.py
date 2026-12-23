@@ -248,6 +248,9 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         )
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
+        self._agent_buffer_size_mb = agent_buffer_size_mb
+        self._bounce_registered = False
+        self._register_bounce_memory()
         logger.info(
             f"BindingsNixlTransferAgent init: agent={name} "
             f"use_prog_thread={use_prog_thread} num_threads={num_threads} "
@@ -262,13 +265,43 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
         )
 
+    _agent_buffer_size_mb: int = 0
+    _bounce_registered: bool = False
+
+    def _register_bounce_memory(self) -> None:
+        """Register live C++ bounce allocations with the GPU memory monitor."""
+        if not self.bounce_enabled:
+            return
+        device_id = self.bounce_device_id
+        if device_id < 0:
+            try:
+                import torch
+
+                device_id = torch.cuda.current_device() if torch.cuda.is_available() else 0
+            except Exception:
+                device_id = 0
+        from tensorrt_llm._torch.memory.monitor.providers import (
+            NixlBounceProvider,
+            register_component,
+        )
+
+        register_component(NixlBounceProvider, self, device_id)
+        self._bounce_registered = True
+
     def shutdown(self):
         cpp_agent = getattr(self, "_cpp_agent", None)
-        if cpp_agent is None:
-            return
-        # Null out first so a re-entrant call after a raise is a no-op; errors propagate.
-        self._cpp_agent = None
-        cpp_agent.shutdown()
+        try:
+            if cpp_agent is None:
+                return
+            # Null out first so a re-entrant call after a raise is a no-op; errors propagate.
+            self._cpp_agent = None
+            cpp_agent.shutdown()
+        finally:
+            if getattr(self, "_bounce_registered", False):
+                self._bounce_registered = False
+                from tensorrt_llm._torch.memory.monitor.providers import unregister_providers_of
+
+                unregister_providers_of(self)
 
     def __enter__(self):
         return self
@@ -302,7 +335,43 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
     @property
     def bounce_enabled(self) -> bool:
         """Whether the NIXL bounce v2 fast path is active on this agent."""
-        return self._cpp_agent.bounce_enabled
+        cpp_agent = getattr(self, "_cpp_agent", None)
+        if cpp_agent is None:
+            return False
+        return cpp_agent.bounce_enabled is True
+
+    @property
+    def bounce_arena_bytes(self) -> int:
+        """Device bytes allocated for the C++ bounce arena (0 when inactive or shut down)."""
+        cpp_agent = getattr(self, "_cpp_agent", None)
+        if cpp_agent is None or cpp_agent.bounce_enabled is not True:
+            return 0
+        size = getattr(cpp_agent, "bounce_arena_bytes", None)
+        if isinstance(size, int) and not isinstance(size, bool):
+            return size
+        return max(0, int(getattr(self, "_agent_buffer_size_mb", 0))) << 20
+
+    @property
+    def bounce_exec_device_bytes(self) -> int:
+        """Device scratch bytes allocated by the bounce ExecPool (0 when inactive or zero-copy)."""
+        cpp_agent = getattr(self, "_cpp_agent", None)
+        if cpp_agent is None or cpp_agent.bounce_enabled is not True:
+            return 0
+        size = getattr(cpp_agent, "bounce_exec_device_bytes", None)
+        if isinstance(size, int) and not isinstance(size, bool):
+            return size
+        return 0
+
+    @property
+    def bounce_device_id(self) -> int:
+        """CUDA device ordinal owning the bounce allocations, or -1 when inactive."""
+        cpp_agent = getattr(self, "_cpp_agent", None)
+        if cpp_agent is None or cpp_agent.bounce_enabled is not True:
+            return -1
+        dev = getattr(cpp_agent, "bounce_device_id", None)
+        if isinstance(dev, int) and not isinstance(dev, bool):
+            return dev
+        return -1
 
     def set_scatter_order_stream(self, stream_handle: int) -> bool:
         """Order bounce receive scatters on the CUDA stream ``stream_handle`` (0 = private streams).

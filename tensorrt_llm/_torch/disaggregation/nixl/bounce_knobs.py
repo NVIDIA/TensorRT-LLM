@@ -71,3 +71,115 @@ def effective_agent_bounce_params(params) -> dict:
     }
     merged.update(params or {})
     return merged
+
+
+_DEFAULT_MAX_CHUNK_SIZE_BYTES = 32 << 20
+_DEFAULT_COPY_STREAM_COUNT = 8
+_MAX_COPY_STREAM_COUNT = 64
+_MAX_UINT32 = (1 << 32) - 1
+_PLAN_ENTRY_BYTES = 20  # 2 * sizeof(uint64_t) + sizeof(uint32_t)
+
+
+def _parse_bounce_bool(raw: str) -> bool | None:
+    val = str(raw).strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return False
+    if val in ("1", "true", "yes", "on"):
+        return True
+    return None
+
+
+def _parse_bounce_bytes(raw: str) -> int | None:
+    s = str(raw).strip().lower()
+    if not s or not s[0].isdigit():
+        return None
+    idx = 0
+    while idx < len(s) and s[idx].isdigit():
+        idx += 1
+    num = int(s[:idx])
+    suffix = s[idx:]
+    multipliers = {
+        "": 1,
+        "b": 1,
+        "k": 1 << 10,
+        "kb": 1 << 10,
+        "kib": 1 << 10,
+        "m": 1 << 20,
+        "mb": 1 << 20,
+        "mib": 1 << 20,
+        "g": 1 << 30,
+        "gb": 1 << 30,
+        "gib": 1 << 30,
+    }
+    mult = multipliers.get(suffix)
+    if mult is None:
+        return None
+    return num * mult
+
+
+def _parse_bounce_u32(raw: str, *, max_value: int = _MAX_UINT32) -> int | None:
+    s = str(raw).strip()
+    if not s or not s.isascii() or not s.isdigit():
+        return None
+    val = int(s)
+    if val == 0 or val > max_value:
+        return None
+    return val
+
+
+def estimate_bounce_device_bytes(
+    agent_buffer_size_mb: int,
+    agent_bounce_params: dict | None = None,
+) -> int:
+    """Estimate GPU device bytes allocated by C++ ``BounceArena`` and ``ExecPool``.
+
+    Follows the same precedence (``agent_bounce_params`` > ``TRTLLM_NIXL_BOUNCE_*`` >
+    built-in defaults) and chunk-size clamping as ``NixlTransferAgent::maybeInitBounce``.
+    """
+    if agent_buffer_size_mb <= 0:
+        return 0
+    arena_bytes = int(agent_buffer_size_mb) << 20
+    params = effective_agent_bounce_params(agent_bounce_params)
+
+    use_zero_copy = True
+    env_zc = os.environ.get("TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS")
+    if env_zc:
+        parsed = _parse_bounce_bool(env_zc)
+        if parsed is not None:
+            use_zero_copy = parsed
+    if "use_zero_copy_arguments" in params:
+        parsed = _parse_bounce_bool(params["use_zero_copy_arguments"])
+        if parsed is not None:
+            use_zero_copy = parsed
+
+    if use_zero_copy:
+        return arena_bytes
+
+    max_chunk = _DEFAULT_MAX_CHUNK_SIZE_BYTES
+    env_chunk = os.environ.get("TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES")
+    if env_chunk:
+        parsed_bytes = _parse_bounce_bytes(env_chunk)
+        if parsed_bytes:
+            max_chunk = parsed_bytes
+    if "max_chunk_size" in params:
+        parsed_bytes = _parse_bounce_bytes(params["max_chunk_size"])
+        if parsed_bytes:
+            max_chunk = parsed_bytes
+    max_chunk = min(max_chunk, arena_bytes, _MAX_UINT32)
+
+    copy_streams = _DEFAULT_COPY_STREAM_COUNT
+    env_streams = os.environ.get("TRTLLM_NIXL_BOUNCE_COPY_STREAM_COUNT")
+    if env_streams:
+        parsed_u32 = _parse_bounce_u32(env_streams, max_value=_MAX_COPY_STREAM_COUNT)
+        if parsed_u32 is not None:
+            copy_streams = parsed_u32
+    if "copy_stream_count" in params:
+        parsed_u32 = _parse_bounce_u32(
+            params["copy_stream_count"], max_value=_MAX_COPY_STREAM_COUNT
+        )
+        if parsed_u32 is not None:
+            copy_streams = parsed_u32
+
+    max_descs = max(1024, max_chunk // 256)
+    exec_scratch_bytes = copy_streams * max_descs * _PLAN_ENTRY_BYTES
+    return arena_bytes + exec_scratch_bytes

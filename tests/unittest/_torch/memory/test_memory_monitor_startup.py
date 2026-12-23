@@ -516,7 +516,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
-    def size(skip_est: bool):
+    def size(skip_est: bool, *, cache_transceiver_config=None):
         model_engine = Mock()
         model_engine.model.model_config.attn_backend = "TRTLLM"
         model_engine.model.model_config.is_encoder_decoder = False
@@ -538,11 +538,14 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                 kv_cache_config=KvCacheConfig(
                     free_gpu_memory_fraction=0.75, max_gpu_total_bytes=100
                 ),
-                llm_args=Mock(cache_transceiver_config=None, enable_chunked_prefill=False),
+                llm_args=Mock(
+                    cache_transceiver_config=cache_transceiver_config,
+                    enable_chunked_prefill=False,
+                ),
                 speculative_config=None,
                 sparse_attention_config=None,
                 profiling_stage_data=None,
-                is_disagg=False,
+                is_disagg=cache_transceiver_config is not None,
             )
         creator._skip_est = skip_est
         creator._sparse_attention_config = SimpleNamespace(algorithm="deepseek_v4")
@@ -606,6 +609,31 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     # Without a profiled forward pass the "peak" is only current usage: no plan.
     size(skip_est=True)
     assert startup.render_plan_lines(startup.memory_plan(), device_used=624, kv_capacity=100) == []
+
+    # When Python NIXL bounce is configured, configure_kv_cache_capacity deducts
+    # the bounce buffer before applying free_gpu_memory_fraction.
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    bounce_cfg = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=1,
+    )
+    startup.clear()
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util.get_kv_cache_bounce_reserve_bytes",
+        return_value=23,
+    ) as mock_bounce:
+        size(skip_est=False, cache_transceiver_config=bounce_cfg)
+    mock_bounce.assert_called_once_with(bounce_cfg)
+    bounce_plan = startup.memory_plan()
+    assert bounce_plan is not None and bounce_plan.budget is not None
+    assert bounce_plan.budget.before_fraction == detail.before_fraction - 23
+    assert (
+        bounce_plan.non_kv_peak
+        == 1024 - bounce_plan.budget.before_fraction + indexer + bounce_plan.budget.context_mla
+    )
+    assert any(", other " in line for line in bounce_plan.budget.render())
 
 
 @pytest.mark.cpu_only

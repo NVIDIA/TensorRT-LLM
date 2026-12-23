@@ -433,6 +433,36 @@ bool NixlTransferAgent::setScatterOrderStream(std::uintptr_t stream)
     }
     return mBounce->transport->setScatterOrderStream(reinterpret_cast<cudaStream_t>(stream));
 }
+
+std::size_t NixlTransferAgent::getBounceArenaBytes() const
+{
+    if (mShutdown.load())
+    {
+        return 0;
+    }
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return (mBounce && mBounce->arena) ? mBounce->arena->allocatedBytes() : 0;
+}
+
+std::size_t NixlTransferAgent::getBounceExecDeviceBytes() const
+{
+    if (mShutdown.load())
+    {
+        return 0;
+    }
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return (mBounce && mBounce->exec) ? mBounce->exec->deviceScratchBytes() : 0;
+}
+
+int NixlTransferAgent::getBounceDeviceId() const
+{
+    if (mShutdown.load())
+    {
+        return -1;
+    }
+    std::shared_lock<std::shared_mutex> lock(mLock);
+    return mBounce ? mBounce->deviceId : -1;
+}
 #else  // !TLLM_BOUNCE_V2 — bounce not built; the member stays null; the stubs warn or throw as documented.
 namespace bounce
 {
@@ -476,6 +506,21 @@ bool NixlTransferAgent::shouldUseBounce(TransferRequest const&) const
 bool NixlTransferAgent::setScatterOrderStream(std::uintptr_t)
 {
     return false;
+}
+
+std::size_t NixlTransferAgent::getBounceArenaBytes() const
+{
+    return 0;
+}
+
+std::size_t NixlTransferAgent::getBounceExecDeviceBytes() const
+{
+    return 0;
+}
+
+int NixlTransferAgent::getBounceDeviceId() const
+{
+    return -1;
 }
 #endif // TLLM_BOUNCE_V2
 

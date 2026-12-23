@@ -40,7 +40,14 @@ from tensorrt_llm.logger import logger
 
 from .. import pools
 from ..schema import GROUP_OF, Basis, Category, Entry, Placement, Source
-from .comm import IpcMemoryProvider, McastAllReduceProvider, NcclWindowProvider, SymmMemProvider
+from .comm import (
+    EncoderStagingProvider,
+    IpcMemoryProvider,
+    McastAllReduceProvider,
+    NcclWindowProvider,
+    NixlBounceProvider,
+    SymmMemProvider,
+)
 from .components import ComponentProvider
 from .misc import (
     DeepEpProvider,
@@ -60,6 +67,7 @@ __all__ = [
     "DwdpExpertWeightsProvider",
     "DwdpPagePoolProvider",
     "DwdpUnreleasedPagesProvider",
+    "EncoderStagingProvider",
     "ExecutorToken",
     "IpcMemoryProvider",
     "McastAllReduceProvider",
@@ -69,6 +77,7 @@ __all__ = [
     "NOT_MONITORED",
     "NativeMemoryProvider",
     "NcclWindowProvider",
+    "NixlBounceProvider",
     "SymmMemProvider",
     "begin_executor",
     "building_executor",
@@ -420,6 +429,7 @@ def default_providers() -> list[MonitorProvider]:
         MnnvlProvider(),
         McastAllReduceProvider(),
         IpcMemoryProvider(),
+        EncoderStagingProvider(),
         NcclWindowProvider(),
         NativeMemoryProvider(),
         DwdpUnreleasedPagesProvider(),

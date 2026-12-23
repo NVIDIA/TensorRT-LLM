@@ -59,6 +59,7 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
                 // Device staging for the H2D'd plan arrays; under zero-copy the kernel reads them
                 // from hostPinnedDev and this buffer would never be touched.
                 TLLM_CUDA_CHECK(cudaMalloc(&c.scratch, scratchBytes));
+                mDeviceScratchBytes += scratchBytes;
             }
             // Map the pinned buffer when kernels should read plan arrays in place without an H2D copy.
             TLLM_CUDA_CHECK(cudaHostAlloc(
@@ -112,6 +113,7 @@ void ExecPool::destroyContexts()
     }
     mCtxs.clear();
     mFree.clear();
+    mDeviceScratchBytes = 0;
 }
 
 ExecCtx* ExecPool::tryAcquire()

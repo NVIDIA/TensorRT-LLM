@@ -63,6 +63,7 @@ from tensorrt_llm._torch.pyexecutor._util import (
     KvCacheCreator,
     compute_max_num_sequences,
     create_torch_sampler_args,
+    get_kv_cache_bounce_reserve_bytes,
     get_overlap_headroom_penalty_workspace_bytes,
     get_penalty_store,
     is_disagg_enabled,
@@ -1005,6 +1006,85 @@ def test_seq_slot_manager_seats_the_request_once_its_transfer_completes():
     assert request.seq_slot is not None
     assert request.py_seq_slot == request.seq_slot
     assert manager.slot_manager.get_slot(7) == request.seq_slot
+
+
+def test_kv_cache_bounce_reserve_matches_route_and_exec_pool_knobs(monkeypatch):
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    for env_var in (
+        "TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS",
+        "TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES",
+        "TRTLLM_NIXL_BOUNCE_COPY_STREAM_COUNT",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    assert get_kv_cache_bounce_reserve_bytes(None) == 0
+    assert (
+        get_kv_cache_bounce_reserve_bytes(
+            CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="PYTHON", kv_cache_bounce_size_mb=0
+            )
+        )
+        == 0
+    )
+    # C++ transceiver ignores kv_cache_bounce_size_mb, so it must reserve 0.
+    assert (
+        get_kv_cache_bounce_reserve_bytes(
+            CacheTransceiverConfig(
+                backend="NIXL", transceiver_runtime="CPP", kv_cache_bounce_size_mb=512
+            )
+        )
+        == 0
+    )
+    # Python NIXL with default zero-copy arguments reserves the arena bytes.
+    assert get_kv_cache_bounce_reserve_bytes(
+        CacheTransceiverConfig(
+            backend="NIXL", transceiver_runtime="PYTHON", kv_cache_bounce_size_mb=512
+        )
+    ) == (512 << 20)
+
+    # Disabling zero-copy arguments adds copy_stream_count * max(1024, max_chunk // 256) * 20.
+    cfg_scratch = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=256,
+        agent_bounce_params={
+            "use_zero_copy_arguments": "0",
+            "max_chunk_size": "32MB",
+            "copy_stream_count": "4",
+        },
+    )
+    expected_scratch = 4 * ((32 << 20) // 256) * 20
+    assert get_kv_cache_bounce_reserve_bytes(cfg_scratch) == (256 << 20) + expected_scratch
+
+    # Env vars apply when not overridden by agent_bounce_params, and max_chunk clamps to arena.
+    monkeypatch.setenv("TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS", "false")
+    monkeypatch.setenv("TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES", "64MB")
+    monkeypatch.setenv("TRTLLM_NIXL_BOUNCE_COPY_STREAM_COUNT", "2")
+    cfg_clamped = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=16,
+    )
+    expected_clamped = 2 * ((16 << 20) // 256) * 20
+    assert get_kv_cache_bounce_reserve_bytes(cfg_clamped) == (16 << 20) + expected_clamped
+
+
+def test_helix_kv_cache_sizing_deducts_nixl_bounce_reserve(monkeypatch):
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    creator = object.__new__(KvCacheCreator)
+    creator._kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    creator._is_disagg = True
+    creator._cache_transceiver_config = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=1024,
+    )
+    free_mem = 10 << 30
+    monkeypatch.setattr(util_module.torch.cuda, "mem_get_info", lambda: (free_mem, 20 << 30))
+    creator._configure_helix_kv_cache_capacity()
+    assert creator._kv_cache_config.max_gpu_total_bytes == int((free_mem - (1024 << 20)) * 0.5)
 
 
 def test_seq_slot_turnover_reuses_slots_and_stays_in_range():
