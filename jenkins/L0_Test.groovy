@@ -2491,7 +2491,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // file handles that active jobs still use.
     def uploadedBatches = [fatBuilder: false, job: false]
     // Keep the local inputs for this job. A second CBTS read can select different tests.
-    String llmTarArtifactPath = null
     String llmTarfile = null
     String testListPathLocal = null
     boolean hasCbtsTestList = false
@@ -2505,6 +2504,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
         ]) {
             CloudManager.withSlurmFrontendFailover(pipeline, partition.clusterName, cluster) { remote ->
             def tarName = BUILD_CONFIGS[config][TARNAME]
+            // Recheck the BOLT pin on each frontend. The upload can finish before sbatch runs.
+            def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def resourcePathNode = "/tmp"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
@@ -2579,7 +2580,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Do not unpack the package over the rendered lists and merged waives on failover.
                 if (!uploadedBatches.job) {
-                    llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
                     LocalTimeout.run(pipeline, 30, "package download") {
                         // Older packages download from the URL instead of using the read helper.
                         def location = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists")

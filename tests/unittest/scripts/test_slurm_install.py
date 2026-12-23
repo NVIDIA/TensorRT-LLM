@@ -916,8 +916,12 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
         "if (cluster.fatBuilderArgs != null) {",
     ]
 
+    # The upload can finish before sbatch runs. Recheck the BOLT pin even on replay.
+    assert replay.index("boltedTarArtifactPath(") < replay.index("if (!uploadedBatches.job)")
+
     # A failover must not change the local inputs to the launch script or the TOT waive check.
     for operation in (
+        'fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")',
         "tar -zxf",
         "renderTestDB(",
         'fileExists("${testListPathLocal}.cbts")',
