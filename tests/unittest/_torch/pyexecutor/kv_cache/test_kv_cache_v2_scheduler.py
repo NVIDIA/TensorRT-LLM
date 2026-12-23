@@ -7964,15 +7964,23 @@ class TestLongContextDemotionExact:
         assert long.context_chunk_size == 768
 
     @pytest.mark.parametrize(
-        "room,lockstep,expected",
+        "room,lockstep,active,windowed,expected",
         [
-            ((130, 4), False, [0, 1]),
-            ((129, 4), False, [0]),
-            ((130, 3), False, [0]),
-            ((130, 4), True, [0]),
+            ((130, 4), False, None, False, [0, 1]),
+            ((129, 4), False, None, False, [0]),
+            ((130, 3), False, None, False, [0]),
+            ((130, 4), True, None, False, [0]),
+            # Only seven full blocks of the eight-block cursor are resident.
+            ((123, 4), False, True, False, [0, 1]),
+            ((122, 4), False, True, False, [0]),
+            ((123, 3), False, True, False, [0]),
+            ((123, 4), False, False, False, [0]),
+            ((123, 4), False, True, True, [0]),
         ],
     )
-    def test_bounded_demotion_checks_every_pool_before_cobatching(self, room, lockstep, expected):
+    def test_bounded_demotion_checks_every_pool_before_cobatching(
+        self, room, lockstep, active, windowed, expected
+    ):
         from tensorrt_llm.runtime.kv_cache_manager_v2 import _introspection
 
         cap = ContextChunkCapConfig(max_tokens_per_request=512, min_waiting_requests=2)
@@ -8005,8 +8013,15 @@ class TestLongContextDemotionExact:
             req.is_context_only_request = True
             req.max_new_tokens = 1
 
+        mgr._sparse_kv_offload = None
+        mgr._has_windowed_layer_groups = windowed
+        cache = mgr.kv_cache_map[holder.py_request_id]
+        cache.is_active = active is not False
+        cache.capacity = 0 if active is None else 511
+        holder_end = 3649 if active and not windowed else 4097
+
         def slots(manager, batch, tokens_per_block):
-            assert [d.capacity for d in batch.kv_caches] == [4097, 4097, 0, 0]
+            assert [d.capacity for d in batch.kv_caches] == [holder_end, 4097, 0, 0]
             assert all(d.history_length == 0 for d in batch.kv_caches)
             return [
                 sum(

@@ -10389,24 +10389,34 @@ class KVCacheManagerV2(BaseResourceManager):
     def can_fit_context_prompts(self, requests: list[LlmRequest]) -> bool:
         """Check live GPU headroom for concurrent context-only prefills.
 
-        Charge each whole prompt again, even the resident part. Zero history
-        assumes neither a prefix hit nor sliding-window reclamation. The native
-        layout sums lifecycles sharing a pool and counts one live recurrent
-        state per sequence. A zero-length descriptor covers its pending snapshot.
-        This is an admission hint only. Normal prepare and resize still apply.
+        The last request is a candidate. Charge its whole prompt and each
+        holder's remaining growth. Available slots already exclude active
+        pages. Never assume a future prefix hit or an early release.
         """
         if self.num_locality_domains != 1 or self.kv_connector_manager is not None:
             return False
-        descs = [
-            KVCacheDesc(
-                capacity=max(
-                    self._context_only_completion_end(req, req.prompt_len),
-                    req.prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens,
-                ),
-                history_length=0,
+        dense = (
+            self.dkv is None
+            and not self._has_cp_helix
+            and self._sparse_kv_offload is None
+            and not self._has_windowed_layer_groups
+        )
+        descs = []
+        for req in requests:
+            end = max(
+                self._context_only_completion_end(req, req.prompt_len),
+                req.prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens,
             )
-            for req in requests
-        ]
+            if dense and req is not requests[-1]:
+                cache = self.kv_cache_map.get(req.py_request_id)
+                if cache is not None and cache.is_active:
+                    # Only whole blocks behind both the cursor and allocation
+                    # are stable across resize. Keep the partial tail charged.
+                    resident = min(req.context_current_position, cache.capacity, req.prompt_len)
+                    end -= resident // self.tokens_per_block * self.tokens_per_block
+            descs.append(KVCacheDesc(capacity=end, history_length=0))
+        # Native layout counts one live recurrent state per descriptor.
+        # Include its pending snapshot even for a fully resident prompt.
         descs.extend(KVCacheDesc(capacity=0, history_length=0) for _ in requests)
         required = _introspection.compute_slots_for_batch(
             self.impl, BatchDesc(kv_caches=descs), self.tokens_per_block
