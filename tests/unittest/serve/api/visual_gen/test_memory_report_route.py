@@ -21,14 +21,16 @@ runtime-control endpoints are not needed.
 
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from test_common.serve.app_factory import AggConfig
+from fastapi import FastAPI
+from test_common.serve.app_factory import AggConfig, VisualGenConfig
 
-from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve import openai_server
+from tensorrt_llm.serve.api.visual_gen import server as visual_gen_server
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
 pytestmark = pytest.mark.cpu_only
@@ -40,7 +42,7 @@ _KEY_ENV = "TRTLLM_RUNTIME_CONTROL_API_KEY"
 
 
 def _env(*extra, mode="1", key=_ENV_KEY):
-    """``AggConfig.env`` that sets the monitor mode and the key through the environment."""
+    """``env`` tuple that sets the monitor mode and the key through the environment."""
     env = [] if mode is None else [("TLLM_MEM_MONITOR", mode)]
     if key is not None:
         env.append((_KEY_ENV, key))
@@ -56,8 +58,18 @@ def _build(serve_env, config):
     return server, serve_env.client(server.app, lifespan=False)
 
 
-def _get(client, key):
-    headers = build_runtime_control_auth_headers(key, "GET", "/memory_report", b"")
+def _build_visual_gen(serve_env, config):
+    server = serve_env.build_visual_gen_server(config)
+    server.generator.get_memory_report = MagicMock(
+        return_value=[{"rank": 0, "status": "ok", "groups": {"kv_cache": 1024}}]
+    )
+    return server, serve_env.client(server.app, lifespan=False)
+
+
+def _get(client, key, *, timestamp=None):
+    headers = build_runtime_control_auth_headers(
+        key, "GET", "/memory_report", b"", timestamp=timestamp
+    )
     return client.get("/memory_report", headers=headers)
 
 
@@ -80,43 +92,66 @@ def test_returns_each_workers_report(serve_env, asynchronous, from_config, key):
     }
 
 
-def test_requires_authentication(serve_env):
-    _, client = _build(serve_env, AggConfig(memory_report=True))
-    assert client.get("/memory_report").status_code == 401
-    assert _get(client, "wrong-key").status_code == 401
-
-    # VisualGen serves the same route in full mode with the same HMAC auth.
-    _, vg_client = _build(serve_env, AggConfig(role=ServerRole.VISUAL_GEN, env=_env()))
-    assert vg_client.get("/memory_report").status_code == 401
-    assert _get(vg_client, "wrong-key").status_code == 401
-    response = _get(vg_client, _ENV_KEY)
+@pytest.mark.parametrize(
+    "from_config, key",
+    [(False, _ENV_KEY), (True, _SERVER_KEY)],
+    ids=["env-mode-and-key", "config-mode-and-server-key"],
+)
+def test_visual_gen_returns_each_workers_report(serve_env, from_config, key):
+    config = VisualGenConfig(env=() if from_config else _env(), memory_report=from_config)
+    _, client = _build_visual_gen(serve_env, config)
+    response = _get(client, key)
     assert response.status_code == 200
     assert response.json() == {
         "reports": [{"rank": 0, "status": "ok", "groups": {"kv_cache": 1024}}]
     }
 
 
+@pytest.mark.parametrize("server_kind", ["openai", "visual_gen"])
+def test_requires_authentication(serve_env, server_kind):
+    if server_kind == "openai":
+        _, client = _build(serve_env, AggConfig(memory_report=True))
+    else:
+        _, client = _build_visual_gen(serve_env, VisualGenConfig(memory_report=True))
+    assert client.get("/memory_report").status_code == 401
+    assert _get(client, "wrong-key").status_code == 401
+
+
+def test_visual_gen_rejects_replayed_and_stale_signed_requests(serve_env):
+    _, client = _build_visual_gen(serve_env, VisualGenConfig(memory_report=True))
+    headers = build_runtime_control_auth_headers(_SERVER_KEY, "GET", "/memory_report", b"")
+    assert client.get("/memory_report", headers=headers).status_code == 200
+    assert client.get("/memory_report", headers=headers).status_code == 401
+
+    stale = _get(client, _SERVER_KEY, timestamp=int(time.time()) - 301)
+    assert stale.status_code == 401
+
+
+@pytest.mark.parametrize("server_kind", ["openai", "visual_gen"])
 @pytest.mark.parametrize("mode", [None, "oom", "0"])
-def test_not_served_without_full_mode(serve_env, mode):
-    _, client = _build(serve_env, AggConfig(env=_env(mode=mode)))
+def test_not_served_without_full_mode(serve_env, server_kind, mode):
+    if server_kind == "openai":
+        _, client = _build(serve_env, AggConfig(env=_env(mode=mode)))
+    else:
+        _, client = _build_visual_gen(serve_env, VisualGenConfig(env=_env(mode=mode)))
     assert _get(client, _ENV_KEY).status_code == 404
-    _, vg_client = _build(serve_env, AggConfig(role=ServerRole.VISUAL_GEN, env=_env(mode=mode)))
-    assert _get(vg_client, _ENV_KEY).status_code == 404
 
 
-def test_not_served_without_a_key_and_says_why(serve_env, monkeypatch):
+@pytest.mark.parametrize("server_kind", ["openai", "visual_gen"])
+def test_not_served_without_a_key_and_says_why(serve_env, monkeypatch, server_kind):
     logged = []
-    monkeypatch.setattr(openai_server.logger, "info", logged.append)
-    _, client = _build(serve_env, AggConfig(env=_env(key=None)))
+    if server_kind == "openai":
+        monkeypatch.setattr(openai_server.logger, "info", logged.append)
+        _, client = _build(serve_env, AggConfig(env=_env(key=None)))
+        expected_fragment = _KEY_ENV
+    else:
+        monkeypatch.setattr(visual_gen_server.logger, "info", logged.append)
+        _, client = _build_visual_gen(serve_env, VisualGenConfig(env=_env(key=None)))
+        expected_fragment = "VisualGen.get_memory_report()"
     assert _get(client, _ENV_KEY).status_code == 404
-    assert any("/memory_report is not served" in m and _KEY_ENV in m for m in logged), logged
-
-    logged.clear()
-    _, vg_client = _build(serve_env, AggConfig(role=ServerRole.VISUAL_GEN, env=_env(key=None)))
-    assert _get(vg_client, _ENV_KEY).status_code == 404
-    assert any(
-        "/memory_report is not served" in m and "VisualGen.get_memory_report()" in m for m in logged
-    ), logged
+    assert any("/memory_report is not served" in m and expected_fragment in m for m in logged), (
+        logged
+    )
 
 
 def test_not_served_by_several_frontends(serve_env, monkeypatch):
@@ -134,21 +169,31 @@ def test_a_rank_filter_does_not_remove_the_route(serve_env):
     assert _get(client, _ENV_KEY).status_code == 200
 
 
-def test_failure_is_an_internal_error(serve_env):
-    server, client = _build(serve_env, AggConfig(memory_report=True))
+@pytest.mark.parametrize("server_kind", ["openai", "visual_gen"])
+def test_failure_is_an_internal_error(serve_env, server_kind):
+    if server_kind == "openai":
+        server, client = _build(serve_env, AggConfig(memory_report=True))
+    else:
+        server, client = _build_visual_gen(serve_env, VisualGenConfig(memory_report=True))
     server.generator.get_memory_report.side_effect = RuntimeError("worker gone")
     response = _get(client, _SERVER_KEY)
     assert response.status_code == 500
     assert "worker gone" in response.json()["error"]["message"]
 
 
-def test_concurrent_requests_share_one_gather(serve_env):
-    server, _ = _build(serve_env, AggConfig(memory_report=True))
+@pytest.mark.parametrize("server_kind", ["openai", "visual_gen"])
+def test_concurrent_requests_share_one_gather(serve_env, server_kind):
+    if server_kind == "openai":
+        server, _ = _build(serve_env, AggConfig(memory_report=True))
+    else:
+        server, _ = _build_visual_gen(serve_env, VisualGenConfig(memory_report=True))
     calls = []
+    entered = threading.Event()
     release = threading.Event()
 
     def slow_report():
         calls.append(1)
+        entered.set()
         release.wait(5)
         return [{"rank": 0, "status": "ok", "groups": {"kv_cache": 1024}}]
 
@@ -156,8 +201,9 @@ def test_concurrent_requests_share_one_gather(serve_env):
 
     async def two_requests():
         first = asyncio.ensure_future(server.memory_report())
+        assert await asyncio.to_thread(entered.wait, 5), "first gather never started"
         second = asyncio.ensure_future(server.memory_report())
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0)
         release.set()
         return await asyncio.gather(first, second)
 
@@ -171,7 +217,17 @@ def test_not_served_without_memory_monitor_config():
     openai_server.OpenAIServer._register_memory_report_route(server)
 
 
-def test_visual_gen_registration_tolerates_generator_without_args(monkeypatch):
-    monkeypatch.delenv("TLLM_MEM_MONITOR", raising=False)
-    server = SimpleNamespace(generator=SimpleNamespace(), _is_visual_gen=True)
-    openai_server.OpenAIServer._register_memory_report_route(server)
+def test_visual_gen_registration_in_full_mode_tolerates_generator_without_args(monkeypatch):
+    monkeypatch.setenv("TLLM_MEM_MONITOR", "1")
+    monkeypatch.setenv(_KEY_ENV, _ENV_KEY)
+    app = FastAPI()
+    server = SimpleNamespace(
+        app=app,
+        generator=SimpleNamespace(),
+        _runtime_control_api_key=None,
+        memory_report=AsyncMock(),
+        _require_runtime_control_auth=AsyncMock(),
+    )
+    visual_gen_server.VisualGenServer._register_memory_report_route(server)
+    assert server._runtime_control_api_key == _ENV_KEY
+    assert any(getattr(route, "path", None) == "/memory_report" for route in app.routes)

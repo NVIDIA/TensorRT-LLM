@@ -1539,20 +1539,8 @@ def test_await_response_helper_ignores_the_env_without_ipc_queues(
 
 
 def _uncarried_cases() -> list[object]:
-    import torch
-
-    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
-
-    # Full rows, and the identity-only form a generation-only disaggregated
-    # request carries.
-    _, rows = build_prompt_embeds(None, torch.ones(3, 4))
     return [
         ("prompt_adapter_request", {}, dict(prompt_adapter_request=types.SimpleNamespace(id=1))),
-        pytest.param(("prompt_embeds", {}, dict(prompt_embeds=rows)), id="prompt_embeds_rows"),
-        pytest.param(
-            ("prompt_embeds", {}, dict(prompt_embeds=rows.identity_only())),
-            id="prompt_embeds_identity_only",
-        ),
     ]
 
 
@@ -11178,3 +11166,488 @@ def test_decode_and_reconstruct_or_error_sanitizes_oserror_shm_path(
     assert "/dev/shm" not in str(err.error_msg)
     assert "trtllm_se_sensitive_segment" not in str(err.error_msg)
     assert "shared memory or I/O error" in str(err.error_msg)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16", "float32"])
+@pytest.mark.parametrize("masked", [False, True], ids=["dense", "masked"])
+def test_prompt_embeds_roundtrip_dtypes_masks_and_prebuilt(dtype_name: str, masked: bool) -> None:
+    """PromptEmbeds with rows round-trips across all supported dtypes, masks, and Prebuilt subclass."""
+    import torch
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.inputs.prompt_embeds import (
+        PrebuiltPromptEmbeds,
+        PromptEmbeds,
+        build_prompt_embeds,
+        prebuild_prompt_embeds,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    dtype = getattr(torch, dtype_name)
+    if masked:
+        rows = torch.tensor([[0.5, -1.25, 2.0, 0.25], [1.0, 0.5, -0.5, 3.0]], dtype=dtype)
+        token_ids, embeds = build_prompt_embeds(
+            [11, 0, 22, 0, 33], rows, [False, True, False, True, False]
+        )
+    else:
+        rows = torch.tensor(
+            [[0.5, -1.25, 2.0, 0.25], [1.0, 0.5, -0.5, 3.0], [-0.25, 0.75, 1.5, -2.0]], dtype=dtype
+        )
+        token_ids, embeds = build_prompt_embeds(None, rows)
+
+    req = GenerationRequest(token_ids, SamplingParams(max_tokens=4), prompt_embeds=embeds).set_id(
+        701
+    )
+    rebuilt = _send_real_request(req, mode="strict")
+    assert rebuilt is not None
+    assert type(rebuilt.prompt_embeds) is PromptEmbeds
+    assert rebuilt.prompt_embeds.prefillable is True
+    assert rebuilt.prompt_embeds.dtype == embeds.dtype
+    assert rebuilt.prompt_embeds.hidden_size == embeds.hidden_size
+    assert rebuilt.prompt_embeds.digest == embeds.digest
+    assert rebuilt.prompt_embeds.row_digests == embeds.row_digests
+    assert torch.equal(rebuilt.prompt_embeds.positions, embeds.positions)
+    assert rebuilt.prompt_embeds.embeds is not None
+    assert torch.equal(rebuilt.prompt_embeds.embeds, embeds.embeds)
+
+    # PrebuiltPromptEmbeds (frontend ownership subclass) is accepted and decoded as plain PromptEmbeds.
+    prebuilt_ids, prebuilt = prebuild_prompt_embeds(None, rows)
+    assert isinstance(prebuilt, PrebuiltPromptEmbeds)
+    req_pre = GenerationRequest(
+        prebuilt_ids, SamplingParams(max_tokens=4), prompt_embeds=prebuilt
+    ).set_id(702)
+    rebuilt_pre = _send_real_request(req_pre, mode="strict")
+    assert rebuilt_pre is not None
+    assert type(rebuilt_pre.prompt_embeds) is PromptEmbeds
+    assert rebuilt_pre.prompt_embeds.digest == prebuilt.digest
+    assert torch.equal(rebuilt_pre.prompt_embeds.embeds, prebuilt.embeds)
+
+
+def test_prompt_embeds_transport_shm_blob_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PromptEmbeds tensors follow inline, SHM, blob-store, and encode/decode SHM cleanup paths."""
+    import pathlib
+
+    import torch
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        decode_submit_batch,
+        encode_generation_requests,
+        shm_locations_in,
+    )
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import (
+        proxy_send_request,
+        reset_proxy_wire_state,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    rows = torch.linspace(-1.0, 1.0, 64, dtype=torch.float32).reshape(4, 16)
+    token_ids, embeds = build_prompt_embeds(None, rows)
+    req = GenerationRequest(token_ids, SamplingParams(max_tokens=4), prompt_embeds=embeds).set_id(
+        710
+    )
+
+    # 1. Forced SHM delivery: encodes as SHM, decodes and unlinks cleanly.
+    created_shm: list[pathlib.Path] = []
+    orig_write = wc.write_shm_bytes
+
+    def _recording_write(data: bytes) -> object:
+        loc = orig_write(data)
+        created_shm.append(wc._shm_path_for_name(loc.name))
+        return loc
+
+    monkeypatch.setattr(wc, "write_shm_bytes", _recording_write)
+    cmsg = encode_generation_requests([req], max_inline_bytes=0)
+    assert cmsg.submit_batch.requests[0].prompt_embeds.embeds.WhichOneof("location") == "shm"
+    assert len(created_shm) == 1 and created_shm[0].exists()
+    (dreq,) = decode_submit_batch(cmsg.submit_batch, unlink_shm=True)
+    assert not created_shm[0].exists()
+    assert dreq.prompt_embeds is not None
+    assert torch.equal(dreq.prompt_embeds.embeds, embeds.embeds)
+
+    # 2. Blob-store delivery round-trip.
+    blob_store = LocalBlobStore()
+    cmsg_blob = encode_generation_requests(
+        [req],
+        delivery_pref=(pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,),
+        max_inline_bytes=0,
+        blob_store=blob_store,
+        session_id=17,
+    )
+    assert cmsg_blob.submit_batch.requests[0].prompt_embeds.embeds.WhichOneof("location") == "blob"
+    (dreq_blob,) = decode_submit_batch(cmsg_blob.submit_batch, blob_store=blob_store, session_id=17)
+    assert dreq_blob.prompt_embeds is not None
+    assert torch.equal(dreq_blob.prompt_embeds.embeds, embeds.embeds)
+
+    # 3. Batch mid-failure rolls back SHM written for an earlier prompt_embeds request.
+    created_shm.clear()
+    bad_req = GenerationRequest(
+        [1, 2],
+        SamplingParams(max_tokens=4),
+        prompt_adapter_request=types.SimpleNamespace(id=1),
+    ).set_id(711)
+    with pytest.raises(Exception):
+        encode_generation_requests([req, bad_req], max_inline_bytes=0)
+    assert len(created_shm) == 1 and not created_shm[0].exists()
+
+    # 4. Send exception in proxy_send_request rolls back SHM written for prompt_embeds.
+    created_shm.clear()
+    reset_proxy_wire_state()
+
+    class _FailingQueue:
+        hmac_key = os.urandom(32)
+
+        def send_raw(self, _raw: bytes) -> None:
+            raise RuntimeError("send boom")
+
+    big_ids, big_embeds = build_prompt_embeds(None, torch.ones((65, 1024), dtype=torch.float32))
+    big_req = GenerationRequest(
+        big_ids, SamplingParams(max_tokens=4), prompt_embeds=big_embeds
+    ).set_id(712)
+    with pytest.raises(RuntimeError, match="send boom"):
+        proxy_send_request(_FailingQueue(), big_req, mode="strict")
+    assert len(created_shm) == 1 and not created_shm[0].exists()
+
+    # 5. Receiver-side early metadata validation failure still unlinks unread SHM.
+    created_shm.clear()
+    cmsg_bad = encode_generation_requests([req], max_inline_bytes=0)
+    req_proto = cmsg_bad.submit_batch.requests[0]
+    assert len(shm_locations_in(req_proto)) == 1
+    assert len(created_shm) == 1 and created_shm[0].exists()
+    # Corrupt hidden_size so metadata check fails before decode_tensor_ref() is ever called.
+    req_proto.prompt_embeds.identity.hidden_size = 999
+    err = worker_bridge._decode_and_reconstruct_or_error(req_proto, worker=None)
+    assert isinstance(err, ErrorResponse)
+    assert not created_shm[0].exists()
+
+
+def test_prompt_embeds_validation_and_malformed_rejections() -> None:
+    """Rejects illegal prefillable states, non-finite rows, bad metadata/digests, device storage, and prompt-tail."""
+    import torch
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        decode_request_proto,
+        encode_generation_requests,
+    )
+    from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds, build_prompt_embeds
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    rows = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]], dtype=torch.float32)
+    token_ids, embeds = build_prompt_embeds(None, rows)
+
+    # Identity-only is rejected on aggregated requests.
+    req_id_only = GenerationRequest(
+        token_ids, SamplingParams(max_tokens=4), prompt_embeds=embeds.identity_only()
+    ).set_id(720)
+    with pytest.raises(ValueError, match="identity-only"):
+        encode_generation_requests([req_id_only])
+
+    # Illegal prefillable combinations are rejected.
+    bad_prefill_none = PromptEmbeds(
+        embeds=None,
+        positions=embeds.positions,
+        hidden_size=embeds.hidden_size,
+        dtype=embeds.dtype,
+        row_digests=embeds.row_digests,
+        digest=embeds.digest,
+        prefillable=True,
+    )
+    with pytest.raises(ValueError, match="prefillable"):
+        encode_generation_requests(
+            [
+                GenerationRequest(
+                    token_ids, SamplingParams(max_tokens=4), prompt_embeds=bad_prefill_none
+                ).set_id(721)
+            ]
+        )
+    bad_rows_non_prefill = PromptEmbeds(
+        embeds=embeds.embeds,
+        positions=embeds.positions,
+        hidden_size=embeds.hidden_size,
+        dtype=embeds.dtype,
+        row_digests=embeds.row_digests,
+        digest=embeds.digest,
+        prefillable=False,
+    )
+    with pytest.raises(ValueError, match="prefillable"):
+        encode_generation_requests(
+            [
+                GenerationRequest(
+                    token_ids, SamplingParams(max_tokens=4), prompt_embeds=bad_rows_non_prefill
+                ).set_id(722)
+            ]
+        )
+
+    # Non-finite rows are rejected.
+    nan_rows = rows.clone()
+    nan_rows[0, 1] = float("nan")
+    bad_nan = PromptEmbeds(
+        embeds=nan_rows,
+        positions=embeds.positions,
+        hidden_size=embeds.hidden_size,
+        dtype=embeds.dtype,
+        row_digests=embeds.row_digests,
+        digest=embeds.digest,
+        prefillable=True,
+    )
+    with pytest.raises(ValueError, match="finite"):
+        encode_generation_requests(
+            [
+                GenerationRequest(
+                    token_ids, SamplingParams(max_tokens=4), prompt_embeds=bad_nan
+                ).set_id(723)
+            ]
+        )
+
+    # Prompt-tail omission with prompt_embeds is rejected on both encode and decode.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    req_tail = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=4),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[1],
+            ctx_request_id=724,
+            opaque_state=b"op-724",
+            prompt_embeds=embeds.identity_only(),
+        ),
+        prompt_embeds=embeds.identity_only(),
+    ).set_id(724)
+    req_tail._prompt_tail_tokens = 1
+    with pytest.raises(ValueError, match="Prompt-tail"):
+        encode_generation_requests([req_tail])
+
+    # Wire-level mutations rejected on decode.
+    base_cmsg = encode_generation_requests(
+        [
+            GenerationRequest(token_ids, SamplingParams(max_tokens=4), prompt_embeds=embeds).set_id(
+                725
+            )
+        ]
+    )
+    base_proto = base_cmsg.submit_batch.requests[0]
+
+    def _clone() -> pb.request_pb2.Request:
+        p = pb.request_pb2.Request()
+        p.CopyFrom(base_proto)
+        return p
+
+    # Tampered row_digests
+    p = _clone()
+    p.prompt_embeds.identity.row_digests = (
+        bytes([p.prompt_embeds.identity.row_digests[0] ^ 1])
+        + p.prompt_embeds.identity.row_digests[1:]
+    )
+    with pytest.raises(ValueError, match="digest"):
+        decode_request_proto(p)
+
+    # Tampered digest
+    p = _clone()
+    p.prompt_embeds.identity.digest = (
+        bytes([p.prompt_embeds.identity.digest[0] ^ 1]) + p.prompt_embeds.identity.digest[1:]
+    )
+    with pytest.raises(ValueError, match="digest"):
+        decode_request_proto(p)
+
+    # Duplicate / unsorted / out-of-bounds positions
+    p = _clone()
+    p.prompt_embeds.identity.positions[:] = [1, 1]
+    with pytest.raises(ValueError, match="strictly increasing"):
+        decode_request_proto(p)
+
+    p = _clone()
+    p.prompt_embeds.identity.positions[:] = [0, 99]
+    with pytest.raises(ValueError, match="out of bounds"):
+        decode_request_proto(p)
+
+    # Dtype mismatch between identity and TensorRef
+    p = _clone()
+    p.prompt_embeds.embeds.dtype = pb.common_pb2.DTYPE_F16
+    with pytest.raises(ValueError, match="dtype"):
+        decode_request_proto(p)
+
+    # Shape mismatch
+    p = _clone()
+    p.prompt_embeds.embeds.shape[:] = [1, 8]
+    with pytest.raises(ValueError, match="shape"):
+        decode_request_proto(p)
+
+    # Non-host storage (cuda_ipc) rejected
+    p = _clone()
+    p.prompt_embeds.embeds.cuda_ipc.device = 0
+    with pytest.raises(ValueError, match="host tensor"):
+        decode_request_proto(p)
+
+    # Non-finite payload inside wire inline bytes rejected on decode
+    p = _clone()
+    inf_rows = rows.clone()
+    inf_rows[1, 0] = float("inf")
+    p.prompt_embeds.embeds.inline_bytes = inf_rows.numpy().tobytes()
+    with pytest.raises(ValueError, match="finite"):
+        decode_request_proto(p)
+
+    # Prompt-tail omitted tokens with prompt_embeds rejected on decode
+    p = _clone()
+    p.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+    p.disagg.handoff.handoff_bytes = pb.disagg_pb2.KvHandoff(
+        first_gen_tokens=[1], opaque_state=b"op"
+    ).SerializeToString()
+    p.disagg.prompt_tail_omitted_tokens = 1
+    with pytest.raises(ValueError, match="Prompt-tail"):
+        decode_request_proto(p)
+
+    # prefer_torch=False decodes valid prompt_embeds as torch.Tensor while keeping other tensors numpy.
+    import numpy as np
+
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+    mm_tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    req_np = GenerationRequest(
+        token_ids,
+        SamplingParams(max_tokens=4),
+        multimodal_params=MultimodalParams(
+            multimodal_data={"image": {"pixel_values": mm_tensor}},
+        ),
+        prompt_embeds=embeds,
+    ).set_id(726)
+    cmsg_np = encode_generation_requests([req_np])
+    (dec_np,) = decode_submit_batch(cmsg_np, prefer_torch=False)
+    assert isinstance(dec_np.prompt_embeds, PromptEmbeds)
+    assert isinstance(dec_np.prompt_embeds.embeds, torch.Tensor)
+    assert torch.equal(dec_np.prompt_embeds.embeds, embeds.embeds)
+    assert dec_np.mm is not None
+    assert isinstance(dec_np.mm["model_inputs"]["image.pixel_values"], np.ndarray)
+
+    # Direct decode_request_proto(..., unlink_shm=True) unlinks SHM even when identity check fails
+    # before decode_tensor() runs (across FP16, BF16, FP32).
+    from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+
+    for dt in (torch.float16, torch.bfloat16, torch.float32):
+        toks_dt, pe_dt = build_prompt_embeds(None, torch.arange(16, dtype=dt).reshape(2, 8))
+        cmsg_shm = encode_generation_requests(
+            [
+                GenerationRequest(
+                    toks_dt, SamplingParams(max_tokens=4), prompt_embeds=pe_dt
+                ).set_id(727)
+            ],
+            max_inline_bytes=0,
+        )
+        proto_shm = cmsg_shm.submit_batch.requests[0]
+        assert proto_shm.prompt_embeds.embeds.WhichOneof("location") == "shm"
+        shm_path = wc._shm_path_for_name(proto_shm.prompt_embeds.embeds.shm.name)
+        assert shm_path.exists()
+        proto_shm.prompt_embeds.identity.digest = (
+            bytes([proto_shm.prompt_embeds.identity.digest[0] ^ 1])
+            + proto_shm.prompt_embeds.identity.digest[1:]
+        )
+        with pytest.raises(ValueError, match="digest"):
+            decode_request_proto(proto_shm, unlink_shm=True)
+        assert not shm_path.exists()
+
+    # Early failure in decode_request_disagg() (tampered handoff identity) also unlinks Request SHM.
+    from tensorrt_llm.executor.zmq_wire.prompt_embeds_codec import encode_prompt_embeds_identity
+
+    toks_h, pe_h = build_prompt_embeds(None, torch.arange(16, dtype=torch.float32).reshape(2, 8))
+    cmsg_h = encode_generation_requests(
+        [GenerationRequest(toks_h, SamplingParams(max_tokens=4), prompt_embeds=pe_h).set_id(728)],
+        max_inline_bytes=0,
+    )
+    proto_h = cmsg_h.submit_batch.requests[0]
+    shm_path_h = wc._shm_path_for_name(proto_h.prompt_embeds.embeds.shm.name)
+    assert shm_path_h.exists()
+    bad_id = encode_prompt_embeds_identity(pe_h)
+    bad_id.digest = bytes([bad_id.digest[0] ^ 1]) + bad_id.digest[1:]
+    proto_h.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+    proto_h.disagg.handoff.handoff_bytes = pb.disagg_pb2.KvHandoff(
+        first_gen_tokens=[1], opaque_state=b"op-728", prompt_embeds=bad_id
+    ).SerializeToString()
+    with pytest.raises(ValueError, match="digest"):
+        decode_request_proto(proto_h, unlink_shm=True)
+    assert not shm_path_h.exists()
+
+    # Early failure on missing Request.handle also unlinks Request SHM.
+    toks_nh, pe_nh = build_prompt_embeds(None, torch.arange(16, dtype=torch.float32).reshape(2, 8))
+    cmsg_nh = encode_generation_requests(
+        [GenerationRequest(toks_nh, SamplingParams(max_tokens=4), prompt_embeds=pe_nh).set_id(731)],
+        max_inline_bytes=0,
+    )
+    proto_nh = cmsg_nh.submit_batch.requests[0]
+    shm_path_nh = wc._shm_path_for_name(proto_nh.prompt_embeds.embeds.shm.name)
+    assert shm_path_nh.exists()
+    proto_nh.ClearField("handle")
+    with pytest.raises(ValueError, match="missing required handle"):
+        decode_request_proto(proto_nh, unlink_shm=True)
+    assert not shm_path_nh.exists()
+
+    # Mixed VLM + prompt_embeds + external tensor handle rollback cleans up SHM and restores
+    # popped REBUILD_LOCAL tokens on both batch encode failure and post-encode send rollback.
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import (
+        _LocalTensorStore,
+        _SharedTensorRebuildMethodRegistry,
+    )
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        capture_encode_rollback,
+        shm_locations_in,
+        unlink_untracked_shm,
+    )
+
+    toks_mix, pe_mix = build_prompt_embeds(
+        None, torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    )
+    local_vlm_tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    local_vlm_token = _LocalTensorStore.stash(local_vlm_tensor)
+    local_vlm_handle = {
+        "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL,
+        "local_token": local_vlm_token,
+        "producer_pid": os.getpid(),
+    }
+    mix_req = GenerationRequest(
+        toks_mix,
+        SamplingParams(max_tokens=4),
+        multimodal_params=MultimodalParams(
+            multimodal_data={"image": {"pixel_values": local_vlm_handle}}
+        ),
+        prompt_embeds=pe_mix,
+    ).set_id(729)
+    bad_tail_req = GenerationRequest(
+        [1, 2],
+        SamplingParams(max_tokens=4),
+        prompt_adapter_request=types.SimpleNamespace(id=1),
+    ).set_id(730)
+    mix_created: list[Path] = []
+    orig_write = wc.write_shm_bytes
+
+    def _track_write(data: bytes, *args: object, **kwargs: object) -> object:
+        loc = orig_write(data, *args, **kwargs)
+        mix_created.append(wc._shm_path_for_name(loc.name))
+        return loc
+
+    wc.write_shm_bytes = _track_write
+    try:
+        with pytest.raises(Exception):
+            encode_generation_requests([mix_req, bad_tail_req], max_inline_bytes=0)
+        assert len(mix_created) >= 2
+        assert all(not p.exists() for p in mix_created)
+
+        # REBUILD_LOCAL handle was restored intact so a subsequent encode succeeds!
+        mix_created.clear()
+        with capture_encode_rollback() as rb_journal:
+            cmsg_ok = encode_generation_requests([mix_req], max_inline_bytes=0)
+        assert len(mix_created) >= 2
+        assert all(p.exists() for p in mix_created)
+        rb_journal.rollback()
+        unlink_untracked_shm(shm_locations_in(cmsg_ok))
+        assert all(not p.exists() for p in mix_created)
+        assert (
+            SharedTensorContainer.from_dict(local_vlm_handle).get_local_view() is local_vlm_tensor
+        )
+    finally:
+        wc.write_shm_bytes = orig_write

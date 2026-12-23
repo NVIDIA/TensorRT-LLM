@@ -986,6 +986,51 @@ def fatEarlySubmitResult(String output) {
     return match.find() ? match.group(1) : null
 }
 
+@NonCPS
+def extractSacctMetaLine(String rawOutput, String slurmJobID) {
+    if (!rawOutput || !slurmJobID) {
+        return null
+    }
+    def prefix = "${slurmJobID}|"
+    String matched = null
+    for (String rawLine : rawOutput.readLines()) {
+        def trimmed = rawLine.trim()
+        if (trimmed.startsWith(prefix)) {
+            matched = trimmed
+        }
+    }
+    return matched
+}
+
+def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
+    if (!isValidSlurmJobId(slurmJobID)) {
+        return
+    }
+    def jobId = slurmJobID.toString().trim()
+    def baseFields = "JobID,Cluster,Partition,NodeList,AllocNodes,AllocTRES,State,ExitCode,Reason,ElapsedRaw,Submit,Eligible,Start,End"
+    def sacctEnv = "env TZ=UTC SLURM_TIME_FORMAT=standard"
+    def sacctCmd = "${sacctEnv} sacct -j ${jobId} -X --parsable2 -n --format=${baseFields},FailedNode 2>/dev/null " +
+        "|| ${sacctEnv} sacct -j ${jobId} -X --parsable2 -n --format=${baseFields} 2>/dev/null || true"
+    try {
+        def out = Utils.exec(
+            pipeline,
+            script: "timeout 30 " + Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(sacctCmd)),
+            returnStdout: true,
+            numRetries: 1,
+        )
+        def metaLine = extractSacctMetaLine(out?.toString(), jobId)
+        if (metaLine) {
+            pipeline.echo("[SLURM-META] v1 ${metaLine}")
+        }
+    } catch (FlowInterruptedException e) {
+        throw e
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Warning: could not emit SLURM metadata for job ${jobId}: ${e.message}")
+    }
+}
+
 def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID){
     CloudManager.withSlurmFrontendFailover(pipeline, clusterName, cluster) { remote ->
         def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
@@ -1020,6 +1065,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         }
 
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job termination; sleep 30")
+        emitSlurmJobMeta(pipeline, remote, slurmJobID)
 
         // A fat sqsh builder that this stage submitted must not start after the stage ends: it
         // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
@@ -1099,6 +1145,7 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
         }
 
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job termination; sleep 30")
+        emitSlurmJobMeta(pipeline, remote, slurmJobID)
 
         def entrypoint = SlurmConfig.containerRuntimeToEntrypoint[cluster.containerRuntime]
         def cleanupCommands = [
@@ -3447,7 +3494,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // job's results back when the remote results.xml's mtime has advanced and
                 // uploads them as a checkpoint.
                 def remoteWorkspaceTrk = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
-                def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode)
+                // Keep the long-lived track session off the ControlMaster socket so it
+                // does not share fate with short ssh/scp calls or checkpoint polling.
+                def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode, CloudManager.SLURM_SSH_NO_MUX_OPTIONS)
                 // Stat on the compute node via srun --overlap to bypass the login
                 // node's NFS attribute cache.  The login node's NFS client can cache
                 // a stale directory view for up to acdirmax seconds after the compute
@@ -6885,7 +6934,9 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
 
     stage("[${toStageName(values[0], key)}] Run LLMAPI Test") {
         def pipInstallSanitySpec = createKubernetesPodConfig(values[3], gpu_type, k8s_arch)
-        runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[0], key), { attemptTag, isFinalAttempt, retryContext = null ->
+        // The caller wraps this function in cacheErrorAndUploadResult, which reports this stage
+        // from the parent agent. A second report here gives two entries for one failure.
+        runKubernetesPodWithInfraRetry([reportAgentStartFailure: false], pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[0], key), { attemptTag, isFinalAttempt, retryContext = null ->
             echo "###### Prerequisites Start ######"
             echoNodeAndGpuInfo(pipeline, toStageName(values[0], key))
             // Clean up the pip constraint file from the base NGC PyTorch image.
@@ -7321,6 +7372,30 @@ def runInKubernetes(pipeline, podSpec, containerName)
     }
 }
 
+// Reports a stage with a final failure before its body starts. A final failure gets
+// no retry. The cause is the node policy, the pod launch, or the set-up of the agent.
+// The body did not run, thus the stage has no result. The function runs on the parent
+// agent, in a directory of its own. The directory is outside the workspace, thus the
+// workspace cleanup of a different stage does not remove it. The function makes the
+// "Stage Failed" entry of the test report and uploads the entry with the tag of the attempt.
+def uploadAgentStartFailureResult(pipeline, String stageName, String postTag, Throwable failure)
+{
+    def resultStage = stageName.replaceAll(/[^-+\w\[\]]/, "_")
+    echo "[INFRA-RETRY] ${stageName}: the stage failed before its body started. The parent agent reports the stage failure."
+    preservePrimaryFailure(failure) {
+        try {
+            dir("${pwd(tmp: true)}/agent-start-${resultStage}${postTag}") {
+                // The call sets isFinalAttempt to true and gives no retry context. Thus
+                // cacheErrorAndUploadResult does not suppress the entry.
+                cacheErrorAndUploadResult(pipeline, resultStage, { throw failure }, {}, true,
+                    postTag, true, null, false, false)
+            }
+        } catch (Exception reportError) {
+            if (!reportError.is(failure)) throw reportError
+        }
+    }
+}
+
 // Retry-aware K8s pod launcher. Mirrors the SLURM retry loop's classification
 // (classify(ex, InfraFailure.K8S)), budget (K8S_INFRA_RETRY_MAX), and backoff,
 // but operates at the pod-launch level so transient pod failures
@@ -7344,9 +7419,19 @@ def runInKubernetes(pipeline, podSpec, containerName)
 //                                       pod-level retry does not nest on top
 //                                       of the inner SLURM retry and inflate
 //                                       the worst-case attempt budget.
+//   reportAgentStartFailure (bool, default true) report a stage with a final
+//                                       failure before its body starts. A
+//                                       final failure gets no retry. The cause
+//                                       is the node policy, the pod launch, or
+//                                       the set-up of the agent. Set it to
+//                                       false if the caller reports the stage
+//                                       from the parent agent. The option has
+//                                       no effect with singleAttempt or in
+//                                       DEBUG_MODE.
 def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerName, String stageName, Closure runner)
 {
     boolean singleAttempt = opts.singleAttempt ?: false
+    boolean reportsAgentStartFailure = opts.reportAgentStartFailure != false
     // SLURM dispatcher pods opt in to off-pod resource reconciliation: on a
     // mid-run pod death their SLURM job / Jenkins node would otherwise leak.
     boolean slurmDispatcher = opts.slurmDispatcher ?: false
@@ -7459,7 +7544,17 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
     def avoidedKubernetesHostNodes = []
     while (true) {
         attempt++
-        Map attemptPlacementContext = [:]
+        // runnerStarted tells the catch block if the body of the stage started on an agent.
+        Map attemptPlacementContext = [runnerStarted: false]
+        // Attempt 1 keeps the caller-supplied postTag verbatim so the
+        // canonical artifact name is unchanged for downstream consumers.
+        // Retries append "-pod-N" to dodge the upload-once guard and
+        // preserve every attempt's tarball in Artifactory. The "-pod-"
+        // separator is distinct from the inner SLURM retry's "-attempt-"
+        // suffix so the two nest unambiguously: outer-pod 2 / inner-attempt
+        // 2 yields "-pod-2-attempt-2" rather than colliding with "-attempt-2".
+        // The declaration is above the try because the catch block also reads it.
+        def attemptTag = (attempt == 1) ? "" : "-pod-${attempt}"
         // Shared by result suppression and the retry decision for this attempt only.
         Map retryContext = [
             scope: InfraFailure.K8S,
@@ -7476,14 +7571,6 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
                     echo "[INFRA-RETRY] ${stageName}: avoiding prior Kubernetes host node(s): ${avoidedKubernetesHostNodes.join(', ')}"
                 }
             }
-            // Attempt 1 keeps the caller-supplied postTag verbatim so the
-            // canonical artifact name is unchanged for downstream consumers.
-            // Retries append "-pod-N" to dodge the upload-once guard and
-            // preserve every attempt's tarball in Artifactory. The "-pod-"
-            // separator is distinct from the inner SLURM retry's "-attempt-"
-            // suffix so the two nest unambiguously: outer-pod 2 / inner-attempt
-            // 2 yields "-pod-2-attempt-2" rather than colliding with "-attempt-2".
-            def attemptTag = (attempt == 1) ? "" : "-pod-${attempt}"
             // For attempt 1 we don't yet know whether the failure (if any) will
             // be PERSISTENT, so use the worst-case multi-retry budget. From
             // attempt 2 onward we know the prior classification — if it was
@@ -7495,10 +7582,14 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             def effectiveMaxThisAttempt = (lastSeverity == InfraFailure.PERSISTENT) ? Math.min(1, k8sInfraRetryMax) : k8sInfraRetryMax
             boolean isFinalAttempt = (attempt > effectiveMaxThisAttempt)
             def attemptPodSpec = trtllm_utils.withKubernetesHostNodeExclusion(podSpec, avoidedKubernetesHostNodes)
+            // The catch block reports a final failure that occurs before the body of the stage starts.
+            // The launch makes no report, thus a failure does not get two reports.
             launchKubernetesStagePod(pipeline, attemptPodSpec, containerName, stageName,
-                [placementContext: attemptPlacementContext, postTag: attemptTag,
-                 isFinalAttempt: isFinalAttempt, retryContext: retryContext],
-                { runner(attemptTag, isFinalAttempt, retryContext) })
+                [placementContext: attemptPlacementContext, reportFailure: false],
+                {
+                    attemptPlacementContext.runnerStarted = true
+                    runner(attemptTag, isFinalAttempt, retryContext)
+                })
             if (attempt > 1) {
                 echo "[INFRA-RETRY] ${stageName}: Succeeded on attempt ${attempt}"
             }
@@ -7513,10 +7604,17 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             // exhausted its own budget) from being treated as K8s infra here.
             def c = classifyFailure(pipeline, e, InfraFailure.K8S, retryContext)
             if (c instanceof PipelineInterruption) throw e
+            // The body of the stage uploads the results on its agent. A failure before the
+            // body starts has no result, thus the parent agent reports a final failure.
+            boolean needsAgentStartReport = reportsAgentStartFailure && !attemptPlacementContext.runnerStarted
             if (!(c instanceof InfraFailure)) {
                 // UserFailure -> don't retry, but leave a trace so the decline
                 // is diagnosable from the console (see the launch-loop twin above).
                 echo "[INFRA-RETRY] ${stageName}: stage failed with no infra pattern matched (classified as user failure); not retrying. Exception: ${e.toString()}"
+                // A user failure gets no retry, thus the failure is final.
+                if (needsAgentStartReport) {
+                    uploadAgentStartFailureResult(pipeline, stageName, attemptTag, e)
+                }
                 throw e
             }
 
@@ -7527,11 +7625,17 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             if (attempt > effectiveMax) {
                 echo "[INFRA-RETRY] ${stageName}: Infrastructure failure (${c.detectedPattern}) " +
                      "but max retries (${effectiveMax}) exhausted after ${attempt} attempts. Failing."
+                if (needsAgentStartReport) {
+                    uploadAgentStartFailureResult(pipeline, stageName, attemptTag, c)
+                }
                 throw c
             }
             if (!hasBudgetForInfraRetry(pipeline, stageName, InfraFailure.K8S, c, attempt, effectiveMax, 60L * 1000L, true)) {
                 echo "[INFRA-RETRY] ${stageName}: Infrastructure failure (${c.detectedPattern}) is retryable, " +
                      "but remaining CI timeout budget is too small for another K8s attempt. Failing without retry."
+                if (needsAgentStartReport) {
+                    uploadAgentStartFailureResult(pipeline, stageName, attemptTag, c)
+                }
                 throw c
             }
 
@@ -7958,11 +8062,13 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-5": ["auto:gb300-x4", "l0_gb300", 5, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-6": ["auto:gb300-x4", "l0_gb300", 6, 6, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-4": ["auto:gb300-x4", "l0_gb300_multi_gpus", 4, 5, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-Post-Merge-5": ["auto:gb300-x4", "l0_gb300_multi_gpus", 5, 5, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-4": ["auto:gb300-x4", "l0_gb300_multi_gpus", 4, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-5": ["auto:gb300-x4", "l0_gb300_multi_gpus", 5, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-6": ["auto:gb300-x4", "l0_gb300_multi_gpus", 6, 7, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-Post-Merge-7": ["auto:gb300-x4", "l0_gb300_multi_gpus", 7, 7, 4, 1, true, false],
     ]
     // PerfSanity post-merge stages end in -k_of_N and run on the official post-merge builds whose
     // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Mistral Large 4, and the
@@ -8061,8 +8167,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
-            sh "rm -rf **/*.xml *.tar.gz"
-            runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
+            LocalTimeout.run(pipeline, 30, "CPU-Build_Docs") {
+                sh "rm -rf **/*.xml *.tar.gz"
+                runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
+            }
         }],
     ]
 

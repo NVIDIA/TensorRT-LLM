@@ -855,6 +855,7 @@ class TestServingChatTemplateGather:
 
         request = Mock()
         request.tools = None
+        request.instructions = None
         request.store = False
         request.disaggregated_params = disaggregated_params
         if tokenizer is None:
@@ -939,6 +940,7 @@ class TestServingChatTemplateGather:
         tok = _NativeTokenizer()
         req = SimpleNamespace(
             tools=None,
+            instructions=None,
             store=False,
             disaggregated_params=None,
             reasoning=None,

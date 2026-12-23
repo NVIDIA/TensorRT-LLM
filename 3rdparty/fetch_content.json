@@ -12,6 +12,7 @@
       "git_repository": "${github_base_url}/c-ares/c-ares",
       "git_tag": "v1.34.9",
       "use_url": true,
+      "url_hash": "SHA256=453bab9eb8c2bd4343b527dd97dbd77e1fab6608781dda2dbbfde7e480882c97",
       "source_subdir": "dont-add-this-project-with-add-subdirectory"
     },
     {
@@ -107,6 +108,7 @@
       "git_repository": "${github_base_url}/grpc/grpc",
       "git_tag": "v1.84.5",
       "use_url": true,
+      "url_hash": "SHA256=838be195e2ed2ccb4c63dd60a6984226326749e3837aed382d68dff5fc29f2e3",
       "source_subdir": "dont-add-this-project-with-add-subdirectory",
       "patch_file": "patches/grpc_skip_proto_codegen_when_off.patch",
       "_comment": "Built against TRT-LLM's abseil-cpp (20250512.1) and protobuf (v33.6) targets instead of gRPC's submodules. Enforced by 3rdparty/CMakeLists.txt."
@@ -186,6 +188,7 @@
       "git_repository": "${github_base_url}/madler/zlib",
       "git_tag": "v1.4",
       "use_url": true,
+      "url_hash": "SHA256=4331355048e286908260fdbeaa0b8cf75ceaf2907c75855a093a6487c7032aaa",
       "source_subdir": "dont-add-this-project-with-add-subdirectory"
     }
   ]

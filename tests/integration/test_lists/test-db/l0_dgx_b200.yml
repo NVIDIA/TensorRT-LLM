@@ -45,6 +45,7 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_flux3_pipeline_parallel.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_qkv.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py -k "test_h3_ulysses_and_parallel_vae or test_h3_tensor_parallel[VANILLA-2-1]"
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_deco_ulysses_quant_exclusions
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_ulysses_peer_write_multi_gpu.py -k "2gpu"
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_ulysses_head_groups
   - unittest/_torch/visual_gen/modeling_v2/catalog/comm/test_ulysses_ce_exchange.py
@@ -198,7 +199,7 @@ l0_dgx_b200:
   # - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_nvfp4_4gpus_static_eplb[moe_tactic=trtllm_gen] TIMEOUT (120)
   # - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4FlashBase::test_fp8_4gpus_static_eplb[moe_tactic=deepgemm.grouped_gemm] TIMEOUT (120)
   # ------------- MoE communication unit tests (multi-GPU) ---------------
-  - unittest/_torch/moe/multi_gpu/test_nvlink_one_sided.py TIMEOUT (30)
+  - unittest/_torch/moe/communication/test_nvlink_one_sided.py TIMEOUT (30)
   # ------------- VisualGen multi-GPU tests ---------------
   - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "not (TestTPAttention or test_tp_ulysses_combined)"
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"

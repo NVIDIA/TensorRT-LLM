@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from _torch.attention.sparse.csa2._utils import _FakeMetadata
+from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoConfig
 from utils.util import skip_blackwell_geforce, skip_pre_blackwell
@@ -48,6 +49,7 @@ from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv4 as v4
 from tensorrt_llm._torch.models import modeling_deepseekv41 as v41
+from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
 from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     DeepseekV4Attention,
     DeepseekV4Gate,
@@ -1519,6 +1521,67 @@ def test_context_only_checkpoint_filter_never_reads_decoder_tensors(precompute):
     assert forwarded.census.ignored_count == len(omitted)
     assert forwarded.census.checked_pairs == 0
     forwarded.census.verify()
+
+
+def _is_mapped_from(tensor: torch.Tensor, path: Path) -> bool:
+    """Whether the memory of `tensor` is in a mapping of the file `path`."""
+    address = tensor.data_ptr()
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) == 6 and fields[5].endswith(f"/{path.name}"):
+            start, end = (int(bound, 16) for bound in fields[0].split("-"))
+            if start <= address < end:
+                return True
+    return False
+
+
+@pytest.mark.cpu_only
+def test_context_only_load_maps_retained_tensors_and_reads_no_decoder_tensor(tmp_path):
+    """A context-only load keeps its tensors in the file mapping and reads no decoder tensor."""
+    retained = {
+        "embed.weight": ("model.embed_tokens.weight", torch.arange(48.0).reshape(6, 8)),
+        "layers.1.engram.embed.weight": (
+            "model.layers.1.engram.multi_head_embedding.weight",
+            torch.arange(4096.0).reshape(64, 64),
+        ),
+        "layers.19.attn_norm.weight": (
+            "model.layers.19.input_layernorm.weight",
+            torch.arange(16.0),
+        ),
+    }
+    omitted = {
+        "head.weight": torch.ones(6, 8),
+        "layers.20.attn_norm.weight": torch.ones(16),
+        "layers.39.ffn.gate.weight": torch.ones(4, 16),
+    }
+    path = tmp_path / "v41-context-only.safetensors"
+    save_file({**omitted, **{key: tensor for key, (_, tensor) in retained.items()}}, str(path))
+    model = SimpleNamespace(model=SimpleNamespace(disagg_context_only=True))
+    lazy = HfCheckpointLoader().load_weights(str(tmp_path), mapping=Mapping(), model=model)
+    assert set(lazy.keys()) == set(retained) | set(omitted)
+
+    read = []
+
+    class RecordedSlice:
+        def __init__(self, key, lazy_slice):
+            self.key, self.lazy_slice = key, lazy_slice
+
+        def __getitem__(self, index):
+            read.append(self.key)
+            return self.lazy_slice[index]
+
+    forwarded = v41._remap_deepseek_v41_checkpoint_keys(
+        {key: RecordedSlice(key, lazy_slice) for key, lazy_slice in lazy.items()},
+        num_hidden_layers=40,
+        context_only_split=20,
+    )
+
+    assert sorted(read) == sorted(retained)
+    assert set(forwarded) == {model_key for model_key, _ in retained.values()}
+    for model_key, tensor in retained.values():
+        assert torch.equal(forwarded[model_key], tensor)
+        # A private copy for each rank of an Engram table can exhaust host memory.
+        assert _is_mapped_from(forwarded[model_key], path)
 
 
 def test_context_only_checkpoint_filter_preserves_default_full_load():

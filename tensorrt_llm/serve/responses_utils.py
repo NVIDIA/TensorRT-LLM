@@ -74,7 +74,8 @@ from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
-from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.disagg_auth import (is_context_only_disagg_params,
+                                            sanitize_opaque_state_text)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
     InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
@@ -143,10 +144,11 @@ def _is_context_only(request: ResponsesRequest) -> bool:
     """Whether this request is the context half of a disaggregated split.
 
     Such a request comes from the orchestrator rather than a client, and its
-    response is consumed by the orchestrator alone.
+    response is consumed by the orchestrator alone. This is the serve routes'
+    shared test, which reads ``request_type`` in any letter case, as the engine
+    does.
     """
-    params = request.disaggregated_params
-    return params is not None and params.request_type == "context_only"
+    return is_context_only_disagg_params(request.disaggregated_params)
 
 
 _harmony_encoding = None
@@ -1093,7 +1095,16 @@ async def _create_input_messages(
     request: ResponsesRequest,
     prev_msgs: list[ChatCompletionMessageParam],
 ) -> list[ChatCompletionMessageParam]:
-    return chat_messages_from_responses_input(request, prev_msgs)
+    """The turn's conversation, without its instructions: see `_conversation_messages`."""
+    return _conversation_messages(request, prev_msgs)
+
+
+def _instructions_messages(
+        request: ResponsesRequest) -> list[ChatCompletionMessageParam]:
+    """The system message a request's ``instructions`` render as, if any."""
+    if not request.instructions:
+        return []
+    return [{"role": "system", "content": request.instructions}]
 
 
 def chat_messages_from_responses_input(
@@ -1101,12 +1112,24 @@ def chat_messages_from_responses_input(
     prev_msgs: list[ChatCompletionMessageParam],
 ) -> list[ChatCompletionMessageParam]:
     """Convert a Responses request's instructions, history and input to chat messages."""
+    return [
+        *_instructions_messages(request),
+        *_conversation_messages(request, prev_msgs)
+    ]
+
+
+def _conversation_messages(
+    request: ResponsesRequest,
+    prev_msgs: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """A Responses turn's replayed history and input as chat messages.
+
+    This is the history a stored turn keeps. The request's ``instructions`` are
+    not part of it: they apply to that response only, and a follow-up through
+    ``previous_response_id`` sends its own. A system or developer message sent
+    in ``input`` is part of the conversation and is kept.
+    """
     messages: list[ChatCompletionMessageParam] = []
-    if request.instructions:
-        messages.append({
-            "role": "system",
-            "content": request.instructions,
-        })
 
     # Prepend the conversation history.
     # Skip the reasoning output, but keep the tool calls a reasoning message
@@ -1516,13 +1539,14 @@ async def _render_input_tokens(
     media_processor: Any = None,
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
-    messages = await _create_input_messages(
+    conversation = await _create_input_messages(
         request=request,
         prev_msgs=prev_msgs,
     )
 
     if enable_store and request.store:
-        request._messages_to_store = messages
+        request._messages_to_store = conversation
+    messages = [*_instructions_messages(request), *conversation]
 
     model_type = resolve_top_level_model_type(model_config)
     # Same pipeline as the chat route: the server template and the model
@@ -1717,7 +1741,7 @@ async def request_preprocess(
                                                 prev_response,
                                                 prev_msgs=prev_msgs))
             else:
-                request._messages_to_store = chat_messages_from_responses_input(
+                request._messages_to_store = _conversation_messages(
                     request, prev_msgs)
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Stable internal facade for trtllm.engine.v1 (protocol v1.4) bindings."""
+"""Stable internal facade for trtllm.engine.v1 (protocol v1.5) bindings."""
 
 from __future__ import annotations
 
