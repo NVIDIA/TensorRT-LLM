@@ -592,7 +592,7 @@ def _read_stable_bounded(
                     break
                 total += len(chunk)
                 if total > limit:
-                    return None, None
+                    return None, _CHANGED if fst.st_size <= limit else None
                 chunks.append(chunk)
             fst_after = os.fstat(f.fileno())
         cur_st = os.lstat(path)
@@ -855,7 +855,7 @@ def _read_entry(
             os.path.join(src_dir, name), limit, reg_stats[name], min_age_s, now
         )
         if status is not None:
-            return status
+            return INCOMPLETE if (status == _CHANGED and not groups) else status
         if data is None:
             return INVALID
         total_payload += len(data)
@@ -1107,6 +1107,46 @@ def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
         os.close(fd)
 
 
+def _remove_dir_with_deadline(path: str, deadline: float | None) -> bool:
+    """Remove directory tree ``path``, checking ``deadline`` before each unlink and rmdir.
+
+    Restores ``path``'s original mtime when interrupted so the next sweep resumes promptly.
+    """
+    orig_times: tuple[int, int] | None = None
+    try:
+        st = os.lstat(path)
+        orig_times = (st.st_atime_ns, st.st_mtime_ns)
+    except OSError:
+        return True
+    removed = False
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                if deadline is not None and time.monotonic() > deadline:
+                    return False
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if not _remove_dir_with_deadline(entry.path, deadline):
+                            return False
+                    else:
+                        os.unlink(entry.path)
+                except OSError:
+                    continue
+        if deadline is not None and time.monotonic() > deadline:
+            return False
+        os.rmdir(path)
+        removed = True
+    except OSError:
+        return True
+    finally:
+        if not removed and orig_times is not None:
+            try:
+                os.utime(path, ns=orig_times)
+            except OSError:
+                pass
+    return True
+
+
 def _sweep_pool_temps_if_uncontended(
     pool_root: str,
     lock_path: str,
@@ -1129,23 +1169,23 @@ def _sweep_pool_temps_if_uncontended(
         except OSError:
             return
         try:
-            names = os.listdir(pool_root)
+            with os.scandir(pool_root) as it:
+                for entry in it:
+                    if deadline is not None and time.monotonic() > deadline:
+                        return
+                    if not entry.name.startswith(".trtllm."):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if deadline is not None and time.monotonic() > deadline:
+                            return
+                        if stat.S_ISDIR(st.st_mode) and now - st.st_mtime >= STALE_TMP_AGE_S:
+                            if not _remove_dir_with_deadline(entry.path, deadline):
+                                return
+                    except OSError:
+                        continue
         except OSError:
             return
-        for name in names:
-            if deadline is not None and time.monotonic() > deadline:
-                return
-            if not name.startswith(".trtllm."):
-                continue
-            path = os.path.join(pool_root, name)
-            try:
-                st = os.lstat(path)
-                if deadline is not None and time.monotonic() > deadline:
-                    return
-                if stat.S_ISDIR(st.st_mode) and now - st.st_mtime >= STALE_TMP_AGE_S:
-                    shutil.rmtree(path, ignore_errors=True)
-            except OSError:
-                continue
     finally:
         if locked:
             try:
@@ -1742,6 +1782,55 @@ def _record_publish_failure(
         done.add(key)
 
 
+def _anchor_matches(pinned_anchor: tuple[str, tuple[int, int]] | None) -> bool:
+    """Return True when ``pinned_anchor`` still resolves to the exact ``(st_dev, st_ino)`` bound at setup."""
+    if pinned_anchor is None:
+        return True
+    anchor_path, expected_id = pinned_anchor
+    try:
+        st = os.stat(os.path.join(anchor_path, "."))
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) == expected_id
+
+
+def _strip_trailing_dots(path: str) -> str:
+    cur = path.rstrip(os.sep) or os.sep
+    while True:
+        parent, tail = os.path.split(cur)
+        if tail != "." or parent == cur:
+            return cur
+        cur = parent.rstrip(os.sep) or os.sep
+
+
+def _alias_matches_target(
+    child_root: str,
+    target_root: str,
+    *,
+    require_leaf: bool,
+    pinned_anchor: tuple[str, tuple[int, int]] | None = None,
+) -> bool:
+    """Verify ``child_root`` resolves to the same directory (or existing ancestor) as ``target_root``."""
+    if not _anchor_matches(pinned_anchor):
+        return False
+    c = _strip_trailing_dots(child_root)
+    t = _strip_trailing_dots(target_root)
+    while True:
+        try:
+            return os.path.samefile(os.path.join(c, "."), os.path.join(t, "."))
+        except FileNotFoundError:
+            if require_leaf or os.path.lexists(t):
+                return False
+            c_parent, c_tail = os.path.split(c)
+            t_parent, t_tail = os.path.split(t)
+            if c_parent == c or t_parent == t or not c_tail or c_tail != t_tail or c_tail == "..":
+                return False
+            c = _strip_trailing_dots(c_parent)
+            t = _strip_trailing_dots(t_parent)
+        except OSError:
+            return False
+
+
 def _publish_pass(
     local_root: str,
     target_root: str,
@@ -1753,18 +1842,22 @@ def _publish_pass(
     skip_markers: dict[str, _StartupMarker | None] | None = None,
     invalid_markers: dict[str, _KeyMarker] | None = None,
     manifest_root: str | None = None,
+    pinned_anchor: tuple[str, tuple[int, int]] | None = None,
 ) -> int:
     """Publish complete local entries that ``target_root`` lacks and return the count added.
 
     Performs filesystem I/O against ``target_root`` while serializing ``manifest_root`` into
-    group ``child_paths`` when the alias still resolves to ``target_root``.
+    group ``child_paths`` when the alias and pinned backing identity still match.
     Streams one candidate key at a time in random order.
     Raises target-wide ``OSError`` codes (``EROFS``, ``EACCES``).
     """
     child_root = target_root if manifest_root is None else manifest_root
     check_alias = child_root != target_root
-    backing_real = os.path.realpath(target_root) if check_alias else target_root
-    if check_alias and os.path.realpath(child_root) != backing_real:
+    if not _anchor_matches(pinned_anchor):
+        return 0
+    if check_alias and not _alias_matches_target(
+        child_root, target_root, require_leaf=False, pinned_anchor=pinned_anchor
+    ):
         return 0
     try:
         keys = os.listdir(local_root)
@@ -1779,7 +1872,11 @@ def _publish_pass(
 
     published = 0
     for key in candidates:
-        if check_alias and os.path.realpath(child_root) != backing_real:
+        if not _anchor_matches(pinned_anchor):
+            break
+        if check_alias and not _alias_matches_target(
+            child_root, target_root, require_leaf=False, pinned_anchor=pinned_anchor
+        ):
             break
         src = os.path.join(local_root, key)
         dst = os.path.join(target_root, key)
@@ -1840,20 +1937,22 @@ def _publish_pass(
             elif pre_sig is not None and _key_dir_sig(src) == pre_sig:
                 invalid_markers[key] = pre_sig
             continue
-        if check_alias and os.path.realpath(child_root) != backing_real:
+        if not _anchor_matches(pinned_anchor):
+            break
+        if check_alias and not _alias_matches_target(
+            child_root, target_root, require_leaf=False, pinned_anchor=pinned_anchor
+        ):
             break
         try:
             try:
                 if check_alias:
-                    if ".." in child_root.split(os.sep):
-                        try:
-                            os.mkdir(child_root)
-                        except FileExistsError:
-                            pass
-                    else:
-                        os.makedirs(child_root, exist_ok=True)
-                    if not os.path.samefile(child_root, target_root):
+                    os.makedirs(target_root, exist_ok=True)
+                    if not _alias_matches_target(
+                        child_root, target_root, require_leaf=True, pinned_anchor=pinned_anchor
+                    ):
                         break
+                elif not _anchor_matches(pinned_anchor):
+                    break
                 installed = _install_entry(entry, target_root, key)
             finally:
                 entry = None
@@ -1895,6 +1994,7 @@ def _start_publisher(
     every_s: float,
     initial_skip_markers: dict[str, _StartupMarker | None] | None = None,
     manifest_root: str | None = None,
+    pinned_anchor: tuple[str, tuple[int, int]] | None = None,
 ) -> bool:
     """Start the background publisher thread; return False if one already runs.
 
@@ -1931,6 +2031,7 @@ def _start_publisher(
                         skip_markers=skip_markers,
                         invalid_markers=handle.invalid_markers,
                         manifest_root=child_root,
+                        pinned_anchor=pinned_anchor,
                     )
                 except OSError as exc:
                     handle.target_failed = True
@@ -1981,6 +2082,33 @@ def _resolve_shared_triton_dir(shared_root: str) -> str:
     return os.path.join(base, "triton")
 
 
+def _resolve_backing_triton_dir(configured: str) -> tuple[str, tuple[str, tuple[int, int]]]:
+    """Bind the deepest existing traversable ancestor of ``configured`` and its ``(dev, ino)``.
+
+    Skips standalone ``.`` components while refusing to pop ``..`` or a dangling symlink
+    past a missing component.
+    """
+    cur = _strip_trailing_dots(configured)
+    suffix: list[str] = []
+    while True:
+        try:
+            st = os.stat(cur)
+        except FileNotFoundError:
+            if os.path.islink(cur):
+                raise
+            parent, tail = os.path.split(cur)
+            if parent == cur or not tail or tail == "..":
+                raise
+            suffix.append(tail)
+            cur = _strip_trailing_dots(parent)
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "not a directory", cur)
+            real_anc = os.path.realpath(cur)
+            backing = os.path.join(real_anc, *reversed(suffix)) if suffix else real_anc
+            return backing, (real_anc, (st.st_dev, st.st_ino))
+
+
 def setup(env: MutableMapping[str, str] | None = None) -> str | None:
     """Configure per-worker Triton/Inductor caches when you set ``TRTLLM_LOCAL_CACHE_DIR``.
 
@@ -2025,10 +2153,11 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
     local_triton = paths.get("TRITON_CACHE_DIR")
     shared_manifest_root: str | None = None
     shared_backing_root: str | None = None
+    shared_anchor: tuple[str, tuple[int, int]] | None = None
     if shared_root and local_triton:
         try:
             candidate = _resolve_shared_triton_dir(shared_root)
-            backing = os.path.realpath(candidate)
+            backing, anchor = _resolve_backing_triton_dir(candidate)
         except OSError as exc:
             _log(
                 f"WARNING: cannot resolve {_UNIFIED_CACHE_ROOT_ENV}={shared_root!r} ({exc!r}); "
@@ -2038,6 +2167,7 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
             if backing != os.path.realpath(local_triton):
                 shared_manifest_root = candidate
                 shared_backing_root = backing
+                shared_anchor = anchor
 
     if (
         shared_backing_root is not None
@@ -2068,6 +2198,7 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
                     PUBLISH_EVERY_S,
                     initial_skip_markers=initial_markers,
                     manifest_root=shared_manifest_root,
+                    pinned_anchor=shared_anchor,
                 )
             except RuntimeError as exc:
                 publish_msg = f"disabled (thread failed to start: {exc!r})"
