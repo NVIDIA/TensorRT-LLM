@@ -1115,6 +1115,8 @@ def _init_peer_offload_session(
                 not peer_offload_transferred[0]) and s.quarantine())
     except BaseException as exc:
         create_exc = exc
+        if peer_offload_session is not None:
+            peer_offload_session.quarantine()
         raise
     finally:
         if scope_entered:

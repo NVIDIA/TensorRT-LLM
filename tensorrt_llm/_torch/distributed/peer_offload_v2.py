@@ -1501,8 +1501,9 @@ class PeerOffloadV2Session:
 
         Collective over the TP=2 group: every rank enters together and votes on eligibility,
         peer transport, slot sizes, min_gap, timeout_ms, own_first, SMs, mapped fault flags,
-        PeerBuffers creation, and CuTe-DSL kernel compilation. Any disagreement or failure cleanly
-        rolls back on both ranks and returns ``None``.
+        PeerBuffers creation, and CuTe-DSL kernel compilation. Any disagreement or ordinary
+        ``Exception`` rolls back on both ranks and returns ``None``; non-``Exception`` interrupts
+        follow the :class:`PeerBuffers` rule (quarantine exported buffers locally and re-raise).
         """
         if not peer_offload_v2_mapping_eligible(mapping):
             if preflight_error is not None:
@@ -1572,7 +1573,7 @@ class PeerOffloadV2Session:
                 local_config_exc = exc
                 config_error = str(exc)
                 local_ok = False
-            except RuntimeError as exc:
+            except Exception as exc:
                 logger.warning(f"[PeerOffloadV2] Preflight capability probe failed: {exc}")
                 local_ok = False
         vote = (
@@ -1657,6 +1658,13 @@ class PeerOffloadV2Session:
             jit_ok = True
         except Exception as exc:  # noqa: BLE001 - collective rollback requires uniform vote
             logger.warning(f"[PeerOffloadV2] Startup setup/JIT failed on rank {r}: {exc}")
+        except BaseException:
+            for ch in (pay_ch, res_ch):
+                if ch is not None:
+                    ch._closed = True
+                    ch._keepalive = None
+            _quarantine_ipc_owners([pay_bufs, res_bufs])
+            raise
         try:
             all_jit_ok = all(tp_allgather_host(dist, jit_ok))
         except BaseException:
@@ -1688,21 +1696,28 @@ class PeerOffloadV2Session:
             )
             return None
         assert pay_ch is not None and res_ch is not None
-        mb = (_ipc_aligned(pay_bufs.nbytes) + _ipc_aligned(res_bufs.nbytes)) / 1048576
-        logger.info_once(
-            f"[PeerOffloadV2] Active (rank={r}, {mb:.1f} MiB, pay={pay_b >> 20} MiB, "
-            f"res={res_b >> 20} MiB, min_gap={min_gap}us, sms={num_sms}, "
-            f"t={timeout_ms}ms, own_first={own_first}, {pay_ch.transport})",
-            key=("peer_offload_v2", "session", r, pay_b, res_b),
-        )
-        return cls(
-            mapping,
-            pay_ch,
-            res_ch,
-            min_gap_us=min_gap,
-            num_sms=num_sms,
-            own_first=own_first,
-        )
+        try:
+            mb = (_ipc_aligned(pay_bufs.nbytes) + _ipc_aligned(res_bufs.nbytes)) / 1048576
+            logger.info_once(
+                f"[PeerOffloadV2] Active (rank={r}, {mb:.1f} MiB, pay={pay_b >> 20} MiB, "
+                f"res={res_b >> 20} MiB, min_gap={min_gap}us, sms={num_sms}, "
+                f"t={timeout_ms}ms, own_first={own_first}, {pay_ch.transport})",
+                key=("peer_offload_v2", "session", r, pay_b, res_b),
+            )
+            return cls(
+                mapping,
+                pay_ch,
+                res_ch,
+                min_gap_us=min_gap,
+                num_sms=num_sms,
+                own_first=own_first,
+            )
+        except BaseException:
+            for ch in (pay_ch, res_ch):
+                ch._closed = True
+                ch._keepalive = None
+            _quarantine_ipc_owners([pay_bufs, res_bufs])
+            raise
 
     def quarantine(self) -> None:
         """Retain exported buffers until process exit without syncing or running collectives."""
