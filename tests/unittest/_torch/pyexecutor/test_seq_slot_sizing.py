@@ -1075,6 +1075,24 @@ def test_kv_cache_bounce_reserve_matches_route_and_exec_pool_knobs(monkeypatch):
     expected_clamped = 2 * ((16 << 20) // 256) * 20
     assert get_kv_cache_bounce_reserve_bytes(cfg_clamped) == (16 << 20) + expected_clamped
 
+    # Valid agent_bounce_params values override valid TRTLLM_NIXL_BOUNCE_* env vars.
+    cfg_override = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=64,
+        agent_bounce_params={"max_chunk_size": "8MB", "copy_stream_count": "4"},
+    )
+    assert (
+        get_kv_cache_bounce_reserve_bytes(cfg_override) == (64 << 20) + 4 * ((8 << 20) // 256) * 20
+    )
+    cfg_zero_copy = CacheTransceiverConfig(
+        backend="NIXL",
+        transceiver_runtime="PYTHON",
+        kv_cache_bounce_size_mb=64,
+        agent_bounce_params={"use_zero_copy_arguments": "1"},
+    )
+    assert get_kv_cache_bounce_reserve_bytes(cfg_zero_copy) == (64 << 20)
+
     # Padded values are rejected to match native BounceConfig parsers and keep fallback values.
     cfg_padded = CacheTransceiverConfig(
         backend="NIXL",

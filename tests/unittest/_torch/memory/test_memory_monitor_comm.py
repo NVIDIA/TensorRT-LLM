@@ -601,29 +601,36 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
     transport._LIVE_STAGING.pop((0, reused_ptr), None)
     assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
 
-    # Re-entrant GC finalizing a cyclic _CudaStagingBuffer while live_staging_allocations runs
-    # must not deadlock (lock-free flat dict).
-    old_thresholds = gc.get_threshold()
+    # Re-entrant GC finalizing a cyclic _CudaStagingBuffer inside live_staging_allocations()
+    # must run deterministically without deadlocking (lock-free flat dict).
     gc_error: list[BaseException] = []
+    finalized_during_snapshot: list[bool] = []
+
+    class _ReenteringLedger(dict):
+        def copy(self):
+            before = len(freed)
+            gc.collect()
+            finalized_during_snapshot.append(len(freed) == before + 1)
+            return dict.copy(self)
+
+    reenter_ledger = _ReenteringLedger()
+    monkeypatch.setattr(transport, "_LIVE_STAGING", reenter_ledger)
 
     def _run_gc_reentrancy():
         try:
             cyc = transport._CudaStagingBuffer(2 * MB, torch.device("cuda:0"))
-            cyc._self_cycle = cyc
-            del cyc
-            gc.set_threshold(1, 1, 1)
-            for _ in range(5):
-                transport.live_staging_allocations(0)
+            # Use a list cycle instead of dynamic attributes on _CudaStagingBuffer.
+            cycle_holder = [cyc]
+            cycle_holder.append(cycle_holder)
+            del cyc, cycle_holder
+            assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
         except BaseException as exc:
             gc_error.append(exc)
 
     worker = threading.Thread(target=_run_gc_reentrancy, daemon=True)
-    try:
-        worker.start()
-        worker.join(timeout=5.0)
-        assert not worker.is_alive(), "GC finalizer deadlocked inside live_staging_allocations"
-        assert not gc_error, gc_error
-    finally:
-        gc.set_threshold(*old_thresholds)
-        gc.collect()
+    worker.start()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive(), "GC finalizer deadlocked inside live_staging_allocations"
+    assert not gc_error, gc_error
+    assert finalized_during_snapshot == [True]
     assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
