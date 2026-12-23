@@ -23,7 +23,7 @@ Tier 2  coverage   residual is all Python with test-attributed DB rows → scope
 
 Tier 2 only ever looks at the **residual**: the files no Tier 1 rule claimed. The Git
 compatibility gate uses that same residual. Conflicts in files already claimed by Tier 1, such as
-`waives.txt`, do not disable Tier 2.
+`waives.txt`, do not disable Tier 2. Tier 1's `CppTestsRule` claims `cpp/tests/**` under the rule that wrapper-only controls require verified wrapper-only consumers, forcing baseline fallback (`scope=null`) when shared test resources change.
 
 ## 2. The qualname concepts
 

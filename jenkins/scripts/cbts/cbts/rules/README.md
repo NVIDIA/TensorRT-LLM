@@ -14,6 +14,7 @@ for the overall CBTS architecture.
 | `python_formatting.py` | `PythonFormattingRule` | `noop` | Python files with verified equivalent complete ASTs and unchanged comments |
 | `waives.py` | `WaivesRule` | `waiveonly` | `tests/integration/test_lists/waives.txt` |
 | `tests_def.py` | `TestsDefRule` | `testdefonly` | `tests/**/*` (any file under tests/) |
+| `cpp_tests.py` | `CppTestsRule` | `cpptestsonly` / `noop` / fallback | `cpp/tests/**` (excl. docs and out-of-scope metadata) → CMake-resolved `cpp/test_unit_tests.py` and `cpp/test_multi_gpu.py` entries, or baseline fallback on shared test resources |
 | `test_list.py` | `TestListRule` | `testlistonly` | `tests/integration/test_lists/test-db/*.yml` |
 | `visual_gen.py` | `VisualGenRule` | `visualgenonly` | `examples/visual_gen/**`, `scripts/visualgen_eval/**`, `tensorrt_llm/_torch/visual_gen/**`, `tensorrt_llm/media/**`, `tensorrt_llm/visual_gen/**` (each excl. docs), the exact VisualGen serve schema, `cpp/cmake/modules/modeling_v2.cmake` and `cpp/tensorrt_llm/modeling_v2/common/familyLibrary.version` |
 | `spec_dec.py` | `SpecDecRule` | `specdeconly` | `tensorrt_llm/_torch/speculative/**`, `tensorrt_llm/models/{eagle,medusa,redrafter}/**`, `examples/{eagle,medusa,redrafter,draft_target_model,ngram}/**`, `examples/llm-api/llm_speculative_decoding.py` (each excl. docs) |
@@ -76,6 +77,31 @@ expressions, and explicit `__doc__` assignments are executable changes. This
 policy treats recognized literal docstring edits as low-risk documentation;
 it does not infer a complete graph of runtime docstring consumers.
 
+
+## CppTestsRule
+
+Claims paths under `cpp/tests/**`, excluding paths matched by `is_out_of_scope`
+or `is_docs_path`. Product libraries do not link against `cpp/tests/`, and
+`Build.groovy` builds `--extra-make-targets google-tests` upstream. Wrapper-only
+controls require verified wrapper-only consumers:
+
+- Shared test generators and data under `cpp/tests/resources/**` (such as
+  `generate_test_lora_weights.py`) or non-C++/CMake files under `cpp/tests/**`
+  may be consumed directly by Python unit tests; the rule claims all
+  `cpp/tests/**` candidates and returns `scope=None` so CI falls back to the
+  full baseline without dropping Python consumers.
+- For verified wrapper-only C++ test sources, the rule parses the `cpp/tests`
+  CMake `add_subdirectory` tree, direct target sources, `target_link_libraries`
+  (including `WHOLE_ARCHIVE` NUMA test support), and `add_dependencies`
+  (including `dlopen` probe libraries), resolving impacted CTest binaries and
+  matching them against AST-extracted fixture declarations in
+  `tests/integration/defs/cpp/` and `YAMLIndex`.
+- C++ test headers (`.h`, `.hpp`, `.cuh`, `.inl`), `CMakeLists.txt` / `.cmake`
+  scripts, `common/**` test support, or partial/unmapped wrapper matches widen
+  to the full `cpp/` YAML subtree (`cpp/test_unit_tests.py` and
+  `cpp/test_multi_gpu.py`).
+- Only CMake-verified test binaries proven to have no pre-merge L0 wrapper
+  yield `scope=noop`.
 
 ## WaivesRule
 
@@ -626,7 +652,8 @@ The existing subtree exemptions also remain:
   consumer.
 - `tests/integration/defs/.test_durations` — pytest-split timing cache.
 - `tests/integration/defs/agg_unit_mem_df.csv` — worker parallelism metadata.
-- `tests/microbenchmarks/` — benchmarking scripts, no L0 stage.
+- `tests/microbenchmarks/` and `cpp/micro_benchmarks/` — benchmarking scripts
+  and targets compiled in build, no L0 stage.
 - `jenkins/scripts/cbts/` — selection infrastructure.
 
 Image extensions (`.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`) are
