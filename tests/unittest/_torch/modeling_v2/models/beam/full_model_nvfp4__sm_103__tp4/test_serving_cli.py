@@ -299,6 +299,7 @@ def _check_settings(args: TorchLlmArgs, drafter: str) -> None:
     assert (args.max_batch_size, args.max_seq_len, args.max_num_tokens) == (64, 1048576, 8192)
     cache = args.kv_cache_config
     assert cache.dtype == "fp8" and cache.max_tokens == 4456448
+    assert cache.tokens_per_block == 32
     assert (
         cache.enable_block_reuse
         and not cache.enable_partial_reuse
@@ -315,6 +316,14 @@ def _engine_tokenizer(args):
 
     frontend = SimpleNamespace(args=args, _is_remote_engine_frontend=False)
     return BaseLLM._try_load_tokenizer(frontend)
+
+
+def test_baseline_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape):
+    model = _tokenizer_dir(tmp_path / "ckpt")
+    config = _REPO / "examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml"
+    args = TorchLlmArgs(**_serve_llm_kwargs(model, str(config)))
+    assert args.max_num_tokens == 8192
+    assert args.kv_cache_config.tokens_per_block == 32
 
 
 @pytest.mark.parametrize("mode", sorted(_RECIPES))

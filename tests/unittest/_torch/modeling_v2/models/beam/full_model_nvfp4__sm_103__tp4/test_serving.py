@@ -299,11 +299,18 @@ def test_route_rejects_scale_selection_before_checkpoint_reads(
         )
 
 
-def test_route_checks_target_scale_count(tmp_path):
-    target = {"layers": 51, "scales": {str(i): 1.0 for i in range(51)}}
+@pytest.mark.parametrize(
+    "target,reason",
+    [
+        ({"layers": 51, "scales": {str(i): 1.0 for i in range(51)}}, "target.*52.*got 51"),
+        ({"layers": 52, "scale": 10**400}, "target layer 0 scale"),
+    ],
+    ids=["wrong-layer-count", "integer-overflow"],
+)
+def test_route_checks_target_scales(tmp_path, target, reason):
     path = _scale_table(tmp_path / "scales.json", target=target)
     args = SimpleNamespace(env_overrides={weights.KV_CACHE_SCALES_ENV: path})
-    with pytest.raises(NoTarget, match="target.*52.*got 51"):
+    with pytest.raises(NoTarget, match=reason):
         _route(_beam_config(), _mapping(), (10, 3), _dflash(), QuantAlgo.FP8, llm_args=args)
 
 
