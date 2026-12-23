@@ -242,13 +242,21 @@ Adding the single-request layout `[19]` changes the rounded widths to
 `[19, 32]`. That pair has no captured graph. Exact matches are unaffected.
 
 Padding is available for `Qwen3ForCausalLM` with padding-safe activation scales.
-Other scoring heads must explicitly declare `supports_multi_item_padding = True`
-on the concrete model class to use padded layouts. Only declare this if the
-scorer uses device buffers for changing item boundaries and trailing items
-leave real-token logits unchanged. Otherwise, both the request widths and
-Python item boundaries must match the captured values for replay.
-Requests that need padding also run eagerly when linear layers compute a
-per-tensor activation scale across tokens.
+The runner checks only the exact types `FP8QDQLinearMethod`, `NVFP4LinearMethod`,
+`W4A8NVFP4FP8LinearMethod`, and `W4A8MXFP4FP8LinearMethod`.
+Padded requests run eagerly when these methods compute a per-tensor
+activation scale across tokens.
+
+For a custom scorer, declare `supports_multi_item_padding = True` on the
+concrete model class only if the full forward pass satisfies both conditions.
+
+- The scorer reads changing item boundaries from device buffers.
+- Trailing items leave real-token logits unchanged with every supported quantizer.
+
+For example, `TritonFP8QDQLinearMethod` without a static input scale can
+change real-token logits when padding changes the input maximum. Leave the
+flag unset in this case. The scorer can still replay requests that match
+the captured widths and item boundaries.
 
 Even layouts within the encoder's shape limits can exhaust GPU memory during
 capture and prevent the worker from starting. Restart with fewer or smaller
