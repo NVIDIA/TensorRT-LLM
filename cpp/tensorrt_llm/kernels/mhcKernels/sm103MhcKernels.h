@@ -32,11 +32,11 @@ namespace kernels::mhc::sm103
 //! Returns true only when compiled with sm_103a kernels and executing on an SM103 GPU.
 bool isSupported();
 
-//! Six-row TP8 projection and MNNVL mHC boundary. The table is owned by the TP workspace.
+//! Six-row TP8 projection and MNNVL mHC boundary. The TP workspace owns the three buffers.
 void launchDkgObarSm103(uint8_t const* latent, uint8_t const* weight, uint8_t const* scales, uint8_t const* residual,
     float const* post, float const* comb, float const* pre, uint8_t const* norm, uint8_t* residualOut, uint8_t* out,
-    uint8_t* quant, uint8_t* sf, float const* globalScale, int64_t const* table, float eps, int rank,
-    cudaStream_t stream);
+    uint8_t* quant, uint8_t* sf, float const* globalScale, float* local, float* multicast, uint32_t* flags, float eps,
+    int rank, cudaStream_t stream);
 
 void launchRouterSm103(__nv_bfloat16 const* x, __nv_bfloat16 const* weight, float* out, int rows, cudaStream_t stream);
 void launchGateUpSm103(__nv_bfloat16 const* x, uint8_t const* weight, uint8_t const* scales, __nv_bfloat16* out,

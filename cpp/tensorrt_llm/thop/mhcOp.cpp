@@ -262,7 +262,7 @@ void mhcFusedHcOp(torch::Tensor x_prev, torch::Tensor residual_prev, torch::Tens
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> mhcDkgObarSm103Op(torch::Tensor const& latent,
     torch::Tensor const& weight, torch::Tensor const& scales, torch::Tensor const& residual, torch::Tensor const& post,
     torch::Tensor const& comb, torch::Tensor const& pre, torch::Tensor const& norm, torch::Tensor const& globalScale,
-    torch::Tensor const& table, double eps, int64_t rank)
+    torch::Tensor const& local, torch::Tensor const& multicast, torch::Tensor const& flags, double eps, int64_t rank)
 {
     TORCH_CHECK(latent.is_cuda() && rank >= 0 && rank < 8, "mhc_dkg_obar_sm103 requires CUDA and a TP8 rank");
     c10::cuda::CUDAGuard const guard(latent.device());
@@ -283,7 +283,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> mhcDkgOba
     check(pre, at::kFloat, {6, 4}, 16);
     check(norm, at::kBFloat16, {5120}, 16);
     check(globalScale, at::kFloat, {1}, 4);
-    check(table, at::kLong, {3}, 8);
+    // Each of the three stages holds one BF16 contribution per TP rank.
+    constexpr int64_t kMinElements = 3 * 8 * 6 * 5120 / 2;
+    check(local, at::kFloat, {local.numel()}, 16);
+    check(multicast, at::kFloat, {local.numel()}, 16);
+    check(flags, at::kUInt32, {9}, 4);
+    TORCH_CHECK(local.numel() >= kMinElements && local.data_ptr() != multicast.data_ptr(),
+        "mhc_dkg_obar_sm103 expected separate unicast and multicast mappings for three TP8 stages");
     auto residualOut = torch::empty_like(residual);
     auto out = torch::empty({6, 5120}, latent.options());
     auto quant = torch::empty({6, 2560}, latent.options().dtype(at::kByte));
@@ -293,8 +299,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> mhcDkgOba
         static_cast<uint8_t const*>(residual.data_ptr()), post.data_ptr<float>(), comb.data_ptr<float>(),
         pre.data_ptr<float>(), static_cast<uint8_t const*>(norm.data_ptr()),
         static_cast<uint8_t*>(residualOut.data_ptr()), static_cast<uint8_t*>(out.data_ptr()), quant.data_ptr<uint8_t>(),
-        sf.data_ptr<uint8_t>(), globalScale.data_ptr<float>(), table.data_ptr<int64_t>(), static_cast<float>(eps),
-        static_cast<int>(rank), at::cuda::getCurrentCUDAStream());
+        sf.data_ptr<uint8_t>(), globalScale.data_ptr<float>(), local.data_ptr<float>(), multicast.data_ptr<float>(),
+        flags.data_ptr<uint32_t>(), static_cast<float>(eps), static_cast<int>(rank), at::cuda::getCurrentCUDAStream());
     return {residualOut, out, quant, sf};
 }
 
@@ -673,7 +679,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def("mhc_sm103_supported() -> bool");
     m.def(
         "mhc_dkg_obar_sm103(Tensor latent, Tensor weight, Tensor scales, Tensor residual, Tensor post, "
-        "Tensor comb, Tensor pre, Tensor norm, Tensor global_scale, Tensor table, float eps, int rank) "
+        "Tensor comb, Tensor pre, Tensor norm, Tensor global_scale, Tensor(a!) local, "
+        "Tensor(b!) multicast, Tensor(c!) flags, float eps, int rank) "
         "-> (Tensor, Tensor, Tensor, Tensor)");
     m.def(
         "mhc_coef_sm103("

@@ -3208,8 +3208,9 @@ class SpecWorkerBase(nn.Module, ABC):
                                          dtype=torch.int,
                                          device=logits.device)
         if edits_logits:
-            self._commit_accepted_tokens((accepted_tokens, num_accepted_tokens),
-                                         batch_size, spec_metadata)
+            accepted_tokens, num_accepted_tokens = self._commit_accepted_tokens(
+                (accepted_tokens, num_accepted_tokens), batch_size,
+                spec_metadata)
         if watermark_plans is not None:
             self._commit_watermark(spec_metadata,
                                    watermark_plans,
@@ -3235,7 +3236,7 @@ class SpecWorkerBase(nn.Module, ABC):
         next_new_tokens = torch.empty((batch_size, 1),
                                       dtype=torch.int,
                                       device=logits.device)
-        next_new_tokens[:, 0] = target_tokens
+        next_new_tokens[:, 0] = accepted_tokens[:, 0]
 
         return {
             'logits': logits,

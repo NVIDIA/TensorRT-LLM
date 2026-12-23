@@ -53,6 +53,20 @@ _skip_no_lowm_fp8 = pytest.mark.skipif(
     reason="needs SM100/SM103",
 )
 
+
+@pytest.mark.cpu_only
+def test_mxfp8_refit_preserves_captured_scales(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    linear = torch.nn.Linear(64, 8, bias=False)
+    linear.weight_scale = torch.zeros((8, 2), dtype=torch.uint8)
+    captured = _mod.mxfp8_linear_scale(linear)
+    linear.weight_scale = torch.full((8, 2), 127, dtype=torch.uint8)
+    updated = _mod.mxfp8_linear_scale(linear, refresh=True)
+    assert captured is not None and updated is not None
+    assert captured.data_ptr() == updated.data_ptr()
+    assert torch.equal(captured, linear.weight_scale)
+
+
 # ---------------------------------------------------------------------------
 # Backend env-var parsing
 # ---------------------------------------------------------------------------
