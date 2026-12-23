@@ -1711,4 +1711,514 @@ TEST(KvCacheManagerV2ColdPageTest, SparseHistoryPassesThroughTheCodec)
     page->readyEvent.synchronize();
 }
 
+//! Best-effort resize must work while an ACTIVE KvCache exists without relocating any HELD/LOCKED
+//! page: tail free slots and DROPPABLE committed pages above the highest immovable slot are
+//! reclaimed and returned to the CUDA driver, while the ACTIVE cache's page indices and GPU data
+//! stay intact, and best-effort expand can grow the GPU quota back while still ACTIVE.
+TEST(KvCacheManagerV2ColdPageTest, BestEffortsResizeWithActiveKvCache)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    FuncGuard streamGuard([&] { cudaStreamDestroy(stream); });
+
+    constexpr size_t kInitialQuota = size_t{64} << 20;
+    constexpr size_t kShrinkTarget = size_t{16} << 20;
+    constexpr size_t kSlotBufBytes = size_t{512} << 10; // 1 MiB per slot across K+V
+
+    KVCacheManagerConfig config;
+    config.tokensPerBlock = 16;
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{kInitialQuota});
+    AttentionLayerConfig layer;
+    layer.layerId = LayerId{0};
+    layer.buffers.push_back(BufferConfig{DataRole{"key"}, kSlotBufBytes});
+    layer.buffers.push_back(BufferConfig{DataRole{"value"}, kSlotBufBytes});
+    config.layers.emplace_back(std::move(layer));
+
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    auto& storage = manager->storage();
+    auto const lg = manager->getLayerGroupId(LayerId{0});
+    auto const pgIdx = storage.getPoolGroupIndex(kHotLevel, lg);
+    auto const initialQuota = manager->getQuota(kHotLevel);
+    ASSERT_GE(initialQuota, kInitialQuota);
+
+    auto copyPages = [](Span<int const> span) { return std::vector<int>(span.begin(), span.end()); };
+
+    // Create an ACTIVE cache holding slots at the front of the pool and stamp its first slot.
+    auto active = manager->createKvCache({}, {}, 1);
+    ASSERT_TRUE(active->resume(stream));
+    ASSERT_TRUE(active->resize(config.tokensPerBlock * 2));
+    auto const activePagesBefore = copyPages(active->getBasePageIndices(lg));
+    ASSERT_EQ(activePagesBefore.size(), 2U);
+    auto const slot0Addr
+        = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, SlotId{activePagesBefore[0]}, PoolIndex{0}));
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(slot0Addr), 0x5A, kSlotBufBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    // Strict resize must still reject ACTIVE caches.
+    EXPECT_THROW(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/false), std::exception);
+
+    // Commit DROPPABLE blocks into ascending slots (growing one block at a time, as in decode)
+    // so tail shrink drops the tail suffix while preserving the committed prefix below the cutoff.
+    std::vector<TokenIdExt> seedTokens;
+    {
+        auto seed = manager->createKvCache({}, {}, 2);
+        ASSERT_TRUE(seed->resume(stream));
+        constexpr int kSeedBlocks = 32;
+        for (int b = 1; b <= kSeedBlocks; ++b)
+        {
+            ASSERT_TRUE(seed->resize(config.tokensPerBlock * b));
+        }
+        seedTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kSeedBlocks));
+        for (int i = 0; i < config.tokensPerBlock * kSeedBlocks; ++i)
+        {
+            seedTokens.emplace_back(TokenId{1000 + i});
+        }
+        seed->commit(TokenSpan{seedTokens.data(), static_cast<int>(seedTokens.size())});
+        seed->close();
+    }
+
+    size_t const physicalBeforeShrink = KvCacheIntrospection::gpuPhysicalBytes(*manager);
+
+    EXPECT_TRUE(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/true));
+    auto const shrunkQuota = manager->getQuota(kHotLevel);
+    EXPECT_LT(shrunkQuota, initialQuota);
+    EXPECT_LE(shrunkQuota, kShrinkTarget);
+
+    // Physical VMM chunks must have been released back to the CUDA driver (not left cached in
+    // PooledPhysMemAllocator). Measured via manager-scoped introspection to avoid external GPU noise.
+    size_t const physicalAfterShrink = KvCacheIntrospection::gpuPhysicalBytes(*manager);
+    EXPECT_LT(physicalAfterShrink, physicalBeforeShrink);
+    EXPECT_EQ(physicalAfterShrink, shrunkQuota);
+
+    // The ACTIVE cache's page indices and payload must be untouched.
+    EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
+    std::vector<uint8_t> hostBuf(kSlotBufBytes, 0);
+    ASSERT_EQ(
+        cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(slot0Addr), kSlotBufBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [](uint8_t b) { return b == 0x5A; }));
+
+    // Best-effort expand while ACTIVE must restore the original quota without relocating pages.
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
+    std::fill(hostBuf.begin(), hostBuf.end(), uint8_t{0});
+    ASSERT_EQ(
+        cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(slot0Addr), kSlotBufBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [](uint8_t b) { return b == 0x5A; }));
+
+    // Pin a high slot in an ACTIVE cache and verify best-effort shrink stops above it instead of relocating.
+    auto highPin = manager->createKvCache({}, {}, 3);
+    ASSERT_TRUE(highPin->resume(stream));
+    SlotCount const totalSlots = storage.getStatistics(kHotLevel, pgIdx).total;
+    ASSERT_TRUE(highPin->resize(config.tokensPerBlock * static_cast<int>(totalSlots - 2)));
+    auto const highPinPages = copyPages(highPin->getBasePageIndices(lg));
+    EXPECT_FALSE(manager->resize(kHotLevel, kShrinkTarget, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+    EXPECT_EQ(copyPages(highPin->getBasePageIndices(lg)), highPinPages);
+
+    highPin->close();
+
+    // Multi-group / partial-shrink & chunk-boundary free-run check:
+    // Hold 19 slots total (`active` 2 + `midHold` 17 -> slots 0..18) so slot 19 sits free inside
+    // the pinned 2 MiB VMM chunk [18, 20). Commit DROPPABLE blocks in ascending slot order
+    // spanning slot 19 (pinned chunk) and slots >= 20 (higher chunks); shrinking below the held
+    // slot must stop at the exact chunk boundary covering the held slot, preserving the committed
+    // page in the pinned chunk and evicting committed pages in higher chunks.
+    auto midHold = manager->createKvCache({}, {}, 4);
+    ASSERT_TRUE(midHold->resume(stream));
+    ASSERT_TRUE(midHold->resize(config.tokensPerBlock * 17));
+    auto const midHoldPages = copyPages(midHold->getBasePageIndices(lg));
+
+    SlotCount maxHeldSlot = 0;
+    for (int idx : activePagesBefore)
+    {
+        maxHeldSlot = std::max(maxHeldSlot, SlotCount{idx});
+    }
+    for (int idx : midHoldPages)
+    {
+        maxHeldSlot = std::max(maxHeldSlot, SlotCount{idx});
+    }
+    size_t const gpuGran = tierAllocationGranularity(CacheTier::GPU_MEM, kInitialQuota);
+    auto const poolSizes = storage.slotSize(kHotLevel, pgIdx);
+    SlotCount expectedPinnedSlots = storage.getStatistics(kHotLevel, pgIdx).total;
+    size_t expectedPartialQuota = 0;
+    for (size_t sz : poolSizes)
+    {
+        size_t const chunkBytes = roundUp(slotCountToSizeT(maxHeldSlot + 1) * sz, gpuGran);
+        expectedPinnedSlots = std::min(expectedPinnedSlots, slotCountValueFromSize(chunkBytes / sz));
+        expectedPartialQuota += chunkBytes;
+    }
+
+    // Commit a chain of DROPPABLE pages in ascending slot order that starts inside the pinned
+    // chunk and extends into higher chunks.
+    std::vector<TokenIdExt> tailTokens;
+    int expectedPreservedBlocks = 0;
+    {
+        auto tailSeed = manager->createKvCache({}, {}, 5);
+        ASSERT_TRUE(tailSeed->resume(stream));
+        constexpr int kTailBlocks = 12;
+        for (int b = 1; b <= kTailBlocks; ++b)
+        {
+            ASSERT_TRUE(tailSeed->resize(config.tokensPerBlock * b));
+        }
+        auto const tailPages = copyPages(tailSeed->getBasePageIndices(lg));
+        for (int idx : tailPages)
+        {
+            if (SlotCount{idx} < expectedPinnedSlots)
+            {
+                ++expectedPreservedBlocks;
+            }
+            else
+            {
+                break;
+            }
+        }
+        ASSERT_GT(expectedPreservedBlocks, 0);
+        ASSERT_LT(expectedPreservedBlocks, kTailBlocks);
+        tailTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kTailBlocks));
+        for (int i = 0; i < config.tokensPerBlock * kTailBlocks; ++i)
+        {
+            tailTokens.emplace_back(TokenId{5000 + i});
+        }
+        tailSeed->commit(TokenSpan{tailTokens.data(), static_cast<int>(tailTokens.size())});
+        tailSeed->close();
+    }
+
+    constexpr size_t kMidQuotaTarget = size_t{8} << 20;
+    ASSERT_GT(expectedPartialQuota, kMidQuotaTarget);
+    ASSERT_LT(expectedPartialQuota, initialQuota);
+    EXPECT_TRUE(manager->resize(kHotLevel, kMidQuotaTarget, /*bestEfforts=*/true));
+    auto const partialQuota = manager->getQuota(kHotLevel);
+    EXPECT_EQ(partialQuota, expectedPartialQuota);
+    EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx).total, expectedPinnedSlots);
+    EXPECT_EQ(manager->probeReuse({}, TokenSpan{tailTokens.data(), static_cast<int>(tailTokens.size())}),
+        expectedPreservedBlocks * config.tokensPerBlock);
+    EXPECT_EQ(copyPages(midHold->getBasePageIndices(lg)), midHoldPages);
+    EXPECT_EQ(copyPages(active->getBasePageIndices(lg)), activePagesBefore);
+
+    // Best-effort expand back up from the partial quota while two ACTIVE caches exist.
+    EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+
+    // Subtree-pruning safety: close `midHold` and synchronize `stream` so its released slots
+    // (2..18) are ready for reuse before allocating `inverted`. One multi-block resize assigns
+    // higher slots to earlier ordinals (parent >= cutoff, descendant < cutoff), so the parent
+    // must be treated as immovable to avoid pruning descendants below the 8-slot cutoff.
+    midHold->close();
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    {
+        auto inverted = manager->createKvCache({}, {}, 6);
+        ASSERT_TRUE(inverted->resume(stream));
+        constexpr int kInvertedBlocks = 24;
+        ASSERT_TRUE(inverted->resize(config.tokensPerBlock * kInvertedBlocks));
+        auto const invPages = copyPages(inverted->getBasePageIndices(lg));
+        ASSERT_GT(invPages.front(), invPages.back());
+        ASSERT_GE(invPages.front(), 8);
+        ASSERT_LT(*std::min_element(invPages.begin(), invPages.end()), 8);
+        std::vector<TokenIdExt> invTokens;
+        invTokens.reserve(static_cast<size_t>(config.tokensPerBlock * kInvertedBlocks));
+        for (int i = 0; i < config.tokensPerBlock * kInvertedBlocks; ++i)
+        {
+            invTokens.emplace_back(TokenId{9000 + i});
+        }
+        inverted->commit(TokenSpan{invTokens.data(), static_cast<int>(invTokens.size())});
+        inverted->close();
+
+        // Target 8 MiB (8 slots): at least one descendant of block 0 sits below slot 8 while
+        // block 0 sits above it, so the parent cannot be dropped without pruning the child.
+        EXPECT_TRUE(manager->resize(kHotLevel, kMidQuotaTarget, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->probeReuse({}, TokenSpan{invTokens.data(), static_cast<int>(invTokens.size())}),
+            kInvertedBlocks * config.tokensPerBlock);
+        EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+    }
+
+    // Best-effort rounding down, constraint floor & newly-regrown GPU slot zeroing:
+    // Close `active` and synchronize `stream` so its event-gated slots are immediately reusable
+    // before `clearReusableBlocks()` and `active2->resize(...)` (preventing fresh tail slot ids
+    // from pinning the pool above the 20-slot target under GPU contention). Then shrink with an
+    // unaligned target (verifying downward quantization and idempotency), verify the hot-level
+    // minBatchConstraints floor scaled by 1/maxUtilForResume, poison a tail slot, shrink past it,
+    // regrow, and assert the regrown slot reads all zeros (no stale NaN/Inf bytes exposed to
+    // attention tails).
+    active->close();
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    manager->clearReusableBlocks();
+    {
+        auto active2 = manager->createKvCache({}, {}, 7);
+        ASSERT_TRUE(active2->resume(stream));
+        ASSERT_TRUE(active2->resize(config.tokensPerBlock * 2));
+        auto const active2Pages = active2->getBasePageIndices(LayerGroupId{0});
+        ASSERT_EQ(active2Pages.size(), 2U);
+        for (auto const p : active2Pages)
+        {
+            ASSERT_LT(p, 20);
+        }
+
+        constexpr size_t kUnalignedTarget = (size_t{20} << 20) + (size_t{512} << 10);
+        size_t const expectedRoundedDown = roundDown(kUnalignedTarget, gpuGran);
+        EXPECT_TRUE(manager->resize(kHotLevel, kUnalignedTarget, /*bestEfforts=*/true));
+        size_t const firstUnalignedQuota = manager->getQuota(kHotLevel);
+        EXPECT_LE(firstUnalignedQuota, expectedRoundedDown);
+        // Repeating the same unaligned target must not oscillate across a granule boundary.
+        EXPECT_TRUE(manager->resize(kHotLevel, kUnalignedTarget, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(kHotLevel), firstUnalignedQuota);
+
+        // Optional hot-level minBatchConstraints floor prevents shrinking below one max-length
+        // request plus maxUtilForResume headroom (ceil(24 / 0.97) == 25 slots).
+        EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+        BatchDesc minReqBatch;
+        KVCacheDesc minReqDesc;
+        minReqDesc.capacity = config.tokensPerBlock * 24;
+        minReqDesc.historyLength = 0;
+        minReqBatch.kvCaches.push_back(minReqDesc);
+        EXPECT_TRUE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true, {minReqBatch}));
+        SlotCount const flooredSlots = storage.getStatistics(kHotLevel, pgIdx).total;
+        EXPECT_GE(flooredSlots, 25);
+        EXPECT_LT(manager->getQuota(kHotLevel), initialQuota);
+        // Already at the floor: another shrink with the same floor refuses without dropping pages.
+        EXPECT_FALSE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true, {minReqBatch}));
+        EXPECT_EQ(storage.getStatistics(kHotLevel, pgIdx).total, flooredSlots);
+
+        // Poison the highest slot before shrinking further, then regrow and verify zeroing.
+        SlotCount const slotsBeforePoison = storage.getStatistics(kHotLevel, pgIdx).total;
+        SlotId const tailSlot{slotsBeforePoison - 1};
+        auto const tailAddr = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, tailSlot, PoolIndex{0}));
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(tailAddr), 0xFF, kSlotBufBytes, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+        EXPECT_TRUE(manager->resize(kHotLevel, size_t{8} << 20, /*bestEfforts=*/true));
+        EXPECT_LT(storage.getStatistics(kHotLevel, pgIdx).total, slotsBeforePoison);
+
+        EXPECT_TRUE(manager->resize(kHotLevel, initialQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(kHotLevel), initialQuota);
+        std::vector<uint8_t> regrownBuf(kSlotBufBytes, 0xAA);
+        auto const regrownAddr = std::get<MemAddress>(storage.slotAddress(kHotLevel, pgIdx, tailSlot, PoolIndex{0}));
+        ASSERT_EQ(cudaMemcpy(regrownBuf.data(), reinterpret_cast<void const*>(regrownAddr), kSlotBufBytes,
+                      cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        EXPECT_TRUE(std::all_of(regrownBuf.begin(), regrownBuf.end(), [](uint8_t b) { return b == 0; }));
+        active2->close();
+    }
+
+    // Asymmetric multi-pool-group shrink and restore: when group B is pinned by a live tail page
+    // while group A shrinks, expanding back to the original quota must repay group A to its exact
+    // pre-shrink slot count instead of re-proportioning with the skewed post-shrink ratio.
+    {
+        KVCacheManagerConfig twoGroupCfg;
+        twoGroupCfg.tokensPerBlock = 16;
+        constexpr size_t kTwoGroupQuota = size_t{32} << 20;
+        twoGroupCfg.cacheTiers.emplace_back(GpuCacheTierConfig{kTwoGroupQuota});
+        // Two distinct pool groups (different slot sizes -> separate hot pool groups).
+        AttentionLayerConfig layerA;
+        layerA.layerId = LayerId{0};
+        layerA.buffers.push_back(BufferConfig{DataRole{"key"}, size_t{512} << 10});
+        twoGroupCfg.layers.emplace_back(std::move(layerA));
+
+        AttentionLayerConfig layerB;
+        layerB.layerId = LayerId{1};
+        layerB.slidingWindowSize = 64;
+        layerB.buffers.push_back(BufferConfig{DataRole{"key"}, size_t{512} << 10});
+        layerB.buffers.push_back(BufferConfig{DataRole{"value"}, size_t{512} << 10});
+        twoGroupCfg.layers.emplace_back(std::move(layerB));
+        twoGroupCfg.initialPoolRatio = std::vector<float>{0.5F, 0.5F};
+
+        auto mgr2 = std::make_shared<KvCacheManager>(std::move(twoGroupCfg));
+        auto const& st2 = mgr2->storage();
+        ASSERT_EQ(st2.numPoolGroups(kHotLevel), PoolGroupIndex{2});
+        PoolGroupIndex const pgA = st2.getPoolGroupIndex(kHotLevel, mgr2->getLayerGroupId(LayerId{0}));
+        PoolGroupIndex const pgB = st2.getPoolGroupIndex(kHotLevel, mgr2->getLayerGroupId(LayerId{1}));
+        ASSERT_NE(pgA, pgB);
+        SlotCount const initSlotsA = st2.getStatistics(kHotLevel, pgA).total;
+        SlotCount const initSlotsB = st2.getStatistics(kHotLevel, pgB).total;
+        size_t const initQuota2 = mgr2->getQuota(kHotLevel);
+
+        // Allocate all of group B so a live page sits in group B's tail while group A is smaller
+        // (group B uses 1 MiB/slot, group A uses 512 KiB/slot -> allocating initSlotsB - 1 blocks
+        // pins group B's tail while leaving group A's upper half free).
+        auto holdB = mgr2->createKvCache({}, {}, 10);
+        ASSERT_TRUE(holdB->resume(stream));
+        ASSERT_TRUE(holdB->resize(16 * static_cast<int>(initSlotsB - 1)));
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2 / 4, /*bestEfforts=*/true));
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+        EXPECT_LT(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+
+        // Repay back to the original quota: group A must recover its full pre-shrink slot count
+        // and group B must stay at its pre-shrink slot count (not grow past initSlotsB).
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2, /*bestEfforts=*/true));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), initQuota2);
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+        holdB->close();
+
+        // Two-group proportional partial restore: halve both groups, then restore to the midpoint
+        // (0.75 * initQuota2) and assert both groups regain ~half their deficit within one granule.
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2 / 2, /*bestEfforts=*/true));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), initQuota2 / 2);
+        SlotCount const halfSlotsA = st2.getStatistics(kHotLevel, pgA).total;
+        SlotCount const halfSlotsB = st2.getStatistics(kHotLevel, pgB).total;
+        EXPECT_LT(halfSlotsA, initSlotsA);
+        EXPECT_LT(halfSlotsB, initSlotsB);
+
+        size_t const threeQuarterQuota = (initQuota2 * 3) / 4;
+        EXPECT_TRUE(mgr2->resize(kHotLevel, threeQuarterQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), threeQuarterQuota);
+        SlotCount const midSlotsA = st2.getStatistics(kHotLevel, pgA).total;
+        SlotCount const midSlotsB = st2.getStatistics(kHotLevel, pgB).total;
+        EXPECT_GT(midSlotsA, halfSlotsA);
+        EXPECT_LT(midSlotsA, initSlotsA);
+        EXPECT_GT(midSlotsB, halfSlotsB);
+        EXPECT_LT(midSlotsB, initSlotsB);
+        SlotCount const granSlotsA = slotCountValueFromSize(gpuGran / (size_t{512} << 10));
+        SlotCount const granSlotsB = slotCountValueFromSize(gpuGran / (size_t{1} << 20));
+        EXPECT_NEAR(midSlotsA, (halfSlotsA + initSlotsA) / 2, granSlotsA);
+        EXPECT_NEAR(midSlotsB, (halfSlotsB + initSlotsB) / 2, granSlotsB);
+        // Completing the restore still recovers both groups' exact pre-shrink slot counts.
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2, /*bestEfforts=*/true));
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+
+        // Two-group floor-before-ratio-split: request a 24 MiB total quota with a decode-step
+        // minBatchConstraints batch whose full-attention group A needs 24 blocks (25 slots ->
+        // 14 MiB), while SWA group B (window=64, tokensPerBlock=16) needs only ~6 slots (8 MiB).
+        // Because the floor is folded into ratioToSlotCountList BEFORE splitting, group B absorbs
+        // the remaining cut and the level hits the exact 24 MiB requested target instead of staying
+        // at 26 MiB.
+        BatchDesc floorBatch;
+        KVCacheDesc floorDesc;
+        floorDesc.capacity = 16 * 24;
+        floorDesc.historyLength = floorDesc.capacity - 16;
+        floorBatch.kvCaches.push_back(floorDesc);
+        size_t const flooredTarget = size_t{24} << 20;
+        EXPECT_TRUE(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/true, {floorBatch}));
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), flooredTarget);
+        EXPECT_GE(st2.getStatistics(kHotLevel, pgA).total, 25);
+        EXPECT_LT(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+
+        // Floor exceeding a group's current size: cap each group's floor at its current capacity so
+        // an oversized constraint does not steal budget from other elastic groups or throw.
+        EXPECT_TRUE(mgr2->resize(kHotLevel, initQuota2, /*bestEfforts=*/true));
+        BatchDesc hugeBatch;
+        KVCacheDesc hugeDesc;
+        hugeDesc.capacity = 16 * static_cast<int>(initSlotsA + 16);
+        hugeDesc.historyLength = hugeDesc.capacity - 16;
+        hugeBatch.kvCaches.push_back(hugeDesc);
+        EXPECT_TRUE(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/true, {hugeBatch}));
+        EXPECT_EQ(st2.getStatistics(kHotLevel, pgA).total, initSlotsA);
+        EXPECT_EQ(mgr2->getQuota(kHotLevel), flooredTarget);
+        EXPECT_LT(st2.getStatistics(kHotLevel, pgB).total, initSlotsB);
+
+        // Invalid minBatchConstraints (history > capacity) and non-best-effort / cold-level usage
+        // must be rejected rather than silently ignored.
+        BatchDesc invalidBatch;
+        KVCacheDesc invalidDesc;
+        invalidDesc.capacity = 16;
+        invalidDesc.historyLength = 32;
+        invalidBatch.kvCaches.push_back(invalidDesc);
+        EXPECT_THROW(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/true, {invalidBatch}), std::exception);
+        EXPECT_THROW(mgr2->resize(kHotLevel, flooredTarget, /*bestEfforts=*/false, {floorBatch}), std::exception);
+    }
+}
+
+//! Best-effort expand past a host tier's max_quota clamps to max_quota without failing, and
+//! returns false only when already at the bound and no progress is possible.
+TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    constexpr size_t kQuota = size_t{64} << 20;
+    constexpr size_t kMaxQuota = size_t{128} << 20;
+
+    // Starting at 64 MiB registers [0, 32 MiB) and [32 MiB, 64 MiB). Expanding to 128 MiB adds two
+    // 32 MiB registrations; shrinking toward 1 byte releases the aligned tail while keeping the
+    // live [0, 32 MiB) registration intact without splitting/re-registering it.
+    {
+        auto config = makeSplitColdGroupingConfig();
+        config.cacheTiers[1] = HostCacheTierConfig{kQuota, kMaxQuota};
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto& storage = manager->storage();
+        CacheLevel const coldLevel{1};
+        size_t const expectedMinQuota
+            = static_cast<size_t>(storage.numPoolGroups(coldLevel).value()) * HostMem::sizeGranularity();
+        ASSERT_GE(expectedMinQuota, HostMem::sizeGranularity());
+
+        EXPECT_TRUE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+        EXPECT_FALSE(manager->resize(coldLevel, kMaxQuota * 2, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+
+        // Stamp a low host slot and verify its CUDA host registration and payload survive shrink.
+        PoolGroupIndex const coldPg{0};
+        auto const coldSlotBytes = storage.slotSize(coldLevel, coldPg).at(PoolIndex{0});
+        auto const hostSlot0Addr
+            = std::get<MemAddress>(storage.slotAddress(coldLevel, coldPg, SlotId{0}, PoolIndex{0}));
+        std::fill_n(reinterpret_cast<uint8_t*>(hostSlot0Addr), coldSlotBytes, uint8_t{0x3C});
+
+        EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        auto const minAchieved = manager->getQuota(coldLevel);
+        EXPECT_GE(minAchieved, expectedMinQuota);
+        EXPECT_EQ(minAchieved, HostMemBacking::commitChunkSize());
+        EXPECT_LT(minAchieved, kMaxQuota);
+        EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), minAchieved);
+
+        unsigned int hostFlags = 0;
+        EXPECT_EQ(cudaHostGetFlags(&hostFlags, reinterpret_cast<void*>(hostSlot0Addr)), cudaSuccess);
+        void* devTmp = nullptr;
+        ASSERT_EQ(cudaMalloc(&devTmp, coldSlotBytes), cudaSuccess);
+        FuncGuard devGuard([&] { cudaFree(devTmp); });
+        ASSERT_EQ(
+            cudaMemcpy(devTmp, reinterpret_cast<void const*>(hostSlot0Addr), coldSlotBytes, cudaMemcpyHostToDevice),
+            cudaSuccess);
+        std::vector<uint8_t> readBack(coldSlotBytes, 0);
+        ASSERT_EQ(cudaMemcpy(readBack.data(), devTmp, coldSlotBytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_TRUE(std::all_of(readBack.begin(), readBack.end(), [](uint8_t b) { return b == 0x3C; }));
+    }
+
+    // Starting at one allocation unit creates a single prefix registration covering the min_slots
+    // floor, so growing to kMaxQuota and shrinking to 1 byte clamps cleanly to exact minQuota.
+    {
+        auto config = makeSplitColdGroupingConfig();
+        size_t const oneUnit = HostMem::sizeGranularity();
+        config.cacheTiers[1] = HostCacheTierConfig{oneUnit, kMaxQuota};
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto const& storage = manager->storage();
+        CacheLevel const coldLevel{1};
+        size_t const expectedMinQuota
+            = static_cast<size_t>(storage.numPoolGroups(coldLevel).value()) * HostMem::sizeGranularity();
+        ASSERT_EQ(expectedMinQuota, oneUnit);
+
+        EXPECT_TRUE(manager->resize(coldLevel, kMaxQuota, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), kMaxQuota);
+
+        EXPECT_TRUE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), expectedMinQuota);
+        EXPECT_FALSE(manager->resize(coldLevel, size_t{1}, /*bestEfforts=*/true));
+        EXPECT_EQ(manager->getQuota(coldLevel), expectedMinQuota);
+    }
+
+    // Best-effort expand on a hot GPU level with a host-backed sparse pool must stay within
+    // hostSparsePoolQuota / HostMem::mVmSize instead of throwing an uncaught reservation error.
+    {
+        auto config = makeSparseTieredConfig();
+        constexpr size_t kSparseQuota = size_t{64} << 20;
+        config.hostSparsePoolQuota = kSparseQuota;
+        config.cacheTiers[0] = GpuCacheTierConfig{size_t{4} << 20};
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto const& storage = manager->storage();
+        PoolGroupIndex const hotPg{0};
+        SlotCount const initialSlots = storage.getStatistics(kHotLevel, hotPg).total;
+        // Requesting a much larger GPU quota must cap at hostSparsePoolQuota without throwing.
+        EXPECT_NO_THROW((void) manager->resize(kHotLevel, size_t{128} << 20, /*bestEfforts=*/true));
+        SlotCount const expandedSlots = storage.getStatistics(kHotLevel, hotPg).total;
+        EXPECT_GE(expandedSlots, initialSlots);
+        EXPECT_LE(static_cast<size_t>(expandedSlots) * (size_t{2} << 20), kSparseQuota);
+        // Repeating once capped makes no further progress and returns false without throwing.
+        EXPECT_FALSE(manager->resize(kHotLevel, size_t{256} << 20, /*bestEfforts=*/true));
+        EXPECT_EQ(storage.getStatistics(kHotLevel, hotPg).total, expandedSlots);
+    }
+}
+
 } // namespace

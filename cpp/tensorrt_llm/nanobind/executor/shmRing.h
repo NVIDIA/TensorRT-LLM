@@ -15,27 +15,14 @@
  * limitations under the License.
  */
 
-#include "kv_cache_manager_v2/utils/optionalGilRelease.h"
+#pragma once
 
-namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
+#include <nanobind/nanobind.h>
+
+namespace tensorrt_llm::nanobind::shm_ring
 {
 
-namespace
-{
-//! Written once, from the nanobind module initializer, before any object that could read it can
-//! exist -- so a plain pointer is enough. It is never cleared, and must not become mutable at run
-//! time without revisiting that.
-GilHooks const* gGilHooks = nullptr;
-} // namespace
+//! Register the POSIX SHM SPSC ring buffer bindings (ShmRing) on module `m`.
+void initBindings(::nanobind::module_& m);
 
-void setGilHooks(GilHooks const* hooks) noexcept
-{
-    gGilHooks = hooks;
-}
-
-GilHooks const* gilHooks() noexcept
-{
-    return gGilHooks;
-}
-
-} // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
+} // namespace tensorrt_llm::nanobind::shm_ring
