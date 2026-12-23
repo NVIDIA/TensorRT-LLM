@@ -326,42 +326,6 @@ def resolve_gdp_replay_spec(
     return spec, None
 
 
-def gdp_replay_spec(
-    config,
-    *,
-    mapping: Mapping,
-    spec_config,
-    kv_cache_config,
-    conv_dtype: torch.dtype,
-    ssm_dtype: torch.dtype,
-    conv_kernel: int,
-    head_dim: int,
-    state_size: int,
-    is_draft: bool,
-    is_disagg: bool = False,
-    device: torch.device | int | None = None,
-    announce: bool = True,
-) -> GdpReplaySpec | None:
-    """The replay geometry when this manager can serve GDP decode with the replay op, else None."""
-    spec, off_reason = resolve_gdp_replay_spec(
-        config,
-        mapping=mapping,
-        spec_config=spec_config,
-        kv_cache_config=kv_cache_config,
-        conv_dtype=conv_dtype,
-        ssm_dtype=ssm_dtype,
-        conv_kernel=conv_kernel,
-        head_dim=head_dim,
-        state_size=state_size,
-        is_draft=is_draft,
-        is_disagg=is_disagg,
-        device=device,
-    )
-    if announce:
-        announce_gdp_replay_spec(spec, off_reason)
-    return spec
-
-
 @dataclass(frozen=True, kw_only=True)
 class GdpReplayLayerCache(MambaLayerCache):
     """One layer's replay planes beside its native state (``temporal``) and window (``conv``)."""

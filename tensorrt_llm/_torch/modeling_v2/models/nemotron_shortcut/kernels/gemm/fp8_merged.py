@@ -30,14 +30,13 @@ _OP = "trtllm::shortcut_fp8_merged"
 _BUCKETS = (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32)
 
 
-@triton.jit(do_not_specialize=["rows"])
+@triton.jit
 def _seg_rescale_split_kernel(
     inp,
     out0,
     out1,
     input_scale,
     scales_col,
-    rows,
     SPLIT_OUT: tl.constexpr,
     N_TOT: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -185,7 +184,6 @@ def _cublas_rescale_split(
         out1,
         input_scale.reshape(1),
         scales_rel,
-        rows,
         SPLIT_OUT=split_out,
         N_TOT=n_tot,
         BLOCK_N=256,

@@ -940,7 +940,6 @@ class ShortcutDecoder(DecoderModel):
             grouped_experts if isinstance(up, torch.Tensor) else self._grouped_experts
         )
         is_nvfp4_experts = not isinstance(up, torch.Tensor) and hasattr(up, "uniform_input_scale")
-        views["is_nvfp4_experts"] = is_nvfp4_experts
         online_eplb = placement is not None and placement.online
         use_nvfp4_ag = (
             is_nvfp4_experts
@@ -2268,7 +2267,6 @@ class DepShardedLmHead(nn.Module):
         self._lam_inited = False
         self.out_features = vocab_size
         self.num_embeddings = vocab_size
-        self.num_embeddings_padded = vocab_size
         self.vocab_size_padded = vocab_size
 
     def __getattr__(self, name: str) -> Any:

@@ -192,7 +192,6 @@ def test_call_experts_and_fused_nvfp4_small_m_dispatch(monkeypatch: pytest.Monke
     dec.clamp = 16.0
     p = {
         "placement": None,
-        "is_nvfp4_experts": True,
         "experts_up": up,
         "experts_down": down,
         "expert_op": partial(fused_nvfp4_experts, num_slots=16, batch_invariant=False),
@@ -1009,7 +1008,7 @@ def test_dep_sharded_lm_head_exposes_full_vocab_size_padded() -> None:
     )
     assert head.vocab_size_padded == 128
     assert head.out_features == 128
-    assert head.num_embeddings_padded == 128
+    assert head.num_embeddings == 128
 
 
 def test_bf16_add_rms_norm_and_pp_handoff_group_routed_plus_shared_first() -> None:
