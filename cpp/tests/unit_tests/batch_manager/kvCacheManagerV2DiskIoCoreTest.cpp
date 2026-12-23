@@ -2476,4 +2476,69 @@ TEST(DiskIoCoreTest, ConcurrentZeroAndPositiveInstanceRegistrationPreservesProce
     EXPECT_EQ(wb.stats(false).activePositiveInstances, 0u);
 }
 
+TEST(DiskIoCoreTest, MultiPieceReadReleasesReaderPinWhenFileRetiresMidRead)
+{
+    constexpr ssize_t kPageBytes = kDefaultDiskIoChunkBytes + 1;
+    TempFile file(static_cast<size_t>(kPageBytes));
+    auto const payload = makePattern(kPageBytes, 0x3C);
+    ASSERT_TRUE(diskWriteAll(file.fd(), 0, payload.data(), kPageBytes));
+
+    DiskWriteBehindCore wb;
+    auto inst = wb.registerInstance(static_cast<size_t>(kPageBytes) * 2);
+    ASSERT_NE(wb.registerFile(file.fd(), inst), 0u);
+    auto handle = wb.resolveFileHandle(file.fd());
+    ASSERT_NE(handle, nullptr);
+
+    // Seed a tracked on-disk slot so tryBeginReadTask pins activeReaders.
+    auto slot = wb.prepareWriteSlotResolved(file.fd(), 0, /*willStage=*/true, handle->fileGeneration, inst);
+    ASSERT_NE(slot, nullptr);
+    auto const seq = wb.activateStagedWrite(slot);
+    ASSERT_NE(seq, 0u);
+    ASSERT_TRUE(wb.tryReserveStaging(inst, static_cast<size_t>(kPageBytes)));
+    auto buf = wb.takeBuffer(static_cast<size_t>(kPageBytes));
+    ASSERT_NE(buf, nullptr);
+    auto page = std::make_shared<StagedDiskPage>(wb, inst, std::move(buf), static_cast<size_t>(kPageBytes));
+    std::memcpy(page->data(), payload.data(), static_cast<size_t>(kPageBytes));
+    ASSERT_TRUE(wb.publishStagedPage(slot, seq, page));
+    uint64_t observedEpoch = 0;
+    ASSERT_EQ(wb.tryBeginFlush(slot, seq, page.get(), observedEpoch), DiskPageOpStatus::kStart);
+    wb.endFlush(slot, seq, page.get(), /*written=*/true, /*permanentFailure=*/false);
+    page.reset();
+
+    // Keep the slot tracked via a queued future write so piece 0 pins kDiskPinned.
+    auto nextWrite = wb.prepareWriteSlotResolved(file.fd(), 0, /*willStage=*/true, handle->fileGeneration, inst);
+    ASSERT_NE(nextWrite, nullptr);
+
+    DiskReadTaskPin pin;
+    pin.remainingPieces = 2;
+    pin.singlePiece = false;
+
+    // Piece 0 acquires kDiskPinned and increments activeReaders to 1.
+    std::shared_ptr<StagedDiskPage> stagedOut;
+    EXPECT_EQ(wb.tryBeginReadTask(file.fd(), 0, pin, stagedOut, observedEpoch, handle->fileGeneration, handle),
+        DiskReadBeginStatus::kReadFromDisk);
+    EXPECT_EQ(pin.kind, DiskReadTaskPin::Kind::kDiskPinned);
+    EXPECT_EQ(nextWrite->activeReaders, 1u);
+    wb.endReadTaskPiece(pin);
+    EXPECT_EQ(pin.remainingPieces, 1u);
+    EXPECT_EQ(nextWrite->activeReaders, 1u);
+
+    // Retire the file before piece 1 starts. Piece 1 must not clobber pin.kind
+    // outside mPageMutex, and endReadTaskPiece must drop activeReaders back to 0.
+    wb.retireFile(handle);
+    EXPECT_EQ(wb.tryBeginReadTask(file.fd(), 0, pin, stagedOut, observedEpoch, handle->fileGeneration, handle),
+        DiskReadBeginStatus::kReadFromDisk);
+    EXPECT_EQ(pin.kind, DiskReadTaskPin::Kind::kDiskPinned);
+    wb.endReadTaskPiece(pin);
+    EXPECT_EQ(pin.remainingPieces, 0u);
+    EXPECT_EQ(nextWrite->activeReaders, 0u);
+
+    wb.cancelPreparedWrite(nextWrite, /*markFailed=*/false);
+
+    // discardPages must complete promptly instead of stalling on leaked activeReaders.
+    auto discard = std::async(std::launch::async, [&]() { wb.discardPages(file.fd(), 0, handle->fileGeneration); });
+    ASSERT_EQ(discard.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    wb.unregisterInstance(std::move(inst));
+}
+
 } // namespace

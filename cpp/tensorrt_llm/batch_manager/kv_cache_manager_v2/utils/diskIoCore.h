@@ -527,8 +527,8 @@ public:
 
     //! Attempt to pin and start a read piece using per-task \p pin.
     [[nodiscard]] DiskReadBeginStatus tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
-        std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut,
-        uint64_t preResolvedFileGeneration = 0) noexcept;
+        std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut, uint64_t preResolvedFileGeneration = 0,
+        std::shared_ptr<DiskFileHandle> const& preResolvedFileHandle = nullptr) noexcept;
 
     //! Complete one piece of a read task, releasing its pin once all pieces finish.
     void endReadTaskPiece(DiskReadTaskPin& pin) noexcept;

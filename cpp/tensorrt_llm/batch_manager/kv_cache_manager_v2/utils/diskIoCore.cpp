@@ -1759,9 +1759,12 @@ void DiskWriteBehindCore::endFlush(std::shared_ptr<DiskPageSlotState> const& slo
 }
 
 DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
-    std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut, uint64_t preResolvedFileGeneration) noexcept
+    std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut, uint64_t preResolvedFileGeneration,
+    std::shared_ptr<DiskFileHandle> const& preResolvedFileHandle) noexcept
 {
-    if (pin.singlePiece && !hasTrackedState())
+    bool const preRetired
+        = preResolvedFileHandle != nullptr && preResolvedFileHandle->retired.load(std::memory_order_acquire);
+    if (pin.singlePiece && !preRetired && !hasTrackedState())
     {
         pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
         return DiskReadBeginStatus::kReadFromDisk;
@@ -1771,7 +1774,7 @@ DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, D
         std::lock_guard<std::mutex> lock(mPageMutex);
         if (pin.kind == DiskReadTaskPin::Kind::kUnpinned)
         {
-            if (!hasTrackedState())
+            if (!preRetired && !hasTrackedState())
             {
                 pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
                 return DiskReadBeginStatus::kReadFromDisk;
@@ -1793,7 +1796,11 @@ DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, D
     }
 
     uint64_t fileGen = preResolvedFileGeneration;
-    auto resolvedHandle = resolveFileHandle(fd);
+    std::shared_ptr<DiskFileHandle> resolvedHandle = preResolvedFileHandle;
+    if (resolvedHandle == nullptr)
+    {
+        resolvedHandle = resolveFileHandle(fd);
+    }
     if (fileGen == 0 && resolvedHandle != nullptr)
     {
         fileGen = resolvedHandle->fileGeneration;
@@ -1802,16 +1809,12 @@ DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, D
     {
         resolvedHandle.reset();
     }
-    if (resolvedHandle != nullptr && resolvedHandle->retired.load(std::memory_order_acquire))
+    if (preResolvedFileGeneration == 0 && pin.singlePiece)
     {
-        pin.kind = DiskReadTaskPin::Kind::kFailed;
-        return DiskReadBeginStatus::kFailed;
-    }
-    if (preResolvedFileGeneration == 0)
-    {
+        bool const retired = resolvedHandle != nullptr && resolvedHandle->retired.load(std::memory_order_acquire);
         std::shared_ptr<DiskWriteBehindInstance> const inst
             = resolvedHandle != nullptr ? resolvedHandle->instance : nullptr;
-        if (pin.singlePiece && isCleanZeroQuotaInstance(inst))
+        if (!retired && isCleanZeroQuotaInstance(inst))
         {
             pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
             return DiskReadBeginStatus::kReadFromDisk;
@@ -4157,7 +4160,8 @@ void DiskIoPoolCore::runReadInline(
             for (;;)
             {
                 uint64_t observedEpoch = 0;
-                status = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration);
+                status = mWriteBehind->tryBeginReadTask(
+                    r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration, r.fileHandle);
                 if (status != DiskReadBeginStatus::kWaitOlder)
                 {
                     break;
@@ -4224,8 +4228,8 @@ bool DiskIoPoolCore::executeReadPieceWorker(std::list<Piece>& node) noexcept
     {
         std::shared_ptr<StagedDiskPage> staged;
         uint64_t observedEpoch = 0;
-        DiskReadBeginStatus const status
-            = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration);
+        DiskReadBeginStatus const status = mWriteBehind->tryBeginReadTask(
+            r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration, r.fileHandle);
         if (status == DiskReadBeginStatus::kWaitOlder)
         {
             parkBlockedPiece(node, /*isWrite=*/false, observedEpoch);
