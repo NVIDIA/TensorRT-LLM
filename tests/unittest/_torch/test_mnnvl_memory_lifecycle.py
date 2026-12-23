@@ -372,6 +372,50 @@ def test_handle_exchange_timeout_does_not_start_second_collective(memory, monkey
     assert record.state is mnnvl._MnnvlAllocationState.BROKEN
 
 
+@pytest.mark.parametrize("fail_op", ["handle export", "POSIX file descriptor import readiness"])
+def test_checkpoint_restore_real_handle_exchange_timeout_fails_closed(memory, monkeypatch, fail_op):
+    """Real _create_and_map_handles timeout must stay a TimeoutError and skip mapping readiness."""
+    obj, record = memory
+    obj.checkpoint_prepare()
+    posix_prop = SimpleNamespace(
+        requestedHandleTypes=mnnvl.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    )
+    seen_ops: list[str] = []
+
+    def _fake_checkpoint_allgather(_comm, val, *, operation):
+        seen_ops.append(operation)
+        if operation == "communicator membership":
+            return [0, 1]
+        if operation == "handle export":
+            assert val["error"] is None
+        if operation == "POSIX file descriptor import readiness":
+            assert val is None
+        if operation == fail_op:
+            raise TimeoutError(f"timed out at {fail_op}")
+        if operation == "handle export":
+            return [val, {"error": None, "handle": 99, "is_fabric": False, "pid": 1234}]
+        raise AssertionError(f"unexpected checkpoint op {operation}")
+
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "get_allocation_prop", lambda _dev_id: posix_prop)
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 0)
+    monkeypatch.setattr(mnnvl.cuda, "cuCtxGetDevice", lambda: 0)
+    monkeypatch.setattr(mnnvl.cuda, "cuMemCreate", lambda *_a, **_kw: 0xCAFE)
+    monkeypatch.setattr(mnnvl.cuda, "cuMemExportToShareableHandle", lambda *_a, **_kw: 77)
+    monkeypatch.setattr(mnnvl.os, "close", lambda _fd: None)
+    monkeypatch.setattr(
+        mnnvl.ctypes, "CDLL", lambda *_a, **_kw: SimpleNamespace(syscall=lambda *_a: 88)
+    )
+    monkeypatch.setattr(mnnvl, "_checkpoint_allgather", _fake_checkpoint_allgather)
+
+    with pytest.raises(mnnvl.MnnvlCollectiveTimeoutError, match=fail_op) as exc_info:
+        obj.checkpoint_restore(_FakeComm())
+
+    assert isinstance(exc_info.value, TimeoutError)
+    assert isinstance(exc_info.value, mnnvl.MnnvlCollectiveError)
+    assert "mapping readiness" not in seen_ops
+    assert record.state is mnnvl._MnnvlAllocationState.BROKEN
+
+
 def test_failed_frontend_restore_releases_unpublished_handles(memory, monkeypatch):
     obj, record = memory
     obj.checkpoint_prepare()

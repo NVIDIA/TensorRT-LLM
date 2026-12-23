@@ -352,11 +352,14 @@ class PeerBuffers:
         # No rank writes before every rank's allocation is zeroed.
         # Vote on local synchronize status through a host-only collective so a single-rank async
         # CUDA error never strands healthy peers inside a trailing barrier or NCCL collective.
-        sync_error: Optional[BaseException] = None
+        sync_error: Optional[Exception] = None
         try:
             torch.cuda.synchronize()
-        except BaseException as exc:
+        except Exception as exc:
             sync_error = exc
+        except BaseException:
+            cls._quarantine_ipc_memory(ipc, nbytes=nbytes)
+            raise
         try:
             sync_ok_by_rank = tp_allgather_host(dist, sync_error is None)
         except BaseException:
@@ -379,12 +382,12 @@ class PeerBuffers:
         comm = TpMnnvlMemory.get_comm(mapping)
         mem = None
         ok = False
-        sync_error: Optional[BaseException] = None
+        sync_error: Optional[Exception] = None
         try:
             mem = TpMnnvlMemory(mapping, nbytes)
             mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].zero_()
             ok = True
-        except MnnvlCollectiveError:
+        except (MnnvlCollectiveError, TimeoutError):
             raise
         except Exception as e:
             logger.warning(f"MNNVL peer buffers failed: {e}")
@@ -394,9 +397,12 @@ class PeerBuffers:
         if mem is not None:
             try:
                 torch.cuda.synchronize()
-            except BaseException as exc:
+            except Exception as exc:
                 sync_error = exc
                 ok = False
+            except BaseException:
+                cls._quarantine_mnnvl_memory(mem, nbytes=nbytes)
+                raise
         try:
             votes = comm.allgather((ok, sync_error is None))
         except BaseException:
@@ -413,15 +419,18 @@ class PeerBuffers:
             raise RuntimeError("MNNVL peer buffers CUDA synchronize failed on peer rank")
         if not all(setup_ok for setup_ok, _ in votes):
             close_ok = True
-            close_error: Optional[BaseException] = None
+            close_error: Optional[Exception] = None
             if mem is not None:
                 try:
                     mem.close()
-                except BaseException as e:
+                except Exception as e:
                     logger.warning(f"MNNVL peer buffers rollback close failed: {e}")
                     cls._quarantine_mnnvl_memory(mem, nbytes=nbytes)
                     close_ok = False
                     close_error = e
+                except BaseException:
+                    cls._quarantine_mnnvl_memory(mem, nbytes=nbytes)
+                    raise
             all_closed = all(comm.allgather(close_ok))
             if not all_closed:
                 if close_error is not None:

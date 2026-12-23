@@ -48,6 +48,17 @@ class MnnvlCollectiveError(RuntimeError):
     """Raised when an MNNVL host collective fails or times out."""
 
 
+class MnnvlCollectiveTimeoutError(MnnvlCollectiveError, TimeoutError):
+    """Raised when a bounded MNNVL host collective times out."""
+
+
+def _wrap_collective_error(operation: str, error: Exception) -> MnnvlCollectiveError:
+    if isinstance(error, MnnvlCollectiveError):
+        return error
+    cls = MnnvlCollectiveTimeoutError if isinstance(error, TimeoutError) else MnnvlCollectiveError
+    return cls(f"MNNVL {operation} collective failed: {error}")
+
+
 _RETAINED_FAILED_ADDRESS_RESERVATIONS: list[tuple[int, int]] = []
 
 
@@ -640,9 +651,7 @@ class MnnvlMemory:
                     operation="handle export",
                 )
             except Exception as error:
-                raise MnnvlCollectiveError(
-                    f"MNNVL handle export collective failed: {error}"
-                ) from error
+                raise _wrap_collective_error("handle export", error) from error
             export_errors = [
                 f"rank {rank}: {payload['error']}"
                 for rank, payload in enumerate(exported_by_rank)
@@ -701,8 +710,8 @@ class MnnvlMemory:
                         operation="POSIX file descriptor import readiness",
                     )
                 except Exception as error:
-                    raise MnnvlCollectiveError(
-                        f"MNNVL POSIX file descriptor import readiness collective failed: {error}"
+                    raise _wrap_collective_error(
+                        "POSIX file descriptor import readiness", error
                     ) from error
                 failed_ranks = [
                     f"rank {rank}: {error}"
@@ -818,8 +827,8 @@ class MnnvlMemory:
 
         try:
             preflight = comm.allgather((int(mapping.rank), int(size), init_error))
-        except BaseException as error:
-            raise MnnvlCollectiveError(f"MNNVL preflight collective failed: {error}") from error
+        except Exception as error:
+            raise _wrap_collective_error("preflight", error) from error
         if len(preflight) != comm_size:
             raise MnnvlCollectiveError(
                 "MNNVL communicator membership size does not match its rank count: "
@@ -862,12 +871,18 @@ class MnnvlMemory:
                 reserve_error,
                 operation="address reservation",
             )
-        except BaseException as error:
+        except Exception as error:
             if reserved_new_address:
                 cls._rollback_address_reservation(
                     previous_address_state, comm_size, context="reserve vote failure"
                 )
-            raise MnnvlCollectiveError(f"MNNVL address reservation vote failed: {error}") from error
+            raise _wrap_collective_error("address reservation", error) from error
+        except BaseException:
+            if reserved_new_address:
+                cls._rollback_address_reservation(
+                    previous_address_state, comm_size, context="reserve vote failure"
+                )
+            raise
         failed_reserve = [
             f"rank {rank}: {error}"
             for rank, error in enumerate(reserve_errors)
@@ -1060,7 +1075,7 @@ class MnnvlMemory:
                 record.rank_stride,
                 record.address_offset,
             )
-        except TimeoutError:
+        except (MnnvlCollectiveError, TimeoutError):
             record.state = _MnnvlAllocationState.BROKEN
             raise
         except Exception as error:

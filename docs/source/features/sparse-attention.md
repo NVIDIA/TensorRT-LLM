@@ -451,7 +451,8 @@ offload imbalanced ratio-2 `FULL` indexer scoring to the lighter rank with
 single-CTA `%globaltimer`-bounded waits (default `30000 ms`), fault-gated
 slot isolation and coordinated rank-crash propagation on timeout, and
 unanimous zero-extra-memory local scoring fallback when a batch exceeds slot
-capacity or runs inside a CUDA graph / breakable prefill graph. Set
+capacity, uses SM103 fused `ThrowawayPrefillTopK` scoring, or runs inside a CUDA
+graph / breakable prefill graph. Set
 `TRTLLM_CSA2_PEER_OFFLOAD_V2=0` (or `TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US=0`)
 to disable it and skip pre-KV buffer reservation. Optional overrides (all
 must match across both TP ranks):

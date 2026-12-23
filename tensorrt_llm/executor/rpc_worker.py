@@ -127,11 +127,10 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         if shutdown_lock is None:
             shutdown_lock = Lock()
             self._rpc_shutdown_lock = shutdown_lock
-        if not shutdown_lock.acquire(blocking=False):
-            raise RuntimeError(
-                "RPC worker collective shutdown is already in progress; "
-                "cannot start an overlapping retry")
-        try:
+        with shutdown_lock:
+            if (getattr(self, "_rpc_shutdown_committed", False)
+                    or getattr(self, "_rpc_shutdown_ready", False)):
+                return
             # Followers wait between attempts. Wake them only when rank zero is
             # explicitly retrying a failed, fully-converged shutdown attempt.
             if mpi_rank() == 0 and self._rpc_shutdown_attempted:
@@ -170,8 +169,6 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             self._rpc_shutdown_ready = True
             logger_debug(f"[worker] RpcWorker #{mpi_rank()} is shutdown",
                          color="yellow")
-        finally:
-            shutdown_lock.release()
 
     def commit_shutdown(self) -> None:
         """Commit an all-rank cleanup after its RPC response was acknowledged."""
@@ -198,7 +195,9 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         error: Optional[BaseException],
     ) -> None:
         """Wake main_task after a terminal RPC response has been sent."""
-        if method_name == "commit_shutdown" and sent and error is None:
+        if method_name == "commit_shutdown" and (
+            (sent and error is None)
+                or getattr(self, "_rpc_shutdown_committed", False)):
             self._complete_shutdown_commit()
         elif method_name == "setup_engine" and (error is not None or not sent):
             self._quarantine_failed_setup_engine()
@@ -206,6 +205,8 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
                 detail = f": {error}" if error is not None else ""
                 self._rpc_setup_delivery_error = RuntimeError(
                     f"Failed to deliver setup_engine RPC response{detail}")
+            else:
+                self._rpc_setup_delivery_error = error
             self.shutdown_event.set()
 
     def start(self):

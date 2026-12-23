@@ -1113,10 +1113,10 @@ def _init_peer_offload_session(
                 except BaseException:
                     pass
             else:
-                scope_exit_err: Optional[BaseException] = None
+                scope_exit_err: Optional[Exception] = None
                 try:
                     scope_cm.__exit__(None, None, None)
-                except BaseException as exc:
+                except Exception as exc:
                     scope_exit_err = exc
                 from tensorrt_llm._torch.distributed.communicator import \
                     Distributed
@@ -2300,10 +2300,10 @@ def _check_peer_offload_startup_fault(
     """Agree across TP ranks that the PeerOffload V2 session is fault-free before worker start."""
     from tensorrt_llm._torch.distributed.peer_buffers import tp_allgather_host
 
-    fault_error: Optional[BaseException] = None
+    fault_error: Optional[Exception] = None
     try:
         peer_offload_session.check_fault(sync=True)
-    except BaseException as exc:  # noqa: BLE001 - re-raised after the vote
+    except Exception as exc:  # noqa: BLE001 - re-raised after the vote
         fault_error = exc
     failures = [
         failure for failure in tp_allgather_host(

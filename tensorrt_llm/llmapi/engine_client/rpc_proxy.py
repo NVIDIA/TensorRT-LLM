@@ -119,6 +119,11 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         ]
         # Call mixin's setup_mainloop with custom tasks
         self.setup_mainloop(tasks=tasks, thread_name="rpc_proxy_main_loop")
+        try:
+            threading._register_atexit(  # type: ignore[attr-defined]
+                self.shutdown)
+        except AttributeError:
+            pass
 
     def get_stats(self, timeout: float) -> List[dict]:
         """Get iteration statistics from the runtime via RPC.
