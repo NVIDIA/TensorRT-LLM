@@ -23,6 +23,8 @@ This file tests:
 """
 
 import builtins
+import ctypes
+import ctypes.util
 import functools
 import random
 from types import MethodType, SimpleNamespace
@@ -30,6 +32,8 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from tensorrt_llm import deep_gemm
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -6062,8 +6066,17 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         meta._num_tokens = num_tokens
         meta.beam_width = 1
         meta.request_ids = list(range(num_seqs))
-        meta.seq_lens = torch.full((num_seqs,), repeat_factor, dtype=torch.int32)
-        meta.seq_lens_kv = meta.seq_lens.clone()
+        seq_lens = torch.full((num_seqs,), repeat_factor, dtype=torch.int32)
+        if device.startswith("cuda"):
+            meta.seq_lens = seq_lens
+            meta.seq_lens_kv = seq_lens.clone()
+        else:
+            # Avoid the seq_lens/seq_lens_kv property setters, which call .cuda().
+            meta._seq_lens = seq_lens
+            meta._seq_lens_kv = seq_lens.clone()
+            meta._seq_lens_cuda = None
+            meta._seq_lens_kv_cuda = None
+            meta.on_update()
         meta.kv_cache_params = SimpleNamespace(
             num_cached_tokens_per_seq=[16] * num_seqs,
             num_extra_kv_tokens=0,
@@ -6211,6 +6224,79 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         assert meta.host_slot_mapping_scale is target_host_scale
 
 
+_GATE_MAX_ITERS = 5_000_000  # ~3.5s protective cap on A10 PCIe; prevents GPU deadlock.
+
+
+@triton.jit
+def _spin_wait_mapped_flag(flag_addr: tl.int64, max_iters: tl.constexpr):
+    flag_ptr = flag_addr.to(tl.pointer_type(tl.int32))
+    i = 0
+    while (tl.load(flag_ptr, volatile=True) == 0) & (i < max_iters):
+        i += 1
+
+
+class _MappedReleaseGate:
+    """Host-controlled CUDA stream gate backed by zero-copy mapped pinned memory."""
+
+    def __init__(self):
+        cudart_name = ctypes.util.find_library("cudart")
+        if not cudart_name:
+            major = (torch.version.cuda or "").split(".")[0]
+            cudart_name = f"libcudart.so.{major}" if major else "libcudart.so"
+        self._cudart = ctypes.CDLL(cudart_name)
+        self._cudart.cudaHostAlloc.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_size_t,
+            ctypes.c_uint,
+        ]
+        self._cudart.cudaHostAlloc.restype = ctypes.c_int
+        self._cudart.cudaHostGetDevicePointer.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        self._cudart.cudaHostGetDevicePointer.restype = ctypes.c_int
+        self._cudart.cudaFreeHost.argtypes = [ctypes.c_void_p]
+        self._cudart.cudaFreeHost.restype = ctypes.c_int
+
+        self._host_ptr = ctypes.c_void_p()
+        self._dev_ptr = ctypes.c_void_p()
+        cuda_host_alloc_mapped = 0x02
+        rc = self._cudart.cudaHostAlloc(ctypes.byref(self._host_ptr), 4, cuda_host_alloc_mapped)
+        assert rc == 0, f"cudaHostAlloc(cudaHostAllocMapped) failed with error {rc}"
+        try:
+            rc = self._cudart.cudaHostGetDevicePointer(
+                ctypes.byref(self._dev_ptr), self._host_ptr, 0
+            )
+            assert rc == 0, f"cudaHostGetDevicePointer failed with error {rc}"
+        except Exception:
+            self._cudart.cudaFreeHost(self._host_ptr)
+            self._host_ptr = ctypes.c_void_p()
+            raise
+        self._flag = ctypes.c_int32.from_address(self._host_ptr.value)
+        self._flag.value = 1
+
+    def arm_and_launch(self):
+        self._flag.value = 0
+        _spin_wait_mapped_flag[(1,)](self._dev_ptr.value, max_iters=_GATE_MAX_ITERS, num_warps=1)
+
+    def release(self):
+        if self._host_ptr.value:
+            self._flag.value = 1
+
+    def warmup(self):
+        self._flag.value = 1
+        _spin_wait_mapped_flag[(1,)](self._dev_ptr.value, max_iters=_GATE_MAX_ITERS, num_warps=1)
+        torch.cuda.synchronize()
+
+    def close(self):
+        if self._host_ptr.value:
+            self._flag.value = 1
+            torch.cuda.synchronize()
+            self._cudart.cudaFreeHost(self._host_ptr)
+            self._host_ptr = ctypes.c_void_p()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dsa_draft_replay_no_pinned_overwrite_under_overlap_backlog():
     """Regression for #24548: async H2D copies from Step A draft replay must not be
@@ -6218,9 +6304,6 @@ def test_dsa_draft_replay_no_pinned_overwrite_under_overlap_backlog():
     meta, draft_mgr, blocks_a, blocks_b = (
         TestPrepareRestoreAttnMetadataForDraftReplay._make_draft_replay_fixture("cuda")
     )
-    mat_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device="cuda")
-    mat_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device="cuda")
-    out = torch.empty((4096, 4096), dtype=torch.bfloat16, device="cuda")
 
     # Compute expected Step A / Step B values synchronously first (also warms up).
     draft_mgr.current_pool_indices = blocks_a
@@ -6246,45 +6329,65 @@ def test_dsa_draft_replay_no_pinned_overwrite_under_overlap_backlog():
     restore_attn_metadata_after_draft_replay(meta, saved)
 
     prepare_inputs_event = torch.cuda.Event()
-    for round_idx in range(5):
-        # Mirror runner.py recording _prepare_inputs_event BEFORE draft replay.
-        prepare_inputs_event.record()
-        for _ in range(200):
-            torch.matmul(mat_a, mat_b, out=out)
+    step_a_h2d_done = torch.cuda.Event()
+    gate = _MappedReleaseGate()
+    try:
+        gate.warmup()
+        for round_idx in range(5):
+            # Mirror runner.py recording _prepare_inputs_event BEFORE draft replay.
+            prepare_inputs_event.record()
+            gate.arm_and_launch()
+            saved_a = None
+            saved_b = None
+            try:
+                draft_mgr.current_pool_indices = blocks_a
+                saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+                step_a_h2d_done.record()
+                snap_a = (
+                    meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
+                    meta.draft_block_table_expanded[:16, :4].clone(),
+                    meta.draft_slot_mapping_fp8[:16].clone(),
+                    meta.draft_slot_mapping_scale[:16].clone(),
+                )
+                restore_attn_metadata_after_draft_replay(meta, saved_a)
+                saved_a = None
 
-        draft_mgr.current_pool_indices = blocks_a
-        saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
-        snap_a = (
-            meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
-            meta.draft_block_table_expanded[:16, :4].clone(),
-            meta.draft_slot_mapping_fp8[:16].clone(),
-            meta.draft_slot_mapping_scale[:16].clone(),
-        )
-        restore_attn_metadata_after_draft_replay(meta, saved_a)
+                # Mirror _wait_for_model_engine_input_copy() waiting only on the early event.
+                prepare_inputs_event.synchronize()
 
-        # Mirror _wait_for_model_engine_input_copy() waiting only on the early event.
-        prepare_inputs_event.synchronize()
+                draft_mgr.current_pool_indices = blocks_b
+                saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+                # Prove Step A's queued H2D copies were still pending when Step B prepared metadata.
+                assert not step_a_h2d_done.query(), (
+                    f"round {round_idx}: Step A H2D completed before Step B prepared metadata"
+                )
+                snap_b = (
+                    meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
+                    meta.draft_block_table_expanded[:16, :4].clone(),
+                    meta.draft_slot_mapping_fp8[:16].clone(),
+                    meta.draft_slot_mapping_scale[:16].clone(),
+                )
+                restore_attn_metadata_after_draft_replay(meta, saved_b)
+                saved_b = None
+            finally:
+                gate.release()
+                if saved_b is not None:
+                    restore_attn_metadata_after_draft_replay(meta, saved_b)
+                if saved_a is not None:
+                    restore_attn_metadata_after_draft_replay(meta, saved_a)
+            torch.cuda.synchronize()
 
-        draft_mgr.current_pool_indices = blocks_b
-        saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
-        snap_b = (
-            meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
-            meta.draft_block_table_expanded[:16, :4].clone(),
-            meta.draft_slot_mapping_fp8[:16].clone(),
-            meta.draft_slot_mapping_scale[:16].clone(),
-        )
-        restore_attn_metadata_after_draft_replay(meta, saved_b)
-        torch.cuda.synchronize()
-
-        for buf_idx, (got_a, exp_a, got_b, exp_b) in enumerate(
-            zip(snap_a, expected_a, snap_b, expected_b)
-        ):
-            assert torch.equal(got_a, exp_a), (
-                f"round {round_idx} buffer {buf_idx} corrupted: got {got_a.tolist()} != {exp_a.tolist()}"
-            )
-            assert torch.equal(got_b, exp_b), (
-                f"round {round_idx} buffer {buf_idx} Step B mismatch: got {got_b.tolist()} != {exp_b.tolist()}"
-            )
+            for buf_idx, (got_a, exp_a, got_b, exp_b) in enumerate(
+                zip(snap_a, expected_a, snap_b, expected_b)
+            ):
+                assert torch.equal(got_a, exp_a), (
+                    f"round {round_idx} buffer {buf_idx} corrupted: got {got_a.tolist()} != {exp_a.tolist()}"
+                )
+                assert torch.equal(got_b, exp_b), (
+                    f"round {round_idx} buffer {buf_idx} Step B mismatch: got {got_b.tolist()} != {exp_b.tolist()}"
+                )
+    finally:
+        gate.close()
 
 
 @pytest.mark.skipif(not has_deep_gemm(), reason="DeepGEMM not available")
