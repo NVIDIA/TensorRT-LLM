@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -787,6 +787,9 @@
 <dd><em class="sig-param"><span class="n"><span class="pre">~annotated_types.Gt(gt=0)</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">~annotated_types.Le(le=1)]</span> <span class="pre">=</span> <span class="pre">0.95</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">defer_generation_only_release:</span> <span class="pre">bool</span> <span class="pre">=</span> <span class="pre">False</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">disagg_gen_prealloc_tokens:</span> <span class="pre">~typing.Annotated[int</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">~pydantic.types.Strict(strict=True)</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">~annotated_types.Ge(ge=0)]</span> <span class="pre">=</span> <span class="pre">0</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">enable_kv_pool_rebalance:</span> <span class="pre">bool</span> <span class="pre">=</span> <span class="pre">False</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">kv_pool_rebalance_config:</span> <span class="pre">~tensorrt_llm.llmapi.llm_args.KvPoolRebalanceConfig</span> <span class="pre">=</span> <span class="pre">&lt;factory&gt;</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disk_prefetch_num_reqs:</span> <span class="pre">~typing.Annotated[int</span></span></em>,</dd>
@@ -843,6 +846,20 @@
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.defer_generation_only_release">
 <em class="property"><span class="pre">field</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">defer_generation_only_release</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></em><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">False</span></em><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.defer_generation_only_release" title="Link to this definition">#</a></dt>
 <dd><p>Release the KV cache of a finished generation-only request (disaggregated generation server) after the next forward is enqueued, so that the host-side release overlaps GPU work. The pages return one iteration later, or as soon as the scheduler runs out of pages, before it suspends or recompute-pauses a running request. Their KV cache events are published one iteration later too, or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler without pipeline parallelism.</p>
+</dd></dl>
+
+<dl class="py attribute pydantic_field">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.disagg_gen_prealloc_tokens">
+<em class="property"><span class="pre">field</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">disagg_gen_prealloc_tokens</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Annotated</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Strict</span><span class="p"><span class="pre">(</span></span><span class="n"><span class="pre">strict</span></span><span class="o"><span class="pre">=</span></span><span class="k"><span class="pre">True</span></span><span class="p"><span class="pre">)</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">FieldInfo</span><span class="p"><span class="pre">(</span></span><span class="n"><span class="pre">annotation</span></span><span class="o"><span class="pre">=</span></span><span class="pre">NoneType</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="n"><span class="pre">required</span></span><span class="o"><span class="pre">=</span></span><span class="k"><span class="pre">True</span></span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="n"><span class="pre">metadata</span></span><span class="o"><span class="pre">=</span></span><span class="p"><span class="pre">[</span></span><span class="pre">Ge</span><span class="p"><span class="pre">(</span></span><span class="n"><span class="pre">ge</span></span><span class="o"><span class="pre">=</span></span><span class="m"><span class="pre">0</span></span><span class="p"><span class="pre">)</span></span><span class="p"><span class="pre">]</span></span><span class="p"><span class="pre">)</span></span><span class="p"><span class="pre">]</span></span></em><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">0</span></em><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.disagg_gen_prealloc_tokens" title="Link to this definition">#</a></dt>
+<dd><p>Extra KV cache tokens preallocated on disaggregated generation admission (default 0 disables preallocation). Consumed as credit across early decode steps, returning speculative rewind tokens to credit instead of shrinking preallocated blocks; falls back to the base target and reclaims unused preallocated blocks on demand under tight GPU memory. Only used by KV cache manager v2 (non-draft, without block reuse, pipeline parallelism, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV compression, or a custom gen-init admission gate); ignored with a warning on unsupported generation worker configurations.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Constraints<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>strict</strong> = True</p></li>
+<li><p><strong>ge</strong> = 0</p></li>
+</ul>
+</dd>
+</dl>
 </dd></dl>
 
 <dl class="py attribute pydantic_field">
@@ -1355,6 +1372,11 @@ without block reuse, so it is not copied then rather than rejected.</p>
 <em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">validate_swa_endpoint_rewind</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">all</span> <span class="pre">fields</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#KvCacheConfig.validate_swa_endpoint_rewind"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_swa_endpoint_rewind" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
 
+<dl class="py method pydantic_validator">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.validate_v2_host_scheduling_options">
+<em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">validate_v2_host_scheduling_options</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">all</span> <span class="pre">fields</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#KvCacheConfig.validate_v2_host_scheduling_options"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_v2_host_scheduling_options" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
 <dl class="py property">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.KvCacheConfig.mixed_precision_kv">
 <em class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">mixed_precision_kv</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">MixedPrecisionKV</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></em><a class="headerlink" href="#tensorrt_llm.llmapi.KvCacheConfig.mixed_precision_kv" title="Link to this definition">#</a></dt>
@@ -1470,6 +1492,7 @@ without block reuse, so it is not copied then rather than rejected.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.copy_on_partial_reuse"><code class="docutils literal notranslate"><span class="pre">copy_on_partial_reuse</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.cross_kv_cache_fraction"><code class="docutils literal notranslate"><span class="pre">cross_kv_cache_fraction</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.defer_generation_only_release"><code class="docutils literal notranslate"><span class="pre">defer_generation_only_release</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.disagg_gen_prealloc_tokens"><code class="docutils literal notranslate"><span class="pre">disagg_gen_prealloc_tokens</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.disk_cache_path"><code class="docutils literal notranslate"><span class="pre">disk_cache_path</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.disk_cache_size"><code class="docutils literal notranslate"><span class="pre">disk_cache_size</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.disk_io_threads"><code class="docutils literal notranslate"><span class="pre">disk_io_threads</span></code></a></li>
@@ -1536,6 +1559,7 @@ without block reuse, so it is not copied then rather than rejected.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_mixed_precision_retention"><code class="docutils literal notranslate"><span class="pre">validate_mixed_precision_retention</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_remote_cache_config"><code class="docutils literal notranslate"><span class="pre">validate_remote_cache_config</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_swa_endpoint_rewind"><code class="docutils literal notranslate"><span class="pre">validate_swa_endpoint_rewind</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.validate_v2_host_scheduling_options"><code class="docutils literal notranslate"><span class="pre">validate_v2_host_scheduling_options</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.mixed_precision_kv"><code class="docutils literal notranslate"><span class="pre">mixed_precision_kv</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.secondary_offload_min_priority"><code class="docutils literal notranslate"><span class="pre">secondary_offload_min_priority</span></code></a><ul class="nav section-nav flex-column">
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.KvCacheConfig.msg"><code class="docutils literal notranslate"><span class="pre">msg</span></code></a></li>
@@ -1642,9 +1666,9 @@ without block reuse, so it is not copied then rather than rejected.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       

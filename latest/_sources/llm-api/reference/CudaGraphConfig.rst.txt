@@ -8,4 +8,4 @@ CudaGraphConfig
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_json_schema,parse_obj,model_computed_fields,model_copy,model_construct,validate,Config,model_fields,model_config,model_validate_strings,model_fields_set,schema_json,model_parametrized_name,dict,construct,model_extra,json,model_dump,copy,model_validate,schema,model_dump_json,model_rebuild,model_post_init,update_forward_refs,from_orm,model_validate_json,parse_raw,parse_file
+    :exclude-members: model_dump_json,json,model_validate_strings,model_json_schema,schema,copy,from_orm,model_config,dict,parse_file,validate,model_extra,parse_raw,model_fields,model_validate_json,update_forward_refs,model_fields_set,schema_json,model_parametrized_name,construct,Config,model_post_init,parse_obj,model_copy,model_computed_fields,model_rebuild,model_validate,model_construct,model_dump

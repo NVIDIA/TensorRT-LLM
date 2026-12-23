@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -776,7 +776,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc9.dev202612220007<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc9.dev202612230007<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -919,7 +919,7 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 </section>
 <section id="speculative-decoding">
 <h2>Speculative Decoding<a class="headerlink" href="#speculative-decoding" title="Link to this heading">#</a></h2>
-<p>Muse Spark Open supports speculative decoding with a <strong>DFlash2 drafter</strong> — a small draft model that cross-attends to hidden states captured from the target model and predicts multiple draft tokens in one forward pass. The published drafter checkpoint is <a class="reference external" href="https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2"><code class="docutils literal notranslate"><span class="pre">nvidia/Muse-Spark-Open-816B-A42B-DFlash2</span></code></a>. <code class="docutils literal notranslate"><span class="pre">examples/musespark_open/spec_dflash.yaml</span></code> holds a typical configuration, which drafts <code class="docutils literal notranslate"><span class="pre">K</span> <span class="pre">=</span> <span class="pre">7</span></code> tokens per step:</p>
+<p>Muse Spark Open supports speculative decoding with a <strong>DFlash2 drafter</strong> — a small draft model that cross-attends to hidden states captured from the target model and predicts multiple draft tokens in one forward pass. The published drafter checkpoint is <a class="reference external" href="https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2"><code class="docutils literal notranslate"><span class="pre">nvidia/Muse-Spark-Open-816B-A42B-DFlash2</span></code></a>. The DFlash2 measurements in this guide use its revision <code class="docutils literal notranslate"><span class="pre">22e2669e</span></code> (2026-10-28). <code class="docutils literal notranslate"><span class="pre">examples/musespark_open/spec_dflash.yaml</span></code> holds a typical configuration, which drafts <code class="docutils literal notranslate"><span class="pre">K</span> <span class="pre">=</span> <span class="pre">7</span></code> tokens per step:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">speculative_config</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">decoding_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">DFlash</span>
 <span class="w">  </span><span class="nt">max_draft_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">7</span>
@@ -940,24 +940,24 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 </thead>
 <tbody>
 <tr class="row-even"><td><p>1</p></td>
-<td><p>120 / 223</p></td>
-<td><p>0.23 / 0.25</p></td>
-<td><p>8.2 / 4.1</p></td>
+<td><p>116 / 266</p></td>
+<td><p>0.23 / 0.24</p></td>
+<td><p>8.4 / 2.7</p></td>
 </tr>
 <tr class="row-odd"><td><p>32</p></td>
-<td><p>1,267 / 1,615</p></td>
-<td><p>0.89 / 0.73</p></td>
-<td><p>23.6 / 15.2</p></td>
+<td><p>1,349 / 1,918</p></td>
+<td><p>0.88 / 0.68</p></td>
+<td><p>22.7 / 13.4</p></td>
 </tr>
 <tr class="row-even"><td><p>256</p></td>
-<td><p>2,973 / 2,774</p></td>
-<td><p>0.92 / 19.5</p></td>
-<td><p>83.9 / 57.0</p></td>
+<td><p>2,942 / 3,126</p></td>
+<td><p>0.98 / 27.6</p></td>
+<td><p>84.0 / 45.1</p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>At 256 concurrent requests the server is at capacity: requests wait about 19 s for their first token, and throughput drops slightly. On GB300 the drafter measured a mean acceptance length of 4.25 tokens per step on coding prompts at temperature 0, and 3.3 on SPEED-Bench coding prompts at temperature 1.0.</p>
+<p>These runs used commit <code class="docutils literal notranslate"><span class="pre">4b604a2ad7</span></code> of the main branch. At 256 concurrent requests the server is at capacity. Requests wait about 28 s for their first token, and throughput is only 6 % higher than without the drafter. On GB300, the mean acceptance length was 4.3 tokens per step on SPEED-Bench coding prompts at temperature 0. At temperature 1.0, it was 3.5.</p>
 <p>DFlash requires the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend for the target model — the backend the validated aggregated recipe above already ships; a FlashInfer-attention configuration is refused at startup.</p>
 <p>When you add a <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> (DFlash2 or SA), also remove <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code> from the configuration unless requests need structured output. With speculative decoding the guided decoder runs on every step, even for requests without a grammar, and under heavy load (hundreds of concurrent requests) the server can stop making progress. The recommended configuration enables <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code>, so this applies to the overlay above.</p>
 <p>Draft-token acceptance is strict: an accepted token is exactly the token the target model emits at that position. At temperature 0, completions still often differ from the same server with speculation off: draft verification runs the target model through a different attention path than one-token decoding, and the resulting small numeric differences flip which of two near-tied candidate tokens wins. Near-ties are common in this model’s reasoning text, so the greedy text often diverges early in the reasoning. KV-cache prefix reuse and batch composition change temperature-0 completions in the same way; at temperature &gt; 0 the effect disappears into ordinary sampling variation.</p>
@@ -1092,7 +1092,7 @@ trtllm-serve<span class="w"> </span><span class="si">${</span><span class="nv">M
 </pre></div>
 </div>
 <p>and set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.pool_ratio</span></code> to <code class="docutils literal notranslate"><span class="pre">[0.29,</span> <span class="pre">0.71]</span></code>: the drafter’s layers join the sliding-window group, and this ratio keeps the two groups’ share of tokens as in the recipes. Draft acceptance is strict. Leave <code class="docutils literal notranslate"><span class="pre">use_rejection_sampling</span></code> unset: with these recipes it passes validation, then fails during warm-up with an index-out-of-bounds error in a gather.</p>
-<p>The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-07), with a mean acceptance length of about 2.6 tokens per step:</p>
+<p>The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-14) at commit <code class="docutils literal notranslate"><span class="pre">4b604a2ad7</span></code> of the main branch, with a mean acceptance length of about 2.8 tokens per step:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Sessions</p></th>
@@ -1105,32 +1105,33 @@ trtllm-serve<span class="w"> </span><span class="si">${</span><span class="nv">M
 <tbody>
 <tr class="row-even"><td><p>24</p></td>
 <td><p>none</p></td>
-<td><p>16,227</p></td>
-<td><p>34.1 / 99.6</p></td>
-<td><p>1.0 / 3.5</p></td>
+<td><p>16,367</p></td>
+<td><p>34.6 / 96.5</p></td>
+<td><p>1.0 / 3.3</p></td>
 </tr>
 <tr class="row-odd"><td><p>24</p></td>
 <td><p>DFlash2</p></td>
-<td><p>22,717</p></td>
-<td><p>61.9 / 171.3</p></td>
-<td><p>1.4 / 2.9</p></td>
+<td><p>24,698</p></td>
+<td><p>69.3 / 185.3</p></td>
+<td><p>1.4 / 2.6</p></td>
 </tr>
 <tr class="row-even"><td><p>48</p></td>
 <td><p>none</p></td>
-<td><p>27,589</p></td>
-<td><p>24.8 / 70.8</p></td>
-<td><p>1.3 / 3.2</p></td>
+<td><p>27,741</p></td>
+<td><p>25.5 / 70.4</p></td>
+<td><p>1.2 / 2.9</p></td>
 </tr>
 <tr class="row-odd"><td><p>48</p></td>
 <td><p>DFlash2</p></td>
-<td><p>28,431</p></td>
-<td><p>40.2 / 106.3</p></td>
-<td><p>6.2 / 20.6</p></td>
+<td><p>34,036</p></td>
+<td><p>42.8 / 122.3</p></td>
+<td><p>2.1 / 4.1</p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>At 24 sessions the drafter raises throughput by 40 % and nearly doubles the median output speed, for 0.4 s more median time to first token. At 48 sessions it adds 3 % throughput while the time to first token grows five- to six-fold, so add it to the balanced recipe rather than the max-throughput one.</p>
+<p>At 24 sessions, the drafter raises throughput by 51 % and doubles the median output speed. The median time to first token increases by 0.4 s. At 48 sessions, the drafter raises throughput by 23 % and the median output speed by 68 %. The median time to first token increases by 0.9 s.</p>
+<p>At 48 sessions the server runs close to its capacity, so the gain depends on the acceptance length. With the drafter’s earlier revision (2026-10-16), the mean acceptance length was 2.5. Throughput then stayed at the level without speculation, and the median time to first token rose to 7.6 s. To measure the acceptance length on your own traffic, set <code class="docutils literal notranslate"><span class="pre">per_request_spec_decode_stats:</span> <span class="pre">true</span></code> in the configuration. Each finished choice of a chat completion then has a <code class="docutils literal notranslate"><span class="pre">speculative_decoding</span></code> object, unless the request drafted no tokens. A stream sends this object only in the chunk that has the finish reason. The acceptance length of the request is <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">+</span> <span class="pre">total_accepted_draft_tokens</span> <span class="pre">/</span> <span class="pre">num_spec_steps</span></code>.</p>
 </section>
 <section id="measuring-with-agentx">
 <h3>Measuring with AgentX<a class="headerlink" href="#measuring-with-agentx" title="Link to this heading">#</a></h3>
@@ -1507,9 +1508,9 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       

@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -712,7 +712,7 @@
                   
   <section id="attention-dp-kv-cache-connector">
 <h1>Attention-DP KV Cache Connector<a class="headerlink" href="#attention-dp-kv-cache-connector" title="Link to this heading">#</a></h1>
-<p>Source <a class="github reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/6708dbd2c850b5b1db62ec358a3616a249918f81/examples/llm-api/llm_kv_cache_connector_adp.py">NVIDIA/TensorRT-LLM</a>.</p>
+<p>Source <a class="github reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/cacb84241957c5124629b73c6270868966a89b1d/examples/llm-api/llm_kv_cache_connector_adp.py">NVIDIA/TensorRT-LLM</a>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="linenos"> 1</span><span class="c1"># SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved.</span>
 <span class="linenos"> 2</span><span class="c1"># SPDX-License-Identifier: Apache-2.0</span>
 <span class="linenos"> 3</span><span class="sd">"""V2 ADP filesystem connector: stable prefix keys and atomic publication.</span>
@@ -737,39 +737,43 @@
 <span class="linenos">22</span>
 <span class="linenos">23</span><span class="k">class</span><span class="w"> </span><span class="nc">PersistentKvCacheConnectorWorker</span><span class="p">(</span><span class="n">BaseConnectorWorker</span><span class="p">):</span>
 <span class="linenos">24</span>    <span class="n">supports_attention_dp</span> <span class="o">=</span> <span class="kc">True</span>
-<span class="linenos">25</span>
-<span class="linenos">26</span>    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">llm_args</span><span class="p">:</span> <span class="n">TorchLlmArgs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">27</span>        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">llm_args</span><span class="p">)</span>
-<span class="linenos">28</span>
-<span class="linenos">29</span>        <span class="k">if</span> <span class="n">llm_args</span><span class="o">.</span><span class="n">tensor_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">llm_args</span><span class="o">.</span><span class="n">enable_attention_dp</span><span class="p">:</span>
-<span class="linenos">30</span>            <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span><span class="s2">"The example requires unsharded attention KV cache."</span><span class="p">)</span>
-<span class="linenos">31</span>
-<span class="linenos">32</span>        <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_tensor</span> <span class="o">=</span> <span class="kc">None</span>
-<span class="linenos">33</span>
-<span class="linenos">34</span>    <span class="k">def</span><span class="w"> </span><span class="nf">wait_for_save</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">stream</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">Stream</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">35</span>        <span class="c1"># Make sure the forward pass is complete before beginning our save.</span>
-<span class="linenos">36</span>        <span class="n">stream</span><span class="o">.</span><span class="n">synchronize</span><span class="p">()</span>
+<span class="linenos">25</span>    <span class="c1"># Every owner loads from and publishes to one CONNECTOR_CACHE_FOLDER once a</span>
+<span class="linenos">26</span>    <span class="c1"># block is computed, and no file is ever removed, so a prefix one owner</span>
+<span class="linenos">27</span>    <span class="c1"># computed is restorable on every other owner (work-aware ADP routing).</span>
+<span class="linenos">28</span>    <span class="n">shares_prefixes_across_ranks</span> <span class="o">=</span> <span class="kc">True</span>
+<span class="linenos">29</span>
+<span class="linenos">30</span>    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">llm_args</span><span class="p">:</span> <span class="n">TorchLlmArgs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">31</span>        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">llm_args</span><span class="p">)</span>
+<span class="linenos">32</span>
+<span class="linenos">33</span>        <span class="k">if</span> <span class="n">llm_args</span><span class="o">.</span><span class="n">tensor_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">llm_args</span><span class="o">.</span><span class="n">enable_attention_dp</span><span class="p">:</span>
+<span class="linenos">34</span>            <span class="k">raise</span> <span class="ne">NotImplementedError</span><span class="p">(</span><span class="s2">"The example requires unsharded attention KV cache."</span><span class="p">)</span>
+<span class="linenos">35</span>
+<span class="linenos">36</span>        <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_tensor</span> <span class="o">=</span> <span class="kc">None</span>
 <span class="linenos">37</span>
-<span class="linenos">38</span>        <span class="k">for</span> <span class="n">path</span><span class="p">,</span> <span class="n">block_id</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_metadata</span><span class="o">.</span><span class="n">save</span><span class="p">:</span>
-<span class="linenos">39</span>            <span class="n">cpu_tensor</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_tensor</span><span class="p">[</span><span class="n">block_id</span><span class="p">]</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
-<span class="linenos">40</span>
-<span class="linenos">41</span>            <span class="c1"># Don't write anything if this specific block already exists.</span>
-<span class="linenos">42</span>            <span class="k">if</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
-<span class="linenos">43</span>                <span class="k">continue</span>
+<span class="linenos">38</span>    <span class="k">def</span><span class="w"> </span><span class="nf">wait_for_save</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">stream</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">Stream</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">39</span>        <span class="c1"># Make sure the forward pass is complete before beginning our save.</span>
+<span class="linenos">40</span>        <span class="n">stream</span><span class="o">.</span><span class="n">synchronize</span><span class="p">()</span>
+<span class="linenos">41</span>
+<span class="linenos">42</span>        <span class="k">for</span> <span class="n">path</span><span class="p">,</span> <span class="n">block_id</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_metadata</span><span class="o">.</span><span class="n">save</span><span class="p">:</span>
+<span class="linenos">43</span>            <span class="n">cpu_tensor</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_tensor</span><span class="p">[</span><span class="n">block_id</span><span class="p">]</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
 <span class="linenos">44</span>
-<span class="linenos">45</span>            <span class="c1"># Publish only complete files. Multiple ADP owners can save the</span>
-<span class="linenos">46</span>            <span class="c1"># same prefix concurrently, while another owner starts a restore.</span>
-<span class="linenos">47</span>            <span class="k">with</span> <span class="n">NamedTemporaryFile</span><span class="p">(</span><span class="nb">dir</span><span class="o">=</span><span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">parent</span><span class="p">,</span> <span class="n">delete</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span> <span class="k">as</span> <span class="n">tmp</span><span class="p">:</span>
-<span class="linenos">48</span>                <span class="n">temporary_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">tmp</span><span class="o">.</span><span class="n">name</span><span class="p">)</span>
-<span class="linenos">49</span>            <span class="k">try</span><span class="p">:</span>
-<span class="linenos">50</span>                <span class="n">torch</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">cpu_tensor</span><span class="p">,</span> <span class="n">temporary_path</span><span class="p">)</span>
-<span class="linenos">51</span>                <span class="n">os</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">temporary_path</span><span class="p">,</span> <span class="n">path</span><span class="p">)</span>
-<span class="linenos">52</span>            <span class="k">finally</span><span class="p">:</span>
-<span class="linenos">53</span>                <span class="n">temporary_path</span><span class="o">.</span><span class="n">unlink</span><span class="p">(</span><span class="n">missing_ok</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-<span class="linenos">54</span>
-<span class="linenos">55</span>
-<span class="linenos">56</span><span class="k">class</span><span class="w"> </span><span class="nc">PersistentKvCacheConnectorLeader</span><span class="p">(</span><span class="n">BaseConnectorLeader</span><span class="p">):</span>
-<span class="linenos">57</span>    <span class="n">supports_attention_dp</span> <span class="o">=</span> <span class="kc">True</span>
+<span class="linenos">45</span>            <span class="c1"># Don't write anything if this specific block already exists.</span>
+<span class="linenos">46</span>            <span class="k">if</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
+<span class="linenos">47</span>                <span class="k">continue</span>
+<span class="linenos">48</span>
+<span class="linenos">49</span>            <span class="c1"># Publish only complete files. Multiple ADP owners can save the</span>
+<span class="linenos">50</span>            <span class="c1"># same prefix concurrently, while another owner starts a restore.</span>
+<span class="linenos">51</span>            <span class="k">with</span> <span class="n">NamedTemporaryFile</span><span class="p">(</span><span class="nb">dir</span><span class="o">=</span><span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">parent</span><span class="p">,</span> <span class="n">delete</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span> <span class="k">as</span> <span class="n">tmp</span><span class="p">:</span>
+<span class="linenos">52</span>                <span class="n">temporary_path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">tmp</span><span class="o">.</span><span class="n">name</span><span class="p">)</span>
+<span class="linenos">53</span>            <span class="k">try</span><span class="p">:</span>
+<span class="linenos">54</span>                <span class="n">torch</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">cpu_tensor</span><span class="p">,</span> <span class="n">temporary_path</span><span class="p">)</span>
+<span class="linenos">55</span>                <span class="n">os</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="n">temporary_path</span><span class="p">,</span> <span class="n">path</span><span class="p">)</span>
+<span class="linenos">56</span>            <span class="k">finally</span><span class="p">:</span>
+<span class="linenos">57</span>                <span class="n">temporary_path</span><span class="o">.</span><span class="n">unlink</span><span class="p">(</span><span class="n">missing_ok</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="linenos">58</span>
+<span class="linenos">59</span>
+<span class="linenos">60</span><span class="k">class</span><span class="w"> </span><span class="nc">PersistentKvCacheConnectorLeader</span><span class="p">(</span><span class="n">BaseConnectorLeader</span><span class="p">):</span>
+<span class="linenos">61</span>    <span class="n">supports_attention_dp</span> <span class="o">=</span> <span class="kc">True</span>
 </pre></div>
 </div>
 </section>
@@ -899,9 +903,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       

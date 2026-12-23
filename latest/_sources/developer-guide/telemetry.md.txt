@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-449 captured fields.
+453 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -43,6 +43,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `attention_dp_config.enable_kv_balanced_admission` | `bool` | `value` |  |
 | `attention_dp_config.enable_kv_cache_aware_routing` | `bool` | `value` |  |
 | `attention_dp_config.enable_packed_sync` | `bool` | `value` |  |
+| `attention_dp_config.enable_work_aware_routing` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_account_for_in_transfer` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_cold_start_warmup` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_conversation_affinity` | `bool` | `value` |  |
@@ -169,6 +170,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.copy_on_partial_reuse` | `bool` | `value` |  |
 | `kv_cache_config.cross_kv_cache_fraction` | `float\|none` | `value` |  |
 | `kv_cache_config.defer_generation_only_release` | `bool` | `value` |  |
+| `kv_cache_config.disagg_gen_prealloc_tokens` | `int` | `value` |  |
 | `kv_cache_config.disk_cache_size` | `int\|none` | `value` |  |
 | `kv_cache_config.disk_io_threads` | `int` | `value` |  |
 | `kv_cache_config.disk_keep_copy_after_restore` | `bool` | `value` |  |
@@ -212,6 +214,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.mixed_precision_last_n` | `int` | `value` |  |
 | `kv_cache_config.mixed_precision_reuse` | `literal` | `categorical` | `default`, `strict`, `recompute` |
 | `kv_cache_config.pool_ratio` | `list[float]\|none` | `value` |  |
+| `kv_cache_config.remote_cache_config.donor.ranks` | `list[int]\|none` | `value` |  |
 | `kv_cache_config.remote_cache_config.donor.size` | `int` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.donor_wait_timeout_s` | `float` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.expected.claim_size` | `int` | `value` |  |
@@ -232,6 +235,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.tokens_per_block` | `int` | `value` |  |
 | `kv_cache_config.use_kv_cache_manager_v2` | `bool\|literal` | `categorical` | `auto` |
 | `kv_cache_config.use_uvm` | `bool` | `value` |  |
+| `kv_connector_config.admission_query.max_uncharged_parks` | `int` | `value` |  |
 | `kv_connector_config.connector` | `allowlist\|none` | `categorical` | `lmcache`, `lmcache-mp`, `kvbm`, `mooncake-store` |
 | `kv_connector_config.context_only` | `bool` | `value` |  |
 | `kv_connector_config.control_grace_sec` | `float` | `value` |  |

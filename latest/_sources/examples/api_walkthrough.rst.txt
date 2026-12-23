@@ -1,6 +1,6 @@
 API walkthrough
 ===============
-Source https://github.com/NVIDIA/TensorRT-LLM/blob/6708dbd2c850b5b1db62ec358a3616a249918f81/examples/visual_gen/api_walkthrough.py.
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/cacb84241957c5124629b73c6270868966a89b1d/examples/visual_gen/api_walkthrough.py.
 
 .. literalinclude:: ../../../examples/visual_gen/api_walkthrough.py
     :lines: 3-71

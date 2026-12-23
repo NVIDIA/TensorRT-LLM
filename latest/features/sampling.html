@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -886,8 +886,8 @@ modes that route draft tokens through the Torch Sampler; such requests are rejec
 admission (see <a class="reference internal" href="#advanced-sampling-mode-speculative-decoding">Advanced sampling mode</a>).</p></li>
 <li><p>Occurrence penalties are supported: <code class="docutils literal notranslate"><span class="pre">repetition_penalty</span></code>, <code class="docutils literal notranslate"><span class="pre">presence_penalty</span></code> and
 <code class="docutils literal notranslate"><span class="pre">frequency_penalty</span></code> discourage (or encourage) the model from reusing tokens it has
-already seen. All three rewrite the logits before temperature scaling, driven by the
-occurrence history of the prompt plus everything generated so far. Writing <code class="docutils literal notranslate"><span class="pre">c</span></code> for the
+already seen. All three rewrite the logits before temperature scaling. They are driven
+by the occurrence history of the prompt plus everything generated so far. Writing <code class="docutils literal notranslate"><span class="pre">c</span></code> for the
 number of times a token has occurred in that history:</p>
 <ul>
 <li><p><code class="docutils literal notranslate"><span class="pre">repetition_penalty</span></code> (default <code class="docutils literal notranslate"><span class="pre">1.0</span></code>) rescales the logit of every token with <code class="docutils literal notranslate"><span class="pre">c</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>:
@@ -911,26 +911,31 @@ alike, so <code class="docutils literal notranslate"><span class="pre">prompt_ig
 <li><p>With one-model speculative decoding the penalties must be enabled at deploy time
 with <code class="docutils literal notranslate"><span class="pre">enable_penalty:</span> <span class="pre">true</span></code> in the speculative decoding config, because they need
 an occurrence workspace that is allocated up front. While the flag is off, a
-request that sets any of the three is rejected at admission rather than decoded
-without them. Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-suffix automaton are not supported and such requests are rejected even when the flag is on. Only the
+request that sets any of the three to a non-neutral value is rejected at admission
+rather than decoded without them. Dynamic trees (except EAGLE 3 with <code class="docutils literal notranslate"><span class="pre">dynamic_tree_max_topK:</span> <span class="pre">1</span></code>), relaxed
+acceptance for thinking and standalone suffix automaton are not supported. Such requests are
+rejected even when the flag is on. Only the
 target distribution is penalized; the draft model proposes from its unpenalized
 distribution, which leaves the sampled result unchanged but can lower the
 acceptance rate as the penalty grows.</p></li>
 </ul>
 </li>
-<li><p>An embedding bias (<code class="docutils literal notranslate"><span class="pre">embedding_bias</span></code>, or <code class="docutils literal notranslate"><span class="pre">logit_bias</span></code> of the OpenAI API) is added to the
-logits before the penalties, and bad words (<code class="docutils literal notranslate"><span class="pre">bad</span></code>, <code class="docutils literal notranslate"><span class="pre">bad_token_ids</span></code>) are excluded from
-sampling after them: a single-token bad word always, a longer one when the sequence
-(prompt included) ends with all of its tokens but the last.</p>
+<li><p>An embedding bias (<code class="docutils literal notranslate"><span class="pre">embedding_bias</span></code>, or <code class="docutils literal notranslate"><span class="pre">logit_bias</span></code> of <code class="docutils literal notranslate"><span class="pre">/v1/completions</span></code> and
+<code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code>) is added to the logits before the penalties. Bad words (<code class="docutils literal notranslate"><span class="pre">bad</span></code>,
+<code class="docutils literal notranslate"><span class="pre">bad_token_ids</span></code>) are excluded from sampling after them. A single-token bad word is always
+excluded. A longer one is excluded when the sequence (prompt included) ends with all of
+its tokens but the last. A request with a bias value
+that is not finite in float32 (beyond about 3.4e38 in magnitude) is rejected at admission.
+Over HTTP, each <code class="docutils literal notranslate"><span class="pre">logit_bias</span></code> value must also be within [-100, 100]. <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> ignores
+<code class="docutils literal notranslate"><span class="pre">logit_bias</span></code> and the occurrence penalties.</p>
 <ul>
 <li><p>With one-model speculative decoding both must be enabled at deploy time with
 <code class="docutils literal notranslate"><span class="pre">enable_penalty:</span> <span class="pre">true</span></code> in the speculative decoding config, the flag that also enables
 the occurrence penalties; while it is off, a request that sets either is rejected at
 admission. A request may bias at most 1024 tokens and carry at most 256 bad words of
 at most 16 tokens each; a request beyond these limits is rejected at admission.
-Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-SA are not supported, and such requests are rejected even when the flag is on. Both
+Dynamic trees (except EAGLE 3 with <code class="docutils literal notranslate"><span class="pre">dynamic_tree_max_topK:</span> <span class="pre">1</span></code>), relaxed acceptance for
+thinking and standalone SA are not supported. Such requests are rejected even when the flag is on. Both
 exact-match verification and rejection sampling verify against the edited target
 distribution, so the sampled result is the one of non-speculative decoding. The
 draft model proposes from its unedited distribution, which can lower the acceptance
@@ -1252,7 +1257,7 @@ schema rather than silently reinterpreted.</p>
 <p>Logits processors allow you to modify the logits produced by the network before sampling, enabling custom generation behavior and constraints.</p>
 <p>To use a custom logits processor:</p>
 <ol class="arabic simple">
-<li><p>Create a custom class that inherits from <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/tensorrt_llm/sampling_params.py"><code class="docutils literal notranslate"><span class="pre">LogitsProcessor</span></code></a> and implements the <code class="docutils literal notranslate"><span class="pre">__call__</span></code> method</p></li>
+<li><p>Create a custom class that inherits from <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/tensorrt_llm/sampling_params.py"><code class="docutils literal notranslate"><span class="pre">LogitsProcessor</span></code></a> and implements the <code class="docutils literal notranslate"><span class="pre">__call__</span></code> method</p></li>
 <li><p>Pass an instance of this class to the <code class="docutils literal notranslate"><span class="pre">logits_processor</span></code> parameter of <code class="docutils literal notranslate"><span class="pre">SamplingParams</span></code></p></li>
 </ol>
 <p>The following example demonstrates logits processing:</p>
@@ -1280,7 +1285,7 @@ schema rather than silently reinterpreted.</p>
 <span class="n">llm</span><span class="o">.</span><span class="n">generate</span><span class="p">([</span><span class="s2">"Hello, my name is"</span><span class="p">],</span> <span class="n">sampling_params</span><span class="p">)</span>
 </pre></div>
 </div>
-<p>You can find a more detailed example on logits processors <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/examples/llm-api/llm_logits_processor.py">here</a>.</p>
+<p>You can find a more detailed example on logits processors <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/llm-api/llm_logits_processor.py">here</a>.</p>
 </section>
 </section>
 
@@ -1442,9 +1447,9 @@ schema rather than silently reinterpreted.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       

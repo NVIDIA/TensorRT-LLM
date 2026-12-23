@@ -418,7 +418,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -4008,7 +4008,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">description</span><span class="o">=</span>
         <span class="s2">"Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "</span>
         <span class="s2">"the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "</span>
-        <span class="s2">"attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; "</span>
+        <span class="s2">"attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "</span>
         <span class="s2">"ignored otherwise."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
     <span class="p">)</span>
@@ -4016,7 +4016,8 @@ window.runMermaid = runMermaid;</script>
     <span class="n">use_low_precision_moe_combine</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
-        <span class="s2">"Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance."</span>
+        <span class="s2">"Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets "</span>
+        <span class="s2">"use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput."</span>
     <span class="p">)</span>
 
 <div class="viewcode-block" id="MoeConfig.resolve_load_balancer_config">
@@ -4210,7 +4211,8 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"passed over in 64 admitting rounds is admitted next. Useful on "</span>
         <span class="s2">"disaggregated generation workers. Has no effect with "</span>
         <span class="s2">"kv_cache_routing_conversation_affinity, or with "</span>
-        <span class="s2">"enable_kv_cache_aware_routing when KV cache block reuse is enabled."</span><span class="p">,</span>
+        <span class="s2">"enable_kv_cache_aware_routing when KV cache block reuse is enabled. "</span>
+        <span class="s2">"You cannot combine it with enable_work_aware_routing."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
     <span class="n">enable_cuda_graph_bucket_routing</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
@@ -4223,7 +4225,8 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"multi-return (child) requests, with "</span>
         <span class="s2">"kv_cache_routing_conversation_affinity, or when "</span>
         <span class="s2">"enable_kv_cache_aware_routing uses the KV cache-aware router (KV "</span>
-        <span class="s2">"cache block reuse on, no helix context parallelism)."</span><span class="p">,</span>
+        <span class="s2">"cache block reuse on, no helix context parallelism). It also has no "</span>
+        <span class="s2">"effect when enable_work_aware_routing builds the work-aware router."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
     <span class="n">enable_kv_cache_aware_routing</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
@@ -4356,6 +4359,29 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"another rank; 0 waits without limit. Only used when "</span>
         <span class="s2">"kv_cache_routing_strict_conversation_affinity is True."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">enable_work_aware_routing</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Route attention-DP requests by estimated uncached prefill instead of "</span>
+        <span class="s2">"prompt length. A request's estimate is its prompt length minus the "</span>
+        <span class="s2">"longest of its conversation's last 8 prompt lengths that does not "</span>
+        <span class="s2">"exceed it. A request without conversation_params.conversation_id, or "</span>
+        <span class="s2">"without such a length, counts its whole prompt. A rank's load is the "</span>
+        <span class="s2">"prefill that its context requests have left, including requests that "</span>
+        <span class="s2">"wait for an asynchronous connector load. Before the connector answers "</span>
+        <span class="s2">"for a request's allocation, the request counts the smaller of its "</span>
+        <span class="s2">"estimate and its remaining context. Afterwards, it counts its "</span>
+        <span class="s2">"remaining context. New requests go, largest first, to the "</span>
+        <span class="s2">"least-loaded rank with room below max_num_active_requests for each of "</span>
+        <span class="s2">"their sequences. An n&gt;1 request adds its estimate for each sequence. "</span>
+        <span class="s2">"Use it on context servers whose KV cache connector saves the prompts "</span>
+        <span class="s2">"they compute to a pool that every attention-DP rank loads from. For "</span>
+        <span class="s2">"mooncake-store, that is role 'both' without host_tier_chain, on a "</span>
+        <span class="s2">"disaggregated server. Without such a connector, the server logs a "</span>
+        <span class="s2">"warning and routes by load. You cannot combine it with "</span>
+        <span class="s2">"enable_kv_cache_aware_routing, kv_cache_routing_conversation_affinity "</span>
+        <span class="s2">"or enable_kv_balanced_admission."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
 
 <div class="viewcode-block" id="AttentionDpConfig.validate_attention_dp_config">
 <a class="viewcode-back" href="../../../llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.validate_attention_dp_config">[docs]</a>
@@ -4393,6 +4419,15 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"attention_dp_config.kv_cache_routing_home_wait_rounds and "</span>
                 <span class="s2">"kv_cache_routing_strict_conversation_affinity cannot be combined"</span>
             <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_work_aware_routing</span> <span class="ow">and</span> <span class="p">(</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">enable_kv_cache_aware_routing</span>
+                <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_routing_conversation_affinity</span>
+                <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_kv_balanced_admission</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"attention_dp_config.enable_work_aware_routing cannot be "</span>
+                <span class="s2">"combined with enable_kv_cache_aware_routing, "</span>
+                <span class="s2">"kv_cache_routing_conversation_affinity or "</span>
+                <span class="s2">"enable_kv_balanced_admission"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 </div>
 
@@ -5150,6 +5185,32 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="n">value</span>
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">KvCacheConnectorAdmissionConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Admission-time connector queries for the KVCacheManagerV2 scheduler.</span>
+
+<span class="sd">    The scheduler asks a connector that declares</span>
+<span class="sd">    `KvCacheConnectorScheduler.supports_admission_query` for a first context</span>
+<span class="sd">    chunk's prefix during admission. It asks after it sizes the chunk and</span>
+<span class="sd">    allocates its pages, and then books the pages that a shifting offer needs.</span>
+<span class="sd">    Under enable_swa_scratch_reuse, or when a layer group has a sliding window,</span>
+<span class="sd">    prepare_resources grows those pages instead. When the KV cache cannot give</span>
+<span class="sd">    those pages, the scheduler still admits the chunk in that iteration. If</span>
+<span class="sd">    prepare_resources cannot grow them either, it serves only the whole blocks</span>
+<span class="sd">    that the chunk's pages hold.</span>
+<span class="sd">    """</span>
+    <span class="n">max_uncharged_parks</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"The maximum number of first context chunks per scheduling "</span>
+        <span class="s2">"iteration that the scheduler admits without a charge to "</span>
+        <span class="s2">"max_num_tokens. Each such chunk has at least two KV blocks, and the "</span>
+        <span class="s2">"connector loads its prefix asynchronously. These chunks still take a "</span>
+        <span class="s2">"batch slot and keep their pages. The cap limits the batch slots, KV "</span>
+        <span class="s2">"pages and store reads that they use in each iteration. It has an "</span>
+        <span class="s2">"effect only with a connector that loads asynchronously, for example "</span>
+        <span class="s2">"mooncake-store with async_load: true. 0 charges every chunk."</span><span class="p">)</span>
+
+
 <span class="k">class</span><span class="w"> </span><span class="nc">KvCacheConnectorConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Configuration for the KV Cache Connector.</span>
 
@@ -5211,6 +5272,24 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"connector tracks never shrink. Admission rejects, with a per-request error, any "</span>
         <span class="s2">"request that needs decode; context-only requests and beam-width-one "</span>
         <span class="s2">"requests with max_tokens=1 are accepted."</span><span class="p">)</span>
+
+    <span class="n">admission_query</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">KvCacheConnectorAdmissionConfig</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Ask the connector for a first context chunk's prefix while "</span>
+        <span class="s2">"the scheduler admits it, instead of after the batch is final. None "</span>
+        <span class="s2">"keeps final-batch queries. </span><span class="si">{}</span><span class="s2"> enables admission queries and page "</span>
+        <span class="s2">"booking, with no booking under enable_swa_scratch_reuse or with a "</span>
+        <span class="s2">"sliding-window layer group. max_uncharged_parks &gt; 0 also admits "</span>
+        <span class="s2">"chunks that park for an asynchronous load without a token charge. "</span>
+        <span class="s2">"Requires KVCacheManagerV2 and disable_overlap_scheduler=True, which "</span>
+        <span class="s2">"the server checks at startup. It also needs context chunking: "</span>
+        <span class="s2">"enable_chunked_prefill=True, or the chunking that "</span>
+        <span class="s2">"kv_cache_config.block_reuse_config.enable_branch_snapshot forces on a "</span>
+        <span class="s2">"model with SWA layers. Without chunking it has no effect. The "</span>
+        <span class="s2">"executor ignores it and logs a warning under attention DP, for a "</span>
+        <span class="s2">"capacity-only role, for prefix-reservation connectors, and for "</span>
+        <span class="s2">"connectors without supports_admission_query."</span><span class="p">)</span>
 
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_resolve_preset</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"KvCacheConnectorConfig"</span><span class="p">:</span>
@@ -8717,6 +8796,26 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"(a remainder below one chunk is not donated; the rank logs the size "</span>
         <span class="s2">"it donates)."</span><span class="p">)</span>
 
+    <span class="n">ranks</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">_StrictNonNegativeInt</span><span class="p">]]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Per-server MPI ranks (`mapping.rank`) that donate host memory to "</span>
+        <span class="s2">"remote cache levels (default None: all ranks donate). Ranks outside "</span>
+        <span class="s2">"this list skip donation, and automatic host-tier sizing subtracts "</span>
+        <span class="s2">"only donating co-located ranks. When using "</span>
+        <span class="s2">"`remote_cache_config.level.expected.num_donors`, set it to the count "</span>
+        <span class="s2">"of donating ranks across all servers."</span><span class="p">)</span>
+
+    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"ranks"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_check_ranks</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="ow">not</span> <span class="n">value</span> <span class="ow">or</span> <span class="nb">len</span><span class="p">(</span><span class="nb">set</span><span class="p">(</span><span class="n">value</span><span class="p">))</span> <span class="o">!=</span> <span class="nb">len</span><span class="p">(</span><span class="n">value</span><span class="p">)):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"remote_cache_config.donor.ranks must be a nonempty list "</span>
+                <span class="sa">f</span><span class="s2">"without duplicates, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">value</span>
+
 
 <span class="k">class</span><span class="w"> </span><span class="nc">RemoteExpectedDonorsConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""The job's donors and claims, which only the launcher can count."""</span>
@@ -9206,6 +9305,22 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler "</span>
         <span class="s2">"without pipeline parallelism."</span><span class="p">)</span>
 
+    <span class="c1"># This is a pure python field, not a pybind field. It is only for the Pytorch backend.</span>
+    <span class="n">disagg_gen_prealloc_tokens</span><span class="p">:</span> <span class="n">_StrictNonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Extra KV cache tokens preallocated on disaggregated generation "</span>
+        <span class="s2">"admission (default 0 disables preallocation). Consumed as credit "</span>
+        <span class="s2">"across early decode steps, returning speculative rewind tokens to "</span>
+        <span class="s2">"credit instead of shrinking preallocated blocks; falls back to the "</span>
+        <span class="s2">"base target and reclaims unused preallocated blocks on demand under "</span>
+        <span class="s2">"tight GPU memory. Only used by KV cache manager v2 (non-draft, "</span>
+        <span class="s2">"without block reuse, pipeline parallelism, helix CP, sparse KV "</span>
+        <span class="s2">"offload, SWA scratch reuse, history-managing KV compression, or a "</span>
+        <span class="s2">"custom gen-init admission gate); ignored with a warning on "</span>
+        <span class="s2">"unsupported generation worker configurations."</span><span class="p">)</span>
+
     <span class="n">enable_kv_pool_rebalance</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
@@ -9627,6 +9742,18 @@ window.runMermaid = runMermaid;</script>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_kv_pool_rebalance</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"KDA 2FP4 replay requires enable_kv_pool_rebalance=False."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
+
+
+<div class="viewcode-block" id="KvCacheConfig.validate_v2_host_scheduling_options">
+<a class="viewcode-back" href="../../../llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.validate_v2_host_scheduling_options">[docs]</a>
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_v2_host_scheduling_options</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'KvCacheConfig'</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">use_kv_cache_manager_v2</span> <span class="ow">is</span> <span class="kc">False</span>
+                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">disagg_gen_prealloc_tokens</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"kv_cache_config.disagg_gen_prealloc_tokens requires "</span>
+                <span class="s2">"kv_cache_config.use_kv_cache_manager_v2=True."</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -11735,7 +11862,9 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"Controls checkpoint storage I/O independently of checkpoint format. "</span>
         <span class="s2">"'auto' selects rank-striped read-ahead for compatible built-in "</span>
         <span class="s2">"PyTorch/HF loads and selects native I/O otherwise. "</span>
-        <span class="s2">"'native' preserves the existing loader. "</span>
+        <span class="s2">"'native' starts no background readers: it prefetches the checkpoint "</span>
+        <span class="s2">"into the page cache when host memory allows, then maps each "</span>
+        <span class="s2">"SafeTensors file one time. "</span>
         <span class="s2">"'rank_striped_read_ahead' lets node-local ranks read disjoint "</span>
         <span class="s2">"SafeTensors extents while native mapping, materialization, and H2D "</span>
         <span class="s2">"continue. For 'auto' and 'rank_striped_read_ahead', incompatible "</span>
@@ -13765,9 +13894,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       

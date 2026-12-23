@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -921,18 +921,24 @@ algorithm-specific subclasses override:</p>
 </pre></div>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">prepare_sparse_runtime_params</span></code> in <code class="docutils literal notranslate"><span class="pre">sparse/hooks.py</span></code> runs all three hooks once
-per call regardless of whether the backend carries <code class="docutils literal notranslate"><span class="pre">SparseParams</span></code>, returns
-<code class="docutils literal notranslate"><span class="pre">AttentionForwardArgs.sparse_runtime_params</span></code> directly when <code class="docutils literal notranslate"><span class="pre">SkipSoftmaxParams</span></code>
-is inactive and no hook result or <code class="docutils literal notranslate"><span class="pre">indices_block_size</span></code> differs, and otherwise
-returns a new <code class="docutils literal notranslate"><span class="pre">SparseRuntimeParams</span></code> carrying over non-hook fields and applying
-the SkipSoftmax threshold schedule last (treat the returned carrier as borrowed
-and copy with <code class="docutils literal notranslate"><span class="pre">dataclasses.replace(result)</span></code> before reassigning fields). The core
-forward assigns the returned carrier back to that field before FMHA dispatch.
-Backends that need runtime state outside the three hooks (DSA’s auxiliary pool
-pointer, DeepSeek-V4’s per-token KV lengths) write it into the caller’s carrier
-before or inside their hooks, and <code class="docutils literal notranslate"><span class="pre">prepare_sparse_runtime_params</span></code> carries those
-fields over.
-<code class="docutils literal notranslate"><span class="pre">AttentionForwardArgs.sparse_backend_args</span></code> carries
+per call, even when the backend has no <code class="docutils literal notranslate"><span class="pre">SparseParams</span></code>. The hooks return
+predictions. Preparation writes them to <code class="docutils literal notranslate"><span class="pre">forward_args.sparse_runtime_params</span></code>
+in place, clears missing predictions and applies the SkipSoftmax thresholds
+last. It preserves other fields that backends set, such as DSA’s auxiliary
+pool pointer and DeepSeek V4’s per-token KV lengths.</p>
+<p>Give each backend call its own <code class="docutils literal notranslate"><span class="pre">AttentionForwardArgs</span></code> and <code class="docutils literal notranslate"><span class="pre">SparseRuntimeParams</span></code>,
+including retries after a failed call. To preserve a template, copy both
+objects before the call.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">replace</span>
+
+<span class="n">args</span> <span class="o">=</span> <span class="n">replace</span><span class="p">(</span><span class="n">template</span><span class="p">,</span> <span class="n">sparse_runtime_params</span><span class="o">=</span><span class="n">replace</span><span class="p">(</span><span class="n">template</span><span class="o">.</span><span class="n">sparse_runtime_params</span><span class="p">))</span>
+</pre></div>
+</div>
+<p>This shallow copy still shares tensor storage.
+Clone views such as RocketKV offsets before the next step reuses their buffer.</p>
+<p>Only read fields back from the original arguments if the backend writes them
+there. For DeepSeek V4, use the returned output.</p>
+<p><code class="docutils literal notranslate"><span class="pre">AttentionForwardArgs.sparse_backend_args</span></code> carries
 algorithm inputs from the module to the backend, while
 <code class="docutils literal notranslate"><span class="pre">AttentionForwardArgs.sparse_runtime_params</span></code> carries the complete lowered state
 from the backend through FMHA dispatch to <code class="docutils literal notranslate"><span class="pre">AttentionOp</span></code>.</p>
@@ -1348,9 +1354,9 @@ inherit KV-cache features (reuse, offloading) by default.</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       

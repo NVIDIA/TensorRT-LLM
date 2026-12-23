@@ -2,7 +2,7 @@ OpenAI Responses Client
 =======================
 Refer to the `trtllm-serve documentation <https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve.html>`_ for starting a server.
 
-Source https://github.com/NVIDIA/TensorRT-LLM/blob/6708dbd2c850b5b1db62ec358a3616a249918f81/examples/serve/openai_responses_client.py.
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/cacb84241957c5124629b73c6270868966a89b1d/examples/serve/openai_responses_client.py.
 
 .. literalinclude:: ../../../examples/serve/openai_responses_client.py
     :lines: 2-15

@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1146,7 +1146,7 @@ snapshots the recurrent state at the fork. The deprecated
 provides the routing format version and token-ID offset. The extension can accompany
 video and audio keys as well as image keys; the OpenEngine capability flag advertises
 only the currently validated image-routing support. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/tensorrt_llm/grpc/openengine/README.md">OpenEngine image routing contract</a>
 for capability requirements and consumer handling.</p>
 </section>
 <section id="deepseek-v4-1-swa-cache-dtype">
@@ -1171,6 +1171,12 @@ storage scale: a peer with another <code class="docutils literal notranslate"><s
 <p>Before a block is evicted from GPU memory, it can optionally be offloaded to host (CPU) memory. The block remains reusable until it is evicted from host memory. When an offloaded block is reused, it is first copied back into GPU memory. Offloading is controlled with property <code class="docutils literal notranslate"><span class="pre">host_cache_size</span></code> which specifies how much host memory (in bytes) should be allocated for offloading. The default is 0.</p>
 <p>When offloading is enabled, <code class="docutils literal notranslate"><span class="pre">KvCacheConfig.cold_tier_offload_min_priority</span></code> controls which unreferenced blocks can be offloaded. Blocks below the threshold are discarded from GPU memory; blocks at or above it can move to a cold tier. The default threshold is 30. The old name, <code class="docutils literal notranslate"><span class="pre">secondary_offload_min_priority</span></code>, remains accepted as a deprecated alias.</p>
 <p>With the V2 KV cache manager, <code class="docutils literal notranslate"><span class="pre">host_cache_bind_to_gpu_numa_node:</span> <span class="pre">true</span></code> (prototype) allocates the host tier only on the GPU’s host NUMA node, reclaiming page cache there instead of spilling to another node. When the binding cannot be honored, startup fails instead of falling back, for example when a GPU reports no host NUMA node or a node cannot hold the host tiers of all the ranks bound to it.</p>
+<p>The V2 KV cache manager also automatically enables internal block-granular deferred decode resize on eligible GPU-only configurations (<code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> and opted-in subclasses such as <code class="docutils literal notranslate"><span class="pre">CSA2CacheManager</span></code>, non-draft, <code class="docutils literal notranslate"><span class="pre">max_beam_width</span> <span class="pre">==</span> <span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">tokens_per_block</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_block_reuse:</span> <span class="pre">false</span></code>, no cache tier below GPU, <code class="docutils literal notranslate"><span class="pre">enable_kv_pool_rebalance:</span> <span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_swa_scratch_reuse:</span> <span class="pre">false</span></code>, and without KV sharing, helix CP, connectors, sparse offload, history-managing KV compression, or fresh-page fill), rounding decode capacity growth to block boundaries and deferring per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary.</p>
+<p>In addition, V2 provides opt-in (default-off, prototype) <code class="docutils literal notranslate"><span class="pre">KvCacheConfig</span></code> options for remote donation selection and disaggregated admission preallocation:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">remote_cache_config.donor.ranks</span></code> (default <code class="docutils literal notranslate"><span class="pre">None</span></code>, prototype): restricts remote KV cache donation to the listed per-server MPI ranks (<code class="docutils literal notranslate"><span class="pre">mapping.rank</span></code>), skips donation on unlisted ranks, and adjusts automatic host-tier sizing to subtract only donating co-located ranks. When using <code class="docutils literal notranslate"><span class="pre">remote_cache_config.level.expected.num_donors</span></code>, set it to the count of donating ranks across all servers so capacity rendezvous does not wait on skipped ranks.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">disagg_gen_prealloc_tokens</span></code> (default <code class="docutils literal notranslate"><span class="pre">0</span></code>, prototype): preallocates extra tokens on disaggregated generation admission, consumes that credit across early decode steps (returning speculative <code class="docutils literal notranslate"><span class="pre">rewind_len</span></code> back to credit rather than shrinking preallocated blocks), falls back to the base target under tight GPU memory, and reclaims unused preallocated blocks on demand if another active or resuming request needs GPU pages or resume headroom. It is ignored with a one-time warning on generation workers when <code class="docutils literal notranslate"><span class="pre">enable_block_reuse:</span> <span class="pre">true</span></code> (the default), <code class="docutils literal notranslate"><span class="pre">pipeline_parallel_size</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>, draft managers, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV cache compression such as TriAttention, or a custom <code class="docutils literal notranslate"><span class="pre">prepare_disagg_gen_init</span></code> admission gate such as Kimi K3.1’s decode headroom gate is active.</p></li>
+</ul>
 <p>Here is an <a class="reference download internal" download="" href="../_downloads/289baa7eb9a76c4944f3e2800f51f4c4/llm_kv_cache_offloading.py"><span class="xref download myst">example</span></a> to show how to enable host offloading.</p>
 </section>
 <section id="offloading-to-disk-kv-cache-manager-v2">
@@ -1837,9 +1843,9 @@ dropped before reaching the executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       

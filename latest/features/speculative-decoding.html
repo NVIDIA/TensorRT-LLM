@@ -61,7 +61,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612220007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612220007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1139,6 +1139,11 @@ target distribution, but acceptance can decrease.</p>
 <p>For a cutoff at batch size four with three draft tokens, replace the example’s schedule with <code class="docutils literal notranslate"><span class="pre">{4:</span> <span class="pre">3}</span></code> and keep <code class="docutils literal notranslate"><span class="pre">max_concurrency</span></code> unset. This avoids the shortcut’s translation limitations. For MTP, choose a <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> supported by the checkpoint.</p>
 <p>Other drafting configurations differ:</p>
 <ul class="simple">
+<li><p>On the built-in GDN models, linear MTP schedules require the V2 KV cache manager for replay.
+GDN MTP replay, Triton cached replay, and fused verification support scheduled widths.
+FlashInfer ring replay requires a fixed draft length, including when using an acceptance-rate cutoff.
+With <code class="docutils literal notranslate"><span class="pre">TRTLLM_USE_GDN_FLASHINFER_REPLAY=1</span></code>, an incompatible request falls back to Triton.
+The <code class="docutils literal notranslate"><span class="pre">force</span></code> setting reports an error. Modeling V2 targets apply their own routing restrictions.</p></li>
 <li><p>Deprecated NGram honors <code class="docutils literal notranslate"><span class="pre">max_concurrency</span></code>, but its drafter interprets schedule keys as lower bounds instead of the upper bounds described above. Do not use <code class="docutils literal notranslate"><span class="pre">draft_len_schedule</span></code> with NGram.</p></li>
 <li><p>Deprecated user-provided drafting returns the supplied drafter unchanged. Fields on <code class="docutils literal notranslate"><span class="pre">UserProvidedDecodingConfig</span></code> are not forwarded to it; configure a custom <code class="docutils literal notranslate"><span class="pre">Drafter</span></code> directly and account for its schedule semantics.</p></li>
 <li><p>DSpark does not implement these batch-size controls. Do not rely on either field to adjust or disable DSpark drafting.</p></li>
@@ -1221,6 +1226,19 @@ Existing workflows using <code class="docutils literal notranslate"><span class=
 </pre></div>
 </div>
 </div>
+<section id="penalties-logit-bias-and-bad-words">
+<h3>Penalties, logit bias and bad words<a class="headerlink" href="#penalties-logit-bias-and-bad-words" title="Link to this heading">#</a></h3>
+<p>One-model speculative decoding covers MTP, EAGLE 3, PARD, DFlash, DSpark, Draft/Target and standalone SA. In these modes admission rejects a request that applies an occurrence penalty, an embedding bias or bad words unless the speculative config sets <code class="docutils literal notranslate"><span class="pre">enable_penalty:</span> <span class="pre">true</span></code>. An occurrence penalty applies when <code class="docutils literal notranslate"><span class="pre">repetition_penalty</span></code> is not 1.0, or <code class="docutils literal notranslate"><span class="pre">presence_penalty</span></code> or <code class="docutils literal notranslate"><span class="pre">frequency_penalty</span></code> is not 0.0. The bias is <code class="docutils literal notranslate"><span class="pre">embedding_bias</span></code> in the LLM API. In <code class="docutils literal notranslate"><span class="pre">/v1/completions</span></code> and <code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code> it is <code class="docutils literal notranslate"><span class="pre">logit_bias</span></code>, with each value within [-100, 100]. Bad words are <code class="docutils literal notranslate"><span class="pre">bad</span></code> and <code class="docutils literal notranslate"><span class="pre">bad_token_ids</span></code>. <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code> ignores <code class="docutils literal notranslate"><span class="pre">logit_bias</span></code> and the occurrence penalties.</p>
+<p>Dynamic trees (except EAGLE 3 with <code class="docutils literal notranslate"><span class="pre">dynamic_tree_max_topK:</span> <span class="pre">1</span></code>), relaxed acceptance for thinking and standalone SA reject these requests also when the flag is on. A request can bias at most 1024 tokens and carry at most 256 bad words of at most 16 tokens each.</p>
+<p>The flag is a prototype and applies to the whole deployment. It allocates the per-slot occurrence workspace up front, so a request cannot turn it on. It also slows requests that use none of these options. Each decode step edits a float32 copy of the target logits. The flag also turns off the <code class="docutils literal notranslate"><span class="pre">temperature_only</span></code> CUDA graphs and vocabulary-sharded target sampling. A configuration whose <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.sampling_variants</span></code> lists <code class="docutils literal notranslate"><span class="pre">temperature_only</span></code> is rejected when the flag is on. Remove <code class="docutils literal notranslate"><span class="pre">temperature_only</span></code> from that list before you enable the flag. If it is the only entry, omit <code class="docutils literal notranslate"><span class="pre">sampling_variants</span></code> or list another variant, because the list cannot be empty. Keep the flag off unless clients send these options. See <a class="reference internal" href="sampling.html"><span class="std std-doc">Sampling</span></a> for how each option affects acceptance.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="c1"># MTP with penalties, logit_bias and bad words</span>
+<span class="nt">speculative_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">decoding_type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">MTP</span>
+<span class="w">  </span><span class="nt">max_draft_len</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span>
+<span class="w">  </span><span class="nt">enable_penalty</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</pre></div>
+</div>
+</section>
 <section id="cuda-graph-sampling-variants">
 <h3>CUDA graph sampling variants<a class="headerlink" href="#cuda-graph-sampling-variants" title="Link to this heading">#</a></h3>
 <p>One-engine speculative decoding captures its decode CUDA graphs once per sampling variant: <code class="docutils literal notranslate"><span class="pre">greedy</span></code> for
@@ -1293,6 +1311,15 @@ bytes per GPU. For DeepSeek-V4.1 this is about 1.26 GiB at TP8, 2.37 GiB at TP4,
 and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
 Look for the <code class="docutils literal notranslate"><span class="pre">stage-0</span> <span class="pre">token</span> <span class="pre">table</span></code> log line to confirm that validation accepted
 the table.</p>
+<p>On SM103, the drafter automatically selects a fused kernel for a validated
+table with hidden size 5120 and four residual streams. It builds the block
+embeddings, RoPE phases and stage-0 attention inputs in one launch.
+It preserves the BF16 table values and validated FP32 RoPE arithmetic.
+Unsupported inputs and <code class="docutils literal notranslate"><span class="pre">FAST_MATH</span></code> builds use separate preparation and gather
+kernels when the table is available.</p>
+<p>On SM103, the embedded DSpark draft head automatically omits the final
+residual write at the fused TP MoE boundary. The head consumes only the
+normalized output, which keeps the existing BF16 rounding order.</p>
 <p>The first RL weight refit disables the enabled table and retires the
 one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain
@@ -1309,6 +1336,45 @@ worker requests next-step inputs, the chain writes the bonus and draft tokens
 in the same order as the standard preparation path.</p>
 <p>Other architectures and shapes, vocabulary-sharded heads, attention-DP
 group-split heads, and builds that enable <code class="docutils literal notranslate"><span class="pre">FAST_MATH</span></code> use their existing paths.</p>
+</section>
+<section id="experimental-multi-step-dspark-cuda-graph">
+<h3>Experimental multi-step DSpark CUDA graph<a class="headerlink" href="#experimental-multi-step-dspark-cuda-graph" title="Link to this heading">#</a></h3>
+<p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_DSPARK_MULTISTEP_GRAPH=1</span></code> to request eight-step decode on SM103
+with DeepSeek-V4.1 Modeling V2. The default is off. The switch accepts
+<code class="docutils literal notranslate"><span class="pre">1/true/on/yes</span></code> and <code class="docutils literal notranslate"><span class="pre">0/false/off/no</span></code> in any case. Empty values disable it.
+Other values raise a configuration error. Set the same value on every rank
+through <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code> or the launcher. Before warmup, pure TP ranks check
+their settings once. If they disagree, all ranks use single-step decode.</p>
+<p>The overlap scheduler publishes the first token before grouping steps.
+Each group runs one ordinary step and exactly seven follow-ups in one
+additional CUDA graph launch. Each follow-up uses the previous step’s
+accepted tokens and drafts. The sampler stages the final tokens and combined
+offset for the next forward. The executor commits the saved results in order
+and reclaims unused KV capacity.</p>
+<p>Use the following settings for multi-step decode.</p>
+<ul class="simple">
+<li><p>Use an embedded DSpark draft with the target’s KV manager,
+<code class="docutils literal notranslate"><span class="pre">kv_cache_config.use_kv_cache_manager_v2=True</span></code>, <code class="docutils literal notranslate"><span class="pre">max_batch_size=1</span></code> and
+overlap scheduling. Use pure TP without attention DP, PP or CP.</p></li>
+<li><p>Enable a batch-one decode graph without LoRA, M-RoPE, host callbacks
+or external input copies. Disable disaggregated serving, KV connectors,
+KV cache events, guided decoding, acceptance-rate gating, step folding
+and confidence scheduling.</p></li>
+<li><p>Disable <code class="docutils literal notranslate"><span class="pre">enable_iter_perf_stats</span></code> and <code class="docutils literal notranslate"><span class="pre">return_perf_metrics</span></code>. These metrics
+require individual forward and sampling boundaries.</p></li>
+<li><p>Use a non-streaming greedy request that ignores EOS and has no stop
+sequences. Do not request log probabilities, generation logits or additional
+outputs. Use the full draft length.</p></li>
+</ul>
+<p>The scheduler assigns sequence slots. Only slot zero supports multi-step
+decode. Other slots fall back to single-step decode. With overlap scheduling
+and <code class="docutils literal notranslate"><span class="pre">max_batch_size=1</span></code>, two slots typically alternate, so about half of
+otherwise eligible requests can use the graph.</p>
+<p>All TP ranks must agree on the KV reservation and parent graph. The executor
+uses single-step decode if the request lacks token or KV capacity.
+It also falls back if the group can cross <code class="docutils literal notranslate"><span class="pre">short_long_seq_len_threshold</span></code>
+after accounting for speculative KV headroom. Look for
+<code class="docutils literal notranslate"><span class="pre">Multi-step</span> <span class="pre">CUDA</span> <span class="pre">graph</span> <span class="pre">launched</span></code> to confirm activation.</p>
 </section>
 <section id="packed-fp4-mla-wave-planning">
 <h3>Packed FP4 MLA wave planning<a class="headerlink" href="#packed-fp4-mla-wave-planning" title="Link to this heading">#</a></h3>
@@ -1430,11 +1496,13 @@ draft tokens, including non-speculative models).</p></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage-with-trtllm-bench-and-trtllm-serve">Usage with <code class="docutils literal notranslate"><span class="pre">trtllm-bench</span></code> and <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#penalties-logit-bias-and-bad-words">Penalties, logit bias and bad words</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#cuda-graph-sampling-variants">CUDA graph sampling variants</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-attention-projection-precision">DSpark attention projection precision</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-draft-attention-on-gb300">DSpark draft attention on GB300</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-stage-0-token-table">DSpark stage-0 token table</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-markov-chain-on-sm103-b300-and-gb300">DSpark Markov chain on SM103 (B300 and GB300)</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#experimental-multi-step-dspark-cuda-graph">Experimental multi-step DSpark CUDA graph</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#packed-fp4-mla-wave-planning">Packed FP4 MLA wave planning</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#draft-layer-row-picking">Draft layer row picking</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-host-loop-acceleration-opt-in">Native host loop acceleration (opt-in)</a></li>
@@ -1531,9 +1599,9 @@ draft tokens, including non-speculative models).</p></li>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 22, 2026.</p>
+  <p>Last updated on December 23, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6708dbd">6708dbd</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
   
 </div></div>
       
