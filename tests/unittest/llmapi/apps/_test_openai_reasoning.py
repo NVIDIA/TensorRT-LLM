@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 from typing import List, Tuple
 
 import openai
@@ -62,20 +64,17 @@ def test_reasoning_parser(client: openai.OpenAI, model_name: str,
     # The PyTorch backend fixes the beam width at startup, so each server runs
     # the request type that matches its beam width.
     messages = [{"role": "user", "content": "hi"}]
-    if not enable_beam_search:
-        n, extra_body = 1, None
-    else:
-        n, extra_body = max_beam_width, dict(use_beam_search=True)
+    extra_body = dict(use_beam_search=True) if enable_beam_search else None
     resp = client.chat.completions.create(
         model=model_name,
         messages=messages,
         max_completion_tokens=1000,
         temperature=0.0,
-        n=n,
+        n=max_beam_width,
         extra_body=extra_body,
     )
 
-    assert len(resp.choices) == n
+    assert len(resp.choices) == max_beam_width
     for resp_choice in resp.choices:
         assert len(resp_choice.message.content) > 0
         assert len(resp_choice.message.reasoning_content) > 0
@@ -105,10 +104,11 @@ async def process_stream(
 
 @pytest.mark.asyncio(loop_scope="module")
 async def test_reasoning_parser_streaming(async_client: openai.AsyncOpenAI,
-                                          model_name: str, backend: str,
+                                          model_name: str,
                                           enable_beam_search: bool):
-    # Note: TRT backend with enabled beam search can run this test case without using beam search.
-    if backend == "pytorch" and enable_beam_search:
+    # The PyTorch backend fixes the beam width at startup, and this streaming
+    # request does not use beam search.
+    if enable_beam_search:
         pytest.skip("Beam search is not supported in this test case.")
 
     messages = [{"role": "user", "content": "hi"}]

@@ -441,10 +441,12 @@ def _build_flashinfer_modules(specs: list, budget: int) -> None:
 
 def _selects_model_sweep(session: pytest.Session) -> bool:
     """Whether ``session`` runs every pre-merge case of test_attention_backend."""
-    selected = sum(
-        getattr(item, "function", None) is test_attention_backend for item in session.items
-    )
-    return selected >= len(MODEL_CASES) - len(_POST_MERGE_CASE_NAMES)
+    selected = {
+        item.callspec.params["name"]
+        for item in session.items
+        if getattr(item, "function", None) is test_attention_backend
+    }
+    return selected >= MODEL_CASES.keys() - _POST_MERGE_CASE_NAMES
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -453,7 +455,7 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
 
     FlashInfer compiles a missing module when a test first loads it, one
     module at a time, and a cold module spends 20-50 s in nvcc. When the
-    session runs every test_attention_backend case, this fixture builds all
+    session runs every pre-merge test_attention_backend case, this fixture builds all
     of the modules in _flashinfer_jit_specs concurrently instead, within the
     compile-job budget of _flashinfer_prewarm_job_budget. A narrower
     selection loads only some of them, so it compiles each on first use.

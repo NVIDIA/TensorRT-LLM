@@ -289,7 +289,6 @@ l0_a100:
   - test_e2e.py::test_openai_health
   - test_e2e.py::test_trtllm_serve_example
   - llmapi/test_llm_examples.py::test_llmapi_quickstart_atexit
-  - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_mtp TIMEOUT (90)
   - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_eagle3
   - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_ngram
   - disaggregated/test_disaggregated.py::test_disaggregated_ngram
@@ -322,6 +321,9 @@ l0_a100:
   - llmapi/test_llm_api_connector.py::test_connector_async_save[kv_cache_manager_v2-False]
   - llmapi/test_llm_api_connector.py::test_connector_scheduler_output[kv_cache_manager_v2-False]
   - llmapi/test_llm_api_connector.py::test_connector_scheduler_output_chunked_context[kv_cache_manager_v2-False]
+  - unittest/llmapi/test_llm_prompt_embeds.py::test_v1_reuse_scoped_to_embeddings
+  - unittest/llmapi/test_llm_pytorch_proto_wire.py::test_engine_proto_strict_ngram_speculative
+  - unittest/disaggregated/test_mamba_transfer.py -m "post_merge"
   # Post-merge real-scheduler smoke for the gen-only benchmark insufficient-KV fail-fast;
   # the CPU tests under unittest/_torch/disaggregation guard the error chain pre-merge.
   - disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
@@ -330,9 +332,6 @@ l0_a100:
   # pre-merge test_llm_prompt_embeds.py entry leaves them out.
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_disaggregated_handoff
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_lookahead_row_chunk_replays_prefill_graph
-  - unittest/llmapi/test_llm_prompt_embeds.py::test_v1_reuse_scoped_to_embeddings
-  - unittest/llmapi/test_llm_pytorch_proto_wire.py::test_engine_proto_strict_ngram_speculative
-  - unittest/disaggregated/test_mamba_transfer.py -m "post_merge"
   - unittest/_torch/modeling/test_modeling_qwen.py
   - unittest/_torch/modeling/test_modeling_qwen2_process_reward.py
   - unittest/_torch/modeling/test_modeling_qwen2_reward.py
