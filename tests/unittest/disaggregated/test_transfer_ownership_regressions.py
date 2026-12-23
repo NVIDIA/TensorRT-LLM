@@ -5948,13 +5948,25 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
                 with writer._lock:
                     session.notify_cancel()
                 assert receiver._sleep_tracker._live_cancels == {rid: {"ctx0"}}
+                writer.try_send = Mock(wraps=writer.try_send)
                 receiver.drain_rank_info_replies()
+                writer.try_send.assert_called_once_with(
+                    [MessageType.CANCEL_SESSION, b"152", b"gen", b"0"]
+                )
                 assert not receiver._sleep_tracker._live_cancels
                 session.notify_cancel()
                 assert KvCacheTransceiverV2._retirement_blocked(session)
                 receiver._request_sender_data("ctx0", b"next", b"token", writer=("ctx", 0))
                 assert not writer._socket.poll(0, transfer_mod.zmq.POLLOUT)
+                del receiver._dealers["ctx0"]
     elif backpressure:
+        if not first:
+            receiver._get_or_connect_dealer = receiver._dealers.__getitem__
+            writer = receiver._dealers["ctx0"]
+            writer.send.reset_mock()
+            for _ in range(2):
+                session.notify_cancel({"ctx0"})
+            writer.send.assert_called_once_with([MessageType.CANCEL_SESSION, b"152", b"gen", b"0"])
         session.cancel_local()
         assert session.resources_drained() == first
         assert session.failed_receive_awaits_writers() == (not first)

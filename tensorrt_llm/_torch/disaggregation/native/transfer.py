@@ -5267,6 +5267,8 @@ class Receiver(ReceiverBase):
     def clear_session(self, unique_rid: int):
         with self._sessions_lock:
             self._sessions.pop(unique_rid, None)
+            if self._sleep_tracker is not None:
+                self._sleep_tracker.forget_live_cancels(unique_rid)
 
     def _get_ownership_admission_lock(self) -> threading.Lock:
         lock = getattr(self, "_ownership_admission_lock", None)
@@ -7112,8 +7114,7 @@ class RxSession(RxSessionBase):
                 ):
                     self._receiver._sleep_tracker.notify_live_locked(self, sender_endpoints)
                     return
-            if self._enforce_physical_ownership:
-                sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
+            sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
             if nonblocking:
                 sent = self._receiver.send_cancel_to_senders(
                     self.disagg_request_id, sender_endpoints, nonblocking=True

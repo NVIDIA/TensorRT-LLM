@@ -187,8 +187,6 @@ class SleepWriterTracker:
         """Keep unproven publications after logical failure, under the session lock."""
         from .transfer import SessionStatus, WriteMetaType
 
-        with self._changed:
-            self._live_cancels.pop(session.disagg_request_id, None)
         if session.status == SessionStatus.TRANSFERRED or session._uses_legacy_bounce:
             return ()
         pending: dict[tuple[int, int], set[tuple[WriteMetaType, bytes]]] = {}
@@ -314,6 +312,11 @@ class SleepWriterTracker:
                 dealer.stop()
             except zmq.ZMQError as error:
                 logger.warning(f"Failed to close retired KV dealer at {dealer.endpoint}: {error}")
+
+    def forget_live_cancels(self, rid: int) -> None:
+        """Drop serving retries when the receiver unregisters a session."""
+        with self._changed:
+            self._live_cancels.pop(rid, None)
 
     def notify_live_locked(self, session: RxSession, targets: set[str]) -> None:
         """Queue each live cancel once under the session lock, independently of drain proof."""

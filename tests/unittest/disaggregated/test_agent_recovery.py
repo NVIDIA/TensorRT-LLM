@@ -1580,6 +1580,7 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
         *,
         silent_candidate: bool = False,
         enable_kv_sleep: bool = True,
+        cancel_before_close: bool = False,
     ) -> transfer.RxSession:
         task = transfer.KVRecvTask(
             unique_rid=601,
@@ -1644,6 +1645,9 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
             status=result_status,
             kv_result_report_token=token,
         )
+        if cancel_before_close:
+            rx._publication_lock = threading.Lock()
+            rx.notify_cancel()
         assert rx.close() is True
         return rx
 
@@ -1654,6 +1658,12 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     proven_rx = _make_rx(transfer.AgentResult.NOT_SUBMITTED)
     assert proven_rx._kv_tasks[0]._unsubmitted_writers == {0}
     assert not proven_rx._receiver._sleep_tracker
+
+    cancelled = _make_rx(transfer.AgentResult.FAILED, cancel_before_close=True)._receiver
+    assert not cancelled._sleep_tracker._live_cancels
+    assert cancelled._sleep_tracker.pending
+    assert cancelled._dealers["ctx"].try_send.call_count == (1 if initial_cancel_queued else 2)
+    assert bool(cancelled._sleep_tracker._unsent) == (not initial_cancel_queued)
 
     unproven_rx = _make_rx(transfer.AgentResult.FAILED)
     receiver = unproven_rx._receiver
