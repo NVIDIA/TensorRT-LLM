@@ -1927,6 +1927,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 end=commit_end,
             )
             kv_cache.commit(tokens)
+            self._record_prefix_commit(request.py_request_id, commit_end)
             if self.local_num_mamba_layers > 0:
                 self._count_snapshot_commit(request, commit_end)
         if request.context_current_position >= commit_limit:

@@ -4437,6 +4437,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self._lazy_max_cap = self.max_seq_len + self._kv_alloc_extra_tokens
 
         self.enable_block_reuse = kv_cache_config.enable_block_reuse
+        # Monotonic log of (seq_id, req_id, commit_end) recorded whenever blocks enter the
+        # reuse tree; read by PrefixWaitPlanner to skip redundant radix-tree probes.
+        self._prefix_commit_seq: int = 0
+        self._prefix_commit_log: list[tuple[int, int, int]] = []
         # Rebalancing grows pools in place after startup; attention sizes the KV pool
         # extents it keeps across steps by it.
         self.enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
@@ -13300,6 +13304,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # TODO: On a disaggregated prefill server, pass is_end=True for
             # the last context chunk to improve performance.
             kv_cache.commit(tokens)
+            self._record_prefix_commit(request.py_request_id, commit_end)
         keep_committing = self._can_commit_generation_blocks(request)
         if request.context_remaining_length == 0 and not keep_committing:
             kv_cache.stop_committing()
@@ -13351,8 +13356,17 @@ class KVCacheManagerV2(BaseResourceManager):
                     tokens, request, start=start, end=stable_token_count
                 )
             kv_cache.commit(tokens, is_end=is_end)
+            self._record_prefix_commit(request.py_request_id, stable_token_count)
         elif is_end:
             kv_cache.commit([], is_end=True)
+            self._record_prefix_commit(request.py_request_id, kv_cache.num_committed_tokens)
+
+    def _record_prefix_commit(self, request_id: int, commit_end: int) -> None:
+        self._prefix_commit_seq += 1
+        log = self._prefix_commit_log
+        log.append((self._prefix_commit_seq, request_id, commit_end))
+        if len(log) > 512:
+            del log[:256]
 
     def release_index_slot(self, request_id: int) -> None:
         """Release IndexMapper slot early while keeping KV cache blocks allocated.
