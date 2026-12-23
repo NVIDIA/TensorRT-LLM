@@ -592,7 +592,7 @@ class TRTLLMWorker(Worker):
 
     def convert_task_params(self, task: GenerationTask):
         # Convert the default empty stop list to None to match SamplingParams.
-        stop = None if task.stop is None or task.stop == [] else task.stop
+        stop = None if task.stop == [] else task.stop
         sampling_params = SamplingParams(
             max_tokens=task.max_tokens,
             temperature=task.temperature,
@@ -610,6 +610,13 @@ class TRTLLMWorker(Worker):
             n=task.n,
             best_of=task.best_of,
         )
+        if sampling_params.n is not None and sampling_params.n > 1:
+            logger.warning(
+                "TRTLLMWorker stores only outputs[0] on GenerationTask; "
+                "ignoring %d extra outputs for n=%d.",
+                sampling_params.n - 1,
+                sampling_params.n,
+            )
         return sampling_params
 
     async def streaming_generate_helper(
@@ -637,12 +644,6 @@ class TRTLLMWorker(Worker):
 
     def fill_task_with_result(self, task: GenerationTask,
                               result: GenerationResult):
-        if len(result.outputs) > 1:
-            logger.warning(
-                "TRTLLMWorker stores only result.outputs[0] on "
-                "GenerationTask; ignoring %d extra outputs.",
-                len(result.outputs) - 1,
-            )
         task.output_str = result.outputs[0].text
         task.output_tokens = result.outputs[0].token_ids
         task.context_logits = result.context_logits

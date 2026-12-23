@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
 from abc import ABC
+from dataclasses import MISSING
 from enum import Enum
 from typing import Any, Generator, List, Mapping, Optional, Sequence, Tuple
 
@@ -108,6 +109,20 @@ class NativeGenerationController(Controller):
         self.sampling_params = sampling_params
         self.streaming = streaming
 
+    @staticmethod
+    def _is_unset_task_field(task: Task, key: str) -> bool:
+        current = getattr(task, key)
+        if current is None:
+            return True
+        field_info = GenerationTask.__dataclass_fields__.get(key)
+        if field_info is None:
+            return False
+        if field_info.default is not MISSING:
+            return current == field_info.default
+        if field_info.default_factory is not MISSING:
+            return current == field_info.default_factory()
+        return False
+
     # [GenerationTask] -> [GenerationTask] | [ChatTask] -> [ChatTask]
     def process(self, tasks: List[Task], **kwargs):
         for task in tasks:
@@ -117,8 +132,8 @@ class NativeGenerationController(Controller):
                     and task.request_handle is not None):
                 task.clear_request_metadata()
             for key, value in self.sampling_params.items():
-                if getattr(task, key) is None:
-                    setattr(task, key, value)
+                if self._is_unset_task_field(task, key):
+                    setattr(task, key, copy.deepcopy(value))
 
             task.streaming_output_flag = self.streaming
 

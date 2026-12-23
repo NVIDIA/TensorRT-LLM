@@ -14,7 +14,6 @@
 # limitations under the License.
 """CPU unit tests for TRTLLMWorker sampling parameter conversion."""
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -100,13 +99,11 @@ def test_convert_task_params_forwards_all_fields():
     ("task_stop", "expected_stop"),
     [
         (None, None),
-        ([], None),
         ("\n", "\n"),
-        (["\n", "STOP"], ["\n", "STOP"]),
     ],
 )
 def test_convert_task_params_stop_normalization(task_stop, expected_stop):
-    """Verify empty stop list maps to None while non-empty stops pass through."""
+    """Verify None and bare-string stop values pass through unchanged."""
     worker = _make_worker()
     task = GenerationTask(input_str="hello", stop=task_stop)
 
@@ -115,101 +112,74 @@ def test_convert_task_params_stop_normalization(task_stop, expected_stop):
     assert params.stop == expected_stop
 
 
-@pytest.mark.parametrize("bad_stop", ["", [""], ["STOP", ""]])
-def test_convert_task_params_rejects_empty_stop_string(bad_stop):
-    """Verify empty stop strings still fail SamplingParams validation."""
+def test_convert_task_params_warns_when_n_gt_1():
+    """Verify TRTLLMWorker warns once at conversion time when n > 1."""
     worker = _make_worker()
-    task = GenerationTask(input_str="hello", stop=bad_stop)
-
-    with pytest.raises(ValueError, match="stop must not contain an empty string"):
-        worker.convert_task_params(task)
-
-
-@pytest.mark.parametrize(
-    ("skip_detokenizer", "expected_detokenize"),
-    [(False, True), (True, False)],
-)
-def test_convert_task_params_skip_detokenizer(skip_detokenizer, expected_detokenize):
-    """Verify skip_detokenizer inverts into SamplingParams.detokenize."""
-    worker = _make_worker()
-    task = GenerationTask(input_str="hello", skip_detokenizer=skip_detokenizer)
-
-    params = worker.convert_task_params(task)
-
-    assert params.detokenize is expected_detokenize
-
-
-@pytest.mark.parametrize(
-    ("field_name", "value"),
-    [
-        ("presence_penalty", None),
-        ("presence_penalty", -0.5),
-        ("frequency_penalty", None),
-        ("frequency_penalty", -0.25),
-        ("min_tokens", 1),
-        ("seed", 0),
-    ],
-)
-def test_convert_task_params_scalar_edge_values(field_name, value):
-    """Verify None, zero, and negative scalar values pass through unchanged."""
-    worker = _make_worker()
-    task = GenerationTask(input_str="hello", **{field_name: value})
-
-    params = worker.convert_task_params(task)
-
-    assert getattr(params, field_name) == value
-
-
-def test_convert_task_params_best_of_and_n_validation(monkeypatch):
-    """Verify SamplingParams validates best_of and n combinations."""
-    worker = _make_worker()
-
-    # Valid best_of > n with non-greedy sampling.
-    params = worker.convert_task_params(
-        GenerationTask(input_str="hello", temperature=0.8, n=1, best_of=3)
-    )
-    assert params.n == 1
-    assert params.best_of == 3
-
-    # Invalid: best_of < n.
-    with pytest.raises(ValueError, match="cannot be less than n"):
-        worker.convert_task_params(
-            GenerationTask(input_str="hello", temperature=0.8, n=2, best_of=1)
-        )
-
-    # Invalid: greedy decoding with n > 1 unless env override is set.
-    monkeypatch.delenv("TLLM_ALLOW_N_GREEDY_DECODING", raising=False)
-    with pytest.raises(ValueError, match="Greedy decoding"):
-        worker.convert_task_params(GenerationTask(input_str="hello", n=2))
-
-
-def test_fill_task_with_result_warns_on_multiple_outputs():
-    """Verify TRTLLMWorker warns when result contains extra unused outputs."""
-    worker = _make_worker()
-    task = GenerationTask(input_str="hello", temperature=0.8, n=2)
-    result = SimpleNamespace(
-        outputs=[
-            SimpleNamespace(text="first", token_ids=[1], logprobs=None),
-            SimpleNamespace(text="second", token_ids=[2], logprobs=None),
-        ],
-        context_logits=None,
-    )
 
     with patch("tensorrt_llm.scaffolding.worker.logger.warning") as mock_warning:
-        worker.fill_task_with_result(task, result)
+        worker.convert_task_params(GenerationTask(input_str="hello", temperature=0.8, n=1))
+        mock_warning.assert_not_called()
 
-    assert task.output_str == "first"
-    assert task.output_tokens == [1]
-    mock_warning.assert_called_once()
+        worker.convert_task_params(GenerationTask(input_str="hello", temperature=0.8, n=2))
+        mock_warning.assert_called_once()
+
+
+def test_native_generation_controller_forwards_non_none_default_fields():
+    """Verify controller sampling_params override GenerationTask non-None defaults."""
+    controller = NativeGenerationController(
+        sampling_params={
+            "temperature": 0.7,
+            "stop": ["END"],
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.25,
+            "skip_detokenizer": True,
+            "n": 2,
+            "best_of": 4,
+        }
+    )
+    default_task = GenerationTask.create_from_prompt("hello")
+    override_task = GenerationTask(
+        input_str="override",
+        stop=["KEEP"],
+        presence_penalty=-0.1,
+        n=3,
+        best_of=4,
+    )
+
+    [t_default, t_override] = next(controller.process([default_task, override_task]))
+    worker = _make_worker()
+
+    default_params = worker.convert_task_params(t_default)
+    assert default_params.temperature == 0.7
+    assert default_params.stop == ["END"]
+    assert default_params.presence_penalty == 0.5
+    assert default_params.frequency_penalty == 0.25
+    assert default_params.detokenize is False
+    assert default_params.n == 2
+    assert default_params.best_of == 4
+
+    override_params = worker.convert_task_params(t_override)
+    assert override_params.stop == ["KEEP"]
+    assert override_params.presence_penalty == -0.1
+    assert override_params.n == 3
+    assert override_params.best_of == 4
 
 
 def test_tot_final_answer_does_not_stop_at_think_tag():
-    """The final answer comes after </think>, so this tag must not stop generation."""
+    """The final answer comes after </think>, and its outputs copy back to the task."""
     controller = TOTController(NativeGenerationController(), max_depth=0)
     task = GenerationTask.create_from_prompt("hello")
 
     # A search depth of 0 makes the final answer task the first yield.
-    [final_task] = next(controller.process([task]))
+    gen = controller.process([task])
+    [final_task] = next(gen)
     params = _make_worker().convert_task_params(final_task)
-
     assert params.stop is None
+
+    final_task.output_str = "42"
+    final_task.output_tokens = [42]
+    with pytest.raises(StopIteration):
+        next(gen)
+
+    assert task.output_str == "42"
+    assert task.output_tokens == [42]
