@@ -687,8 +687,18 @@ void DiskSlotPool::resize(SlotCount newNumSlots)
         discardDiskWriteBehindPages(
             mFd, static_cast<ssize_t>(slotCountToSizeT(newNumSlots) * mSlotSize), mFileGeneration);
     }
+    else if (newNumSlots > mNumSlots && mFileHandle != nullptr)
+    {
+        // Pre-provision per-slot OOM failure tracking before exposing new slots so write failures never need to
+        // allocate under host OOM.
+        reserveDiskWriteBehindFileSlots(mFileHandle, mSlotSize, slotCountToSizeT(newNumSlots));
+    }
     // Recorded only once the file really changed size: resizeFile throws without resizing.
     resizeFile(mFd, slotCountToSizeT(newNumSlots) * mSlotSize);
+    if (newNumSlots < mNumSlots && mFileHandle != nullptr)
+    {
+        reserveDiskWriteBehindFileSlots(mFileHandle, mSlotSize, slotCountToSizeT(newNumSlots));
+    }
     mNumSlots = newNumSlots;
 }
 

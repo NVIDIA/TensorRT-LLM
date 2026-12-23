@@ -715,6 +715,11 @@ std::shared_ptr<DiskFileHandle> registerDiskWriteBehindOwnedFile(
     return diskWriteBehind().registerOwnedFile(fd, instance);
 }
 
+void reserveDiskWriteBehindFileSlots(std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount)
+{
+    diskWriteBehind().reserveFileSlots(handle, slotSize, slotCount);
+}
+
 void retireDiskWriteBehindFile(std::shared_ptr<DiskFileHandle> const& handle) noexcept
 {
     diskWriteBehind().retireFile(handle);

@@ -184,6 +184,17 @@ struct DiskFileHandle
     std::atomic<bool> retired{false};
     DiskInFlightUntrackedList inFlightWrites;
 
+    // Pre-provisioned per-slot failure bitmap and per-file overflow state, guarded by DiskWriteBehindCore::mPageMutex.
+    size_t emergencySlotSize = 0;
+    size_t emergencySlotCount = 0;
+    std::vector<uint64_t> emergencySlotBits;
+    size_t emergencySlotFailedCount = 0;
+    size_t activeEmergencyPinWriters = 0;
+    uint64_t emergencyLastFailedSubmitOrder = 0;
+    uint64_t emergencyLastFailedOrder = 0;
+    bool emergencyOverflow = false;
+    bool emergencyCountedInCore = true;
+
     DiskFileHandle(int fdIn, uint64_t genIn, std::shared_ptr<DiskWriteBehindInstance> instIn, bool ownsFdIn) noexcept
         : fd(fdIn)
         , fileGeneration(genIn)
@@ -331,6 +342,7 @@ struct DiskPageSlotState
 struct DiskUntrackedFailurePin
 {
     std::shared_ptr<DiskPageSlotState> slot;
+    std::shared_ptr<DiskFileHandle> emergencyFileHandle;
     bool emergency = false;
 };
 
@@ -386,6 +398,10 @@ public:
     //! Register an open disk pool file descriptor and transfer ::close(fd) ownership to the returned DiskFileHandle.
     [[nodiscard]] std::shared_ptr<DiskFileHandle> registerOwnedFile(
         int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
+
+    //! Pre-provision (or shrink) the allocation-free per-slot emergency failure bitmap for managed \p handle.
+    //! Throws std::bad_alloc without mutating existing failure state if growing the bitmap fails.
+    void reserveFileSlots(std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount);
 
     //! Atomically retire \p handle under mPageMutex so no concurrent failure or write registration can
     //! insert new slots for it, and wake any waiters blocked on its slots.
@@ -611,16 +627,25 @@ private:
         size_t activeFailedUntrackedWriters = 0;
     };
 
+    struct UnregisteredOverflowFile
+    {
+        int fd = -1;
+        uint64_t fileGeneration = 0;
+    };
+
     static constexpr size_t kEmergencyFailedCap = 64;
 
     void notifyStateChange() const noexcept;
     void notifyUrgentReader(int fd, ssize_t pos) const noexcept;
     void maybeGcSlotLocked(std::map<DiskPageKey, std::shared_ptr<DiskPageSlotState>>::iterator it) noexcept;
-    [[nodiscard]] bool isEmergencyFailedLocked(DiskPageKey const& key) const noexcept;
-    void recordEmergencyFailureLocked(
-        DiskPageKey const& key, uint64_t submitOrder, uint64_t failOrder, bool pinActive) noexcept;
-    void clearEmergencyFailureKeyLocked(DiskPageKey const& key) noexcept;
-    void clearEmergencyFailuresForFileLocked(int fd, uint64_t fileGeneration, ssize_t minPos) noexcept;
+    void updateHasEmergencyFailureLocked() noexcept;
+    [[nodiscard]] bool isEmergencyFailedLocked(
+        DiskPageKey const& key, DiskFileHandle const* handle = nullptr) const noexcept;
+    void recordEmergencyFailureLocked(DiskPageKey const& key, DiskFileHandle* handle, uint64_t submitOrder,
+        uint64_t failOrder, bool pinActive, bool& pinnedOnHandleOut) noexcept;
+    void clearEmergencyFailureKeyLocked(DiskPageKey const& key, DiskFileHandle* handle = nullptr) noexcept;
+    void clearEmergencyFailuresForFileLocked(
+        int fd, uint64_t fileGeneration, ssize_t minPos, DiskFileHandle* handle = nullptr) noexcept;
     void syncBufferCapacity(uint64_t configEpoch, size_t newCapacity, bool keepIdle) noexcept;
 
     // Leaf lock 1: process cap, logical reservations, instances, and fd registry.
@@ -671,7 +696,10 @@ private:
     uint64_t mRejectedFailedReads = 0;
     std::array<EmergencyFailedEntry, kEmergencyFailedCap> mEmergencyFailed{};
     size_t mEmergencyFailedCount = 0;
-    bool mEmergencyFailedOverflow = false;
+    std::array<UnregisteredOverflowFile, kEmergencyFailedCap> mUnregisteredOverflowFiles{};
+    size_t mUnregisteredOverflowCount = 0;
+    bool mUnregisteredGlobalOverflow = false;
+    size_t mManagedFileEmergencyCount = 0;
     std::atomic<bool> mHasEmergencyFailure{false};
 
     // Fallback leaf list ONLY for unregistered raw fds without a DiskFileHandle.

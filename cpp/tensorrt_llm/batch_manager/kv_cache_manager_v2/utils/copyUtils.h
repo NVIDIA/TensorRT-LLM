@@ -53,6 +53,9 @@ void unregisterDiskWriteBehindInstance(std::shared_ptr<DiskWriteBehindInstance> 
 [[nodiscard]] std::shared_ptr<DiskFileHandle> registerDiskWriteBehindOwnedFile(
     int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance);
 
+//! Pre-provision (or shrink) the allocation-free per-slot emergency failure bitmap for managed \p handle.
+void reserveDiskWriteBehindFileSlots(std::shared_ptr<DiskFileHandle> const& handle, size_t slotSize, size_t slotCount);
+
 //! Atomically retire \p handle under mPageMutex before draining I/O and discarding pages.
 void retireDiskWriteBehindFile(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
 
