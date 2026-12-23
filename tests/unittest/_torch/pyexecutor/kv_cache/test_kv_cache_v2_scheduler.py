@@ -4940,15 +4940,32 @@ class TestGenHandoffSeat:
         assert ids(out.generation_requests) == [0] and not out.kv_blocked_ids
         assert sched._stalled_schedules == 0
 
-    @pytest.mark.parametrize("tiered", [False, True])
-    @pytest.mark.parametrize("fits, pending_init", [(True, False), (True, True), (False, False)])
-    def test_retry_paused_holder_before_failing_blocked_decode(self, fits, pending_init, tiered):
+    @pytest.mark.parametrize(
+        "tiered, fits, pending_init, pauses",
+        [
+            (False, True, False, 1),
+            (False, True, True, 1),
+            (False, False, False, 1),
+            (True, True, False, 1),
+            (True, True, True, 2),
+            (True, False, False, 1),
+            (True, False, True, 2),
+        ],
+    )
+    def test_retry_paused_holder_before_failing_blocked_decode(
+        self, tiered, fits, pending_init, pauses
+    ):
         from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
             GenPreemption,
             GenPreemptionConfig,
         )
 
-        requests = [make_gen_request(i) for i in range(2)]
+        # Four forward seats permit two policy pauses. Only the last
+        # resident can possibly decode without another page.
+        forward = 1 if pauses == 1 else 4
+        capacity = forward + 1
+        requests = [make_gen_request(i) for i in range(forward + pauses)]
+        last = requests[-1]
         for req in requests:
             req.state = LlmRequestState.GENERATION_IN_PROGRESS
             req.py_decoding_iter = 10
@@ -4958,27 +4975,30 @@ class TestGenHandoffSeat:
         mgr = make_kv_cache_manager(
             can_evict=tiered,
             has_cache_tier_below_gpu=tiered,
-            try_allocate_generation_fn=lambda req: fits and req is requests[1],
+            try_allocate_generation_fn=lambda req: fits and req is last,
         )
         for req in requests:
             mgr.kv_cache_map[req.py_request_id].is_active = True
         sched = make_scheduler(
-            mgr, max_batch_size=2, gen_handoff_seat=True, enable_recompute_pause=False
+            mgr, max_batch_size=capacity, gen_handoff_seat=True, enable_recompute_pause=False
         )
         sched._DEADLOCK_STALL_ITERS = 1
-        policy = GenPreemption(GenPreemptionConfig(tpot_budget=0.1), 2, forward_capacity=1)
+        policy = GenPreemption(
+            GenPreemptionConfig(tpot_budget=0.1), capacity, forward_capacity=forward
+        )
         policy.observe(requests, 0.0)
-        policy._pause(requests[1])
+        for req in requests[forward:]:
+            policy._pause(req)
 
         # INIT can still occupy its admission slot, or have been cancelled.
         # In either case the active decode appears to fill the forward.
         if pending_init:
-            init = make_disagg_request(2)
+            init = make_disagg_request(len(requests))
             init.state = LlmRequestState.DISAGG_GENERATION_INIT
             init.get_num_tokens.return_value = init.prompt_len
             requests.append(init)
         count = len(requests)
-        assert policy.step(requests, 0.01, 2, count, None) == count - 1
+        assert policy.step(requests, 0.01, capacity, count, None) == count - pauses
         sched.set_gen_paused_ids(policy.paused_ids)
         out = sched.schedule_request(requests, set())
         assert not out.failed_requests
@@ -4986,15 +5006,24 @@ class TestGenHandoffSeat:
         assert sched.retry_paused_decode
         mgr.prepare_disagg_gen_init.assert_not_called()
 
-        assert (
-            policy.step(requests, 0.02, 2, count, None, retry_paused=sched.retry_paused_decode)
-            == count
-        )
-        assert policy.resumed_ids == {1} and not policy.forced_resumed_ids
-        sched.set_gen_paused_ids(policy.paused_ids, policy.resumed_ids)
-        out = sched.schedule_request(requests, set())
+        for index in range(pauses):
+            active = policy.step(
+                requests,
+                0.02 + index * 0.01,
+                capacity,
+                count,
+                None,
+                retry_paused=sched.retry_paused_decode,
+            )
+            assert active == count - pauses + index + 1
+            assert policy.resumed_ids == {forward + index} and not policy.forced_resumed_ids
+            sched.set_gen_paused_ids(policy.paused_ids, policy.resumed_ids)
+            out = sched.schedule_request(requests, set())
+            if index + 1 < pauses:
+                assert not out.failed_requests and not out.generation_requests
+                assert sched.retry_paused_decode
         if fits:
-            assert ids(out.generation_requests) == [1] and not out.failed_requests
+            assert out.generation_requests == [last] and not out.failed_requests
         else:
             assert out.failed_requests and not out.generation_requests
         assert not sched.retry_paused_decode

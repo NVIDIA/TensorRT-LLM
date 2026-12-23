@@ -2431,7 +2431,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 and not made_progress
                 and (blocked or (self._gen_handoff_seat and stalled_gen is not None))
             )
-            first_attempt |= retry and not self.retry_paused_decode
+            # A retry resumes at least one holder and cannot pause another
+            # until a forward runs. Only a shrinking queue earns another try.
+            first_attempt |= retry and (not self.retry_paused_decode or bool(self._gen_resumed_ids))
             self.retry_paused_decode = retry
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
