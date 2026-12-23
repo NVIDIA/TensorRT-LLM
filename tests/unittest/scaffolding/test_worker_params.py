@@ -20,7 +20,7 @@ import pytest
 
 from tensorrt_llm.scaffolding.contrib.TreeInference import TOTController
 from tensorrt_llm.scaffolding.controller import NativeGenerationController
-from tensorrt_llm.scaffolding.task import GenerationTask
+from tensorrt_llm.scaffolding.task import GenerationTask, StreamGenerationTask
 from tensorrt_llm.scaffolding.worker import TRTLLMWorker
 
 pytestmark = pytest.mark.cpu_only
@@ -85,6 +85,8 @@ def test_convert_task_params_forwards_all_fields():
     assert params.return_context_logits is True
     assert params.logprobs == 3
     assert params.ignore_eos is True
+    assert params.stop == ["END", "</think>"]
+    task.stop.append("LATER")
     assert params.stop == ["END", "</think>"]
     assert params.min_tokens == 5
     assert params.seed == 42
@@ -252,6 +254,27 @@ def test_native_generation_controller_preserves_explicit_default_overrides():
     assert omitted_params.ignore_eos is True
     assert omitted_params.stop == ["END"]
     assert omitted_params.n == 2
+
+
+def test_stream_task_from_generation_task_isolates_explicit_fields():
+    """Verify StreamGenerationTask copies explicit-field tracking independently."""
+    source = GenerationTask(input_str="hello", n=1)
+    stream = StreamGenerationTask.create_from_generation_task(source, streaming_step=2)
+    stream.ignore_eos = False
+
+    controller = NativeGenerationController(
+        sampling_params={"temperature": 0.7, "n": 2, "ignore_eos": True}
+    )
+    [processed_source, processed_stream] = next(controller.process([source, stream]))
+    worker = _make_worker()
+
+    source_params = worker.convert_task_params(processed_source)
+    stream_params = worker.convert_task_params(processed_stream)
+
+    assert source_params.n == 1
+    assert stream_params.n == 1
+    assert source_params.ignore_eos is True
+    assert stream_params.ignore_eos is False
 
 
 def test_tot_final_answer_does_not_stop_at_think_tag():

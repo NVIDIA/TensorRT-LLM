@@ -591,8 +591,14 @@ class TRTLLMWorker(Worker):
         return worker
 
     def convert_task_params(self, task: GenerationTask):
-        # Convert the default empty stop list to None to match SamplingParams.
-        stop = None if task.stop == [] else task.stop
+        # Convert the default empty stop list to None and snapshot non-empty
+        # lists so later task edits do not mutate SamplingParams.stop.
+        if task.stop == []:
+            stop = None
+        elif isinstance(task.stop, list):
+            stop = list(task.stop)
+        else:
+            stop = task.stop
         sampling_params = SamplingParams(
             max_tokens=task.max_tokens,
             temperature=task.temperature,
