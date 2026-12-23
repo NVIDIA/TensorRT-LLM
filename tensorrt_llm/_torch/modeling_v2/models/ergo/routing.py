@@ -793,6 +793,7 @@ def route(
                 ModelingV2ErgoPagedAttentionDP as Dep16Generation,
             )
 
+            model_config.extra_attrs["ergo_chunked_prefill"] = llm_args.enable_chunked_prefill
             return Dep16Generation
         from .ergo_mxfp4__sm_103__dep16.modeling import ModelingV2ErgoDep16
 

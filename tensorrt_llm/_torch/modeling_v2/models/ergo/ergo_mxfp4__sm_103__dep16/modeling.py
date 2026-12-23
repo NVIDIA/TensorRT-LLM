@@ -182,7 +182,7 @@ def _shared_expert_group(config: ModelConfig) -> list[int] | None:
 
 
 class ModelingV2ErgoPagedAttentionDP(PagedModel):
-    """Use compact prefill scratch for generation and allow larger direct requests."""
+    """Reserve global KV staging at load for the longest context the worker admits."""
 
     step_targets = (PrefillTarget, DecodeTarget)
 

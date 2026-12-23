@@ -255,50 +255,60 @@ class PagedVerifyPartials(_Geometry):
             cute.arch.setmaxregister_decrease(REG_DEQUANT)
             dw = warp - Int32(SOFTMAX_WARPS)
             self._dequant_loop(*dequant_args, k_smem, dw, k_mbars, 0)
-        elif warp < Int32(self.softmax_warps):
+        else:
+            # All four warps must acquire registers, including those with no query rows.
             cute.arch.setmaxregister_increase(REG_SOFTMAX)
-            if const_expr(MULTI_REQS):
-                if (kv_head == Int32(0)) & (cta == Int32(0)) & (thread_idx == Int32(0)):
-                    meta = self._meta(workspace)
-                    meta[0, req] = first_cta
-                    meta[1, req] = active
-            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
-            P.fence_after_thread_sync()
-            softmax_mbars = (q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar, o_done_mbar)
-            self._softmax(
-                stage,
-                s_tmem_base[0],
-                q,
-                req,
-                kv_head,
-                warp,
-                lane,
-                num_tiles,
-                first_tile,
-                new_from,
-                scale_log2,
-                softmax_mbars,
-            )
-            P.fence_before_thread_sync()
-            cute.arch.mbarrier_arrive(o_read_mbar)
-            cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=softmax_threads)
-            words = SLOT_F * self.q_rows
-            src = cute.make_tensor(
-                cute.recast_ptr(ring.iterator, dtype=Float32), cute.make_layout(words)
-            )
-            cta_global = kv_head * Int32(self.num_ctas) + cta_idx
-            dst = cute.make_tensor(
-                cute.recast_ptr(workspace.iterator, dtype=Float32)
-                + cute.assume(cta_global * words, divby=4),
-                cute.make_layout(words),
-            )
-            copy = cute.make_copy_atom(CopyUniversalOp(), Float32, num_bits_per_copy=128)
-            for i in cutlass.range_constexpr((words // 4 + softmax_threads - 1) // softmax_threads):
-                idx = thread_idx + i * softmax_threads
-                if idx < words // 4:
-                    tmp = cute.make_rmem_tensor(cute.make_layout(4), Float32)
-                    cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
-                    cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
+            if warp < Int32(self.softmax_warps):
+                if const_expr(MULTI_REQS):
+                    if (kv_head == Int32(0)) & (cta == Int32(0)) & (thread_idx == Int32(0)):
+                        meta = self._meta(workspace)
+                        meta[0, req] = first_cta
+                        meta[1, req] = active
+                cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
+                P.fence_after_thread_sync()
+                softmax_mbars = (
+                    q_full_mbar,
+                    s_full_mbar,
+                    p_lo_full_mbar,
+                    p_hi_full_mbar,
+                    o_done_mbar,
+                )
+                self._softmax(
+                    stage,
+                    s_tmem_base[0],
+                    q,
+                    req,
+                    kv_head,
+                    warp,
+                    lane,
+                    num_tiles,
+                    first_tile,
+                    new_from,
+                    scale_log2,
+                    softmax_mbars,
+                )
+                P.fence_before_thread_sync()
+                cute.arch.mbarrier_arrive(o_read_mbar)
+                cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=softmax_threads)
+                words = SLOT_F * self.q_rows
+                src = cute.make_tensor(
+                    cute.recast_ptr(ring.iterator, dtype=Float32), cute.make_layout(words)
+                )
+                cta_global = kv_head * Int32(self.num_ctas) + cta_idx
+                dst = cute.make_tensor(
+                    cute.recast_ptr(workspace.iterator, dtype=Float32)
+                    + cute.assume(cta_global * words, divby=4),
+                    cute.make_layout(words),
+                )
+                copy = cute.make_copy_atom(CopyUniversalOp(), Float32, num_bits_per_copy=128)
+                for i in cutlass.range_constexpr(
+                    (words // 4 + softmax_threads - 1) // softmax_threads
+                ):
+                    idx = thread_idx + i * softmax_threads
+                    if idx < words // 4:
+                        tmp = cute.make_rmem_tensor(cute.make_layout(4), Float32)
+                        cute.copy(copy, cute.local_tile(src, (4,), (idx,)), tmp)
+                        cute.copy(copy, tmp, cute.local_tile(dst, (4,), (idx,)))
 
     @cute.jit
     def _split(self, seq_lens, cta):
