@@ -23,6 +23,7 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 ``scripts/``.
 """
 
+import ctypes
 import faulthandler
 import importlib.util
 import os
@@ -573,6 +574,9 @@ settings = types.SimpleNamespace(
     timeout=0.25, method="thread", disable_debugger_detection=True, func_only=False
 )
 plugin.pytest_timeout_set_timer(item, settings)
+if sys.platform.startswith("linux") and ctypes.sizeof(ctypes.c_void_p) == 8:
+    assert plugin._c_watchdog._mode == "posix_timer"
+    assert plugin._c_watchdog._proc_ref[0] is None
 {before_hang_code}
 def {hang_fn_name}():
     # PyDLL keeps the GIL held across the native C sleep() call.
@@ -965,6 +969,7 @@ def test_process_watchdog_falls_back_when_sigusr2_has_custom_handler(
     wd = periodic_junit._ProcessWatchdog()
     try:
         assert wd.arm(3.0, 2)
+        assert wd._timer_ref[0] is None
         assert wd._proc_ref[0] is None
         assert armed == [(3.0, 2, True)]
         assert wd.extend(15.0)
@@ -972,6 +977,205 @@ def test_process_watchdog_falls_back_when_sigusr2_has_custom_handler(
         wd.cancel()
         assert cancelled == [True]
         assert signal.getsignal(signal.SIGUSR2) is custom
+    finally:
+        wd.close()
+        signal.signal(signal.SIGUSR2, prev)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
+def test_thread_timeout_c_watchdog_cancel_prevents_signal_past_deadline(tmp_path: Path) -> None:
+    """Real watchdog cancellation keeps the process alive past the cancelled deadline."""
+    repo_root = Path(__file__).resolve().parents[3]
+    xml_path = tmp_path / "results.xml"
+    script = f"""
+import ctypes, os, signal, sys, time, types
+signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+
+stub_timeout = types.ModuleType("pytest_timeout")
+stub_timeout.Settings = object
+stub_timeout.is_debugging = lambda: False
+stub_timeout.timeout_timer = lambda item, settings: os._exit(99)
+sys.modules["pytest_timeout"] = stub_timeout
+
+from periodic_junit import _PytestTimeoutEvidencePlugin
+
+class _PM:
+    def getplugin(self, name):
+        return None
+    def hasplugin(self, name):
+        return False
+
+class _Cfg:
+    workerinput = {{"workerid": "gw0"}}
+    pluginmanager = _PM()
+    def getoption(self, name, default=None):
+        opts = {{
+            "--periodic-hang-traceback": True,
+            "--periodic-junit-xmlpath": {str(xml_path)!r},
+        }}
+        return opts.get(name, default)
+
+cfg = _Cfg()
+plugin = _PytestTimeoutEvidencePlugin()
+plugin.pytest_configure(cfg)
+item = types.SimpleNamespace(
+    nodeid="pkg/test_ok.py::test_cancelled",
+    config=cfg,
+    get_closest_marker=lambda name: None,
+)
+settings = types.SimpleNamespace(
+    timeout=0.2, method="thread", disable_debugger_detection=True, func_only=False
+)
+plugin.pytest_timeout_set_timer(item, settings)
+if sys.platform.startswith("linux") and ctypes.sizeof(ctypes.c_void_p) == 8:
+    assert plugin._c_watchdog._mode == "posix_timer"
+    assert plugin._c_watchdog._proc_ref[0] is None
+item.cancel_timeout()
+time.sleep(0.55)
+assert signal.getsignal(signal.SIGUSR2) == signal.SIG_DFL
+plugin.pytest_unconfigure(cfg)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
+def test_process_watchdog_helper_cancel_ack_and_unresponsive_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Process-mode cancel waits for helper ACK and kills unresponsive helpers before return."""
+    repo_root = Path(__file__).resolve().parents[3]
+    helper_pid_file = tmp_path / "helper.pid"
+    script = f"""
+import pathlib, signal, sys, time
+signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+import periodic_junit
+
+wd = periodic_junit._ProcessWatchdog(use_posix_timer=False)
+try:
+    assert wd.arm(0.25, 2)
+    assert wd._mode == "process"
+    proc = wd._proc_ref[0]
+    assert proc is not None
+    pathlib.Path({str(helper_pid_file)!r}).write_text(str(proc.pid), encoding="utf-8")
+    wd.cancel()
+    assert proc.poll() is None
+    time.sleep(0.45)
+finally:
+    wd.close()
+assert signal.getsignal(signal.SIGUSR2) == signal.SIG_DFL
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    helper_pid = int(helper_pid_file.read_text(encoding="utf-8").strip())
+    assert _wait_until(lambda: not _pid_is_live(helper_pid), timeout=5.0)
+
+    events: list[str] = []
+    orig_unregister = faulthandler.unregister
+
+    def _track_unregister(signum: int) -> bool:
+        events.append("unregister")
+        return orig_unregister(signum)
+
+    prev = signal.getsignal(signal.SIGUSR2)
+    signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+    wd = periodic_junit._ProcessWatchdog(use_posix_timer=False)
+    try:
+        assert wd.arm(5.0, 2)
+        helper = wd._proc_ref[0]
+        assert helper is not None
+        monkeypatch.setattr(faulthandler, "unregister", _track_unregister)
+
+        def _fail_ack(*args, **kwargs) -> bool:
+            events.append("ack_timeout")
+            return False
+
+        monkeypatch.setattr(wd, "_wait_for_cancel_ack_locked", _fail_ack)
+        wd.cancel()
+        assert helper.poll() is not None
+        assert wd._proc_ref[0] is None
+        assert events == ["ack_timeout", "unregister"]
+    finally:
+        wd.close()
+        signal.signal(signal.SIGUSR2, prev)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR2"), reason="requires POSIX SIGUSR2")
+def test_process_watchdog_posix_timer_handles_zero_id_and_disarms_before_unregister(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX timer backend supports timer_t == 0 and disarms/deletes before unregistering."""
+    events: list[tuple[str, object]] = []
+    assert ctypes.sizeof(periodic_junit._SigEvent) == 64
+
+    def _fake_create(clockid, sevp, timer_id_ptr):
+        sev = sevp._obj
+        events.append(("create", (clockid, sev.sigev_signo, sev.sigev_notify)))
+        timer_id_ptr._obj.value = 0
+        return 0
+
+    def _fake_settime(timer_id, flags, spec_ptr, old_ptr):
+        spec = spec_ptr._obj
+        events.append(("settime", (timer_id.value, spec.it_value.tv_sec, spec.it_value.tv_nsec)))
+        return 0
+
+    def _fake_delete(timer_id):
+        events.append(("delete", timer_id.value))
+        return 0
+
+    monkeypatch.setattr(
+        periodic_junit, "_POSIX_TIMER_API", (_fake_create, _fake_settime, _fake_delete)
+    )
+    monkeypatch.setattr(
+        faulthandler, "register", lambda *a, **kw: events.append(("register", a[0]))
+    )
+    monkeypatch.setattr(
+        faulthandler, "unregister", lambda signum: events.append(("unregister", signum))
+    )
+
+    prev = signal.getsignal(signal.SIGUSR2)
+    signal.signal(signal.SIGUSR2, signal.SIG_DFL)
+    wd = periodic_junit._ProcessWatchdog(use_posix_timer=True)
+    try:
+        assert wd.arm(1.5, 2)
+        assert wd._mode == "posix_timer"
+        assert wd._proc_ref[0] is None
+        assert wd.extend(15.0)
+        wd.cancel()
+        assert wd.arm(2.0, 2)
+        wd.close()
+        assert events == [
+            ("register", signal.SIGUSR2),
+            ("create", (time.CLOCK_MONOTONIC, int(signal.SIGUSR2), 0)),
+            ("settime", (None, 1, 500_000_000)),
+            ("settime", (None, 15, 0)),
+            ("settime", (None, 0, 0)),
+            ("unregister", signal.SIGUSR2),
+            ("register", signal.SIGUSR2),
+            ("settime", (None, 2, 0)),
+            ("delete", None),
+            ("unregister", signal.SIGUSR2),
+        ]
+
+        events.clear()
+        assert wd.arm(3.0, 2)
+        wd._reset_after_fork()
+        assert wd._timer_ref[0] is None
+        assert all(ev[0] != "delete" for ev in events)
     finally:
         wd.close()
         signal.signal(signal.SIGUSR2, prev)

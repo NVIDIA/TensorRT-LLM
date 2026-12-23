@@ -20,10 +20,13 @@ pytest's built-in junitxml plugin for simplified test result handling.
 """
 
 import copy
+import ctypes
 import faulthandler
 import json
+import math
 import os
 import platform
+import select
 import signal
 import subprocess
 import sys
@@ -58,32 +61,133 @@ _TIMEOUT_EVIDENCE_PLUGIN_NAME = "trtllm_pytest_timeout_evidence"
 _GIL_WATCHDOG_MAX_GRACE_S = 5.0
 _TIMEOUT_CLEANUP_WATCHDOG_S = 15.0
 
+_SIGEV_SIGNAL = 0
+
+
+class _SigVal(ctypes.Union):
+    _fields_ = [
+        ("sival_int", ctypes.c_int),
+        ("sival_ptr", ctypes.c_void_p),
+    ]
+
+
+_SIGEV_PAD_SIZE = max(
+    0, 64 - ctypes.sizeof(_SigVal) - 2 * ctypes.sizeof(ctypes.c_int))
+
+
+class _SigEvent(ctypes.Structure):
+    _fields_ = [
+        ("sigev_value", _SigVal),
+        ("sigev_signo", ctypes.c_int),
+        ("sigev_notify", ctypes.c_int),
+        ("_pad", ctypes.c_byte * _SIGEV_PAD_SIZE),
+    ]
+
+
+class _TimeSpec(ctypes.Structure):
+    _fields_ = [
+        ("tv_sec", ctypes.c_long),
+        ("tv_nsec", ctypes.c_long),
+    ]
+
+
+class _ITimerSpec(ctypes.Structure):
+    _fields_ = [
+        ("it_interval", _TimeSpec),
+        ("it_value", _TimeSpec),
+    ]
+
+
+def _make_itimerspec(delay: float) -> _ITimerSpec:
+    if delay <= 0:
+        return _ITimerSpec()
+    sec = int(delay)
+    nsec = int((delay - sec) * 1_000_000_000)
+    if nsec >= 1_000_000_000:
+        sec += 1
+        nsec -= 1_000_000_000
+    elif sec == 0 and nsec == 0:
+        nsec = 1
+    return _ITimerSpec(it_value=_TimeSpec(tv_sec=sec, tv_nsec=nsec))
+
+
+def _load_posix_timer_api():
+    """Return (timer_create, timer_settime, timer_delete) on 64-bit Linux, else None."""
+    if (not sys.platform.startswith("linux")
+            or ctypes.sizeof(ctypes.c_void_p) != 8
+            or ctypes.sizeof(ctypes.c_long) != 8
+            or not hasattr(time, "CLOCK_MONOTONIC")):
+        return None
+    for lib_name in (None, "librt.so.1"):
+        try:
+            lib = ctypes.CDLL(lib_name, use_errno=True)
+            create = lib.timer_create
+            settime = lib.timer_settime
+            delete = lib.timer_delete
+        except (AttributeError, OSError):
+            continue
+        create.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(_SigEvent),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        create.restype = ctypes.c_int
+        settime.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.POINTER(_ITimerSpec),
+            ctypes.c_void_p,
+        ]
+        settime.restype = ctypes.c_int
+        delete.argtypes = [ctypes.c_void_p]
+        delete.restype = ctypes.c_int
+        return (create, settime, delete)
+    return None
+
+
+_POSIX_TIMER_API = _load_posix_timer_api()
+
 _WATCHDOG_CHILD_SCRIPT = (
     "import os, select, signal, sys, time\n"
     "ppid = int(sys.argv[1])\n"
     "sig = int(sys.argv[2])\n"
     "deadline = None\n"
     "buf = b''\n"
+    "def handle_cmds():\n"
+    "    global buf, deadline\n"
+    "    data = os.read(0, 4096)\n"
+    "    if not data:\n"
+    "        return False\n"
+    "    buf += data\n"
+    "    while b'\\n' in buf:\n"
+    "        line, buf = buf.split(b'\\n', 1)\n"
+    "        parts = line.split()\n"
+    "        if not parts:\n"
+    "            continue\n"
+    "        if parts[0] == b'A' and len(parts) == 2:\n"
+    "            deadline = time.monotonic() + float(parts[1])\n"
+    "        elif parts[0] == b'C':\n"
+    "            deadline = None\n"
+    "            ack = b'K ' + parts[1] + b'\\n' if len(parts) == 2 else b'K\\n'\n"
+    "            try:\n"
+    "                os.write(1, ack)\n"
+    "            except OSError:\n"
+    "                return False\n"
+    "    return True\n"
     "while True:\n"
     "    if os.getppid() != ppid:\n"
     "        break\n"
     "    wait_s = 1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic()))\n"
     "    r, _, _ = select.select([0], [], [], wait_s)\n"
     "    if r:\n"
-    "        data = os.read(0, 4096)\n"
-    "        if not data:\n"
+    "        if not handle_cmds():\n"
     "            break\n"
-    "        buf += data\n"
-    "        while b'\\n' in buf:\n"
-    "            line, buf = buf.split(b'\\n', 1)\n"
-    "            parts = line.split()\n"
-    "            if not parts:\n"
-    "                continue\n"
-    "            if parts[0] == b'A' and len(parts) == 2:\n"
-    "                deadline = time.monotonic() + float(parts[1])\n"
-    "            elif parts[0] == b'C':\n"
-    "                deadline = None\n"
-    "    elif deadline is not None and time.monotonic() >= deadline:\n"
+    "        continue\n"
+    "    if deadline is not None and time.monotonic() >= deadline:\n"
+    "        if select.select([0], [], [], 0)[0]:\n"
+    "            if not handle_cmds():\n"
+    "                break\n"
+    "            continue\n"
     "        if os.getppid() != ppid:\n"
     "            break\n"
     "        try:\n"
@@ -104,18 +208,52 @@ _WATCHDOG_CHILD_SCRIPT = (
     "        break\n")
 
 
-def _shutdown_watchdog_proc(proc_ref: list[Optional[subprocess.Popen]]) -> None:
+def _sigusr2_is_usable() -> bool:
+    if (not hasattr(signal, "SIGUSR2")
+            or threading.current_thread() is not threading.main_thread()):
+        return False
+    if hasattr(signal, "pthread_sigmask"):
+        try:
+            if signal.SIGUSR2 in signal.pthread_sigmask(signal.SIG_BLOCK, ()):
+                return False
+        except OSError:
+            return False
+    return signal.getsignal(signal.SIGUSR2) == signal.SIG_DFL
+
+
+def _delete_posix_timer(
+        timer_ref: list[Optional[tuple[object, ctypes.c_void_p]]]) -> None:
+    entry = timer_ref[0]
+    timer_ref[0] = None
+    if entry is None:
+        return
+    delete_fn, timer_id = entry
+    try:
+        delete_fn(timer_id)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _shutdown_watchdog_proc(proc_ref: list[Optional[subprocess.Popen]],
+                            *,
+                            force_kill: bool = False) -> None:
     proc = proc_ref[0]
     proc_ref[0] = None
     if proc is None:
         return
-    if proc.stdin is not None:
+    if force_kill:
         try:
-            proc.stdin.close()
+            proc.kill()
         except OSError:
             pass
+    for stream in (proc.stdin, proc.stdout):
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
     try:
-        proc.wait(timeout=2.0)
+        proc.wait(timeout=1.0 if force_kill else 2.0)
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
@@ -129,34 +267,98 @@ def _shutdown_watchdog_proc(proc_ref: list[Optional[subprocess.Popen]]) -> None:
         pass
 
 
+def _cleanup_watchdog_resources(
+    timer_ref: list[Optional[tuple[object, ctypes.c_void_p]]],
+    proc_ref: list[Optional[subprocess.Popen]],
+) -> None:
+    _delete_posix_timer(timer_ref)
+    _shutdown_watchdog_proc(proc_ref)
+
+
 class _ProcessWatchdog:
     """Fatal GIL-independent watchdog isolated from faulthandler's global timer."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_posix_timer: bool = True) -> None:
         self._lock = threading.Lock()
+        self._use_posix_timer = use_posix_timer
+        self._timer_ref: list[Optional[tuple[object, ctypes.c_void_p]]] = [None]
         self._proc_ref: list[Optional[subprocess.Popen]] = [None]
         self._mode: Optional[str] = None
         self._sig_registered = False
+        self._cancel_seq = 0
         self._fallback_target: object = 2
-        self._finalizer = weakref.finalize(self, _shutdown_watchdog_proc,
-                                           self._proc_ref)
+        self._finalizer = weakref.finalize(self, _cleanup_watchdog_resources,
+                                           self._timer_ref, self._proc_ref)
         _ACTIVE_WATCHDOGS.add(self)
 
     def _reset_after_fork(self) -> None:
+        self._timer_ref[0] = None
         proc = self._proc_ref[0]
         self._proc_ref[0] = None
         self._mode = None
-        self._sig_registered = False
+        self._cancel_seq = 0
         self._lock = threading.Lock()
-        if proc is not None and proc.stdin is not None:
+        self._unregister_signal()
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+
+    def _arm_posix_timer_locked(self, delay: float) -> bool:
+        api = _POSIX_TIMER_API if self._use_posix_timer else None
+        if api is None:
+            return False
+        create_fn, settime_fn, delete_fn = api
+        entry = self._timer_ref[0]
+        if entry is None:
+            sev = _SigEvent(
+                sigev_signo=int(signal.SIGUSR2),
+                sigev_notify=_SIGEV_SIGNAL,
+            )
+            timer_id = ctypes.c_void_p()
             try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
+                if create_fn(time.CLOCK_MONOTONIC, ctypes.byref(sev),
+                             ctypes.byref(timer_id)) != 0:
+                    return False
+            except (OSError, TypeError, ValueError):
+                return False
+            entry = (delete_fn, timer_id)
+            self._timer_ref[0] = entry
+        _, timer_id = entry
+        try:
+            spec = _make_itimerspec(delay)
+            if settime_fn(timer_id, 0, ctypes.byref(spec), None) != 0:
+                _delete_posix_timer(self._timer_ref)
+                return False
+            return True
+        except (OSError, OverflowError, TypeError, ValueError):
+            _delete_posix_timer(self._timer_ref)
+            return False
+
+    def _disarm_posix_timer_locked(self) -> None:
+        entry = self._timer_ref[0]
+        if entry is None:
+            return
+        api = _POSIX_TIMER_API if self._use_posix_timer else None
+        if api is None:
+            _delete_posix_timer(self._timer_ref)
+            return
+        _, settime_fn, _ = api
+        _, timer_id = entry
+        zero = _ITimerSpec()
+        try:
+            if settime_fn(timer_id, 0, ctypes.byref(zero), None) != 0:
+                _delete_posix_timer(self._timer_ref)
+        except (OSError, TypeError, ValueError):
+            _delete_posix_timer(self._timer_ref)
 
     def _ensure_process_locked(self) -> Optional[subprocess.Popen]:
         proc = self._proc_ref[0]
-        if proc is not None and proc.poll() is None and proc.stdin is not None:
+        if (proc is not None and proc.poll() is None and proc.stdin is not None
+                and proc.stdout is not None):
             return proc
         if proc is not None:
             _shutdown_watchdog_proc(self._proc_ref)
@@ -171,7 +373,7 @@ class _ProcessWatchdog:
                     str(int(signal.SIGUSR2)),
                 ],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
                 close_fds=True,
@@ -189,18 +391,79 @@ class _ProcessWatchdog:
             os.write(proc.stdin.fileno(), command)
             return True
         except (OSError, ValueError):
-            _shutdown_watchdog_proc(self._proc_ref)
+            _shutdown_watchdog_proc(self._proc_ref, force_kill=True)
             return False
+
+    def _wait_for_cancel_ack_locked(self,
+                                    proc: subprocess.Popen,
+                                    expected: bytes,
+                                    timeout: float = 2.0) -> bool:
+        if proc.stdout is None:
+            return False
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        buf = b""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                ready, _, _ = select.select([fd], [], [], remaining)
+            except (OSError, ValueError):
+                return False
+            if not ready:
+                return False
+            try:
+                chunk = os.read(fd, 64)
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if line + b"\n" == expected:
+                    return True
+
+    def _cancel_process_locked(self) -> None:
+        proc = self._proc_ref[0]
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            _shutdown_watchdog_proc(self._proc_ref)
+            return
+        self._cancel_seq += 1
+        seq = self._cancel_seq
+        expected = f"K {seq}\n".encode("ascii")
+        try:
+            os.write(proc.stdin.fileno(), f"C {seq}\n".encode("ascii"))
+            acked = self._wait_for_cancel_ack_locked(proc, expected)
+        except (OSError, ValueError):
+            acked = False
+        if not acked:
+            _shutdown_watchdog_proc(self._proc_ref, force_kill=True)
+
+    def _disarm_active_locked(self) -> None:
+        mode = self._mode
+        self._mode = None
+        if mode == "posix_timer":
+            self._disarm_posix_timer_locked()
+        elif mode == "process":
+            self._cancel_process_locked()
+        elif mode == "faulthandler":
+            try:
+                faulthandler.cancel_dump_traceback_later()
+            except (OSError, RuntimeError, ValueError):
+                pass
 
     def _unregister_signal(self) -> None:
         if not self._sig_registered:
             return
         if threading.current_thread() is not threading.main_thread():
             return
-        try:
-            faulthandler.unregister(signal.SIGUSR2)
-        except (AttributeError, OSError, RuntimeError, ValueError):
-            pass
+        if signal.getsignal(signal.SIGUSR2) == signal.SIG_DFL:
+            try:
+                faulthandler.unregister(signal.SIGUSR2)
+            except (AttributeError, OSError, RuntimeError, ValueError):
+                pass
         self._sig_registered = False
 
     def _arm_faulthandler_fallback_locked(self, delay: float,
@@ -218,35 +481,49 @@ class _ProcessWatchdog:
             return False
 
     def arm(self, delay: float, dump_target: object) -> bool:
-        if delay <= 0:
+        if not math.isfinite(delay) or delay <= 0:
             return False
         with self._lock:
             self._fallback_target = dump_target
-            if (hasattr(signal, "SIGUSR2")
-                    and threading.current_thread() is threading.main_thread()):
-                can_register = (self._sig_registered or signal.getsignal(
-                    signal.SIGUSR2) == signal.SIG_DFL)
+            prev_mode = self._mode
+            if _sigusr2_is_usable():
+                can_register = True
+                try:
+                    faulthandler.register(signal.SIGUSR2,
+                                          file=dump_target,
+                                          all_threads=True,
+                                          chain=True)
+                    self._sig_registered = True
+                except (OSError, RuntimeError, ValueError):
+                    can_register = False
                 if can_register:
-                    try:
-                        faulthandler.register(signal.SIGUSR2,
-                                              file=dump_target,
-                                              all_threads=True,
-                                              chain=True)
-                        self._sig_registered = True
-                    except (OSError, RuntimeError, ValueError):
-                        can_register = False
-                if can_register and self._write_command_locked(
-                        f"A {delay:.6f}\n".encode("ascii")):
-                    self._mode = "process"
-                    return True
-                self._unregister_signal()
+                    if prev_mode == "faulthandler":
+                        self._disarm_active_locked()
+                    if self._arm_posix_timer_locked(delay):
+                        if prev_mode == "process":
+                            self._cancel_process_locked()
+                        self._mode = "posix_timer"
+                        return True
+                    if self._write_command_locked(
+                            f"A {delay:.6f}\n".encode("ascii")):
+                        if prev_mode == "posix_timer":
+                            self._disarm_posix_timer_locked()
+                        self._mode = "process"
+                        return True
+            self._disarm_active_locked()
+            self._unregister_signal()
             return self._arm_faulthandler_fallback_locked(delay, dump_target)
 
     def extend(self, delay: float) -> bool:
-        if delay <= 0:
+        if not math.isfinite(delay) or delay <= 0:
             return False
         with self._lock:
-            if self._mode == "process":
+            if self._mode == "posix_timer":
+                if self._arm_posix_timer_locked(delay):
+                    return True
+                self._disarm_posix_timer_locked()
+                self._mode = None
+            elif self._mode == "process":
                 if self._write_command_locked(
                         f"A {delay:.6f}\n".encode("ascii")):
                     return True
@@ -256,22 +533,7 @@ class _ProcessWatchdog:
 
     def cancel(self) -> None:
         with self._lock:
-            mode = self._mode
-            if mode == "process":
-                proc = self._proc_ref[0]
-                if (proc is not None and proc.poll() is None
-                        and proc.stdin is not None):
-                    try:
-                        os.write(proc.stdin.fileno(), b"C\n")
-                    except (OSError, ValueError):
-                        _shutdown_watchdog_proc(self._proc_ref)
-                self._mode = None
-            elif mode == "faulthandler":
-                self._mode = None
-                try:
-                    faulthandler.cancel_dump_traceback_later()
-                except (OSError, RuntimeError, ValueError):
-                    pass
+            self._disarm_active_locked()
             self._unregister_signal()
 
     def close(self) -> None:
@@ -283,8 +545,10 @@ class _ProcessWatchdog:
                     faulthandler.cancel_dump_traceback_later()
                 except (OSError, RuntimeError, ValueError):
                     pass
+            _delete_posix_timer(self._timer_ref)
+            _shutdown_watchdog_proc(self._proc_ref,
+                                    force_kill=(mode == "process"))
             self._unregister_signal()
-            _shutdown_watchdog_proc(self._proc_ref)
 
 
 _ACTIVE_WATCHDOGS: "weakref.WeakSet[_ProcessWatchdog]" = weakref.WeakSet()
