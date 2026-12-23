@@ -325,6 +325,15 @@ class FrontendPostprocPool:
         with self._lock:
             return self._pending_counts.get(result, 0)
 
+    def buffered_count(
+        self,
+        result: GenerationResult,
+        queue_depth: Callable[[object], int],
+    ) -> int:
+        """Return exact buffered depth across ``result.queue`` and pending shard work."""
+        with self._lock:
+            return queue_depth(result.queue) + self._pending_counts.get(result, 0)
+
     def _publish_terminal(
         self,
         result: GenerationResult,

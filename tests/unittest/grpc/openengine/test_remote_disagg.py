@@ -854,10 +854,12 @@ async def test_openengine_generation_only_strict_attr_validation_and_dp_unavaila
     # 2. Reject lossy float64 (>= 2^53), bool, negative, and null/non-scalar Struct values with
     # ValueError (mapped to INVALID_ARGUMENT rather than uncaught TypeError -> UNKNOWN).
     for field_name, bad_val in (
+        ("disagg_request_id", 12.5),
         ("disagg_request_id", float(1 << 54)),
         ("disagg_request_id", True),
         ("disagg_request_id", -1),
         ("disagg_request_id", "9" * 30),
+        ("ctx_dp_rank", 0.5),
         ("ctx_dp_rank", None),
         ("ctx_dp_rank", True),
         ("ctx_dp_rank", -1),
@@ -865,6 +867,7 @@ async def test_openengine_generation_only_strict_attr_validation_and_dp_unavaila
         ("ctx_dp_rank", float(1 << 54)),
         ("ctx_dp_rank", 1e308),
         ("ctx_dp_rank", [0]),
+        ("schedule_style", 0.5),
         ("schedule_style", True),
         ("schedule_style", "context_first"),
     ):

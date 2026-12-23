@@ -19,6 +19,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
@@ -2425,14 +2426,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 queue = result.queue
                 if not is_terminal:
-                    # Sample the downstream consumer queue before the upstream pool so
-                    # items moving from pool -> result.queue between reads are never
-                    # double-counted into a false ERROR_CODE_SLOW_CONSUMER abort.
-                    buffered = _queue_depth(queue)
                     if pool is not None:
-                        buffered += pool.pending_count(result) + batch_postproc_counts.get(
-                            client_id, 0
-                        )
+                        buffered = pool.buffered_count(
+                            result, _queue_depth
+                        ) + batch_postproc_counts.get(client_id, 0)
+                    else:
+                        buffered = _queue_depth(queue)
                 else:
                     buffered = 0
                 if not is_terminal and buffered >= self._max_queued_responses:
@@ -2974,6 +2973,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         calibrated = True if clock_snap is None else clock_snap.calibrated
         offset_ns = 0 if (clock_snap is None or is_local) else clock_snap.offset_ns
         pool = getattr(self, "_frontend_postproc_pool", None)
+        cal_updates: list[tuple[GenerationResult, int, dict[str, object]]] = []
         for sr in step_rsps:
             if sr.has_error() or sr.result is None:
                 continue
@@ -3002,18 +3002,24 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     "error_bound_ms": None,
                     "sample_count": clock_snap.sample_count if clock_snap is not None else 0,
                 }
-            if (
-                gen_res is not None
-                and cal_info is not None
-                and not getattr(gen_res, "_done", False)
-                and not gen_res.__dict__.get("_grpc_cal_frozen", False)
-                and not (pool is not None and pool.is_finished(gen_res))
-            ):
-                shared_cal = gen_res.__dict__.get("_grpc_clock_calibration")
-                if isinstance(shared_cal, list) and shared_cal:
-                    shared_cal[0] = cal_info
-                else:
-                    gen_res.__dict__["_grpc_clock_calibration"] = [cal_info]
+            if gen_res is not None and cal_info is not None:
+                seq_idx = int(getattr(res, "sequence_index", 0) or 0)
+                cal_updates.append((gen_res, seq_idx, cal_info))
+        if cal_updates:
+            lock = getattr(self, "_results_lock", None)
+            with lock if lock is not None else nullcontext():
+                for gen_res, seq_idx, cal_info in cal_updates:
+                    if (
+                        getattr(gen_res, "_done", False)
+                        or gen_res.__dict__.get("_grpc_cal_frozen", False)
+                        or (pool is not None and pool.is_finished(gen_res))
+                    ):
+                        continue
+                    shared_cal = gen_res.__dict__.get("_grpc_clock_calibration")
+                    if isinstance(shared_cal, dict):
+                        shared_cal[seq_idx] = cal_info
+                    else:
+                        gen_res.__dict__["_grpc_clock_calibration"] = {seq_idx: cal_info}
 
     def _attach_frontend_perf_metrics(
         self,
@@ -3406,11 +3412,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             disaggregated_params=request.disaggregated_params,
             logprob_params=logprob_params,
         )
-        # Pre-seed mutable tracking containers so RequestOutput._from_generation_result shares
+        # Pre-seed mutable tracking dicts so RequestOutput._from_generation_result shares
         # the same references when shallow-copying generation_result.__dict__ (used by
-        # stop-string abort classification and atomic per-request clock calibration snapshots).
+        # stop-string abort classification and per-sequence clock calibration snapshots).
         result.__dict__.setdefault("_str_stopped_outputs", {})
-        result.__dict__.setdefault("_grpc_clock_calibration", [None])
+        result.__dict__.setdefault("_grpc_clock_calibration", {})
         result.__dict__["_grpc_submit_time_s"] = get_steady_clock_now_in_seconds()
         pool = getattr(self, "_frontend_postproc_pool", None)
         if pool is not None:

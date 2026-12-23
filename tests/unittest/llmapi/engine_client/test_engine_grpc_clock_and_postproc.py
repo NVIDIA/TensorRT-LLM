@@ -550,7 +550,7 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
             assert abs((first_tok_s - arrival_s) - 0.005) < 1e-5
             # Unreached KV transfer timestamps remain 0.0.
             assert rpm.timing_metrics.kv_cache_transfer_start.total_seconds() == 0.0
-            # submit() pre-seeds a shared 1-slot _grpc_clock_calibration cell on RequestOutput.
+            # submit() pre-seeds a shared per-sequence _grpc_clock_calibration dict on RequestOutput.
             assert (
                 out.__dict__["_grpc_clock_calibration"] is res.__dict__["_grpc_clock_calibration"]
             )
@@ -1025,7 +1025,7 @@ def test_grpc_proxy_postproc_pool_backpressure_and_front_of_queue_overflow() -> 
     def _blocking_creator(inp: object, tok: object) -> object:
         del inp, tok
         entered.set()
-        gate.wait(timeout=5.0)
+        gate.wait()
         return SimpleNamespace(
             _handle_response=lambda *_a, **_kw: None,
             close=lambda: None,
@@ -1083,6 +1083,7 @@ def test_grpc_proxy_postproc_pool_backpressure_and_front_of_queue_overflow() -> 
         proxy._deliver_responses([_non_final_step(7)])
         assert entered.wait(timeout=5.0)
         assert pool.pending_count(res) == 1  # type: ignore[arg-type]
+        assert pool.buffered_count(res, lambda qq: int(getattr(qq, "qsize")())) == 2  # type: ignore[arg-type]
 
         proxy._deliver_responses([_non_final_step(7)])
         first_item = q.get(timeout=5.0)
@@ -1119,6 +1120,28 @@ def test_grpc_proxy_postproc_pool_backpressure_and_front_of_queue_overflow() -> 
             assert got_first is err
             assert got_second == "buffered-chunk"
 
+            # Verify put_front wakes a consumer already suspended on an empty AsyncQueue.
+            aq_empty = AsyncQueue()
+            sq_empty = _SyncQueue(aq_empty, loop=loop)
+            waiter = asyncio.create_task(aq_empty.get())
+            try:
+                await asyncio.sleep(0)
+                assert not waiter.done()
+                empty_res = _FakeResult(10, sq_empty)
+                wake_err = ErrorResponse(10, RuntimeError("wake"), 10)
+                pool.fail(
+                    empty_res,  # type: ignore[arg-type]
+                    wake_err,
+                    lambda _cid, _r: None,
+                    reason="slow_consumer",
+                    front=True,
+                )
+                assert await asyncio.wait_for(waiter, timeout=2.0) is wake_err
+            finally:
+                if not waiter.done():
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+
         asyncio.run(_verify_sync_queue_front())
     finally:
         gate.set()
@@ -1135,10 +1158,11 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
     from tensorrt_llm.serve.perf_metrics import logger as pm_logger
 
     # 1. Calibrated remote proxy falling back to frontend anchor (host_accept_ns=0 or underflow)
-    # must update the pre-seeded 1-slot _grpc_clock_calibration cell atomically so a RequestOutput
-    # created via RequestOutput._from_generation_result at submit() time observes calibrated=False
-    # in OpenAIServer._extract_metrics without falling back to the global proxy snapshot.
+    # must publish per-sequence _grpc_clock_calibration snapshots in the shared dict so a
+    # RequestOutput created via RequestOutput._from_generation_result at submit() time observes
+    # calibrated=False in OpenAIServer._extract_metrics without interference from other sequences.
     proxy = object.__new__(GenerationExecutorGrpcProxy)
+    proxy._results_lock = threading.Lock()
     proxy._clock_calibrator = MonotonicClockCalibrator(is_local=False)
     proxy._clock_calibrator.record_sample(
         t_send_ns=1_000_000_000_000,
@@ -1150,12 +1174,14 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
 
     req_zero = GenerationRequest(
         prompt_token_ids=[10],
-        sampling_params=SamplingParams(max_tokens=4, return_perf_metrics=True),
+        sampling_params=SamplingParams(
+            max_tokens=4, n=2, best_of=2, temperature=1.0, return_perf_metrics=True
+        ),
         streaming=False,
     )
     req_zero.set_id(1)
     gen_zero = GenerationResult(req_zero, executor=proxy)
-    gen_zero.__dict__.setdefault("_grpc_clock_calibration", [None])
+    gen_zero.__dict__.setdefault("_grpc_clock_calibration", {})
     gen_zero.__dict__["_grpc_submit_time_s"] = 50.0
     # Shallow-copy GenerationResult.__dict__ before responses arrive, mirroring LLM.generate_async.
     req_out_zero = RequestOutput._from_generation_result(gen_zero)
@@ -1163,18 +1189,26 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
     res_underflow = SimpleNamespace(
         request_id=2,
         _grpc_submit_time_s=50.0,
-        _grpc_clock_calibration=[None],
+        _grpc_clock_calibration={},
     )
     timing_zero = {"host_accept_ns": 0}
+    timing_seq1_cal = {"host_accept_ns": 2_000_005_000_000}
     timing_underflow = {"host_accept_ns": 100}  # 100 + (-1e12) <= 0 -> underflow fallback
     steps = [
         ZmqStepResponse(
-            client_id=1, request_id=1, result=SimpleNamespace(request_perf_metrics=timing_zero)
+            client_id=1,
+            request_id=1,
+            result=SimpleNamespace(sequence_index=0, request_perf_metrics=timing_zero),
+        ),
+        ZmqStepResponse(
+            client_id=1,
+            request_id=1,
+            result=SimpleNamespace(sequence_index=1, request_perf_metrics=timing_seq1_cal),
         ),
         ZmqStepResponse(
             client_id=2,
             request_id=2,
-            result=SimpleNamespace(request_perf_metrics=timing_underflow),
+            result=SimpleNamespace(sequence_index=0, request_perf_metrics=timing_underflow),
         ),
     ]
     proxy._anchor_step_timing_to_frontend_clock(
@@ -1182,21 +1216,22 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
         {1: gen_zero, 2: res_underflow},
         snap,  # type: ignore[arg-type]
     )
-    # Fallback anchor uses _grpc_submit_time_s=50.0 and propagates atomically via the shared slot.
+    # Sequence 0 fallback must remain calibrated=False even when sequence 1 is calibrated=True.
     assert timing_zero["host_accept_ns"] == int(round(50.0 * 1e9))
     assert timing_underflow["host_accept_ns"] == int(round(50.0 * 1e9))
     cal_zero = req_out_zero.__dict__["_grpc_clock_calibration"][0]
+    cal_seq1 = req_out_zero.__dict__["_grpc_clock_calibration"][1]
     cal_underflow = res_underflow.__dict__["_grpc_clock_calibration"][0]
     assert cal_zero["calibrated"] is False
     assert cal_zero["offset_ms"] is None
     assert cal_zero["rtt_ms"] is None
     assert cal_zero["error_bound_ms"] is None
+    assert cal_seq1["calibrated"] is True
     assert cal_underflow["calibrated"] is False
     assert cal_underflow["error_bound_ms"] is None
 
     # A late frame arriving after early frontend termination (RequestOutput._done=True +
     # abort_request, where shallow-copied gen_zero._done stays False) must not overwrite calibration.
-    proxy._results_lock = threading.Lock()
     proxy._results = {1: gen_zero}
     proxy._client_to_handle = {}
     proxy._client_session_gen = {}
@@ -1207,7 +1242,9 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
     late_step = ZmqStepResponse(
         client_id=1,
         request_id=1,
-        result=SimpleNamespace(request_perf_metrics={"host_accept_ns": 2_000_005_000_000}),
+        result=SimpleNamespace(
+            sequence_index=0, request_perf_metrics={"host_accept_ns": 2_000_005_000_000}
+        ),
     )
     proxy._anchor_step_timing_to_frontend_clock(
         [late_step],
@@ -1216,8 +1253,8 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
     )
     assert req_out_zero.__dict__["_grpc_clock_calibration"][0] is cal_zero
 
-    # OpenAIServer._extract_metrics must see calibrated=False on the real RequestOutput without
-    # manual copying, even though the proxy-wide clock_calibration_info() reports calibrated=True.
+    # OpenAIServer._extract_metrics must see calibrated=False for outputs[0] (sequence 0) even
+    # though sequence 1 and the proxy-wide clock_calibration_info() are calibrated=True.
     fake_server = SimpleNamespace(
         _collect_perf_metrics=True,
         _adjusted_steady_clock=AdjustedSteadyClock(),
@@ -1249,9 +1286,8 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
         speculative_decoding=SimpleNamespace(total_draft_tokens=0),
     )
     req_out_zero._done = True
-    req_out_zero._outputs = [
-        SimpleNamespace(request_perf_metrics=perf, disaggregated_params=None)  # type: ignore[list-item]
-    ]
+    req_out_zero._outputs[0].request_perf_metrics = perf  # type: ignore[assignment]
+    req_out_zero._outputs[1].request_perf_metrics = perf  # type: ignore[assignment]
     raw_req = SimpleNamespace(
         state=SimpleNamespace(
             server_arrival_time=49.99,
@@ -1266,8 +1302,34 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
     assert clock_sync["calibrated"] is False
     assert clock_sync["error_bound_ms"] is None
 
-    # An unpopulated pre-seeded slot [None] falls back to proxy.clock_calibration_info().
-    req_out_zero.__dict__["_grpc_clock_calibration"] = [None]
+    # When best_of > n reorders outputs[0] to sequence 1 (reindexing .index=0), _extract_metrics
+    # must resolve sequence 1's calibrated=True snapshot rather than sequence 0's fallback.
+    req_best = GenerationRequest(
+        prompt_token_ids=[10],
+        sampling_params=SamplingParams(
+            max_tokens=4, n=1, best_of=2, temperature=1.0, return_perf_metrics=True
+        ),
+        streaming=False,
+    )
+    req_best.set_id(3)
+    gen_best = GenerationResult(req_best, executor=proxy)
+    gen_best.__dict__["_grpc_clock_calibration"] = {0: cal_zero, 1: cal_seq1}
+    req_out_best = RequestOutput._from_generation_result(gen_best)
+    req_out_best._done = True
+    req_out_best._outputs[0].cumulative_logprob = -5.0
+    req_out_best._outputs[0].request_perf_metrics = perf  # type: ignore[assignment]
+    req_out_best._outputs[1].cumulative_logprob = -1.0
+    req_out_best._outputs[1].request_perf_metrics = perf  # type: ignore[assignment]
+    raw_req.state.perf_metrics_records.clear()
+    await OpenAIServer._extract_metrics(fake_server, req_out_best, raw_req)  # type: ignore[arg-type]
+    assert len(raw_req.state.perf_metrics_records) == 1
+    assert (
+        raw_req.state.perf_metrics_records[0]["phases"]["server"]["clock_sync"]["calibrated"]
+        is True
+    )
+
+    # An unpopulated pre-seeded dict {} falls back to proxy.clock_calibration_info().
+    req_out_zero.__dict__["_grpc_clock_calibration"] = {}
     raw_req.state.perf_metrics_records.clear()
     await OpenAIServer._extract_metrics(fake_server, req_out_zero, raw_req)  # type: ignore[arg-type]
     assert len(raw_req.state.perf_metrics_records) == 1

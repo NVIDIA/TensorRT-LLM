@@ -810,14 +810,24 @@ async def test_router_add_server_failure_cleans_reg_tokens(
 
     monkeypatch.setattr(router2, "_fetch_server_info", _gen_overlap_fetch)
     gen1_task = asyncio.create_task(router2._prepare_server("http://ctx0:8000"))
-    await gen1_started.wait()
-    await router2.remove_server("http://ctx0:8000")
-    assert await router2.add_server("http://ctx0:8000") is False
-    assert router2._server_reg_tokens == {}
-    release_gen1.set()
-    await gen1_task
+    try:
+        await asyncio.wait_for(gen1_started.wait(), timeout=2.0)
+        await router2.remove_server("http://ctx0:8000")
+        assert await router2.add_server("http://ctx0:8000") is False
+        assert router2._server_reg_tokens == {}
+    finally:
+        release_gen1.set()
+        try:
+            await asyncio.wait_for(gen1_task, timeout=2.0)
+        except asyncio.TimeoutError:
+            gen1_task.cancel()
+            await asyncio.gather(gen1_task, return_exceptions=True)
+            raise
     assert router2._server_reg_tokens == {}
     assert router2._active_prepares == {}
+    assert "http://ctx0:8000" not in router2.prepared_servers
+    assert "http://ctx0:8000" not in router2.server_infos()
+    assert "http://ctx0:8000" not in router2.servers
 
     # KvCacheAwareRouter config mismatch rejection must clean up _server_reg_tokens even when an
     # earlier generation's prepare for the same server URL is still suspended.
@@ -840,12 +850,37 @@ async def test_router_add_server_failure_cleans_reg_tokens(
 
     monkeypatch.setattr(kv_router, "_fetch_server_info", _mismatch_fetch)
     kv_gen1_task = asyncio.create_task(kv_router._prepare_server("http://kv-bad:8000"))
-    await kv_gen1_started.wait()
-    await kv_router.remove_server("http://kv-bad:8000")
-    with pytest.raises(RuntimeError, match="tokens_per_block mismatch"):
-        await kv_router.add_server("http://kv-bad:8000")
-    assert kv_router._server_reg_tokens == {}
-    kv_release_gen1.set()
-    await kv_gen1_task
+    try:
+        await asyncio.wait_for(kv_gen1_started.wait(), timeout=2.0)
+        await kv_router.remove_server("http://kv-bad:8000")
+        with pytest.raises(RuntimeError, match="tokens_per_block mismatch"):
+            await kv_router.add_server("http://kv-bad:8000")
+        assert kv_router._server_reg_tokens == {}
+    finally:
+        kv_release_gen1.set()
+        try:
+            await asyncio.wait_for(kv_gen1_task, timeout=2.0)
+        except asyncio.TimeoutError:
+            kv_gen1_task.cancel()
+            await asyncio.gather(kv_gen1_task, return_exceptions=True)
+            raise
     assert kv_router._server_reg_tokens == {}
     assert kv_router._active_prepares == {}
+    assert "http://kv-bad:8000" not in kv_router.prepared_servers
+    assert "http://kv-bad:8000" not in kv_router.server_infos()
+    assert "http://kv-bad:8000" not in kv_router.servers
+
+    # Unknown kv_cache_hash_algo rejection must also run _reject_prepared_server cleanup.
+    kv_algo_router = KvCacheAwareRouter(ServerRole.CONTEXT, [], tokens_per_block=32)
+
+    async def _unknown_algo_fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        del server, timeout
+        return {"tokens_per_block": 32, "kv_cache_hash_algo": "unsupported_algo_v99"}
+
+    monkeypatch.setattr(kv_algo_router, "_fetch_server_info", _unknown_algo_fetch)
+    with pytest.raises(RuntimeError, match="Unknown kv_cache_hash_algo"):
+        await kv_algo_router.add_server("http://kv-algo:8000")
+    assert kv_algo_router._prepared_ready_servers == set()
+    assert kv_algo_router._server_info == {}
+    assert kv_algo_router._server_reg_tokens == {}
+    assert kv_algo_router._active_prepares == {}
