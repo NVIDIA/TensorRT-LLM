@@ -1217,9 +1217,10 @@ def test_releasing_the_graphs_calls_the_release_hook_after_clearing_them():
         breakable_cuda_graph_runner=types.SimpleNamespace(
             clear=lambda **kwargs: events.append("prefill")
         ),
+        _release_metadata_graph_arenas=lambda: events.append("arenas"),
     )
     DecoderCudaGraphs.release(graphs)
-    assert events == ["decode", "prefill", ("hook", model)]
+    assert events == ["decode", "prefill", ("hook", model), "arenas"]
 
 
 @pytest.mark.parametrize(
