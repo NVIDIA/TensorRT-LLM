@@ -262,7 +262,9 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
 * On mixed-KV TP8 and DP16 generation workers, set `advanced_sampling_mode: full`
   and `enable_penalty: true` under `speculative_config` for batched verification.
   The verifier can read proposal slots directly for up to 12 requests per rank.
-  In full sampling mode, DP16 can batch Markov draws for up to 12 requests per rank.
+  In full sampling mode, TP8 can batch Markov draws for up to 10 requests
+  and DP16 for up to 12 requests per rank. TP8 also splits the input
+  projection of the drafter and can fuse its reductions with normalization.
 * DP16 can shard projections for uniform captured batches with direct
   expert exchange. It splits the draft MLP within each tray for 1–10
   requests per rank.

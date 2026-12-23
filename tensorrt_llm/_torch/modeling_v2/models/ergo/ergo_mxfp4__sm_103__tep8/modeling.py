@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -72,7 +73,7 @@ class DecodeTarget(PagedTarget):
 
     _decode = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
-    _pdl_join_rows = _verify_rows
+    _pdl_join_rows = range(5 * QUERY_ROWS, 8 * QUERY_ROWS, QUERY_ROWS)
     _balance_rows = BALANCED_ROWS
 
     def __init__(
@@ -154,12 +155,12 @@ class DecodeTarget(PagedTarget):
         return global_attention, ergo_sliding_attention.bind_verify(self._sliding, md, local)
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
-        # Above the 64-row tile, pass the normalized MXFP8 rows directly to the experts.
+        # The static replica plan can reuse the normalized MXFP8 rows on both expert tiles.
         if (
             captured
             and self._enable_pdl
             and self._decode_expert_plan is not None
-            and rows > 64
+            and (rows > 64 or (self._balance_plan is not None and rows in self._balance_rows))
             and rows in self._verify_rows
         ):
             return self._decode_expert_plan.num_sms
@@ -180,13 +181,58 @@ class ModelingV2ErgoMxfp4Sm103Paged(PagedTPModel):
 
     def _build_dspark(self, model_config: ModelConfig, spec_config: DSparkDecodingConfig) -> None:
         super()._build_dspark(model_config, spec_config)
+        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+
         mapping = model_config.mapping
-        if (
-            self.spec_worker is not None
-            and mapping.tp_size == 8
-            and not mapping.enable_attention_dp
-            and spec_config.advanced_sampling_mode is AdvancedSamplingMode.FULL
-        ):
+        if mapping.tp_size != 8 or mapping.enable_attention_dp:
+            return
+        worker, draft = self.spec_worker, self.draft_model
+        full = spec_config.advanced_sampling_mode is AdvancedSamplingMode.FULL
+        # The FC split introduces a collective. Every rank must commit the same layout.
+        comm = TpMnnvlMemory.get_comm(mapping)
+        ready = None
+        try:
+            ready = (
+                worker is not None
+                and draft is not None
+                and full
+                and spec_config.max_draft_len == QUERY_ROWS - 1
+                and worker.prepare_tp8_draft(draft)
+            )
+        finally:
+            votes = comm.allgather(ready)
+        if None in votes:
+            raise RuntimeError("A peer failed to prepare the TEP8 draft model")
+        if all(votes):
+            assert worker is not None and draft is not None
+            worker.bind_tp_draft(draft)
+        elif ready:
+            assert worker is not None and draft is not None
+            worker.enable_fused_ar_norm(draft, False)
+        if self.spec_worker is not None and full:
             # The exchange covers sampled draft blocks. Single-token and fallback
             # steps still sample independently on each rank.
             self.spec_worker.enable_tp_sample_sync()
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+
+        mapping = self.model.model_config.mapping
+        if mapping.tp_size != 8 or mapping.world_size != 8 or mapping.enable_attention_dp:
+            return
+        spec = self.spec_config
+        eligible = (
+            self.spec_worker is not None
+            and self.draft_model is not None
+            and spec is not None
+            and spec.use_rejection_sampling
+            and spec.rejection_sample_method == "block"
+            and spec.advanced_sampling_mode is AdvancedSamplingMode.FULL
+            and not torch.are_deterministic_algorithms_enabled()
+            and os.environ.get("FORCE_DETERMINISTIC") != "1"
+            and self.spec_worker.can_bind_ancestral_sampler(self.draft_model)
+        )
+        if all(TpMnnvlMemory.get_comm(mapping).allgather(eligible)):
+            assert self.spec_worker is not None and self.draft_model is not None
+            self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
