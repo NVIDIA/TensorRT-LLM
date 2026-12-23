@@ -26,11 +26,13 @@ Example::
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable
 from pathlib import Path
 
 import click
 
-from cbts.blocks import YAMLIndex, block_matches_stage, parse_stages
+from cbts.blocks import YAMLIndex, block_matches_stage, parse_stages, stage_key_for_split
 from cbts.coverage.selection.touch_db import (
     _LAUNCH_MARKERS,
     _MIN_FUNCS,
@@ -45,6 +47,31 @@ from cbts.coverage.selection.touch_db import (
 _REPO_ROOT = Path(__file__).resolve().parents[7]
 _DEFAULT_TEST_DB = _REPO_ROOT / "tests/integration/test_lists/test-db"
 _DEFAULT_STAGE_CONFIG = _REPO_ROOT / "jenkins/scripts/test_stage_configs.json"
+
+
+_MAX_RECORDED_SPLITS = 256
+
+
+def recorded_split_counts(config_path: Path, recorded_stages: Iterable[str]) -> dict[str, int]:
+    """Return each family's shard count as recorded in the audited run.
+
+    Duration-based sizing can give a family more or fewer shards than the static `splits` value
+    in the stage config. The recorded stage names show the count the run used. A family with no
+    recorded shard keeps its static count.
+    """
+    recorded = set(recorded_stages)
+    counts: dict[str, int] = {}
+    for spec in json.loads(config_path.read_text())["configs"]:
+        name = spec["name"]
+        highest = 0
+        for k in range(1, _MAX_RECORDED_SPLITS + 1):
+            # The name of shard 1 differs between one shard and many only for `_of_N` names.
+            candidates = {stage_key_for_split(name, k, 1), stage_key_for_split(name, k, 2)}
+            if candidates & recorded:
+                highest = k
+        if highest:
+            counts[name] = highest
+    return counts
 
 
 def _fmt_pct(n: int, d: int) -> str:
@@ -177,7 +204,11 @@ def _run(args: _Args) -> int:
     # -- HEAD coverage gap: cases on an instrumented stage with no DB row --
     if args.test_db and Path(args.test_db).is_dir() and Path(args.stage_config).is_file():
         yaml_index = YAMLIndex.load(Path(args.test_db))
-        all_stages = parse_stages(Path(args.stage_config), include_post_merge=True)
+        all_stages = parse_stages(
+            Path(args.stage_config),
+            include_post_merge=True,
+            split_counts=recorded_split_counts(Path(args.stage_config), stages),
+        )
         bare_known = {split_stage(t)[1] for t in known}
         per_stage: dict[str, set[str]] = {}
         for name in sorted(set(all_stages) & set(stages)):
