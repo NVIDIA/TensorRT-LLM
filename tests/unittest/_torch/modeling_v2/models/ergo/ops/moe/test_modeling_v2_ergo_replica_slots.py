@@ -9,8 +9,12 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.replica_router import ReplicaRouterPlan
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.replica_router import (
+    BalancedSlotPlan,
+    ReplicaRouterPlan,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_replica_slots import (
+    ergo_balanced_slots,
     ergo_replica_router,
 )
 
@@ -57,3 +61,32 @@ def test_replica_router(
     ref_slots, ref_weights = ergo_replica_router.reference(*args)
     assert torch.equal(slots, ref_slots)
     torch.testing.assert_close(weights, ref_weights, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("cell", ergo_balanced_slots.CELLS, ids=lambda cell: cell.why)
+def test_balanced_slots(
+    cell: Cell,
+    certifying: Callable[[OpWrapper], None],  # noqa: F811
+) -> None:
+    certifying(ergo_balanced_slots)
+    tokens = cell.spec["tokens"]
+    device = torch.device("cuda", torch.cuda.current_device())
+    plan = BalancedSlotPlan.build(device)
+    rng = torch.Generator(device=device).manual_seed(cell.seed_base())
+    ids = torch.randn(tokens, 256, device=device, generator=rng).topk(8).indices.int()
+    if tokens == 45:
+        ids[:] = torch.arange(248, 256, device=device)
+    elif tokens == 63:
+        # Rank seven can hand off seven tiles. Expert 255 needs eight, 225 needs four.
+        ids[:] = torch.tensor([0, 32, 64, 96, 128, 160, 192, 255], device=device)
+        t = torch.arange(tokens, device=device)
+        ids[t, t % 7] = (224 + t % 2).int()
+    elif tokens == 72:
+        # Moving five tiles from rank two leaves two other ranks at the old peak.
+        ids[:] = torch.tensor([0, 1, 32, 33, 64, 65, 96, 128], device=device)
+    for rank in range(8):
+        args = ids, rank, plan
+        slots = ergo_balanced_slots(*args)
+        assert torch.equal(slots, ergo_balanced_slots.reference(*args))
+        if tokens == 72:
+            assert torch.equal(slots, torch.where(ids // 32 == rank, ids % 32, 255))
