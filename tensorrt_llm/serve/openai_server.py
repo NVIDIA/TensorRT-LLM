@@ -72,7 +72,8 @@ from tensorrt_llm.llmapi.thinking_bad_words import add_thinking_bad_words
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.logger import logger
-from tensorrt_llm.metrics.collector import MetricsCollector
+from tensorrt_llm.metrics.collector import (MetricsCollector,
+                                            speculative_config_info)
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
                                              _start_input_processing,
@@ -228,6 +229,60 @@ def _prompt_token_count(promise: Any) -> int:
         if isinstance(num, int):
             return num
     return len(promise.prompt_token_ids)
+
+
+def _relays_prompt_token_ids_b64(
+        request: ChatCompletionRequest | ResponsesRequest) -> bool:
+    """Whether this request's response returns its prompt as base64 int32 bytes.
+
+    The disaggregated orchestrator asks a context server for that encoding
+    (``return_prompt_token_ids_b64``). Only a context-only response carries the
+    prompt, and only a non-streamed one carries it as base64. Both chat paths
+    (with and without harmony) and Responses decide this once each, for the
+    request's keep flag and for the relay. /v1/completions does not read the
+    flag; it returns the prompt as a ``prompt_token_ids`` list.
+    """
+    params = request.disaggregated_params
+    return bool(
+        is_context_only_disagg_params(params)
+        and params.return_prompt_token_ids_b64 and not request.stream)
+
+
+def _encode_prompt_token_ids_b64(promise: RequestOutput,
+                                 prompt_token_ids: list[int]) -> str:
+    """Base64 of the prompt as int32 bytes, for the disaggregated orchestrator.
+
+    Sends the bytes the request kept when it was built with
+    ``keep_prompt_int32``. On the pickle transport its worker received these
+    same bytes, so a context server converts its prompt from Python ints once;
+    the proto/ZMQ transport encodes the prompt again, for its own wire. The kept
+    bytes stay the prompt's: a new prompt goes through the setter, which drops
+    them, and no code edits a prompt list in place (a test pins that). Without
+    them, or when they hold a different number of ids, converts
+    ``prompt_token_ids``.
+    """
+    gen_req = getattr(promise, "_generation_request", None)
+    raw = None if gen_req is None else gen_req._prompt_int32_bytes()
+    if raw is None or len(raw) != 4 * len(prompt_token_ids):
+        import numpy as np
+        raw = np.asarray(prompt_token_ids, dtype=np.int32).tobytes()
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _relayed_prompt_token_ids(request: ChatCompletionRequest) -> Any:
+    """The prompt the orchestrator relayed from a context server, if any.
+
+    Both chat paths read it so. ``prompt_token_ids_b64`` decodes to an int32
+    array, which the engine takes as is; ``prompt_token_ids`` is a list.
+    """
+    if request.prompt_token_ids is not None:
+        return request.prompt_token_ids
+    if not request.prompt_token_ids_b64:
+        return None
+    import numpy as np
+    return np.frombuffer(base64.b64decode(request.prompt_token_ids_b64),
+                         dtype=np.int32).copy()
+
 # yapf: enable
 
 TIMEOUT_KEEP_ALIVE = 5  # seconds.
@@ -1221,7 +1276,8 @@ class OpenAIServer:
         app.state.ops_serving_system = SystemServing(
             model=self.model,
             health_probe=self._health_probe,
-            readiness_probe=self._frontend_is_ready)
+            readiness_probe=self._frontend_is_ready,
+            model_metadata=self._get_model_metadata)
         caps = ServerCapabilities.for_role(self.server_role)
         if caps.role_group is RoleGroup.LLM:
             # Forwarded batches must win over the local router on attached frontends.
@@ -2284,6 +2340,12 @@ class OpenAIServer:
             return Response(status_code=500,
                             content=f"Generation health check failed: {str(e)}")
 
+    def _get_model_metadata(self) -> Optional[Dict[str, Any]]:
+        args = getattr(self.generator, "args", None)
+        if args is None:
+            return None
+        return {"speculative_config": speculative_config_info(args)}
+
     async def get_iteration_stats(self) -> JSONResponse:
         # Without iteration stats the engine produces none, so there is
         # nothing to wait for.
@@ -3003,13 +3065,7 @@ class OpenAIServer:
                     await mm_coroutines
                     raise
 
-            # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
-            pre_tokenized_prompt: Any = request.prompt_token_ids
-            if pre_tokenized_prompt is None and request.prompt_token_ids_b64:
-                import numpy as np
-                pre_tokenized_prompt = np.frombuffer(base64.b64decode(
-                    request.prompt_token_ids_b64),
-                                                     dtype=np.int32).copy()
+            pre_tokenized_prompt: Any = _relayed_prompt_token_ids(request)
 
             rendered_prompt = None
             mm_data: Any = None
@@ -3224,6 +3280,7 @@ class OpenAIServer:
                         or get_request_conversation_id(request), preprocess)
                 generate_inputs = await self._run_input_processor(preprocess)
 
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=generate_inputs,
                 sampling_params=sampling_params,
@@ -3238,6 +3295,7 @@ class OpenAIServer:
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3268,13 +3326,9 @@ class OpenAIServer:
                 # int32 buffer (one string) so the disagg orchestrator relays it
                 # without materializing the int list on its event loop. The encode
                 # runs here on the context worker (1-of-N), not the orchestrator.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 return response
         except DialectNeutralError:
@@ -3763,9 +3817,11 @@ class OpenAIServer:
             # Reuse pre-tokenized harmony tokens when forwarded by an upstream
             # context worker (disaggregated serving). Otherwise, run the
             # Harmony adapter on the request messages.
+            harmony_tokens = _relayed_prompt_token_ids(request)
             try:
-                harmony_tokens = tokenize_harmony_chat_request(
-                    request, harmony_adapter=self.harmony_adapter)
+                if harmony_tokens is None:
+                    harmony_tokens = tokenize_harmony_chat_request(
+                        request, harmony_adapter=self.harmony_adapter)
             except Exception:
                 logger.error("messages_dict: %s", request.messages)
                 logger.error("tools: %s", request.tools)
@@ -3823,8 +3879,11 @@ class OpenAIServer:
                 request, raw_request)
 
             # Generate
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
-                inputs=harmony_tokens,
+                # An int32 array, decoded from base64, goes in as token ids.
+                inputs=harmony_tokens if isinstance(harmony_tokens, list) else
+                {"prompt_token_ids": harmony_tokens},
                 sampling_params=sampling_params,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
@@ -3836,6 +3895,7 @@ class OpenAIServer:
                 trace_headers=trace_headers,
                 kv_hints=request.kv_hints,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3854,6 +3914,11 @@ class OpenAIServer:
             else:
                 response = await self._create_chat_response(
                     promise, postproc_params, raw_request, disaggregated_params)
+                # Context-only: the same base64 relay as the chat path.
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
+                    response.prompt_token_ids = None
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
@@ -3932,9 +3997,7 @@ class OpenAIServer:
             # A postprocessing worker's result has no prompt token ids, and the
             # context-only handoff needs them, so take them from the promise as
             # the chat path does.
-            if (request.disaggregated_params is not None
-                    and request.disaggregated_params.request_type
-                    == "context_only"):
+            if is_context_only_disagg_params(request.disaggregated_params):
                 response.prompt_token_ids = promise.prompt_token_ids
             if not is_context_only_disagg_params(request.disaggregated_params):
                 response = redact_response_opaque_state(response)
@@ -4163,6 +4226,7 @@ class OpenAIServer:
                 request.disaggregated_params)
             conversation_params = to_llm_conversation_params(
                 request.conversation_params)
+            relays_b64 = _relays_prompt_token_ids_b64(request)
             promise = self.generator.generate_async(
                 inputs=input_tokens,
                 sampling_params=sampling_params,
@@ -4172,6 +4236,7 @@ class OpenAIServer:
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _keep_prompt_int32=relays_b64,
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4200,13 +4265,9 @@ class OpenAIServer:
                 response = await create_response(promise, postproc_params)
                 # Context-only: the orchestrator may ask for the prompt as a
                 # base64 int32 buffer, as on the chat path.
-                if (request.disaggregated_params is not None and
-                        request.disaggregated_params.return_prompt_token_ids_b64
-                        and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                if relays_b64 and response.prompt_token_ids is not None:
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 # by_alias: e.g. text.format.schema goes out under its wire name.
                 return JSONResponse(content=response.model_dump(by_alias=True))

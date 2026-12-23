@@ -23,17 +23,25 @@ long session keeps appending turns until it overflows the context window.
 import base64
 import json
 import struct
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
+from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve.api.anthropic.api_router import anthropic_messages
 from tensorrt_llm.serve.openai_disagg_service import _ctx_usage_info
 from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatCompletionResponseChoice,
+    ChatMessage,
+    DisaggregatedParams,
     PromptTokensDetails,
     ResponsesRequest,
     ResponseUsage,
@@ -308,8 +316,15 @@ async def _render(*, conversation, add_generation_prompt, **kwargs):
 class _FinishedGeneration:
     """What the engine hands back for a request: finished, one output, one step."""
 
-    def __init__(self, prompt_token_ids, disaggregated_params=None, cached_tokens=_CACHED_TOKENS):
+    def __init__(
+        self,
+        prompt_token_ids,
+        disaggregated_params=None,
+        cached_tokens=_CACHED_TOKENS,
+        generation_request: GenerationRequest | None = None,
+    ):
         self.id = self.request_id = 1
+        self._generation_request = generation_request
         self.prompt_token_ids = prompt_token_ids
         self.cached_tokens = cached_tokens
         self.outputs = [
@@ -349,11 +364,15 @@ def _serve(
     cached_tokens=_CACHED_TOKENS,
     allow_request_chat_template=False,
     cache_transceiver_config: CacheTransceiverConfig | None = None,
+    calls: list[dict[str, Any]] | None = None,
+    attach_request: Callable[[list[int], dict[str, Any]], GenerationRequest] | None = None,
 ):
     """Chat, Messages and Responses routes of one server.
 
     Returns (client, prompts sent to the engine). ``cached_tokens`` is the engine's count of
-    reused prompt tokens, or a function of the prompt token ids that gives it.
+    reused prompt tokens, or a function of the prompt token ids that gives it. ``calls``, if
+    given, collects the other keyword arguments of each engine call. ``attach_request``, if given,
+    builds the request that each result holds, from the prompt ids and those arguments.
     """
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -363,6 +382,8 @@ def _serve(
     prompts = []
 
     def generate_async(*, inputs, disaggregated_params=None, **kwargs):
+        if calls is not None:
+            calls.append(kwargs)
         if isinstance(inputs, dict):
             raw_ids = inputs.get("prompt_token_ids")
             if raw_ids is not None:
@@ -373,7 +394,10 @@ def _serve(
             ids = list(inputs)
         prompts.append(ids)
         cached = cached_tokens(ids) if callable(cached_tokens) else cached_tokens
-        return _FinishedGeneration(ids, disaggregated_params, cached_tokens=cached)
+        request = None if attach_request is None else attach_request(ids, kwargs)
+        return _FinishedGeneration(
+            ids, disaggregated_params, cached_tokens=cached, generation_request=request
+        )
 
     model_config = type("ModelConfig", (), {"model_type": model_type, "vocab_size": 1024})()
     server = make_stub_openai_server(
@@ -775,3 +799,227 @@ def test_kimi_k3_leaves_out_its_channel_opener_on_both_routes(tmp_path, text_onl
         "<|open|>response<|sep|>",
     )
     assert responses[0] == chat[0] == len(chat_prompt) - 3
+
+
+@pytest.mark.parametrize(
+    ("route", "as_b64", "stream", "request_type"),
+    [
+        (route, *case)
+        for route in ("/v1/chat/completions", "/v1/responses")
+        for case in (
+            (True, False, "context_only"),  # relayed
+            (False, False, "context_only"),  # no base64 asked
+            (True, True, "context_only"),  # streamed
+            (True, False, "generation_only"),  # no prompt to relay
+        )
+    ]
+    # Any letter case, on both routes: the engine reads request_type so.
+    + [(route, True, False, "CONTEXT_ONLY") for route in ("/v1/chat/completions", "/v1/responses")],
+)
+def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
+    serve: Callable[..., tuple[Any, list[list[int]]]],
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    as_b64: bool,
+    stream: bool,
+    request_type: str,
+) -> None:
+    """Only a relayed context response keeps its prompt's int32 bytes, and its relay reuses them.
+
+    Only a context-only response carries the prompt, and only a non-streamed one carries it as
+    base64. The engine's result holds the real request the route built, pickled once as on
+    submission. So a relayed response sends the request's bytes, with no list conversion.
+    """
+    import numpy as np
+
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    def attach_request(prompt: list[int], kwargs: dict[str, Any]) -> GenerationRequest:
+        request = GenerationRequest(
+            prompt_token_ids=prompt,
+            sampling_params=SamplingParams(max_tokens=1),
+            keep_prompt_int32=kwargs["_keep_prompt_int32"],
+        )
+        request.__getstate__()  # submitting pickles it once
+        return request
+
+    calls = []
+    client, prompts = serve(
+        "qwen3",
+        calls=calls,
+        attach_request=attach_request,
+        cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT"),
+    )
+
+    body = {
+        "model": "test-model",
+        "stream": stream,
+        "disaggregated_params": {
+            "request_type": request_type,
+            "return_prompt_token_ids_b64": as_b64,
+        },
+    }
+    if route == "/v1/responses":
+        body.update(input=_QUESTION, store=False)
+    else:
+        body.update(messages=[{"role": "user", "content": _QUESTION}])
+    conversions = []
+    asarray = np.asarray
+    monkeypatch.setattr(
+        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
+    )
+    response = client.post(route, json=body)
+
+    relayed = as_b64 and not stream and request_type.lower() == "context_only"
+    assert response.status_code == 200, response.text
+    assert [call["_keep_prompt_int32"] for call in calls] == [relayed]
+    if not stream:
+        payload = response.json()
+        assert bool(payload.get("prompt_token_ids_b64")) is relayed
+        if relayed:
+            # The relayed bytes are the prompt the engine got, and they replace the list.
+            (prompt,) = prompts
+            sent = base64.b64decode(payload["prompt_token_ids_b64"])
+            assert struct.unpack(f"<{len(prompt)}i", sent) == tuple(prompt)
+            assert payload.get("prompt_token_ids") is None
+            assert conversions == []  # the relay sent the request's bytes as they are
+
+
+def _harmony_server(tmp_path, generate_async: Callable[..., Any], rendered: list[int]) -> Any:
+    """A server for the harmony chat path, whose adapter renders any conversation as ``rendered``.
+
+    Harmony's output parser needs the model's vocabulary, so a stub post-processor builds the
+    response, with the request type of the result it gets.
+    """
+    model_config = type("ModelConfig", (), {"model_type": "gpt_oss", "vocab_size": 1024})()
+    server = make_stub_openai_server(tmp_path, "test-model", model_config, generate_async)
+    assert isinstance(server.generator, SimpleNamespace)
+    server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
+    server.harmony_adapter = SimpleNamespace(
+        get_stop_tokens=lambda: [2],
+        openai_to_harmony_tokens=lambda *args, **kwargs: list(rendered),
+    )
+
+    def respond(promise, postproc_params):
+        params = promise.outputs[0].disaggregated_params
+        return ChatCompletionResponse(
+            model="test-model",
+            usage=UsageInfo(prompt_tokens=1, completion_tokens=1),
+            choices=[
+                ChatCompletionResponseChoice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content="Four."),
+                    finish_reason="stop",
+                    disaggregated_params=DisaggregatedParams(request_type=params.request_type),
+                )
+            ],
+        )
+
+    server._postproc = SimpleNamespace(apply=respond)
+    server.await_disconnected = AsyncMock()
+    server._extract_metrics = AsyncMock()
+    return server
+
+
+@pytest.mark.parametrize(
+    ("as_b64", "stream", "request_type"),
+    [
+        (True, False, "context_only"),  # relayed
+        (False, False, "context_only"),  # no base64 asked
+        (True, True, "context_only"),  # streamed
+        (True, False, "generation_only"),  # no prompt to relay
+        (True, False, "CONTEXT_ONLY"),  # any letter case
+    ],
+)
+def test_the_harmony_chat_path_keeps_and_relays_a_context_prompt_as_the_chat_path_does(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    as_b64: bool,
+    stream: bool,
+    request_type: str,
+) -> None:
+    """The harmony chat path keeps a relayed context prompt's int32 bytes, and relays them.
+
+    As on the other chat path, only a non-streamed context response asked for base64 keeps them,
+    and its relay sends the bytes of the request the route built, with no list conversion.
+    """
+    import asyncio
+
+    import numpy as np
+
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    prompt = list(range(1, 65))
+    calls = []
+
+    def generate_async(*, inputs, disaggregated_params=None, **kwargs):
+        calls.append(kwargs)
+        request = GenerationRequest(
+            prompt_token_ids=inputs,
+            sampling_params=SamplingParams(max_tokens=1),
+            keep_prompt_int32=kwargs["_keep_prompt_int32"],
+        )
+        request.__getstate__()  # submitting pickles it once
+        return _FinishedGeneration(inputs, disaggregated_params, generation_request=request)
+
+    server = _harmony_server(tmp_path, generate_async, prompt)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": _QUESTION}],
+        stream=stream,
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type, return_prompt_token_ids_b64=as_b64
+        ),
+    )
+    conversions = []
+    asarray = np.asarray
+    monkeypatch.setattr(
+        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
+    )
+    response = asyncio.run(server.chat_harmony(request, raw_request=None))
+
+    relayed = as_b64 and not stream and request_type.lower() == "context_only"
+    assert response.status_code == 200
+    assert [call["_keep_prompt_int32"] for call in calls] == [relayed]
+    if not stream:
+        payload = json.loads(response.body)
+        assert bool(payload.get("prompt_token_ids_b64")) is relayed
+        if relayed:
+            # The relayed bytes are the prompt the engine got, and they replace the list.
+            sent = base64.b64decode(payload["prompt_token_ids_b64"])
+            assert struct.unpack(f"<{len(prompt)}i", sent) == tuple(prompt)
+            assert payload.get("prompt_token_ids") is None
+            assert conversions == []  # the relay sent the request's bytes as they are
+
+
+def test_the_harmony_chat_path_serves_a_base64_relayed_prompt_as_int32_ids(tmp_path) -> None:
+    """A generation server's harmony path gives the engine the relayed ids as an int32 array.
+
+    As on the other chat path, the context server's ids decode from base64 once, into the array the
+    engine takes, and nothing is rendered: the adapter's ids would differ.
+    """
+    import asyncio
+
+    import numpy as np
+
+    prompt = [5, 4, 3, 2, 1]
+    seen = []
+
+    def generate_async(*, inputs, disaggregated_params=None, **kwargs):
+        seen.append(inputs)
+        return _FinishedGeneration(list(prompt), disaggregated_params)
+
+    server = _harmony_server(tmp_path, generate_async, [9, 9, 9])
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": _QUESTION}],
+        disaggregated_params=DisaggregatedParams(request_type="generation_only"),
+        prompt_token_ids_b64=base64.b64encode(struct.pack("<5i", *prompt)).decode(),
+    )
+    response = asyncio.run(server.chat_harmony(request, raw_request=None))
+
+    assert response.status_code == 200
+    (inputs,) = seen
+    assert list(inputs) == ["prompt_token_ids"]
+    assert inputs["prompt_token_ids"].dtype == np.int32
+    assert inputs["prompt_token_ids"].tolist() == prompt
