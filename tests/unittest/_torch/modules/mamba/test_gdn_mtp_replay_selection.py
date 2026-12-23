@@ -58,7 +58,9 @@ def test_shared_replay_family_includes_rubin(
     ],
     ids=["schedule", "acceptance-cutoff"],
 )
-def dynamic_spec(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def dynamic_spec(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> SimpleNamespace:
     monkeypatch.setattr(cache_manager, "get_sm_version", lambda: 100)
     monkeypatch.setattr(cache_manager, "is_gdn_replay_enabled", lambda: True)
     monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "1")
@@ -153,7 +155,9 @@ def test_v1_allows_gdn_replay_without_acceptance_cutoff(fixed_spec: SimpleNamesp
     )
 
     state = cache_manager.select_gdn_replay_state(
-        spec_config=fixed_spec, ssm_cache_dtype=torch.bfloat16, manager_cls=CppMambaHybridCacheManager
+        spec_config=fixed_spec,
+        ssm_cache_dtype=torch.bfloat16,
+        manager_cls=CppMambaHybridCacheManager,
     )
     assert isinstance(state, cache_manager.GDNCachedReplayState)
 
@@ -166,7 +170,9 @@ def test_disabled_acceptance_cutoff_allows_fixed_width_replay(fixed_spec: Simple
         conv_state_dtype=torch.bfloat16,
         ssm_state_dtype=torch.bfloat16,
     )
-    assert cache_manager._flashinfer_ring_replay_reason(layout, fixed_spec, replay_enabled=True) == (
+    assert cache_manager._flashinfer_ring_replay_reason(
+        layout, fixed_spec, replay_enabled=True
+    ) == (
         True,
         None,
     )
