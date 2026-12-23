@@ -22,7 +22,7 @@ def replica_slots_reference(
 ) -> torch.Tensor:
     """Compute flows from the excess over every contiguous ring segment ending at each owner."""
     counts = torch.bincount(ids.flatten().cpu().long(), minlength=256).tolist()
-    tile = 16 if first_fit and ids.shape[0] > 64 else 8
+    tile = 16 if first_fit else 8
     tiles = [(n + tile - 1) // tile for n in counts]
     local = 256 // ranks
     load = [sum(tiles[local * r : local * (r + 1)]) for r in range(ranks)]

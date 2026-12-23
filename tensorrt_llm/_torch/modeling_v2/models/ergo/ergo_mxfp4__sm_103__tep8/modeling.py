@@ -133,7 +133,12 @@ class DecodeTarget(PagedTarget):
 
                     self._balance_plan = (
                         BalancedSlotPlan.build(device),
-                        DecodeExpertPlan.build(device, d.local_slots, enable_pdl=True),
+                        DecodeExpertPlan.build(
+                            device,
+                            d.local_slots,
+                            enable_pdl=True,
+                            balanced_rows=self._balance_rows[-1],
+                        ),
                     )
             ready = True
         finally:
