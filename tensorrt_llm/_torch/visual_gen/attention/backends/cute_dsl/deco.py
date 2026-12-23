@@ -24,8 +24,9 @@ Q head in place.
 forward_with_lse also returns the FP32 log-sum-exp [B, H, SQ] in natural log for Ring and
 Attention2D merges. The kernels write log2 units in [B, SQ, H] order. With Q/K smoothing,
 that LSE reflects centered K, so the backend adds q k_mean^T / sqrt(D). A delegated call
-computes LSE from FP32 scores. Ring and Attention2D reject key_padding_mask on sharded
-self-attention, so remote K/V blocks never receive a rank-local padding mask.
+computes LSE from FP32 scores. Ring rejects key_padding_mask on sharded self-attention and
+Attention2D rejects key_padding_mask on all calls, so remote K/V blocks never receive a
+rank-local padding mask.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
 and those of all valid text/audio rows by the remaining weight. A single valid group gets

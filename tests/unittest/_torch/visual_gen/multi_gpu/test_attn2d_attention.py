@@ -417,7 +417,7 @@ def _logic_attn2d_fa4_replicated_kv_unequal_lengths(rank, world_size):
 
 
 def _logic_attn2d_invalid_mask(rank, world_size):
-    """Attention2DAttention raises ValueError for non-FULL attention mask."""
+    """Attention2DAttention raises ValueError for non-FULL attention mask or key_padding_mask."""
     row_size, col_size = 2, 2
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
 
@@ -681,7 +681,7 @@ class TestAttn2DAttention:
         )
 
     def test_attn2d_invalid_mask_raises(self):
-        """CAUSAL mask raises ValueError (only FULL is supported)."""
+        """CAUSAL mask or key_padding_mask raises ValueError."""
         run_test_in_distributed(world_size=4, test_fn=_logic_attn2d_invalid_mask, use_cuda=True)
 
 

@@ -1852,8 +1852,9 @@ def test_deco_delegates_unsupported_calls(
     assert len(notes) == 1 and "torch.float32" in notes[0]
 
     # Delegated forward_with_lse computes FP32 LSE over the exact keys read by VANILLA:
-    # causal rows across LSE_CHUNK_ROWS chunks, padded self-attention, holed/empty cross masks,
-    # and grouped K/V heads. Padded query rows and rows without valid keys get -inf.
+    # causal rows across LSE_CHUNK_ROWS and LSE_CHUNK_SCORES chunks, padded self-attention,
+    # holed/empty cross masks, and grouped K/V heads. Padded query rows and rows without valid
+    # keys get -inf.
     lse_seq_len = deco_backend.LSE_CHUNK_ROWS + 300
     pos = torch.arange(lse_seq_len, device=device)
     for case in ("causal", "padded", "cross", "grouped"):

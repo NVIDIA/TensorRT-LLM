@@ -1405,6 +1405,7 @@ class Attention2DAttention(AttentionBackend):
         Forward pass with Attention2D sequence parallelism.
 
         q: [B, S_q/P, H_q, D].  k/v: [B, S_kv/P, H_kv, D].
+        Supports FULL attention mask only; key_padding_mask is not supported.
         """
         B, shard_seq_q, H_q, D = q.shape
         _, shard_seq_kv, H_kv, D_kv = k.shape
@@ -1732,6 +1733,7 @@ class RingAttention(AttentionBackend):
             raise NotImplementedError(
                 f"RingAttention only supports FULL attention mask, got {attention_mask}."
             )
+        # Remote rotating K/V shards cannot share a rank-local key_padding_mask.
         if kwargs.get("key_padding_mask") is not None:
             raise NotImplementedError("RingAttention does not support key_padding_mask.")
 

@@ -58,8 +58,9 @@ Compensation (the switches of prepare; workspace_size takes rank, bases, qk and 
     * A pair (rank, rows, basis) is a tuple or a list of two.
 
 LSE (attention: lse):
-    * FP32 [B, SQ, H], contiguous on the device of q: the log2 LSE of every query row, log2 sum_j 2^(log2(e) s_j)
-      over its valid keys, s = q k^T / sqrt(128). Ring and Attention2D parallelism merge partial outputs with it.
+    * FP32 [B, SQ, H], contiguous on the device of q and disjoint from out: the log2 LSE of every query row,
+      log2 sum_j 2^(log2(e) s_j) over its valid keys, s = q k^T / sqrt(128). Ring and Attention2D parallelism merge
+      partial outputs with it.
     * It is that of the weights the output was normalized with (the P of the kernel), less the mean landing bias of
       the kernel (constants.LSE_LANDING_BIAS_LOG2, LSE_LANDING_BIAS_LOG2_NVFP4). A merge through it is exact for the
       kernel's own output. A query row past the valid query length, or a row without a valid key, gets -inf; its
@@ -514,8 +515,8 @@ def attention(
     """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, SQ, H, 128] on their device at
     a 256-byte aligned address. rescale_threshold: T of the online softmax, one of rescale_thresholds(pv) (None: the
     first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades.
-    lse: None, or contiguous FP32 [B, SQ, H] on that device, filled with the log2 LSE of every query row (module
-    docstring)."""
+    lse: None, or contiguous FP32 [B, SQ, H] on that device disjoint from out, filled with the log2 LSE of every
+    query row (module docstring)."""
     if not isinstance(operands, Operands):
         raise ValueError("operands is not a result of prepare")
     offered = RESCALE_THRESHOLDS[operands.pv]

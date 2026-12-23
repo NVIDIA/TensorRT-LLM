@@ -202,7 +202,7 @@ def _logic_ring_vs_standard(rank, world_size):
 
 
 def _logic_ring_invalid_mask(rank, world_size):
-    """RingAttention rejects non-FULL masks for self-attention."""
+    """RingAttention rejects non-FULL masks and key_padding_mask for self-attention."""
     ring_size, ulysses_size = world_size, 1
     device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
     ring_pg, _ = _cp_ulysses_mesh_groups(ring_size, ulysses_size)
