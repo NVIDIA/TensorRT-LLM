@@ -819,6 +819,7 @@ private:
     //! changed and the slow path still sees the original state.
     [[nodiscard]] bool _canShortcutCapacity(int capacity) const;
     [[nodiscard]] bool _canShortcutHistoryLength(int historyLength) const;
+    //! Use the detached decision when the request ID may already belong to a new request.
     bool _statsExcluded() const;
     bool _shouldRecordManagerStats() const;
     bool _shouldRecordRequestStats() const;

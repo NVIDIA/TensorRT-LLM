@@ -13959,8 +13959,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def _run_prefetch(
         self,
         prefetch: _ContextPrefetch,
-        scope,
-        tokens,
+        scope: ReuseScope,
+        tokens: Sequence[TokenIdExt],
         locality_domain_id: int | None = None,
     ) -> None:
         """Run one lookup. The executor thread settles unused reservations."""

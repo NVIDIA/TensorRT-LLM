@@ -1176,7 +1176,9 @@ bool KvCache::prefetch(CacheLevel target, BackgroundPrefetch* background)
                 = storageMgr.prefetch(destination, allPages, localityDomainId(), background);
             // Count actual I/O even when a prefetch contributes no demand samples.
             if (diskBlocksMigrated > 0 && mManager->config().enableStats && !mManager->isStatsExcluded(id))
+            {
                 mManager->recordDiskPrefetchBlocks(diskBlocksMigrated);
+            }
         }
     }
     catch (OutOfPagesError const&)

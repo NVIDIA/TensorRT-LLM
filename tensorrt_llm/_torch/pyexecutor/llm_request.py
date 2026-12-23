@@ -1273,6 +1273,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # flag is cleared when replay or a prefix wait requires a fresh probe.
         self.py_uncached_prefill_from_probe = False
         self.py_uncached_prefill_probed = False
+        # Only schedulers that retain state allocate an identity token. It
+        # survives recompute, while a new request can reuse the numeric ID.
+        self.py_scheduler_lifetime: object | None = None
+        self.py_demote_epoch: object | None = None
         # Held batch-wait iterations; set past limit on release.
         self.py_batch_wait_iters = 0
         self.py_original_end_id = self.py_end_id

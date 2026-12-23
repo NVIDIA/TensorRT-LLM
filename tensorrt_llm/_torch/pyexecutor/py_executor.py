@@ -155,7 +155,7 @@ from .hang_detector import (HangDetector, distributed_warmup_guard,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
 from .iteration_stats import IterationStatsRecord
-from .kv_cache.host_helper import RELEASE
+from .kv_cache.host_helper import RELEASE, KvHostHelper
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
@@ -15290,7 +15290,10 @@ class PyExecutor:
             sched = sched.scheduler
         return sched if isinstance(sched, KVCacheV2Scheduler) else None
 
-    def _build_v2_reuse_clear_callback(self, clear_routes):
+    def _build_v2_reuse_clear_callback(
+        self,
+        clear_routes: Optional[Callable[[],
+                                        None]]) -> Optional[Callable[[], None]]:
         """Return an ``on_cleared`` callback for V2 prefix-cache resets, or None when unneeded."""
         v2_scheduler = self._inner_v2_scheduler()
         clear_records = (v2_scheduler.clear_demote_prompt_records
@@ -15326,7 +15329,7 @@ class PyExecutor:
                 yield req
 
     @contextmanager
-    def _kv_host_helper_scope(self):
+    def _kv_host_helper_scope(self) -> Iterator[Optional[KvHostHelper]]:
         """Keep deferred closes and background KV work inside the overlap loop.
 
         Stops the helper here only on a normal exit. On an exception,
@@ -15357,7 +15360,7 @@ class PyExecutor:
             if self._defer_generation_only_release:
                 self.kv_cache_manager.enable_deferred_close(False)
 
-    def _start_kv_host_helper(self):
+    def _start_kv_host_helper(self) -> Optional[KvHostHelper]:
         """Start the KV cache manager's host helper for the overlap loop, or None."""
         if not self._is_kv_manager_v2:
             return None

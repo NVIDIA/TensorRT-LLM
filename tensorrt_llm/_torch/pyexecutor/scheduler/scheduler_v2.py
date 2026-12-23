@@ -1610,7 +1610,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # ---- Main scheduling loop ----
 
-    def _retry_blocked_decode(self, req, inflight_request_ids) -> bool:
+    def _retry_blocked_decode(self, req: LlmRequest, inflight_request_ids: set[int]) -> bool:
         # Only the blocked cohort has a retry deadline. Avoid crossing into
         # the bindings for every other request in the sort key.
         pool = self._kv_retries.get(getattr(req, "py_scheduler_lifetime", None))
