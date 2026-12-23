@@ -2260,18 +2260,20 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         "On SM103, cost automatically uses a 256-row model tile from 512 planning rows per rank "
         "in each pass, even without a target.",
         status="prototype")
-    cost_target_batch_size: Optional[PositiveInt] = Field(
+    cost_min_batch_size_per_rank: Optional[PositiveInt] = Field(
         default=None,
+        strict=True,
         le=2**31 - 1,  # Match the executor batch size type (SizeType32).
         description=
-        "Requires planner='cost'. Set a lower bound in requests per EP rank only for round "
-        "max_migrations of the initial adaptation. None uses measured rows. "
+        "Requires planner='cost'. Specify a positive integer for the minimum planning batch per EP rank. "
+        "This lower bound applies only to round max_migrations of the initial adaptation. "
+        "Higher measured loads take precedence. None uses measured rows. "
         "An earlier deadline can freeze placement before this round. "
-        "A deadline without fresh rows skips planning. The target never applies during re-adaptation. "
+        "A deadline without fresh rows skips planning. The lower bound never applies during re-adaptation. "
         "Main uses one plus the draft length of rank zero's last counted forward. "
         "Other passes use their registered rows per request. "
-        "Leave unset if draft length varies or steady load is unknown. "
-        "An excessive target can increase migration work. Route counters and migration thresholds stay unchanged.",
+        "Leave this field unset if draft length varies or steady load is unknown. "
+        "A high minimum can increase migration work. Route counters and migration thresholds stay unchanged.",
         status="prototype")
     min_pos: int = Field(
         default=0,
@@ -2337,9 +2339,10 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         status="prototype")
 
     @model_validator(mode="after")
-    def _validate_cost_target(self) -> "MoeWarmupPlacementConfig":
-        if self.cost_target_batch_size is not None and self.planner != "cost":
-            raise ValueError("cost_target_batch_size requires planner='cost'")
+    def _validate_cost_min_batch_size(self) -> "MoeWarmupPlacementConfig":
+        if self.cost_min_batch_size_per_rank is not None and self.planner != "cost":
+            raise ValueError(
+                "cost_min_batch_size_per_rank requires planner='cost'")
         return self
 
 

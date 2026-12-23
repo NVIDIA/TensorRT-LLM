@@ -274,7 +274,7 @@ def _run_placement(gens: int, draft_len: int) -> None:
             interval_steps=1,
             max_migrations=_PHASES,
             planner="lpt" if gens == 25 else "cost",
-            cost_target_batch_size=None if gens == 25 else gens,
+            cost_min_batch_size_per_rank=None if gens == 25 else gens,
             min_rows=1,
             min_pos=2,
             decay=0.5,
@@ -706,7 +706,7 @@ def test_tile_cost_planning(monkeypatch: pytest.MonkeyPatch) -> None:
     assert mwp._tile_cost_params(103, 511.99)[0] == 0
     assert mwp._tile_cost_params(103, 512) == (256, 5.0, 0.014, 0.15)
 
-    # A single SM lookup selects both models with the target unset.
+    # A single SM lookup selects both models with the minimum unset.
     settings = MoeWarmupPlacementConfig(start_step=0, interval_steps=1, planner="cost")
     ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=2)
     ctrl._comm = MPI.COMM_SELF
@@ -735,7 +735,7 @@ def test_tile_cost_planning(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "target, rounds, done, readapts, draft_len, expected",
+    "minimum, rounds, done, readapts, draft_len, expected",
     [
         (None, 1, 0, 0, 1, 2),
         (512, 1, 0, 0, 0, 1024),
@@ -745,15 +745,15 @@ def test_tile_cost_planning(monkeypatch: pytest.MonkeyPatch) -> None:
         (256, 2, 1, 1, 3, 4),
     ],
 )
-def test_cost_target_batch_size(
-    target: Optional[int], rounds: int, done: int, readapts: int, draft_len: int, expected: int
+def test_cost_min_batch_size_per_rank(
+    minimum: Optional[int], rounds: int, done: int, readapts: int, draft_len: int, expected: int
 ) -> None:
     settings = MoeWarmupPlacementConfig(
         start_step=0,
         interval_steps=1,
         planner="cost",
         max_migrations=rounds,
-        cost_target_batch_size=target,
+        cost_min_batch_size_per_rank=minimum,
     )
     ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=2)
     # COMM_SELF models one rank with traffic and one idle rank.
@@ -779,7 +779,7 @@ def test_cost_target_batch_size(
     "done, readapts, fresh, expected",
     [(0, 0, 1, [4]), (1, 0, 1, [2048]), (1, 1, 1, [4]), (1, 0, 0, [])],
 )
-def test_cost_target_deadline(
+def test_cost_min_batch_deadline(
     monkeypatch: pytest.MonkeyPatch, done: int, readapts: int, fresh: int, expected: list[int]
 ) -> None:
     settings = MoeWarmupPlacementConfig(
@@ -788,7 +788,7 @@ def test_cost_target_deadline(
         deadline_step=2,
         max_migrations=2,
         planner="cost",
-        cost_target_batch_size=256,
+        cost_min_batch_size_per_rank=256,
         count_every_steps=2,
     )
     ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=2)
@@ -825,11 +825,11 @@ def test_cost_target_deadline(
 
 
 @pytest.mark.cpu_only
-def test_cost_target_passes_and_min_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cost_min_batch_passes_and_min_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = MoeWarmupPlacementConfig(start_step=0, interval_steps=1, planner="cost", min_rows=4)
-    assert settings.cost_target_batch_size is None
+    assert settings.cost_min_batch_size_per_rank is None
     ctrl = mwp.WarmupPlacementController(
-        settings.model_copy(update={"cost_target_batch_size": 256}), ep_rank=0, ep_size=2
+        settings.model_copy(update={"cost_min_batch_size_per_rank": 256}), ep_rank=0, ep_size=2
     )
     ctrl._comm = MPI.COMM_SELF
     ctrl._counting_since = 0

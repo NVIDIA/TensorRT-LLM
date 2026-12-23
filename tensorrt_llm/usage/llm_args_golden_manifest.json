@@ -1462,7 +1462,7 @@
     {
       "capture_policy": "int|none",
       "kind": "value",
-      "path": "moe_config.load_balancer.warmup_placement.cost_target_batch_size"
+      "path": "moe_config.load_balancer.warmup_placement.cost_min_batch_size_per_rank"
     },
     {
       "capture_policy": "int",

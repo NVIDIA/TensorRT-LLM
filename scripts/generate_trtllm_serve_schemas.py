@@ -625,10 +625,10 @@ def _serve_schema() -> dict:
             "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
         }
     )
-    # Mirror MoeWarmupPlacementConfig._validate_cost_target(), including the default LPT planner.
+    # Mirror MoeWarmupPlacementConfig._validate_cost_min_batch_size(), including the default LPT planner.
     schema["$defs"]["MoeWarmupPlacementConfig"].update(
         {
-            "if": _is_set_to("cost_target_batch_size", {"type": "integer"}),
+            "if": _is_set_to("cost_min_batch_size_per_rank", {"type": "integer"}),
             "then": _is_set_to("planner", {"const": "cost"}),
         }
     )

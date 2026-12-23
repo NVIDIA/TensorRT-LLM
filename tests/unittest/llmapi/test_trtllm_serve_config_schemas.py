@@ -1555,7 +1555,7 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
                     "min_rows": 1 << 20,
                     "min_pos": 2,
                     "planner": "cost",
-                    "cost_target_batch_size": 512,
+                    "cost_min_batch_size_per_rank": 512,
                     "decay": 0.5,
                     "min_round_gain": 0.5,
                     "count_every_steps": 4,
@@ -1576,13 +1576,19 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
                 valid,
             )
             for options, valid in [
-                ({"cost_target_batch_size": None}, True),
-                ({"cost_target_batch_size": 512}, False),
-                ({"planner": "lpt", "cost_target_batch_size": 512}, False),
-                ({"planner": "cost", "cost_target_batch_size": 0}, False),
-                ({"planner": "cost", "cost_target_batch_size": 2**31 - 1}, True),
-                ({"planner": "cost", "cost_target_batch_size": 2**31}, False),
-                ({"planner": "cost", "cost_target_batch_size": 10**400}, False),
+                ({"cost_min_batch_size_per_rank": None}, True),
+                ({"cost_min_batch_size_per_rank": 512}, False),
+                ({"planner": "lpt", "cost_min_batch_size_per_rank": 512}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": True}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": False}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": "512"}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 512.5}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": -1}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 1}, True),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 0}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 2**31 - 1}, True),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 2**31}, False),
+                ({"planner": "cost", "cost_min_batch_size_per_rank": 10**400}, False),
             ]
         ],
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
@@ -1633,6 +1639,16 @@ def test_load_balancer_schema_matches_runtime(
     else:
         with pytest.raises(ValueError):
             MoeConfig(load_balancer=load_balancer)
+
+
+def test_warmup_cost_minimum_rejects_integral_float() -> None:
+    from tensorrt_llm.llmapi.llm_args import MoeWarmupPlacementConfig
+
+    # JSON Schema treats 512.0 as an integer. The runtime requires an integer input.
+    with pytest.raises(ValueError, match="cost_min_batch_size_per_rank"):
+        MoeWarmupPlacementConfig.model_validate(
+            {**_WARMUP_PLACEMENT, "planner": "cost", "cost_min_batch_size_per_rank": 512.0}
+        )
 
 
 @pytest.mark.parametrize(

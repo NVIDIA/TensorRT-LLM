@@ -1448,7 +1448,7 @@ class WarmupPlacementController:
         """Reduce mean live rows over EP ranks and select one cost model per pass.
 
         Without live rows, use counted rows per step. Only initial round max_migrations
-        can raise the estimate to the configured target. The measured counters stay unchanged.
+        can raise the estimate to the configured minimum. The measured counters stay unchanged.
         """
         from mpi4py import MPI
 
@@ -1460,7 +1460,7 @@ class WarmupPlacementController:
         total = np.empty_like(local)
         self._comm.Allreduce(local, total, op=MPI.SUM)
         steps = max(1, step - self._counting_since)
-        target = self.settings.cost_target_batch_size
+        min_batch_per_rank = self.settings.cost_min_batch_size_per_rank
         final_initial_round = (
             self.migrations_done == self.settings.max_migrations - 1 and self._readapt_count == 0
         )
@@ -1474,10 +1474,10 @@ class WarmupPlacementController:
                 if first is not None:
                     counted = int(glob[first.index, : first.num_experts].sum()) // first.top_k
                 fwd = counted / steps
-            if target is not None and final_initial_round:
+            if min_batch_per_rank is not None and final_initial_round:
                 rpr = 1 + self._draft_len if pid == 0 else self._rows_per_request[pid]
                 assert rpr is not None
-                fwd = max(fwd, float(target * rpr * self.ep_size))
+                fwd = max(fwd, float(min_batch_per_rank * rpr * self.ep_size))
             params = _tile_cost_params(sm, fwd / self.ep_size)
             costs[pid] = _PassCost(fwd, _tile_weight_fn(a, b, params), params[0])
         if self.ep_rank == 0:
