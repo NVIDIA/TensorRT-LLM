@@ -235,7 +235,10 @@ verification. Batch sizes count requests per rank after graph padding.
   Local routing can change the order of nearly tied experts.
   Other batches use the gathered path. For 7–12 requests, the residual
   kernel can prepare the MXFP8 inputs for this exchange.
-  For 5–7 requests, a specialized kernel handles 512-token sliding attention.
+
+The two layouts share a kernel for 512-token sliding attention. TP8 uses
+it for 5–10 requests per rank and DP16 for 2–9. Other batch sizes keep the
+regular attention path.
 
 ### DSpark
 

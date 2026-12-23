@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
@@ -16,6 +16,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 from ...kernels.paged_verify_launch import HEAD_DIM, PAGE, QUERY_ROWS
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
@@ -23,7 +24,13 @@ class SlidingAttention:
     """Prepare the launch at load and bind each manager's BF16 target pools on first use."""
 
     def __init__(
-        self, device: torch.device, enable_pdl: bool, *, kv_heads: int = 1, splits: int = 7
+        self,
+        device: torch.device,
+        enable_pdl: bool,
+        *,
+        kv_heads: int = 1,
+        splits: int = 7,
+        heads_per_kv: int | None = None,
     ) -> None:
         import cutlass
         import cutlass.cute as cute
@@ -31,7 +38,7 @@ class SlidingAttention:
 
         from ...kernels.sliding_attention import WINDOW, ErgoSlidingAttentionKernel
 
-        kernel = ErgoSlidingAttentionKernel(enable_pdl, kv_heads, splits)
+        kernel = ErgoSlidingAttentionKernel(enable_pdl, kv_heads, splits, heads_per_kv)
         self.heads = kernel.heads_per_kv * kv_heads
         self.kv_heads = kv_heads
         self.window = WINDOW
@@ -130,7 +137,35 @@ class ErgoSlidingAttention(OpWrapper):
         Cell(why="only the final window has live pages", spec=dict(length=327680)),
         Cell(why="six splits per KV head on an attention-DP rank", spec=dict(length=548, batch=5)),
         Cell(why="five splits per KV head with a padded request", spec=dict(length=519, batch=7)),
+        Cell(
+            why="two splits with multiple softmax blocks and a cross-page append",
+            spec=dict(length=548, batch=8, splits=2),
+        ),
+        Cell(
+            why="eight queries per KV head on a TP8 rank with a cross-page append",
+            spec=dict(length=545, batch=10, kv_heads=1, splits=7),
+        ),
     )
+
+    def bind_verify(
+        self,
+        plans: Mapping[int, SlidingAttention],
+        md: TrtllmAttentionMetadata,
+        fallback: Callable,
+    ) -> Callable:
+        """Only captured, uniform verification steps can use a precompiled sliding plan."""
+        plan = plans.get(md.num_seqs)
+        if (
+            plan is None
+            or not md.is_cuda_graph
+            or md.num_contexts
+            or md.is_spec_dec_tree
+            or md.num_tokens != md.num_seqs * QUERY_ROWS
+        ):
+            return fallback
+        return plan.bind(
+            md.kv_cache_manager, md.kv_cache_block_offsets, md.kv_lens_cuda_runtime[: md.num_seqs]
+        )
 
     def __call__(
         self,
@@ -175,7 +210,12 @@ class ErgoSlidingAttention(OpWrapper):
         )
         assert qkv.dtype == out.dtype == pool.dtype == torch.bfloat16
         b = lengths.numel()
-        assert b == 1 if plan.kv_heads == 1 else 5 <= b <= 7
+        if plan.heads == 4:
+            assert b == 1
+        elif plan.heads == 8:
+            assert 5 <= b <= 10
+        else:
+            assert 2 <= b <= 9
         for tensor, heads in ((qkv, plan.heads + 2 * plan.kv_heads), (out, plan.heads)):
             assert tensor.shape == (b * QUERY_ROWS, heads * HEAD_DIM)
             assert tensor.stride(1) == 1 and tensor.stride(0) >= tensor.size(1)

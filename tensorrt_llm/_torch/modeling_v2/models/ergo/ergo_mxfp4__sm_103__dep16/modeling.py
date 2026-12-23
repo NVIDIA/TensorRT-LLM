@@ -27,7 +27,7 @@ from ..core import (
 )
 from ..core import StagedPrefillTarget as PrefillTarget
 from ..kernels.paged_verify_launch import QUERY_ROWS
-from ..ops.attention.ergo_sliding_attention import SlidingAttention
+from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
 from ..ops.moe.ergo_mxfp4_experts import DEP16_NARROW_TILE_BLOCKS, ergo_mxfp4_experts
 
 if TYPE_CHECKING:
@@ -102,28 +102,18 @@ class DecodeTarget(StagedDecodeTarget):
             and (d.heads_q, d.heads_kv, core.checkpoint.head_dim) == (64, 8, 128)
         ):
             device = core.w["final_norm"].device
+            plans = {
+                s: SlidingAttention(device, self._enable_pdl, kv_heads=8, splits=s)
+                for s in (2, 5, 6)
+            }
+            # Larger batches need fewer CTAs per head to share a wave on SM103.
             self._sliding = {
-                s: SlidingAttention(device, self._enable_pdl, kv_heads=8, splits=s) for s in (5, 6)
+                batch: plans[6 if batch <= 5 else 5 if batch <= 7 else 2] for batch in range(2, 10)
             }
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         global_attention, local = super()._step_attention(md)
-        if (
-            self._sliding
-            and md.is_cuda_graph
-            and not md.num_contexts
-            and not md.is_spec_dec_tree
-            and 5 <= md.num_seqs <= 7
-            and md.num_tokens == md.num_seqs * QUERY_ROWS
-        ):
-            # One cluster per KV head. The smaller batch leaves room for another split.
-            plan = self._sliding[6 if md.num_seqs == 5 else 5]
-            local = plan.bind(
-                md.kv_cache_manager,
-                md.kv_cache_block_offsets,
-                md.kv_lens_cuda_runtime[: md.num_seqs],
-            )
-        return global_attention, local
+        return global_attention, ergo_sliding_attention.bind_verify(self._sliding, md, local)
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
         # Stage MXFP8 for the large expert tile only when this rank dispatches its own rows.

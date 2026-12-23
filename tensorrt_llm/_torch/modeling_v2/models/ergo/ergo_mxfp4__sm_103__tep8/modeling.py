@@ -26,9 +26,11 @@ from ..core import (
     StagedPrefillTarget,
 )
 from ..kernels.paged_verify_launch import QUERY_ROWS
+from ..ops.attention.ergo_sliding_attention import SlidingAttention, ergo_sliding_attention
 from ..ops.moe.ergo_replica_slots import BALANCED_ROWS
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
 
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
@@ -82,6 +84,7 @@ class DecodeTarget(PagedTarget):
         bind_attention: Callable,
     ) -> None:
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
+        self._sliding: dict[int, SlidingAttention] = {}
         if self._collective is not None and self._replica_plan is None:
             self._prepare_projections(core, layers)
 
@@ -97,11 +100,16 @@ class DecodeTarget(PagedTarget):
             device = core.w["final_norm"].device
             self._shared_stream = torch.cuda.Stream(device=device)
             capacity = config.max_batch_size
+            graph_pdl = self._enable_pdl and config.use_cuda_graph
             if (
-                self._enable_pdl
-                and config.use_cuda_graph
-                and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0])
+                graph_pdl
+                and (capacity is None or capacity >= 5)
+                and core.window == 512
+                and (core.dims.heads_q, core.dims.heads_kv, core.checkpoint.head_dim) == (8, 1, 128)
             ):
+                plan = SlidingAttention(device, self._enable_pdl, heads_per_kv=8)
+                self._sliding = dict.fromkeys(range(5, 11), plan)
+            if graph_pdl and (capacity is None or capacity * QUERY_ROWS >= self._balance_rows[0]):
                 from ..kernels.small_projection import SharedProjectionPlan
 
                 self._shared_projection = SharedProjectionPlan.build(device, layers)
@@ -138,6 +146,12 @@ class DecodeTarget(PagedTarget):
             self._shared_projection = None
         if not all(balance for _, _, balance in votes):
             self._balance_plan = None
+
+    def _step_attention(
+        self, md: TrtllmAttentionMetadata, write_floors: tuple[int, ...] | None = None
+    ) -> tuple[Callable, Callable]:
+        global_attention, local = super()._step_attention(md, write_floors)
+        return global_attention, ergo_sliding_attention.bind_verify(self._sliding, md, local)
 
     def _expert_join_sms(self, rows: int, captured: bool, dp_sizes: list[int] | None) -> int:
         # Above the 64-row tile, pass the normalized MXFP8 rows directly to the experts.
