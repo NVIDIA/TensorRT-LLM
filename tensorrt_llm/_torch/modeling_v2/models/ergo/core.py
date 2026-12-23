@@ -612,6 +612,7 @@ class LayerTarget:
     _decode: bool
     _single_request_prefill = False
     _use_prefill_experts = False
+    _pdl_join_rows = range(0)
 
     def __init__(
         self,
@@ -918,6 +919,10 @@ class LayerTarget:
         expert_join_sms = self._expert_join_sms(num_tokens, captured)
         pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
         join_options = {"enable_pdl": True} if self._tp16_prefill and pdl else {}
+        # The collective and MXFP8 joins have their own dependency modes.
+        attn_opts = join_options
+        if captured and pdl and self._collective is not None and num_tokens in self._pdl_join_rows:
+            attn_opts = {"enable_pdl": True}
         projections = self._projections if captured and num_tokens == QUERY_ROWS else None
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
         projected = self._projected_attention(attn_metadata, x, pos)
@@ -999,7 +1004,7 @@ class LayerTarget:
                         eps,
                         dtype,
                         prefill_sms=self._prefill_sms,
-                        **join_options,
+                        **(attn_opts if not L.is_local and L.router is not None else join_options),
                     )
             # --- feed-forward
             next_norm = self._next_norm[i]

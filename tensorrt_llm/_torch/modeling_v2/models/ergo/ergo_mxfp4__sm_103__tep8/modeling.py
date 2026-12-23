@@ -69,6 +69,7 @@ class DecodeTarget(PagedTarget):
 
     _decode = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
+    _pdl_join_rows = _verify_rows
 
     def __init__(
         self,
