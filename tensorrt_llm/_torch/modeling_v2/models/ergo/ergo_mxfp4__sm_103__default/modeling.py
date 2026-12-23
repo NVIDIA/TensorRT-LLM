@@ -58,10 +58,11 @@ at most 16 rows, `ergo_mm` uses a small-batch GEMM. TP16 decode uses a CTA clust
 nine router rows. Other router projections use dot products for up to 15 rows and cuBLAS
 for larger inputs.
 
-Under attention DP the attention, the dense block and the shared expert are complete on the
-rank that holds the token, and only the routed experts cross ranks: the ranks' tokens are
-gathered (`comm/allgather`), every rank routes the whole set and runs its own experts over
-it, and `comm/reducescatter` sums the contributions back to the rank that owns each token.
+Under attention DP each rank owns its requests, including all their KV heads. The dense
+block and the shared expert run on that rank. An eight-rank context worker can distribute
+global attention by KV head when the histories are uneven. The owner collects the heads
+before the output projection. For routed experts, `comm/allgather` gathers all tokens.
+Each rank runs its experts. `comm/reducescatter` returns the sum to each token's owner.
 
 Speculative decoding is the engine's standalone DSpark: a drafter checkpoint of its own and
 the engine's worker, which verifies, accepts and drafts after this forward (the shell is a
@@ -1610,6 +1611,7 @@ class _StagedCore(ErgoMxfp4DefaultModelingV2):
                 [i for i, local in enumerate(self.is_local) if not local],
                 self.w["final_norm"].device,
                 self.dims.heads_kv,
+                share_heads=self.attention_dp and self.model_config.mapping.world_size == 8,
             )
         self._prefill = _StagedTarget(self, layers, tp_sum, decode=False, pages=pages)
         self._decode = _StagedTarget(self, layers, tp_sum, decode=True, pages=pages)
