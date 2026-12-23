@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.models.modeling_utils import module_name_matches
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     BaseQuantAttentionConfig,
@@ -143,13 +143,10 @@ def _is_quant_excluded(
     if not recipe.ignore:
         return False
     qualified = _qualified_module_name(component_name, module_name)
-    matcher = QuantConfig(exclude_modules=recipe.ignore)
-    if matcher.is_module_excluded_from_quantization(qualified):
+    if module_name_matches(qualified, recipe.ignore):
         return True
     if component_name and qualified.startswith(f"{component_name}."):
-        return matcher.is_module_excluded_from_quantization(
-            qualified.removeprefix(f"{component_name}.")
-        )
+        return module_name_matches(qualified.removeprefix(f"{component_name}."), recipe.ignore)
     return False
 
 

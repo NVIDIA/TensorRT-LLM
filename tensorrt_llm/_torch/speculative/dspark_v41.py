@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
+from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, ReusePolicy
@@ -20,6 +21,12 @@ if TYPE_CHECKING:
     from ..attention.backends.interface import AttentionMetadata
     from ..models.modeling_dspark_v41 import DSv41DSparkForCausalLM
     from ..pyexecutor.resource_manager import ResourceManager
+
+
+class _DraftMetadataHostBuffer(TypedDict):
+    event: torch.cuda.Event
+    indices: NotRequired[torch.Tensor]
+    values: NotRequired[torch.Tensor]
 
 
 class DSparkCopySite(device_copy.CopySiteEnum):
@@ -56,7 +63,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._chunking_ids: set[int] = set()
         # A suspended context can retain its draft pages after releasing its GPU slot.
         self._private_context_history = {}
-        self._draft_metadata_host_buffers = []
+        self._draft_metadata_host_buffers: list[_DraftMetadataHostBuffer] = []
         self._table_slots = None
         self._draft_updates_device = None
         self._draft_indices_device = None
@@ -440,7 +447,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         direct = private and not native and self._table_slots == slot_values
         count = sum(len(indices) for _, _, _, indices in updates) * (2 if direct else 1)
         if count:
-            host = next(
+            host: _DraftMetadataHostBuffer | None = next(
                 (item for item in self._draft_metadata_host_buffers if item["event"].query()), None
             )
             if host is None:

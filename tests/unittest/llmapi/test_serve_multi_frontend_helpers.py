@@ -1117,20 +1117,72 @@ def test_watchdog_counts_health_failures_only_after_the_launcher_answered(
     assert len(deaths) == 1 and "failed 2 consecutive" in str(deaths[0])
 
 
-def test_watchdog_notices_a_gone_launcher_process(tmp_path) -> None:
+@pytest.mark.parametrize("health_failures", [3, None])
+def test_watchdog_notices_a_gone_launcher_process(tmp_path, health_failures: int | None) -> None:
     deaths = []
 
     async def run() -> None:
         forwarder = LauncherForwarder(str(tmp_path / "none.sock"))
         try:
             # No process can have pid -1 as our parent: the launcher is gone.
-            watchdog = AttachedFrontendWatchdog(forwarder, -1, deaths.append, ppid_interval_s=0.01)
+            watchdog = AttachedFrontendWatchdog(
+                forwarder,
+                -1,
+                deaths.append,
+                ppid_interval_s=0.01,
+                health_failures=health_failures,
+            )
             await asyncio.wait_for(watchdog.run(), timeout=5)
         finally:
             await forwarder.close()
 
     asyncio.run(run())
     assert len(deaths) == 1 and "exited" in str(deaths[0])
+
+
+def test_watchdog_disables_periodic_health_probe_when_health_failures_is_none(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm.serve import multi_frontend
+
+    path = str(tmp_path / "launcher.sock")
+    deaths: list[BaseException] = []
+    launcher = _FakeLauncher(path, 503)
+    sleeps = 0
+    orig_sleep = asyncio.sleep
+
+    async def _bounded_sleep(_delay: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        await orig_sleep(0)
+        if sleeps >= 5:
+            raise asyncio.CancelledError
+
+    async def run() -> None:
+        forwarder = LauncherForwarder(path)
+        watchdog = AttachedFrontendWatchdog(
+            forwarder,
+            os.getppid(),
+            deaths.append,
+            ppid_interval_s=0.01,
+            health_interval_s=0.0,
+            health_failures=None,
+        )
+        try:
+            await asyncio.wait_for(watchdog.wait_until_ready(), timeout=5)
+            with monkeypatch.context() as mp:
+                mp.setattr(multi_frontend.asyncio, "sleep", _bounded_sleep)
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(watchdog.run(), timeout=5)
+        finally:
+            await forwarder.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        launcher.close()
+    assert launcher.health_hits == 1
+    assert not deaths
 
 
 def test_launcher_logs_an_attached_frontend_that_dies(monkeypatch) -> None:

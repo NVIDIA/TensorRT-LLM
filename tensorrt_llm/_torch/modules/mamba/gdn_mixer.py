@@ -7,7 +7,7 @@ import functools
 import math
 import os
 import weakref
-from typing import Any, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -91,6 +91,15 @@ from .layernorm_gated import RMSNorm as RMSNormGated
 from .layernorm_gated import rms_norm_gated_token_major
 from .mamba2_mixer import _cached_arange
 from .recurrent_state_cache import reset_recurrent_state_rows
+
+if TYPE_CHECKING:
+    from ...pyexecutor.kv_cache.mamba_cache_manager.common import (
+        BaseMambaCacheManager,
+        MambaLayerCache,
+    )
+    from ...pyexecutor.kv_cache.mamba_cache_manager.legacy import PythonMambaCacheManager
+    from ..fla.cache_manager import GDNLayerCache
+    from ..fla.inforward_snapshot import InforwardSnapshotHost
 
 # Shapes trtllm::gdn_verify covers besides the 128-wide heads (see gdnVerifyKernels.h).
 _FUSED_VERIFY_MIN_TOKENS = 2
@@ -1005,7 +1014,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             torch.log(A),
             requires_grad=False,
         )
-        self.A_log._no_weight_decay = True
+        setattr(self.A_log, "_no_weight_decay", True)
 
         self.norm = RMSNormGated(
             self.head_v_dim,
@@ -2164,7 +2173,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                         hoist_x=True,
                     )
                     mixed_qkv_d = mixed_qkv_d.transpose(1, 2).reshape(num_decode_tokens, -1)
-                verify_decode_inputs = (mixed_qkv_d, a_d, b_d)
+                verify_decode_inputs = (mixed_qkv_d, a_d, b_d, draft_token_num)
             else:
                 mixed_qkv_d = causal_conv1d_update(
                     mixed_qkv_d,
@@ -2265,7 +2274,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 )
 
         if verify_decode_inputs is not None:
-            mixed_qkv_d, a_d, b_d = verify_decode_inputs
+            mixed_qkv_d, a_d, b_d, draft_token_num = verify_decode_inputs
             attn_out_prefill = None
             if verify_prefill_inputs is not None:
                 query_p, key_p, value_p, g_p, beta_p, _ = verify_prefill_inputs
@@ -2932,7 +2941,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         ):
             return None
         mamba_metadata = attn_metadata.mamba_metadata
-        layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
+        manager: "BaseMambaCacheManager" = attn_metadata.kv_cache_manager
+        layer_cache: "MambaLayerCache | PythonMambaCacheManager.State" = manager.mamba_layer_cache(
+            self.layer_idx
+        )
         key = (
             num_contexts,
             mamba_metadata.query_start_loc.data_ptr(),
@@ -3092,7 +3104,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         #     has_initial_states = forward_batch.extend_prefix_lens > 0
 
         ### mamba2_mixer layer
-        layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
+        manager: "BaseMambaCacheManager" = attn_metadata.kv_cache_manager
+        layer_cache: "MambaLayerCache | PythonMambaCacheManager.State" = manager.mamba_layer_cache(
+            self.layer_idx
+        )
         conv_states = layer_cache.conv
         ssm_states = layer_cache.temporal
 
@@ -3119,10 +3134,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         kwargs = common._asdict()
         # forward_extend / forward_decode take is_target_verify as a named argument.
         is_target_verify = kwargs.pop("is_target_verify")
-        intermediate_conv_states = (
-            layer_cache.intermediate_conv_window if is_target_verify else None
-        )
-        intermediate_ssm_states = layer_cache.intermediate_ssm if is_target_verify else None
+        intermediate_conv_states = intermediate_ssm_states = None
+        if is_target_verify:
+            verify_cache: "GDNLayerCache | PythonMambaCacheManager.SpeculativeState" = layer_cache
+            intermediate_conv_states = verify_cache.intermediate_conv_window
+            intermediate_ssm_states = verify_cache.intermediate_ssm
         kwargs["mixed_qkv"] = mixed_qkv
         kwargs["a"] = a
         kwargs["b"] = b
@@ -3130,9 +3146,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         inforward_split = mamba_metadata.inforward_split if num_prefills > 0 else None
         if inforward_split is not None:
             kwargs["inforward_split"] = inforward_split
-            kwargs["inforward_stage"] = (
-                attn_metadata.kv_cache_manager.inforward_snapshot_stage_views(self.layer_idx)
-            )
+            host: "InforwardSnapshotHost" = attn_metadata.kv_cache_manager
+            kwargs["inforward_stage"] = host.inforward_snapshot_stage_views(self.layer_idx)
         if num_prefills > 0:
             state_workspace = self._get_prefill_state_workspace(attn_metadata, ssm_states)
             if state_workspace is not None and num_prefills > state_workspace[0].shape[0]:

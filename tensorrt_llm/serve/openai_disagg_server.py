@@ -586,7 +586,7 @@ class OpenAIDisaggServer:
         # The path the request was routed by. Request.url is built from the Host
         # header, which the client chooses, so its path can name another route.
         path = raw_req.scope["path"]
-        if (path, raw_req.method) not in _CLUSTER_STORAGE_ROUTES:
+        if (path, raw_req.method) not in _CLUSTER_STORAGE_ROUTES or not isinstance(self._coordinator, CoordinatorClient):
             return JSONResponse(status_code=404, content={"result": False})
         limit = self._disagg_cluster_storage.max_request_bytes()
         request_body = await read_body_within(raw_req, limit)
@@ -992,11 +992,15 @@ class OpenAIDisaggServer:
                        host: str,
                        port: int,
                        sockets: list[socket.socket] | None = None):
-        is_coordinator = isinstance(self._coordinator, DisaggCoordinatorService)
-        watcher = (self._fail_seat_waiters_at_shutdown
-                   if is_coordinator else None)
-        startup_failure = (None if is_coordinator else
-                           "Disaggregated fleet worker failed to start")
+        coordinator = self._coordinator
+        if isinstance(coordinator, DisaggCoordinatorService):
+            def watcher(server: uvicorn.Server):
+                return self._fail_seat_waiters_at_shutdown(server, coordinator)
+
+            startup_failure = None
+        else:
+            watcher = None
+            startup_failure = "Disaggregated fleet worker failed to start"
         await serve_uvicorn(
             self.app,
             host=host,
@@ -1008,8 +1012,8 @@ class OpenAIDisaggServer:
             propagate_task_error=False,
             startup_failure_message=startup_failure)
 
-    async def _fail_seat_waiters_at_shutdown(self,
-                                             server: uvicorn.Server) -> None:
+    async def _fail_seat_waiters_at_shutdown(self, server: uvicorn.Server,
+                                             coordinator: DisaggCoordinatorService) -> None:
         """Fail the requests waiting for a generation seat once shutdown begins.
 
         uvicorn's graceful shutdown waits for every request in flight, so the
@@ -1018,7 +1022,7 @@ class OpenAIDisaggServer:
         """
         while not server.should_exit:
             await asyncio.sleep(SHUTDOWN_POLL_S)
-        await self._coordinator.fail_seat_waiters()
+        await coordinator.fail_seat_waiters()
 
     async def _sync_server_clock(self, server: str):
         """ Sync the ctx/gen server's steady clock with the disagg-server's steady clock (in case NTP service is not running).

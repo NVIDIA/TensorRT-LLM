@@ -234,7 +234,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                 )
 
     async def openai_completion(
-        self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
+        self, request: CompletionRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
         if not await self.is_ready():
             raise RuntimeError("Cluster is not ready")
@@ -571,7 +571,10 @@ class OpenAIDisaggregatedService(OpenAIService):
             elif isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
                 # Relay the base64 token-id string verbatim (no int-list
                 # materialization on the orchestrator loop), else the int array.
-                if ctx_response.prompt_token_ids_b64 is not None:
+                if (
+                    isinstance(ctx_response, (ChatCompletionResponse, ResponsesResponse))
+                    and ctx_response.prompt_token_ids_b64 is not None
+                ):
                     request.prompt_token_ids = None
                     request.prompt_token_ids_b64 = ctx_response.prompt_token_ids_b64
                 else:

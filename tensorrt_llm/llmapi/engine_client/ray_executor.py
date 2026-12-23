@@ -17,7 +17,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 try:
     import ray
@@ -55,8 +55,12 @@ __all__ = [
 
 _MEMORY_OPERATION_TIMEOUT_S = 300.0
 
+if TYPE_CHECKING:
+    from ray.actor import ActorClass
+
 
 class RayExecutor(RpcExecutorMixin, GenerationExecutor):
+    _results: dict[int, GenerationResult]
 
     def __init__(self,
                  worker_kwargs: Dict,
@@ -187,10 +191,11 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             self.placement_group = placement_groups
 
         self.workers = []
+        worker_actor: "ActorClass" = RayWorkerWrapper
         for rank in range(self.world_size):
             pg = placement_groups[rank] if isinstance(
                 placement_groups, list) else placement_groups
-            worker = RayWorkerWrapper.options(
+            worker = worker_actor.options(
                 num_gpus=num_gpus,
                 runtime_env=runtime_env,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
