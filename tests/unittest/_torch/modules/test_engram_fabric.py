@@ -310,6 +310,37 @@ def test_disagg_fabric_roles(tmp_path: Path) -> None:
 
 
 @pytest.mark.cpu_only
+def test_one_sided_disagg_fabric(tmp_path: Path) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    shared = {"fabric_sharing": {"directory": str(tmp_path)}}
+    ctx_only = extract_disagg_cfg(
+        engram_config=shared,
+        context_servers={"tensor_parallel_size": 2},
+        generation_servers={"num_instances": 0},
+    )
+    (ctx,) = ctx_only.server_configs
+    fabric = ctx.other_args["engram_config"]["fabric_sharing"]
+    assert fabric["role"] == "ctx_import" and "num_export_shards" not in fabric
+
+    with pytest.raises(ValueError, match="num_export_shards"):
+        extract_disagg_cfg(
+            engram_config=shared,
+            context_servers={"num_instances": 0},
+            generation_servers={"tensor_parallel_size": 4},
+        )
+
+    gen_only = extract_disagg_cfg(
+        engram_config={"fabric_sharing": {"directory": str(tmp_path), "num_export_shards": 2}},
+        context_servers={"num_instances": 0},
+        generation_servers={"tensor_parallel_size": 4},
+    )
+    (gen,) = gen_only.server_configs
+    fabric = gen.other_args["engram_config"]["fabric_sharing"]
+    assert fabric["role"] == "gen_export" and fabric["num_export_shards"] == 2
+
+
+@pytest.mark.cpu_only
 def test_replica_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
     clock = Mock()

@@ -427,6 +427,8 @@ def _resolve_engram_sharing(context: dict, generation: dict) -> None:
 
     shards = None
     for role, worker in (("context", context), ("generation", generation)):
+        if worker.get("num_instances", 1) == 0:
+            continue
         runtime = EngramRuntimeConfig.model_validate(
             worker.get("engram_config") or {})
         if runtime.fabric_sharing is None:

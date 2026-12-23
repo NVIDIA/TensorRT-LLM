@@ -502,7 +502,9 @@ engram_config:
 - Set `num_export_shards` on generation workers to the context table parallelism.
   Context workers derive the count from their own Engram exchange group.
   A combined disaggregated configuration can use one top-level `engram_config` block.
-  Without context attention DP, the launcher can infer the generation shard count from the context TP size.
+  The launcher ignores workers with `num_instances: 0` when it resolves roles and shard counts.
+  For a generation-only launch, set `num_export_shards` explicitly.
+  With both workers active and no context attention DP, the launcher can infer the shard count from the context TP size.
   With context attention DP, specify the generation shard count. The launcher rejects known layout conflicts before loading weights.
   With attention DP, table parallelism is the Engram exchange group size.
   The context table parallelism must divide the generation table parallelism. Place each group of consecutive generation ranks on one node.
