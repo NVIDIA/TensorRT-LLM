@@ -689,6 +689,22 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 
 * `TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP`: If set to `1`, the generation worker will not overlap KV cache transfer with model inference. The default value is `0`.
 
+* `TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC` defaults to `0`. Only `1` enables it.
+  Dedicated context workers can skip generation admission, receive and cancellation collectives.
+  The executor rejects each generation-only request before scheduling. Other requests continue.
+  Use identical settings on every rank. Set `TRTLLM_DISAGG_ROLE=context` on each executor rank.
+  This role also activates other context-worker behavior. For MPI workers, set both variables in the worker configuration.
+
+  ```yaml
+  context_servers:
+    env_overrides:
+      TRTLLM_DISAGG_ROLE: context
+      TLLM_DISAGG_CTX_ONLY_SKIP_GEN_SYNC: "1"
+  ```
+
+  If you already use top-level `env_overrides`, move the shared settings into both server sections.
+  Leave this switch off for workers that serve both request types.
+
 * `TLLM_BENCHMARK_REQ_QUEUES_SIZE`: Gen-only benchmark fill gate on the generation worker. `0`
   (default) disables it; a scalar `C` holds decoding once, until `C` requests are admitted and their
   KV transfers are complete. The first decode batch can still be partial. A schedule `C1,C2,...`

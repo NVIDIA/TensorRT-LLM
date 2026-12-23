@@ -14,12 +14,14 @@
 # limitations under the License.
 
 from dataclasses import asdict, dataclass, fields
+from operator import index
 from typing import List, Optional
 
 import msgpack
 
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+from tensorrt_llm._torch.disaggregation.resource.dkv import get_dkv_layout
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
 from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
@@ -96,6 +98,19 @@ class RankInfo:
     # FABRIC handles of the physical chunks backing this rank's KV pools, for peers that write
     # them with copy engines (native/fabric_writer.py). Serialized only when set.
     fabric_export: Optional[bytes] = None
+    # Each rank in the DKV group sends the target pages that it owns.
+    dkv_size: int = 1
+    # The mapping determines whether each Helix attention DP group shards recurrent state.
+    helix_adp_local_tp: bool = False
+    # The drafter declares the size and rank of its own head group.
+    head_tp: tuple[int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.head_tp is not None:
+            size, rank = self.head_tp
+            self.head_tp = index(size), index(rank)
+            if not 0 <= rank < size:
+                raise ValueError(f"Invalid head TP size and rank: {self.head_tp}")
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -117,6 +132,12 @@ class RankInfo:
         if self.swa_fp8_scale_exponent is None:
             # Preserve the wire shape for peers without CSA2 swa_fp8 rows.
             data.pop("swa_fp8_scale_exponent")
+        if self.dkv_size == 1:
+            data.pop("dkv_size")
+        if self.head_tp is None:
+            data.pop("head_tp")
+        if not self.helix_adp_local_tp:
+            data.pop("helix_adp_local_tp")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
@@ -135,6 +156,12 @@ class RankInfo:
         m = kv_cache_manager.mapping
         kvm = kv_cache_manager
         enable_attention_dp = m.enable_attention_dp
+        # Ulysses CP keeps the TP KV layout over its TP x CP ranks (attn_tp_size): peers see
+        # TP tp_size * cp_size with the TP-major, CP-minor flat rank, and no CP.
+        tp_size, tp_rank, cp_size, cp_rank = m.tp_size, m.tp_rank, m.cp_size, m.cp_rank
+        if m.cp_size > 1 and m.has_cp_ulysses():
+            tp_size, tp_rank = m.tp_size * m.cp_size, m.tp_rank * m.cp_size + m.cp_rank
+            cp_size, cp_rank = 1, 0
         # Keep AttentionInfo on attention-free PP stages so it can still carry
         # the attention-DP topology used by Mamba transfers.  A zero head count
         # means that this rank has no local attention cache; AttentionPolicy
@@ -164,17 +191,23 @@ class RankInfo:
         if draft_layer_ids:
             dtype = kvm.get_layer_dtype(draft_layer_ids[0])
             draft_kv_dtype = getattr(dtype, "name", str(dtype))
+        dkv = get_dkv_layout(kvm)
+        if dkv is not None and (dkv.size, dkv.rank) != (tp_size, tp_rank):
+            raise ValueError(
+                f"DKV group {(dkv.size, dkv.rank)} must match the transfer group {(tp_size, tp_rank)}"
+            )
+        get_head_tp = getattr(kvm, "get_disagg_head_tp", None)
         return cls(
             instance_name=instance_name,
             instance_rank=m.rank,
-            tp_size=m.tp_size,
-            tp_rank=m.tp_rank,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
             pp_size=m.pp_size,
             pp_rank=m.pp_rank,
             dp_size=m.tp_size if enable_attention_dp else m.dp_size,
             dp_rank=m.tp_rank if enable_attention_dp else 0,
-            cp_size=m.cp_size,
-            cp_rank=m.cp_rank,
+            cp_size=cp_size,
+            cp_rank=cp_rank,
             device_id=device_id,
             layer_num_per_pp=[len(kvm.pp_layers)],
             sender_endpoints=[],
@@ -196,6 +229,9 @@ class RankInfo:
             draft_layers_reshard_across_tp=bool(draft_layer_ids)
             and getattr(kvm, "hosts_unified_draft_layers", False),
             swa_fp8_scale_exponent=getattr(kvm, "swa_fp8_scale_exponent", None),
+            dkv_size=index(dkv.size) if dkv is not None else 1,
+            helix_adp_local_tp=getattr(m, "helix_adp_local_tp", False) is True,
+            head_tp=get_head_tp() if get_head_tp is not None else None,
         )
 
     @classmethod
@@ -219,4 +255,6 @@ class RankInfo:
                 f"RankInfo from peer has fields this build does not define: {unknown}; "
                 "run the same TensorRT-LLM build on every worker."
             )
+        if unpacked.get("head_tp") is not None:
+            unpacked["head_tp"] = tuple(unpacked["head_tp"])
         return cls(**unpacked)
