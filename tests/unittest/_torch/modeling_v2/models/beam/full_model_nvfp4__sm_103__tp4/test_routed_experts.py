@@ -4,8 +4,8 @@
 
 CPU: the combination equals the source model's (the catalog ``beam_dispatch_combine`` op and
 its fp64-product reference) bit for bit, and each way of dropping one of its roundings or its
-order is caught; the grouped GEMM's operands are views of the fused banks, rebuilt when a bank
-is replaced and refused when the FC1 halves are no longer adjacent.
+order is caught; the grouped GEMM's operands are views of the fused banks, including after a
+parameter or its storage changes.
 
 CUDA (sm_103), on generated checkpoint-scale experts (hidden 5120, intermediate 640 per rank, 16
 experts): a batch's routes and partials equal each token's alone, bit for bit, and combine
@@ -148,89 +148,75 @@ def test_combination_check_catches_a_dropped_step(kind):
 # ------------------------------------------------------------------ CPU: operand views
 
 
-def _fused_banks(experts: int, rows: int, half: int, scale_bytes: int) -> dict:
-    """Banks laid out as the component allocates them: up and gate halves of one storage."""
-    codes = torch.randint(0, 256, (experts, 2 * rows, half), dtype=torch.uint8)
-    scales = torch.randint(0x28, 0x48, (experts, 2 * scale_bytes), dtype=torch.uint8)
-    bank = {}
-    for part, kind in enumerate(nvfp4.FC1_KINDS):
-        bank[kind] = {
-            "weight": codes[:, part * rows : (part + 1) * rows],
-            "weight_scale": scales[:, part * scale_bytes : (part + 1) * scale_bytes],
-        }
-    bank["down"] = {
-        "weight": torch.randint(0, 256, (experts, 4 * rows, rows // 4), dtype=torch.uint8),
-        "weight_scale": torch.randint(0x28, 0x48, (experts, rows * rows // 4), dtype=torch.uint8),
-    }
-    for kind in bank:
-        for field in ("input_scale", "weight_scale_2", "g", "alpha"):
-            bank[kind][field] = torch.rand(experts, dtype=torch.float32) + 0.5
-    return {"codes": codes, "scales": scales, "bank": bank}
-
-
-def _operand_state(banks: dict, layer: int = 3) -> SimpleNamespace:
-    state = SimpleNamespace(_operands={})
-    state.expert_bank = lambda requested: banks["bank"] if requested == layer else None
+def _operand_state(experts: int, rows: int = 128, hidden: int = 512, device: str = "cpu"):
+    """Allocate one TP4 rank with the production layout. No process group is needed."""
+    cls = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4
+    state = cls.__new__(cls)
+    torch.nn.Module.__init__(state)
+    state.config = {"num_experts": experts}
+    state.rank, state.layers, state.device = 0, (3,), torch.device(device)
+    state.schedule = SimpleNamespace(is_sparse=lambda layer: True)
+    state.specs = {}
+    for kind in ("gate", "up", "down"):
+        down = kind == "down"
+        shape = (hidden, 4 * rows) if down else (4 * rows, hidden)
+        for expert in range(experts):
+            name = f"model.layers.3.mlp.experts.{expert}.{kind}_proj"
+            state.specs[name] = nvfp4.QuantSpec(name, shape, 3, expert, f"{kind}_proj", int(down))
+    state._allocate_storage()
+    state.usable = True
     return state
 
 
 @cpu_only
 def test_operands_are_views_of_the_fused_banks():
-    experts, rows, half, scale_bytes = 4, 128, 256, 128 * 32
-    banks = _fused_banks(experts, rows, half, scale_bytes)
-    state = _operand_state(banks)
-    ops = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands(state, 3)
-    bank = banks["bank"]
-    assert ops.fc1_weight.dtype == torch.int64 and ops.fc1_weight.shape == (experts, 2 * rows, 32)
-    assert ops.fc1_weight.data_ptr() == banks["codes"].data_ptr()
-    assert ops.fc1_block_scales.dtype == torch.int32
-    assert ops.fc1_block_scales.shape == (experts, 2 * rows, scale_bytes // rows // 4)
-    assert ops.fc1_block_scales.data_ptr() == banks["scales"].data_ptr()
-    # The [up; gate] order the grouped GEMM reads.
-    assert torch.equal(ops.fc1_weight.view(torch.uint8)[:, :rows], bank["up"]["weight"])
-    assert torch.equal(ops.fc1_weight.view(torch.uint8)[:, rows:], bank["gate"]["weight"])
+    state = _operand_state(4)
+    bank = state.expert_bank(3)
+    ops = state.expert_operands(3)
+    assert ops.fc1_weight.dtype == torch.int64 and ops.fc1_weight.shape == (4, 256, 32)
+    assert ops.fc1_block_scales.dtype == torch.int32 and ops.fc1_block_scales.shape == (4, 256, 8)
+    # The checkpoint can load gate first. The grouped GEMM always reads up first.
+    for field, operand in (("weight", ops.fc1_weight), ("weight_scale", ops.fc1_block_scales)):
+        packed = state.bank("layers.3.experts.fc1", field)
+        assert isinstance(packed, torch.nn.Parameter)
+        assert operand.data_ptr() == packed.data_ptr()
+        bank["gate"][field].fill_(7)
+        bank["up"][field].fill_(3)
+        up, gate = operand.view(torch.uint8).chunk(2, dim=1)
+        assert (up == 3).all() and (gate == 7).all()
     assert ops.fc1_alpha is bank["gate"]["alpha"]
     assert ops.fc1_input_scale_inv.dim() == 0
     assert ops.fc1_input_scale_inv.data_ptr() == bank["gate"]["g"].data_ptr()
     assert ops.fc2_weight.data_ptr() == bank["down"]["weight"].data_ptr()
     assert ops.fc2_weight.dtype == torch.int64 and ops.fc2_block_scales.dtype == torch.int32
     assert ops.fc2_input_scale_inv is bank["down"]["g"] and ops.fc2_alpha is bank["down"]["alpha"]
-    # Cached while the parameter objects stay; rebuilt from a replaced (still adjacent) bank.
-    assert nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands(state, 3) is ops
-    bank["down"]["alpha"] = bank["down"]["alpha"].clone()
-    rebuilt = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands(state, 3)
-    assert rebuilt is not ops and rebuilt.fc2_alpha is bank["down"]["alpha"]
+    replacement = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+    state.layers__3__experts__down__alpha = replacement
+    assert state.expert_operands(3).fc2_alpha is replacement
 
 
 @cpu_only
-def test_operands_follow_in_place_parameter_storage_replacement():
-    banks = _fused_banks(4, 128, 256, 128 * 32)
-    state = _operand_state(banks)
-    down = banks["bank"]["down"]
-    weight = down["weight"] = torch.nn.Parameter(down["weight"], requires_grad=False)
-    get = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands
-    original = get(state, 3)
-    weight.zero_()
-    assert get(state, 3) is original
-    weight.data = torch.full_like(weight, 7)
-    rebuilt = get(state, 3)
-    assert rebuilt is not original
-    assert rebuilt.fc2_weight.data_ptr() == weight.data_ptr()
-    assert torch.equal(rebuilt.fc2_weight.view(torch.uint8), weight)
-    assert get(state, 3) is rebuilt
-
-
-@cpu_only
-@pytest.mark.parametrize("field", ["weight", "weight_scale"])
-def test_operands_refuse_fc1_halves_that_are_not_adjacent(field):
-    banks = _fused_banks(4, 128, 256, 128 * 32)
-    state = _operand_state(banks)
-    get = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands
-    get(state, 3)
-    up = banks["bank"]["up"][field]
-    up.data = up.clone()
-    with pytest.raises(RuntimeError, match="two halves of one FC1 storage"):
-        get(state, 3)
+@pytest.mark.parametrize(
+    "kind,field,operand",
+    [
+        ("fc1", "weight", "fc1_weight"),
+        ("fc1", "weight_scale", "fc1_block_scales"),
+        ("down", "weight", "fc2_weight"),
+    ],
+)
+def test_operands_follow_in_place_parameter_storage_replacement(kind, field, operand):
+    state = _operand_state(4)
+    param = state.bank(f"layers.3.experts.{kind}", field)
+    original = getattr(state.expert_operands(3), operand)
+    param.zero_()
+    assert (original == 0).all()
+    param.data = torch.full_like(param, 7)
+    current = getattr(state.expert_operands(3), operand)
+    assert current.data_ptr() == param.data_ptr() != original.data_ptr()
+    assert torch.equal(current.view(torch.uint8).reshape_as(param), param)
+    if kind == "fc1":
+        for projection in ("gate", "up"):
+            assert (state.expert_bank(3)[projection][field] == 7).all()
 
 
 # ------------------------------------------------------------------ CUDA: generated experts
@@ -382,45 +368,27 @@ def _make_layer(seed: int, saturated: bool) -> SimpleNamespace:
         linear_sf(EXPERTS, INTER, HIDDEN // 16),
         linear_sf(EXPERTS, INTER, HIDDEN // 16),
     )
-    fc1_codes = torch.cat(
-        [
-            codes(EXPERTS, INTER, HIDDEN // 2),
-            codes(EXPERTS, INTER, HIDDEN // 2, unsigned=saturated),
-        ],
-        1,
-    )
-    fc1_scales = torch.cat([_swizzled(up_sf), _swizzled(gate_sf)], 1)
-    down_codes = codes(EXPERTS, HIDDEN, INTER // 2)
-    down_scales = _swizzled(linear_sf(EXPERTS, HIDDEN, INTER // 16))
+    state = _operand_state(EXPERTS, INTER, HIDDEN, device="cuda")
+    bank = state.expert_bank(3)
+    bank["up"]["weight"].copy_(codes(EXPERTS, INTER, HIDDEN // 2))
+    bank["gate"]["weight"].copy_(codes(EXPERTS, INTER, HIDDEN // 2, unsigned=saturated))
+    bank["up"]["weight_scale"].copy_(_swizzled(up_sf))
+    bank["gate"]["weight_scale"].copy_(_swizzled(gate_sf))
+    bank["down"]["weight"].copy_(codes(EXPERTS, HIDDEN, INTER // 2))
+    bank["down"]["weight_scale"].copy_(_swizzled(linear_sf(EXPERTS, HIDDEN, INTER // 16)))
     one = torch.ones(EXPERTS, dtype=torch.float32)
     s1 = one * 0.0123
     s2 = one * (0.5 if saturated else 0.0625)
     w2_fc1 = (torch.rand(EXPERTS, generator=g) * 3e-3 + (1e-2 if saturated else 1e-3)).float()
     w2_fc2 = (torch.rand(EXPERTS, generator=g) * 1e-3 + 1e-3).float()
-    assert nvfp4._supports_grouped_scales(
-        {
-            "gate": {"input_scale": s1, "weight_scale_2": w2_fc1},
-            "up": {"input_scale": s1, "weight_scale_2": w2_fc1},
-            "down": {"input_scale": s2, "weight_scale_2": w2_fc2},
-        },
-    )
-    fc1 = {"g": (one / s1).to(dev), "alpha": (s1 * w2_fc1).to(dev)}
-    fc1.update(input_scale=s1.to(dev), weight_scale_2=w2_fc1.to(dev))
-    bank = {
-        "up": dict(fc1, weight=fc1_codes[:, :INTER], weight_scale=fc1_scales[:, : INTER * 320]),
-        "gate": dict(fc1, weight=fc1_codes[:, INTER:], weight_scale=fc1_scales[:, INTER * 320 :]),
-        "down": {
-            "weight": down_codes,
-            "weight_scale": down_scales,
-            "g": (one / s2).to(dev),
-            "alpha": (s2 * w2_fc2).to(dev),
-            "input_scale": s2.to(dev),
-            "weight_scale_2": w2_fc2.to(dev),
-        },
+    scales = {
+        "gate": {"input_scale": s1, "weight_scale_2": w2_fc1},
+        "up": {"input_scale": s1, "weight_scale_2": w2_fc1},
+        "down": {"input_scale": s2, "weight_scale_2": w2_fc2},
     }
-    state = SimpleNamespace(_operands={}, expert_bank=lambda layer: bank)
-    operands = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands(state, 3)
-    return SimpleNamespace(bank=bank, operands=operands)
+    assert nvfp4._supports_grouped_scales(scales)
+    state._load_scalars(3, scales, grouped=True)
+    return SimpleNamespace(bank=bank, operands=state.expert_operands(3))
 
 
 @pytest.fixture(scope="module")
@@ -499,8 +467,7 @@ def test_invalid_expert_selection_is_rejected(bad_id):
     h, ids, weights = _case(1, "random", seed=0, device="cpu")
     ids[0] = torch.arange(TOP_K)
     ids[0, 0] = bad_id
-    state = _operand_state(_fused_banks(EXPERTS, 128, 256, 128 * 32))
-    operands = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands(state, 3)
+    operands = _operand_state(EXPERTS).expert_operands(3)
     with pytest.raises(AssertionError, match="duplicate expert|expert out of range"):
         op.is_valid(h, ids, weights, operands, tune_max_rows=TOP_K)
 

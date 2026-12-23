@@ -16,7 +16,8 @@ replicated FP32 router with its diagnostic-mode all-rank agreement check, dispat
 norms, depth residuals and head -- uses that component's code on
 the checkpoint's BF16/FP32 tensors copied byte for byte. The experts stay packed:
 
-    storage   per sparse layer and projection kind, banks indexed by global expert id: packed
+    storage   each sparse layer stores up and gate together in FC1, in that order.
+              Each projection has separate scalar scales. The expert ID indexes the packed
               E2M1 codes ``[256, rows, K/2]`` u8 and E4M3 block scales in the GEMM's 128x4
               swizzled order ``[256, rows * K/16]`` u8 (the rank's slice, see ``layout``), and
               ``input_scale``, ``weight_scale_2``, ``g = 1/input_scale``, ``alpha =
@@ -87,28 +88,6 @@ def _supports_grouped_scales(scales: Mapping[str, Mapping[str, torch.Tensor]]) -
     )
 
 
-def _joined(first: torch.Tensor, second: torch.Tensor, dim: int) -> Optional[torch.Tensor]:
-    """``first`` and ``second`` concatenated along ``dim`` as one contiguous view of their storage.
-
-    None unless both are equally shaped views of one storage in which ``second`` starts where
-    ``first`` ends along ``dim`` and the joined tensor is contiguous -- the layout of the two
-    halves of a fused bank. Reads tensor metadata only.
-    """
-    if (
-        first.shape != second.shape
-        or first.stride() != second.stride()
-        or first.dtype != second.dtype
-        or first.device != second.device
-        or first.untyped_storage().data_ptr() != second.untyped_storage().data_ptr()
-        or second.storage_offset() != first.storage_offset() + first.shape[dim] * first.stride(dim)
-    ):
-        return None
-    size = list(first.shape)
-    size[dim] *= 2
-    joined = first.as_strided(size, first.stride(), first.storage_offset())
-    return joined if joined.is_contiguous() else None
-
-
 class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
     """Rank-local real-checkpoint weights of the Beam model with packed NVFP4 experts.
 
@@ -129,7 +108,7 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         self.bank_names: list = []
         self.expert_names: list = []
         experts = self.config["num_experts"]
-        fc1_storage = {}
+        packed_shapes = {}
         for spec in self.specs.values():
             if isinstance(spec, QuantSpec):
                 self.expert_names.append(spec.name)
@@ -138,42 +117,26 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
                 rows, half = spec.local_packed_shape(self.rank)
                 _, scale_cols = spec.local_scale_shape(self.rank)
                 scale_bytes = swizzled_numel(rows, scale_cols)
-                kind = spec.proj.removesuffix("_proj")
-                if kind in FC1_KINDS:
-                    if spec.layer not in fc1_storage:
-                        fc1_storage[spec.layer] = (
-                            torch.empty(
-                                (experts, 2 * rows, half), dtype=torch.uint8, device=self.device
-                            ),
-                            torch.empty(
-                                (experts, 2 * scale_bytes), dtype=torch.uint8, device=self.device
-                            ),
-                        )
-                    codes, scales = fc1_storage[spec.layer]
-                    part = FC1_KINDS.index(kind)
-                    if codes.shape[1:] != (2 * rows, half) or scales.shape[1] != 2 * scale_bytes:
+                fc1 = spec.proj.removesuffix("_proj") in FC1_KINDS
+                packed = f"layers.{spec.layer}.experts.fc1" if fc1 else spec.bank
+                count = len(FC1_KINDS) if fc1 else 1
+                if packed in packed_shapes:
+                    if packed_shapes[packed] != (rows, half, scale_bytes):
                         raise ValueError(f"layer {spec.layer}: gate and up slices differ in shape")
-                    storage = {
-                        "weight": codes[:, part * rows : (part + 1) * rows],
-                        "weight_scale": scales[:, part * scale_bytes : (part + 1) * scale_bytes],
-                    }
                 else:
-                    storage = {
-                        "weight": torch.empty(
-                            (experts, rows, half), dtype=torch.uint8, device=self.device
-                        ),
-                        "weight_scale": torch.empty(
-                            (experts, scale_bytes), dtype=torch.uint8, device=self.device
-                        ),
-                    }
+                    packed_shapes[packed] = (rows, half, scale_bytes)
+                    for field, shape in (
+                        ("weight", (experts, count * rows, half)),
+                        ("weight_scale", (experts, count * scale_bytes)),
+                    ):
+                        data = torch.empty(shape, dtype=torch.uint8, device=self.device)
+                        self.register_parameter(
+                            _attr(f"{packed}.{field}"), nn.Parameter(data, requires_grad=False)
+                        )
                 for field in BANK_FIELDS[2:]:
-                    storage[field] = torch.empty(
-                        (experts,), dtype=torch.float32, device=self.device
-                    )
-                for field in BANK_FIELDS:
+                    data = torch.empty(experts, dtype=torch.float32, device=self.device)
                     self.register_parameter(
-                        _attr(f"{spec.bank}.{field}"),
-                        nn.Parameter(storage[field], requires_grad=False),
+                        _attr(f"{spec.bank}.{field}"), nn.Parameter(data, requires_grad=False)
                     )
                 self.bank_names.append(spec.bank)
                 continue
@@ -186,7 +149,6 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         #: Per sparse layer, per global expert: gate and up input scales bitwise equal.
         self._shared_fc1: dict = {}
         self._grouped_layers: set[int] = set()
-        self._operands: dict = {}
 
     # ------------------------------------------------------------------ storage
 
@@ -200,70 +162,49 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         return getattr(self, _attr(name))
 
     def bank(self, bank: str, field: str = "weight") -> torch.Tensor:
-        """The current ``[256, ...]`` storage of one field of one sparse layer's expert bank."""
+        """Return an expert bank or a projection view into the packed FC1 parameter."""
         if field not in BANK_FIELDS:
             raise ValueError(f"unknown bank field {field!r}; expected one of {BANK_FIELDS}")
+        if field in ("weight", "weight_scale"):
+            stem, kind = bank.rsplit(".", 1)
+            if kind in FC1_KINDS:
+                fused = getattr(self, _attr(f"{stem}.fc1.{field}"))
+                return fused.chunk(len(FC1_KINDS), dim=1)[FC1_KINDS.index(kind)]
         return getattr(self, _attr(f"{bank}.{field}"))
 
-    def expert_bank(self, layer: int) -> dict:
-        """``{"gate"|"up"|"down": {field: [256, ...] storage}}`` of sparse layer ``layer``."""
+    def _check_sparse_layer(self, layer: int) -> None:
         self._check_usable(layer)
         if not self.schedule.is_sparse(layer):
             raise ValueError(f"layer {layer} has a dense feed-forward")
+
+    def expert_bank(self, layer: int) -> dict:
+        """Return one view per projection for per-expert dispatch."""
+        self._check_sparse_layer(layer)
         return {
             kind: {f: self.bank(f"layers.{layer}.experts.{kind}", f) for f in BANK_FIELDS}
             for kind in _KINDS
         }
 
     def expert_operands(self, layer: int) -> routed_experts.ExpertOperands:
-        """The grouped GEMM's operands of sparse layer ``layer``: views of its current banks.
-
-        Check the parameter objects and their storage layouts without reading device data.
-        The up and gate banks must remain adjacent halves of one storage. As with all graph
-        inputs, changing weight storage requires recapturing any existing CUDA graphs.
-        """
-        bank = self.expert_bank(layer)
-        up, gate, down = bank["up"], bank["gate"], bank["down"]
-        params = (
-            up["weight"],
-            up["weight_scale"],
-            gate["weight"],
-            gate["weight_scale"],
-            gate["alpha"],
-            gate["g"],
-            down["weight"],
-            down["weight_scale"],
-            down["alpha"],
-            down["g"],
+        """Read the current parameters directly, including after a storage replacement."""
+        self._check_sparse_layer(layer)
+        base = f"layers.{layer}.experts."
+        fc1 = self.bank(base + "fc1")
+        down = self.bank(base + "down")
+        return routed_experts.ExpertOperands(
+            fc1_weight=fc1.view(torch.int64),
+            fc1_block_scales=self.bank(base + "fc1", "weight_scale")
+            .view(*fc1.shape[:2], -1)
+            .view(torch.int32),
+            fc1_alpha=self.bank(base + "gate", "alpha"),
+            fc1_input_scale_inv=self.bank(base + "gate", "g")[0],
+            fc2_weight=down.view(torch.int64),
+            fc2_block_scales=self.bank(base + "down", "weight_scale")
+            .view(*down.shape[:2], -1)
+            .view(torch.int32),
+            fc2_alpha=self.bank(base + "down", "alpha"),
+            fc2_input_scale_inv=self.bank(base + "down", "g"),
         )
-        cached = self._operands.get(layer)
-        if cached is not None and all(
-            p is original and p.dtype == snapshot.dtype and p.is_set_to(snapshot)
-            for p, (original, snapshot) in zip(params, cached[0])
-        ):
-            return cached[1]
-        codes = _joined(up["weight"], gate["weight"], 1)
-        scales = _joined(up["weight_scale"], gate["weight_scale"], 1)
-        if codes is None or scales is None:
-            raise RuntimeError(
-                f"layer {layer}: the up and gate banks are no longer the two halves of one FC1 "
-                "storage; the grouped GEMM reads them as one operand"
-            )
-        experts, fc1_rows, half = codes.shape
-        hidden = down["weight"].shape[1]
-        operands = routed_experts.ExpertOperands(
-            fc1_weight=codes.view(torch.int64),
-            fc1_block_scales=scales.view(experts, fc1_rows, -1).view(torch.int32),
-            fc1_alpha=gate["alpha"],
-            fc1_input_scale_inv=gate["g"][0],
-            fc2_weight=down["weight"].view(torch.int64),
-            fc2_block_scales=down["weight_scale"].view(experts, hidden, -1).view(torch.int32),
-            fc2_input_scale_inv=down["g"],
-            fc2_alpha=down["alpha"],
-        )
-        # detach() preserves the current storage, offset, shape and strides across p.data swaps.
-        self._operands[layer] = (tuple((p, p.detach()) for p in params), operands)
-        return operands
 
     # ------------------------------------------------------------------ loading
 
@@ -370,7 +311,6 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
     def _reset_loaded_state(self) -> None:
         self._shared_fc1 = {}
         self._grouped_layers = set()
-        self._operands = {}
 
     @staticmethod
     def _entry_name(spec: TensorSpec | QuantSpec) -> str:
