@@ -154,6 +154,10 @@ void waitForDiskIo() noexcept;
 //! Falls back to waitForDiskIo() when \p handle is null.
 void waitForDiskFileIo(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
 
+//! Managed DiskSlotPool callers coordinate cross-stream access through page ready-events and retire/drain files
+//! through DiskSlotPool::destroy(). Callers passing raw unregistered file descriptors directly to copyDiskToDisk(),
+//! copyDiskToHost(), or copyHostToDisk() must order conflicting reads/writes to the same (fd, pos) across CUDA
+//! streams themselves and call waitForDiskIo() before closing or reusing the descriptor.
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;

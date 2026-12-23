@@ -1250,6 +1250,18 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                     }
                 }
 
+                auto const truncateStagedPrefix = [&](size_t keepCount) noexcept
+                {
+                    if (keepCount < transfer->stagedTaskCount)
+                    {
+                        size_t const droppedBytes
+                            = (transfer->stagedTaskCount - keepCount) * static_cast<size_t>(numBytes);
+                        transfer->stagedTaskCount = keepCount;
+                        transfer->unconsumedStagingBytes.fetch_sub(droppedBytes, std::memory_order_acq_rel);
+                        wb.unreserveStaging(transfer->stagedInstance, droppedBytes);
+                    }
+                };
+
                 if (singleFd && !forceSlot && wb.isCleanZeroQuotaInstance(cache.lastInst))
                 {
                     appendDistinctHandle(untrackedHandles, cache.lastFd, cache.lastHandle);
@@ -1289,14 +1301,7 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                         }
                         else
                         {
-                            if (i < transfer->stagedTaskCount)
-                            {
-                                size_t const droppedBytes
-                                    = (transfer->stagedTaskCount - i) * static_cast<size_t>(numBytes);
-                                transfer->stagedTaskCount = i;
-                                transfer->unconsumedStagingBytes.fetch_sub(droppedBytes, std::memory_order_acq_rel);
-                                wb.unreserveStaging(transfer->stagedInstance, droppedBytes);
-                            }
+                            truncateStagedPrefix(i);
                             appendDistinctHandle(untrackedHandles, task.dst.fd, cache.lastHandle);
                         }
                         transfer->writes.push_back(
@@ -1381,14 +1386,7 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                             }
                             else
                             {
-                                if (i < transfer->stagedTaskCount)
-                                {
-                                    size_t const droppedBytes
-                                        = (transfer->stagedTaskCount - i) * static_cast<size_t>(numBytes);
-                                    transfer->stagedTaskCount = i;
-                                    transfer->unconsumedStagingBytes.fetch_sub(droppedBytes, std::memory_order_acq_rel);
-                                    wb.unreserveStaging(transfer->stagedInstance, droppedBytes);
-                                }
+                                truncateStagedPrefix(i);
                                 appendDistinctHandle(untrackedHandles, tasks[i].dst.fd, handles[i]);
                             }
                             transfer->writes.push_back(DiskIoWriteTask{tasks[i].dst.fd, tasks[i].dst.pos,

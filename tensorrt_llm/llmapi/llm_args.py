@@ -7745,7 +7745,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
     )
-    disk_write_behind_mib: NonNegativeInt = Field(
+    disk_write_behind_mib: _StrictNonNegativeInt = Field(
         default=0,
         le=1 << 20,
         status="prototype",

@@ -806,31 +806,7 @@ void DiskWriteBehindCore::setCapacityForTesting(size_t bytes) noexcept
 bool DiskWriteBehindCore::tryReserveStaging(
     std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept
 {
-    if (bytes == 0 || instance == nullptr)
-    {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(mQuotaMutex);
-    if (!instance->active)
-    {
-        return false;
-    }
-    size_t const effectiveLimit = std::min(instance->effectiveLimit, mCapacity);
-    if (effectiveLimit == 0)
-    {
-        return false;
-    }
-    if (bytes > effectiveLimit || instance->logicalReserved > effectiveLimit - bytes)
-    {
-        return false;
-    }
-    if (bytes > mCapacity || mLogicalReservedTotal > mCapacity - bytes)
-    {
-        return false;
-    }
-    instance->logicalReserved += bytes;
-    mLogicalReservedTotal += bytes;
-    return true;
+    return tryReserveStagingPages(instance, bytes, /*maxPages=*/1) == 1;
 }
 
 size_t DiskWriteBehindCore::tryReserveStagingPages(
@@ -3660,6 +3636,23 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
         return;
     }
 
+    auto const selectWriteQueueKind = [&](size_t startTask) noexcept -> QueueKind
+    {
+        if (!transfer->isBackground || transfer->promoted)
+        {
+            return QueueKind::kWrite;
+        }
+        for (size_t task = startTask; task < tasks; ++task)
+        {
+            auto const& w = transfer->writes[task];
+            if (w.slot != nullptr && w.slot->urgentReaders.load(std::memory_order_acquire) > 0)
+            {
+                return QueueKind::kWrite;
+            }
+        }
+        return QueueKind::kBackground;
+    };
+
     size_t const stagedTasks
         = (!transfer->isRead && mWriteBehind != nullptr) ? std::min(transfer->stagedTaskCount, tasks) : 0;
     if (stagedTasks > 0)
@@ -3730,22 +3723,7 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
             }
             if (!enqueueFailed && directTasks > 0)
             {
-                bool urgentBackground = false;
-                if (transfer->isBackground && !transfer->promoted)
-                {
-                    for (size_t task = stagedTasks; task < tasks; ++task)
-                    {
-                        auto const& w = transfer->writes[task];
-                        if (w.slot != nullptr && w.slot->urgentReaders.load(std::memory_order_acquire) > 0)
-                        {
-                            urgentBackground = true;
-                            break;
-                        }
-                    }
-                }
-                QueueKind const directKind = (transfer->isBackground && !transfer->promoted && !urgentBackground)
-                    ? QueueKind::kBackground
-                    : QueueKind::kWrite;
+                QueueKind const directKind = selectWriteQueueKind(stagedTasks);
                 auto& queue = queueForKindLocked(directKind);
                 for (size_t task = stagedTasks; task < tasks && !enqueueFailed; ++task)
                 {
@@ -3836,23 +3814,8 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
     bool enqueueFailed = false;
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        bool urgentBackground = false;
-        if (!transfer->isRead && transfer->isBackground && !transfer->promoted)
-        {
-            for (auto const& w : transfer->writes)
-            {
-                if (w.slot != nullptr && w.slot->urgentReaders.load(std::memory_order_acquire) > 0)
-                {
-                    urgentBackground = true;
-                    break;
-                }
-            }
-        }
         mInFlight += numPieces;
-        QueueKind const kind = transfer->isRead
-            ? QueueKind::kRead
-            : (transfer->isBackground && !transfer->promoted && !urgentBackground ? QueueKind::kBackground
-                                                                                  : QueueKind::kWrite);
+        QueueKind const kind = transfer->isRead ? QueueKind::kRead : selectWriteQueueKind(0);
         auto& queue = queueForKindLocked(kind);
         auto const queued = std::chrono::steady_clock::now();
         for (size_t task = 0; task < tasks && !enqueueFailed; ++task)

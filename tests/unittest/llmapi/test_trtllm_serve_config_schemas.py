@@ -1988,6 +1988,7 @@ _GIB = 1 << 30
         ),
         ("kv_cache_config", {"disk_write_behind_mib": 0}, True),
         ("kv_cache_config", {"disk_write_behind_mib": -1}, False),
+        ("kv_cache_config", {"disk_write_behind_mib": True}, False),
         (
             "kv_cache_config",
             {

@@ -3858,6 +3858,11 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                       disk_io_threads=4,
                       host_cache_size=0,
                       disk_write_behind_mib=(1 << 20) + 1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(**disk,
+                      disk_io_threads=4,
+                      host_cache_size=0,
+                      disk_write_behind_mib=True)
     with pytest.raises(ValidationError,
                        match="disk_write_behind_mib requires disk_io_threads"):
         KvCacheConfig(**disk, host_cache_size=0, disk_write_behind_mib=64)
