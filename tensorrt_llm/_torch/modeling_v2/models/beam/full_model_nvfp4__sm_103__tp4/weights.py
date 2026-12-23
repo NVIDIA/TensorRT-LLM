@@ -41,14 +41,15 @@ def _target_scales(table: Mapping[str, Any], path: str) -> tuple[float, ...]:
         raw = [scales[str(i)] for i in range(layers)]
     values = []
     for i, value in enumerate(raw):
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value <= 0
-        ):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{path}: target layer {i} scale must be a number > 0")
+        try:
+            scale = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{path}: target layer {i} scale is too large") from exc
+        if not math.isfinite(scale) or scale <= 0:
             raise ValueError(f"{path}: target layer {i} scale {value!r} is not finite and > 0")
-        values.append(float(value))
+        values.append(scale)
     fp8_kv_scale_pairs(values, f"{path}: target", device="cpu")
     return tuple(values)
 
