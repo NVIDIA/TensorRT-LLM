@@ -1165,7 +1165,7 @@ def test_kv_estimation_reserves_the_headroom_penalty_workspace(enable_overlap_he
 
 
 def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypatch):
-    """BeamSearchStore.cba is eagerly allocated on the sampling rank and omitted on non-last PP ranks."""
+    """TorchSampler.__init__ allocates BeamSearchStore.cba only when is_sampling_rank=True."""
     import torch
 
     from tensorrt_llm._torch.pyexecutor.sampler import sampler as sampler_mod
@@ -1173,13 +1173,26 @@ def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypa
 
     orig_empty = torch.empty
     orig_create = BeamSearchStore.create
+    orig_penalty = sampler_mod.PenaltyHandler
+
+    class _CpuFinishHandler:
+        def __init__(self, *, max_num_sequences, max_beam_width, max_tokens, max_seq_len):
+            self.store = SimpleNamespace(
+                finish_reasons_cuda=orig_empty(
+                    (max_tokens, max_num_sequences, max_beam_width), dtype=torch.int32
+                )
+            )
+
+    class _CpuSeedManager:
+        def __init__(self, **_kw):
+            pass
 
     def _cpu_empty(*args, **kwargs):
         kwargs["device"] = "cpu"
         return orig_empty(*args, **kwargs)
 
     def _cpu_int_tensor(shape, device="cuda"):
-        return torch.empty(shape, device="cpu", dtype=torch.int32)
+        return orig_empty(shape, device="cpu", dtype=torch.int32)
 
     def _cpu_beam_create(
         *, cache_indirection_shape, max_num_sequences, max_beam_width, device="cuda"
@@ -1191,26 +1204,38 @@ def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypa
             device="cpu",
         )
 
+    monkeypatch.setattr(sampler_mod, "IS_FLASHINFER_AVAILABLE", True)
     monkeypatch.setattr(sampler_mod.torch, "empty", _cpu_empty)
     monkeypatch.setattr(sampler_mod, "int_tensor", _cpu_int_tensor)
     monkeypatch.setattr(BeamSearchStore, "create", staticmethod(_cpu_beam_create))
+    monkeypatch.setattr(
+        sampler_mod, "SlotSamplingParams", lambda n, device="cuda": SimpleNamespace()
+    )
+    monkeypatch.setattr(sampler_mod, "FinishReasonsHandler", _CpuFinishHandler)
+    monkeypatch.setattr(
+        sampler_mod, "PenaltyHandler", lambda **kw: orig_penalty(**{**kw, "device": "cpu"})
+    )
+    monkeypatch.setattr(sampler_mod, "_SeedManager", _CpuSeedManager)
 
     for is_sampling_rank in (True, False):
-        dummy = object.__new__(sampler_mod.TorchSampler)
-        dummy.max_beam_width = 4
-        dummy.max_num_sequences = 2
-        dummy.NEW_TOKENS_SHAPE = (1, 3, 4)
-        dummy.LOGPROBS_SHAPE = (2, 1, 4)
-        dummy.CACHE_INDIRECTION_SHAPE = (2, 4, 16)
-        dummy._log_probs = SimpleNamespace(TOPK_LOGPROBS_SHAPE=(2, 0))
-        dummy._is_sampling_rank = is_sampling_rank
-        store = dummy._create_store()
-        assert store.beam_search_store is not None
+        sampler = sampler_mod.TorchSampler(
+            sampler_mod.TorchSampler.Args(
+                max_seq_len=16,
+                max_draft_len=0,
+                max_num_sequences=2,
+                max_beam_width=4,
+                max_total_draft_tokens=0,
+                disable_overlap_scheduler=True,
+                is_sampling_rank=is_sampling_rank,
+            )
+        )
+        assert sampler._is_sampling_rank is is_sampling_rank
+        assert sampler.store.beam_search_store is not None
         if is_sampling_rank:
-            assert store.beam_search_store.cba is not None
-            assert store.beam_search_store.cba.cba_tokens.shape == (2, 4, 16)
+            assert sampler.store.beam_search_store.cba is not None
+            assert sampler.store.beam_search_store.cba.cba_tokens.shape == (2, 4, 16)
         else:
-            assert store.beam_search_store.cba is None
+            assert sampler.store.beam_search_store.cba is None
 
 
 def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
