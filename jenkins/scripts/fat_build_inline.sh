@@ -105,7 +105,7 @@ apt-get install -y libffi-dev
 echo "[fat_build] pip site-packages location:"
 python3 -c "import site; print(site.getsitepackages())"
 echo "[fat_build] Installing requirements-dev.txt..."
-pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-dev.txt
+pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-dev.txt -r TensorRT-LLM/src/jenkins/requirements-index.txt
 # Keep this list in sync with the non-fat-sqsh install paths (slurm_install.sh and
 # the !isFatSqsh branch in L0_Test.groovy); anything they install must be baked in
 # here too, or fat-sqsh jobs run against a smaller environment than everyone else.

@@ -323,7 +323,10 @@ def setup_venv(project_dir: Path,
     print(
         f"-- Installing requirements from {requirements_file} into {venv_prefix}..."
     )
-    build_run(f'"{venv_python}" -m pip install -r "{requirements_file}"')
+    cmd = [venv_python, "-m", "pip", "install", "-r", requirements_file]
+    if index_file := os.environ.get("TRTLLM_PIP_INDEX_FILE"):
+        cmd.extend(["-r", index_file])
+    run(cmd, check=True)
 
     return venv_python
 

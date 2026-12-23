@@ -187,7 +187,7 @@ slurm_install_setup() {
                 retry_command --timeout 2700 pip3 install --retries 10 "ray[default]==2.55.1"
             fi
             llmSrcNode=$resourcePathNode/TensorRT-LLM/src
-            retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-dev.txt"
+            retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-dev.txt -r jenkins/requirements-index.txt"
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-grpc-smg.txt"
             retry_command --timeout 2700 bash -c "cd $resourcePathNode && pip3 install --retries 10 --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl"
         fi
