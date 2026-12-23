@@ -90,12 +90,14 @@ _MEGA_MOE_SYMM_BUFFER_CACHE: Dict[tuple, Tuple[object, object]] = {}
 _MEGA_MOE_PRIMED_TILES: set = set()
 
 
-def _get_dispatch_options(dg: ModuleType):
-    if (
-        os.environ.get("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT") == "1"
-        and hasattr(dg, "MegaMoEDispatchOptions")
-        and torch.cuda.get_device_capability() == (10, 3)
-    ):
+def _get_dispatch_options(dg: ModuleType, *, default_on_gb300: bool = False):
+    override = os.environ.get("TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT")
+    if override is None:
+        if not default_on_gb300 or "GB300" not in torch.cuda.get_device_name():
+            return None
+    elif override != "1":
+        return None
+    if hasattr(dg, "MegaMoEDispatchOptions") and torch.cuda.get_device_capability() == (10, 3):
         return dg.MegaMoEDispatchOptions(zero_skip=True, enable_pdl=dg.get_pdl())
     return None
 
@@ -835,6 +837,10 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
     def supports_fused_prepare(self) -> bool:
         """Whether ``run_moe`` can prepare DG SymmBuffer directly from BF16 input."""
         return hasattr(torch.ops, "trtllm") and hasattr(torch.ops.trtllm, "megamoe_prepare")
+
+    def enable_gb300_dispatch_by_default(self) -> None:
+        """Apply the model's dispatch policy before warmup and graph capture."""
+        self._dispatch_options = _get_dispatch_options(self._dg, default_on_gb300=True)
 
     def _launch_kernel(
         self, output: torch.Tensor, inputs: DeepGemmMegaMoeInputs | None = None

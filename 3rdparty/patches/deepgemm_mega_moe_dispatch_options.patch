@@ -67,7 +67,7 @@ index 4d6887d..c65fdaf 100644
 +    MegaMoEDispatchOptions,
      SymmBuffer,
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
-index 9abdfd8..95737ff 100644
+index 9abdfd8..a6bf471 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
 +++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
 @@ -41,2 +41,3 @@ template <
@@ -133,14 +133,20 @@ index 9abdfd8..95737ff 100644
 +                const auto sent = *workspace.get_expert_send_count_ptr(i);
 +                const auto expert_status = kZeroSkip ? (static_cast<uint64_t>(kNumSMs) << 32) | sent : sent;
                  *sym_buffer.map(
-@@ -1511,2 +1519,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+@@ -688,2 +696,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         );
++        if constexpr (kEnablePDL) {
++            // CTA 0 cannot trigger until the cleanup barrier has received every peer signal.
++            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
++            if (thread_idx == 0)
++                cudaTriggerProgrammaticLaunchCompletion();
++        }
+     } else if (warp_idx == kNumDispatchWarps) {
+@@ -1511,2 +1525,6 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
          }
 +        if constexpr (kEnablePDL) {
 +            ptx::tma_store_wait<0>();
-+            // Only epilogue warps participate in this barrier.
-+            ptx::sync_unaligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-+            if (epilogue_thread_idx == 0)
-+                cudaTriggerProgrammaticLaunchCompletion();
++            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 +        }
      }
 diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py

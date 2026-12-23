@@ -31,6 +31,7 @@ def _check_dispatch(benchmark: bool = False) -> None:
         store = dist.TCPStore("127.0.0.1", port, world_size, False, timeout)
     dist.init_process_group("nccl", store=store, rank=rank, world_size=world_size, timeout=timeout)
     old_pdl = dg.get_pdl()
+    old_sms = dg.get_num_sms()
     old_timeout = dg.get_barrier_timeout_seconds()
     try:
         dg.set_barrier_timeout_seconds(120)
@@ -39,9 +40,12 @@ def _check_dispatch(benchmark: bool = False) -> None:
         dg.set_pdl(True)
         _compare_outputs(dg, rank, world_size, benchmark, ragged=True)
         if not benchmark:
+            # Leave enough SMs for two grids to run concurrently.
+            dg.set_num_sms(32)
             _compare_outputs(dg, rank, world_size, benchmark, ragged=False)
         assert dg.get_barrier_timeout_seconds() == 120
     finally:
+        dg.set_num_sms(old_sms)
         dg.set_pdl(old_pdl)
         dg.set_barrier_timeout_seconds(old_timeout)
         dist.destroy_process_group()
@@ -187,6 +191,38 @@ def _compare_outputs(dg, rank: int, world_size: int, benchmark: bool, *, ragged:
                 print(
                     f"EP{world_size} {dispatch_options}: {latency.item():.2f} us/launch", flush=True
                 )
+    if not ragged:
+        stats = torch.zeros(experts_per_rank, dtype=torch.int32, device="cuda")
+        middle = torch.empty_like(y)
+
+        def counted_launch(output):
+            dg.fp8_fp4_mega_moe(
+                output,
+                l1,
+                l2,
+                buffer,
+                cumulative_local_expert_recv_stats=stats,
+                dispatch_options=all_enabled,
+            )
+
+        # Keep a direct PDL edge, then replace inputs and routes inside the same graph.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            stage(0)
+            counted_launch(first_output)
+            counted_launch(middle)
+            stage(1)
+            counted_launch(y)
+        # Two full routes per row, except for the masked local routes on the last launch.
+        expected = torch.zeros_like(stats)
+        expected[0] = 5 * tokens + tokens // 2
+        for replay in range(16):
+            graph.replay()
+            assert torch.equal(first_bits, references[0])
+            assert torch.equal(middle.view(torch.int16), references[0])
+            assert torch.equal(bits, references[1])
+            assert torch.equal(stats, expected * (replay + 1))
+
     torch.cuda.synchronize()
     buffer.destroy()
 
