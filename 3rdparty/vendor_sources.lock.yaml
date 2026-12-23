@@ -13,8 +13,8 @@ vendors:
     patch_digest: sha256:86287f83b203680146bc1615715356e6a493ebf2de952d0f7f810cedc8d719d5
     digest: sha256-tree-v1:f9929759e37be72b72efec5cd179bc12065170833c65e1b6756fdac0eee4ed1e
   flashinfer-prims-ts:
-    url: https://github.com/kris1025/flashinfer.git
-    branch: linquanh/trtllm-prims-ts-dev-20261208-sm107-scale-fix
+    url: https://github.com/yuxianq/flashinfer.git
+    branch: trtllm-prims-ts-dev-20261208
     commit: f46870e1f6c1a8f6e1808f0c4123aaedfefcca3c
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
