@@ -104,12 +104,9 @@ their intermediate dimension and every rank holds every token. Under attention D
 holds the full dense block and shared expert. Routed experts normally gather tokens across
 ranks, compute local contributions and return their sums with reduce-scatter.
 
-* The routed experts use MXFP8 activations and squared ReLU. Gathered batches run in
-  chunks of up to 16,384 rows. DEP8 prefill can dispatch up to 4,096 rows per source
-  rank, reserving 32,768 slots per receiver. KV cache sizing follows the same dispatch
-  rule as serving. Small steps can use a dedicated expert plan. Otherwise FlashInfer runs
-  the expert GEMMs without finalization. The op normalizes each route's output before
-  summing the routes.
+* Routed experts use MXFP8 activations and squared ReLU. Each expert normalizes its
+  output before the weighted sum over routes. Gathered batches run in chunks of
+  up to 16,384 rows. Small steps can use a dedicated expert plan.
 * A residual join writes the FP32 stream and the pre-norm the next sublayer reads.
   Each layer makes two passes over the stream.
 * By default, captured steps of at most 16 rows use FlashInfer's small-batch GEMM.
@@ -210,14 +207,24 @@ staging passes, the owner shares at most one group and processes it last.
 It gathers the results before the output projection. Other groups use local
 attention.
 
-On one NVLink fabric, a DP8 context worker can send MXFP8 rows directly
-to the ranks that own the selected experts. This path requires programmatic
-dependent launch (PDL), `cuda_graph_config: null` and `max_num_tokens`
-from 4,096 to 8,192. Every rank must have at least one row.
-The total must reach 32,768 rows and at least five times the largest
-local count. Each rank participates even after sending all its rows.
-Experts write their BF16 sums directly into the communication workspace.
-Smaller or more uneven batches use all-gather.
+With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
+workers can send MXFP8 rows directly to expert owners. This requires
+`cuda_graph_config: null`, at least one row on each rank and a total of
+at least 32,768 rows.
+
+* With `max_num_tokens: 8192`, the SM103 DEP8 native library can fuse routing
+  communication, both expert projections, squared ReLU and per-expert
+  normalization. Each rank reserves about 4.32 GiB of symmetric memory.
+  The kernel reads the existing MXFP4 expert weights. It runs on eager
+  serving steps when all ranks can allocate the workspace and run the kernel.
+* At `max_num_tokens` from 4,096 to 8,192, FlashInfer can process up to
+  4,096 rows per source rank in each communication round. This requires
+  at least five times as many total rows as the busiest rank holds.
+  Each rank participates even after sending all its rows.
+
+KV cache sizing uses the FlashInfer paths to include their temporary buffers.
+If neither direct exchange applies, the ranks gather the rows and use
+reduce-scatter to return the expert sums.
 
 **Generation.** TP8 and DP16 share a transposed attention kernel for
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and

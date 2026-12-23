@@ -160,6 +160,7 @@ if TYPE_CHECKING:
     from .kernels.replica_router import BalancedSlotPlan
     from .kernels.routed_experts import DecodeExpertPlan
     from .kernels.small_projection import SharedProjectionPlan
+    from .ops.moe.context_experts import ContextExperts
     from .paged_attention import PagedGlobalAttention as AggregateGlobalAttention
 
 
@@ -606,11 +607,11 @@ class ErgoDecoder(DecoderModel):
             return target.prepare(md, spec_metadata)
         return nullcontext()
 
-    def _context_exchange_chunks(
-        self, rows: int, sizes: list[int] | None
-    ) -> list[list[int]] | None:
+    def _context_exchange(
+        self, md: TrtllmAttentionMetadata, rows: int, sizes: list[int] | None
+    ) -> tuple[ContextExperts | None, list[list[int]] | None]:
         """The context worker can select a common exchange schedule across both step targets."""
-        return None
+        return None, None
 
     def _dp_sizes(self, md: TrtllmAttentionMetadata, num_tokens: int) -> list[int] | None:
         """Every rank's row count for the MoE round trip under attention DP, or None when the
@@ -994,12 +995,19 @@ class LayerTarget:
         collective = self._collective if 0 < num_tokens <= self._collective_rows else None
         attn_out = torch.empty([num_tokens, d.q_width], dtype=dtype, device=h.device)
         dp_sizes = core._dp_sizes(attn_metadata, num_tokens)
-        context_chunks = (
-            core._context_exchange_chunks(num_tokens, dp_sizes) if core.comm is not None else None
+        context_plan, context_chunks = (
+            core._context_exchange(attn_metadata, num_tokens, dp_sizes)
+            if core.comm is not None
+            else (None, None)
         )
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
-        expert_join_sms = self._expert_join_sms(num_tokens, captured, dp_sizes)
+        expert_output = context_plan.inputs(num_tokens) if context_plan is not None else None
+        expert_join_sms = (
+            context_plan.num_sms
+            if context_plan is not None
+            else self._expert_join_sms(num_tokens, captured, dp_sizes)
+        )
         if core.attention_dp and self._prefill_sms and context_chunks is None:
             # All-gather needs the other ranks' rows before quantization.
             expert_join_sms = 0
@@ -1099,6 +1107,7 @@ class LayerTarget:
                         L.norm2,
                         eps,
                         expert_join_sms,
+                        expert_output=expert_output,
                         **attn_opts,
                     )
                     expert_input = (data, scales)
@@ -1155,6 +1164,7 @@ class LayerTarget:
                     collective,
                     prefetch,
                     context_chunks,
+                    context_plan,
                 )
             # The drafter conditions on the residual stream after this layer, before any norm.
             if spec_metadata is not None and spec_metadata.is_layer_capture(i):
@@ -1178,6 +1188,7 @@ class LayerTarget:
         collective: CollectiveResidualPlan | None = None,
         prefetch: Callable[[], None] | None = None,
         context_chunks: list[list[int]] | None = None,
+        context_plan: ContextExperts | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
         the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
@@ -1194,7 +1205,8 @@ class LayerTarget:
         joint = self._shared_projection if captured and pdl else None
         if joint is not None and num_tokens not in joint.rows:
             joint = None
-        side = self._shared_stream if joint is None else None
+        # The fused context exchange requires full device residency on every rank.
+        side = self._shared_stream if joint is None and context_plan is None else None
         if side is not None and not self._overlap_shared(
             num_tokens, dp_sizes, captured, collective
         ):
@@ -1312,19 +1324,21 @@ class LayerTarget:
         elif plan is not None:
             run_experts = functools.partial(run_experts, decode_plan=plan)
         limit = _MOE_MAX_ROWS
+        transport = context_plan if context_plan is not None else core.comm
         if context_chunks is not None:
             # Every EP rank enters the same number of rounds, including ranks with no rows left.
-            assert core.comm is not None
-            limit = core.comm.max_num_tokens_per_rank
+            assert transport is not None
+            limit = transport.max_num_tokens_per_rank
             route_rows = limit * len(context_chunks)
             if expert_input is None:
+                assert context_plan is None
                 expert_input = mxfp8_quantize(x_route, False)
         parts = []
         for start in range(0, route_rows, limit):
             launch = run_experts
             if context_chunks is not None:
                 launch = functools.partial(
-                    run_experts, exchange=core.comm, exchange_rows=context_chunks[start // limit]
+                    run_experts, exchange=transport, exchange_rows=context_chunks[start // limit]
                 )
             stop = min(start + limit, route_rows)
             if expert_input is None:

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -23,12 +24,15 @@ from ..core import (
     prepare_expert_exchange,
 )
 from ..core import StagedDecodeTarget as DecodeTarget
+from ..ops.moe.context_experts import ContextExperts
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+
     from ..kernels.collective_residual_plan import CollectiveResidualPlan
 
 
-# KV cache sizing uses the same dispatch as serving so it measures the full route buffers.
+# KV cache sizing exercises the fallback and includes its full route buffers.
 _EXCHANGE_ROWS = 4096
 
 
@@ -72,6 +76,79 @@ class ContextDecoder(StagedDecoder):
             == (8192, 4096, 8, 32, 256)
         )
         self.comm = prepare_expert_exchange(self, enabled, _EXCHANGE_ROWS)
+        self._context_experts = (
+            ContextExperts.prepare(self.model_config.mapping, self._context_expert_layout)
+            if self.comm is not None
+            else None
+        )
+
+    def _context_expert_layout(self) -> tuple[list[int], Callable] | None:
+        """Check the fixed layout on the same NVLink domain as the existing exchange."""
+        from . import native_ops
+
+        mapping = self.model_config.mapping
+        d = self.dims
+        device = self.w["final_norm"].device
+        if (
+            native_ops is None
+            or self._prefill is None
+            or not self.attention_dp
+            or self.model_config.max_num_tokens != 8192
+            or (mapping.world_size, mapping.tp_size, mapping.moe_ep_size, mapping.moe_tp_size)
+            != (8, 8, 8, 1)
+            or mapping.gpus_per_node != 4
+            or d.expert_offset != self.rank * 32
+            or d.replica_offset is not None
+            or device.index != torch.cuda.current_device()
+            or not 0 < self.checkpoint.rms_norm_eps < float("inf")
+        ):
+            return None
+        shapes = ((32, 4096, 4096), (32, 4096, 256), (32, 8192, 2048), (32, 8192, 128), (32, 8192))
+        for layer in self._prefill._layers:
+            if layer.router is None:
+                continue
+            if layer.owner is None:
+                return None
+            for i, (tensor, shape) in enumerate(zip(layer.owner, shapes, strict=True)):
+                if (
+                    tensor.device != device
+                    or tensor.shape != shape
+                    or tensor.dtype != (torch.float32 if i == 4 else torch.uint8)
+                    or not tensor.is_contiguous()
+                    or tensor.data_ptr() % 128
+                ):
+                    return None
+        layout = native_ops.context_expert_layout()
+        if not layout:
+            return None
+        # Leave space for at least one full fallback tile's BF16 route outputs. KV sizing
+        # measures the complete temporary peak after allocating the persistent workspace.
+        scratch = _EXCHANGE_ROWS * mapping.moe_ep_size * d.top_k * d.hidden * 2
+        if torch.cuda.mem_get_info(device)[0] < layout[0] + scratch:
+            return None
+        return layout, native_ops.context_experts
+
+    def _context_exchange(
+        self, md: TrtllmAttentionMetadata, rows: int, sizes: list[int] | None
+    ) -> tuple[ContextExperts | None, list[list[int]] | None]:
+        # A dummy can select the decode target while its peers prefill. Both targets see the
+        # same rank vector and the same engine-wide CUDA graph and KV sizing modes.
+        plan = self._context_experts
+        if (
+            plan is not None
+            and not md.is_cuda_graph
+            and md.kv_cache_manager is not None
+            and not md.kv_cache_manager.is_estimating_kv_cache
+        ):
+            counts = sizes if sizes is not None else [rows] * plan.ep_size
+            if (
+                len(counts) == plan.ep_size
+                and min(counts) > 0
+                and max(counts) <= plan.max_num_tokens_per_rank
+                and sum(counts) >= 2 * _MOE_MAX_ROWS
+            ):
+                return plan, [counts]
+        return None, self._context_exchange_chunks(rows, sizes)
 
     def _context_exchange_chunks(
         self, rows: int, sizes: list[int] | None
