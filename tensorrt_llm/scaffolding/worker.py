@@ -668,8 +668,8 @@ class TRTLLMWorker(Worker):
 
     async def stream_generation_handler(
             self, task: StreamGenerationTask) -> TaskStatus:
-        sampling_params = self.convert_task_params(task)
         if task.request_handle is None:
+            sampling_params = self.convert_task_params(task)
             task.request_handle = self.llm.generate_async(
                 task.input_str, sampling_params=sampling_params, streaming=True)
 

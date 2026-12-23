@@ -67,8 +67,8 @@ async def stream_generation_handler(worker,
         if task.request_handle.finished:
             task.end_flag = True
 
-    sampling_params = worker.convert_task_params(task)
     if task.request_handle is None:
+        sampling_params = worker.convert_task_params(task)
         task.request_handle = worker.llm.generate_async(
             task.input_str, sampling_params=sampling_params, streaming=True)
     await get_step_or_more_tokens(task)

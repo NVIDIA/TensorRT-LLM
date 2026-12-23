@@ -134,3 +134,35 @@ def test_contrib_stream_generation_handler_waits_for_more_steps():
     assert task.request_handle.steps_taken == 2
     assert task.output_str == "tt"
     assert task.output_tokens == [1, 2]
+
+
+class _FakeAbortableHandle(_FakeStreamingHandle):
+    def __init__(self, total_steps):
+        super().__init__(total_steps)
+        self.aborted = False
+
+    def abort(self):
+        self.aborted = True
+
+
+@pytest.mark.parametrize(
+    ("task_cls", "handler"),
+    [
+        (StreamGenerationTask, TRTLLMWorker.stream_generation_handler),
+        (ContribStreamGenerationTask, stream_generation_handler),
+    ],
+    ids=["worker", "contrib"],
+)
+def test_cancel_running_stream_ignores_invalid_sampling_fields(task_cls, handler):
+    """A cancel must reach the request even if the task fields are no longer valid."""
+    worker = TRTLLMWorker(llm=None, tokenizer=None)
+    task = task_cls(input_str="hello")
+    task.request_handle = _FakeAbortableHandle(total_steps=5)
+    task.stop = [""]  # SamplingParams rejects an empty stop string.
+    task.cancel_flag = True
+
+    status = asyncio.run(handler(worker, task))
+
+    assert status == TaskStatus.SUCCESS
+    assert task.request_handle.aborted
+    assert task.end_flag
