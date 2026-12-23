@@ -23,8 +23,8 @@ resolved paths, and exited slots stay available for later launches.
 
 When you also set ``TRTLLM_CACHE_DIR`` without setting ``TRITON_CACHE_DIR``, each
 importing process seeds its local slot from ``<TRTLLM_CACHE_DIR>/triton``.
-Seeding uses a node-shared hard-link pool under the local root, bounded by a byte
-budget and a free-space reserve.
+Seeding uses a provenance-keyed hard-link pool under the local root, bounded by a
+node-wide byte cap and a free-space reserve.
 Each process also starts a background thread that publishes newly compiled entries
 through atomic renames in random key order, with a bounded final pass at clean exit.
 
@@ -37,6 +37,7 @@ import atexit
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import keyword
 import os
@@ -59,6 +60,7 @@ _MANAGED_VARS = (
 )
 _SLOT_PREFIX = "worker-"
 _SEED_POOL_DIR = ".seed"
+_SEED_LOCK_FILE = ".seed.lock"
 _LOCK_FILE = ".lock"
 _MARKER_FILE = ".trtllm_local_cache"
 
@@ -83,7 +85,7 @@ _ELF32_SHDR_SIZE = 40
 _MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 _READ_CHUNK_BYTES = 256 * 1024
 _MAX_PUBLISH_FAILURES = 3
-_TARGET_WIDE_ERRNOS = frozenset({errno.EROFS, errno.EACCES, errno.ENOSPC, errno.EDQUOT})
+_TARGET_WIDE_ERRNOS = frozenset({errno.EROFS, errno.EACCES})
 _HARDLINK_FS_UNSUPPORTED_ERRNOS = frozenset(
     code
     for code in (
@@ -105,7 +107,8 @@ _DST_EMPTY_DIR = "empty_dir"
 _DST_OCCUPIED = "occupied"
 _DST_ERROR = "error"
 
-_KeySig = tuple[tuple[str, int, int, int], ...]
+_KeyMarker = tuple[tuple[str, int, int, int], ...]
+_StartupMarker = tuple[_KeyMarker, _KeyMarker]
 
 # Private RNG keeps global random state untouched and avoids identical order across ranks.
 _SHUFFLE_RNG = random.SystemRandom()
@@ -116,6 +119,10 @@ _held_locks: list[int] = []
 _managed_paths: dict[str, str] = {}
 
 
+class _SeedDeadlineError(Exception):
+    """Raised when the cooperative seeding deadline expires while waiting for the pool lock."""
+
+
 class _PublisherHandle:
     __slots__ = (
         "thread",
@@ -123,7 +130,8 @@ class _PublisherHandle:
         "local_root",
         "target_root",
         "done",
-        "skip_sigs",
+        "skip_markers",
+        "invalid_markers",
         "failures",
         "target_failed",
         "flush_requested",
@@ -136,7 +144,7 @@ class _PublisherHandle:
         local_root: str,
         target_root: str,
         done: set[str],
-        skip_sigs: dict[str, _KeySig],
+        skip_markers: dict[str, _StartupMarker | None],
         failures: dict[str, int],
     ) -> None:
         self.thread = thread
@@ -144,7 +152,8 @@ class _PublisherHandle:
         self.local_root = local_root
         self.target_root = target_root
         self.done = done
-        self.skip_sigs = skip_sigs
+        self.skip_markers = skip_markers
+        self.invalid_markers: dict[str, _KeyMarker] = {}
         self.failures = failures
         self.target_failed = False
         self.flush_requested = False
@@ -395,7 +404,11 @@ def _loads_utf8_json(data: bytes) -> object | None:
         return None
 
 
-def _is_valid_triton_metadata(parsed: object, group_files: set[str]) -> bool:
+def _is_valid_triton_metadata(
+    parsed: object,
+    group_files: set[str],
+    expected_stem: str | None = None,
+) -> bool:
     """Return True when ``parsed`` satisfies Triton's cache-hit metadata contract."""
     if not isinstance(parsed, dict) or not parsed:
         return False
@@ -445,14 +458,23 @@ def _is_valid_triton_metadata(parsed: object, group_files: set[str]) -> bool:
         and isinstance(parsed.get("launch_cooperative_grid"), bool)
     ):
         return False
-    if backend == "cuda" and not isinstance(parsed.get("launch_pdl"), bool):
-        return False
+    if backend == "cuda":
+        if not isinstance(parsed.get("launch_pdl"), bool):
+            return False
+        if not isinstance(parsed.get("instrumentation_mode", ""), str):
+            return False
     tmem_size = parsed.get("tmem_size")
     if tmem_size is not None and not _is_nonneg_int(tmem_size):
         return False
+    td_meta = parsed.get("tensordesc_meta")
+    if td_meta is not None and not isinstance(td_meta, list):
+        return False
 
     expected_ext = _BACKEND_BINARY_EXT[backend]
-    return any(fname.endswith(expected_ext) for fname in group_files)
+    elf_files = [fname for fname in group_files if fname.endswith(_ELF_SUFFIXES)]
+    if expected_stem is not None:
+        return elf_files == [f"{expected_stem}{expected_ext}"]
+    return len(elf_files) == 1 and elf_files[0].endswith(expected_ext)
 
 
 def _read_bounded(path: str, limit: int) -> bytes | None:
@@ -472,18 +494,83 @@ def _read_bounded(path: str, limit: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def _validate_entry(files: Mapping[str, bytes], dst_dir: str) -> dict[str, bytes] | str:
+def _read_stable_bounded(
+    path: str,
+    limit: int,
+    expected_st: os.stat_result,
+    min_age_s: float,
+    now: float,
+) -> tuple[bytes | None, str | None]:
+    """Read up to ``limit`` bytes from ``path``, checking fstat age and file identity.
+
+    Returns ``(data, None)`` on success, ``(None, YOUNG)`` if younger than ``min_age_s``,
+    ``(None, INCOMPLETE)`` if replaced during read, or ``(None, None)`` if over ``limit``.
+    """
+
+    def _id(st: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    chunks: list[bytes] = []
+    total = 0
+    with open(path, "rb") as f:
+        fst = os.fstat(f.fileno())
+        if not stat.S_ISREG(fst.st_mode):
+            return None, INCOMPLETE
+        if _id(fst) != _id(expected_st):
+            return None, INCOMPLETE
+        if min_age_s > 0 and now - max(fst.st_mtime, fst.st_ctime) < min_age_s:
+            return None, YOUNG
+        while True:
+            step = min(_READ_CHUNK_BYTES, limit - total + 1)
+            chunk = f.read(step)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                return None, None
+            chunks.append(chunk)
+        fst_after = os.fstat(f.fileno())
+    cur_st = os.lstat(path)
+    if _id(fst_after) != _id(fst) or _id(cur_st) != _id(fst):
+        return None, INCOMPLETE
+    return b"".join(chunks), None
+
+
+def _entry_within_limits(
+    files: Mapping[str, bytes], max_entry_bytes: int = SEED_MAX_ENTRY_BYTES
+) -> bool:
+    """Return True when serialized manifest and total entry bytes fit within limits."""
+    manifest_total = sum(
+        len(data)
+        for name, data in files.items()
+        if name.startswith(_GROUP_PREFIX) and name.endswith(".json")
+    )
+    if manifest_total > _MAX_MANIFEST_BYTES:
+        return False
+    if max_entry_bytes > 0 and sum(len(data) for data in files.values()) > max_entry_bytes:
+        return False
+    return True
+
+
+def _validate_entry(
+    files: Mapping[str, bytes],
+    dst_dir: str,
+    max_entry_bytes: int = SEED_MAX_ENTRY_BYTES,
+) -> dict[str, bytes] | str:
     """Validate one Triton cache entry and rewrite group ``child_paths`` to ``dst_dir``.
 
-    Group manifests must reference valid Triton metadata, UTF-8 text artifacts, and the
-    matching compiled binary. This function drops unreferenced files.
+    Each ``__grp__<stem>.json`` must reference ``<stem>.json``, ``<stem>.<binary_ext>``,
+    and valid UTF-8 text artifacts. Drops unreferenced files and enforces final size caps.
     """
     groups = [n for n in files if n.startswith(_GROUP_PREFIX) and n.endswith(".json")]
     if groups:
         out: dict[str, bytes] = {}
         referenced: set[str] = set()
-        group_children: list[set[str]] = []
+        group_specs: list[tuple[str, set[str]]] = []
         for name in groups:
+            stem = name[len(_GROUP_PREFIX) : -len(".json")]
+            if not stem:
+                return INVALID
             data = files[name]
             grp = _loads_utf8_json(data) if data else None
             children = grp.get("child_paths") if isinstance(grp, dict) else None
@@ -510,8 +597,9 @@ def _validate_entry(files: Mapping[str, bytes], dst_dir: str) -> dict[str, bytes
                 rewritten[child] = os.path.join(dst_dir, base)
             if not (has_meta and has_binary):
                 return INCOMPLETE
-            group_children.append(bases)
+            group_specs.append((stem, bases))
             out[name] = json.dumps({"child_paths": rewritten}).encode()
+
         parsed_meta: dict[str, dict[str, object]] = {}
         for base in referenced:
             data = files[base]
@@ -523,19 +611,20 @@ def _validate_entry(files: Mapping[str, bytes], dst_dir: str) -> dict[str, bytes
                     return INVALID
                 parsed_meta[base] = parsed
             out[base] = data
+
         binary_files: set[str] = set()
-        for bases in group_children:
+        for stem, bases in group_specs:
             meta_files = [b for b in bases if b.endswith(".json")]
-            if not meta_files:
+            if meta_files != [f"{stem}.json"]:
                 return INVALID
-            for mfile in meta_files:
-                meta = parsed_meta[mfile]
-                if not _is_valid_triton_metadata(meta, bases):
-                    return INVALID
-                target_obj = meta["target"]
-                assert isinstance(target_obj, dict)
-                ext = _BACKEND_BINARY_EXT[str(target_obj["backend"])]
-                binary_files.update(b for b in bases if b.endswith(ext))
+            meta = parsed_meta[meta_files[0]]
+            if not _is_valid_triton_metadata(meta, bases, expected_stem=stem):
+                return INVALID
+            target_obj = meta["target"]
+            assert isinstance(target_obj, dict)
+            ext = _BACKEND_BINARY_EXT[str(target_obj["backend"])]
+            binary_files.add(f"{stem}{ext}")
+
         for base in referenced:
             if base.endswith(".json"):
                 continue
@@ -544,11 +633,12 @@ def _validate_entry(files: Mapping[str, bytes], dst_dir: str) -> dict[str, bytes
                 if not _elf_complete(data):
                     return INVALID
             else:
-                # Triton CompiledKernel decodes every non-binary artifact as UTF-8 text.
                 try:
                     data.decode("utf-8")
                 except UnicodeDecodeError:
                     return INVALID
+        if not _entry_within_limits(out, max_entry_bytes):
+            return INVALID
         return out
 
     # ELF-only entries (Triton cuda_utils and launcher modules) carry no group manifest.
@@ -559,6 +649,8 @@ def _validate_entry(files: Mapping[str, bytes], dst_dir: str) -> dict[str, bytes
         if not data or not _elf_complete(data):
             return INVALID
         out[name] = data
+    if not _entry_within_limits(out, max_entry_bytes):
+        return INVALID
     return out
 
 
@@ -572,11 +664,13 @@ def _read_entry(
 ) -> dict[str, bytes] | str:
     """Read and validate the entry in ``src_dir`` for installation at ``dst_dir``.
 
-    Checks timestamps, manifest references, and byte limits before reading binary payloads.
+    Checks timestamps, manifest references, file identity, and final byte limits before
+    loading binary payloads.
     """
     if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
         return INVALID
-    reg_sizes: dict[str, int] = {}
+    now = time.time() if now is None else now
+    reg_stats: dict[str, os.stat_result] = {}
     newest = 0.0
     for name in os.listdir(src_dir):
         if name.startswith(_SKIP_PREFIXES):
@@ -588,94 +682,99 @@ def _read_entry(
         if not stat.S_ISREG(st.st_mode):
             continue
         newest = max(newest, st.st_mtime, st.st_ctime)
-        reg_sizes[name] = st.st_size
-    if not reg_sizes:
+        reg_stats[name] = st
+    if not reg_stats:
         return INCOMPLETE
-    if min_age_s > 0 and (time.time() if now is None else now) - newest < min_age_s:
+    if min_age_s > 0 and now - newest < min_age_s:
         return YOUNG
 
-    groups = [n for n in reg_sizes if n.startswith(_GROUP_PREFIX) and n.endswith(".json")]
+    groups = [n for n in reg_stats if n.startswith(_GROUP_PREFIX) and n.endswith(".json")]
     files: dict[str, bytes] = {}
+    rewritten_manifest_bytes = 0
     if groups:
-        total_group_sizes = sum(reg_sizes[g] for g in groups)
+        total_group_sizes = sum(reg_stats[g].st_size for g in groups)
         if total_group_sizes > _MAX_MANIFEST_BYTES or (
             max_entry_bytes > 0 and total_group_sizes > max_entry_bytes
         ):
             return INVALID
-        if budget_bytes is not None and total_group_sizes > budget_bytes:
-            return _OVER_BUDGET
         referenced: set[str] = set()
         group_read = 0
         for gname in groups:
-            if reg_sizes[gname] <= 0:
+            if reg_stats[gname].st_size <= 0:
                 return INVALID
             rem_g = _MAX_MANIFEST_BYTES - group_read
-            if budget_bytes is not None:
-                rem_g = min(rem_g, budget_bytes - group_read)
+            if max_entry_bytes > 0:
+                rem_g = min(rem_g, max_entry_bytes - group_read)
             if rem_g <= 0:
-                return _OVER_BUDGET if budget_bytes is not None else INVALID
-            gdata = _read_bounded(os.path.join(src_dir, gname), rem_g)
+                return INVALID
+            gdata, status = _read_stable_bounded(
+                os.path.join(src_dir, gname), rem_g, reg_stats[gname], min_age_s, now
+            )
+            if status is not None:
+                return status
             if not gdata:
-                return (
-                    _OVER_BUDGET
-                    if budget_bytes is not None and group_read + rem_g < _MAX_MANIFEST_BYTES
-                    else INVALID
-                )
+                return INVALID
             group_read += len(gdata)
             grp = _loads_utf8_json(gdata)
             children = grp.get("child_paths") if isinstance(grp, dict) else None
             if not isinstance(children, dict) or not children:
                 return INVALID
+            rewritten: dict[str, str] = {}
             for child, path in children.items():
                 if not isinstance(child, str) or not isinstance(path, str):
                     return INVALID
                 base = os.path.basename(path)
                 if base != child:
                     return INVALID
-                if base not in reg_sizes or base in groups:
+                if base not in reg_stats or base in groups:
                     return INCOMPLETE
                 referenced.add(base)
+                rewritten[child] = os.path.join(dst_dir, base)
+            rewritten_manifest_bytes += len(json.dumps({"child_paths": rewritten}).encode())
             files[gname] = gdata
+        if rewritten_manifest_bytes > _MAX_MANIFEST_BYTES:
+            return INVALID
         to_read = sorted(referenced)
     else:
-        if any(not n.endswith(_ELF_SUFFIXES) for n in reg_sizes):
+        if any(not n.endswith(_ELF_SUFFIXES) for n in reg_stats):
             return INCOMPLETE
-        to_read = sorted(reg_sizes)
+        to_read = sorted(reg_stats)
 
-    manifest_bytes = sum(len(b) for b in files.values())
-    estimated_bytes = manifest_bytes + sum(reg_sizes[n] for n in to_read)
-    if max_entry_bytes > 0 and estimated_bytes > max_entry_bytes:
+    if any(n.endswith(".json") and reg_stats[n].st_size > _MAX_MANIFEST_BYTES for n in to_read):
         return INVALID
-    if budget_bytes is not None and estimated_bytes > budget_bytes:
+    payload_est = sum(reg_stats[n].st_size for n in to_read)
+    final_est = rewritten_manifest_bytes + payload_est
+    if max_entry_bytes > 0 and final_est > max_entry_bytes:
+        return INVALID
+    if budget_bytes is not None and final_est > budget_bytes:
         return _OVER_BUDGET
 
+    # Bound source reads independently of remaining node budget so oversized JSON is INVALID.
     hard_cap = max_entry_bytes if max_entry_bytes > 0 else 0
-    if budget_bytes is not None:
-        hard_cap = min(hard_cap, budget_bytes) if hard_cap > 0 else budget_bytes
-    total_read = manifest_bytes
+    total_payload = 0
     for name in to_read:
+        if name.endswith(".json") and reg_stats[name].st_size > _MAX_MANIFEST_BYTES:
+            return INVALID
         limit = _MAX_MANIFEST_BYTES if name.endswith(".json") else hard_cap
         if hard_cap > 0:
-            rem = hard_cap - total_read
+            rem = hard_cap - rewritten_manifest_bytes - total_payload
             if rem <= 0:
-                return _OVER_BUDGET if budget_bytes is not None else INVALID
+                return INVALID
             limit = min(limit, rem) if limit > 0 else rem
-        path = os.path.join(src_dir, name)
-        if limit > 0:
-            data = _read_bounded(path, limit)
-            if data is None:
-                return (
-                    _OVER_BUDGET
-                    if budget_bytes is not None
-                    and (max_entry_bytes <= 0 or total_read + limit < max_entry_bytes)
-                    else INVALID
-                )
-        else:
-            with open(path, "rb") as f:
-                data = f.read()
-        total_read += len(data)
+        if limit <= 0:
+            limit = max(reg_stats[name].st_size, 1)
+        data, status = _read_stable_bounded(
+            os.path.join(src_dir, name), limit, reg_stats[name], min_age_s, now
+        )
+        if status is not None:
+            return status
+        if data is None:
+            return INVALID
+        total_payload += len(data)
+        if budget_bytes is not None and rewritten_manifest_bytes + total_payload > budget_bytes:
+            return _OVER_BUDGET
         files[name] = data
-    return _validate_entry(files, dst_dir)
+    return _validate_entry(files, dst_dir, max_entry_bytes=max_entry_bytes)
 
 
 def _install_entry(files: Mapping[str, bytes], dst_root: str, key: str) -> bool:
@@ -714,8 +813,8 @@ def _has_free_space(dst_root: str, needed_bytes: int, reserve_bytes: int) -> boo
     return vfs.f_bavail * vfs.f_frsize - needed_bytes >= reserve_bytes
 
 
-def _key_dir_sig(key_dir: str) -> _KeySig | None:
-    """Return a sorted file-identity signature for regular non-skipped files in ``key_dir``."""
+def _key_dir_sig(key_dir: str) -> _KeyMarker | None:
+    """Return a stat-only identity tuple for all regular non-skipped files in ``key_dir``."""
     items: list[tuple[str, int, int, int]] = []
     try:
         for fname in os.listdir(key_dir):
@@ -734,170 +833,289 @@ def _key_dir_sig(key_dir: str) -> _KeySig | None:
     return tuple(items)
 
 
-def _is_usable_local_key(key_dir: str) -> bool:
-    """Return True when ``key_dir`` holds a valid, path-resolved Triton cache entry."""
+def _key_completion_marker(key_dir: str) -> _StartupMarker | None:
+    """Return stat-only ``(groups, elfs)`` completion marker tuples for ``key_dir``.
+
+    Inventories both group manifests and ELF binary files (even in incomplete keys) so
+    deleting sibling IR files never exposes an untouched binary for publication.
+    """
+    groups: list[tuple[str, int, int, int]] = []
+    elfs: list[tuple[str, int, int, int]] = []
     try:
-        entry = _read_entry(key_dir, key_dir, min_age_s=0.0)
+        for fname in os.listdir(key_dir):
+            if fname.startswith(_SKIP_PREFIXES):
+                continue
+            st = os.lstat(os.path.join(key_dir, fname))
+            if stat.S_ISLNK(st.st_mode):
+                return None
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            item = (fname, st.st_ino, st.st_size, st.st_mtime_ns)
+            if fname.startswith(_GROUP_PREFIX) and fname.endswith(".json"):
+                groups.append(item)
+            elif fname.endswith(_ELF_SUFFIXES):
+                elfs.append(item)
     except OSError:
-        return False
-    if not isinstance(entry, dict):
-        return False
-    # Reject leftover manifests whose on-disk child_paths point at another directory.
-    expected_dir = os.path.normpath(key_dir)
-    for gname in entry:
-        if gname.startswith(_GROUP_PREFIX) and gname.endswith(".json"):
-            try:
-                raw = _read_bounded(os.path.join(key_dir, gname), _MAX_MANIFEST_BYTES)
-            except OSError:
-                return False
-            grp = _loads_utf8_json(raw) if raw else None
-            children = grp.get("child_paths") if isinstance(grp, dict) else None
-            if not isinstance(children, dict):
-                return False
-            for child, path in children.items():
-                if not isinstance(path, str) or os.path.normpath(path) != os.path.join(
-                    expected_dir, child
-                ):
-                    return False
-    return True
+        return None
+    groups.sort()
+    elfs.sort()
+    return tuple(groups), tuple(elfs)
 
 
-def _initial_local_skip_sigs(local_root: str, deadline: float | None = None) -> dict[str, _KeySig]:
-    """Return startup signatures for complete, valid keys already inside ``local_root``."""
-    sigs: dict[str, _KeySig] = {}
+def _startup_key_markers(
+    local_root: str, deadline: float | None = None
+) -> dict[str, _StartupMarker | None] | None:
+    """Inventory existing keys and completion markers in ``local_root`` before publishing.
+
+    Returns ``None`` if listing ``local_root`` fails (callers then disable publishing).
+    Keys left unclassified when ``deadline`` expires map to ``None`` and stay suppressed.
+    """
     try:
-        names = os.listdir(local_root)
+        names = sorted(os.listdir(local_root))
     except OSError:
-        return sigs
+        return None
+    markers: dict[str, _StartupMarker | None] = {}
+    expired = False
     for key in names:
-        if deadline is not None and time.monotonic() > deadline:
-            break
         if key.startswith(_SKIP_PREFIXES):
+            continue
+        if not expired and deadline is not None and time.monotonic() > deadline:
+            expired = True
+        if expired:
+            markers[key] = None
             continue
         key_dir = os.path.join(local_root, key)
         try:
-            if not stat.S_ISDIR(os.lstat(key_dir).st_mode):
-                continue
+            st = os.lstat(key_dir)
         except OSError:
+            markers[key] = None
             continue
-        sig = _key_dir_sig(key_dir)
-        if sig is not None and _is_usable_local_key(key_dir):
-            sigs[key] = sig
-    return sigs
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        markers[key] = _key_completion_marker(key_dir)
+    return markers
 
 
-def _seeded_bytes(
+def _walk_dir_inodes(
+    root_dir: str,
+    seen_inodes: dict[tuple[int, int], int],
+    deadline: float | None,
+    *,
+    allow_missing_root: bool = False,
+) -> bool:
+    """Collect unique regular-file inode sizes under ``root_dir``, including hidden staging.
+
+    Returns False on any read/stat error or deadline expiry so callers never act on a
+    partial inventory.
+    """
+    try:
+        entries = os.listdir(root_dir)
+    except FileNotFoundError:
+        return allow_missing_root
+    except OSError:
+        return False
+    for name in entries:
+        if deadline is not None and time.monotonic() > deadline:
+            return False
+        if name in (_LOCK_FILE, _SEED_LOCK_FILE, _MARKER_FILE):
+            continue
+        path = os.path.join(root_dir, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISREG(st.st_mode):
+            seen_inodes.setdefault((st.st_dev, st.st_ino), st.st_size)
+        elif stat.S_ISDIR(st.st_mode):
+            if not _walk_dir_inodes(path, seen_inodes, deadline, allow_missing_root=False):
+                return False
+    return True
+
+
+def _node_cache_bytes(
     pool_root: str | None,
     dst_root: str,
     budget_root: str | None,
     deadline: float | None = None,
 ) -> int | None:
-    """Count unique regular-file bytes across the seed pool and managed local Triton slots.
+    """Count unique regular-file bytes across ``pool_root`` and managed local Triton slots.
 
-    Returns ``None`` if ``deadline`` expires before the scan finishes.
+    Includes surviving hidden staging files. Returns ``None`` on any listing/stat error
+    or deadline expiry so admissions fail closed.
     """
-    scan_roots: list[str] = []
+    seen_inodes: dict[tuple[int, int], int] = {}
     if pool_root is not None:
-        scan_roots.append(pool_root)
-    scan_roots.append(dst_root)
+        if not _walk_dir_inodes(pool_root, seen_inodes, deadline, allow_missing_root=True):
+            return None
+    if not _walk_dir_inodes(dst_root, seen_inodes, deadline, allow_missing_root=False):
+        return None
     if budget_root is not None:
         try:
-            for name in os.listdir(budget_root):
-                if name.startswith(_SLOT_PREFIX) and name[len(_SLOT_PREFIX) :].isdigit():
-                    triton_dir = os.path.join(budget_root, name, "triton")
-                    if triton_dir != dst_root:
-                        scan_roots.append(triton_dir)
+            names = os.listdir(budget_root)
         except OSError:
-            pass
-
-    seen_inodes: dict[tuple[int, int], int] = {}
-    for root_dir in scan_roots:
-        if deadline is not None and time.monotonic() > deadline:
             return None
-        try:
-            keys = os.listdir(root_dir)
-        except OSError:
-            continue
-        for key in keys:
+        for name in names:
             if deadline is not None and time.monotonic() > deadline:
                 return None
-            if key.startswith(_SKIP_PREFIXES):
+            if not (name.startswith(_SLOT_PREFIX) and name[len(_SLOT_PREFIX) :].isdigit()):
                 continue
-            key_dir = os.path.join(root_dir, key)
-            try:
-                if not stat.S_ISDIR(os.lstat(key_dir).st_mode):
-                    continue
-                for fname in os.listdir(key_dir):
-                    if fname.startswith(_SKIP_PREFIXES):
-                        continue
-                    st = os.lstat(os.path.join(key_dir, fname))
-                    if stat.S_ISREG(st.st_mode):
-                        seen_inodes.setdefault((st.st_dev, st.st_ino), st.st_size)
-            except OSError:
+            triton_dir = os.path.join(budget_root, name, "triton")
+            if triton_dir == dst_root:
                 continue
+            if not _walk_dir_inodes(triton_dir, seen_inodes, deadline, allow_missing_root=True):
+                return None
     return sum(seen_inodes.values())
 
 
 @contextlib.contextmanager
-def _pool_lock(pool_root: str, deadline: float | None = None) -> Iterator[None]:
-    """Serialize admission and installation into ``pool_root`` across local processes."""
+def _pool_lock(lock_path: str, deadline: float | None = None) -> Iterator[None]:
+    """Serialize node-wide seed admission on ``lock_path`` and unlock explicitly on exit."""
     open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.path.join(pool_root, _LOCK_FILE), open_flags, 0o600)
+    fd = os.open(lock_path, open_flags, 0o600)
+    locked = False
     try:
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
                 break
             except OSError as exc:
                 if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                     raise
                 if deadline is not None and time.monotonic() > deadline:
-                    raise TimeoutError("seed pool lock timed out") from exc
+                    raise _SeedDeadlineError("seed pool lock timed out") from exc
                 time.sleep(0.005)
-        yield
+        try:
+            yield
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
     finally:
         os.close(fd)
 
 
-def _rewrite_group_paths(entry: Mapping[str, bytes], dst_dir: str) -> dict[str, bytes]:
-    """Return a shallow copy of ``entry`` with group ``child_paths`` rewritten to ``dst_dir``."""
-    out = dict(entry)
-    for name, data in entry.items():
-        if name.startswith(_GROUP_PREFIX) and name.endswith(".json"):
-            grp = json.loads(data)
-            rewritten = {
-                child: os.path.join(dst_dir, os.path.basename(path))
-                for child, path in grp["child_paths"].items()
-            }
-            out[name] = json.dumps({"child_paths": rewritten}).encode()
-    return out
-
-
-def _link_entry_from_pool(
-    pool_dir: str,
-    dst_root: str,
-    key: str,
-    free_space_reserve_bytes: int,
-    src_mtime_ns: int | None = None,
-) -> str | None:
-    """Install ``dst_root/key`` by hard-linking validated files from ``pool_dir``.
-
-    Returns ``"linked"``, ``"present"``, ``"disk_low"``, ``"emlink"``, ``"no_hardlink"``,
-    or ``None`` when ``pool_dir`` is stale, missing, or invalid.
-    Re-raises ``ENOSPC``, ``EDQUOT``, and unexpected destination I/O errors.
-    """
-    dst = os.path.join(dst_root, key)
+def _sweep_pool_temps_if_uncontended(pool_root: str, lock_path: str, now: float) -> None:
+    """Remove aged ``.trtllm.*`` staging dirs in ``pool_root`` only if the pool lock is free."""
+    open_flags = os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        pool_st = os.lstat(pool_dir)
-        if not stat.S_ISDIR(pool_st.st_mode):
-            return None
-        if src_mtime_ns is not None and src_mtime_ns > pool_st.st_mtime_ns:
+        fd = os.open(lock_path, open_flags, 0o600)
+    except OSError:
+        return
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            return
+        try:
+            names = os.listdir(pool_root)
+        except OSError:
+            return
+        for name in names:
+            if not name.startswith(".trtllm."):
+                continue
+            path = os.path.join(pool_root, name)
+            try:
+                st = os.lstat(path)
+                if stat.S_ISDIR(st.st_mode) and now - st.st_mtime >= STALE_TMP_AGE_S:
+                    shutil.rmtree(path, ignore_errors=True)
+            except OSError:
+                continue
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _pool_entry_name(key: str, src_real_root: str, src_dir: str, src_st: os.stat_result) -> str:
+    """Return an immutable provenance-scoped directory name for ``key`` inside ``.seed/``.
+
+    Includes child file identities and change times so in-place repairs of a shared key
+    produce a new generation name.
+    """
+    h = hashlib.sha256()
+    h.update(os.fsencode(src_real_root))
+    h.update(f":{src_st.st_dev}:{src_st.st_ino}:{src_st.st_mtime_ns}:{src_st.st_ctime_ns}".encode())
+    for fname in sorted(os.listdir(src_dir)):
+        if fname.startswith(_SKIP_PREFIXES):
+            continue
+        fst = os.lstat(os.path.join(src_dir, fname))
+        if stat.S_ISREG(fst.st_mode):
+            h.update(b"\0")
+            h.update(os.fsencode(fname))
+            h.update(
+                f":{fst.st_dev}:{fst.st_ino}:{fst.st_size}:{fst.st_mtime_ns}:{fst.st_ctime_ns}".encode()
+            )
+    return f"{key}.{h.hexdigest()[:12]}"
+
+
+def _unlinked_old_pool_gens(pool_root: str, key: str, keep_name: str) -> list[tuple[str, int]]:
+    """Return older ``<key>.*`` pool directories whose files have no remaining worker links."""
+    prefix = f"{key}."
+    reclaimable: list[tuple[str, int]] = []
+    try:
+        names = os.listdir(pool_root)
+    except OSError:
+        return reclaimable
+    for name in names:
+        if not name.startswith(prefix) or name == keep_name:
+            continue
+        pdir = os.path.join(pool_root, name)
+        try:
+            if not stat.S_ISDIR(os.lstat(pdir).st_mode):
+                continue
+            total = 0
+            can_retire = True
+            for fname in os.listdir(pdir):
+                st = os.lstat(os.path.join(pdir, fname))
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                    can_retire = False
+                    break
+                total += st.st_size
+            if can_retire and total > 0:
+                reclaimable.append((pdir, total))
+        except OSError:
+            continue
+    return reclaimable
+
+
+def _retire_pool_dirs(pool_root: str, dirs: list[tuple[str, int]]) -> None:
+    """Hide old pool directories atomically by rename, then remove them."""
+    for pdir, _ in dirs:
+        hidden = os.path.join(pool_root, f".retiring.{os.getpid()}.{uuid.uuid4().hex}")
+        try:
+            os.rename(pdir, hidden)
+        except OSError:
+            continue
+        shutil.rmtree(hidden, ignore_errors=True)
+
+
+def _prepare_link_plan(
+    src_dir: str,
+    dst_dir: str,
+    *,
+    max_entry_bytes: int = SEED_MAX_ENTRY_BYTES,
+) -> tuple[set[str], dict[str, bytes]] | None:
+    """Validate an immutable local directory and build ``(link_names, rewritten_groups)``.
+
+    Checks metadata, exact ``__grp__<stem>.json`` stem matching, ELF completeness, UTF-8
+    text artifacts, and final destination size limits.
+    """
+    try:
+        if not stat.S_ISDIR(os.lstat(src_dir).st_mode):
             return None
         reg_sizes: dict[str, int] = {}
-        for fname in os.listdir(pool_dir):
+        for fname in os.listdir(src_dir):
             if fname.startswith(_SKIP_PREFIXES):
                 continue
-            st = os.lstat(os.path.join(pool_dir, fname))
+            st = os.lstat(os.path.join(src_dir, fname))
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
                 return None
             reg_sizes[fname] = st.st_size
@@ -915,8 +1133,11 @@ def _link_entry_from_pool(
         if sum(reg_sizes[g] for g in groups) > _MAX_MANIFEST_BYTES:
             return None
         for gname in groups:
+            stem = gname[len(_GROUP_PREFIX) : -len(".json")]
+            if not stem:
+                return None
             try:
-                gdata = _read_bounded(os.path.join(pool_dir, gname), _MAX_MANIFEST_BYTES)
+                gdata = _read_bounded(os.path.join(src_dir, gname), _MAX_MANIFEST_BYTES)
             except OSError:
                 return None
             grp = _loads_utf8_json(gdata) if gdata else None
@@ -932,25 +1153,25 @@ def _link_entry_from_pool(
                 if base != child or base not in others:
                     return None
                 bases.add(base)
-                rewritten[child] = os.path.join(dst, base)
+                rewritten[child] = os.path.join(dst_dir, base)
             meta_files = [b for b in bases if b.endswith(".json")]
-            if not meta_files:
+            if meta_files != [f"{stem}.json"]:
                 return None
-            for mfile in meta_files:
-                if reg_sizes[mfile] > _MAX_MANIFEST_BYTES:
-                    return None
-                try:
-                    mdata = _read_bounded(os.path.join(pool_dir, mfile), _MAX_MANIFEST_BYTES)
-                except OSError:
-                    return None
-                parsed = _loads_utf8_json(mdata) if mdata else None
-                if not _is_valid_triton_metadata(parsed, bases):
-                    return None
-                assert isinstance(parsed, dict)
-                target_obj = parsed["target"]
-                assert isinstance(target_obj, dict)
-                ext = _BACKEND_BINARY_EXT[str(target_obj["backend"])]
-                binary_files.update(b for b in bases if b.endswith(ext))
+            mfile = meta_files[0]
+            if reg_sizes[mfile] > _MAX_MANIFEST_BYTES:
+                return None
+            try:
+                mdata = _read_bounded(os.path.join(src_dir, mfile), _MAX_MANIFEST_BYTES)
+            except OSError:
+                return None
+            parsed = _loads_utf8_json(mdata) if mdata else None
+            if not _is_valid_triton_metadata(parsed, bases, expected_stem=stem):
+                return None
+            assert isinstance(parsed, dict)
+            target_obj = parsed["target"]
+            assert isinstance(target_obj, dict)
+            ext = _BACKEND_BINARY_EXT[str(target_obj["backend"])]
+            binary_files.add(f"{stem}{ext}")
             link_names.update(bases)
             rewritten_groups[gname] = json.dumps({"child_paths": rewritten}).encode()
     else:
@@ -959,17 +1180,18 @@ def _link_entry_from_pool(
         link_names = others
         binary_files = others
 
-    # Verify pooled binaries and text artifacts before hard-linking into a worker slot.
-    total_pooled = 0
+    manifest_total = sum(len(b) for b in rewritten_groups.values())
+    if manifest_total > _MAX_MANIFEST_BYTES:
+        return None
+    payload_total = sum(reg_sizes[fname] for fname in link_names)
+    if max_entry_bytes > 0 and manifest_total + payload_total > max_entry_bytes:
+        return None
+
     for fname in link_names:
-        fsize = reg_sizes[fname]
-        total_pooled += fsize
-        if total_pooled > SEED_MAX_ENTRY_BYTES:
-            return None
         if fname.endswith(".json"):
             continue
         try:
-            data = _read_bounded(os.path.join(pool_dir, fname), SEED_MAX_ENTRY_BYTES)
+            data = _read_bounded(os.path.join(src_dir, fname), max_entry_bytes or reg_sizes[fname])
         except OSError:
             return None
         if not data:
@@ -982,24 +1204,32 @@ def _link_entry_from_pool(
                 data.decode("utf-8")
             except UnicodeDecodeError:
                 return None
+    return link_names, rewritten_groups
 
-    manifest_bytes = sum(len(b) for b in rewritten_groups.values())
-    if not _has_free_space(dst_root, manifest_bytes, free_space_reserve_bytes):
-        return "disk_low"
 
+def _link_from_plan(
+    src_dir: str,
+    dst_root: str,
+    dst_name: str,
+    link_names: set[str],
+    rewritten_groups: Mapping[str, bytes],
+) -> str:
+    """Install ``dst_root/dst_name`` by hard-linking ``link_names`` and writing groups.
+
+    Returns ``"linked"``, ``"present"``, ``"emlink"``, or ``"no_hardlink"``.
+    """
+    dst = os.path.join(dst_root, dst_name)
     tmp = os.path.join(dst_root, f".trtllm.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex}")
     os.makedirs(tmp)
     try:
         for fname in link_names:
             try:
-                os.link(os.path.join(pool_dir, fname), os.path.join(tmp, fname))
+                os.link(os.path.join(src_dir, fname), os.path.join(tmp, fname))
             except OSError as exc:
                 if exc.errno == errno.EMLINK:
                     return "emlink"
                 if exc.errno in _HARDLINK_FS_UNSUPPORTED_ERRNOS:
                     return "no_hardlink"
-                if exc.errno == errno.ENOENT:
-                    return None
                 raise
         for gname, data in rewritten_groups.items():
             with open(os.path.join(tmp, gname), "wb") as f:
@@ -1016,6 +1246,40 @@ def _link_entry_from_pool(
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _promote_slot_to_pool(
+    slot_dir: str,
+    pool_root: str,
+    pool_name: str,
+    used_after_slot: int,
+    max_bytes: int,
+    free_space_reserve_bytes: int,
+) -> str | None:
+    """Hard-link an already-installed worker slot entry into ``pool_root/pool_name``.
+
+    Runs under the admission lock. Never invalidates ``slot_dir`` on failure.
+    Returns ``"no_hardlink"`` if the filesystem does not support hard links.
+    """
+    pool_dir = os.path.join(pool_root, pool_name)
+    if os.path.isdir(pool_dir):
+        return None
+    plan = _prepare_link_plan(slot_dir, pool_dir)
+    if plan is None:
+        return None
+    link_names, pool_groups = plan
+    pool_manifest_bytes = sum(len(b) for b in pool_groups.values())
+    if max_bytes > 0 and used_after_slot + pool_manifest_bytes > max_bytes:
+        return None
+    if not _has_free_space(pool_root, pool_manifest_bytes, free_space_reserve_bytes):
+        return None
+    try:
+        res = _link_from_plan(slot_dir, pool_root, pool_name, link_names, pool_groups)
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        return None
+    return "no_hardlink" if res == "no_hardlink" else None
+
+
 def _seed(
     src_root: str,
     dst_root: str,
@@ -1029,8 +1293,10 @@ def _seed(
 ) -> dict[str, int]:
     """Seed valid entries older than ``min_age_s`` from ``src_root`` into ``dst_root``.
 
-    When ``pool_root`` is set, copies each entry once under a local lock and hard-links
-    files into ``dst_root``. Total unique seeded bytes stay within ``max_bytes``.
+    When ``pool_root`` is set, coordinates all admissions under one node lock, installs
+    cold misses into ``dst_root`` first, and promotes them by hard link into ``pool_root``.
+    Total unique bytes across ``pool_root`` and managed local Triton slots stay within
+    ``max_bytes``.
     """
     t0 = time.monotonic()
     deadline = t0 + time_cap_s
@@ -1044,27 +1310,29 @@ def _seed(
         stats["time_capped"] = 1
         return stats
     now = time.time() if now is None else now
+    src_real_root = os.path.realpath(src_root)
 
+    lock_path: str | None = None
     if pool_root is not None:
+        lock_base = budget_root if budget_root is not None else os.path.dirname(pool_root)
+        lock_path = os.path.join(lock_base, _SEED_LOCK_FILE)
         try:
             pool_root = _ensure_private_dir(pool_root)
+            # Fail closed when the admission lock cannot be opened.
+            with _pool_lock(lock_path, deadline=deadline):
+                pass
+        except _SeedDeadlineError:
+            stats["time_capped"] = 1
+            return stats
         except OSError as exc:
             if exc.errno in (errno.ENOSPC, errno.EDQUOT):
                 stats["disk_full"] = 1
-                return stats
-            pool_root = None
-
-    if pool_root is not None:
-        _cleanup_stale_shared_temps(pool_root, now)
-    initial_used = _seeded_bytes(pool_root, dst_root, budget_root, deadline=deadline)
-    if initial_used is None or time.monotonic() > deadline:
-        stats["time_capped"] = 1
-        return stats
-    used_bytes = initial_used
+            else:
+                stats["seed_unavailable"] = 1
+            return stats
+        _sweep_pool_temps_if_uncontended(pool_root, lock_path, now)
 
     hardlink_supported = pool_root is not None
-    budget_full = False
-    disk_low = False
 
     for key in keys:
         if time.monotonic() > deadline:
@@ -1076,168 +1344,234 @@ def _seed(
         if _dst_state(dst) == _DST_OCCUPIED:
             stats["present"] += 1
             continue
+        if free_space_reserve_bytes > 0 and not _has_free_space(
+            dst_root, 0, free_space_reserve_bytes
+        ):
+            stats["disk_low"] = 1
+            break
+
         src = os.path.join(src_root, key)
-        use_pool = pool_root is not None and hardlink_supported
-        pool_dir = os.path.join(pool_root, key) if (use_pool and pool_root is not None) else None
-
         try:
-            stale_or_bad_pool = False
-            if pool_dir is not None and os.path.isdir(pool_dir):
-                st = os.lstat(src)
-                if stat.S_ISLNK(st.st_mode):
-                    stats[INVALID] += 1
-                    continue
-                if not stat.S_ISDIR(st.st_mode):
-                    continue
-                link_res = _link_entry_from_pool(
-                    pool_dir,
-                    dst_root,
-                    key,
-                    free_space_reserve_bytes,
-                    src_mtime_ns=max(st.st_mtime_ns, st.st_ctime_ns),
-                )
-                if link_res == "linked":
-                    stats["copied"] += 1
-                    stats["linked"] = stats.get("linked", 0) + 1
-                    continue
-                if link_res == "present":
-                    stats["present"] += 1
-                    continue
-                if link_res == "disk_low":
-                    stats["disk_low"] = 1
-                    break
-                if link_res == "no_hardlink":
-                    hardlink_supported = False
-                    use_pool = False
-                    pool_dir = None
-                elif link_res is None:
-                    stale_or_bad_pool = True
-
-            if budget_full or disk_low:
-                if use_pool:
-                    continue
-                break
-
-            if max_bytes > 0 and used_bytes >= max_bytes:
-                stats["budget_capped"] = 1
-                budget_full = True
-                if use_pool:
-                    continue
-                break
-
             st = os.lstat(src)
             if stat.S_ISLNK(st.st_mode):
                 stats[INVALID] += 1
                 continue
             if not stat.S_ISDIR(st.st_mode):
                 continue
-            src_mtime_ns = max(st.st_mtime_ns, st.st_ctime_ns)
-            remaining = (max_bytes - used_bytes) if max_bytes > 0 else None
-            target_dir = pool_dir if (use_pool and pool_dir is not None) else dst
+
+            pool_name = (
+                _pool_entry_name(key, src_real_root, src, st) if pool_root is not None else None
+            )
+            pool_dir = (
+                os.path.join(pool_root, pool_name)
+                if (pool_root is not None and pool_name is not None)
+                else None
+            )
+
+            # Check warm pool hit and preliminary cold read budget under the same lock so a
+            # peer promotion cannot sit between pool lookup and byte accounting.
+            read_budget: int | None = None
+            handled_in_lock = False
+            stop_in_lock = False
+            pre_lock_ctx = (
+                _pool_lock(lock_path, deadline=deadline)
+                if lock_path is not None
+                else contextlib.nullcontext()
+            )
+            with pre_lock_ctx:
+                if (
+                    pool_root is not None
+                    and pool_dir is not None
+                    and hardlink_supported
+                    and os.path.isdir(pool_dir)
+                ):
+                    plan = _prepare_link_plan(pool_dir, dst)
+                    if plan is not None:
+                        link_names, slot_groups = plan
+                        manifest_bytes = sum(len(b) for b in slot_groups.values())
+                        used = _node_cache_bytes(
+                            pool_root, dst_root, budget_root, deadline=deadline
+                        )
+                        if used is None:
+                            if time.monotonic() > deadline:
+                                stats["time_capped"] = 1
+                            else:
+                                stats["seed_unavailable"] = 1
+                            stop_in_lock = True
+                        elif max_bytes > 0 and used + manifest_bytes > max_bytes:
+                            stats["budget_capped"] = 1
+                            handled_in_lock = True
+                        elif not _has_free_space(
+                            dst_root, manifest_bytes, free_space_reserve_bytes
+                        ):
+                            stats["disk_low"] = 1
+                            stop_in_lock = True
+                        else:
+                            res = _link_from_plan(pool_dir, dst_root, key, link_names, slot_groups)
+                            if res == "linked":
+                                stats["copied"] += 1
+                                stats["linked"] = stats.get("linked", 0) + 1
+                                handled_in_lock = True
+                            elif res == "present":
+                                stats["present"] += 1
+                                handled_in_lock = True
+                            elif res == "no_hardlink":
+                                hardlink_supported = False
+                if not handled_in_lock and not stop_in_lock and max_bytes > 0:
+                    est_used = _node_cache_bytes(
+                        pool_root, dst_root, budget_root, deadline=deadline
+                    )
+                    if est_used is None:
+                        if time.monotonic() > deadline:
+                            stats["time_capped"] = 1
+                        else:
+                            stats["seed_unavailable"] = 1
+                        stop_in_lock = True
+                    else:
+                        reclaim_est = (
+                            sum(sz for _, sz in _unlinked_old_pool_gens(pool_root, key, pool_name))
+                            if (pool_root is not None and pool_name is not None)
+                            else 0
+                        )
+                        read_budget = max(0, max_bytes - est_used + reclaim_est)
+                        if read_budget == 0:
+                            stats["budget_capped"] = 1
+                            handled_in_lock = True
+            if stop_in_lock:
+                break
+            if handled_in_lock:
+                continue
+
             entry = _read_entry(
                 src,
-                target_dir,
+                dst,
                 min_age_s=min_age_s,
                 now=now,
-                budget_bytes=remaining,
+                budget_bytes=read_budget,
             )
             if entry == _OVER_BUDGET:
                 stats["budget_capped"] = 1
-                budget_full = True
-                if use_pool:
-                    continue
-                break
+                continue
             if not isinstance(entry, dict):
                 stats[entry] += 1
                 continue
 
             entry_bytes = sum(len(data) for data in entry.values())
+            lock_ctx = (
+                _pool_lock(lock_path, deadline=deadline)
+                if lock_path is not None
+                else contextlib.nullcontext()
+            )
             try:
-                if use_pool and pool_root is not None and pool_dir is not None:
-                    admitted = True
-                    timed_out = False
-                    with _pool_lock(pool_root, deadline=deadline):
-                        if stale_or_bad_pool and os.path.isdir(pool_dir):
-                            shutil.rmtree(pool_dir, ignore_errors=True)
-                        if not os.path.isdir(pool_dir):
-                            cur_used = _seeded_bytes(
+                stop_loop = False
+                with lock_ctx:
+                    # Recheck whether a peer promoted this exact generation while we read src.
+                    if (
+                        pool_root is not None
+                        and pool_dir is not None
+                        and hardlink_supported
+                        and os.path.isdir(pool_dir)
+                    ):
+                        plan = _prepare_link_plan(pool_dir, dst)
+                        if plan is not None:
+                            link_names, slot_groups = plan
+                            manifest_bytes = sum(len(b) for b in slot_groups.values())
+                            used = _node_cache_bytes(
                                 pool_root, dst_root, budget_root, deadline=deadline
                             )
-                            if cur_used is None:
-                                stats["time_capped"] = 1
-                                timed_out = True
-                                admitted = False
+                            if used is None:
+                                if time.monotonic() > deadline:
+                                    stats["time_capped"] = 1
+                                else:
+                                    stats["seed_unavailable"] = 1
+                                stop_loop = True
+                            elif max_bytes > 0 and used + manifest_bytes > max_bytes:
+                                stats["budget_capped"] = 1
+                            elif not _has_free_space(
+                                dst_root, manifest_bytes, free_space_reserve_bytes
+                            ):
+                                stats["disk_low"] = 1
+                                stop_loop = True
                             else:
-                                used_bytes = cur_used
-                                if max_bytes > 0 and used_bytes + entry_bytes > max_bytes:
-                                    stats["budget_capped"] = 1
-                                    budget_full = True
-                                    admitted = False
-                                elif not _has_free_space(
-                                    pool_root, entry_bytes, free_space_reserve_bytes
-                                ):
-                                    stats["disk_low"] = 1
-                                    disk_low = True
-                                    admitted = False
-                                elif _install_entry(entry, pool_root, key):
-                                    used_bytes += entry_bytes
-                    if timed_out:
-                        break
-                    if not admitted:
-                        continue
-                    link_res = _link_entry_from_pool(
-                        pool_dir,
-                        dst_root,
-                        key,
-                        free_space_reserve_bytes,
-                        src_mtime_ns=src_mtime_ns,
-                    )
-                    if link_res == "linked":
-                        stats["copied"] += 1
-                        stats["linked"] = stats.get("linked", 0) + 1
-                        continue
-                    if link_res == "present":
-                        stats["present"] += 1
-                        continue
-                    if link_res == "disk_low":
-                        stats["disk_low"] = 1
-                        break
-                    if link_res == "no_hardlink":
-                        hardlink_supported = False
-                    entry = _rewrite_group_paths(entry, dst)
+                                res = _link_from_plan(
+                                    pool_dir, dst_root, key, link_names, slot_groups
+                                )
+                                if res == "linked":
+                                    stats["copied"] += 1
+                                    stats["linked"] = stats.get("linked", 0) + 1
+                                    continue
+                                if res == "present":
+                                    stats["present"] += 1
+                                    continue
+                                if res == "no_hardlink":
+                                    hardlink_supported = False
+                            if stop_loop:
+                                break
+                            if (
+                                max_bytes > 0
+                                and used is not None
+                                and used + manifest_bytes > max_bytes
+                            ):
+                                continue
 
-                # Direct copy into dst_root (no pool, EMLINK on one entry, or FS fallback).
-                lock_ctx = (
-                    _pool_lock(pool_root, deadline=deadline)
-                    if pool_root is not None
-                    else contextlib.nullcontext()
-                )
-                with lock_ctx:
-                    cur_used = _seeded_bytes(pool_root, dst_root, budget_root, deadline=deadline)
-                    if cur_used is None:
-                        stats["time_capped"] = 1
+                    used = _node_cache_bytes(pool_root, dst_root, budget_root, deadline=deadline)
+                    if used is None:
+                        if time.monotonic() > deadline:
+                            stats["time_capped"] = 1
+                        else:
+                            stats["seed_unavailable"] = 1
                         break
-                    used_bytes = cur_used
-                    if max_bytes > 0 and used_bytes + entry_bytes > max_bytes:
-                        stats["budget_capped"] = 1
-                        budget_full = True
-                        if pool_root is not None and hardlink_supported:
+
+                    if max_bytes > 0 and used + entry_bytes > max_bytes:
+                        # Retire unlinked older pool generations of this key only if that makes room.
+                        old_gens = (
+                            _unlinked_old_pool_gens(pool_root, key, pool_name)
+                            if (pool_root is not None and pool_name is not None)
+                            else []
+                        )
+                        reclaim = sum(sz for _, sz in old_gens)
+                        if old_gens and used - reclaim + entry_bytes <= max_bytes:
+                            assert pool_root is not None
+                            _retire_pool_dirs(pool_root, old_gens)
+                            used = _node_cache_bytes(
+                                pool_root, dst_root, budget_root, deadline=deadline
+                            )
+                            if used is None:
+                                if time.monotonic() > deadline:
+                                    stats["time_capped"] = 1
+                                else:
+                                    stats["seed_unavailable"] = 1
+                                break
+                        if used + entry_bytes > max_bytes:
+                            stats["budget_capped"] = 1
                             continue
-                        break
+
                     if not _has_free_space(dst_root, entry_bytes, free_space_reserve_bytes):
                         stats["disk_low"] = 1
-                        disk_low = True
-                        if pool_root is not None and hardlink_supported:
-                            continue
                         break
+
+                    # Install the worker's own copy first, then promote by hard link into pool.
                     if _install_entry(entry, dst_root, key):
                         stats["copied"] += 1
-                        used_bytes += entry_bytes
+                        used += entry_bytes
+                        if pool_root is not None and pool_name is not None and hardlink_supported:
+                            promo = _promote_slot_to_pool(
+                                dst,
+                                pool_root,
+                                pool_name,
+                                used,
+                                max_bytes,
+                                free_space_reserve_bytes,
+                            )
+                            if promo == "no_hardlink":
+                                hardlink_supported = False
+                            elif os.path.isdir(os.path.join(pool_root, pool_name)):
+                                stats["linked"] = stats.get("linked", 0) + 1
                     else:
                         stats["present"] += 1
             finally:
                 entry = None
-        except TimeoutError:
+        except _SeedDeadlineError:
             stats["time_capped"] = 1
             break
         except OSError as exc:
@@ -1246,24 +1580,6 @@ def _seed(
                 break
             stats[INVALID] += 1
     return stats
-
-
-def _cleanup_stale_shared_temps(target_root: str, now: float) -> None:
-    """Delete leftover ``.trtllm.*`` temp directories older than ``STALE_TMP_AGE_S``."""
-    try:
-        names = os.listdir(target_root)
-    except OSError:
-        return
-    for name in names:
-        if not name.startswith(".trtllm."):
-            continue
-        path = os.path.join(target_root, name)
-        try:
-            st = os.lstat(path)
-            if stat.S_ISDIR(st.st_mode) and now - st.st_mtime >= STALE_TMP_AGE_S:
-                shutil.rmtree(path, ignore_errors=True)
-        except OSError:
-            continue
 
 
 def _record_publish_failure(
@@ -1290,14 +1606,14 @@ def _publish_pass(
     now: float | None = None,
     failures: dict[str, int] | None = None,
     empty_dst_min_age_s: float = SEED_MIN_AGE_S,
-    cleanup_stale_temps: bool = False,
-    skip_sigs: dict[str, _KeySig] | None = None,
+    skip_markers: dict[str, _StartupMarker | None] | None = None,
+    invalid_markers: dict[str, _KeyMarker] | None = None,
 ) -> int:
     """Publish complete local entries that ``target_root`` lacks and return the count added.
 
     Streams one candidate key at a time in random order.
     Replaces an empty shared key directory once it reaches ``empty_dst_min_age_s``.
-    Raises target-wide ``OSError`` codes (``EROFS``, ``EACCES``, ``ENOSPC``, ``EDQUOT``).
+    Raises target-wide ``OSError`` codes (``EROFS``, ``EACCES``).
     """
     try:
         keys = os.listdir(local_root)
@@ -1311,24 +1627,39 @@ def _publish_pass(
         _SHUFFLE_RNG.shuffle(candidates)
 
     published = 0
-    cleaned_temps = False
     for key in candidates:
         src = os.path.join(local_root, key)
         dst = os.path.join(target_root, key)
-        sig: _KeySig | None = None
+        pre_sig: _KeyMarker | None = None
         try:
             st = os.lstat(src)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 continue
-            if skip_sigs is not None:
-                sig = _key_dir_sig(src)
-                if sig is not None and skip_sigs.get(key) == sig:
+            if skip_markers is not None and key in skip_markers:
+                saved = skip_markers[key]
+                if saved is None:
+                    continue  # Unclassified pre-existing key stays suppressed for this launch.
+                cur_marker = _key_completion_marker(src)
+                if cur_marker is None:
                     continue
+                saved_groups, saved_elfs = saved
+                cur_groups, cur_elfs = cur_marker
+                if cur_groups:
+                    if saved_groups and cur_groups == saved_groups:
+                        continue
+                elif cur_elfs:
+                    if saved_elfs and set(cur_elfs) <= set(saved_elfs):
+                        continue
+            if invalid_markers is not None:
+                pre_sig = _key_dir_sig(src)
+                if pre_sig is not None and invalid_markers.get(key) == pre_sig:
+                    continue
+
             dst_state = _dst_state(dst)
             if dst_state == _DST_OCCUPIED:
                 done.add(key)
-                if skip_sigs is not None:
-                    skip_sigs.pop(key, None)
+                if invalid_markers is not None:
+                    invalid_markers.pop(key, None)
                 continue
             if dst_state == _DST_ERROR:
                 _record_publish_failure(key, target_root, done, failures, "transient dst stat/list")
@@ -1346,14 +1677,11 @@ def _publish_pass(
         if entry in (YOUNG, INCOMPLETE):
             continue
         if not isinstance(entry, dict):
-            if skip_sigs is None:
+            if invalid_markers is None:
                 done.add(key)
-            elif sig is not None:
-                skip_sigs[key] = sig
+            elif pre_sig is not None and _key_dir_sig(src) == pre_sig:
+                invalid_markers[key] = pre_sig
             continue
-        if cleanup_stale_temps and not cleaned_temps:
-            _cleanup_stale_shared_temps(target_root, now)
-            cleaned_temps = True
         try:
             try:
                 installed = _install_entry(entry, target_root, key)
@@ -1367,8 +1695,8 @@ def _publish_pass(
             _record_publish_failure(key, target_root, done, failures, repr(exc))
             continue
         done.add(key)
-        if skip_sigs is not None:
-            skip_sigs.pop(key, None)
+        if invalid_markers is not None:
+            invalid_markers.pop(key, None)
     return published
 
 
@@ -1383,12 +1711,8 @@ def release_publisher(*, flush: bool = False) -> None:
         handle.flush_requested = True
     handle.stop.set()
     if handle.thread is not threading.current_thread():
+        # Return immediately after the timed join; never write synchronously to a blocked stderr.
         handle.thread.join(timeout=PUBLISH_FLUSH_TIMEOUT_S)
-        if flush and handle.thread.is_alive():
-            _log(
-                f"exit publish pass to {handle.target_root} timed out after "
-                f"{PUBLISH_FLUSH_TIMEOUT_S:g}s; leaving daemon to exit"
-            )
 
 
 def _atexit_release_publisher() -> None:
@@ -1399,7 +1723,7 @@ def _start_publisher(
     local_root: str,
     target_root: str,
     every_s: float,
-    initial_skip_sigs: dict[str, _KeySig] | None = None,
+    initial_skip_markers: dict[str, _StartupMarker | None] | None = None,
 ) -> bool:
     """Start the background publisher thread; return False if one already runs.
 
@@ -1411,12 +1735,13 @@ def _start_publisher(
             return False
         stop = threading.Event()
         done: set[str] = set()
-        skip_sigs: dict[str, _KeySig] = dict(initial_skip_sigs) if initial_skip_sigs else {}
+        skip_markers: dict[str, _StartupMarker | None] = (
+            dict(initial_skip_markers) if initial_skip_markers else {}
+        )
         failures: dict[str, int] = {}
 
         def run() -> None:
             total = 0
-            first_write = True
             while True:
                 stopped = stop.wait(every_s)
                 if stopped and not handle.flush_requested:
@@ -1431,11 +1756,9 @@ def _start_publisher(
                         done,
                         settle_s=settle,
                         failures=failures,
-                        cleanup_stale_temps=first_write,
-                        skip_sigs=skip_sigs,
+                        skip_markers=skip_markers,
+                        invalid_markers=handle.invalid_markers,
                     )
-                    if n:
-                        first_write = False
                 except OSError as exc:
                     handle.target_failed = True
                     if stopped:
@@ -1459,7 +1782,7 @@ def _start_publisher(
             local_root=local_root,
             target_root=target_root,
             done=done,
-            skip_sigs=skip_sigs,
+            skip_markers=skip_markers,
             failures=failures,
         )
         _publisher = handle
@@ -1478,10 +1801,10 @@ def _start_publisher(
 
 
 def _resolve_shared_triton_dir(shared_root: str) -> str:
-    """Resolve ``<shared_root>/triton`` preserving symlink semantics like ``_bootstrap``."""
+    """Return the configured absolute ``<shared_root>/triton`` path without collapsing symlinks."""
     expanded = os.path.expanduser(shared_root)
     base = expanded if os.path.isabs(expanded) else os.path.join(os.getcwd(), expanded)
-    return os.path.realpath(os.path.join(base, "triton"))
+    return os.path.join(base, "triton")
 
 
 def setup(env: MutableMapping[str, str] | None = None) -> str | None:
@@ -1536,7 +1859,7 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
                 "skipping shared Triton cache sync"
             )
         else:
-            if candidate != os.path.realpath(local_triton):
+            if os.path.realpath(candidate) != os.path.realpath(local_triton):
                 shared_triton = candidate
 
     if shared_triton is not None and local_triton is not None:
@@ -1551,16 +1874,18 @@ def setup(env: MutableMapping[str, str] | None = None) -> str | None:
             budget_root=root,
             max_bytes=SEED_MAX_BYTES,
         )
-        initial_skip_sigs = _initial_local_skip_sigs(local_triton, deadline=seed_deadline)
+        initial_markers = _startup_key_markers(local_triton, deadline=seed_deadline)
         if env is not os.environ:
             publish_msg = "skipped (custom env)"
+        elif initial_markers is None:
+            publish_msg = "disabled (startup inventory failed)"
         else:
             try:
                 started = _start_publisher(
                     local_triton,
                     shared_triton,
                     PUBLISH_EVERY_S,
-                    initial_skip_sigs=initial_skip_sigs,
+                    initial_skip_markers=initial_markers,
                 )
             except RuntimeError as exc:
                 publish_msg = f"disabled (thread failed to start: {exc!r})"
