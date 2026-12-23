@@ -755,7 +755,9 @@ class OpenAIDisaggServer:
 
         @tracing.trace_span("disaggregated_request")
         async def wrapper(req: request_type, raw_req: Request) -> Response:
-            if req.stream and use_early_open:
+            if (req.stream and use_early_open
+                    and not (isinstance(req, ResponsesRequest)
+                             and req.previous_response_id is not None)):
                 return await self._serve_early_open_responses_stream(
                     req, lambda: self._execute_entry_point(
                         entry_point,

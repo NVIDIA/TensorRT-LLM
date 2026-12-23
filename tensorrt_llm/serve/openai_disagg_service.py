@@ -308,9 +308,6 @@ class OpenAIDisaggregatedService(OpenAIService):
     async def openai_responses(
         self, request: ResponsesRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
-        if not await self.is_ready():
-            raise RuntimeError("Cluster is not ready")
-
         # Stored responses are per worker and unreachable through this proxy.
         if request.previous_response_id is not None:
             raise HTTPException(
@@ -322,6 +319,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                     "turns in 'input' instead."
                 ),
             )
+        if not await self.is_ready():
+            raise RuntimeError("Cluster is not ready")
         if "store" in request.model_fields_set and request.store:
             logger.warning_once(
                 "'store' is ignored on a disaggregated server; nothing is persisted.",

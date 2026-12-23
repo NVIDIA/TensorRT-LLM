@@ -1750,3 +1750,30 @@ async def test_the_relay_reassembles_a_large_chunked_event_without_rescanning_pr
         _frame("response.output_text.delta", 2, delta=big_delta),
         _frame("response.completed", 3),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready_result", [True, False], ids=["slow_ready", "unready"])
+async def test_streamed_previous_response_id_returns_400_without_awaiting_readiness(
+    tmp_path, monkeypatch, ready_result
+):
+    """Requests with previous_response_id skip early opening and readiness so they always return 400."""
+    monkeypatch.setattr(openai_disagg_server, "_RESPONSES_STREAM_START_WAIT_S", 0.0)
+    workers = _Workers(_waits_for(asyncio.Event()))
+
+    async def slow_is_ready():
+        await asyncio.sleep(0.05)
+        return ready_result
+
+    is_ready_mock = AsyncMock(side_effect=slow_is_ready)
+    with _responses_server(tmp_path, "context_first", workers) as server:
+        server._service.is_ready = is_ready_mock
+        sent = await _post_responses(server.app, stream=True, previous_response_id="resp_prev")
+
+        assert _status(sent) == 400
+        assert "previous_response_id" in _body(sent)
+        is_ready_mock.assert_not_awaited()
+        assert not workers.context_done.is_set()
+        assert workers.generation_requests == []
+        assert server._service._ctx_router.get_next_server.await_count == 0
+        assert server._service._gen_router.get_next_server.await_count == 0
