@@ -81,3 +81,31 @@ def st_g_bf16(addr: Int64, v: Float32, *, loc=None, ip=None) -> None:
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def wait_for_splits(addr: Int64, splits: Uint32, *, loc=None, ip=None) -> None:
+    """Acquire all partials for one output tile. Trap on a stalled cooperative grid."""
+    _asm(
+        None,
+        _ir((Int64(addr), Uint32(splits)), loc, ip),
+        """{
+        .reg .pred ready;
+        .reg .u32 count;
+        .reg .u64 start, elapsed;
+        mov.u64 start, %globaltimer;
+        SPLIT_WAIT:
+        ld.acquire.gpu.global.u32 count, [$0];
+        setp.ge.u32 ready, count, $1;
+        @ready bra SPLIT_DONE;
+        mov.u64 elapsed, %globaltimer;
+        sub.u64 elapsed, elapsed, start;
+        setp.lt.u64 ready, elapsed, 30000000000;
+        @ready bra SPLIT_WAIT;
+        trap;
+        SPLIT_DONE:
+        }""",
+        "l,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )

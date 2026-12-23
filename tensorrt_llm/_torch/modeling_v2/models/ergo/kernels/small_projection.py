@@ -1,13 +1,62 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""One SM103 launch plan for the TP16 attention and shared expert output projections."""
+"""Launch plans for small SM103 attention and shared expert projections."""
+
+from typing import TYPE_CHECKING
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import torch
 from cutlass import Int64
+from cutlass.base_dsl.common import DSLBaseError
 
-from .small_projection_kernel import INPUT_WIDTH, OUTPUT_WIDTH, ROWS, ErgoSmallProjectionKernel
+from tensorrt_llm._torch.distributed.ops import (
+    _get_mnnvl_workspace_comm,
+    _mnnvl_workspace_all_succeeded,
+)
+from tensorrt_llm.mapping import Mapping
+
+if TYPE_CHECKING:
+    from ..core import LayerWeights
+
+from .small_projection_kernel import (
+    EXPERTS,
+    INPUT_WIDTH,
+    JOINT_TILES,
+    OUTPUT_WIDTH,
+    ROWS,
+    SHARED,
+    SPLITS,
+    TILE_M,
+    ErgoSmallProjectionKernel,
+)
+
+
+def _compile(rows: int, width: int, enable_pdl: bool):
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cute.compile(
+        ErgoSmallProjectionKernel(enable_pdl, rows, width), *([Int64(0)] * 7), stream
+    )
+
+
+def _run(
+    launch,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    router: torch.Tensor | None = None,
+    logits: torch.Tensor | None = None,
+    workspace: torch.Tensor | None = None,
+    counters: torch.Tensor | None = None,
+) -> None:
+    launch(
+        *(
+            Int64(t.data_ptr() if t is not None else 0)
+            for t in (x, weight, router, out, logits, workspace, counters)
+        ),
+        cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream),
+    )
 
 
 class SmallProjectionPlan:
@@ -26,11 +75,7 @@ class SmallProjectionPlan:
             ):
                 raise ValueError("Prepare the projection on SM103 before CUDA graph capture")
             self._device = torch.device("cuda", torch.cuda.current_device())
-            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-            zero = Int64(0)
-            self._launch = cute.compile(
-                ErgoSmallProjectionKernel(enable_pdl), zero, zero, zero, stream
-            )
+            self._launch = _compile(ROWS, INPUT_WIDTH, enable_pdl)
 
     def supports(self, x: torch.Tensor, weight: torch.Tensor) -> bool:
         """Check BF16 shapes, layout and alignment for both tensor maps."""
@@ -50,10 +95,130 @@ class SmallProjectionPlan:
         if not self.supports(x, weight):
             raise ValueError("Invalid operands for the TP16 output projection")
         out = torch.empty((ROWS, OUTPUT_WIDTH), device=x.device, dtype=x.dtype)
-        self._launch(
-            Int64(x.data_ptr()),
-            Int64(weight.data_ptr()),
-            Int64(out.data_ptr()),
-            cuda.CUstream(torch.cuda.current_stream(self._device).cuda_stream),
+        _run(self._launch, x, weight, out)
+        return out
+
+
+class SharedProjectionPlan:
+    """Prepare the TEP8 shared expert and router for the decoder's main stream.
+
+    The plan owns one workspace for serialized steps. Each grid resets its own counters
+    before a later projection or graph replay can use them.
+    """
+
+    rows = range(5 * ROWS, 10 * ROWS + 1, ROWS)
+
+    @classmethod
+    def build(
+        cls, device: torch.device, mapping: Mapping, layers: list["LayerWeights"], enable_pdl: bool
+    ) -> "SharedProjectionPlan | None":
+        """Choose one accumulation order for all ranks before the first graph capture."""
+        comm = _get_mnnvl_workspace_comm(mapping)
+        status, cooperative = cuda.cuDeviceGetAttribute(
+            cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
+            torch.cuda.current_device(),
         )
+        eligible = (
+            enable_pdl
+            and status == cuda.CUresult.CUDA_SUCCESS
+            and cooperative
+            and torch.cuda.get_device_properties(device).multi_processor_count == 152
+            and all(
+                cls._weights(device, layer.shared_up, layer.router)
+                for layer in layers
+                if layer.owner is not None
+            )
+        )
+        if not _mnnvl_workspace_all_succeeded(comm, bool(eligible)):
+            return None
+        plan = None
+        error = None
+        try:
+            with torch.cuda.device(device):
+                plan = cls(device)
+        except (DSLBaseError, ImportError, OSError, RuntimeError, ValueError, MemoryError) as exc:
+            error = exc
+        if not _mnnvl_workspace_all_succeeded(comm, plan is not None):
+            raise RuntimeError(
+                "TEP8 shared projection setup failed on at least one rank"
+            ) from error
+        return plan
+
+    def __init__(self, device: torch.device) -> None:
+        self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in self.rows}
+        self._down = {n: _compile(n, SHARED, True) for n in self.rows if n <= 8 * ROWS}
+        self.counters = torch.zeros(2 * JOINT_TILES, device=device, dtype=torch.int32)
+        self._workspace = torch.empty(
+            (JOINT_TILES * SPLITS, self.rows[-1], TILE_M), device=device, dtype=torch.float32
+        )
+
+    @staticmethod
+    def _weights(
+        device: torch.device, weight: torch.Tensor | None, router: torch.Tensor | None
+    ) -> bool:
+        return (
+            weight is not None
+            and router is not None
+            and weight.shape == (OUTPUT_WIDTH, SHARED)
+            and router.shape == (EXPERTS, OUTPUT_WIDTH)
+            and weight.dtype == router.dtype == torch.bfloat16
+            and weight.device == router.device == device
+            and weight.stride() == (1, OUTPUT_WIDTH)
+            and router.is_contiguous()
+            and weight.data_ptr() % 128 == router.data_ptr() % 128 == 0
+        )
+
+    def supports(self, x: torch.Tensor, weight: torch.Tensor, router: torch.Tensor) -> bool:
+        """Check the two matrix layouts and the normalized activation."""
+        return (
+            x.ndim == 2
+            and x.shape[0] in self.rows
+            and x.shape[1] == OUTPUT_WIDTH
+            and x.dtype == torch.bfloat16
+            and x.device == self.counters.device
+            and x.is_contiguous()
+            and x.data_ptr() % 128 == 0
+            and self._weights(x.device, weight, router)
+        )
+
+    def up_router(
+        self, x: torch.Tensor, weight: torch.Tensor, router: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the BF16 shared activation and FP32 router logits."""
+        if not self.supports(x, weight, router):
+            raise ValueError("Invalid operands for the TEP8 joint projection")
+        rows = x.shape[0]
+        up = x.new_empty((rows, SHARED))
+        logits = x.new_empty((rows, EXPERTS), dtype=torch.float32)
+        _run(
+            self._up[rows],
+            x,
+            weight,
+            up,
+            router=router,
+            logits=logits,
+            workspace=self._workspace,
+            counters=self.counters,
+        )
+        return up, logits
+
+    def down(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
+        """Use one CTA per 128 output channels for up to eight verification blocks."""
+        launch = self._down.get(x.shape[0])
+        if (
+            launch is None
+            or x.shape != (x.shape[0], SHARED)
+            or weight.shape != (SHARED, OUTPUT_WIDTH)
+            or x.dtype != torch.bfloat16
+            or weight.dtype != x.dtype
+            or x.device != self.counters.device
+            or weight.device != x.device
+            or not x.is_contiguous()
+            or weight.stride() != (1, SHARED)
+            or x.data_ptr() % 128
+            or weight.data_ptr() % 128
+        ):
+            return None
+        out = x.new_empty((x.shape[0], OUTPUT_WIDTH))
+        _run(launch, x, weight, out)
         return out

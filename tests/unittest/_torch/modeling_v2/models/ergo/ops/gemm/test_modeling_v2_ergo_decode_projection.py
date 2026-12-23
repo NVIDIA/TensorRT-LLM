@@ -6,6 +6,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.small_projection import (
+    SharedProjectionPlan,
+)
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.gemm.ergo_decode_projection import (
     QUERY_ROWS,
     DecodeProjectionPlan,
@@ -32,9 +35,14 @@ def test_projection(cell, plan, certifying) -> None:  # noqa: F811
     certifying(ergo_decode_projection)
     k, n = cell.spec["k"], cell.spec["n"]
     rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
-    x = torch.randn(QUERY_ROWS, k, device="cuda", generator=rng).bfloat16()
+    tokens = cell.spec.get("tokens", QUERY_ROWS)
+    x = torch.randn(tokens, k, device="cuda", generator=rng).bfloat16()
     weight = (0.02 * torch.randn(n, k, device="cuda", generator=rng)).bfloat16()
-    args = (x, weight.t(), cell.spec["projection"], plan, True, get_env_enable_pdl())
+    pdl = get_env_enable_pdl()
+    if tokens != QUERY_ROWS:
+        plan = SharedProjectionPlan(x.device)
+        pdl = True
+    args = (x, weight.t(), cell.spec["projection"], plan, True, pdl)
     out = ergo_decode_projection(*args)
     ref = ergo_decode_projection.reference(*args)
     # FP32 reduction order can move an output across the BF16 rounding boundary.

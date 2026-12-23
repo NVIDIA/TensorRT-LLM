@@ -65,7 +65,7 @@ class PrefillTarget(PagedTarget):
 
 
 class DecodeTarget(PagedTarget):
-    """The TEP8 generation worker overlaps the shared expert on captured verification steps."""
+    """Overlap the shared expert on short steps and combine its projection with routing on wider steps."""
 
     _decode = True
     _verify_rows = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
@@ -81,7 +81,13 @@ class DecodeTarget(PagedTarget):
     ) -> None:
         super().__init__(core, layers, tp_sum, bind_attention=bind_attention)
         if self._collective is not None and self._replica_plan is None:
-            self._shared_stream = torch.cuda.Stream(device=core.w["final_norm"].device)
+            from ..kernels.small_projection import SharedProjectionPlan
+
+            device = core.w["final_norm"].device
+            self._shared_stream = torch.cuda.Stream(device=device)
+            self._shared_projection = SharedProjectionPlan.build(
+                device, core.model_config.mapping, layers, self._enable_pdl
+            )
 
     def _expert_join_sms(self, rows: int, captured: bool) -> int:
         # Above the 64-row tile, pass the normalized MXFP8 rows directly to the experts.
