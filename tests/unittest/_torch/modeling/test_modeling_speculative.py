@@ -15,6 +15,7 @@
 
 """Unit tests for speculative modeling classes."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
 
@@ -47,11 +48,13 @@ from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
 from tensorrt_llm.llmapi.llm_args import (
     DraftTargetDecodingConfig,
+    DSparkDecodingConfig,
     Eagle3DecodingConfig,
     MoeLoadBalancerConfig,
     MoePerLayerDynamicLoadBalancerConfig,
     MTPDecodingConfig,
 )
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
 
@@ -527,6 +530,80 @@ def test_specdec_one_engine_explicit_overrides_pretrained_config() -> None:
     )
     assert kwargs["hidden_size"] == hidden_size
     assert kwargs["vocab_size"] == vocab_size
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("rank", [3, 11])
+def test_embedded_dspark_shares_the_heads_tp_replica(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    from tensorrt_llm._torch.distributed import ll_exchange
+
+    class ReplicaTarget(SpecDecOneEngineForCausalLM):
+        @classmethod
+        def supports_spec_decode_fast_paths(cls, model_config: ModelConfig) -> bool:
+            return True
+
+    monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: False)
+    root = Mapping(world_size=16, rank=rank, tp_size=16, moe_tp_size=4, moe_ep_size=4)
+    replica = root.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
+    pretrained = PretrainedConfig(
+        hidden_size=128,
+        vocab_size=256,
+        num_hidden_layers=1,
+        torch_dtype=torch.bfloat16,
+        tie_word_embeddings=False,
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"mtp.0.norm.weight": "model.safetensors"}}'
+    )
+    spec = DSparkDecodingConfig(max_draft_len=5, speculative_model=str(tmp_path))
+    config = ModelConfig(pretrained_config=pretrained, mapping=root, spec_config=spec)
+
+    def draft_config(cls, path: str, *, mapping: Mapping, **kwargs) -> ModelConfig:
+        return cls(pretrained_config=pretrained, mapping=mapping)
+
+    monkeypatch.setattr(ModelConfig, "from_pretrained", classmethod(draft_config))
+    monkeypatch.setattr("tensorrt_llm._torch.modules.linear.get_sm_version", lambda: 107)
+    with (
+        torch.device("cpu"),
+        patch.object(
+            ll_exchange, "create_tp_key_exchange", return_value=sentinel.exchange
+        ) as exchange,
+        patch.object(speculative_modeling, "get_draft_model", return_value=nn.Identity()) as build,
+        patch.object(speculative_modeling, "get_spec_worker", return_value=None) as worker,
+    ):
+        model = ReplicaTarget(nn.Identity(), config, shell_mapping=replica)
+
+    assert model.model_config.mapping is root
+    assert (model.pp_size, model.pp_rank) == (1, 0)
+    assert (model.lm_head.tp_size, model.lm_head.tp_rank) == (8, 3)
+    assert model.lm_head.weight.shape == (32, 128)
+    assert model.draft_config.mapping is replica
+    assert build.call_args.args[0].mapping is replica
+    assert build.call_args.args[2] is model.lm_head
+    assert exchange.call_args.args[0] is replica
+    assert worker.call_args.args[1].mapping is worker.call_args.args[2] is replica
+    assert worker.call_args.kwargs["key_exchange"] is sentinel.exchange
+    assert not worker.call_args.kwargs["use_separate_draft_kv_cache"]
+
+
+@pytest.mark.cpu_only
+def test_tp_replica_refuses_pipeline_and_standalone_draft(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: False)
+    root = Mapping(world_size=16, rank=11, tp_size=16)
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(hidden_size=128, vocab_size=256),
+        mapping=root,
+        spec_config=DSparkDecodingConfig(max_draft_len=5),
+    )
+    with pytest.raises(ValueError, match="TP replica"):
+        SpecDecOneEngineForCausalLM(nn.Identity(), config, shell_mapping=root.split_tp(2))
+    replica = root.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
+    with pytest.raises(NotImplementedError, match="embedded DSpark"):
+        SpecDecOneEngineForCausalLM(nn.Identity(), config, shell_mapping=replica)
 
 
 def _fake_dflash_attention(rope_params, source):

@@ -36,6 +36,7 @@ class CpType(StrEnum):
 class MappingBase:
     """Base class for distributed mapping configurations"""
 
+    _tp_replica: bool = False
     tp_rank: int
     pp_rank: int
     cp_rank: int
@@ -48,6 +49,7 @@ class MappingBase:
             rank=0,
             gpus_per_node=8,
             *,
+            _tp_replica: bool = False,
             cp_size=1,
             cp_config=None,
             tp_size=1,
@@ -71,6 +73,18 @@ class MappingBase:
         if dwdp_size > 1 and (dwdp_rank < 0 or dwdp_rank >= dwdp_size):
             raise ValueError(
                 f"dwdp_rank must be in [0, {dwdp_size}), got {dwdp_rank}")
+        # MNNVL uses pp_rank as the communicator color for each replica.
+        if not isinstance(_tp_replica, bool):
+            raise ValueError("_tp_replica must be a boolean")
+        if _tp_replica:
+            if mpi_disabled():
+                raise NotImplementedError("TP replicas require MPI")
+            if (pp_size < 2 or pp_partition is not None or cp_size != 1
+                    or helix_repurposed_cp_size != 1 or dwdp_size
+                    or enable_attention_dp or moe_cluster_size not in (-1, 1)):
+                raise ValueError("Invalid TP replica layout")
+        self._tp_replica = _tp_replica
+
         self._dwdp_size = dwdp_size
         self._dwdp_rank = dwdp_rank
         # CP size folded into tp by repurpose_helix_cp_to_tp(); 1 otherwise.
@@ -233,6 +247,7 @@ class MappingBase:
                 and self.tp_size == other.tp_size
                 and self.moe_cluster_size == other.moe_cluster_size
                 and self.pp_size == other.pp_size
+                and self._tp_replica == other._tp_replica
                 and self.pp_partition == other.pp_partition
                 and self.moe_tp_size == other.moe_tp_size
                 and self.moe_ep_size == other.moe_ep_size
@@ -243,7 +258,7 @@ class MappingBase:
                 and self._dwdp_rank == other._dwdp_rank)
 
     def __hash__(self):
-        return hash((
+        key = (
             self.world_size,
             self._mpi_rank_offset,
             self.rank,
@@ -261,7 +276,8 @@ class MappingBase:
             tuple(self.pp_partition) if self.pp_partition is not None else (),
             self._dwdp_size,
             self._dwdp_rank,
-        ))
+        )
+        return hash((*key, True) if self._tp_replica else key)
 
     @property
     def rank(self):
@@ -381,24 +397,28 @@ class MappingBase:
         return self.tp_size > 1
 
     def is_last_pp_rank(self):
-        return self.pp_rank == self.pp_size - 1
+        return self._tp_replica or self.pp_rank == self.pp_size - 1
 
     def is_second_last_pp_rank(self):
-        return self.pp_rank == self.pp_size - 2
+        return not self._tp_replica and self.pp_rank == self.pp_size - 2
 
     def is_first_pp_rank(self):
-        return self.pp_rank == 0
+        return self._tp_replica or self.pp_rank == 0
 
     def has_pp(self):
-        return self.pp_size > 1
+        return self.pp_size > 1 and not self._tp_replica
 
     def prev_pp_rank(self):
+        if self._tp_replica:
+            return self.rank
         p = self.rank - self.tp_size * self.cp_size
         if p < self._mpi_rank_offset:
             p = p + self.world_size
         return p
 
     def next_pp_rank(self):
+        if self._tp_replica:
+            return self.rank
         p = self.rank + self.tp_size * self.cp_size
         if p >= self._mpi_rank_offset + self.world_size:
             p = p - self.world_size
@@ -435,6 +455,8 @@ class MappingBase:
         return self.moe_ep_size > 1
 
     def pp_layers(self, num_layers: int) -> List[int]:
+        if self._tp_replica:
+            return list(range(num_layers))
         if self.pp_partition is not None:
             if len(self.pp_partition) != self.pp_size:
                 raise ValueError(
@@ -457,7 +479,7 @@ class MappingBase:
         if layer_idx < 0 or layer_idx >= num_layers:
             raise ValueError(f"{layer_idx=} is out of range for {num_layers=}.")
         if not self.has_pp():
-            return 0
+            return self.pp_rank if self._tp_replica else 0
 
         if self.pp_partition is not None:
             if len(self.pp_partition) != self.pp_size:
@@ -521,6 +543,9 @@ class MappingBase:
             'dwdp_size': self._dwdp_size,
             'dwdp_rank': self._dwdp_rank,
             'helix_repurposed_cp_size': self._helix_repurposed_cp_size,
+            **({
+                '_tp_replica': True
+            } if self._tp_replica else {}),
         }
         if self.helix_adp_local_tp:
             args['helix_adp_local_tp'] = True
@@ -643,6 +668,7 @@ class Mapping(MappingBase):
             rank=0,
             gpus_per_node=8,
             *,
+            _tp_replica: bool = False,
             cp_size=1,
             cp_config=None,
             tp_size=1,
@@ -662,6 +688,7 @@ class Mapping(MappingBase):
         super().__init__(world_size=world_size,
                          rank=rank,
                          gpus_per_node=gpus_per_node,
+                         _tp_replica=_tp_replica,
                          cp_size=cp_size,
                          cp_config=cp_config,
                          tp_size=tp_size,
@@ -727,6 +754,31 @@ class Mapping(MappingBase):
                        tp_size=tp_size,
                        pp_size=self.world_size // tp_size,
                        enable_attention_dp=enable_attention_dp)
+
+    def split_tp_replicas(self, dp_size: int, *, moe_tp_size: int,
+                          moe_ep_size: int) -> "Mapping":
+        """Split the TP group into contiguous replicas that each own all layers.
+
+        The PP coordinate identifies the replica for MPI collectives.
+        The MoE sizes describe the split within each replica.
+        """
+        if (self.pp_size != 1 or self.cp_size != 1
+                or self.helix_repurposed_cp_size != 1
+                or self.enable_attention_dp or self.dwdp_enabled
+                or self.has_moe_cluster()):
+            raise ValueError(
+                "TP replicas require a single TP group without PP, CP or DP")
+        if dp_size < 2 or self.tp_size % dp_size:
+            raise ValueError(
+                "The replica count must exceed one and divide the TP size")
+        if moe_tp_size <= 0 or moe_ep_size <= 0:
+            raise ValueError("Replica MoE sizes must be positive")
+        return Mapping(**self._world_args(),
+                       tp_size=self.tp_size // dp_size,
+                       pp_size=dp_size,
+                       moe_tp_size=moe_tp_size,
+                       moe_ep_size=moe_ep_size,
+                       _tp_replica=True)
 
     if TYPE_CHECKING:
         # Both concrete topologies provide these rank groups.
