@@ -1208,6 +1208,7 @@ def test_torch_sampler_create_store_allocates_cba_only_on_sampling_rank(monkeypa
     monkeypatch.setattr(sampler_mod.torch, "empty", _cpu_empty)
     monkeypatch.setattr(sampler_mod, "int_tensor", _cpu_int_tensor)
     monkeypatch.setattr(BeamSearchStore, "create", staticmethod(_cpu_beam_create))
+    monkeypatch.setattr(sampler_mod, "TopPDecayHandler", lambda n: SimpleNamespace())
     monkeypatch.setattr(
         sampler_mod, "SlotSamplingParams", lambda n, device="cuda": SimpleNamespace()
     )
