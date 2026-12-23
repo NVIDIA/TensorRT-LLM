@@ -107,6 +107,46 @@ def mod() -> ModuleType:
             [2],
             id="late_module_import_resolved_in_function",
         ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "class TestPools:\n"
+            "    before = Pool(2)\n"
+            "    if flag:\n"
+            "        from multiprocessing import Pool\n"
+            "    maybe_mpi = Pool(2)\n"
+            "    from multiprocessing import Pool\n"
+            "    after = Pool(2)\n",
+            [3, 6],
+            id="class_body_eager_order_and_branch_merge",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "class TestPools:\n"
+            "    from multiprocessing import Pool\n"
+            "    leftmost_ok = [x for x in Pool(2)]\n"
+            "    body_mpi = [Pool(2) for _ in range(1)]\n",
+            [5],
+            id="comprehension_body_outside_class_scope",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "def outer():\n"
+            "    from multiprocessing import Pool\n"
+            "    def inner():\n"
+            "        global Pool\n"
+            "        return Pool(2)\n"
+            "    return inner()\n",
+            [6],
+            id="global_declaration_bypasses_enclosing_shadow",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor\n"
+            "def make_pool():\n"
+            "    Pool = MPIPoolExecutor\n"
+            "    return Pool(2)\n",
+            [4],
+            id="local_assignment_to_mpi_constructor_rejected",
+        ),
     ],
 )
 def test_check_file_rejects_direct_mpi_pool_executor_calls(
@@ -147,6 +187,29 @@ def test_check_file_rejects_direct_mpi_pool_executor_calls(
             "    from multiprocessing import Pool\n"
             "    pool = Pool(2)\n",
             id="class_body_expression_sees_class_local_shadow",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "from multiprocessing import Pool as LocalPool\n"
+            "def make_pool(cm, items) -> None:\n"
+            "    Pool = LocalPool\n"
+            "    Pool(2)\n"
+            "def loop_ctx_except(cm, items) -> None:\n"
+            "    for Pool in items:\n"
+            "        Pool(2)\n"
+            "    with cm as Pool:\n"
+            "        Pool(2)\n"
+            "    try:\n"
+            "        pass\n"
+            "    except Exception as Pool:\n"
+            "        Pool(2)\n",
+            id="non_import_local_bindings_shadow_alias",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "from multiprocessing import Pool as LocalPool\n"
+            "pools = [Pool(2) for Pool in [LocalPool]]\n",
+            id="comprehension_target_shadows_mpi_alias",
         ),
         pytest.param(
             "class FakeModule:\n"
