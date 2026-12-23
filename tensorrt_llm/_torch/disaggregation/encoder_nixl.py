@@ -58,12 +58,11 @@ _DTYPES = {
 # and tensors until process exit; quarantined receives remain charged to quota.
 _QUARANTINED = []
 
-_STAGING_LOCK = threading.Lock()
-_NEXT_STAGING_ALLOC_ID = 0
-# device_index -> {pointer: (alloc_id, size_bytes)} for live cudaMalloc staging buffers.
-_LIVE_STAGING_BY_DEVICE: dict[int, dict[int, tuple[int, int]]] = {}
-# device_index -> {pointer: (alloc_id, size_bytes)} for buffers currently retained in _QUARANTINED.
-_QUARANTINED_STAGING_BY_DEVICE: dict[int, dict[int, tuple[int, int]]] = {}
+# (device_index, pointer) -> (size_bytes, quarantined) for live cudaMalloc staging buffers.
+# Accessed without a Python lock: weakref.finalize runs _free_staging on whichever thread
+# triggers GC (potentially inside another helper in this module), and single dict operations
+# (pop, __setitem__, copy) are atomic under the GIL.
+_LIVE_STAGING: dict[tuple[int, int], tuple[int, bool]] = {}
 
 
 def _device_index(device: torch.device) -> int:
@@ -72,60 +71,22 @@ def _device_index(device: torch.device) -> int:
     return int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
 
 
-def _record_live_staging(device_index: int, pointer: int, size: int) -> int:
-    global _NEXT_STAGING_ALLOC_ID
-    with _STAGING_LOCK:
-        _NEXT_STAGING_ALLOC_ID += 1
-        alloc_id = _NEXT_STAGING_ALLOC_ID
-        _LIVE_STAGING_BY_DEVICE.setdefault(device_index, {})[pointer] = (alloc_id, size)
-        return alloc_id
-
-
-def _release_live_staging(device_index: int, pointer: int, alloc_id: int) -> None:
-    with _STAGING_LOCK:
-        bucket = _LIVE_STAGING_BY_DEVICE.get(device_index)
-        if bucket is not None:
-            entry = bucket.get(pointer)
-            if entry is not None and entry[0] == alloc_id:
-                del bucket[pointer]
-            if not bucket:
-                _LIVE_STAGING_BY_DEVICE.pop(device_index, None)
-        q_bucket = _QUARANTINED_STAGING_BY_DEVICE.get(device_index)
-        if q_bucket is not None:
-            q_entry = q_bucket.get(pointer)
-            if q_entry is not None and q_entry[0] == alloc_id:
-                del q_bucket[pointer]
-            if not q_bucket:
-                _QUARANTINED_STAGING_BY_DEVICE.pop(device_index, None)
-
-
 def _record_quarantined_tensors(tensors) -> None:
-    entries: list[tuple[int, int, int]] = []
     for tensor in tensors or ():
         if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
             nbytes = tensor.numel() * tensor.element_size()
             if nbytes > 0:
-                entries.append((_device_index(tensor.device), int(tensor.data_ptr()), nbytes))
-    if not entries:
-        return
-    with _STAGING_LOCK:
-        for dev_idx, ptr, nbytes in entries:
-            live_entry = _LIVE_STAGING_BY_DEVICE.get(dev_idx, {}).get(ptr)
-            alloc_id = live_entry[0] if live_entry is not None else 0
-            _QUARANTINED_STAGING_BY_DEVICE.setdefault(dev_idx, {})[ptr] = (alloc_id, nbytes)
+                key = (_device_index(tensor.device), int(tensor.data_ptr()))
+                existing = _LIVE_STAGING.get(key)
+                size = existing[0] if existing is not None else nbytes
+                _LIVE_STAGING[key] = (size, True)
 
 
 def live_staging_allocations(device_index: int) -> tuple[int, int, int, int]:
     """Return ``(count, total_bytes, quarantined_count, quarantined_bytes)`` on ``device_index``."""
-    with _STAGING_LOCK:
-        live = list(_LIVE_STAGING_BY_DEVICE.get(device_index, {}).values())
-        quarantined = list(_QUARANTINED_STAGING_BY_DEVICE.get(device_index, {}).values())
-    return (
-        len(live),
-        sum(size for _, size in live),
-        len(quarantined),
-        sum(size for _, size in quarantined),
-    )
+    live = [record for key, record in _LIVE_STAGING.copy().items() if key[0] == device_index]
+    held = [size for size, quarantined in live if quarantined]
+    return len(live), sum(size for size, _ in live), len(held), sum(held)
 
 
 def _encode(value):
@@ -153,23 +114,22 @@ def _native_agent(name):
     return NixlTransferAgent(name)
 
 
-def _free_staging(
-    runtime,
-    pointer: int,
-    device: torch.device,
-    dev_idx: int | None = None,
-    alloc_id: int | None = None,
-) -> None:
-    resolved_idx = _device_index(device) if dev_idx is None else dev_idx
+def _free_staging(runtime, pointer: int, device_index: int) -> None:
+    # Pop before cudaFree so a replacement buffer allocated at the same address
+    # right after cudaFree cannot be clobbered by this finalizer.
+    key = (device_index, int(pointer))
+    record = _LIVE_STAGING.pop(key, None)
+    error = None
     try:
-        with torch.cuda.device(torch.device("cuda", resolved_idx)):
+        with torch.cuda.device(device_index):
             error = runtime.cudaFree(pointer)[0]
-        if int(error):
-            logger.error(f"encoder staging cudaFree failed: {error}")
-        elif alloc_id is not None:
-            _release_live_staging(resolved_idx, int(pointer), alloc_id)
-    except Exception as error:
-        logger.error(f"encoder staging cleanup failed: {error}")
+        if not int(error):
+            return
+        logger.error(f"encoder staging cudaFree failed: {error}")
+    except Exception as exc:
+        logger.error(f"encoder staging cleanup failed: {exc}")
+    if record is not None and (error is None or int(error)):
+        _LIVE_STAGING[key] = record
 
 
 class _CudaStagingBuffer:
@@ -179,13 +139,12 @@ class _CudaStagingBuffer:
         from cuda.bindings import runtime
 
         dev_idx = _device_index(device)
-        resolved_device = torch.device("cuda", dev_idx)
-        with torch.cuda.device(resolved_device):
+        with torch.cuda.device(dev_idx):
             error, pointer = runtime.cudaMalloc(size)
         if int(error):
             raise RuntimeError(f"encoder staging cudaMalloc failed: {error}")
-        alloc_id = _record_live_staging(dev_idx, int(pointer), size)
-        weakref.finalize(self, _free_staging, runtime, pointer, resolved_device, dev_idx, alloc_id)
+        _LIVE_STAGING[(dev_idx, int(pointer))] = (size, False)
+        weakref.finalize(self, _free_staging, runtime, pointer, dev_idx)
         self.__cuda_array_interface__ = {
             "shape": (size,),
             "typestr": "|u1",
@@ -393,6 +352,7 @@ class NixlEncoderCache:
                 if self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
                 views.clear()
+                del tensor
                 metadata = {
                     "input_digest": _input_digest(request),
                     "model_digest": self._model_digest(llm),
@@ -755,8 +715,12 @@ class NixlEncoderCache:
                 self._close_error = error
             raise
         finally:
+            quarantined_exports = ()
             with self._lock:
                 if self.failed:
                     _QUARANTINED.append(self)
+                    quarantined_exports = tuple(self._exports.values())
                 self._closed = True
                 self._lock.notify_all()
+            for item in quarantined_exports:
+                _record_quarantined_tensors(item.tensors)

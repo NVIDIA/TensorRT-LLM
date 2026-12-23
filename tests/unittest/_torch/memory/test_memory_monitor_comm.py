@@ -433,8 +433,10 @@ def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
                 raise RuntimeError("injected native shutdown failure")
 
     fake_agents = [
-        _FakeCppAgent(enabled=True, arena=256 * MB, exec_bytes=16 * MB, dev=0),
-        _FakeCppAgent(enabled=True, arena=128 * MB, exec_bytes=0, dev=1, raise_on_shutdown=True),
+        # Use a fabric-aligned arena size (300 MiB) distinct from agent_buffer_size_mb (256)
+        # to prove NixlBounceProvider reports the native allocatedBytes() value.
+        _FakeCppAgent(enabled=True, arena=300 * MB, exec_bytes=16 * MB, dev=0),
+        _FakeCppAgent(enabled=True, arena=140 * MB, exec_bytes=0, dev=1, raise_on_shutdown=True),
         _FakeCppAgent(enabled=False, arena=0, exec_bytes=0, dev=-1),
     ]
     monkeypatch.setattr(agent_cpp, "BaseAgentConfig", lambda *a, **kw: SimpleNamespace())
@@ -452,7 +454,7 @@ def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
             if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
         ]
         assert len(entries_dev0) == 1
-        assert entries_dev0[0].size_bytes == (256 + 16) * MB
+        assert entries_dev0[0].size_bytes == (300 + 16) * MB
         assert entries_dev0[0].basis is Basis.REQUESTED
         assert GROUP_OF[entries_dev0[0].category] is Group.COMMUNICATION
         assert "16.0 MiB ExecPool scratch" in (entries_dev0[0].note or "")
@@ -463,7 +465,7 @@ def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
             if e.category is Category.COMM_NIXL and e.owner == "NIXL bounce buffer"
         ]
         assert len(entries_dev1) == 1
-        assert entries_dev1[0].size_bytes == 128 * MB
+        assert entries_dev1[0].size_bytes == 140 * MB
 
         def _registered_bounce_devices() -> set[int]:
             return {
@@ -482,7 +484,7 @@ def test_nixl_bounce_provider_tracks_agent_arena_and_exec_scratch(monkeypatch):
         ]
         assert a0.bounce_arena_bytes == 0 and a0.bounce_exec_device_bytes == 0
 
-        # Even if native shutdown() raises, the finally block must unregister the provider group.
+        # Even if native shutdown() raises, the provider group must still be unregistered.
         with pytest.raises(RuntimeError, match="injected native shutdown failure"):
             a1.shutdown()
         assert _registered_bounce_devices() == set()
@@ -503,8 +505,7 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
 
     assert any(isinstance(p, EncoderStagingProvider) for p in default_providers())
 
-    monkeypatch.setattr(transport, "_LIVE_STAGING_BY_DEVICE", {})
-    monkeypatch.setattr(transport, "_QUARANTINED_STAGING_BY_DEVICE", {})
+    monkeypatch.setattr(transport, "_LIVE_STAGING", {})
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
     class _FakeDeviceCtx:
@@ -571,7 +572,7 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
     transport._record_quarantined_tensors([fake_q_tensor])
     (q_entry,) = EncoderStagingProvider().collect()
     assert q_entry.size_bytes == 8 * MB
-    assert "1 quarantined (8.0 MiB)" in (q_entry.note or "")
+    assert "1 of them quarantined (8.0 MiB); requested size" in (q_entry.note or "")
 
     del buf0, buf1
     gc.collect()
@@ -580,15 +581,49 @@ def test_encoder_staging_provider_tracks_live_and_quarantined_buffers(monkeypatc
     assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
     assert transport.live_staging_allocations(1) == (0, 0, 0, 0)
 
-    # Stale finalizer must not remove a replacement buffer allocated at the same device address,
-    # and a failed cudaFree must retain the live record.
+    # Pop-before-cudaFree prevents an old finalizer from clobbering a replacement allocated
+    # at the same address during cudaFree, and a failed cudaFree preserves the record and
+    # its quarantine bit.
     reused_ptr = 0x50000
-    old_id = transport._record_live_staging(0, reused_ptr, 2 * MB)
-    new_id = transport._record_live_staging(0, reused_ptr, 6 * MB)
-    transport._release_live_staging(0, reused_ptr, old_id)
-    assert transport.live_staging_allocations(0) == (1, 6 * MB, 0, 0)
+    transport._LIVE_STAGING[(0, reused_ptr)] = (2 * MB, False)
+
+    def _free_with_concurrent_reuse(ptr):
+        transport._LIVE_STAGING[(0, ptr)] = (6 * MB, True)
+        return (0,)
+
+    reuse_rt = types.SimpleNamespace(cudaFree=_free_with_concurrent_reuse)
+    transport._free_staging(reuse_rt, reused_ptr, 0)
+    assert transport.live_staging_allocations(0) == (1, 6 * MB, 1, 6 * MB)
+
     failing_rt = types.SimpleNamespace(cudaFree=lambda _ptr: (1,))
-    transport._free_staging(failing_rt, reused_ptr, torch.device("cuda:0"), 0, new_id)
-    assert transport.live_staging_allocations(0) == (1, 6 * MB, 0, 0)
-    transport._release_live_staging(0, reused_ptr, new_id)
+    transport._free_staging(failing_rt, reused_ptr, 0)
+    assert transport.live_staging_allocations(0) == (1, 6 * MB, 1, 6 * MB)
+    transport._LIVE_STAGING.pop((0, reused_ptr), None)
+    assert transport.live_staging_allocations(0) == (0, 0, 0, 0)
+
+    # Re-entrant GC finalizing a cyclic _CudaStagingBuffer while live_staging_allocations runs
+    # must not deadlock (lock-free flat dict).
+    old_thresholds = gc.get_threshold()
+    gc_error: list[BaseException] = []
+
+    def _run_gc_reentrancy():
+        try:
+            cyc = transport._CudaStagingBuffer(2 * MB, torch.device("cuda:0"))
+            cyc._self_cycle = cyc
+            del cyc
+            gc.set_threshold(1, 1, 1)
+            for _ in range(5):
+                transport.live_staging_allocations(0)
+        except BaseException as exc:
+            gc_error.append(exc)
+
+    worker = threading.Thread(target=_run_gc_reentrancy, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive(), "GC finalizer deadlocked inside live_staging_allocations"
+        assert not gc_error, gc_error
+    finally:
+        gc.set_threshold(*old_thresholds)
+        gc.collect()
     assert transport.live_staging_allocations(0) == (0, 0, 0, 0)

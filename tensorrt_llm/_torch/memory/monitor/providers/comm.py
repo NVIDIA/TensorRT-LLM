@@ -244,8 +244,11 @@ class IpcMemoryProvider:
 class NixlBounceProvider(ComponentProvider[object]):
     """Device memory owned by active NIXL bounce transfer agents.
 
-    Covers the C++ ``BounceArena`` (fabric or ``cudaMalloc``) and ``ExecPool``
-    device scratch buffers created when ``kv_cache_bounce_size_mb > 0``.
+    Tracks immutable size records registered at agent construction rather than
+    the agent wrappers directly, so a report thread never contends on the C++
+    agent lock or drops the last reference to a live agent. Covers the C++
+    ``BounceArena`` (fabric or ``cudaMalloc``) and ``ExecPool`` device scratch
+    buffers created when ``kv_cache_bounce_size_mb > 0``.
     """
 
     name = "comm.nixl_bounce"
@@ -255,9 +258,9 @@ class NixlBounceProvider(ComponentProvider[object]):
         arena_total = 0
         exec_total = 0
         agent_count = 0
-        for agent in self.members():
-            arena_bytes = int(getattr(agent, "bounce_arena_bytes", 0) or 0)
-            exec_bytes = int(getattr(agent, "bounce_exec_device_bytes", 0) or 0)
+        for record in self.members():
+            arena_bytes = record.arena_bytes
+            exec_bytes = record.exec_device_bytes
             if arena_bytes <= 0 and exec_bytes <= 0:
                 continue
             arena_total += arena_bytes
@@ -286,8 +289,13 @@ class NixlBounceProvider(ComponentProvider[object]):
 class EncoderStagingProvider:
     """Device ``cudaMalloc`` staging buffers held by ``NixlEncoderCache``.
 
-    Reports live encoder staging buffers on the current GPU, including buffers
-    retained in ``_QUARANTINED`` after an uncertain remote RDMA write.
+    Reports live encoder staging buffers allocated in the current process on
+    the current GPU, including buffers retained in ``_QUARANTINED`` after an
+    uncertain remote RDMA write or failed close. In multi-process OpenEngine
+    launches where ``NixlEncoderCache`` lives in the gRPC server process rather
+    than the spawned worker process, the worker's report sees no staging
+    buffers unless single-process mode (``TLLM_WORKER_USE_SINGLE_PROCESS=1``)
+    is active.
     """
 
     name = "comm.nixl_encoder_staging"
@@ -308,7 +316,8 @@ class EncoderStagingProvider:
             return []
         note = f"{count} cudaMalloc buffer(s) on this GPU"
         if q_count:
-            note += f"; {q_count} quarantined ({q_bytes / (1 << 20):.1f} MiB)"
+            note += f"; {q_count} of them quarantined ({q_bytes / (1 << 20):.1f} MiB)"
+        note += "; requested size"
         return [
             Entry(
                 category=Category.COMM_NIXL,
