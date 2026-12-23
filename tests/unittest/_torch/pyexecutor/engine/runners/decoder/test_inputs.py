@@ -2331,3 +2331,67 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         self.assertEqual(preparer._buffers.position_ids_cuda[:4].tolist(), [10, 11, 12, 20])
         # kv_lens=[14, 24] + 2 * ([3, 1] - [2, 2]) = [16, 22].
         self.assertEqual(attn_metadata.kv_lens_cuda[:2].tolist(), [16, 22])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_idle_attention_dp_input_ids_copy_stays_eager_with_copy_plan(self) -> None:
+        """An idle attention-DP rank keeps its synthesized input_ids copy eager under CopyPlan.
+
+        Deferring INPUT_IDS into an open pack would let copier.flush() overwrite the rows cleared
+        by _zero_fill_row_spans and fail device_copy.CHECK_MODE.
+        """
+        from tensorrt_llm._torch.pyexecutor import device_copy
+        from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
+
+        dev = torch.device("cuda")
+        preparer = object.__new__(DecoderInputPreparer)
+        preparer._config = SimpleNamespace(
+            max_num_tokens=8,
+            is_spec_decode=False,
+            disable_overlap_scheduler=True,
+        )
+        preparer._spec_overlap_staging = False
+        preparer._step_input_gather = None
+        preparer._dspark_trims_submitted_tokens = False
+        preparer.runtime_hooks = SimpleNamespace(spec_step_fold=None)
+        preparer._buffers = SimpleNamespace(
+            input_ids_cuda=torch.full((4,), 99, dtype=torch.int32, device=dev),
+        )
+        host = SimpleNamespace(
+            lists=SimpleNamespace(
+                input_ids=[],
+                draft_tokens=[],
+                position_ids=[0, 0, 0],
+                draft_lens=[],
+                previous_batch_indices=[],
+                extend_requests=[],
+                extend_dummy_requests=[],
+                unwritten_input_id_rows=[(1, 3)],
+            ),
+            num_tokens=0,
+            total_num_tokens=0,
+            previous_batch_len=0,
+        )
+        scheduled = SimpleNamespace(
+            is_attention_dp_phase_idle=True,
+            num_context_requests=0,
+        )
+        plan = CopyPlan(merge={CopySite.INPUT_IDS}, parallel_scatter=True)
+        with patch.object(device_copy, "CHECK_MODE", True):
+            copier = DeviceCopier(plan, dev)
+            with device_copy.active(copier):
+                copier.begin()
+                preparer._copy_token_ids_to_device(
+                    host,
+                    scheduled,
+                    None,
+                    None,
+                    None,
+                    0,
+                    attn_metadata=SimpleNamespace(is_cuda_graph=False),
+                    enable_spec_decode=False,
+                )
+                self.assertEqual(len(copier._pack.h2d), 0)
+                copier.flush()
+                torch.cuda.synchronize()
+
+        self.assertEqual(preparer._buffers.input_ids_cuda[:3].tolist(), [1, 0, 0])

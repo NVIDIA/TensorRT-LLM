@@ -1001,3 +1001,81 @@ def test_upload_kv_lens_h2d_pins_only_on_overflow_fallback(monkeypatch):
         assert pin_calls == [(num_seqs,)]
     else:
         assert pin_calls == []
+
+
+def test_pool_copy_buffers_evicted_on_pool_release():
+    """Releasing blocks via ``clear_for_pool`` / ``clear_all`` evicts cached DSA copy buffers."""
+    import gc
+    import weakref
+
+    from tensorrt_llm._torch.memory_buffer_utils import BufferBlock, Buffers
+    from tensorrt_llm._torch.pyexecutor import device_copy
+    from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
+
+    pool = Buffers()
+    block_a = BufferBlock(
+        buffer=torch.empty(4096, dtype=torch.uint8, device=DEV),
+        is_reserved=True,
+        pool_id=(1, 1),
+    )
+    block_b = BufferBlock(
+        buffer=torch.empty(4096, dtype=torch.uint8, device=DEV),
+        is_reserved=True,
+        pool_id=(2, 2),
+    )
+    pool.buffers["dsa_offsets_a"] = [block_a]
+    pool.buffers["dsa_offsets_b"] = [block_b]
+
+    buf_a = Buffers._view_as(block_a.buffer, [4, 16], torch.int32)
+    buf_b = Buffers._view_as(block_b.buffer, [4, 16], torch.int32)
+    ptr_a = buf_a.data_ptr()
+    ptr_b = buf_b.data_ptr()
+
+    md = _meta()
+    md.cuda_graph_buffers = pool
+
+    plan = CopyPlan(merge={CopySite.DSA_INDEXER_BLOCK_OFFSETS}, parallel_scatter=True)
+    copier = DeviceCopier(plan, DEV)
+    with device_copy.active(copier):
+        copier.begin()
+        md._copy_clamped_rows(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            buf_a,
+            torch.arange(32, dtype=torch.int32).view(2, 16),
+            2,
+        )
+        md._copy_clamped_rows(
+            CopySite.DSA_INDEXER_BLOCK_OFFSETS,
+            buf_b,
+            torch.arange(32, dtype=torch.int32).view(2, 16),
+            2,
+        )
+        copier.flush()
+        torch.cuda.synchronize()
+
+    cache = pool.__dict__["_dsa_copy_buffers"]
+    clamped = pool.__dict__["_staged_clamped_buffers"]
+    assert len(cache) == 2
+    assert {ptr_a, ptr_b}.issubset(clamped)
+
+    rec_a_ref = weakref.ref(next(rec for key, (rec, _) in cache.items() if key[1] == ptr_a))
+    rec_b_ref = weakref.ref(next(rec for key, (rec, _) in cache.items() if key[1] == ptr_b))
+
+    # Drop local view references before clearing pool (1, 1); only block_a entries are evicted.
+    del buf_a
+    pool.clear_for_pool((1, 1))
+    gc.collect()
+    assert rec_a_ref() is None
+    assert rec_b_ref() is not None
+    assert all(key[1] != ptr_a for key in cache)
+    assert any(key[1] == ptr_b for key in cache)
+    assert ptr_a not in clamped
+    assert ptr_b in clamped
+
+    # clear_all() evicts the remaining block_b entries too.
+    del buf_b
+    pool.clear_all()
+    gc.collect()
+    assert rec_b_ref() is None
+    assert cache == {}
+    assert ptr_b not in clamped

@@ -287,6 +287,23 @@ class Buffers:
         self._lock = threading.RLock()
         self._in_use_depth = 0
         self._pending_clear_pools: set[GraphPoolHandle] = set()
+        self._release_callbacks: list[Callable[[int, int], None]] = []
+
+    def add_release_callback(self, callback: Callable[[int, int],
+                                                      None]) -> None:
+        """Register a callback invoked with ``(start_ptr, end_ptr)`` before a block is released."""
+        with self._lock:
+            if callback not in self._release_callbacks:
+                self._release_callbacks.append(callback)
+
+    def _notify_block_released(self, block: BufferBlock) -> None:
+        """Notify release callbacks for ``block`` before its tensor reference is dropped."""
+        if not self._release_callbacks or block.buffer is None:
+            return
+        start = block.buffer.data_ptr()
+        end = start + block.buffer.numel() * block.buffer.element_size()
+        for callback in list(self._release_callbacks):
+            callback(start, end)
 
     @staticmethod
     def _view_as(buffer: torch.Tensor, target_shape: list[int],
@@ -324,6 +341,7 @@ class Buffers:
                     for block in blocks:
                         if should_release(block):
                             released_bytes += block.buffer.numel()
+                            self._notify_block_released(block)
                             del block.buffer
                         else:
                             remaining.append(block)
@@ -485,6 +503,7 @@ class Buffers:
                                     # Need to call del BufferBlock.buffer, otherwise memory isn't
                                     # released and OOM may happen.
                                     buffer_size = block.buffer.numel()
+                                    self._notify_block_released(block)
                                     del block.buffer
                                     if buffer_size >= 1024 * 1024 * 1024:
                                         torch.cuda.empty_cache()
@@ -543,6 +562,9 @@ class Buffers:
     ) -> None:
         """Release all buffers (including reserved ones) in this pool."""
         if _is_finalizing():
+            for blocks in self.buffers.values():
+                for block in blocks:
+                    self._notify_block_released(block)
             self.buffers.clear()
             self._pending_clear_pools.clear()
             return

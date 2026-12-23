@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import os
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, FrozenSet, List, Optional, Tuple
 
@@ -436,13 +437,50 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             and getattr(self, "_indexer_compress_ratio", 1) <= 1
         )
 
+    @staticmethod
+    def _evict_pool_caches(owner: object, start: int, end: int) -> None:
+        """Drop cached copy buffers and clamp markers overlapping ``[start, end)``."""
+        cache = owner.__dict__.get("_dsa_copy_buffers")
+        if cache:
+            stale_keys = [
+                key
+                for key, (_, entry_nbytes) in cache.items()
+                if key[1] < end and start < key[1] + max(entry_nbytes, 1)
+            ]
+            for key in stale_keys:
+                cache.pop(key, None)
+        clamped = owner.__dict__.get("_staged_clamped_buffers")
+        if clamped:
+            clamped.difference_update(ptr for ptr in list(clamped) if start <= ptr < end)
+
+    @staticmethod
+    def _ensure_pool_eviction_hook(pool: object) -> None:
+        """Attach one block-release eviction callback per buffer pool."""
+        if pool.__dict__.get("_dsa_copy_eviction_registered"):
+            return
+        add_cb = getattr(pool, "add_release_callback", None)
+        if not callable(add_cb):
+            return
+        pool_ref = weakref.ref(pool)
+
+        def _on_block_released(start: int, end: int) -> None:
+            owner = pool_ref()
+            if owner is not None:
+                DSAtrtllmAttentionMetadata._evict_pool_caches(owner, start, end)
+
+        add_cb(_on_block_released)
+        pool.__dict__["_dsa_copy_eviction_registered"] = True
+
     def _pool_copy_buffers(self) -> dict:
         """Per-pool registry of ``DeviceCopyBuffer`` records for host-only-written DSA tensors.
 
         Keying on the shared ``cuda_graph_buffers`` pool ensures every graph key's metadata view
-        over the same backing tensor shares one upload record.
+        over the same backing tensor shares one upload record. Entries are evicted when the
+        backing pool releases blocks.
         """
         pool = getattr(self, "cuda_graph_buffers", None)
+        if pool is not None:
+            DSAtrtllmAttentionMetadata._ensure_pool_eviction_hook(pool)
         owner = pool if pool is not None else self
         return owner.__dict__.setdefault("_dsa_copy_buffers", {})
 
@@ -508,6 +546,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         ``clamp_(min=0)`` of the copy path once. Staged uploads are clamped on the host, so the
         rows a step leaves alone stay non-negative afterwards, as the copy path keeps them."""
         pool = getattr(self, "cuda_graph_buffers", None)
+        if pool is not None:
+            DSAtrtllmAttentionMetadata._ensure_pool_eviction_hook(pool)
         owner = pool if pool is not None else self
         done = owner.__dict__.setdefault("_staged_clamped_buffers", set())
         key = buf.data_ptr()

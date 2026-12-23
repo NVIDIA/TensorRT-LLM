@@ -2979,7 +2979,13 @@ class DecoderInputPreparer:
         # if exist requests that do not have previous batch, copy input_ids and draft_tokens
         if num_tokens > 0 and not staged:
             dst = self._buffers.input_ids_cuda[:num_tokens]
-            if device_copy.current() is not None:
+            if scheduled_requests.is_attention_dp_phase_idle:
+                # Idle attention-DP ranks synthesize input_ids for all rows before
+                # _zero_fill_row_spans clears unwritten_input_id_rows; keep this
+                # upload eager so a deferred flush cannot overwrite those zeros.
+                values = torch.tensor(input_ids, dtype=torch.int, pin_memory=prefer_pinned())
+                dst.copy_(values, non_blocking=True)
+            elif device_copy.current() is not None:
                 values = torch.tensor(
                     input_ids,
                     dtype=torch.int,
