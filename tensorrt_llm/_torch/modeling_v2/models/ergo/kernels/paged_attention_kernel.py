@@ -68,6 +68,10 @@ META_N = 8
 class PagedGlobalAttentionKernel:
     """One resident CTA per SM: E4M3 pages widened to BF16 for QK/PV, with FP32 split accumulation and merge."""
 
+    warps = WARPS
+    fp8_stages = 2
+    supported_kv_heads = (1, 2)
+
     def __init__(
         self,
         query_rows: int,
@@ -78,7 +82,7 @@ class PagedGlobalAttentionKernel:
         compensate_pv: bool = False,
         heads_per_kv: int = HEADS,
     ) -> None:
-        if ctas < 1 or kv_heads not in (1, 2) or not 1 <= query_rows <= MAX_QT:
+        if ctas < 1 or kv_heads not in self.supported_kv_heads or not 1 <= query_rows <= MAX_QT:
             raise ValueError("Unsupported attention geometry")
         if kv_heads == 1 and query_rows not in (1, QUERY_ROWS):
             raise ValueError("Unsupported E4M3 grouped attention geometry")
@@ -144,7 +148,7 @@ class PagedGlobalAttentionKernel:
             min_pages,
         ).launch(
             grid=(self.ctas, 1, 1),
-            block=(32 * WARPS, 1, 1),
+            block=(32 * self.warps, 1, 1),
             stream=stream,
             use_pdl=self.pdl,
             # The in-grid merge waits for peer CTAs. All must be able to run together.
@@ -228,6 +232,24 @@ class PagedGlobalAttentionKernel:
         c0 = ((first + 1) * na - 1) // pt
         c1 = ((first + n) * na - 1) // pt
         return (c0, c1 - c0 + 1)
+
+    @cute.jit
+    def _clear_padding(self, pt, cta, warp, lane, batch, out, out_s_tok) -> None:
+        # With no live pages, no softmax warp will clear the padded rows.
+        # The four-head specialization clears them in its separate merge grid.
+        if const_expr(not self.four_heads):
+            if pt == Int32(0):
+                if const_expr(self.pdl):
+                    cute.arch.griddepcontrol_wait()
+                heads = self.kv_heads * HEADS
+                for row in range(
+                    cta * self.warps + warp, batch * self.q_len * heads, self.ctas * self.warps
+                ):
+                    dst = out + Int64(2) * (
+                        Int64(row // heads) * Int64(out_s_tok)
+                        + Int64((row % heads) * HEAD_DIM + 4 * lane)
+                    )
+                    P.st_g_v2b32(dst, Uint32(0), Uint32(0))
 
     @cute.kernel
     def kernel(
@@ -318,21 +340,7 @@ class PagedGlobalAttentionKernel:
         pt = meta[4]
         na = meta[5]
         if a >= b:
-            # With no live pages, no softmax warp will clear the padded rows.
-            # The four-head specialization clears them in its separate merge grid.
-            if const_expr(not self.four_heads):
-                if pt == Int32(0):
-                    if const_expr(self.pdl):
-                        cute.arch.griddepcontrol_wait()
-                    heads = self.kv_heads * HEADS
-                    for row in range(
-                        cta * WARPS + warp, batch * self.q_len * heads, self.ctas * WARPS
-                    ):
-                        dst = out + Int64(2) * (
-                            Int64(row // heads) * Int64(out_s_tok)
-                            + Int64((row % heads) * HEAD_DIM + 4 * lane)
-                        )
-                        P.st_g_v2b32(dst, Uint32(0), Uint32(0))
+            self._clear_padding(pt, cta, warp, lane, batch, out, out_s_tok)
             nvvm.exit()
         tmem_bar_threads = self.softmax_threads + 32
         bars = dict(
@@ -466,7 +474,7 @@ class PagedGlobalAttentionKernel:
         lane = cute.arch.lane_idx()
         full = bars["fp8_k_full"] if const_expr(kv == 0) else bars["fp8_v_full"]
         empty = bars["fp8_k_empty"] if const_expr(kv == 0) else bars["fp8_v_empty"]
-        stages = 2
+        stages = self.fp8_stages
         page_bytes = PAGE_HALF
         tmap_addr = kv_tmap.get_ptr().toint()
         waited = Int32(0)
