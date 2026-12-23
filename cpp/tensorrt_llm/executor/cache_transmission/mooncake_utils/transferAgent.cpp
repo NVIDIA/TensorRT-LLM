@@ -39,10 +39,12 @@
 namespace tensorrt_llm::executor::kv_cache
 {
 
-MooncakeTransferStatus::MooncakeTransferStatus(transfer_engine_t engine, uint64_t batchId, size_t requestCount)
-    : mEngine{engine}
+MooncakeTransferStatus::MooncakeTransferStatus(
+    MooncakeEngineHandle engine, uint64_t batchId, size_t requestCount, bool hasNotify)
+    : mEngine{std::move(engine)}
     , mBatchId{batchId}
     , mRequestCount{requestCount}
+    , mHasNotify{hasNotify}
 {
     TLLM_CHECK(mEngine);
 }
@@ -52,6 +54,13 @@ MooncakeTransferStatus::~MooncakeTransferStatus()
     std::lock_guard<std::mutex> lock(mStatusMutex);
     if (!mBatchFreed)
     {
+        if (mHasNotify)
+        {
+            TLLM_LOG_DEBUG(
+                "Retaining batch ID %llu in ~MooncakeTransferStatus() because its notification may still be pending",
+                static_cast<unsigned long long>(mBatchId));
+            return;
+        }
         freeBatchLocked();
         TLLM_LOG_DEBUG("Batch ID %llu freed in ~MooncakeTransferStatus()", static_cast<unsigned long long>(mBatchId));
     }
@@ -63,7 +72,7 @@ bool MooncakeTransferStatus::freeBatchLocked() const noexcept
     {
         return true;
     }
-    int const rc = freeBatchID(mEngine, mBatchId);
+    int const rc = freeBatchID(mEngine.get(), mBatchId);
     if (rc == 0)
     {
         mBatchFreed = true;
@@ -100,7 +109,7 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
     {
         {
             std::lock_guard<std::mutex> lock(mStatusMutex);
-            if (mBatchFreed)
+            if (mTerminalState != TransferState::kIN_PROGRESS)
             {
                 return mTerminalState;
             }
@@ -111,7 +120,7 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
             for (size_t index = 0; index < mRequestCount; ++index)
             {
                 transfer_status_t status;
-                int rc = getTransferStatus(mEngine, mBatchId, index, &status);
+                int rc = getTransferStatus(mEngine.get(), mBatchId, index, &status);
                 if (rc != 0)
                 {
                     has_failed = true;
@@ -148,6 +157,17 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
             // kFAILURE or kSUCCESS so callers never reuse buffers during active DMA.
             if (!has_pending)
             {
+                if (has_failed && mHasNotify)
+                {
+                    // On Mooncake v0.3.7.post2, freeBatchID() does not erase pending notifications
+                    // keyed by batchId. Keep a failed notified batch ID reserved so its address cannot
+                    // be reused by a later transfer and spuriously deliver the stale syncMessage.
+                    mTerminalState = TransferState::kFAILURE;
+                    TLLM_LOG_WARNING(
+                        "Retaining failed notified batch ID %llu in wait() to avoid stale syncMessage delivery",
+                        static_cast<unsigned long long>(mBatchId));
+                    return mTerminalState;
+                }
                 if (freeBatchLocked())
                 {
                     mTerminalState = has_failed ? TransferState::kFAILURE : TransferState::kSUCCESS;
@@ -177,7 +197,7 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
 [[nodiscard]] bool MooncakeTransferStatus::isCompleted() const
 {
     std::lock_guard<std::mutex> lock(mStatusMutex);
-    if (mBatchFreed)
+    if (mTerminalState != TransferState::kIN_PROGRESS)
     {
         return true;
     }
@@ -186,7 +206,7 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
     for (size_t index = 0; index < mRequestCount; ++index)
     {
         transfer_status_t status;
-        int rc = getTransferStatus(mEngine, mBatchId, index, &status);
+        int rc = getTransferStatus(mEngine.get(), mBatchId, index, &status);
         if (rc != 0)
         {
             has_failed = true;
@@ -207,6 +227,18 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
             TLLM_LOG_ERROR("Transfer failed for batch %llu, task %zu: status %d",
                 static_cast<unsigned long long>(mBatchId), index, status.status);
         }
+    }
+
+    if (has_failed && mHasNotify)
+    {
+        // On Mooncake v0.3.7.post2, freeBatchID() does not erase pending notifications
+        // keyed by batchId. Keep a failed notified batch ID reserved so its address cannot
+        // be reused by a later transfer and spuriously deliver the stale syncMessage.
+        mTerminalState = TransferState::kFAILURE;
+        TLLM_LOG_WARNING(
+            "Retaining failed notified batch ID %llu in isCompleted() to avoid stale syncMessage delivery",
+            static_cast<unsigned long long>(mBatchId));
+        return true;
     }
 
     // All tasks have reached a terminal state; free the batch regardless of success or failure.
@@ -397,7 +429,16 @@ MooncakeTransferAgent::MooncakeTransferAgent(BaseAgentConfig const& config)
             segmentName = ip;
     }
 
-    mEngine = createTransferEngine("P2PHANDSHAKE", segmentName.c_str(), "", 0, true);
+    transfer_engine_t rawEngine = createTransferEngine("P2PHANDSHAKE", segmentName.c_str(), "", 0, true);
+    TLLM_CHECK_WITH_INFO(rawEngine != nullptr, "createTransferEngine failed");
+    mEngine = MooncakeEngineHandle(rawEngine,
+        [](transfer_engine_t engine) noexcept
+        {
+            if (engine != nullptr)
+            {
+                destroyTransferEngine(engine);
+            }
+        });
 }
 
 void MooncakeTransferAgent::registerMemory(RegisterDescs const& descs)
@@ -414,7 +455,7 @@ void MooncakeTransferAgent::registerMemory(RegisterDescs const& descs)
             continue;
         }
 
-        int err = registerLocalMemory(mEngine, reinterpret_cast<void*>(desc.getAddr()), desc.getLen(), "*", 1);
+        int err = registerLocalMemory(mEngine.get(), reinterpret_cast<void*>(desc.getAddr()), desc.getLen(), "*", 1);
 
         TLLM_CHECK_WITH_INFO(err == 0, "registerLocalMemory failed, addr: %p, len: %lu",
             reinterpret_cast<void*>(desc.getAddr()), desc.getLen());
@@ -439,7 +480,7 @@ void MooncakeTransferAgent::deregisterMemory(RegisterDescs const& descs)
             if (mooncakeDesc->getRefCount())
                 continue;
 
-            int err = unregisterLocalMemory(mEngine, reinterpret_cast<void*>(desc.getAddr()));
+            int err = unregisterLocalMemory(mEngine.get(), reinterpret_cast<void*>(desc.getAddr()));
 
             TLLM_CHECK_WITH_INFO(
                 err == 0, "unregisterLocalMemory failed, addr: %p", reinterpret_cast<void*>(desc.getAddr()));
@@ -464,7 +505,7 @@ void MooncakeTransferAgent::loadRemoteAgent(std::string const& name, ConnectionI
         name.c_str());
 
     std::lock_guard<std::mutex> lock(mMutex);
-    auto segmentId = openSegment(mEngine, connectionInfo.c_str());
+    auto segmentId = openSegment(mEngine.get(), connectionInfo.c_str());
 
     TLLM_CHECK_WITH_INFO(
         segmentId >= 0, "loadRemoteAgent openSegment failed, connectionInfo: %s", connectionInfo.c_str());
@@ -485,7 +526,7 @@ AgentDesc MooncakeTransferAgent::getLocalAgentDesc()
     static size_t const kBufLen = 64;
     char connectionInfo[kBufLen];
 
-    int ret = getLocalIpAndPort(mEngine, connectionInfo, kBufLen);
+    int ret = getLocalIpAndPort(mEngine.get(), connectionInfo, kBufLen);
 
     TLLM_CHECK_WITH_INFO(ret == 0, "MooncakeTransferAgent::getLocalAgentDesc::getLocalIpAndPort failed");
 
@@ -499,7 +540,7 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
     static size_t const kBufLen = 64;
     char connectionInfo[kBufLen];
 
-    int ret = getLocalIpAndPort(mEngine, connectionInfo, kBufLen);
+    int ret = getLocalIpAndPort(mEngine.get(), connectionInfo, kBufLen);
 
     TLLM_CHECK_WITH_INFO(ret == 0, "MooncakeTransferAgent::getLocalAgentDesc::getLocalConnectionInfo failed");
 
@@ -557,7 +598,7 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
     }
 
     static size_t const kMaxRequestCount = 1024;
-    uint64_t batchId = allocateBatchID(mEngine, kMaxRequestCount);
+    uint64_t batchId = allocateBatchID(mEngine.get(), kMaxRequestCount);
 
     TLLM_CHECK_WITH_INFO(batchId != INVALID_BATCH, "allocateBatchID failed");
 
@@ -574,7 +615,7 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
                 freeBatchID(engine, batchId);
             }
         }
-    } batchGuard{mEngine, batchId};
+    } batchGuard{mEngine.get(), batchId};
 
     int rc = 0;
     if (hasNotif)
@@ -582,16 +623,22 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
         notify_msg_t notifyMsg;
         notifyMsg.name = const_cast<char*>(mLocalAgentName.c_str());
         notifyMsg.msg = const_cast<char*>(syncMessage.c_str());
-        rc = submitTransferWithNotify(mEngine, batchId, transferRequests.data(), requestCount, notifyMsg);
+        rc = submitTransferWithNotify(mEngine.get(), batchId, transferRequests.data(), requestCount, notifyMsg);
     }
     else
     {
-        rc = submitTransfer(mEngine, batchId, transferRequests.data(), requestCount);
+        rc = submitTransfer(mEngine.get(), batchId, transferRequests.data(), requestCount);
     }
 
     TLLM_CHECK_WITH_INFO(rc == 0, "submitTransfer failed with status: %d", rc);
+    if (hasNotif)
+    {
+        // Mooncake has already stored the pending notification keyed by batchId;
+        // do not free batchId on allocation failure to prevent stale notification reuse.
+        batchGuard.active = false;
+    }
 
-    auto status = std::make_unique<MooncakeTransferStatus>(mEngine, batchId, requestCount);
+    auto status = std::make_unique<MooncakeTransferStatus>(mEngine, batchId, requestCount, hasNotif);
     batchGuard.active = false;
     return status;
 }
@@ -622,7 +669,7 @@ void MooncakeTransferAgent::notifySyncMessage(std::string const& name, SyncMessa
     TLLM_LOG_DEBUG("MooncakeTransferAgent::notifySyncMessage notifyMsg.name: %s, notifyMsg.msg: %s", notifyMsg.name,
         notifyMsg.msg);
 
-    int ret = genNotifyInEngine(mEngine, segmentId, notifyMsg);
+    int ret = genNotifyInEngine(mEngine.get(), segmentId, notifyMsg);
 
     TLLM_CHECK_WITH_INFO(ret == 0, "genNotifyInEngine failed with status: %d", ret);
 }
@@ -632,7 +679,7 @@ void MooncakeTransferAgent::notifySyncMessage(std::string const& name, SyncMessa
     std::unordered_map<std::string, std::vector<SyncMessage>> notifs;
     int size = 0;
 
-    notify_msg_t* notifyMsgs = getNotifsFromEngine(mEngine, &size);
+    notify_msg_t* notifyMsgs = getNotifsFromEngine(mEngine.get(), &size);
 
     TLLM_CHECK_WITH_INFO(size >= 0, "getNotifsFromEngine returned negative size: %d", size);
 
@@ -663,7 +710,7 @@ bool MooncakeTransferAgent::checkRemoteDescs(std::string const& name, MemoryDesc
 
 MooncakeTransferAgent::~MooncakeTransferAgent()
 {
-    destroyTransferEngine(mEngine);
+    mEngine.reset();
     TLLM_LOG_DEBUG("MooncakeTransferAgent::~MooncakeTransferAgent");
 }
 
