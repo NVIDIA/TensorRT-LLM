@@ -73,6 +73,8 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.interface import \
         AttentionMetadata
+    from tensorrt_llm._torch.kv_cache_compression.query_capture import (
+        QueryCapture, QueryCapturePlan, QueryCaptureSpec)
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
@@ -3111,6 +3113,61 @@ class KVCacheCompressionManager(BaseResourceManager):
         self.pretrained_config = pretrained_config
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
         self.draft_kv_cache_manager: Optional["KVCacheManagerV2"] = None
+        #: Post-RoPE query windows of the prefill, when the config asks for
+        #: them (``KvCacheCompressionConfig.query_capture_spec``). Allocated
+        #: by :meth:`allocate_query_capture`; ``None`` otherwise.
+        self.query_capture: Optional["QueryCapture"] = None
+
+    # ---- query capture (opt-in) ----
+
+    @property
+    def query_capture_spec(self) -> Optional["QueryCaptureSpec"]:
+        """The layers and window this method needs, or None (the default)."""
+        num_layers = getattr(self.pretrained_config, "num_hidden_layers", None)
+        if num_layers is None:
+            return None
+        spec = self.config.query_capture_spec(int(num_layers))
+        if spec is not None and max(spec.layers) >= num_layers:
+            raise ValueError(f"query capture layers {spec.layers} exceed the "
+                             f"model's {num_layers} layers")
+        return spec
+
+    def allocate_query_capture(self, *, num_seq_slots: int, num_heads: int,
+                               head_dim: int, dtype: torch.dtype,
+                               device: torch.device) -> None:
+        """Allocate the capture buffer once, indexed by the executor's
+        sequence slot. No-op when the config needs no queries."""
+        spec = self.query_capture_spec
+        if spec is None:
+            return
+        from ..kv_cache_compression.query_capture import QueryCapture
+        self.query_capture = QueryCapture(spec,
+                                          num_slots=num_seq_slots,
+                                          num_heads=num_heads,
+                                          head_dim=head_dim,
+                                          dtype=dtype,
+                                          device=device)
+
+    def query_window_end(self, request: "LlmRequest") -> int:
+        """Absolute position where the request's query window ends
+        (exclusive), fixed when its epoch opens on the first prefill chunk.
+
+        Default: the end of the prefill. A method that scores only the
+        original prompt on a recompute replay returns
+        ``request.orig_prompt_len``.
+        """
+        return request.prompt_len
+
+    def build_query_capture_plan(
+            self, chunks: Sequence[Tuple[int, int,
+                                         int]]) -> Optional["QueryCapturePlan"]:
+        """This step's plan from the final packed layout: one
+        ``(request_id, chunk_begin, num_rows)`` per context request in packed
+        order. Called by decoder input preparation; None when nothing is
+        captured this step."""
+        if self.query_capture is None:
+            return None
+        return self.query_capture.build_plan(chunks)
 
     def bind_kv_cache_managers(
         self,
@@ -3284,6 +3341,13 @@ class KVCacheCompressionManager(BaseResourceManager):
         """
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
+                if (self.query_capture is not None and not req.is_dummy
+                        and req.py_seq_slot is not None):
+                    # A new epoch, also on a recompute replay: rows of an
+                    # earlier epoch never complete this window.
+                    self.query_capture.start_request(req.py_request_id,
+                                                     req.py_seq_slot,
+                                                     self.query_window_end(req))
                 self.on_request_init(req)
         self.on_generation_step_begin(scheduled_batch)
 
@@ -3311,8 +3375,12 @@ class KVCacheCompressionManager(BaseResourceManager):
         self.on_generation_step_end(scheduled_batch)
 
     def free_resources(self, request: "LlmRequest") -> None:
-        """Fire :meth:`on_request_finish`."""
+        """Fire :meth:`on_request_finish`, then drop the request's capture
+        epoch. The sequence slot is freed in the same pass, after any read of
+        its window was enqueued on the forward stream."""
         self.on_request_finish(request)
+        if self.query_capture is not None:
+            self.query_capture.finish_request(request.py_request_id)
 
 
 class ResourceManager:

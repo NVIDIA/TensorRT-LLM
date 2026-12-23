@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         VCAttentionOperands
     from ...model_config import ModelConfig
     from ...modules.mamba.mamba2_metadata import Mamba2Metadata
+    from ...kv_cache_compression.query_capture import QueryCapturePlan
     from ...pyexecutor.kv_cache.mixed_precision_staging import \
         MixedPrecisionKVStaging
     from ...speculative.interface import SpecMetadata
@@ -265,6 +266,13 @@ class AttentionMetadata:
     # The same for the MTP layers of a separate draft manager; swapped in for draft forwards.
     draft_mixed_precision_staging: "MixedPrecisionKVStaging | None" = field(
         init=False, default=None, repr=False, compare=False)
+    # KV-cache compression query capture: this step's plan, set by decoder
+    # input preparation from the final packed layout and reset at the start of
+    # every preparation. None when no context row is captured this step.
+    kv_query_capture: "QueryCapturePlan | None" = field(init=False,
+                                                        default=None,
+                                                        repr=False,
+                                                        compare=False)
 
     def __post_init__(self) -> None:
         if self.is_cross:

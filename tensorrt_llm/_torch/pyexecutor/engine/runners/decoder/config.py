@@ -69,3 +69,6 @@ class DecoderRunnerConfig(RunnerConfig):
     is_disagg: bool = field(kw_only=True)
     # The model opts into loads-first MTP staging, CUDA graph padding and admissions.
     steady_decode_prepare: bool = field(default=False, kw_only=True)
+    # A KV-cache compression method captures prefill queries: a final context
+    # token promoted to a decode-graph row would skip the capture.
+    kv_query_capture: bool = field(default=False, kw_only=True)

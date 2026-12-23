@@ -5928,6 +5928,92 @@ def _validate_fractional_turboquant_kv_layout(bits: float,
             "kv_cache_compression_config.turboquant_bits to 2, 3, or 4.")
 
 
+def _query_capture_attention_layers(model: torch.nn.Module) -> dict:
+    """Global layer index -> the ``Attention`` module that runs it."""
+    from ..attention.attention import Attention
+    layers = {}
+    for module in model.modules():
+        if isinstance(module, Attention) and module.layer_idx is not None:
+            layers.setdefault(int(module.layer_idx), module)
+    return layers
+
+
+def validate_query_capture_compatibility(
+    spec,
+    *,
+    model_engine: ModelEngine,
+    kv_cache_config: KvCacheConfig,
+) -> None:
+    """Admission checks for a compression config that captures prefill
+    queries. Initial scope: TRTLLM backend, TP = PP = CP = 1, no attention DP,
+    no block reuse, no speculative decoding, beam width 1, no sparse attention,
+    no M-RoPE or multimodal models, no disaggregated serving, and every
+    captured layer a standard ``Attention`` layer with RoPE applied outside
+    the kernel."""
+    from .engine.multimodal import use_mrope
+    mapping = model_engine.mapping
+    reasons = []
+    if mapping.tp_size > 1:
+        reasons.append("tensor parallelism (tp_size > 1)")
+    if mapping.pp_size > 1:
+        reasons.append("pipeline parallelism (pp_size > 1)")
+    if mapping.cp_size > 1:
+        reasons.append("context parallelism (cp_size > 1)")
+    if model_engine.enable_attention_dp:
+        reasons.append("attention data parallelism")
+    from ..attention.backends.trtllm import TrtllmAttention
+    backend = model_engine.attn_backend
+    if not (isinstance(backend, type) and issubclass(backend, TrtllmAttention)):
+        name = getattr(backend, "__name__", backend)
+        reasons.append(f"attention backend {name} (only TRTLLM)")
+    if kv_cache_config.enable_block_reuse:
+        reasons.append("KV-cache block reuse")
+    if model_engine.spec_config is not None:
+        reasons.append("speculative decoding")
+    if model_engine.max_beam_width > 1:
+        reasons.append("beam width > 1")
+    if getattr(model_engine.model.model_config, "sparse_attention_config",
+               None) is not None:
+        reasons.append("sparse attention")
+    if use_mrope(model_engine.model):
+        reasons.append("M-RoPE / multimodal models")
+    if is_disagg_enabled(
+            getattr(model_engine.llm_args, "cache_transceiver_config", None)):
+        reasons.append("disaggregated serving")
+    attention_layers = _query_capture_attention_layers(model_engine.model)
+    for layer in spec.layers:
+        module = attention_layers.get(layer)
+        if module is None:
+            reasons.append(f"layer {layer} is not a standard Attention layer")
+        elif module.rope_fusion:
+            reasons.append(
+                f"layer {layer} fuses RoPE into the attention kernel")
+    if reasons:
+        raise ValueError(
+            "This KV-cache compression config captures prefill queries, which "
+            "does not support: " + "; ".join(reasons) + ".")
+
+
+def _allocate_query_capture(compression_manager: KVCacheCompressionManager,
+                            model_engine: ModelEngine,
+                            num_seq_slots: int) -> None:
+    """Size the capture buffer from the first captured Attention layer."""
+    spec = compression_manager.query_capture_spec
+    if spec is None:
+        return
+    existing = compression_manager.query_capture
+    if existing is not None and existing.num_slots == num_seq_slots:
+        return
+    module = _query_capture_attention_layers(model_engine.model)[spec.layers[0]]
+    compression_manager.allocate_query_capture(
+        num_seq_slots=num_seq_slots,
+        num_heads=module.num_heads,
+        head_dim=module.head_dim,
+        dtype=model_engine.model.config.torch_dtype,
+        device=torch.device("cuda", torch.cuda.current_device()),
+    )
+
+
 def create_kv_cache_compression_manager(
     config: Optional[KvCacheCompressionConfig],
     *,
@@ -5941,6 +6027,14 @@ def create_kv_cache_compression_manager(
         # TODO: Revisit after KVCC validates HELIX-sharded Page ownership and migration.
         raise ValueError(
             "KV-cache compression does not support HELIX context parallelism.")
+    num_layers = getattr(model_engine.model.model_config.pretrained_config,
+                         "num_hidden_layers", None)
+    capture_spec = (config.query_capture_spec(int(num_layers))
+                    if num_layers is not None else None)
+    if capture_spec is not None:
+        validate_query_capture_compatibility(capture_spec,
+                                             model_engine=model_engine,
+                                             kv_cache_config=kv_cache_config)
 
     if config.algorithm == "quantization_for_cold_page":
         if config.quant not in ("nvfp4", "turboquant"):
@@ -6367,6 +6461,8 @@ def create_py_executor_resources(
             resources[ResourceManagerType.KV_CACHE_MANAGER],
             resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
         )
+        _allocate_query_capture(compression_manager, model_engine,
+                                max_num_sequences)
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the
