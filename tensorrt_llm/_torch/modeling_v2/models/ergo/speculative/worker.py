@@ -331,6 +331,17 @@ class ErgoDSparkWorker(DSparkWorker):
             proposals = _tp_leader_rows(proposals, self._tp_sample_mapping)
         return proposals, vocab
 
+    def enable_ergo_kv(self, draft_model: nn.Module) -> None:
+        """Install paged context and block writes for the Ergo drafter."""
+        from . import ergo_ctxkv, ergo_draft_book
+
+        self.enable_fused_ctx_store(ergo_ctxkv.store)
+        self.enable_fused_ctx_advance(
+            ergo_draft_book.gen_prepare_b, guards_allocation_and_updates_lengths=True
+        )
+        self.enable_int32_accept_counts("Ergo")
+        draft_model._dflash_block_store = ergo_ctxkv.block_store
+
     def enable_ergo_draft(self, draft_model: nn.Module) -> bool:
         """Bind the single-request TP16 Ergo drafter's generation operations at load time."""
         bind = getattr(draft_model, "set_draft_projection_binder", None)
@@ -360,14 +371,9 @@ class ErgoDSparkWorker(DSparkWorker):
         self.enable_attention_pdl(draft_model, get_env_enable_pdl())
         self.enable_lean_glue(draft_model)
         self.enable_fused_drafter_inputs(ergo_draft_book.gen_prepare_a)
-        self.enable_fused_ctx_store(ergo_ctxkv.store)
-        self.enable_fused_ctx_advance(
-            ergo_draft_book.gen_prepare_b, guards_allocation_and_updates_lengths=True
-        )
-        self.enable_int32_accept_counts("Ergo")
+        self.enable_ergo_kv(draft_model)
         self.enable_fused_forward_indices(draft_model, ergo_draft_book.dflash_paged_prelude)
         self.enable_fused_block_refresh(ergo_draft_book.refresh)
-        draft_model._dflash_block_store = ergo_ctxkv.block_store
         self.supports_context_draft = True
         return True
 

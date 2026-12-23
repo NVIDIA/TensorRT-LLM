@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Write one Ergo draft request into BF16 HND pages without packing the layer views."""
+"""Write Ergo draft requests into BF16 HND pages without packing the layer views."""
 
 from __future__ import annotations
 
@@ -30,9 +30,9 @@ if TYPE_CHECKING:
 
 
 @triton.jit
-def _page_offset(page, pos, pages):
+def _page_offset(page, pos, pages, HEADS: tl.constexpr):
     # A V2 layer view starts at its own K plane. Its element offsets can exceed 32 bits.
-    return page.to(tl.int64) * (2 * 32 * 128) + pos % 32 * 128, (page >= 0) & (page < pages)
+    return page.to(tl.int64) * (2 * HEADS * 32 * 128) + pos % 32 * 128, (page >= 0) & (page < pages)
 
 
 @triton.jit
@@ -52,46 +52,60 @@ def _ctxkv_kernel(
     value_layer_stride,
     row_stride,
     pos_stride,
+    accept_stride,
+    key_head_stride,
+    value_head_stride,
     width,
     pages,
     request_count,
+    HEADS: tl.constexpr,
     CONTEXT: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     layer = tl.program_id(1)
-    row = tl.load(rows + token * row_stride).to(tl.int64)
+    # Context has one table row per request. Block append gives one index per token.
+    request = token // 9 if CONTEXT else token
+    row = tl.load(rows + request * row_stride).to(tl.int64)
     pos = tl.load(positions + token * pos_stride).to(tl.int64)
     _check((row >= 0) & (row < request_count))
     if CONTEXT:
         capacity = tl.load(counts + row) * 32
         pos = tl.maximum(tl.minimum(pos, capacity - 1), 0)
         start = row * width
+        _check((pos >= 0) & (pos // 32 < width))
     else:
         start = tl.load(indptr + row).to(tl.int64)
-        _check(start == 0)
-    _check((pos >= 0) & (pos // 32 < width))
+        end = tl.load(indptr + row + 1).to(tl.int64)
+        _check((start >= 0) & (end <= width) & (pos >= 0) & (start + pos // 32 < end))
     page = tl.load(table + start + pos // 32)
-    lanes = tl.arange(0, 128)
-    key = tl.load(keys + token * key_stride + layer * key_layer_stride + lanes)
-    value = tl.load(values + token * value_stride + layer * value_layer_stride + lanes)
+    lanes = tl.arange(0, HEADS * 128)
+    head = lanes // 128
+    col = lanes % 128
+    key = tl.load(
+        keys + token * key_stride + layer * key_layer_stride + head * key_head_stride + col
+    )
+    value = tl.load(
+        values + token * value_stride + layer * value_layer_stride + head * value_head_stride + col
+    )
     if CONTEXT:
-        # Preserve the signed zero and non-finite behavior of the in-place mask.
-        keep = (token < tl.load(accepted)).to(tl.float32)
+        # A multiply preserves signed zero and non-finite values like the original mask.
+        keep = (token % 9 < tl.load(accepted + request * accept_stride)).to(tl.float32)
         key = (key.to(tl.float32) * keep).to(tl.bfloat16)
         value = (value.to(tl.float32) * keep).to(tl.bfloat16)
+    dst = head * 32 * 128 + col
     for i in tl.static_range(len(pools)):
         if layer == i:
-            offset, valid = _page_offset(page, pos, pages[i])
+            offset, valid = _page_offset(page, pos, pages[i], HEADS)
             _check(valid)
-            tl.store(pools[i] + offset + lanes, key)
-            tl.store(pools[i] + offset + 32 * 128 + lanes, value)
+            tl.store(pools[i] + offset + dst, key)
+            tl.store(pools[i] + offset + HEADS * 32 * 128 + dst, value)
 
 
-def _pool_supported(pool: torch.Tensor, device: torch.device) -> bool:
+def _pool_supported(pool: torch.Tensor, device: torch.device, heads: int) -> bool:
     return (
         pool.device == device
         and pool.dtype == torch.bfloat16
-        and pool.shape[1:] == (2, 1, 32, 128)
+        and pool.shape[1:] == (2, heads, 32, 128)
         and pool.size(0) > 0
         and pool.is_contiguous()
     )
@@ -111,25 +125,30 @@ def store(
     capacity_counts: torch.Tensor | None = None,
     max_col: int | None = None,
 ) -> bool:
-    """Apply the accepted-row mask and store five layers from a single nine-row projection."""
+    """Mask each request's nine context rows and store all five layers in the HND pools."""
     dev = projected.device
+    if not isinstance(pools, (tuple, list)) or len(pools) != 5 or pools[0].ndim != 5:
+        return False
+    heads = pools[0].shape[2]
+    batch = rows.numel()
     if (
         tokens_per_request != 9
-        or projected.shape[0] != 9
+        or batch == 0
+        or heads not in (1, 8)
+        or projected.shape[0] != batch * 9
         or not projected.is_cuda
         or cols is not None
         or capacity_counts is None
         or max_col is not None
-        or not isinstance(pools, (tuple, list))
-        or len(pools) != 5
-        or not all(_pool_supported(p, dev) for p in pools)
-        or positions.shape != (9,)
+        or not all(_pool_supported(p, dev, heads) for p in pools)
+        or positions.shape != (9 * batch,)
         or positions.dtype != torch.int64
-        or rows.shape != (1,)
+        or rows.shape != (batch,)
         or rows.dtype != torch.int64
-        or accepted.shape != (1,)
+        or accepted.shape != (batch,)
         or accepted.dtype not in (torch.int32, torch.int64)
         or table.ndim != 2
+        or batch > table.shape[0]
         or not table.shape[1]
         or table.dtype != torch.int32
         or not table.is_contiguous()
@@ -141,14 +160,14 @@ def store(
         return False
     keys, values = draft_model.precompute_context_kv(projected, positions)
     if values is None or any(
-        t.shape != (9, 5, 1, 128)
+        t.shape != (batch * 9, 5, heads, 128)
         or t.stride(-1) != 1
         or t.dtype != torch.bfloat16
         or t.device != dev
         for t in (keys, values)
     ):
         return False
-    _ctxkv_kernel[(9, 5)](
+    _ctxkv_kernel[(batch * 9, 5)](
         keys,
         values,
         rows,
@@ -162,13 +181,17 @@ def store(
         keys.stride(1),
         values.stride(0),
         values.stride(1),
-        0,
+        rows.stride(0),
         positions.stride(0),
+        accepted.stride(0),
+        keys.stride(2),
+        values.stride(2),
         table.shape[1],
         tuple(pool.size(0) for pool in pools),
         table.shape[0],
+        HEADS=heads,
         CONTEXT=True,
-        num_warps=1,
+        num_warps=1 if heads == 1 else 4,
     )
     return True
 
@@ -183,22 +206,26 @@ def block_store(
     cache: torch.Tensor,
     page_size: int,
 ) -> bool:
-    """Append an eight-token block directly from its strided K and V views."""
+    """Append each request's block directly from its strided K and V views."""
     dev = keys.device
+    if keys.ndim != 3 or not keys.shape[0] or keys.shape[0] % 8:
+        return False
+    tokens, heads, _ = keys.shape
     if (
         page_size != 32
         or not keys.is_cuda
-        or not _pool_supported(cache, dev)
+        or heads not in (1, 8)
+        or not _pool_supported(cache, dev, heads)
         or any(
-            t.shape != (8, 1, 128)
+            t.shape != (tokens, heads, 128)
             or t.stride(-1) != 1
             or t.dtype != torch.bfloat16
             or t.device != dev
             for t in (keys, values)
         )
-        or rows.shape != (8,)
-        or positions.shape != (8,)
-        or indptr.shape != (2,)
+        or rows.shape != (tokens,)
+        or positions.shape != (tokens,)
+        or indptr.shape != (tokens // 8 + 1,)
         or not indptr.is_contiguous()
         or indices.ndim != 1
         or not indices.numel()
@@ -208,7 +235,7 @@ def block_store(
         )
     ):
         return False
-    _ctxkv_kernel[(8, 1)](
+    _ctxkv_kernel[(tokens, 1)](
         keys,
         values,
         rows,
@@ -224,11 +251,15 @@ def block_store(
         0,
         rows.stride(0),
         positions.stride(0),
+        0,
+        keys.stride(1),
+        values.stride(1),
         indices.numel(),
         (cache.size(0),),
-        1,
+        tokens // 8,
+        HEADS=heads,
         CONTEXT=False,
-        num_warps=1,
+        num_warps=1 if heads == 1 else 4,
     )
     return True
 
