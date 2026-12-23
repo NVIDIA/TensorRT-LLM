@@ -81,6 +81,32 @@ def mod() -> ModuleType:
             [6],
             id="local_shadow_does_not_suppress_outer_mpi_alias",
         ),
+        pytest.param(
+            "try:\n"
+            "    from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "except ImportError:\n"
+            "    from multiprocessing import Pool\n"
+            "Pool(2)\n",
+            [5],
+            id="try_except_fallback_keeps_mpi_binding",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "class TestPools:\n"
+            "    from multiprocessing import Pool\n"
+            "    def test_pool(self) -> None:\n"
+            "        Pool(2)\n",
+            [5],
+            id="class_namespace_does_not_shadow_method_globals",
+        ),
+        pytest.param(
+            "def make_pool():\n"
+            "    return Pool(2)\n"
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "make_pool()\n",
+            [2],
+            id="late_module_import_resolved_in_function",
+        ),
     ],
 )
 def test_check_file_rejects_direct_mpi_pool_executor_calls(
@@ -114,6 +140,13 @@ def test_check_file_rejects_direct_mpi_pool_executor_calls(
             "    with Pool(2):\n"
             "        pass\n",
             id="local_multiprocessing_pool_shadows_alias",
+        ),
+        pytest.param(
+            "from mpi4py.futures import MPIPoolExecutor as Pool\n"
+            "class LocalClassBody:\n"
+            "    from multiprocessing import Pool\n"
+            "    pool = Pool(2)\n",
+            id="class_body_expression_sees_class_local_shadow",
         ),
         pytest.param(
             "class FakeModule:\n"
