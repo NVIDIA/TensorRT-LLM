@@ -1931,6 +1931,7 @@ class DeepseekV4Gate(nn.Module):
         self.moe_backend = moe_backend
         bias_dtype = torch.float32
 
+        self.replica_low_m = False
         self.is_hashed = is_hashed
         self.top_k = top_k
         self.n_group = n_group
@@ -2024,6 +2025,11 @@ class DeepseekV4Gate(nn.Module):
 
                 if supports_fused_router_quant(hidden_states, self.weight):
                     return DeferredRouterGemm(hidden_states, self.weight)
+        if self.replica_low_m and hidden_states.dtype == self.weight.dtype == torch.bfloat16:
+            from ..modules.low_m_gemm import sm103_dense_supported
+
+            if sm103_dense_supported(hidden_states, self.weight, 384):
+                return router_gemm_autotuned(hidden_states, self.weight, use_sm103_low_m=True)
         return router_gemm_autotuned(hidden_states, self.weight)
 
     def load_weights(self, weights: List[Dict], allow_partial_loading: bool = False) -> None:
@@ -2121,6 +2127,7 @@ def full_tp_shared_expert_forward(
     *,
     use_sm103_fast_fc1: bool = False,
     use_sm103_fast_fc2: bool = False,
+    replica_low_m: bool = False,
 ) -> torch.Tensor:
     """Compute one rank's unscaled contribution to the shared expert TP sum.
 
@@ -2128,6 +2135,7 @@ def full_tp_shared_expert_forward(
         x: BF16 token rows.
         weights: Local gate/up and down weights with their linear scales.
         swiglu_limit: Optional SwiGLU clamp.
+        replica_low_m: Allow the TP8 replica gate/up kernel for two or six token rows.
         use_sm103_fast_fc1: Enable the SM103 gate/up producer for up to eight rows.
         use_sm103_fast_fc2: Tune both projections together during warmup and reuse the selected tactic.
     """
@@ -2157,6 +2165,19 @@ def full_tp_shared_expert_forward(
             )
             if result is not None:
                 return result
+        if replica_low_m and swiglu_limit is not None:
+            from ..modules.low_m_gemm import sm103_dense_supported
+
+            if (
+                x.dtype == torch.bfloat16
+                and w13.dtype == torch.float8_e4m3fn
+                and sm103_dense_supported(x, w13, 768)
+                and s13.dtype == torch.uint8
+                and s13.is_contiguous()
+                and s13.shape == (768, 160)
+            ):
+                hidden = torch.ops.trtllm.low_m_gate_up_sm103(x, w13, s13, swiglu_limit)
+                return mxfp8_lowm_linear(hidden, w2, s2)
         # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.
         hidden = mxfp8_lowm_linear(
             x,
@@ -2259,6 +2280,7 @@ class DeepseekV4MoE(nn.Module):
                 model_config.extra_attrs.get("moe_router_partials_small_m", False)
             ),
         )
+        self.gate.replica_low_m = getattr(model_config.mapping, "moe_replica_size", 1) == 3
         experts_quant_config = self._get_experts_quant_config(model_config, layer_idx)
         if override_quant_config is not None and experts_quant_config is model_config.quant_config:
             experts_quant_config = override_quant_config
@@ -2795,6 +2817,7 @@ class DeepseekV4MoE(nn.Module):
                     self.shared_experts.swiglu_limit,
                     use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
                     use_sm103_fast_fc2=self._sm103_fast_shared_fc2,
+                    replica_low_m=getattr(self.mapping, "moe_replica_size", 1) == 3,
                 )
             # The FP8 projection would quantize these same bytes itself.
             shared_output = self.shared_experts(

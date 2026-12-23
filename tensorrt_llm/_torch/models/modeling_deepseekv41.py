@@ -82,6 +82,7 @@ from ..modules.mhc.mhc_lowm import (
     MoeCombinePlane,
     MoeSharedAdd,
     MoeUnfinalized,
+    ReplicaLamportWorkspace,
     mhc_allreduce_post_collapse_norm,
     mhc_lamport_allreduce,
     mhc_post_collapse_norm,
@@ -94,7 +95,7 @@ from ..pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cu
 from ..pyexecutor.runtime_hooks import RuntimeHooks
 from ..speculative import SpecMetadata
 from ..speculative.dspark import DSparkSpecMetadata
-from ..utils import AuxStreamType, MxFp8QuantizedTensor, decode_stream_priority
+from ..utils import AuxStreamType, Fp4QuantizedTensor, MxFp8QuantizedTensor, decode_stream_priority
 from .checkpoints.base_weight_loader import ConsumableWeightsDict
 from .deepseekv41_decoder_graph import (
     ENCODER_MAX_PAD,
@@ -286,7 +287,11 @@ class DeepseekV41Attention(CSA2Attention):
         self.o_b_proj.reduce_output = False
         try:
             return super().forward(
-                hidden_states, positions, attn_metadata, hidden_states_mxfp8=hidden_states_mxfp8
+                hidden_states,
+                positions,
+                attn_metadata,
+                hidden_states_mxfp8=hidden_states_mxfp8,
+                streamk_mhc=streamk_mhc,
             )
         finally:
             self.o_b_proj.reduce_output = True
@@ -1316,6 +1321,28 @@ def _shared_expert_takes_fp8_1x128(mlp: nn.Module) -> bool:
     )
 
 
+def _replica_moe_input(
+    x: torch.Tensor | Fp4QuantizedTensor, rows: slice
+) -> torch.Tensor | Fp4QuantizedTensor:
+    """Slice all views of the split boundary output with the same row ownership."""
+    if not isinstance(x, Fp4QuantizedTensor):
+        return x[rows]
+    bf16 = x.unquantized_hidden_states
+    if (
+        x.is_sf_swizzled
+        or bf16 is None
+        or x.reciprocal_scale is not None
+        or x.fp8_1x128 is not None
+    ):
+        raise ValueError("The replica FFN requires linear NVFP4 scales and BF16 router rows")
+    return Fp4QuantizedTensor(
+        x.fp4_tensor[rows],
+        x.scaling_factor.view(6, -1)[rows].reshape(-1),
+        is_sf_swizzled=False,
+        unquantized_hidden_states=bf16[rows],
+    )
+
+
 class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
     """V4 decoder scaffolding with CSA2 attention and lagged mHC coefficients.
 
@@ -1326,6 +1353,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
 
     attention_cls = DeepseekV41Attention
     _v41_next_engram = False
+    _replica_workspace: ReplicaLamportWorkspace | None = None
 
     def _make_mhc(self) -> mHC:
         """Use hc_eps for sigmoid/Sinkhorn and rms_norm_eps for mixer statistics.
@@ -1932,13 +1960,27 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 residual.reshape(residual.shape[0], -1),
                 getattr(attn_metadata, "csa2_replay_query_rows", None),
             )
+        replica_step = (
+            self._replica_workspace is not None
+            and ffn_split
+            and lamport is not None
+            and num_rows == 6
+            and attn_metadata.num_contexts == 0
+            and attn_metadata.num_seqs == 1
+            and getattr(attn_metadata, "csa2_replay_mode", None) is None
+            and capture_rows is None
+            and kwargs.get("live_rows") is None
+            and kwargs.get("row_split") is None
+        )
+        defer_ob = replica_step and attn_coeff_event is not None and self._moe_nvfp4_input
         streamk_mhc = (
             Csa2ObMhc(
                 self.post_attention_layernorm.variance_epsilon,
                 residual_after_wait=attn_coeff_event is None,
                 nvfp4=self._moe_nvfp4_input,
+                defer_lowm=defer_ob,
             )
-            if ffn_split and lamport is None and residual.shape[0] == 64
+            if defer_ob or (ffn_split and lamport is None and residual.shape[0] == 64)
             else None
         )
         x_attn = self.self_attn(
@@ -2043,6 +2085,22 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             and not is_in_breakable_cuda_graph()
             and engram_functional.engram_sm103_supported()
         )
+        # The final close consumes a full TP partial. All other decode boundaries
+        # can exchange two complete rows per replica while keeping the residual full.
+        workspace = (
+            self._replica_workspace
+            if replica_step and moe_unfinalized and not self._v41_is_last_layer
+            else None
+        )
+        if workspace is not None:
+            rows = workspace.rows
+            layer_input = _replica_moe_input(layer_input, rows)
+            if input_ids is not None:
+                input_ids = input_ids[rows]
+            if image_mask is not None:
+                image_mask = image_mask[rows]
+            if unrouted_rows is not None:
+                unrouted_rows = unrouted_rows[rows]
         x_ffn = self.forward_MoE(
             hidden_states=layer_input,
             attn_metadata=attn_metadata,
@@ -2063,6 +2121,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 fc2=fc2_out,
                 scales=expert_scales.view(shared_out.shape[0], -1),
                 perm=permuted_idx.view(shared_out.shape[0], -1),
+                replica_workspace=workspace,
             )
         if self._v41_defer_post_mapping:
             # Defer hc_ffn.post_mapping into the next layer's fused entry boundary; the
@@ -4802,6 +4861,42 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             )
             # Look up the all-reduce workspace now rather than during CUDA-graph capture.
             layer._mhc_fused_allreduce()
+        if getattr(self.model_config.mapping, "moe_replica_size", 1) == 3:
+            spec = self.model_config.spec_config
+            if (
+                not defer_ok
+                or self.model.disagg_context_only
+                or spec is None
+                or not spec.spec_dec_mode.is_dspark()
+                or spec.max_draft_len != 5
+                or not layers
+                or any(
+                    layer.hidden_size != 5120
+                    or not layer._moe_nvfp4_input
+                    or not layer._moe_supports_unfinalized()
+                    or not getattr(layer._mhc_fused_allreduce(), "mnnvl", False)
+                    for layer in layers
+                )
+            ):
+                raise ValueError(
+                    "MoE replicas require Flash NVFP4, TP8 MNNVL, deferred mHC and DSpark K=5"
+                )
+            from ..modules.low_m_gemm import mxfp8_linear_scale
+
+            workspace = layers[0]._replica_workspace
+            if workspace is None:
+                workspace = ReplicaLamportWorkspace(self.model_config.mapping)
+            for layer in layers:
+                layer._replica_workspace = workspace
+                linear = layer.self_attn.o_b_proj
+                # Rebuild after a weight refit, outside CUDA graph capture.
+                linear._lowm_scale_lin = None
+                if (
+                    linear.weight.dtype == torch.float8_e4m3fn
+                    and linear.weight.shape == (5120, 1024)
+                    and linear.weight_scale.dim() == 1
+                ):
+                    mxfp8_linear_scale(linear)
         self._prepare_engram_adp_exchange()
         self._prepare_engram_ep2_p2p()
         self._prepare_engram_ll_allgather()

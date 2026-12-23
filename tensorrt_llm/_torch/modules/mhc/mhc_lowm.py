@@ -49,6 +49,37 @@ class Csa2ObPartials:
     layout: StreamKLayout
 
 
+def hc_dkg_obar(
+    latent, weight, scales, residual, post, comb, pre, norm, eps, global_scale, lamport
+):
+    """Consume a six-row O-A latent, advancing the same TP8 Lamport state as the split boundary."""
+    table = lamport.prepare(8 * residual.shape[0] * residual.shape[-1] * residual.element_size())
+    res, h, quant, sf = torch.ops.trtllm.mhc_dkg_obar_sm103(
+        latent,
+        weight,
+        scales,
+        residual,
+        post.view(6, 4),
+        comb.view(6, 4, 4),
+        pre.view(6, 4),
+        norm,
+        global_scale.view(1),
+        table,
+        eps,
+        lamport.rank,
+    )
+    return res, h, (quant, sf)
+
+
+@dataclass(frozen=True)
+class Csa2ObLatent:
+    """Unprojected O-A rows and linear O-B scales for the TP8 mHC boundary."""
+
+    latent: torch.Tensor
+    weight: torch.Tensor
+    scales: torch.Tensor
+
+
 @dataclass(frozen=True)
 class Csa2ObMhc:
     """The split FFN boundary that will consume this attention's O-B output."""
@@ -56,6 +87,7 @@ class Csa2ObMhc:
     norm_eps: float
     residual_after_wait: bool
     nvfp4: bool
+    defer_lowm: bool = False
 
     def project(self, inputs: list[torch.Tensor]) -> Csa2ObPartials | None:
         from ..mxfp8_swapab import (
@@ -887,7 +919,7 @@ def _compiled_allreduce_boundary(
 
 
 def mhc_allreduce_post_collapse_norm(
-    x_partial: "torch.Tensor | MoeUnfinalized",
+    x_partial: "torch.Tensor | MoeUnfinalized | Csa2ObLatent",
     residual_prev: torch.Tensor,
     post_mix_prev: torch.Tensor,
     comb_mix_prev: torch.Tensor,
@@ -920,11 +952,27 @@ def mhc_allreduce_post_collapse_norm(
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
     res_flat = residual_prev.reshape(m, mult * hidden).contiguous()
     moe_key = None
+    if isinstance(x_partial, Csa2ObLatent):
+        if nvfp4_scale is None or mxfp8 or not store_residual or l2_prefetch:
+            raise ValueError("DKG requires a full NVFP4 FFN boundary")
+        return hc_dkg_obar(
+            x_partial.latent,
+            x_partial.weight,
+            x_partial.scales,
+            residual_prev,
+            post_mix_prev.float().contiguous(),
+            comb_mix_prev.float().contiguous(),
+            pre_mix.float().contiguous(),
+            norm_weight.bfloat16().contiguous(),
+            norm_eps,
+            nvfp4_scale,
+            allreduce,
+        )
     replica = None
     local_rows = m
     if isinstance(x_partial, MoeUnfinalized):
         if x_partial.replica_workspace is not None:
-            if (m, hidden) != (6, 5120) or mxfp8 or nvfp4_scale is not None or l2_prefetch:
+            if (m, hidden) != (6, 5120) or nvfp4_scale is not None:
                 raise ValueError("Unsupported row-split mHC boundary")
             allreduce = x_partial.replica_workspace
             replica = x_partial.replica_workspace.replica

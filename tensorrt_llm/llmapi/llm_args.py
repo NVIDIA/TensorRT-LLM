@@ -9476,16 +9476,17 @@ class BaseLlmArgs(StrictBaseModel):
             self.moe_expert_parallel_size = -1
 
         replicas = getattr(self, "moe_replica_size", 1)
-        if replicas > 1 and (self.tensor_parallel_size != 8
-                             or self.pipeline_parallel_size != 1
-                             or self.context_parallel_size != 1
-                             or self.enable_attention_dp
-                             or self.orchestrator_type is not None
-                             or self.moe_expert_parallel_size != 1
-                             or self.moe_tensor_parallel_size not in (-1, 8) or
-                             getattr(self, "modeling_v2", None) != "require"):
+        if replicas > 1 and (
+                self.tensor_parallel_size != 8
+                or self.pipeline_parallel_size != 1
+                or self.context_parallel_size != 1 or self.enable_attention_dp
+                or self.orchestrator_type is not None
+                or self.moe_expert_parallel_size != 1
+                or self.moe_tensor_parallel_size not in (-1, 8) or getattr(
+                    self, "modeling_v2", None) not in ("off", "require") or
+            (self.modeling_v2 == "off" and not self.disable_mm_encoder)):
             raise ValueError(
-                "moe_replica_size=3 requires MPI, modeling_v2='require', TP8, MoE EP1, PP1, CP1 and attention TP"
+                "moe_replica_size=3 requires MPI, modeling_v2='require' or text-only 'off', TP8, MoE EP1, PP1, CP1 and attention TP"
             )
         self._parallel_config = _ParallelConfig(
             moe_replica_size=replicas,

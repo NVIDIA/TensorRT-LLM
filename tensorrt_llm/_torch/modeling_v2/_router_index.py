@@ -588,18 +588,19 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
     when an unserved advanced feature has ``warning_if_not_support=True``.
     """
     mode = ModelingV2Mode.of(llm_args)
-    if mode is ModelingV2Mode.OFF:
+    if mode is ModelingV2Mode.OFF and getattr(llm_args, "moe_replica_size", 1) != 3:
         return None
 
     pretrained_config = config.pretrained_config
-    if not getattr(pretrained_config, "architectures", None):
-        return None
-    arch = pretrained_config.architectures[0]
+    architectures = getattr(pretrained_config, "architectures", None)
+    arch = architectures[0] if architectures else None
     if getattr(llm_args, "moe_replica_size", 1) == 3 and arch not in (
         "DeepseekV41ForCausalLM",
         "DeepseekV41ForConditionalGeneration",
     ):
         raise ValueError(f"MoE replicas require DeepSeek-V4.1 Flash, got {arch}")
+    if mode is ModelingV2Mode.OFF or arch is None:
+        return None
     check_features = _CHECK_FEATURES.get()
     warnings: List[str] = []
 
@@ -669,9 +670,12 @@ def modeling_v2_resolve_on_all_ranks(
     all of them raise unless the outcomes agree. A rank's error is reported
     after the exchange, not before, so its peers are never left waiting in it.
 
-    ``off`` returns before any exchange: nothing in this package runs then.
+    ``off`` skips the exchange unless replica routing requires architecture validation.
     """
-    if ModelingV2Mode.of(llm_args) is ModelingV2Mode.OFF:
+    if (
+        ModelingV2Mode.of(llm_args) is ModelingV2Mode.OFF
+        and getattr(llm_args, "moe_replica_size", 1) != 3
+    ):
         return None
 
     target = error = None
