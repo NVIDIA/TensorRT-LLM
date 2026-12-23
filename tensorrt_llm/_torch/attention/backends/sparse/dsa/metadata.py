@@ -484,7 +484,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             "slot_mapping_scale": self.slot_mapping_scale,
             "block_table": self.block_table,
             "block_table_expanded": self.block_table_expanded,
-            "host_block_table_expanded": self.host_block_table_expanded,
         }
         # The cached-KV feature owns these references even when an optimized
         # path aliases them to slot_mapping_*. With the feature disabled, the
@@ -515,7 +514,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.swap_for_draft("slot_mapping_scale", self.draft_slot_mapping_scale)
             self.swap_for_draft("block_table", self.draft_block_table)
             self.swap_for_draft("block_table_expanded", self.draft_block_table_expanded)
-            self.swap_for_draft("host_block_table_expanded", self.host_draft_block_table_expanded)
             # recompute_context_kv_gather_mappings() rebinds the aliases below.
             self.record_draft_swap("slot_mapping_fp8_fullkv")
             self.record_draft_swap("slot_mapping_scale_fullkv")
@@ -527,7 +525,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             # advance inside the captured graph re-derives slot mappings on
             # device from the rebound block-offset buffer.
             # kv_cache_manager was already swapped to the draft manager above.
-            # Outside capture, snapshot the reusable host_draft_* workspaces via
+            # Outside capture, snapshot the three reusable host_draft_* workspaces
+            # and the freshly built expanded_blocks tensor via
             # device_copy.copy(..., snapshot=device_copy.snapshot_host) so
             # overlapping iterations cannot overwrite queued H2D DMA sources.
             indexer_params = None
@@ -1370,10 +1369,6 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 dtype=torch.int32,
                 capture_graph=capture_graph,
             )
-            self.host_draft_block_table_expanded = torch.zeros_like(
-                self.draft_block_table_expanded,
-                device="cpu",
-            )
         self.scheduler_metadata_buffer_expanded = self.get_empty(
             self.cuda_graph_buffers,
             (self.num_sms + 1, 2),
@@ -1460,9 +1455,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             num_contexts=self.num_contexts,
             beam_width=self.beam_width,
         )
-        page_indices = pool_indices * cache_manager.indexer_k_cache_page_scale
-        num_blocks = page_indices.shape[1]
-        self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks].copy_(page_indices)
+        num_blocks = pool_indices.shape[1]
+        torch.mul(
+            pool_indices,
+            cache_manager.indexer_k_cache_page_scale,
+            out=self.host_indexer_k_cache_block_offsets[: self.num_seqs, :num_blocks],
+        )
         offsets_dst = self.indexer_k_cache_block_offsets[: self.num_seqs]
         offsets_src = self.host_indexer_k_cache_block_offsets[: self.num_seqs]
         if getattr(self, "_snapshot_draft_host_copies", False):
@@ -1925,20 +1923,20 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         else:
             num_tokens = self.num_generations * repeat_factor
             expanded_blocks = gen_block_tensor.repeat_interleave(repeat_factor, dim=0)
-        self.host_block_table_expanded[:num_tokens, :max_len].copy_(
-            expanded_blocks, non_blocking=True
-        )
-        expanded_dst = self.block_table_expanded[:num_tokens]
-        expanded_src = self.host_block_table_expanded[:num_tokens]
         if getattr(self, "_snapshot_draft_host_copies", False):
             device_copy.copy(
                 DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE,
-                expanded_dst,
-                expanded_src,
+                self.block_table_expanded[:num_tokens, :max_len],
+                expanded_blocks,
                 snapshot=device_copy.snapshot_host,
             )
         else:
-            expanded_dst.copy_(expanded_src, non_blocking=True)
+            self.host_block_table_expanded[:num_tokens, :max_len].copy_(
+                expanded_blocks, non_blocking=True
+            )
+            self.block_table_expanded[:num_tokens].copy_(
+                self.host_block_table_expanded[:num_tokens], non_blocking=True
+            )
         self.block_table_expanded.clamp_(min=0)
 
     def prepare_for_indexer_k_cache(self):

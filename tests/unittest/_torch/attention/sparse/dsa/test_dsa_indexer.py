@@ -5980,7 +5980,6 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             "slot_mapping_scale": "draft_slot_mapping_scale",
             "block_table": "draft_block_table",
             "block_table_expanded": "draft_block_table_expanded",
-            "host_block_table_expanded": "host_draft_block_table_expanded",
         }
         target_buffers = {}
         draft_buffers = {}
@@ -6135,9 +6134,11 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             (num_tokens, max_blocks_per_seq), dtype=torch.int32
         )
 
-        # The CUDA fixture pins these workspaces so that an upload that skips its
-        # snapshot reads the rows that Step B writes. CPU fixtures and production
-        # allocations stay pageable.
+        # The CUDA fixture pins these three persistent workspaces so that an
+        # upload that skips its snapshot reads the rows that Step B writes.
+        # CPU fixtures and production allocations stay pageable. Expanded block
+        # tables are uploaded directly from freshly built tensors during draft
+        # replay (no host_draft_block_table_expanded workspace).
         pin = device.startswith("cuda")
         meta.draft_indexer_k_cache_block_offsets = torch.zeros(
             (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
@@ -6158,9 +6159,6 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         )
         meta.draft_block_table_expanded = torch.zeros(
             (num_tokens, max_blocks_per_seq), dtype=torch.int32, device=device
-        )
-        meta.host_draft_block_table_expanded = torch.full(
-            (num_tokens, max_blocks_per_seq), -7, dtype=torch.int32, pin_memory=pin
         )
 
         draft_mgr = _FakeDraftManager()
@@ -6210,69 +6208,6 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             torch.tensor(scale_rows, dtype=torch.int64, device=device),
         )
 
-    def test_production_draft_host_workspaces_are_pageable(self):
-        """Production create_buffers_for_indexer/create_expanded_buffers allocate the four
-        persistent host_draft_* workspaces as pageable CPU tensors."""
-        from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAMetadataParams
-        from tensorrt_llm._utils import prefer_pinned
-
-        meta = object.__new__(DSAtrtllmAttentionMetadata)
-        meta.sparse_metadata_params = DSAMetadataParams(
-            indexer_max_chunk_size=64,
-            max_sparse_topk=4,
-            index_head_dim=128,
-            enable_indexer_skip=False,
-            enable_heuristic_topk=False,
-            use_cute_dsl_topk=False,
-            use_cute_dsl_paged_mqa_logits=False,
-            q_split_threshold=1,
-        )
-        meta.max_num_sequences = 2
-        meta.max_num_tokens = 8
-        meta.num_sparse_topk = 4
-        meta.max_draft_tokens = 3
-        meta._draft_alloc_cap = 3
-        meta._radix_rows_per_sequence = 1
-        meta.num_sms = 1
-        meta.cuda_graph_buffers = None
-        meta.kv_cache_manager = SimpleNamespace(max_blocks_per_seq=4)
-        draft_mgr = SimpleNamespace(max_blocks_per_seq=4)
-        meta.draft_kv_cache_manager = draft_mgr
-        meta.enable_context_mla_with_cached_kv = False
-        meta.use_fp8_ds_mla = False
-        meta.enable_indexer_skip = False
-        meta.needs_gvr_prior = False
-        meta.enable_ragged_verification = False
-        meta.get_empty = Mock(
-            side_effect=lambda _, shape, **kwargs: torch.empty(tuple(shape), dtype=kwargs["dtype"])
-        )
-
-        with patch(
-            "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.is_dsa_cache_manager",
-            side_effect=lambda mgr: mgr is draft_mgr,
-        ):
-            meta.create_buffers_for_indexer(capture_graph=False)
-
-        draft_host_bufs = (
-            meta.host_draft_indexer_k_cache_block_offsets,
-            meta.host_draft_slot_mapping_fp8,
-            meta.host_draft_slot_mapping_scale,
-            meta.host_draft_block_table_expanded,
-        )
-        for buf in draft_host_bufs:
-            assert not buf.is_pinned()
-
-        if prefer_pinned():
-            # Positive control: when pinning is active, the corresponding target
-            # host buffers are pinned while draft workspaces stay pageable.
-            for buf in (
-                meta.host_indexer_k_cache_block_offsets,
-                meta.host_slot_mapping_fp8,
-                meta.host_slot_mapping_scale,
-                meta.host_block_table_expanded,
-            ):
-                assert buf.is_pinned()
-
     def test_non_capture_draft_replay_uses_device_copy_snapshots(self):
         """Outside capture, draft replay uploads through device_copy.copy(..., snapshot=snapshot_host)
         and passes indexer_params to gather setup."""
@@ -6285,7 +6220,6 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         target_host_fp8 = meta.host_slot_mapping_fp8
         target_host_scale = meta.host_slot_mapping_scale
         draft_host_offsets = meta.host_draft_indexer_k_cache_block_offsets
-        draft_host_expanded = meta.host_draft_block_table_expanded
         draft_host_fp8 = meta.host_draft_slot_mapping_fp8
         draft_host_scale = meta.host_draft_slot_mapping_scale
 
@@ -6324,7 +6258,7 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             draft_mgr.current_pool_indices = blocks_a
             saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
             assert meta.host_indexer_k_cache_block_offsets is draft_host_offsets
-            assert meta.host_block_table_expanded is draft_host_expanded
+            assert meta.host_block_table_expanded is target_host_expanded
             assert meta.host_slot_mapping_fp8 is draft_host_fp8
             assert meta.host_slot_mapping_scale is draft_host_scale
             assert getattr(meta, "_snapshot_draft_host_copies", False) is False
@@ -6363,15 +6297,22 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         for site, want_a, want_b in zip(site_order, exp_a, exp_b):
             src_a, snap_a = calls_a[site]
             src_b, snap_b = calls_b[site]
-            # Same persistent host workspace is reused across steps, while each
-            # snapshot keeps its own step's bytes intact.
-            assert src_a.data_ptr() == src_b.data_ptr()
+            if site is DSACopySite.DRAFT_EXPANDED_BLOCK_TABLE:
+                # Expanded block tables are uploaded directly from freshly built
+                # tensors without staging through target_host_expanded.
+                assert src_a is not target_host_expanded
+                assert src_b is not target_host_expanded
+            else:
+                # Same persistent host workspace is reused across steps, while each
+                # snapshot keeps its own step's bytes intact.
+                assert src_a.data_ptr() == src_b.data_ptr()
             assert snap_a is not snap_b
             assert torch.equal(snap_a, want_a)
             assert torch.equal(snap_b, want_b)
 
         assert meta.host_indexer_k_cache_block_offsets is target_host_offsets
         assert meta.host_block_table_expanded is target_host_expanded
+        assert torch.equal(target_host_expanded, torch.zeros_like(target_host_expanded))
         assert meta.host_slot_mapping_fp8 is target_host_fp8
         assert meta.host_slot_mapping_scale is target_host_scale
 
@@ -6549,6 +6490,73 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
 
         assert meta.draft_replay_swapped_attrs == {}
         assert meta.kv_cache_manager is target_manager
+
+
+def test_production_draft_host_workspaces_are_pageable():
+    """Production create_buffers_for_indexer/create_expanded_buffers allocate the three
+    persistent host_draft_* workspaces as pageable CPU tensors and omit the retired
+    host_draft_block_table_expanded buffer."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAMetadataParams
+    from tensorrt_llm._utils import prefer_pinned
+
+    if not prefer_pinned():
+        pytest.skip("prefer_pinned() is False on this host")
+
+    meta = object.__new__(DSAtrtllmAttentionMetadata)
+    meta.sparse_metadata_params = DSAMetadataParams(
+        indexer_max_chunk_size=64,
+        max_sparse_topk=4,
+        index_head_dim=128,
+        enable_indexer_skip=False,
+        enable_heuristic_topk=False,
+        use_cute_dsl_topk=False,
+        use_cute_dsl_paged_mqa_logits=False,
+        q_split_threshold=1,
+    )
+    meta.max_num_sequences = 2
+    meta.max_num_tokens = 8
+    meta.num_sparse_topk = 4
+    meta.max_draft_tokens = 3
+    meta._draft_alloc_cap = 3
+    meta._radix_rows_per_sequence = 1
+    meta.num_sms = 1
+    meta.cuda_graph_buffers = None
+    meta.kv_cache_manager = SimpleNamespace(max_blocks_per_seq=4)
+    draft_mgr = SimpleNamespace(max_blocks_per_seq=4)
+    meta.draft_kv_cache_manager = draft_mgr
+    meta.enable_context_mla_with_cached_kv = False
+    meta.use_fp8_ds_mla = False
+    meta.enable_indexer_skip = False
+    meta.needs_gvr_prior = False
+    meta.enable_ragged_verification = False
+    meta.get_empty = Mock(
+        side_effect=lambda _, shape, **kwargs: torch.empty(tuple(shape), dtype=kwargs["dtype"])
+    )
+
+    with patch(
+        "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.is_dsa_cache_manager",
+        side_effect=lambda mgr: mgr is draft_mgr,
+    ):
+        meta.create_buffers_for_indexer(capture_graph=False)
+
+    assert not hasattr(meta, "host_draft_block_table_expanded")
+    draft_host_bufs = (
+        meta.host_draft_indexer_k_cache_block_offsets,
+        meta.host_draft_slot_mapping_fp8,
+        meta.host_draft_slot_mapping_scale,
+    )
+    for buf in draft_host_bufs:
+        assert not buf.is_pinned()
+
+    # Positive control: on pinning hosts, the target host buffers are pinned
+    # while persistent draft workspaces stay pageable.
+    for buf in (
+        meta.host_indexer_k_cache_block_offsets,
+        meta.host_slot_mapping_fp8,
+        meta.host_slot_mapping_scale,
+        meta.host_block_table_expanded,
+    ):
+        assert buf.is_pinned()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
