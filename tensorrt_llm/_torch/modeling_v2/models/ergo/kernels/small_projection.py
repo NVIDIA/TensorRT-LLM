@@ -8,13 +8,6 @@ import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 import torch
 from cutlass import Int64
-from cutlass.base_dsl.common import DSLBaseError
-
-from tensorrt_llm._torch.distributed.ops import (
-    _get_mnnvl_workspace_comm,
-    _mnnvl_workspace_all_succeeded,
-)
-from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
     from ..core import LayerWeights
@@ -110,17 +103,15 @@ class SharedProjectionPlan:
 
     @classmethod
     def build(
-        cls, device: torch.device, mapping: Mapping, layers: list["LayerWeights"], enable_pdl: bool
+        cls, device: torch.device, layers: list["LayerWeights"]
     ) -> "SharedProjectionPlan | None":
-        """Choose one accumulation order for all ranks before the first graph capture."""
-        comm = _get_mnnvl_workspace_comm(mapping)
+        """Prepare the local workspace only for supported devices and matrix layouts."""
         status, cooperative = cuda.cuDeviceGetAttribute(
             cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
             torch.cuda.current_device(),
         )
         eligible = (
-            enable_pdl
-            and status == cuda.CUresult.CUDA_SUCCESS
+            status == cuda.CUresult.CUDA_SUCCESS
             and cooperative
             and torch.cuda.get_device_properties(device).multi_processor_count == 152
             and all(
@@ -129,20 +120,10 @@ class SharedProjectionPlan:
                 if layer.owner is not None
             )
         )
-        if not _mnnvl_workspace_all_succeeded(comm, bool(eligible)):
+        if not eligible:
             return None
-        plan = None
-        error = None
-        try:
-            with torch.cuda.device(device):
-                plan = cls(device)
-        except (DSLBaseError, ImportError, OSError, RuntimeError, ValueError, MemoryError) as exc:
-            error = exc
-        if not _mnnvl_workspace_all_succeeded(comm, plan is not None):
-            raise RuntimeError(
-                "TEP8 shared projection setup failed on at least one rank"
-            ) from error
-        return plan
+        with torch.cuda.device(device):
+            return cls(device)
 
     def __init__(self, device: torch.device) -> None:
         self._up = {n: _compile(n, OUTPUT_WIDTH, True) for n in self.rows}

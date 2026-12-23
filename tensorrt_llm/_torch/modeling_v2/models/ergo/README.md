@@ -145,9 +145,10 @@ The loader reads these controls at model selection. Use the same settings on all
 
 Disaggregated mixed storage requires SM103, TRTLLM attention, Python NIXL
 and fixed native V2 pools with 32-token pages. Use standalone DSpark with
-`block_size: 8` and `max_draft_len: 8`. Enable block rejection sampling and
-ancestral draft sampling. Use a single beam. Omit `draft_len_schedule`.
-Keep the sequence length within the checkpoint limit.
+`block_size: 8` and `max_draft_len: 8`. Under `speculative_config`, set
+`use_rejection_sampling: true`, `rejection_sample_method: block` and
+`use_ancestral_draft_sampling: true`. Use a single beam. Omit
+`draft_len_schedule` and keep the sequence length within the checkpoint limit.
 
 | Worker | Attention | Expert parallel size | GB300 trays | Prefill graph | Maximum local batch |
 | --- | --- | --- | --- | --- | --- |
@@ -200,25 +201,33 @@ staging passes, the owner shares at most one group and processes it last.
 It gathers the results before the output projection. Other groups use local
 attention.
 
-With PDL enabled, a DEP8 context worker on one NVLink fabric can send
-MXFP8 rows directly to the ranks that own the selected experts. It uses
-this path for at least 32,768 rows across ranks when the total is at least
-five times the largest local count. Every rank participates in each round,
-including ranks that have already sent all their rows. Experts write their
-BF16 sums directly into the communication workspace. Smaller or more
-uneven batches keep the gathered path. The KV cache sizing pass also uses
-the gathered path to account for its larger temporary buffers.
+On one NVLink fabric, a DP8 context worker can send MXFP8 rows directly
+to the ranks that own the selected experts. This path requires programmatic
+dependent launch (PDL), `cuda_graph_config: null` and `max_num_tokens`
+from 4,096 to 8,192. Every rank must have at least one row.
+The total must reach 32,768 rows and at least five times the largest
+local count. Each rank participates even after sending all its rows.
+Experts write their BF16 sums directly into the communication workspace.
+Smaller or more uneven batches use all-gather. KV cache sizing also uses
+all-gather to account for its larger temporary buffers.
 
 **Generation.** TP8 and DP16 share a transposed attention kernel for
 nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
 accumulates in FP32. The order of the reductions can affect rounding.
 
-On a single NVLink fabric, DP16 can send MXFP8 rows directly to the ranks
-that own the selected experts. This path requires PDL and a captured batch
-of one to twelve requests per rank, with the same size on every rank.
-The owners return BF16 partial sums for an FP32 reduction. Local routing
-can change the order of nearly tied experts. Other batches use the
-gathered path.
+With `TRTLLM_ENABLE_PDL=1`, the following paths can run during captured
+verification. Batch sizes count requests per rank after graph padding.
+
+* **TP8.** For 5–10 requests, one kernel can compute the router logits
+  and the shared expert's up projection. Static replicas can balance
+  expert tiles in the same range.
+* **DP16.** For uniform batches of 1–12 requests on one NVLink fabric,
+  each rank can send MXFP8 rows directly to the expert owners.
+  The owners return BF16 partial sums for an FP32 reduction.
+  Local routing can change the order of nearly tied experts.
+  Other batches use the gathered path. For 7–12 requests, the residual
+  kernel can prepare the MXFP8 inputs for this exchange.
+  For 5–7 requests, a specialized kernel handles 512-token sliding attention.
 
 ### DSpark
 
@@ -230,12 +239,8 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
 * The target hands the worker the residual stream after layers 1, 16, 31, 46 and 61 (the
   drafter config's `target_layer_ids`), before any norm. The worker's capture buffer holds
   it in bf16.
-* The drafter is the engine's GQA DSpark drafter, with causal attention inside the draft
-  block. The drafter config declares no `is_causal`; the engine reads that as non-causal,
-  the serving stack the drafter was trained against as causal. On six prompts (246 tokens)
-  a verify step yields 2.32 tokens non-causal. Causal, it yields 3.84 to 4.39 over repeated
-  runs, 3.90 in most of them, against 3.62 for the reference serving stack.
-* The shell sets `is_causal` when the drafter config omits it.
+* If the GQA drafter omits `is_causal`, the shell enables causal attention
+  inside each draft block.
   `_build_dspark` builds the drafter with `get_draft_model` and asks
   `get_spec_worker` to use `ErgoDSparkWorker`. The drafter shares the target's embedding and LM head.
 * The drafter uses BF16 KV, including with FP8 target KV. A unified cache keeps
@@ -243,12 +248,23 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
 * On TP8 generation workers, ranks exchange sampled draft blocks in full
   sampling mode. Single-token steps after the acceptance-rate gate and the
   DFlash block-sampler fallback still sample independently on each rank.
+* On mixed-KV TP8 and DP16 generation workers, set `advanced_sampling_mode: full`
+  and `enable_penalty: true` under `speculative_config` for batched verification.
+  The verifier can read proposal slots directly for up to 12 requests per rank.
+  In full sampling mode, DP16 can batch Markov draws for up to 12 requests per rank.
+* DP16 can shard projections for uniform captured batches with direct
+  expert exchange. It splits the draft MLP within each tray for 1–10
+  requests per rank.
+  With penalties enabled and `acceptance_rate_window_size` unset or zero,
+  the target and drafter can also split the vocabulary projection.
+  Batches of 1–4 requests use all 16 ranks. Batches of 5–12 use one tray per group.
+  Leave `TRTLLM_FORCE_COMM_METHOD` unset to allow these MPI paths.
 * Set `max_draft_len` to 8, the drafter's block size. The worker refuses any other value at
   its first step.
-* Set `max_batch_size` below the default of 2048. The KV cache manager sizes the scratch
-  memory of the drafter's sliding-window layers by it, and at 2048 that scratch needs 69 GiB.
-  The tested setting is `max_batch_size` 32 with attention TP 4 on one GB300 tray, an FP8 KV
-  cache and `free_gpu_memory_fraction` 0.7.
+* Set `max_batch_size` below the default of 2,048 to limit the drafter's
+  sliding-window scratch memory.
+  Use the following example for aggregate TP4. For disaggregated workers,
+  follow the [local batch limits](#load-time-cache-policy-for-disaggregated-workers).
 
 ```yaml
 max_batch_size: 32
@@ -258,11 +274,9 @@ speculative_config:
   speculative_model: /path/to/Ergo-dspark
 ```
 
-Validation, on the checkpoint's 246 reference positions (teacher forcing on six prompts),
-as the mean absolute difference of the token logprob from a plain-PyTorch forward of the
-dequantized checkpoint: 0.016 for this ModelCore, the same as the reference serving stack. The
-remaining differences flip greedy decoding only between tokens whose logprobs are within
-about 0.1 of each other.
+On mixed-KV generation workers, `FORCE_DETERMINISTIC=1` or deterministic
+PyTorch algorithms disable direct slot verification, batched DP16 Markov
+sampling and DP16 projection sharding.
 
 ### Chat serving
 
@@ -311,9 +325,9 @@ match this order.
 Aggregate decode selects a copy of each expert for steps of up to 36 rows.
 On paged TP8 generation workers, replicas apply to captured verification
 batches of five to ten requests with PDL enabled. Each rank uses the same
-route counts to move whole experts to the next rank. A move is useful only
-when the resulting assignment reduces the maximum number of expert tiles
-on any rank. All other steps, including prefill, use the original owners.
+route counts to choose between the owner and its neighbor's existing copy.
+The router changes the assignment only when it reduces the maximum tile
+count across ranks. Other steps, including prefill, use the original owners.
 
 With `FORCE_DETERMINISTIC=1`, repeat the same batch for
 reproducibility. Changing the batch can change kernel selection, replica
