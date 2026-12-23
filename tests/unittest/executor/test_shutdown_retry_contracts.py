@@ -189,6 +189,8 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     fake_creator_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.py_executor_creator")
     fake_creator_mod.create_py_executor = _fake_create_py_executor
     fake_rm_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.resource_manager")
+    fake_rm_mod.PeftCacheManager = object
+    fake_rm_mod.ResourceManager = object
     fake_rm_mod.ResourceManagerType = SimpleNamespace(PEFT_CACHE_MANAGER="peft")
     prev_mods = {
         k: sys.modules.get(k)
@@ -847,7 +849,10 @@ def test_mpi_sessions_reject_submit_after_release_exit_joins():
     comm_sess_sibling._rank0_futures = set()
     comm_sess_sibling._rank0_dispatcher = shared_dispatcher
     comm_sess_sibling.mpi_pool = comm_sess.mpi_pool
-    comm_sess.release_exit_joins()
+    # release_exit_joins() must not block on dispatcher.lock (which submit() holds across
+    # blocking pool.submit() calls), and must still poison sibling wrappers sharing the dispatcher.
+    with shared_dispatcher.lock:
+        comm_sess.release_exit_joins()
     assert comm_sess._abandoned is True
     assert shared_dispatcher.abandoned is True
     for s in (comm_sess, comm_sess_sibling):
@@ -858,7 +863,7 @@ def test_mpi_sessions_reject_submit_after_release_exit_joins():
     assert comm_submit_called == [False]
 
     # RemoteMpiCommSessionClient singleton must also reject submissions after release_exit_joins()
-    # or shutdown_abort() even without a RemoteWorkerDeath frame.
+    # or shutdown_abort() even without a RemoteWorkerDeath frame, and must not block on _io_lock.
     from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
 
     remote_send_called = [False]
@@ -872,7 +877,8 @@ def test_mpi_sessions_reject_submit_after_release_exit_joins():
         _prepare_data=lambda x: x,
         send_raw=lambda _f: remote_send_called.__setitem__(0, True),
     )
-    remote_client.shutdown_abort()
+    with remote_client._io_lock:
+        remote_client.shutdown_abort()
     assert remote_client._abandoned is True
     with pytest.raises(RuntimeError, match="abandoned"):
         remote_client.submit(lambda: None)
