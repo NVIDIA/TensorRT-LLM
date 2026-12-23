@@ -56,6 +56,442 @@ _GSS_1CTA = os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "0").strip().lower() in 
     "yes",
     "on",
 )
+_GSS_CUTE_GATHER = os.environ.get("TRTLLM_QWEN4_EXP_GSS_CUTE_GATHER", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_GSS_FUSED_GUMBEL = os.environ.get("TRTLLM_QWEN4_EXP_GSS_FUSED_GUMBEL", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
+_CUTE_GATHER_CACHE: dict = {}
+_CUTE_GATHER_OK = False
+try:
+    from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE as _GSS_CUTE_AVAIL
+
+    if _GSS_CUTE_AVAIL:
+        import cuda.bindings.driver as cuda
+        import cutlass
+        import cutlass.cute as cute
+        from cutlass import Int32, Int64
+        from cutlass._mlir.dialects import llvm
+        from cutlass.cutlass_dsl import T, dsl_user_op
+
+        @dsl_user_op
+        def _gss_ld_s32(addr: Int64, *, loc=None, ip=None) -> Int32:
+            return Int32(
+                llvm.inline_asm(
+                    T.i32(),
+                    [addr.ir_value(loc=loc, ip=ip)],
+                    "ld.global.b32 $0, [$1];",
+                    "=r,l",
+                    has_side_effects=True,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+
+        @dsl_user_op
+        def _gss_ld_s64(addr: Int64, *, loc=None, ip=None) -> Int64:
+            return Int64(
+                llvm.inline_asm(
+                    T.i64(),
+                    [addr.ir_value(loc=loc, ip=ip)],
+                    "ld.global.b64 $0, [$1];",
+                    "=l,l",
+                    has_side_effects=True,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+
+        @dsl_user_op
+        def _gss_ld_u32_zext_i64(addr: Int64, *, loc=None, ip=None) -> Int64:
+            return Int64(
+                llvm.inline_asm(
+                    T.i64(),
+                    [addr.ir_value(loc=loc, ip=ip)],
+                    "{ .reg .u32 t; ld.global.u32 t, [$1]; cvt.u64.u32 $0, t; }",
+                    "=l,l",
+                    has_side_effects=True,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+
+        @dsl_user_op
+        def _gss_ld_v4(addr: Int64, *, loc=None, ip=None):
+            st = llvm.inline_asm(
+                llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+                [addr.ir_value(loc=loc, ip=ip)],
+                "ld.global.v4.b32 {$0,$1,$2,$3}, [$4];",
+                "=r,=r,=r,=r,l",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+            return tuple(
+                Int32(llvm.extractvalue(T.i32(), st, [i], loc=loc, ip=ip)) for i in range(4)
+            )
+
+        @dsl_user_op
+        def _gss_st_s32(addr: Int64, v: Int32, *, loc=None, ip=None):
+            llvm.inline_asm(
+                None,
+                [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+                "st.global.b32 [$0], $1;",
+                "l,r",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+
+        @dsl_user_op
+        def _gss_st_s64(addr: Int64, v: Int64, *, loc=None, ip=None):
+            llvm.inline_asm(
+                None,
+                [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+                "st.global.b64 [$0], $1;",
+                "l,l",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+
+        @dsl_user_op
+        def _gss_st_v4(
+            addr: Int64, w0: Int32, w1: Int32, w2: Int32, w3: Int32, *, loc=None, ip=None
+        ):
+            llvm.inline_asm(
+                None,
+                [
+                    addr.ir_value(loc=loc, ip=ip),
+                    w0.ir_value(loc=loc, ip=ip),
+                    w1.ir_value(loc=loc, ip=ip),
+                    w2.ir_value(loc=loc, ip=ip),
+                    w3.ir_value(loc=loc, ip=ip),
+                ],
+                "st.global.v4.b32 [$0], {$1,$2,$3,$4};",
+                "l,r,r,r,r",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+
+        @dsl_user_op
+        def _gss_red_max_sys_relaxed_u64(addr: Int64, v: Int64, *, loc=None, ip=None):
+            llvm.inline_asm(
+                None,
+                [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+                "red.relaxed.sys.global.max.u64 [$0], $1;",
+                "l,l,~{memory}",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+
+        @dsl_user_op
+        def _gss_atom_add_sys_acquire_u64(addr: Int64, v: Int64, *, loc=None, ip=None) -> Int64:
+            return Int64(
+                llvm.inline_asm(
+                    T.i64(),
+                    [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+                    "atom.acquire.sys.global.add.u64 $0, [$1], $2;",
+                    "=l,l,l,~{memory}",
+                    has_side_effects=True,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+
+        @dsl_user_op
+        def _gss_red_add_sys_release_u64(addr: Int64, v: Int64, *, loc=None, ip=None):
+            llvm.inline_asm(
+                None,
+                [addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+                "red.release.sys.global.add.u64 [$0], $1;",
+                "l,l,~{memory}",
+                has_side_effects=True,
+                is_align_stack=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+
+        @cute.kernel
+        def _gss_cute_gather_k(
+            rows_ptr: Int64,
+            temps_ptr: Int64,
+            seeds_ptr: Int64,
+            offsets_ptr: Int64,
+            peers_ptr: Int64,
+            calls_ptr: Int64,
+            consumed_ptr: Int64,
+            rows_offset: Int64,
+            params_offset: Int64,
+            flags_offset: Int64,
+            consumed_offset: Int64,
+            row_v4: Int32,
+            count: Int32,
+            rank: Int32,
+            NRANKS: cutlass.Constexpr[int],
+            SAMPLED: cutlass.Constexpr[bool],
+            PDL: cutlass.Constexpr[bool],
+        ):
+            if cutlass.const_expr(PDL):
+                cute.arch.griddepcontrol_wait()
+            tidx = cute.arch.thread_idx()[0]
+            p = cute.arch.block_idx()[0]
+            done = _gss_ld_s64(calls_ptr)
+            p_base = _gss_ld_s64(peers_ptr + Int64(p) * Int64(8))
+            if tidx == Int32(0):
+                _gss_red_max_sys_relaxed_u64(
+                    p_base + consumed_offset + Int64(rank) * Int64(8), done
+                )
+                if p != rank:
+                    got = _gss_atom_add_sys_acquire_u64(
+                        consumed_ptr + Int64(p) * Int64(8), Int64(0)
+                    )
+                    while got < done:
+                        got = _gss_atom_add_sys_acquire_u64(
+                            consumed_ptr + Int64(p) * Int64(8), Int64(0)
+                        )
+            cute.arch.sync_threads()
+
+            total_v4 = count * row_v4
+            dst_rows = p_base + rows_offset + Int64(rank * total_v4) * Int64(16)
+            idx = tidx
+            while idx < total_v4:
+                off16 = Int64(idx) * Int64(16)
+                w0, w1, w2, w3 = _gss_ld_v4(rows_ptr + off16)
+                _gss_st_v4(dst_rows + off16, w0, w1, w2, w3)
+                idx = idx + Int32(256)
+
+            r = tidx
+            dst_params = p_base + params_offset + Int64(rank * count * 3) * Int64(8)
+            while r < count:
+                if cutlass.const_expr(SAMPLED):
+                    tb = _gss_ld_u32_zext_i64(temps_ptr + Int64(r) * Int64(4))
+                    sd = _gss_ld_s64(seeds_ptr + Int64(r) * Int64(8))
+                    of = _gss_ld_s64(offsets_ptr + Int64(r) * Int64(8))
+                else:
+                    tb = Int64(0)
+                    sd = Int64(0)
+                    of = Int64(0)
+                poff = Int64(r) * Int64(24)
+                _gss_st_s64(dst_params + poff, tb)
+                _gss_st_s64(dst_params + poff + Int64(8), sd)
+                _gss_st_s64(dst_params + poff + Int64(16), of)
+                r = r + Int32(256)
+
+            cute.arch.sync_threads()
+            if tidx == Int32(0):
+                _gss_red_add_sys_release_u64(
+                    p_base + flags_offset + Int64(rank) * Int64(8), Int64(1)
+                )
+            if cutlass.const_expr(PDL):
+                cute.arch.griddepcontrol_launch_dependents()
+
+        @cute.jit
+        def _gss_cute_gather_entry(
+            rows_ptr: Int64,
+            temps_ptr: Int64,
+            seeds_ptr: Int64,
+            offsets_ptr: Int64,
+            peers_ptr: Int64,
+            calls_ptr: Int64,
+            consumed_ptr: Int64,
+            rows_offset: Int64,
+            params_offset: Int64,
+            flags_offset: Int64,
+            consumed_offset: Int64,
+            row_v4: Int32,
+            count: Int32,
+            rank: Int32,
+            stream: cuda.CUstream,
+            NRANKS: cutlass.Constexpr[int],
+            SAMPLED: cutlass.Constexpr[bool],
+            PDL: cutlass.Constexpr[bool],
+        ):
+            _gss_cute_gather_k(
+                rows_ptr,
+                temps_ptr,
+                seeds_ptr,
+                offsets_ptr,
+                peers_ptr,
+                calls_ptr,
+                consumed_ptr,
+                rows_offset,
+                params_offset,
+                flags_offset,
+                consumed_offset,
+                row_v4,
+                count,
+                rank,
+                NRANKS,
+                SAMPLED,
+                PDL,
+            ).launch(grid=(NRANKS, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=PDL)
+
+        @cute.kernel
+        def _gss_cute_wait_bump_k(
+            flags_ptr: Int64,
+            calls_ptr: Int64,
+            params_ptr: Int64,
+            g_temps_ptr: Int64,
+            g_seeds_ptr: Int64,
+            g_offsets_ptr: Int64,
+            total_rows: Int32,
+            NRANKS: cutlass.Constexpr[int],
+            UNPACK_GUMBEL: cutlass.Constexpr[bool],
+            PDL: cutlass.Constexpr[bool],
+        ):
+            if cutlass.const_expr(PDL):
+                cute.arch.griddepcontrol_wait()
+            tidx = cute.arch.thread_idx()[0]
+            want = _gss_ld_s64(calls_ptr) + Int64(1)
+            if tidx < Int32(NRANKS):
+                got = _gss_atom_add_sys_acquire_u64(flags_ptr + Int64(tidx) * Int64(8), Int64(0))
+                while got < want:
+                    got = _gss_atom_add_sys_acquire_u64(
+                        flags_ptr + Int64(tidx) * Int64(8), Int64(0)
+                    )
+            cute.arch.sync_threads()
+            if tidx == Int32(0):
+                _gss_st_s64(calls_ptr, want)
+            if cutlass.const_expr(UNPACK_GUMBEL):
+                r = tidx
+                while r < total_rows:
+                    poff = Int64(r) * Int64(24)
+                    _gss_st_s32(g_temps_ptr + Int64(r) * Int64(4), _gss_ld_s32(params_ptr + poff))
+                    _gss_st_s64(
+                        g_seeds_ptr + Int64(r) * Int64(8),
+                        _gss_ld_s64(params_ptr + poff + Int64(8)),
+                    )
+                    _gss_st_s64(
+                        g_offsets_ptr + Int64(r) * Int64(8),
+                        _gss_ld_s64(params_ptr + poff + Int64(16)),
+                    )
+                    r = r + Int32(256)
+            if cutlass.const_expr(PDL):
+                cute.arch.griddepcontrol_launch_dependents()
+
+        @cute.jit
+        def _gss_cute_wait_bump_entry(
+            flags_ptr: Int64,
+            calls_ptr: Int64,
+            params_ptr: Int64,
+            g_temps_ptr: Int64,
+            g_seeds_ptr: Int64,
+            g_offsets_ptr: Int64,
+            total_rows: Int32,
+            stream: cuda.CUstream,
+            NRANKS: cutlass.Constexpr[int],
+            UNPACK_GUMBEL: cutlass.Constexpr[bool],
+            PDL: cutlass.Constexpr[bool],
+        ):
+            _gss_cute_wait_bump_k(
+                flags_ptr,
+                calls_ptr,
+                params_ptr,
+                g_temps_ptr,
+                g_seeds_ptr,
+                g_offsets_ptr,
+                total_rows,
+                NRANKS,
+                UNPACK_GUMBEL,
+                PDL,
+            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=PDL)
+
+        _CUTE_GATHER_OK = True
+except Exception:
+    _CUTE_GATHER_OK = False
+
+
+def _get_cute_gather_pair(
+    dev_idx: int, nranks: int, sampled: bool, unpack_gumbel: bool, *, allow_compile: bool = True
+):
+    if not _CUTE_GATHER_OK:
+        return None
+    from ..flashinfer_utils import get_env_enable_pdl
+
+    pdl = bool(get_env_enable_pdl()) and torch.cuda.get_device_capability(dev_idx) >= (9, 0)
+    k_g = ("g", dev_idx, nranks, bool(sampled), pdl)
+    k_w = ("w", dev_idx, nranks, bool(unpack_gumbel), pdl)
+    fg = _CUTE_GATHER_CACHE.get(k_g)
+    fw = _CUTE_GATHER_CACHE.get(k_w)
+    if fg is not None and fw is not None:
+        return fg, fw
+    if not allow_compile or torch.cuda.is_current_stream_capturing():
+        return None
+    st0 = cuda.CUstream(torch.cuda.current_stream(dev_idx).cuda_stream)
+    z64 = Int64(1 << 20)
+    z32 = Int32(1)
+    if fg is None:
+        fg = cute.compile(
+            _gss_cute_gather_entry,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z32,
+            z32,
+            z32,
+            st0,
+            nranks,
+            bool(sampled),
+            pdl,
+            options="--enable-tvm-ffi",
+        )
+        _CUTE_GATHER_CACHE[k_g] = fg
+    if fw is None:
+        fw = cute.compile(
+            _gss_cute_wait_bump_entry,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z64,
+            z32,
+            st0,
+            nranks,
+            bool(unpack_gumbel),
+            pdl,
+            options="--enable-tvm-ffi",
+        )
+        _CUTE_GATHER_CACHE[k_w] = fw
+    return fg, fw
 
 
 # Logit columns per chunk of a row's slice, and int32 words per program of the row push.
@@ -415,6 +851,7 @@ def _select_kernel(
     NRANKS: tl.constexpr,
     BLOCK: tl.constexpr,
     CHUNKS_PAD: tl.constexpr,
+    FUSED_KEYS: tl.constexpr = False,
 ):
     """Per row of the group: wait for every slice's entry, then the owner takes a greedy row's argmax; for a
     temperature row every member picks the same slice and that slice stores the drawn token at the owner. It
@@ -435,7 +872,7 @@ def _select_kernel(
     temperature = tl.load(params_ptr + row * 3).to(tl.int32).to(tl.float32, bitcast=True)
     lo0 = (w0 & 0xFFFFFFFF).to(tl.int32)
     lo1 = (w1 & 0xFFFFFFFF).to(tl.int32)
-    if temperature > greedy_threshold:
+    if (not FUSED_KEYS) and (temperature > greedy_threshold):
         tops = lo0.to(tl.float32, bitcast=True)
         masses = lo1.to(tl.float32, bitcast=True)
         top = tl.max(tops, 0)
@@ -568,10 +1005,72 @@ class GroupShardedVerify:
                 vocab_offset=self.vocab_offset,
             ):
                 self._local_keys = torch.zeros((total,), dtype=torch.int64, device=weight.device)
+        self._peers_aligned16 = all((int(p) % 16) == 0 for p in buffers.peer_ptrs)
+        self._g_temps = torch.empty((total,), dtype=torch.float32, device=weight.device)
+        self._g_seeds = torch.empty((total,), dtype=torch.int64, device=weight.device)
+        self._g_offsets = torch.empty((total,), dtype=torch.int64, device=weight.device)
         self._fused_argmax_active = False
+        self._fused_gumbel_active = False
+        self._fused_gumbel_enabled = False
+        self._cute_gather_enabled = True
         self._failed_fused_buckets: set[tuple] = set()
         self._count = 0
         self._sampled = False
+
+    def prewarm_cute_gather(self) -> bool:
+        if not (
+            _GSS_CUTE_GATHER
+            and _CUTE_GATHER_OK
+            and self._peers_aligned16
+            and (self.hidden % 8 == 0)
+        ):
+            return False
+        dev_idx = (
+            self.weight.device.index
+            if self.weight.device.index is not None
+            else torch.cuda.current_device()
+        )
+        with torch.cuda.device(self.weight.device):
+            if _get_cute_gather_pair(dev_idx, self.group_size, False, False) is None:
+                return False
+            if _get_cute_gather_pair(dev_idx, self.group_size, True, False) is None:
+                return False
+            if _GSS_FUSED_GUMBEL:
+                if _get_cute_gather_pair(dev_idx, self.group_size, True, True) is None:
+                    return False
+        return True
+
+    def prewarm_fused_gumbel(self, max_rows: int) -> bool:
+        if not _GSS_FUSED_GUMBEL or self._local_keys is None or max_rows <= 0:
+            return False
+        from ..kernels.blackwell.argmax_epilogue import (
+            bf16_argmax_bucket_rows,
+            bf16_head_gumbel_keys,
+            is_bf16_argmax_ready,
+        )
+
+        total_cap = min(self.group_size * max_rows, self._local_keys.numel())
+        with torch.cuda.device(self.weight.device):
+            for rep_m in bf16_argmax_bucket_rows(total_cap, self.local_vocab):
+                if is_bf16_argmax_ready(rep_m, self.local_vocab, self.weight.device, gumbel=True):
+                    continue
+                x_zero = torch.zeros(
+                    (rep_m, self.hidden), dtype=torch.bfloat16, device=self.weight.device
+                )
+                t_one = torch.ones((rep_m,), dtype=torch.float32, device=self.weight.device)
+                z_i64 = torch.zeros((rep_m,), dtype=torch.int64, device=self.weight.device)
+                bf16_head_gumbel_keys(
+                    x_zero,
+                    self.weight,
+                    t_one,
+                    z_i64,
+                    z_i64,
+                    self._local_keys,
+                    valid_n=self.local_vocab,
+                    vocab_offset=self.vocab_offset,
+                )
+                self._local_keys[:rep_m].zero_()
+        return True
 
     def prewarm_fused_argmax(self, max_rows: int) -> int:
         """Pre-compile reachable BF16 fused slice-argmax buckets up to ``group_size * max_rows``."""
@@ -692,9 +1191,16 @@ class GroupShardedVerify:
         row_words = self.hidden // 2
         sampled = temperatures is not None
         self._sampled = sampled
+        if sampled:
+            temperatures = temperatures.contiguous()
+            seeds = seeds.contiguous()
+            offsets = offsets.contiguous()
         greedy = not sampled and self._local_keys is not None
         use_native = greedy and 0 < total_rows <= self.sm103_argmax_rows
         use_fused = False
+        use_fused_gumbel = bool(
+            sampled and self._fused_gumbel_enabled and self._local_keys is not None
+        )
         if greedy and not use_native:
             from ..kernels.blackwell.argmax_epilogue import (
                 _bf16_cache_key,
@@ -734,30 +1240,104 @@ class GroupShardedVerify:
                             f"GroupShardedVerify fused BF16 argmax compile failed for rows={total_rows}; "
                             f"falling back to materialized logits: {type(e).__name__}: {e}"
                         )
+        if use_fused_gumbel:
+            from ..kernels.blackwell.argmax_epilogue import is_bf16_argmax_ready
+
+            if not is_bf16_argmax_ready(
+                total_rows, self.local_vocab, self.weight.device, gumbel=True
+            ):
+                raise RuntimeError(
+                    f"GroupShardedVerify fused Gumbel bucket not prewarmed for total_rows={total_rows}"
+                )
         dummy = self.calls
-        _gather_kernel[(triton.cdiv(count * row_words, _PUSH_WORDS),)](
-            rows.view(torch.int32),
-            temperatures if sampled else dummy,
-            seeds if sampled else dummy,
-            offsets if sampled else dummy,
-            self.peers,
-            self.push_ticket,
-            self.calls,
-            self.consumed,
-            self.layout["rows"],
-            self.layout["params"],
-            self.layout["arrival"],
-            self.layout["consumed"],
-            row_words,
-            count,
-            self.rank,
-            NRANKS=g,
-            BLOCK=_PUSH_WORDS,
-            ROWS_PAD=triton.next_power_of_2(self.max_rows),
-            SAMPLED=sampled,
-        )
-        _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
+        cute_pair = None
+        if (
+            _GSS_CUTE_GATHER
+            and _CUTE_GATHER_OK
+            and self._cute_gather_enabled
+            and self._peers_aligned16
+            and (self.hidden % 8 == 0)
+            and ((rows.data_ptr() % 16) == 0)
+        ):
+            dev_idx = (
+                rows.device.index if rows.device.index is not None else torch.cuda.current_device()
+            )
+            try:
+                with torch.cuda.device(rows.device):
+                    cute_pair = _get_cute_gather_pair(
+                        dev_idx,
+                        g,
+                        sampled,
+                        use_fused_gumbel,
+                        allow_compile=not torch.cuda.is_current_stream_capturing(),
+                    )
+            except Exception as e:
+                self._cute_gather_enabled = False
+                cute_pair = None
+                logger.warning(
+                    f"GroupShardedVerify CuTeDSL gather compile failed; falling back to Triton "
+                    f"gather: {type(e).__name__}: {e}"
+                )
+        if cute_pair is not None:
+            fg, fw = cute_pair
+            st = cuda.CUstream(torch.cuda.current_stream(rows.device).cuda_stream)
+            fg(
+                rows.data_ptr(),
+                temperatures.data_ptr() if sampled else 0,
+                seeds.data_ptr() if sampled else 0,
+                offsets.data_ptr() if sampled else 0,
+                self.peers.data_ptr(),
+                self.calls.data_ptr(),
+                self.consumed.data_ptr(),
+                self.layout["rows"],
+                self.layout["params"],
+                self.layout["arrival"],
+                self.layout["consumed"],
+                self.hidden // 8,
+                count,
+                self.rank,
+                st,
+            )
+            fw(
+                self.arrival.data_ptr(),
+                self.calls.data_ptr(),
+                self.params.data_ptr(),
+                self._g_temps.data_ptr(),
+                self._g_seeds.data_ptr(),
+                self._g_offsets.data_ptr(),
+                total_rows,
+                st,
+            )
+        else:
+            _gather_kernel[(triton.cdiv(count * row_words, _PUSH_WORDS),)](
+                rows.view(torch.int32),
+                temperatures if sampled else dummy,
+                seeds if sampled else dummy,
+                offsets if sampled else dummy,
+                self.peers,
+                self.push_ticket,
+                self.calls,
+                self.consumed,
+                self.layout["rows"],
+                self.layout["params"],
+                self.layout["arrival"],
+                self.layout["consumed"],
+                row_words,
+                count,
+                self.rank,
+                NRANKS=g,
+                BLOCK=_PUSH_WORDS,
+                ROWS_PAD=triton.next_power_of_2(self.max_rows),
+                SAMPLED=sampled,
+            )
+            _wait_kernel[(1,)](self.arrival, self.calls, NRANKS=g)
+            if use_fused_gumbel:
+                p3 = self.params[:total_rows]
+                self._g_temps[:total_rows].copy_(p3[:, 0].to(torch.int32).view(torch.float32))
+                self._g_seeds[:total_rows].copy_(p3[:, 1])
+                self._g_offsets[:total_rows].copy_(p3[:, 2])
         self._fused_argmax_active = False
+        self._fused_gumbel_active = False
         if use_native:
             assert self._local_keys is not None
             torch.ops.trtllm.bf16_head_argmax_keys_sm103(
@@ -768,7 +1348,8 @@ class GroupShardedVerify:
                 self._local_keys,
             )
             self._fused_argmax_active = True
-        elif use_fused:
+            return self.slice_logits[:total_rows, :0]
+        if use_fused:
             assert self._local_keys is not None
             from ..kernels.blackwell.argmax_epilogue import bf16_head_argmax_keys
 
@@ -780,7 +1361,22 @@ class GroupShardedVerify:
                 vocab_offset=self.vocab_offset,
             )
             self._fused_argmax_active = True
-        if self._fused_argmax_active:
+            return self.slice_logits[:total_rows, :0]
+        if use_fused_gumbel:
+            assert self._local_keys is not None
+            from ..kernels.blackwell.argmax_epilogue import bf16_head_gumbel_keys
+
+            bf16_head_gumbel_keys(
+                self.rows[:total_rows],
+                self.weight,
+                self._g_temps[:total_rows],
+                self._g_seeds[:total_rows],
+                self._g_offsets[:total_rows],
+                self._local_keys,
+                valid_n=self.local_vocab,
+                vocab_offset=self.vocab_offset,
+            )
+            self._fused_gumbel_active = True
             return self.slice_logits[:total_rows, :0]
         out = self.slice_logits[:total_rows]
         torch.mm(self.rows[:total_rows], self.weight.t(), out=out)
@@ -793,8 +1389,12 @@ class GroupShardedVerify:
         g = self.group_size
         total = g * count
         params = self.params[:total]
-        if self._fused_argmax_active and slice_logits.shape[1] == 0:
-            self._fused_argmax_active = False
+        fused_keys = (
+            self._fused_argmax_active or self._fused_gumbel_active
+        ) and slice_logits.shape[1] == 0
+        self._fused_argmax_active = False
+        self._fused_gumbel_active = False
+        if fused_keys:
             _publish_argmax_keys_kernel[(triton.cdiv(total, 128),)](
                 self._local_keys,
                 self.calls,
@@ -807,7 +1407,6 @@ class GroupShardedVerify:
                 BLOCK=128,
             )
         elif _GSS_1CTA and total >= 512:
-            self._fused_argmax_active = False
             _slice_stats_1cta_kernel[(total,)](
                 slice_logits,
                 slice_logits.stride(0),
@@ -829,7 +1428,6 @@ class GroupShardedVerify:
                 num_warps=4,
             )
         else:
-            self._fused_argmax_active = False
             _slice_stats_kernel[(total, self.num_chunks)](
                 slice_logits,
                 slice_logits.stride(0),
@@ -873,8 +1471,9 @@ class GroupShardedVerify:
             NRANKS=g,
             BLOCK=_BLOCK,
             CHUNKS_PAD=self.chunks_pad,
+            FUSED_KEYS=fused_keys,
         )
-        if self._sampled:
+        if self._sampled and not fused_keys:
             _collect_kernel[(count,)](
                 params, self.tokens, out, self.calls, count, self.rank, GREEDY_TEMPERATURE_THRESHOLD
             )

@@ -165,9 +165,12 @@ def _route6144_pass2_kernel(
     MAX_CTAS: cutlass.Constexpr[int],
     PDL: cutlass.Constexpr[bool],
     EXPANDED_P2E: cutlass.Constexpr[bool],
+    EARLY: cutlass.Constexpr[bool],
 ):
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(EARLY):
+            cute.arch.griddepcontrol_launch_dependents()
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
 
@@ -290,7 +293,7 @@ def _route6144_pass2_kernel(
                             _stg_i32(tab_base + Int64(OFF_P2T + p) * 4, (g4 + Int32(j)) // Int32(K))
                 outs.append(p)
             _stg_v4(tab_base + Int64(g4) * 4, outs[0], outs[1], outs[2], outs[3])
-    if cutlass.const_expr(PDL):
+    if cutlass.const_expr(PDL and not EARLY):
         cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -326,6 +329,7 @@ def _r2_entry(
     MAX_CTAS: cutlass.Constexpr[int],
     PDL: cutlass.Constexpr[bool],
     EXPANDED_P2E: cutlass.Constexpr[bool],
+    EARLY: cutlass.Constexpr[bool],
 ):
     _route6144_pass2_kernel(
         ids_base,
@@ -340,6 +344,7 @@ def _r2_entry(
         MAX_CTAS,
         PDL,
         EXPANDED_P2E,
+        EARLY,
     ).launch(grid=(NCTA, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -348,7 +353,8 @@ _PART_BUFS: dict = {}
 
 
 def get_part_buf(device: torch.device, num_local: int, ncta: int = 64) -> torch.Tensor:
-    key = (device.index, ncta, num_local)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, ncta, num_local)
     p = _PART_BUFS.get(key)
     if p is None:
         p = torch.zeros((ncta, num_local), dtype=torch.int32, device=device)
@@ -366,6 +372,7 @@ def route6144_ids32_fast(
     expanded_p2e: bool = False,
     skip_pass1: bool = False,
     part_buf: torch.Tensor | None = None,
+    early: bool = False,
 ):
     """Drop-in vectorized 128-bit 64-CTA routing front (`NL=32/34`, `expanded_p2e=True` for CUTEDSL,
     `skip_pass1=True` when `disp_poll` already populated `part_buf[64, NL]` inline!)."""
@@ -373,7 +380,8 @@ def route6144_ids32_fast(
     assert (rows * k) % (ncta * 4) == 0 and 1 <= num_local <= 128
     dev_idx = ids.device.index
     pdl = bool(get_env_enable_pdl())
-    key = (dev_idx, rows, k, num_local, tile, ncta, pdl, bool(expanded_p2e))
+    early_b = bool(early) and pdl
+    key = (dev_idx, rows, k, num_local, tile, ncta, pdl, bool(expanded_p2e), early_b)
     pair = _CACHE.get(key)
     part = part_buf if part_buf is not None else get_part_buf(ids.device, num_local, ncta)
     if pair is None:
@@ -407,6 +415,7 @@ def route6144_ids32_fast(
             max_ctas,
             pdl,
             bool(expanded_p2e),
+            early_b,
             options="--enable-tvm-ffi",
         )
         pair = (f1, f2)

@@ -213,7 +213,7 @@ def _patch_build(monkeypatch, reports_bad=(), dp=True, no_group=False, peer_erro
     def allgather(obj):
         if sent is not None:
             sent.append(obj)
-        return [obj, (peer_error, list(reports_bad))]
+        return [obj, (peer_error, list(reports_bad), False, False)]
 
     gathered = SimpleNamespace(tp_allgather=allgather)
     monkeypatch.setattr(

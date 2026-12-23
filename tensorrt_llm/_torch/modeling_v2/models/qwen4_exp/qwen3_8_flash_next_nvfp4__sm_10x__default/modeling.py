@@ -862,6 +862,26 @@ _ANCHOR_FP8_FUSED = os.environ.get(
 #: Central registry of SM103 low-latency & TEP environment switches (CODE_RULES.md: ModelCore).
 #: Maps env var -> (why it exists, default, when to change from default).
 _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
+    "TRTLLM_QWEN4_EXP_A2A_FOLD_XLAYER_PF": (
+        "Issues cross-layer L2 prefetch inside dep_a2a_combine_fold wait loops (0 bit diff).",
+        "1 (on when XLAYER_PF passes pf_cfg)",
+        "Set =0 to disable combine-fold cross-layer L2 prefetch for A/B debugging.",
+    ),
+    "TRTLLM_QWEN4_EXP_ROUTE6144_TILE32": (
+        "Extends vectorized route6144_ids32_fast to tile=32/64 and g>=256 (0 bit diff).",
+        "0 (off)",
+        "Enable (=1) on medium-batch DEP16/DEP8 deployments using 32/64-row MoE tactics.",
+    ),
+    "TRTLLM_QWEN4_EXP_GSS_CUTE_GATHER": (
+        "128-bit 1-CTA/peer CuTeDSL MNNVL gather+wait for GroupShardedVerify (0 bit diff).",
+        "0 (off)",
+        "Enable (=1) on SM103 DEP8/DEP16 deployments using DP_HEAD_SHARD=1 over MNNVL.",
+    ),
+    "TRTLLM_QWEN4_EXP_GSS_FUSED_GUMBEL": (
+        "Fuses sampled Gumbel-max into GroupShardedVerify Blackwell BF16 head epilogue.",
+        "0 (off)",
+        "Enable (=1) on sampled DEP deployments after verifying prewarmed Gumbel buckets.",
+    ),
     "TRTLLM_QWEN4_EXP_VERIFY_BF16_HEAD": (
         "Fuses greedy BF16 target verify LM head + TPKeyExchange argmax (ch 1).",
         "0 (off)",
@@ -1067,6 +1087,15 @@ _DRAFT_MOE_BM = int(os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_BM", "32"))
 _HC2_WIDE = os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "1") != "0"
 #: Fast route6144 ids32 routing for g >= 512 (default on; set =0 to fall back to route_front).
 _ROUTE6144_FAST = os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
+#: Opt-in route6144 ids32 support for tile=32/64 and g>=256 (default off; set =1 to enable).
+_ROUTE6144_TILE32 = os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_TILE32", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_R6_TILES = (32, 64, 128, 256) if _ROUTE6144_TILE32 else (128, 256)
+_R6_MIN_G = 256 if _ROUTE6144_TILE32 else 512
 #: Fuse router + shared-expert gate|up GEMM into one cuBLAS call (default on; set =0 to split).
 _FUSED_ROUTER_SHARED = os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0"
 #: Launch shared expert before fused MoE dispatch when overlap is profitable (default on; set =0 to defer).
@@ -11513,7 +11542,7 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
     Syntax: `auto` | `1` | `<mech>:<targets>[@lo:hi][,cap=<MiB>][,maxc=<K>]`.
 
     Verified auto-gated settings (SM103, zero bit difference):
-      - DEP8/DEP16 (`dp_size > 1`):           `dep_evl:up_inproj@16:64,cap=18`  (25.4 MB/L, -0.082..-0.112 ms)
+      - DEP8/DEP16 (`dp_size > 1`):           `dep_evl:up_inproj@16:128,cap=18` (25.4 MB/L, -0.055..-0.112 ms)
       - TEP4 (`dp_size == 1, tp_size == 4`):  `a2_evl:inprojA@20:64`            (21.4 MB/L, -0.077..-0.085 ms)
       - TEP8 (`dp_size == 1, tp_size >= 8`):  `a2_evl:inprojA@20:128`           (11.6 MB/L, -0.047..-0.061 ms)
     """
@@ -11524,7 +11553,7 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
         dp_sz = int(getattr(core, "dp_size", 1) or 1)
         tp_sz = int(getattr(getattr(core, "mapping", None), "tp_size", 1) or 1)
         if dp_sz > 1:
-            raw = "dep_evl:up_inproj@16:64,cap=18"
+            raw = "dep_evl:up_inproj@16:128,cap=18"
         elif tp_sz >= 8:
             raw = "a2_evl:inprojA@20:128"
         elif tp_sz >= 4:
@@ -11597,9 +11626,16 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
                 f"{targets!r} has no DEP launch"
             )
         want_b = False
-        if getattr(core, "_rs_inject", None) is None:
+        _a2a_chk = getattr(core, "_dp_a2a", None)
+        _has_a2a_pf = (
+            _a2a_chk is not None
+            and _a2a_chk.fold is not None
+            and hasattr(_a2a_chk.fold, "ensure_pf_compiled")
+        )
+        if getattr(core, "_rs_inject", None) is None and not _has_a2a_pf:
             logger.warning(
-                f"{XLAYER_PF_ENV}={raw!r} ignored: DEP Site A prefetch requires fused reduce-scatter"
+                f"{XLAYER_PF_ENV}={raw!r} ignored: DEP Site A prefetch requires fused "
+                "reduce-scatter or A2A combine-fold"
             )
             return None
     elif family == "a1":
@@ -11683,6 +11719,15 @@ def _xlayer_pf_build(core, device) -> "_XLayerPrefetch | None":
         rsi = getattr(core, "_rs_inject", None)
         if rsi is not None:
             rsi.rs.ensure_pf_compiled(mode)
+        a2a_pf = getattr(core, "_dp_a2a", None)
+        if (
+            a2a_pf is not None
+            and a2a_pf.fold is not None
+            and hasattr(a2a_pf.fold, "ensure_pf_compiled")
+        ):
+            a2a_pf.fold.ensure_pf_compiled(
+                mode, sorted(a2a_pf.fold_rows), fold_rows=a2a_pf.fold_rows
+            )
 
     avg_a = sum(sum(nb for _, nb in sp) for sp in site_a.values()) / max(1, len(site_a)) / 1e6
     avg_b = sum(sum(nb for _, nb in sp) for sp in site_b.values()) / max(1, len(site_b)) / 1e6
@@ -12915,6 +12960,22 @@ def _dp_a2a_wide_state(
         n = sum(table_sizes(g, core.topk, core.local_experts, tile))
         fill = (torch.arange(n, device=device) % g).to(torch.int32)
         rf.tactics[g] = tactic
+        if (
+            core.dp_size > 1
+            and bool(get_env_enable_pdl())
+            and _switch(DP_ROUTE_FRONT_EARLY_ENV, default=True)
+            and (
+                g > _ROUTE_FRONT_LEAN_MAX_ROWS
+                or (
+                    _ROUTE6144_FAST
+                    and g >= 256
+                    and (g * core.topk) % 256 == 0
+                    and 1 <= core.local_experts <= 128
+                    and tile in _R6_TILES
+                )
+            )
+        ):
+            rf.early.add(g)
         rf.flats[g] = [fill.clone() for _ in range(core.num_layers)]
         rf.views[g] = [
             table_views(flat, g, core.topk, core.local_experts, tile) for flat in rf.flats[g]
@@ -12999,6 +13060,7 @@ def _dp_a2a_routed(
     site=None,
     operands=None,
     pre_gug=None,
+    pf_cfg=None,
 ):
     """The routed experts over this rank's rows `x` as a dispatch / combine (`DP_MOE_A2A_ENV`):
     the router GEMM and the Renormalize top-k over `x` alone, the rows (NVFP4 or bf16) with
@@ -13038,12 +13100,21 @@ def _dp_a2a_routed(
         _sh_before = shared_expert is not None and _SHARED_BEFORE_DISP
         if _sh_before:
             shared_expert()
+        _st_ip = (getattr(a2a, "states", None) or {}).get(core.dp_size * padded)
+        _r6_tile_ok = (
+            _st_ip is not None
+            and (core.dp_size * padded) in a2a.routed
+            and int(_st_ip.tactics[core.dp_size * padded][0]) in _R6_TILES
+        )
         _inline_p1 = (
             _dep_a2a_config.COMM_2K
+            and _ROUTE6144_FAST
             and _DISP2K_INLINE_PASS1
+            and _r6_tile_ok
             and core.dp_size in (4, 8, 16, 32)
             and padded >= 24
             and padded % (64 // core.dp_size) == 0
+            and (core.dp_size * padded) >= _R6_MIN_G
             and (core.dp_size * padded * core.topk) % 256 == 0
             and 1 <= core.local_experts <= 128
         )
@@ -13098,7 +13169,18 @@ def _dp_a2a_routed(
         )
         assert unfin is not None, f"fused_disp requires routed front at {padded}"
         return _dp_a2a_fold_combine(
-            core, fold, forms, padded, rows, None, unfin, site, operands, None, close_cpp=False
+            core,
+            fold,
+            forms,
+            padded,
+            rows,
+            None,
+            unfin,
+            site,
+            operands,
+            None,
+            close_cpp=False,
+            pf_cfg=pf_cfg,
         )
     sf_cols = core.hidden // _SF_VEC
     tables = (
@@ -13166,12 +13248,12 @@ def _dp_a2a_routed(
         unfin = _dp_a2a_routed_front(core, a2a, L, padded, rq, rsf, got_ids, got_w, None)
         if unfin is not None:
             return _dp_a2a_fold_combine(
-                core, fold, forms, padded, rows, None, unfin, site, operands, pre
+                core, fold, forms, padded, rows, None, unfin, site, operands, pre, pf_cfg=pf_cfg
             )
     if _dp_a2a_routed_front(core, a2a, L, padded, rq, rsf, got_ids, got_w, out):
         if "inject" in forms:
             return _dp_a2a_fold_combine(
-                core, fold, forms, padded, rows, out, None, site, operands, pre
+                core, fold, forms, padded, rows, out, None, site, operands, pre, pf_cfg=pf_cfg
             )
         return _dp_a2a_combine(comm, out, rows, pad_rows)
     if _dep_cutedsl_moe_enabled(core):
@@ -13228,7 +13310,9 @@ def _dp_a2a_routed(
             output=out,
         )
     if "inject" in forms:
-        return _dp_a2a_fold_combine(core, fold, forms, padded, rows, out, None, site, operands, pre)
+        return _dp_a2a_fold_combine(
+            core, fold, forms, padded, rows, out, None, site, operands, pre, pf_cfg=pf_cfg
+        )
     return _dp_a2a_combine(comm, out, rows, pad_rows)
 
 
@@ -13391,7 +13475,18 @@ def _dp_a2a_fold_pre(forms):
 
 
 def _dp_a2a_fold_combine(
-    core, fold, forms, padded: int, rows: int, out, unfin, site, operands, pre=None, close_cpp=True
+    core,
+    fold,
+    forms,
+    padded: int,
+    rows: int,
+    out,
+    unfin,
+    site,
+    operands,
+    pre=None,
+    close_cpp=True,
+    pf_cfg=None,
 ):
     """The fold launch in place of the combine (`ops/moe/dep_a2a_combine_fold`): over the
     finalized payload `out`, or with `unfin` (`fin`) over the runner's unfinalized output; with
@@ -13402,10 +13497,21 @@ def _dp_a2a_fold_combine(
         shared, gate = operands()
         return _RsInjected(
             *fold.run(
-                padded, padded, out, unfin, site, (shared, gate), core.eps, pre, close_cpp=close_cpp
+                padded,
+                padded,
+                out,
+                unfin,
+                site,
+                (shared, gate),
+                core.eps,
+                pre,
+                close_cpp=close_cpp,
+                pf_cfg=pf_cfg,
             )
         )
-    mine = fold.run(padded, padded, out, unfin, None, None, core.eps, pre, close_cpp=close_cpp)
+    mine = fold.run(
+        padded, padded, out, unfin, None, None, core.eps, pre, close_cpp=close_cpp, pf_cfg=pf_cfg
+    )
     return mine if rows == padded else mine[:rows]
 
 
@@ -13591,6 +13697,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                         f,
                         i,
                         fold.pdl,
+                        0,
                     )
                 )
         gen = torch.Generator(device=device).manual_seed(20261203)
@@ -13748,11 +13855,20 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     )
                     xq_r, xsf_r = fp4_quantize(x_t, L0.moe_gscale, _SF_VEC, False, False)
                     xsf_r = xsf_r.view(torch.uint8).view(r, core.hidden // _SF_VEC)
+                    _st_chk = (getattr(a2a, "states", None) or {}).get(g_r)
+                    _r6_chk_ok = (
+                        _st_chk is not None
+                        and g_r in a2a.routed
+                        and int(_st_chk.tactics[g_r][0]) in _R6_TILES
+                    )
                     _check_inline = (
                         _DISP2K_INLINE_PASS1
                         and _dep_a2a_config.COMM_2K
+                        and _ROUTE6144_FAST
+                        and _r6_chk_ok
                         and r >= 24
                         and r % (64 // core.dp_size) == 0
+                        and g_r >= _R6_MIN_G
                         and (g_r * core.topk) % 256 == 0
                         and 1 <= core.local_experts <= 128
                     )
@@ -13911,10 +14027,10 @@ def _dp_a2a_routed_front(
         return None if out is None else False
     if (
         _ROUTE6144_FAST
-        and g >= 512
+        and g >= _R6_MIN_G
         and (g * core.topk) % 256 == 0
         and 1 <= core.local_experts <= 128
-        and int(st.tactics[g][0]) in (128, 256)
+        and int(st.tactics[g][0]) in _R6_TILES
     ):
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
             route6144_ids32_fast,
@@ -13929,6 +14045,7 @@ def _dp_a2a_routed_front(
             expanded_p2e=_dep_cd_takes_prerouted(core, g, int(st.tactics[g][0])),
             skip_pass1=skip_pass1,
             part_buf=part_buf,
+            early=(g in st.early),
         )
         ids2, wts2 = ids, wts
     else:
@@ -13991,7 +14108,13 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
         _dep_cd_exec_ids(core, L, xq, xsf, ids, wts, ref, tile=128, already_phys=True)
         got_cd = torch.zeros_like(ref)
         route6144_ids32_fast(
-            ids, st.flats[g][layer], 128, core.expert_offset, core.local_experts, expanded_p2e=True
+            ids,
+            st.flats[g][layer],
+            128,
+            core.expert_offset,
+            core.local_experts,
+            expanded_p2e=True,
+            early=(g in st.early),
         )
         _dp_a2a_prerouted(core, st, L, layer, g, xq, xsf, ids, wts, got_cd)
         _diff = float((got_cd - ref).abs().max().item())
@@ -14031,10 +14154,10 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
     tile = int(st.tactics[g][0])
     if (
         _ROUTE6144_FAST
-        and g >= 512
+        and g >= _R6_MIN_G
         and (g * core.topk) % 256 == 0
         and 1 <= core.local_experts <= 128
-        and int(tile) in (128, 256)
+        and int(tile) in _R6_TILES
     ):
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import (
             route6144_ids32_fast,
@@ -14047,6 +14170,7 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
             core.expert_offset,
             core.local_experts,
             expanded_p2e=False,
+            early=(g in st.early),
         )
         ids2, wts2 = ids, wts
     else:
@@ -14373,10 +14497,10 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
             try:
                 _use_r6_direct = (
                     _ROUTE6144_FAST
-                    and g >= 512
+                    and g >= _R6_MIN_G
                     and (g * core.topk) % 256 == 0
                     and 1 <= core.local_experts <= 128
-                    and int(st.tactics[g][0]) in (128, 256)
+                    and int(st.tactics[g][0]) in _R6_TILES
                 )
                 if _dep_cutedsl_moe_enabled(core) and not _use_r6_direct:
                     bad = "DEP_CUTEDSL_MOE requires route6144_ids32_fast (expanded_p2e)"
@@ -14607,6 +14731,7 @@ def _moe_block(
                 if (late_shared and not (decode_gemm is not None and L.sh_gu_g is not None))
                 else None
             ),
+            pf_cfg=pf_cfg,
         )
         if type(routed) is _RsInjected:
             # Joined in front of the fold launch; nothing is left for the next site.
@@ -21531,7 +21656,7 @@ def _dp_head_shard_build(shell, device):
         )
         return None
     counts = frozenset().union(*want.values())
-    group, error, bad = None, "", []
+    group, error, bad, fg_ok, cg_ok = None, "", [], False, False
     try:
         # Collective over this rank's group only. Its answer is the same on the group's members,
         # but under `node` another group may answer otherwise (its peer buffers failed), so the
@@ -21546,19 +21671,51 @@ def _dp_head_shard_build(shell, device):
             )
         else:
             bad = _dp_head_shard_check(group, lm_head, counts)
+            try:
+                if hasattr(group, "prewarm_cute_gather"):
+                    cg_ok = bool(group.prewarm_cute_gather())
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"GroupShardedVerify prewarm_cute_gather failed: {type(e).__name__}: {e}"
+                )
+                cg_ok = False
+            try:
+                if hasattr(group, "prewarm_fused_argmax"):
+                    group.prewarm_fused_argmax(max_rows)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"GroupShardedVerify prewarm_fused_argmax failed: {type(e).__name__}: {e}"
+                )
+            try:
+                if hasattr(group, "prewarm_fused_gumbel"):
+                    fg_ok = bool(group.prewarm_fused_gumbel(max_rows))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"GroupShardedVerify prewarm_fused_gumbel failed: {type(e).__name__}: {e}"
+                )
+                fg_ok = False
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
     except Exception as e:  # noqa: BLE001 -- every rank agrees below
         error = f"{type(e).__name__}: {e}"
-    reports = Distributed.get(core.mapping).tp_allgather((error, bad))
-    errors = [e for e, _ in reports if e]
-    refused = frozenset().union(*(frozenset(b) for _, b in reports))
+    reports = Distributed.get(core.mapping).tp_allgather((error, bad, fg_ok, cg_ok))
+    errors = [r[0] for r in reports if r[0]]
+    refused = frozenset().union(*(frozenset(r[1]) for r in reports))
     if errors:
         logger.warning(
             f"{DP_HEAD_SHARD_ENV} is set but ignored on every rank: {errors[0]}; the heads are "
             "unchanged"
         )
         return None
+    all_fg_ok = all(bool(r[2]) if len(r) > 2 else False for r in reports)
+    all_cg_ok = all(bool(r[3]) if len(r) > 3 else False for r in reports)
+    group._fused_gumbel_enabled = all_fg_ok
+    group._cute_gather_enabled = all_cg_ok
+    if core.dp_rank == 0:
+        logger.info(
+            f"DP head shard extensions: group={size}, cute_gather={all_cg_ok}, "
+            f"fused_gumbel={all_fg_ok}"
+        )
     shard = _DpHeadShard(
         group,
         core,

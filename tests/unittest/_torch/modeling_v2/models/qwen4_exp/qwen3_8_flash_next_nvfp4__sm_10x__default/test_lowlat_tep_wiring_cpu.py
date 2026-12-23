@@ -227,3 +227,64 @@ def test_lowlat_tep_switch_registry_has_three_fields():
         assert isinstance(entry, tuple) and len(entry) == 3
         why, default, when = entry
         assert why.strip() and default.strip() and when.strip(), f"incomplete entry for {name}"
+
+
+@pytest.mark.cpu_only
+def test_w2_dep_combine_fold_pf_cfg_and_route6144_wiring(monkeypatch):
+    """Wave-2 DEP combine-fold XLAYER_PF unpacking, route6144 tile32 defaults, and early kwarg."""
+    import inspect
+
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_combine_fold as a2a_cf,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import route6144_fast as r6_fast
+
+    # _unpack_pf_cfg supports None, 2-tuple (mode, spans), 5-tuple, and disabled switch
+    assert a2a_cf._unpack_pf_cfg(None) == (0, 0, 0, 0, 0)
+    monkeypatch.setattr(a2a_cf, "_A2A_FOLD_XLAYER_PF", True)
+    assert a2a_cf._unpack_pf_cfg((2, ())) == (0, 0, 0, 0, 0)
+    assert a2a_cf._unpack_pf_cfg((2, ((4096, 16384),))) == (2, 4096, 16384, 0, 0)
+    assert a2a_cf._unpack_pf_cfg((2, ((4096, 16384), (8192, 32768)))) == (
+        2,
+        4096,
+        16384,
+        8192,
+        32768,
+    )
+    assert a2a_cf._unpack_pf_cfg((1, 1024, 2048, 4096, 8192)) == (1, 1024, 2048, 4096, 8192)
+    monkeypatch.setattr(a2a_cf, "_A2A_FOLD_XLAYER_PF", False)
+    assert a2a_cf._unpack_pf_cfg((2, ((4096, 16384),))) == (0, 0, 0, 0, 0)
+
+    # pf_cfg / pf_mode / early APIs wired across combine-fold, route6144, and modeling
+    assert "pf_cfg" in inspect.signature(a2a_cf.A2aFold.run).parameters
+    assert "pf_cfg" in inspect.signature(a2a_cf.run_2k).parameters
+    assert "pf_mode" in inspect.signature(a2a_cf.A2aFold.compiled).parameters
+    assert hasattr(a2a_cf.A2aFold, "ensure_pf_compiled")
+    assert "early" in inspect.signature(r6_fast.route6144_ids32_fast).parameters
+    assert "pf_cfg" in inspect.signature(M._dp_a2a_routed).parameters
+    assert "pf_cfg" in inspect.signature(M._dp_a2a_fold_combine).parameters
+
+    # ROUTE6144_TILE32 defaults OFF; XLAYER_PF auto DEP widens to 16:128
+    assert M._ROUTE6144_TILE32 is False
+    assert M._R6_TILES == (128, 256)
+    assert M._R6_MIN_G == 512
+
+
+@pytest.mark.cpu_only
+def test_w2_group_sharded_sampling_cute_gather_and_gumbel_defaults():
+    """Wave-2 GroupShardedVerify CuTeDSL gather & fused Gumbel switches default OFF."""
+    import inspect
+
+    from tensorrt_llm._torch.speculative import group_sharded_sampling as gss
+
+    assert gss._GSS_CUTE_GATHER is False
+    assert gss._GSS_FUSED_GUMBEL is False
+    assert gss._GSS_1CTA is False
+    assert "FUSED_KEYS" in inspect.signature(gss._select_kernel.fn).parameters
+
+    stub = object.__new__(gss.GroupShardedVerify)
+    stub._peers_aligned16 = True
+    stub.hidden = 2560
+    stub._local_keys = None
+    assert stub.prewarm_cute_gather() is False
+    assert stub.prewarm_fused_gumbel(16) is False

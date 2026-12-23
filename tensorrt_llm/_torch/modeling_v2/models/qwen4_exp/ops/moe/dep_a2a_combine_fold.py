@@ -67,6 +67,80 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import qwen4_exp_hc
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import _dep_a2a_config
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_rs_inject as _rs
 
+_A2A_FOLD_XLAYER_PF = os.environ.get(
+    "TRTLLM_QWEN4_EXP_A2A_FOLD_XLAYER_PF", "1"
+).strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
+def _unpack_pf_cfg(pf_cfg):
+    if not _A2A_FOLD_XLAYER_PF or pf_cfg is None:
+        return 0, 0, 0, 0, 0
+    if len(pf_cfg) == 2:
+        m, spans = pf_cfg
+        if not spans:
+            return 0, 0, 0, 0, 0
+        p0, n0 = spans[0]
+        p1, n1 = spans[1] if len(spans) >= 2 else (0, 0)
+        return int(m), int(p0), int(n0), int(p1), int(n1)
+    m, p0, n0, p1, n1 = pf_cfg
+    return int(m), int(p0), int(n0), int(p1), int(n1)
+
+
+@cute.jit
+def _issue_xlayer_pf(
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
+    cta_id: cutlass.Int32,
+    n_ctas: cutlass.Int32,
+    tidx: cutlass.Int32,
+    bdim: cutlass.Constexpr[int],
+    PF_MODE: cutlass.Constexpr[int],
+):
+    """Cross-layer L2 prefetch of next layer weights during combine-fold wait (pure L2 hint, 0 bit diff)."""
+    if cutlass.const_expr(PF_MODE != 0):
+        _PF_CHUNK: cutlass.Constexpr = 16384
+        if cutlass.const_expr(PF_MODE == 1 or PF_MODE == 2):
+            if tidx == cutlass.Int32(0):
+                pol = _rs._pf_policy_evl() if cutlass.const_expr(PF_MODE == 2) else cutlass.Int64(0)
+                for pbase, pnb in ((pf0_base, pf0_bytes), (pf1_base, pf1_bytes)):
+                    if pnb > cutlass.Int32(0):
+                        nchunks = (pnb + cutlass.Int32(_PF_CHUNK - 1)) // cutlass.Int32(_PF_CHUNK)
+                        idx = cta_id
+                        while idx < nchunks:
+                            off = cutlass.Int64(idx) * cutlass.Int64(_PF_CHUNK)
+                            rem = pnb - cutlass.Int32(off)
+                            sz = cutlass.Int32(_PF_CHUNK)
+                            if rem < cutlass.Int32(_PF_CHUNK):
+                                sz = rem
+                            if sz >= cutlass.Int32(16):
+                                if cutlass.const_expr(PF_MODE == 1):
+                                    _rs._pf_bulk(pbase + off, sz)
+                                else:
+                                    _rs._pf_bulk_evl(pbase + off, sz, pol)
+                            idx = idx + n_ctas
+        else:
+            tid_g = cta_id * cutlass.Int32(bdim) + tidx
+            str_g = n_ctas * cutlass.Int32(bdim)
+            for pbase, pnb in ((pf0_base, pf0_bytes), (pf1_base, pf1_bytes)):
+                if pnb > cutlass.Int32(0):
+                    nlines = (pnb + cutlass.Int32(127)) // cutlass.Int32(128)
+                    idx = tid_g
+                    while idx < nlines:
+                        off = cutlass.Int64(idx) * cutlass.Int64(128)
+                        if cutlass.const_expr(PF_MODE == 3):
+                            _rs._pf_line(pbase + off)
+                        else:
+                            _rs._pf_line_evl(pbase + off)
+                        idx = idx + str_g
+
+
 _VEC = 8
 _SPLIT_T = _rs._SPLIT_T
 _RED_W = _rs._RED_W
@@ -709,6 +783,10 @@ def _a2a_fold_kernel(
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
     timeout_cycles: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -720,6 +798,7 @@ def _a2a_fold_kernel(
     PDL: cutlass.Constexpr[bool],
     FAST: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool],
+    PF_MODE: cutlass.Constexpr[int] = 0,
 ):
     """Grid `(C, T)`, `N / 8` threads; the module docstring."""
     if cutlass.const_expr(PDL):
@@ -877,6 +956,18 @@ def _a2a_fold_kernel(
         shw = _hn._ldg_v4(sh_base + (row64 * s_sh) * 2 + col * 2, in_tok)
         gate_v = mGate[t].to(cutlass.Float32)
 
+    if cutlass.const_expr(PF_MODE != 0):
+        _issue_xlayer_pf(
+            pf0_base,
+            pf0_bytes,
+            pf1_base,
+            pf1_bytes,
+            t * cutlass.Int32(C) + cta,
+            slots * cutlass.Int32(C),
+            tidx,
+            N // _VEC,
+            PF_MODE,
+        )
     # ---- C3: poll this rank's landing rows of the slot's target ranks, in slot order.
     recv = need_own
     n = s_m[2] * recv
@@ -1068,6 +1159,10 @@ def _a2a_fold(
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
     timeout_cycles: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -1080,6 +1175,7 @@ def _a2a_fold(
     PDL: cutlass.Constexpr[bool],
     FAST: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool],
+    PF_MODE: cutlass.Constexpr[int] = 0,
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((slots, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((slots,), stride=(s_gate,)))
@@ -1110,6 +1206,10 @@ def _a2a_fold(
         ids_base,
         ids_set,
         timeout_cycles,
+        pf0_base,
+        pf0_bytes,
+        pf1_base,
+        pf1_bytes,
         N,
         ME,
         W,
@@ -1121,6 +1221,7 @@ def _a2a_fold(
         PDL,
         FAST,
         DBG,
+        PF_MODE,
     )
     if cutlass.const_expr(C > 1):
         kernel.launch(
@@ -1169,6 +1270,10 @@ def _a2a_fold_strided_kernel(
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
     timeout_cycles: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -1180,6 +1285,7 @@ def _a2a_fold_strided_kernel(
     PDL: cutlass.Constexpr[bool],
     FAST: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool],
+    PF_MODE: cutlass.Constexpr[int] = 0,
 ):
     """2-phase strided combine fold for slots > CTAS_PER_SM * sm_count (C = 1, grid = (1, ceil(slots/SPC), 1)).
     Phase 1 pushes all SPC slots for this CTA before Phase 2 polls any slot, guaranteeing deadlock-freedom."""
@@ -1556,6 +1662,10 @@ def _a2a_fold_strided(
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
     timeout_cycles: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -1568,6 +1678,7 @@ def _a2a_fold_strided(
     PDL: cutlass.Constexpr[bool],
     FAST: cutlass.Constexpr[int],
     DBG: cutlass.Constexpr[bool],
+    PF_MODE: cutlass.Constexpr[int] = 0,
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((slots, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((slots,), stride=(s_gate,)))
@@ -1599,6 +1710,10 @@ def _a2a_fold_strided(
         ids_base,
         ids_set,
         timeout_cycles,
+        pf0_base,
+        pf0_bytes,
+        pf1_base,
+        pf1_bytes,
         N,
         ME,
         W,
@@ -1610,6 +1725,7 @@ def _a2a_fold_strided(
         PDL,
         FAST,
         DBG,
+        PF_MODE,
     )
     kernel.launch(
         grid=(1, grid_y, 1),
@@ -1636,10 +1752,12 @@ def _compile_epoch(device_index: int):
 
 
 def _compile(key):
+    if len(key) == 12:
+        key = (*key, 0)
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
-    rank, world, device_index, hidden, topk, hc, ctas, fin, inject, pdl, fast, dbg = key
+    rank, world, device_index, hidden, topk, hc, ctas, fin, inject, pdl, fast, dbg, pf_mode = key
     cutlass.cuda.initialize_cuda_context(device_index)
     from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
 
@@ -1666,6 +1784,10 @@ def _compile(key):
         cutlass.Int64(p),
         cutlass.Int64(p),
         cutlass.Int64(_DEFAULT_TIMEOUT_SEC * _NOMINAL_CLOCK_HZ),
+        cutlass.Int64(0),
+        cutlass.Int32(0),
+        cutlass.Int64(0),
+        cutlass.Int32(0),
         make_fake_stream(),
         hidden,
         rank,
@@ -1678,6 +1800,7 @@ def _compile(key):
         bool(pdl),
         fast,
         bool(dbg),
+        int(pf_mode),
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -1774,7 +1897,7 @@ class A2aFold:
     dbg: int = 0
     _epoch_done_cnt: object = None
 
-    def compiled(self, ctas: int, fin: bool, inject: bool):
+    def compiled(self, ctas: int, fin: bool, inject: bool, pf_mode: int = 0):
         return _compile(
             (
                 self.rank,
@@ -1789,8 +1912,48 @@ class A2aFold:
                 self.pdl,
                 self.fast or fast_picks(self.world, ctas),
                 bool(self.dbg),
+                int(pf_mode),
             )
         )
+
+    def ensure_pf_compiled(self, pf_mode: int, slots_list=(), fold_rows=None):
+        if not pf_mode or not _A2A_FOLD_XLAYER_PF:
+            return
+        dev_idx = torch.cuda.current_device()
+        modes = (0, int(pf_mode))
+        for sl in slots_list:
+            fset = fold_rows.get(sl, ("fin", "inject")) if fold_rows else ("fin", "inject")
+            pairs = []
+            if "fin" in fset:
+                pairs.append((True, False))
+            if "inject" in fset:
+                pairs.append((False, True))
+            if "fin" in fset and "inject" in fset:
+                pairs.append((True, True))
+            if _dep_a2a_config.use_two_kernels(self.world, sl):
+                for f, inj in pairs:
+                    for m in modes:
+                        _compile_poll_2k(
+                            (
+                                self.rank,
+                                self.world,
+                                dev_idx,
+                                self.hidden,
+                                self.topk,
+                                self.hc_count,
+                                f,
+                                inj,
+                                self.pdl,
+                                m,
+                            )
+                        )
+            else:
+                ct = self.ctas(sl)
+                if ct is not None:
+                    c_modes = (0,) if ct < 0 else modes
+                    for f, inj in pairs:
+                        for m in c_modes:
+                            self.compiled(ct, f, inj, pf_mode=m)
 
     def ctas(self, slots: int):
         return ctas_per_slot(slots, self.hc_count, self.sm_count)
@@ -1806,6 +1969,7 @@ class A2aFold:
         eps=1e-6,
         pre=None,
         close_cpp=True,
+        pf_cfg=None,
     ):
         """After a sentinel dispatch of `slots` token slots a rank (`local` this rank's own): the
         fold launch on the current stream (the whole round: C1..C4), then the closer. `src`: the
@@ -1839,11 +2003,15 @@ class A2aFold:
                 eps=eps,
                 c_push=_cp,
                 close_cpp=close_cpp,
+                pf_cfg=pf_cfg,
             )
         ctas = self.ctas(slots)
         assert ctas is not None, f"{slots} slots: the grid is not one resident wave"
         inject = site is not None
-        fn = self.compiled(ctas, fin is not None, inject)
+        pf_mode, pf0_base, pf0_bytes, pf1_base, pf1_bytes = (
+            (0, 0, 0, 0, 0) if ctas < 0 else _unpack_pf_cfg(pf_cfg)
+        )
+        fn = self.compiled(ctas, fin is not None, inject, pf_mode=int(pf_mode))
         dev = torch.device("cuda", torch.cuda.current_device())
         H = self.hidden
         bf = torch.bfloat16
@@ -1889,6 +2057,10 @@ class A2aFold:
             ws + self.ids_off,
             self.ids_set,
             _timeout_cycles(),
+            int(pf0_base),
+            int(pf0_bytes),
+            int(pf1_base),
+            int(pf1_bytes),
             stream,
         )
         # The closer first (behind `pre`, beside the dispatch), then C4's epoch advance: one thread
@@ -2283,6 +2455,10 @@ def _a2a_fold_poll_kernel(
     ids_set: cutlass.Int64,
     done_cnt_base: cutlass.Int64,
     timeout_cycles: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -2291,14 +2467,19 @@ def _a2a_fold_poll_kernel(
     FIN: cutlass.Constexpr[bool],
     INJECT: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool],
+    PF_MODE: cutlass.Constexpr[int] = 0,
 ):
     """Kernel 2 (POLL + OWN + INJECT + C4 RE-ARM): grid = `(1, slots, 1)`, block = `(N // _VEC, 1, 1)`.
     Calls `griddepcontrol_wait()` before reading this rank's own `src_base`, `e2p_base`, and `fw_base`
     so predecessor FC2 stores are visible before the local finalize/own-row reads."""
-    if cutlass.const_expr(PDL):
-        cute.arch.griddepcontrol_wait()
     tidx, _, _ = cute.arch.thread_idx()
     _, t, _ = cute.arch.block_idx()
+    if cutlass.const_expr(PF_MODE != 0):
+        _issue_xlayer_pf(
+            pf0_base, pf0_bytes, pf1_base, pf1_bytes, t, slots, tidx, N // _VEC, PF_MODE
+        )
+    if cutlass.const_expr(PDL):
+        cute.arch.griddepcontrol_wait()
     SPP: cutlass.Constexpr = HC
     KMAX: cutlass.Constexpr = min(TOPK, W)
     one = cutlass.Int32(1)
@@ -2603,6 +2784,10 @@ def _a2a_fold_poll_entry(
     ids_set: cutlass.Int64,
     done_cnt_base: cutlass.Int64,
     timeout_cycles: cutlass.Int64,
+    pf0_base: cutlass.Int64,
+    pf0_bytes: cutlass.Int32,
+    pf1_base: cutlass.Int64,
+    pf1_bytes: cutlass.Int32,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
@@ -2612,6 +2797,7 @@ def _a2a_fold_poll_entry(
     FIN: cutlass.Constexpr[bool],
     INJECT: cutlass.Constexpr[bool],
     PDL: cutlass.Constexpr[bool],
+    PF_MODE: cutlass.Constexpr[int] = 0,
 ):
     mInj = cute.make_tensor(inj_ptr, cute.make_layout((slots, HC), stride=(s_inj, 1)))
     mGate = cute.make_tensor(gate_ptr, cute.make_layout((slots,), stride=(s_gate,)))
@@ -2641,6 +2827,10 @@ def _a2a_fold_poll_entry(
         ids_set,
         done_cnt_base,
         timeout_cycles,
+        pf0_base,
+        pf0_bytes,
+        pf1_base,
+        pf1_bytes,
         N,
         ME,
         W,
@@ -2649,6 +2839,7 @@ def _a2a_fold_poll_entry(
         FIN,
         INJECT,
         PDL,
+        PF_MODE,
     ).launch(grid=(1, slots, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -2681,10 +2872,12 @@ def _compile_push_2k(key):
 
 
 def _compile_poll_2k(key):
+    if len(key) == 9:
+        key = (*key, 0)
     fn = _COMPILED_2K.get(("poll", key))
     if fn is not None:
         return fn
-    rank, world, dev_idx, hidden, topk, hc, fin, inject, pdl = key
+    rank, world, dev_idx, hidden, topk, hc, fin, inject, pdl, pf_mode = key
     cutlass.cuda.initialize_cuda_context(dev_idx)
     from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
 
@@ -2708,6 +2901,10 @@ def _compile_poll_2k(key):
         cutlass.Int64(p),
         cutlass.Int64(p),
         cutlass.Int64(_DEFAULT_TIMEOUT_SEC * _NOMINAL_CLOCK_HZ),
+        cutlass.Int64(0),
+        cutlass.Int32(0),
+        cutlass.Int64(0),
+        cutlass.Int32(0),
         make_fake_stream(),
         hidden,
         rank,
@@ -2717,6 +2914,7 @@ def _compile_poll_2k(key):
         bool(fin),
         bool(inject),
         bool(pdl),
+        int(pf_mode),
         options="--enable-tvm-ffi",
     )
     _COMPILED_2K[("poll", key)] = fn
@@ -2724,7 +2922,17 @@ def _compile_poll_2k(key):
 
 
 def run_2k(
-    fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, c_push=3, close_cpp=False
+    fold,
+    slots,
+    local,
+    src,
+    fin=None,
+    site=None,
+    operands=None,
+    eps=1e-6,
+    c_push=3,
+    close_cpp=False,
+    pf_cfg=None,
 ):
     """2-kernel PDL-overlapped combine + finalize + inject (grid=(C_PUSH, slots) + grid=(1, slots))."""
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -2746,6 +2954,7 @@ def run_2k(
     f_push = _compile_push_2k(
         (fold.rank, fold.world, dev.index, H, fold.topk, int(c_push), fin is not None, fold.pdl)
     )
+    pf_mode, pf0_base, pf0_bytes, pf1_base, pf1_bytes = _unpack_pf_cfg(pf_cfg)
     f_poll = _compile_poll_2k(
         (
             fold.rank,
@@ -2757,6 +2966,7 @@ def run_2k(
             fin is not None,
             inject,
             fold.pdl,
+            int(pf_mode),
         )
     )
     f_push(
@@ -2802,6 +3012,10 @@ def run_2k(
         fold.ids_set,
         done_ptr,
         _timeout_cycles(),
+        int(pf0_base),
+        int(pf0_bytes),
+        int(pf1_base),
+        int(pf1_bytes),
         stream,
     )
     if close_cpp:
