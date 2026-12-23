@@ -1396,6 +1396,11 @@ def _has_media_items(value: Any) -> bool:
 class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
     """Qwen3-VL input processor with compatibility shims and native input_ids multimodal support."""
 
+    # MultimodalEncoder.encode_media and the encoder identity are not yet
+    # verified against this model.
+    exports_attachable_metadata = False
+    vision_weight_prefixes = ()
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         _add_processor_mixin_helpers(type(self.processor))

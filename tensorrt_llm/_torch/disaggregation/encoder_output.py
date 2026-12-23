@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,6 +24,7 @@ from safetensors.torch import save_file
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.shared_tensor.shared_tensor import str_to_torch_dtype
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.inputs.encoded_media import ENCODER_IDENTITY_KEY, check_encoder_identity
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.logger import logger
@@ -138,7 +139,24 @@ def _model_digest(llm: Any) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def _release(handles: list[dict]) -> bool:
+def _check_handoff_identity(
+    processor: object, embedding_metadata: Sequence[dict[str, object] | None]
+) -> None:
+    """Reject rows from another vision encoder before the single-use handoff is consumed."""
+    for index, item in enumerate(embedding_metadata):
+        if isinstance(item, dict) and ENCODER_IDENTITY_KEY in item:
+            check_encoder_identity(
+                item[ENCODER_IDENTITY_KEY],
+                lambda: getattr(processor, "encoder_identity", None),
+                f"multimodal embedding {index}",
+            )
+
+
+def release_encoder_exports(handles: list[dict]) -> bool:
+    """Release exported encoder tensors that no consumer will open.
+
+    Logs each failure and goes on. Returns whether every release succeeded.
+    """
     succeeded = True
     for handle in handles:
         try:
@@ -213,7 +231,7 @@ def release_encoder_result(result: Any) -> bool:
         embeddings, mrope = take_encoder_exports(params)
         for handle in [*embeddings, *(handle for handle in mrope if handle is not None)]:
             pending.setdefault(json.dumps(handle, sort_keys=True), handle)
-    return _release(list(pending.values()))
+    return release_encoder_exports(list(pending.values()))
 
 
 class PrefillResultExports:
@@ -262,7 +280,7 @@ class PrefillResultExports:
                     if key not in self._seen:
                         self._seen.add(key)
                         pending.append(handle)
-        return _release(pending)
+        return release_encoder_exports(pending)
 
 
 def _encoder_input_params(params: DisaggregatedParams | None) -> DisaggregatedParams:
@@ -414,7 +432,7 @@ class EncoderCache:
                     raise ValueError("encoder output exceeds the shared-cache tensor limit")
                 tensors[name] = tensor.detach().cpu().contiguous().clone()
         finally:
-            _release(pending)
+            release_encoder_exports(pending)
         metadata = json.dumps(
             {
                 "input_digest": _input_digest(request),
@@ -533,6 +551,7 @@ class EncoderCache:
                         expected |= mrope
                     if names != expected:
                         raise ValueError("invalid encoder tensor layout")
+                    _check_handoff_identity(llm.input_processor, metadata["embedding_metadata"])
                 path.rename(claimed)
                 opened = safe_open(str(claimed), framework="pt", device="cpu")
             with opened as stored:
@@ -564,7 +583,7 @@ class EncoderCache:
                 _capture_encoder_decode_state(llm, inputs, mrope_tensors)
             return inputs, params
         finally:
-            _release(exports)
+            release_encoder_exports(exports)
             claimed.unlink(missing_ok=True)
 
 

@@ -8,14 +8,14 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
-                    List, Mapping, Optional, Tuple, Union)
+                    List, Mapping, Optional, Sequence, Tuple, Union)
 
 import numpy as np
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
-                          PreTrainedModel)
+                          PreTrainedModel, ProcessorMixin)
 from transformers.image_utils import is_scaled_image as _is_scaled_image
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
@@ -36,6 +36,7 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.multimodal_data import VideoData
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
 from ..._utils import async_tensor_h2d, nvtx_range
@@ -70,6 +71,7 @@ except ImportError:
     _flash_attn_apply_rotary = None
 
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+from transformers.video_utils import VideoMetadata
 
 from ..attention.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from ..modules.gated_mlp import GatedMLP
@@ -91,30 +93,88 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
                              register_auto_model, register_vision_encoder)
 
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
+# Processed-input key of `second_per_grid_ts` as Python floats, before HF
+# rounds them to the default dtype.
+_SECONDS_PER_GRID = "_second_per_grid_seconds"
 
 if TYPE_CHECKING:
     from ..pyexecutor.llm_request import LlmRequest
 
 
-def _qwen_processor_for_media(processor, kwargs, images, videos):
-    """Set per-request rescaling while keeping HF's other options in their original scope."""
-    if "do_rescale" in kwargs:
-        return processor
+def _qwen_media_rescale(images: list, videos: list) -> Dict[str, bool]:
+    """Per modality's kwargs scope, whether one request with these items rescales raw pixels.
 
-    def scaled_arrays(items):
+    The decision covers all items of a modality together.
+    """
+
+    def scaled_arrays(items: list) -> bool:
         # A black image or clip fits in [0, 1] even in a batch of raw pixels.
         return isinstance(items[0], np.ndarray) and all(
             np.issubdtype(item.dtype, np.floating) and _is_scaled_image(item)
             for item in items if isinstance(item, np.ndarray))
 
+    def scaled(first: object, items: list) -> bool:
+        # Float tensors, as the media loaders return them, are scaled; byte
+        # tensors hold raw pixels.
+        if isinstance(first, torch.Tensor):
+            return first.is_floating_point()
+        return scaled_arrays(items)
+
     rescale = {}
     if images:
-        rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
-                                        or scaled_arrays(images))
+        rescale["images_kwargs"] = not scaled(images[0], images)
     if videos:
-        rescale["videos_kwargs"] = not (isinstance(videos[0][0], torch.Tensor)
-                                        or scaled_arrays(videos))
-    if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
+        rescale["videos_kwargs"] = not scaled(videos[0][0], videos)
+    return rescale
+
+
+_RESCALE_SCOPES = {"image": "images_kwargs", "video": "videos_kwargs"}
+
+
+def _scopes_setting_do_rescale(kwargs: Mapping[str, Any]) -> List[str]:
+    """The modality dictionaries of `kwargs` that set `do_rescale`."""
+    return [
+        name for name in _RESCALE_SCOPES.values()
+        if "do_rescale" in (kwargs.get(name) or {})
+    ]
+
+
+def _pin_item_do_rescale(kwargs: Dict[str, Any], modality: str,
+                         value: bool) -> Dict[str, Any]:
+    """The options of a one-item request with `do_rescale` set to `value`.
+
+    The caller's own `do_rescale` for the item's modality wins. HF reads the
+    modality's dictionary over the direct option, so the value goes there when
+    the caller gives that dictionary. Set directly, it removes the other
+    modality's `do_rescale`: HF refuses it next to a direct one, and a
+    one-item request has no media of that modality.
+    """
+    scope = _RESCALE_SCOPES[modality]
+    if "do_rescale" in kwargs or scope in _scopes_setting_do_rescale(kwargs):
+        return kwargs
+    if isinstance(kwargs.get(scope), Mapping):
+        return {**kwargs, scope: {**kwargs[scope], "do_rescale": value}}
+    pinned = {**kwargs, "do_rescale": value}
+    for other in _scopes_setting_do_rescale(kwargs):
+        pinned[other] = {
+            key: option
+            for key, option in kwargs[other].items() if key != "do_rescale"
+        }
+    return pinned
+
+
+def _qwen_processor_for_media(processor: ProcessorMixin, kwargs: Dict[str, Any],
+                              images: list, videos: list) -> ProcessorMixin:
+    """Set per-request rescaling while keeping HF's other options in their original scope."""
+    if "do_rescale" in kwargs:
+        return processor
+
+    rescale = _qwen_media_rescale(images, videos)
+    # HF refuses a direct option that any modality dictionary also sets, even
+    # one without media in the request.
+    scoped = bool(_scopes_setting_do_rescale(kwargs))
+    if (len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys()
+            and not scoped):
         kwargs["do_rescale"] = next(iter(rescale.values()), True)
         return processor
 
@@ -354,6 +414,58 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
     # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.
     video_frame_sampler = VideoFrameSampler()
+
+    # Carries each video's timing from `_package_processed_inputs` to
+    # `get_mm_item_metadata`, which emits it next to the grid.
+    _VIDEO_TIMING_STASH: ClassVar[str] = "_video_embedding_timing"
+
+    def item_processor_kwargs(
+        self, multi_modal_data: Mapping[str, Sequence[Any]],
+        mm_processor_kwargs: Optional[Mapping[str, Any]]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Pin `do_rescale` on each item that alone rescales unlike all items together."""
+        per_item = super().item_processor_kwargs(multi_modal_data,
+                                                 mm_processor_kwargs)
+        together = self._media_rescale(multi_modal_data)
+        for modality, options in per_item.items():
+            if modality not in together:
+                continue
+            for index, item in enumerate(multi_modal_data[modality]):
+                alone = self._media_rescale({modality: [item]})
+                if alone.get(modality) != together[modality]:
+                    options[index] = _pin_item_do_rescale(
+                        options[index], modality, together[modality])
+        return per_item
+
+    def _media_rescale(self, multi_modal_data: Mapping[str,
+                                                       Any]) -> Dict[str, bool]:
+        """Per modality, the `do_rescale` one request with these items uses."""
+        videos = [
+            video.frames if isinstance(video, VideoData) else video
+            for video in multi_modal_data.get("video") or []
+        ]
+        decided = _qwen_media_rescale(list(multi_modal_data.get("image") or []),
+                                      videos)
+        return {
+            modality: decided[scope]
+            for modality, scope in (("image", "images_kwargs"),
+                                    ("video", "videos_kwargs"))
+            if scope in decided
+        }
+
+    def _video_embedding_timing(
+            self, processed: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Per video, the timing metadata that attaching its rows needs.
+
+        Qwen2.5-VL scales the mRoPE time axis by `second_per_grid_ts`.
+        """
+        # Unrounded, so an LLM under another default dtype rounds them as its
+        # own raw request does.
+        seconds = processed.get(_SECONDS_PER_GRID,
+                                processed.get("second_per_grid_ts"))
+        if seconds is None:
+            return [{} for _ in processed["video_grid_thw"]]
+        return [{"second_per_grid_ts": float(value)} for value in seconds]
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -659,17 +771,34 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                     item_grids[modality] = [{
                         grid_key: grid
                     } for grid in modality_data[grid_key].tolist()]
+            video_timing = multimodal_data.pop(self._VIDEO_TIMING_STASH, None)
+            previous = multimodal_data.get("multimodal_embedding_metadata")
+            if video_timing is None and previous:
+                # A repeated call (multimodal hashing orders mixed items
+                # first) keeps the timing the first call emitted.
+                video_timing = [{
+                    key: value
+                    for key, value in item.items() if key != "video_grid_thw"
+                } for item in previous if "video_grid_thw" in item]
+            if video_timing is not None and "video" in item_grids:
+                for grid, timing in zip(item_grids["video"],
+                                        video_timing,
+                                        strict=True):
+                    grid.update(timing)
             if item_grids:
-                # Each item's grid, in prompt order. The standalone encoder
-                # returns it with the item's embedding: a prefill worker that
-                # gets the embedding without this encoder's mRoPE positions
-                # (for example from an embedding cache) needs the grid to
-                # build them. It is read here, on the host, because that
-                # encoder moves the grids to the GPU before its forward.
+                # Each item's grid and video timing, in prompt order: the
+                # metadata `attach_multimodal_embeddings` takes with its rows.
+                # The standalone encoder returns it with the item's embedding:
+                # a prefill worker that gets the embedding without this
+                # encoder's mRoPE positions (for example from an embedding
+                # cache) needs it to build them. It is read here, on the host,
+                # because that encoder moves the grids to the GPU before its
+                # forward.
                 multimodal_data["multimodal_embedding_metadata"] = [
                     item_grids[modality][index]
                     for modality, index in metadata.item_refs
                 ]
+        multimodal_data.pop(self._VIDEO_TIMING_STASH, None)
         return metadata
 
     # ------------------------------------------------------------------
@@ -1495,6 +1624,13 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         if videos and "second_per_grid_ts" in processed:
             records = proc_kwargs.get("videos_kwargs",
                                       proc_kwargs)["video_metadata"]
+            patch_size = processor.video_processor.temporal_patch_size
+            # HF's values, from the records it was given (frames are not
+            # sampled again), before it rounds them to the default dtype.
+            seconds = [
+                patch_size / VideoMetadata(**record).sampled_fps
+                for record in records
+            ]
             # HF averages over the full source duration. For an incomplete
             # span, use the observed interval between delivered source frames.
             for i, record in enumerate(records):
@@ -1503,17 +1639,18 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 distinct = list(dict.fromkeys(indices))
                 if len(distinct) == 1:
                     # Every temporal group shows the same source instant.
-                    processed["second_per_grid_ts"][i] = 0.0
+                    seconds[i] = 0.0
                 elif all(b >= a for a, b in zip(indices, indices[1:])):
                     span = distinct[-1] - distinct[0]
                     step = span / (len(distinct) - 1)
                     total = record["total_num_frames"]
                     if record.get("fps") and span + 2 * step <= total:
-                        patch_size = processor.video_processor.temporal_patch_size
                         # HF's frames / duration, over the span the frames cover.
-                        processed["second_per_grid_ts"][i] = (
-                            patch_size * (span + step) /
-                            (len(indices) * record["fps"]))
+                        seconds[i] = (patch_size * (span + step) /
+                                      (len(indices) * record["fps"]))
+            for i, value in enumerate(seconds):
+                processed["second_per_grid_ts"][i] = value
+            processed[_SECONDS_PER_GRID] = seconds
         return processed
 
     def _postprocess(self, input_ids: torch.IntTensor) -> torch.IntTensor:
@@ -1594,7 +1731,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         second_per_grid_t = _as_positive_float(metadata["second_per_grid_ts"],
                                                "second_per_grid_ts",
                                                allow_zero=True)
-        # mRoPE takes the time scale as float32.
+        # The timing tensor takes the default dtype, which may be float32, so
+        # the time scale is held to float32's range under any default.
         if second_per_grid_t > torch.finfo(torch.float32).max:
             raise ValueError(
                 f"{name}: time scale {second_per_grid_t} seconds per grid "
@@ -1800,7 +1938,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             item.timing["second_per_grid_t"] for item in items
             if "second_per_grid_t" in item.timing
         ]
-        second_per_grid_ts = (torch.tensor(time_scales, dtype=torch.float32)
+        # Built as HF builds the raw request's, in the default dtype, so both
+        # truncate the temporal positions alike.
+        second_per_grid_ts = (torch.tensor(time_scales)
                               if time_scales else None)
         mrope_input_ids = torch.tensor(prompt_token_ids,
                                        dtype=torch.long).unsqueeze(0)
@@ -1878,6 +2018,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 "video_grid_thw":
                 processed_inputs.get('video_grid_thw')
             }
+            if self.exports_attachable_metadata:
+                multimodal_data[self._VIDEO_TIMING_STASH] = (
+                    self._video_embedding_timing(processed_inputs))
 
         for modality, normalization in processed_inputs.get(
                 "vision_normalization", {}).items():
@@ -3131,6 +3274,9 @@ class Qwen2VLModel(Qwen2VLModelBase):
 
 
 class Qwen2_5VLInputProcessorBase(Qwen2VLInputProcessorBase):
+
+    exports_attachable_metadata = True
+    vision_weight_prefixes = ("model.visual.", "visual.")
 
     def build_disagg_prefill_multimodal_inputs(
         self,

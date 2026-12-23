@@ -27,13 +27,14 @@ from .encoder_output import (
     EncoderTransferRejected,
     EncoderUnavailableError,
     _capture_encoder_decode_state,
+    _check_handoff_identity,
     _config_digest,
     _encoder_byte_limits,
     _encoder_input_params,
     _encoder_output_params,
     _input_digest,
-    _release,
     _validate_handoff_metadata,
+    release_encoder_exports,
     take_encoder_exports,
 )
 
@@ -336,7 +337,7 @@ class NixlEncoderCache:
                         self._used -= total
                 raise
             finally:
-                _release(pending)
+                release_encoder_exports(pending)
 
     def _reference(self, reference):
         value = _decode(reference.opaque_state)
@@ -602,6 +603,7 @@ class NixlEncoderCache:
             raise ValueError("encoder handoff belongs to another model revision or configuration")
         embedding_metadata = metadata.get("embedding_metadata")
         count = len(embedding_metadata)
+        _check_handoff_identity(llm.input_processor, embedding_metadata)
         # Reject lossy decoding before consuming the single-use handoff.
         prompt = request.prompt_text(llm.tokenizer)
         with self._operation():
@@ -637,7 +639,7 @@ class NixlEncoderCache:
                 )
             return inputs, params
         finally:
-            _release(exports)
+            release_encoder_exports(exports)
 
     def close(self):
         with self._lock:

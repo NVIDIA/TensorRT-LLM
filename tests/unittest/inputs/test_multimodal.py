@@ -28,6 +28,7 @@ from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, Vid
 from tensorrt_llm.inputs.registry import (
     create_input_processor_with_hash,
     maybe_compute_mm_embed_cumsum,
+    validate_media_representations,
 )
 from tensorrt_llm.inputs.video import (
     VideoFrameSampler,
@@ -734,6 +735,27 @@ def test_reject_mixed_media_representations(modality, caller, decoded, kinds, re
         match=f"{modality} inputs in one request must use one representation; got {kinds}",
     ):
         wrapped({"prompt": "two items", "multi_modal_data": {modality: items}}, None)
+
+
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize("fps", [np.array(30.0), torch.tensor(30.0)], ids=["array", "tensor"])
+def test_video_pair_fps_is_not_media(fps: np.ndarray | torch.Tensor, listed: bool) -> None:
+    pair = (np.zeros((2, 4, 8, 3), dtype=np.uint8), fps)
+    validate_media_representations("video", [pair] if listed else pair)
+
+
+@pytest.mark.parametrize("form", ["pair", "frames", "video"])
+@pytest.mark.parametrize("mixed", [True, False], ids=["mixed", "uniform"])
+def test_video_pair_frame_list_is_checked(mixed: bool, form: str) -> None:
+    frame = torch.zeros(3, 4, 8)
+    other = torch.zeros(3, 4, 8, dtype=torch.uint8) if mixed else frame
+    fps = torch.tensor(30.0)
+    pair = ([frame, other], fps) if form == "pair" else {form: [frame, other], "fps": fps}
+    if mixed:
+        with pytest.raises(ValueError, match="got float tensor and uint8 tensor"):
+            validate_media_representations("video", [pair])
+    else:
+        validate_media_representations("video", [pair])
 
 
 _CONTENT_HASH_SNAPSHOT = {

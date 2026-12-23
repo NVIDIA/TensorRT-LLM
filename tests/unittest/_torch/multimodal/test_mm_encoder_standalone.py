@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Generator, Optional
+from typing import Any, Generator
 
 import numpy as np
 import pytest
@@ -31,9 +31,10 @@ from test_common.moe_tactics import fp8_block_scales_moe_config
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm._torch.disaggregation.encoder_output import (
+    release_encoder_exports, release_encoder_result, take_encoder_exports)
 from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2_5_VLModel
-from tensorrt_llm._torch.models.modeling_qwen3vl import (
-    Qwen3VLInputProcessorBase, Qwen3VLModelBase)
+from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLModelBase
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.inputs import TextPrompt, default_multimodal_input_loader
 from tensorrt_llm.inputs.multimodal import apply_mm_hashes
@@ -1032,12 +1033,20 @@ def test_video_encoder_handoff_preserves_timestamps(llms_and_encoder,
                                    sampling_params=sampling).result()
     encoded = encoder.generate_async(copy.deepcopy(inputs)).result()
     handoff = encoded.disaggregated_params
-    assert handoff.multimodal_input_layout.prompt_token_ids == reference.prompt_token_ids
-    assert handoff.mrope_position_ids_handle["tensor_size"][-1] == len(
-        reference.prompt_token_ids)
-    # Exercise a wire round trip without resending the raw video to prefill.
-    handoff = DisaggregatedParams(
-        **json.loads(json.dumps(dataclasses.asdict(handoff))))
+    # Prefill owns the handoff's exports once it is submitted; until then a
+    # failure releases them here.
+    try:
+        assert handoff.multimodal_input_layout.prompt_token_ids == reference.prompt_token_ids
+        assert handoff.mrope_position_ids_handle["tensor_size"][-1] == len(
+            reference.prompt_token_ids)
+        # A second encode keeps the handoff below opened only by prefill.
+        _check_exported_mrope(llm, encoder, inputs)
+        # Exercise a wire round trip without resending the raw video to prefill.
+        handoff = DisaggregatedParams(
+            **json.loads(json.dumps(dataclasses.asdict(handoff))))
+    except BaseException:
+        release_encoder_result(encoded)
+        raise
     handoff.request_type = "context_and_generation"
     output = llm.generate_async({
         "prompt": prompt
@@ -1102,80 +1111,116 @@ def _video_inputs(llm: LLM, videos: list[VideoData]) -> dict:
     }
 
 
-def _external_video_inputs(llm: LLM, encoder: MultimodalEncoder,
-                           inputs: dict) -> dict:
-    """The same request with the encoder's video embeddings and metadata.
+def _check_exported_mrope(llm: LLM, encoder: MultimodalEncoder,
+                          inputs: dict) -> None:
+    """The encoder's exported MRoPE tensors equal the raw request's, value for value.
 
-    Opens every handle the encoder exports once, and checks the attached
-    request's MRoPE positions against the encoder's.
+    Encodes `inputs` once more and releases every export it does not open.
     """
-    videos = inputs["multi_modal_data"]["video"]
-    params = encoder.generate_async(
-        copy.deepcopy(inputs)).result().disaggregated_params
-    embeddings = [
-        SharedTensorContainer.from_dict(handle).get_local_view().clone()
-        for handle in params.multimodal_embedding_handles
-    ]
-    encoder_mrope = {
-        name: SharedTensorContainer.from_dict(handle).get_local_view().cpu()
-        for name, handle in (("mrope_position_ids",
-                              params.mrope_position_ids_handle),
-                             ("mrope_position_deltas",
-                              params.mrope_position_deltas_handle))
-    }
-    video_grid_thw, second_per_grid_ts = _raw_video_grids(llm, inputs)
-    assert len(embeddings) == len(videos) == video_grid_thw.shape[0]
-    is_qwen3 = isinstance(llm.input_processor, Qwen3VLInputProcessorBase)
-    items = []
-    for index, (video, embedding) in enumerate(zip(videos, embeddings)):
-        item = {
-            "mm_embeddings": embedding,
-            "video_grid_thw": video_grid_thw[index].tolist(),
-        }
-        if is_qwen3:
-            item["fps"] = video.metadata["fps"]
-            item["frames_indices"] = video.metadata["frames_indices"]
-        elif second_per_grid_ts is not None:
-            item["second_per_grid_ts"] = float(second_per_grid_ts[index])
-        items.append(item)
+    embeddings, mrope = take_encoder_exports(
+        encoder.generate_async(
+            copy.deepcopy(inputs)).result().disaggregated_params)
+    unopened = [*embeddings, *mrope]
+    try:
+        _, raw = llm.input_processor(copy.deepcopy(inputs), SamplingParams())
+        for name, handle in zip(("mrope_position_ids", "mrope_position_deltas"),
+                                mrope,
+                                strict=True):
+            view = SharedTensorContainer.from_dict(handle).get_local_view()
+            unopened.remove(handle)
+            values = view.cpu()
+            expected = raw["multimodal_data"]["mrope_config"][name]
+            assert values.tolist() == expected.tolist(), name
+    finally:
+        release_encoder_exports(unopened)
+
+
+def _encoded_inputs(llm: LLM, encoder: MultimodalEncoder, inputs: dict) -> dict:
+    """The same request with its media encoded by `encode_media`.
+
+    Checks that the request gets the MRoPE positions of the raw one.
+    """
     external = {
-        "prompt": inputs["prompt"],
-        "multi_modal_embeddings": {
-            "video": items
-        }
+        "prompt":
+        inputs["prompt"],
+        "multi_modal_embeddings":
+        encoder.encode_media(inputs["multi_modal_data"],
+                             inputs.get("mm_processor_kwargs")),
     }
     processor: Any = llm.input_processor
+    _, raw = processor(copy.deepcopy(inputs), SamplingParams())
     request = copy.deepcopy(external)
-    _, extra = processor.attach_multimodal_embeddings(
+    _, attached = processor.attach_multimodal_embeddings(
         request, request["multi_modal_embeddings"], SamplingParams())
-    attached_mrope = extra["multimodal_data"]["mrope_config"]
-    for name, encoded in encoder_mrope.items():
-        assert encoded.tolist() == attached_mrope[name].tolist(), name
+    for name in ("mrope_position_ids", "mrope_position_deltas"):
+        expected = raw["multimodal_data"]["mrope_config"][name]
+        actual = attached["multimodal_data"]["mrope_config"][name]
+        assert actual.tolist() == expected.tolist(), name
     return external
 
 
-def _raw_video_grids(llm: LLM, inputs: dict) -> tuple[torch.Tensor, object]:
-    """Video grids and seconds per grid the raw-media path feeds MRoPE."""
+# Qwen2.5-VL checkpoints leave frame sampling off, so only Qwen3-VL plans frames.
+@pytest.mark.parametrize("model_dir, planned", [
+    pytest.param(_QWEN_3_VL_DIR, False, id="delivered_frames-qwen3_vl"),
+    pytest.param(_QWEN_3_VL_DIR, True, id="planned_frames-qwen3_vl"),
+    pytest.param(_QWEN_2_5_VL_3B_DIR, False, id="delivered_frames-qwen2_5_vl"),
+],
+                         indirect=["model_dir"])
+@pytest.mark.parametrize("pd_disagg", [False], indirect=True)
+@pytest.mark.threadleak(enabled=False)
+def test_external_video_embeddings_match_raw_video(llms_and_encoder: tuple[
+    tuple[LLM, LLM | None], MultimodalEncoder], planned: bool) -> None:
+    """Videos encoded by `encode_media` reproduce the raw request.
+
+    A complete clip is resampled by the checkpoint's frame plan, which the
+    exported timing must follow; a sparse clip keeps its delivered frames.
+    """
+    (llm, _), encoder = llms_and_encoder
+    if planned:
+        clip = np.zeros((48, 224, 224, 3), dtype=np.uint8)
+        clip[24:, :, :, 2] = 255
+        videos = [
+            VideoData(frames=list(clip),
+                      metadata={
+                          "fps": 24.0,
+                          "total_num_frames": 48,
+                          "frames_indices": list(range(48)),
+                      })
+        ]
+        inputs = _video_inputs(llm, videos)
+        del inputs["mm_processor_kwargs"]
+    else:
+        inputs = _video_inputs(llm, _synthetic_videos((8, 12)))
+    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=48)
+    reference = llm.generate_async(copy.deepcopy(inputs),
+                                   sampling_params=sampling).result()
+
+    external = _encoded_inputs(llm, encoder, inputs)
+    _check_exported_mrope(llm, encoder, inputs)
     processor: Any = llm.input_processor
-    captured = {}
-    get_mrope_config = processor.get_mrope_config
-
-    def capture(input_ids: torch.Tensor,
-                image_grid_thw: Optional[torch.Tensor],
-                video_grid_thw: Optional[torch.Tensor],
-                attention_mask: Optional[torch.Tensor],
-                second_per_grid_ts: Optional[torch.Tensor] = None) -> dict:
-        captured.update(video_grid_thw=video_grid_thw,
-                        second_per_grid_ts=second_per_grid_ts)
-        return get_mrope_config(input_ids, image_grid_thw, video_grid_thw,
-                                attention_mask, second_per_grid_ts)
-
-    processor.get_mrope_config = capture
-    try:
-        processor(copy.deepcopy(inputs), SamplingParams())
-    finally:
-        del processor.get_mrope_config
-    return captured["video_grid_thw"], captured["second_per_grid_ts"]
+    if planned:
+        # The checkpoint's plan samples fewer frames than were delivered.
+        plan = processor.processor.video_processor
+        frames = min(max(int(48 / 24.0 * plan.fps), plan.min_frames),
+                     plan.max_frames, 48)
+        assert frames != 48
+        item = external["multi_modal_embeddings"]["video"][0]
+        assert len(item["frames_indices"]) == frames
+        assert item["video_grid_thw"][0] * plan.temporal_patch_size == frames
+    for item in external["multi_modal_embeddings"]["video"]:
+        assert item["mm_embeddings"].device.type == "cpu"
+        # The host copy keeps the encoder's dtype.
+        assert item["mm_embeddings"].dtype == processor.dtype
+        assert item["encoder_identity"] == processor.encoder_identity
+    output = llm.generate_async(external, sampling_params=sampling).result()
+    assert output.prompt_token_ids == reference.prompt_token_ids
+    assert output.outputs[0].token_ids == reference.outputs[0].token_ids
+    # Inputs prepared from stamped items carry the identity to submission.
+    prepared = llm.preprocess(copy.deepcopy(external))
+    assert prepared.encoder_identity == processor.encoder_identity
+    output = llm.generate_async(prepared, sampling_params=sampling).result()
+    assert output.prompt_token_ids == reference.prompt_token_ids
+    assert output.outputs[0].token_ids == reference.outputs[0].token_ids
 
 
 @pytest.mark.parametrize("model_dir", [
@@ -1185,19 +1230,20 @@ def _raw_video_grids(llm: LLM, inputs: dict) -> tuple[torch.Tensor, object]:
                          indirect=True)
 @pytest.mark.parametrize("pd_disagg", [False], indirect=True)
 @pytest.mark.threadleak(enabled=False)
-def test_external_video_embeddings_match_raw_video(
+def test_external_image_embeddings_match_raw_images(
         llms_and_encoder: tuple[tuple[LLM, LLM | None],
                                 MultimodalEncoder]) -> None:
-    """Precomputed embeddings + metadata of two videos reproduce the raw request."""
+    """Images encoded by `encode_media` reproduce the raw request."""
     (llm, _), encoder = llms_and_encoder
-    videos = _synthetic_videos((8, 12))
-    inputs = _video_inputs(llm, videos)
+    inputs = _load_inputs(llm, ["Compare these 2 images."],
+                          [example_images[0], example_images[1]])[0]
     sampling = SamplingParams(temperature=0, top_k=1, max_tokens=48)
     reference = llm.generate_async(copy.deepcopy(inputs),
                                    sampling_params=sampling).result()
 
-    output = llm.generate_async(_external_video_inputs(llm, encoder, inputs),
-                                sampling_params=sampling).result()
+    external = _encoded_inputs(llm, encoder, inputs)
+    assert len(external["multi_modal_embeddings"]["image"]) == 2
+    output = llm.generate_async(external, sampling_params=sampling).result()
     assert output.prompt_token_ids == reference.prompt_token_ids
     assert output.outputs[0].token_ids == reference.outputs[0].token_ids
 
@@ -1249,7 +1295,7 @@ def test_external_video_embeddings_chunked_prefill_and_reuse(
     (llm, _), encoder = llms_and_encoder
     videos = _synthetic_videos((8, ))
     inputs = _video_inputs(llm, videos)
-    external = _external_video_inputs(llm, encoder, inputs)
+    external = _encoded_inputs(llm, encoder, inputs)
     sampling = SamplingParams(temperature=0, top_k=1, max_tokens=32, logprobs=2)
 
     reference = chunked_reuse_llm.generate_async(

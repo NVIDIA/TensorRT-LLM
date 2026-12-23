@@ -314,6 +314,23 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
     # indices with the source frame rate.
     _VIDEO_TIMING_KEYS = frozenset({"video_timestamps", "fps", "frames_indices"})
 
+    exports_attachable_metadata = True
+    vision_weight_prefixes = ("model.visual.", "visual.")
+
+    def _video_embedding_timing(self, processed: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Per video, the frame rate and frame indices HF printed its timestamps from.
+
+        Taken after HF resolved them (it assumes 24 fps when the source rate is
+        unknown), so attaching the rows reproduces the prompt of the raw video.
+        """
+        return [
+            {
+                "fps": float(metadata.fps),
+                "frames_indices": [int(index) for index in metadata.frames_indices],
+            }
+            for metadata in processed["video_metadata"]
+        ]
+
     def _resolve_external_video_timing(
         self, name: str, grid: Tuple[int, int, int], metadata: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -436,6 +453,17 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processor_kwargs["input_ids"] = [input_ids]
         else:
             processor_kwargs["text"] = [text]
+        if videos and self.exports_attachable_metadata:
+            # The video metadata HF printed the frame timestamps from, for
+            # `_video_embedding_timing`. HF returns it only for the direct
+            # option, and rejects an option given both directly and under
+            # `videos_kwargs`.
+            videos_kwargs = processor_kwargs.get("videos_kwargs")
+            if isinstance(videos_kwargs, dict) and "return_metadata" in videos_kwargs:
+                processor_kwargs["videos_kwargs"] = {
+                    key: value for key, value in videos_kwargs.items() if key != "return_metadata"
+                }
+            processor_kwargs["return_metadata"] = True
         if normalization:
             processor_kwargs.update(do_rescale=False, do_normalize=False)
         processed = processor(**processor_kwargs)
