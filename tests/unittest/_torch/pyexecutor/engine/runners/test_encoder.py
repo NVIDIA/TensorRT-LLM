@@ -629,7 +629,8 @@ def test_custom_scorer_requires_matching_python_item_boundaries() -> None:
     assert exact.multi_item_graph_key == key
     runner._prepare_inputs(PackedInputs(tokens, [6], [[2, 2]], gather_context_logits=True))
 
-    metadata.update_multi_item_cuda_graph.assert_called_once_with([[1, 3]])
+    metadata.update_multi_item_cuda_graph.assert_not_called()
+    runner._stage_encoder_tokens.assert_called_once_with(tokens, (6,), [[1, 3]])
     runner._prepare_encoder_batch.assert_called_once_with(
         tokens, [6], multi_item_part_lens=[[2, 2]], model_inputs={}, allow_cuda_graph=False
     )

@@ -1065,7 +1065,8 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
 
         needs_padding = tuple(seq_lens) != key.seq_lens
         # Python item boundaries are fixed at capture. Only device masks change on replay.
-        if not self._supports_multi_item_padding and (
+        supports_padding = self._supports_multi_item_padding
+        if not supports_padding and (
             needs_padding or multi_item_part_lens != metadata.multi_item_part_lens
         ):
             return None
@@ -1099,7 +1100,9 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                 )
                 offset += length
 
-        metadata.update_multi_item_cuda_graph(padded_parts)
+        # Only opted-in scorers can have changed the captured mask on a prior replay.
+        if supports_padding:
+            metadata.update_multi_item_cuda_graph(padded_parts)
         return EncoderPreparedInputs(
             {
                 **self._stage_encoder_tokens(padded_input_ids, key.seq_lens, padded_parts),
