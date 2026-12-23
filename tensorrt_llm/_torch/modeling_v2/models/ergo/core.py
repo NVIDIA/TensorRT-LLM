@@ -685,6 +685,7 @@ class LayerTarget:
     _decode: bool
     _single_request_prefill = False
     _bind_context_batch = False
+    _group_context_qk = False
     _use_prefill_experts = False
     _pdl_join_rows = range(0)
     _balance_rows = range(0)
@@ -777,7 +778,6 @@ class LayerTarget:
         self._prefill_sms = (
             torch.cuda.get_device_properties(device).multi_processor_count
             if not decode
-            and not core.attention_dp
             and ((mixed_global and self._use_prefill_experts) or self._tp16_prefill)
             and mapping.gpus_per_node == 4
             and device.type == "cuda"
@@ -1008,6 +1008,9 @@ class LayerTarget:
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
         expert_join_sms = self._expert_join_sms(num_tokens, captured, dp_sizes)
+        if core.attention_dp and self._prefill_sms and context_chunks is None:
+            # All-gather needs the other ranks' rows before quantization.
+            expert_join_sms = 0
         pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
         join_options = {"enable_pdl": True} if self._tp16_prefill and pdl else {}
         # The collective and MXFP8 joins have their own dependency modes.
@@ -1018,16 +1021,26 @@ class LayerTarget:
         x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
         projected = self._projected_attention(attn_metadata, x, pos)
         attention = projected or self._body_attention(attn_metadata, spec_metadata)
-        # A full-head verification step can share the Q/K weights and RoPE frequencies across rows.
+        # Full-head context and verification batches share Q/K weights and RoPE frequencies.
         group_qk_rows = (
             core.attention_dp
-            and captured
-            and not attn_metadata.num_contexts
-            and not attn_metadata.is_spec_dec_tree
-            and num_tokens in self._verify_rows
-            and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
             and (d.heads_q, d.heads_kv, head_dim, d.dtype) == (64, 8, 128, torch.bfloat16)
             and core.theta == 1_000_000.0
+            and (
+                (
+                    captured
+                    and not attn_metadata.num_contexts
+                    and not attn_metadata.is_spec_dec_tree
+                    and num_tokens in self._verify_rows
+                    and num_tokens == attn_metadata.num_seqs * QUERY_ROWS
+                )
+                or (
+                    self._group_context_qk
+                    and not captured
+                    and 0 < attn_metadata.num_contexts == attn_metadata.num_seqs
+                    and num_tokens == attn_metadata.num_ctx_tokens
+                )
+            )
         )
         fuse_local_rope = self._fuse_local_rope or group_qk_rows
         for i, L in enumerate(self._layers):
@@ -1312,7 +1325,8 @@ class LayerTarget:
             assert core.comm is not None
             limit = core.comm.max_num_tokens_per_rank
             route_rows = limit * len(context_chunks)
-            expert_input = mxfp8_quantize(x_route, False)
+            if expert_input is None:
+                expert_input = mxfp8_quantize(x_route, False)
         parts = []
         for start in range(0, route_rows, limit):
             launch = run_experts

@@ -34,7 +34,9 @@ class PrefillTarget(StagedPrefillTarget):
     """Overlap local experts with the gather when the full prefill batch fills a tile."""
 
     overlap = True
+    _group_context_qk = True
     _bind_context_batch = True
+    _use_prefill_experts = True
 
     def _overlap_shared(
         self,
