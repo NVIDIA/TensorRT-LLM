@@ -3259,9 +3259,10 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
         torch.testing.assert_close(c_act[b_i], c_exp, rtol=2e-4, atol=2e-4)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_modality_tags_cache_per_gpu() -> None:
-    for index in (0, 1):
+    for index in range(torch.cuda.device_count()):
         with torch.cuda.device(index):
             tags = modality_tags((Modality.VISUAL, 5), device="cuda")
         assert tags.device == torch.device("cuda", index)
+        assert tags is modality_tags((Modality.VISUAL, 5), device=tags.device)

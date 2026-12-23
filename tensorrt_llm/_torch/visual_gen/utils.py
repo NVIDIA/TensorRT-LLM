@@ -38,23 +38,35 @@ class Modality(IntEnum):
     ACTION = 3
 
 
-def modality_tags(*runs: tuple[Modality, int], device: torch.device) -> torch.Tensor:
-    """Return cached int32 tags [S] for the (modality, count) runs. Do not write to the result."""
+def modality_tags(*runs: tuple[Modality, int], device: torch.device | str) -> torch.Tensor:
+    """Return int32 tags [S] for the (modality, count) runs.
+
+    Eager calls return a cached tensor (do not write to the result); compiled or captured calls
+    build a new tensor.
+    """
     runs = tuple((Modality(modality), count) for modality, count in runs)
     for _, count in runs:
         if type(count) is not int or count < 0:
             raise ValueError(f"Each run must have a nonnegative integer row count. Got {count!r}.")
+    if torch.compiler.is_compiling():
+        # Dynamo traces the build into the graph: no cache, no sync, no graph break.
+        return _build_tags(runs, device)
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
         # The cache key must name one GPU.
         device = torch.device("cuda", torch.cuda.current_device())
     if device.type == "cuda" and torch.cuda.current_stream(device).is_capturing():
-        # Build the tags in the graph during capture.
-        return _build_tags(runs, device)
-    return _cached_tags(runs, device)
+        # Build the same non-inference tensor kind as the cached warmup tags so compiled guards match.
+        with torch.inference_mode(False):
+            return _build_tags(runs, device)
+    tags = _cached_tags(runs, device)
+    if device.type == "cuda":
+        # Keep the cached storage alive on this stream if the entry is later evicted.
+        tags.record_stream(torch.cuda.current_stream(device))
+    return tags
 
 
-def _build_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device) -> torch.Tensor:
+def _build_tags(runs: tuple[tuple[Modality, int], ...], device: torch.device | str) -> torch.Tensor:
     parts = [
         torch.full((count,), int(modality), dtype=torch.int32, device=device)
         for modality, count in runs
