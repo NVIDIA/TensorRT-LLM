@@ -2101,8 +2101,12 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
                     mnnvl_mod, "_checkpoint_allgather", side_effect=_checkpoint_timeout
                 ),
             ):
-                with pytest.raises(mnnvl_mod.MnnvlCollectiveError, match=fail_op) as exc_info:
+                with pytest.raises(
+                    mnnvl_mod.MnnvlCollectiveTimeoutError, match=fail_op
+                ) as exc_info:
                     PeerBuffers._create_mnnvl(m_mnnvl, 4096)
+                assert isinstance(exc_info.value, TimeoutError)
+                assert isinstance(exc_info.value, mnnvl_mod.MnnvlCollectiveError)
                 assert isinstance(exc_info.value.__cause__, TimeoutError)
                 assert create_mnnvl_ag_calls == []
         finally:
@@ -2436,6 +2440,40 @@ def test_planner_metadata_prep_and_executor_timeout_contracts():
     assert adp_counts[3] == 2 and adp_counts[4] == 1
     # (group_id=0, rows=1024, start_pos=131072, compressed_width=(131072+1024)//2=66048 -> capped 65536)
     assert adp_counts[5:9] == [0, 1024, 131072, 65536]
+
+    # SM103 fused ThrowawayPrefillTopK step (group.fallback_rows is set) stays local so the
+    # planner never offloads it to the unfused fallback path or splits past tile_rows.
+    meta._num_tokens = 8192
+    meta.padded_num_tokens = 8192
+    meta.indexer_q_split_threshold = 65536
+    meta.csa2_global_max_positions = {0: 131072}
+    meta.csa2_request_query_ranges = [(0, 8192)]
+    meta.csa2_num_context_requests = 1
+    meta.csa2_request_start_positions = [131072]
+    meta.kv_cache_manager = SimpleNamespace(
+        layout=layout, throwaway_topk=SimpleNamespace(can_run=lambda _w: True)
+    )
+    meta._prefix_pages_mapped = lambda *_a: True
+    with (
+        mock.patch(
+            "tensorrt_llm._torch.attention.backends.sparse.csa2.metadata._indexer_sm_version",
+            return_value=103,
+        ),
+        mock.patch.object(
+            torch.cuda,
+            "is_current_stream_capturing",
+            return_value=False,
+        ),
+    ):
+        meta._prepare_indexer_plans(lambda _name, arr: torch.as_tensor(arr))
+    fused_group = meta.csa2_indexer_groups[0][0]
+    assert fused_group.fallback_rows is not None
+    assert fused_group.throwaway_prefix_len is not None
+    assert meta._peer_offload_block() == [0] * _PEER_OFFLOAD_FIELDS
+    assert meta.get_adp_token_counts()[3] == 0
+    meta.kv_cache_manager = SimpleNamespace(layout=layout)
+    meta.csa2_global_max_positions = {0: 65536}
+    meta.indexer_q_split_threshold = 8192
 
     # Native generation step (0 context requests) advertises healthy zero-piece receiver (flag=2, n=0).
     meta._num_tokens = 1

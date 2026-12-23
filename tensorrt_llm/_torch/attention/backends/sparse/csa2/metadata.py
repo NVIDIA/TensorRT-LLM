@@ -1317,7 +1317,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     ):
                         group.throwaway_prefix_len = prefix + local_start
                 if offload_ok and ratio == 2 and owner not in cand_sources:
-                    if not is_prefill or sizes is not None:
+                    if not is_prefill or sizes is not None or group.fallback_rows is not None:
                         offload_ok = False
                     elif shape:
                         offload_pieces.setdefault(owner, []).extend(

@@ -267,15 +267,23 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
         assert rpc_wf._setup_failed is True
         assert rpc_wf._collective_shutdown is False and rpc_wf._rpc_collective_shutdown is False
         assert not rpc_wf.shutdown_event.is_set()
-        # Post-send hook wakes main_task whether sent is True or False, and records delivery error
-        # when sent is False so main_task fails visibly instead of exiting cleanly.
-        rpc_wf._on_rpc_response_sent("setup_engine", True, RuntimeError("tail lora failure"))
+        # Post-send hook wakes main_task whether sent is True or False, and always records an
+        # error so main_task fails visibly even if ZMQ drops a sent reply during server teardown.
+        setup_err = RuntimeError("tail lora failure")
+        rpc_wf._on_rpc_response_sent("setup_engine", True, setup_err)
         assert rpc_wf.shutdown_event.is_set()
-        assert getattr(rpc_wf, "_rpc_setup_delivery_error", None) is None
+        assert rpc_wf._rpc_setup_delivery_error is setup_err
         rpc_wf.shutdown_event.clear()
-        rpc_wf._on_rpc_response_sent("setup_engine", False, RuntimeError("tail lora failure"))
+        rpc_wf._on_rpc_response_sent("setup_engine", False, setup_err)
         assert rpc_wf.shutdown_event.is_set()
         assert isinstance(rpc_wf._rpc_setup_delivery_error, RuntimeError)
+        # Once commit_shutdown has broadcast _RPC_SHUTDOWN_COMMIT, rank 0 still wakes main_task
+        # even if delivering the commit RPC reply fails (sent=False).
+        rpc_wf.shutdown_event.clear()
+        rpc_wf._rpc_shutdown_committed = True
+        rpc_wf._on_rpc_response_sent("commit_shutdown", False, None)
+        assert rpc_wf.shutdown_event.is_set()
+        rpc_wf._rpc_shutdown_committed = False
         # Subsequent shutdown on a failed-setup RpcWorker must NOT enter mpi_comm().allgather().
         rpc_wf.shutdown_event.clear()
         rpc_wf.shutdown()
@@ -1368,35 +1376,54 @@ def _rpc_worker(comm):
     return worker
 
 
-def test_rpc_shutdown_rejects_overlapping_in_flight_retry():
-    # While a first collective shutdown is still running (lock held), a second shutdown() call
-    # must fail immediately WITHOUT broadcasting _RPC_SHUTDOWN_RETRY to followers.
+def test_rpc_shutdown_waits_for_in_flight_attempt_and_skips_ready_retry():
+    # A concurrent shutdown() waits on _rpc_shutdown_lock until the in-flight attempt finishes
+    # and returns cleanly when _rpc_shutdown_ready is True without broadcasting _RPC_SHUTDOWN_RETRY.
+    # A later retry after _rpc_shutdown_ready (e.g. after commit_shutdown failed before broadcast)
+    # is also an idempotent no-op with zero broadcasts.
     started = threading.Event()
     release = threading.Event()
     comm = _Comm([[None, None]])
     worker = _rpc_worker(comm)
     worker.base_outcomes = [None]
     t_err: list[BaseException] = []
+    second_done = threading.Event()
 
     def _run_first():
         try:
             with worker._rpc_shutdown_lock:
                 started.set()
                 release.wait(timeout=5.0)
+                worker._rpc_shutdown_attempted = True
+                worker._rpc_shutdown_converged = True
+                worker._rpc_shutdown_ready = True
         except BaseException as exc:
             t_err.append(exc)
 
-    th = threading.Thread(target=_run_first)
-    th.start()
-    assert started.wait(timeout=2.0)
-    try:
-        with pytest.raises(RuntimeError, match="already in progress"):
+    def _run_second():
+        try:
             worker.shutdown()
-        assert comm.broadcasts == []
-    finally:
-        release.set()
-        th.join(timeout=2.0)
+        except BaseException as exc:
+            t_err.append(exc)
+        finally:
+            second_done.set()
+
+    th1 = threading.Thread(target=_run_first)
+    th1.start()
+    assert started.wait(timeout=2.0)
+    th2 = threading.Thread(target=_run_second)
+    th2.start()
+    assert not second_done.wait(timeout=0.05)
+    release.set()
+    th1.join(timeout=2.0)
+    th2.join(timeout=2.0)
+    assert second_done.is_set()
     assert not t_err
+    assert comm.broadcasts == []
+
+    # Repeat shutdown() after _rpc_shutdown_ready is True must not broadcast _RPC_SHUTDOWN_RETRY.
+    worker.shutdown()
+    assert comm.broadcasts == []
 
 
 def test_rpc_proxy_timeout_keeps_shutdown_gate_closed():

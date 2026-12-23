@@ -58,7 +58,7 @@ from ..dsa.indexer import (
 )
 from ..dsa.params import DSAParams
 from ..dsa.throwaway_topk import THROWAWAY_TOPK_ENV, ThrowawayPrefillTopK, throwaway_topk_max_chunk
-from ..params import mqa_logits_tile_rows, use_self_sampling_gvr
+from ..params import use_self_sampling_gvr
 from .block_select import PUBLISH_BLOCK, block_select_
 from .decode_select import (
     fused_consumer_topk_supported,
@@ -851,23 +851,11 @@ class CSA2Indexer(Indexer):
                 tensor[first:last] = value
 
     def _score_prefill_rows(
-        self,
-        q,
-        qs,
-        w,
-        k,
-        ks,
-        kv,
-        bounds,
-        out,
-        width: int,
-        sched: bool,
-        max_rows: Optional[int] = None,
+        self, q, qs, w, k, ks, kv, bounds, out, width: int, sched: bool
     ) -> None:
-        total_rows = int(q.shape[0])
-        if total_rows <= 0:
+        if int(q.shape[0]) <= 0:
             return
-        step = max_rows if max_rows is not None and max_rows > 0 else total_rows
+        rs, re, rl, _, zeros = bounds.unbind(0)
         ok = (
             sched
             and _HAS_SPARSE_MQA_LOGITS
@@ -875,29 +863,23 @@ class CSA2Indexer(Indexer):
             and q.shape[1] in (8, 16, 32, 64)
             and get_sm_version() in (100, 103, 107)
         )
-        max_k = -(-width // 8) * 8
-        for start in range(0, total_rows, step):
-            stop = min(start + step, total_rows)
-            rs, re, rl, _, zeros = bounds[:, start:stop].unbind(0)
-            meta = get_mqa_logits_metadata(rs, re, int(k.shape[0]), q.shape[1]) if ok else None
-            logits = self._call_mqa_logits(
-                q[start:stop],
-                k,
-                ks,
-                w[start:stop],
-                rs,
-                re,
-                qs[start:stop],
-                clean_logits=False,
-                max_seqlen_k=max_k,
-                schedule_meta=meta,
-            )
-            mask_packed_logits_(logits, kv, rs, rl)
-            self.select_prepared_scores(logits, out[start:stop], zeros, rl)
-            finalize_selection_(
-                out[start:stop], logits.shape[1], valid=kv, row_starts=rs, row_lengths=rl
-            )
-            del logits
+        meta = get_mqa_logits_metadata(rs, re, int(k.shape[0]), q.shape[1]) if ok else None
+        logits = self._call_mqa_logits(
+            q,
+            k,
+            ks,
+            w,
+            rs,
+            re,
+            qs,
+            clean_logits=False,
+            max_seqlen_k=-(-width // 8) * 8,
+            schedule_meta=meta,
+        )
+        mask_packed_logits_(logits, kv, rs, rl)
+        self.select_prepared_scores(logits, out, zeros, rl)
+        finalize_selection_(out, logits.shape[1], valid=kv, row_starts=rs, row_lengths=rl)
+        del logits
 
     def _peer_offload(
         self, metadata: CSA2TrtllmMetadata, layer, publish, graph_mode: bool
@@ -954,13 +936,10 @@ class CSA2Indexer(Indexer):
         pbytes: list[int],
         heads: int,
         ch_pay: PeerOffloadV2Channel,
-        *,
-        logits_budget: Optional[int] = None,
     ) -> torch.Tensor:
         sels = torch.empty((plan.rows, self.index_topk), dtype=torch.int32, device=recv.device)
         if ch_pay.faulted:
             return sels.fill_(-1)
-        alignment = max(1, 128 // max(8, 1 << (heads - 1).bit_length()))
         off = row = 0
         for part, sz in zip(plan.parts, pbytes):
             if ch_pay.faulted:
@@ -979,12 +958,7 @@ class CSA2Indexer(Indexer):
             k_pad = (k + 3) & ~3
             safe_kv_pad = torch.empty((k_pad,), dtype=torch.uint8, device=recv.device)
             ch_pay.copy_if_ok(safe_kv_pad, c[kv_off : kv_off + k_pad], fallback_word=0)
-            max_rows = (
-                mqa_logits_tile_rows(ceil_div(part.width, 256) * 256, logits_budget, alignment)
-                if logits_budget is not None and part.width > 0
-                else None
-            )
-            score_args = (
+            self._score_prefill_rows(
                 vs[0].view(torch.int8).view(r, heads, INDEX_DATA_BYTES),
                 vs[1].view(torch.int32).view(r, heads),
                 vs[2].view(torch.float32).view(r, heads),
@@ -996,10 +970,6 @@ class CSA2Indexer(Indexer):
                 part.width,
                 part.schedule_logits,
             )
-            if max_rows is not None and max_rows < r:
-                self._score_prefill_rows(*score_args, max_rows=max_rows)
-            else:
-                self._score_prefill_rows(*score_args)
             off, row = off + sz, row + r
         return sels
 
@@ -1088,12 +1058,6 @@ class CSA2Indexer(Indexer):
                             p_prev, kg_p, ksg_p, kvg_p, bg_p = split_pending
                             g_p = groups[p_prev.group]
                             f_p = g_p.lo + p_prev.split
-                            prev_kw = (
-                                {"max_rows": g_p.fallback_rows}
-                                if g_p.fallback_rows is not None
-                                and g_p.fallback_rows < p_prev.split
-                                else {}
-                            )
                             self._score_prefill_rows(
                                 q_data[g_p.lo : f_p],
                                 q_scale_wire[g_p.lo : f_p],
@@ -1105,7 +1069,6 @@ class CSA2Indexer(Indexer):
                                 output[g_p.lo : f_p],
                                 g_p.width,
                                 p_prev.kept_schedule_logits,
-                                **prev_kw,
                             )
                             del kg_p, ksg_p, kvg_p, bg_p
                         split_pending = (part, kg, ksg, kvg, bg)
@@ -1115,11 +1078,6 @@ class CSA2Indexer(Indexer):
                     part, kg, ksg, kvg, bg = split_pending
                     g = groups[part.group]
                     f = g.lo + part.split
-                    kept_kw = (
-                        {"max_rows": g.fallback_rows}
-                        if g.fallback_rows is not None and g.fallback_rows < part.split
-                        else {}
-                    )
                     self._score_prefill_rows(
                         q_data[g.lo : f],
                         q_scale_wire[g.lo : f],
@@ -1131,7 +1089,6 @@ class CSA2Indexer(Indexer):
                         output[g.lo : f],
                         g.width,
                         part.kept_schedule_logits,
-                        **kept_kw,
                     )
                     split_pending = None
                     del kg, ksg, kvg, bg
@@ -1157,16 +1114,12 @@ class CSA2Indexer(Indexer):
                 raise ValueError("CSA2 peer offload ships FP32 index weights")
             if own_first:
                 _own(set())
-            logits_budget = getattr(
-                getattr(metadata, "kv_cache_manager", None), "indexer_logits_budget", None
-            )
             sels = self._score_offload_parts(
                 ch_pay.wait_payload(total_pay, dev),
                 plan,
                 pbytes,
                 heads,
                 ch_pay,
-                logits_budget=logits_budget,
             )
             if not own_first:
                 _own(set())
