@@ -17,10 +17,15 @@ from __future__ import annotations
 
 import ast
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cbts.coverage.selection.native_file_selector import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_MODES,
+    select_native_files_with_meta,
+)
 from cbts.coverage.selection.pytest_change_analysis import PytestImpactIndex
 from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
@@ -82,10 +87,14 @@ class CoverageSelector:
         min_funcs: int = _MIN_FUNCS,
         untrusted_stage_markers: tuple[str, ...] = _UNTRUSTED_STAGE_MARKERS,
         no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+        native_mode: str = DEFAULT_NATIVE_MODE,
+        drift_changed_files: Iterable[str] | None = None,
         read_source: Callable[[str], str | None] | None = None,
         external_references: Callable[[str, set[str]], set[str]] | None = None,
         external_reference_paths: Callable[[str, set[str]], dict[str, set[str]]] | None = None,
     ) -> None:
+        if native_mode not in NATIVE_MODES:
+            raise ValueError(f"Unsupported native_mode={native_mode!r}; expected {NATIVE_MODES}")
         self.db = db
         self.repo_root = Path(repo_root)
         self._worker_sentinel = worker_sentinel
@@ -93,17 +102,32 @@ class CoverageSelector:
         self._min_funcs = min_funcs
         self._untrusted_stage_markers = untrusted_stage_markers
         self._no_data_policy = no_data_policy
+        self._native_mode = native_mode
+        self._drift_changed_files: list[str] | None = (
+            None
+            if drift_changed_files is None
+            else [drift_changed_files]
+            if isinstance(drift_changed_files, (str, bytes))
+            else list(drift_changed_files)
+        )
         # Defaults to the checkout; callers explaining a past commit inject their own.
         self._read_source = read_source or self._read_head
-        if external_references is None and external_reference_paths is None:
+        self._needs_default_ref_index = (
+            external_references is None and external_reference_paths is None
+        )
+        self._external_references = external_references
+        self._external_reference_paths = external_reference_paths
+        self._pytest_impact: PytestImpactIndex | None = None
+        self._untrusted: set[str] | None = None
+
+    def _ensure_python_indices(self) -> None:
+        if self._needs_default_ref_index:
             reference_index = RepositoryReferenceIndex(self.repo_root)
             self._external_references = reference_index.external_references
             self._external_reference_paths = reference_index.external_reference_paths
-        else:
-            self._external_references = external_references
-            self._external_reference_paths = external_reference_paths
-        self._pytest_impact = PytestImpactIndex(self.repo_root)
-        self._untrusted: set[str] | None = None
+            self._needs_default_ref_index = False
+        if self._pytest_impact is None:
+            self._pytest_impact = PytestImpactIndex(self.repo_root)
 
     def untrusted_tests(self) -> set[str]:
         """Stage-prefixed tests with incomplete-looking capture (cached, DB-wide)."""
@@ -132,6 +156,8 @@ class CoverageSelector:
         selection_diffs: dict[str, str] | None = None,
     ) -> tuple[set[str], list[str], list[str], list[str], str | None]:
         """Return impacted tests, diagnostics, and an optional decline reason."""
+        self._ensure_python_indices()
+        assert self._pytest_impact is not None
         impacted: set[str] = set()
         no_data: set[str] = set()
         caller_bounded: set[str] = set()
@@ -543,7 +569,8 @@ class CoverageSelector:
 
     def _read_head(self, path: str) -> str | None:
         try:
-            return (self.repo_root / path).read_text()
+            with (self.repo_root / path).open("r", encoding="utf-8", newline="") as fh:
+                return fh.read()
         except (OSError, UnicodeDecodeError):
             return None
 
@@ -555,20 +582,68 @@ class CoverageSelector:
         selection_diffs: dict[str, str] | None = None,
     ) -> CoverageResult:
         """Resolve impact from raw source images and optional executable selection diffs."""
+        python_files: list[str] = []
+        native_files: list[str] = []
         for path in residual_files:
-            if not path.endswith(".py"):
+            if path.endswith(".py"):
+                python_files.append(path)
+            elif self._native_mode == "off":
                 return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
+            else:
+                native_files.append(path)
+
+        for path in python_files:
             cf = canon(path)
             if not self.db.file_has_touch_rows(cf):
                 return CoverageResult(
                     ok=False, reason=f"zero-touch residual file (new/uninstrumented): {path}"
                 )
 
-        impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
-            self._impacted_tests(residual_files, diffs, selection_diffs)
-        )
-        if decline is not None:
-            return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
+        impacted_tests: set[str] = set()
+        no_data_funcs: list[str] = []
+        caller_bounded_funcs: list[str] = []
+        no_diff_files: list[str] = []
+
+        if python_files:
+            py_impacted, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
+                self._impacted_tests(python_files, diffs, selection_diffs)
+            )
+            if decline is not None:
+                return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
+            impacted_tests |= py_impacted
+
+        excluded_skippable_families: set[str] = set()
+        if native_files:
+            native_impacted, matched_native_files, native_decline = select_native_files_with_meta(
+                native_files,
+                diffs,
+                db=self.db,
+                read_source=self._read_source,
+                drift_files=self._drift_changed_files,
+            )
+            if native_decline is not None:
+                nd_files = (
+                    [p for p in native_files if not (diffs.get(p) or "").strip()]
+                    if native_decline.startswith("native_no_diff:")
+                    else []
+                )
+                return CoverageResult(ok=False, reason=native_decline, no_diff_files=nd_files)
+            impacted_tests |= native_impacted
+            if callable(up_fn := getattr(self.db, "native_unresolved_portal_cases", None)):
+                named_portals, empty_portal_stages = up_fn()
+                impacted_tests |= set(named_portals)
+                excluded_skippable_families.update(
+                    stage_family(st) for st in empty_portal_stages if st
+                )
+            if callable(ct_fn := getattr(self.db, "native_collection_time_stages", None)):
+                excluded_skippable_families.update(
+                    stage_family(st) for st in ct_fn(matched_native_files) if st
+                )
+            if callable(cf_fn := getattr(self.db, "native_covered_stage_families", None)):
+                cov_fams = cf_fn()
+                excluded_skippable_families.update(
+                    fam for fam in self.db.known_by_family() if fam not in cov_fams
+                )
 
         impacted: dict[str, set[str]] = {}
         for test in impacted_tests:
@@ -580,6 +655,8 @@ class CoverageSelector:
         skippable: dict[str, set[str]] = {}
         n_untrusted = 0
         for family, known_nodeids in self.db.known_by_family().items():
+            if family in excluded_skippable_families:
+                continue
             imp = impacted.get(family, set())
             keep_untrusted = {n for n in known_nodeids if f"{family}/{n}" in untrusted}
             n_untrusted += len(keep_untrusted - imp)
