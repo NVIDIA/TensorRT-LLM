@@ -48,6 +48,14 @@ def is_deterministic_mode():
     return int(os.environ.get("SCAFFOLDING_DETERMINISTIC", 0)) == 1
 
 
+def has_stable_output_ranks(result: Any) -> bool:
+    """Return whether result.outputs keeps a fixed candidate order while streaming."""
+    sp = getattr(result, "sampling_params", None)
+    if not isinstance(sp, SamplingParams):
+        return True
+    return not sp.use_beam_search and sp.n == sp.best_of
+
+
 class Worker(ABC):
     # user can use this api to register/add/override task handle function
     def register_task_handler(self, task_cls: type[Task],
@@ -623,6 +631,18 @@ class TRTLLMWorker(Worker):
                 sampling_params.n - 1,
                 sampling_params.n,
             )
+        if (sampling_params.best_of is not None
+                and sampling_params.n is not None
+                and sampling_params.best_of > sampling_params.n
+                and (task.streaming_output_flag
+                     or hasattr(task, "streaming_step"))):
+            logger.warning(
+                "TRTLLMWorker defers streaming outputs until completion for "
+                "best_of=%d > n=%d because candidate ranking can change "
+                "during generation.",
+                sampling_params.best_of,
+                sampling_params.n,
+            )
         return sampling_params
 
     async def streaming_generate_helper(
@@ -636,13 +656,16 @@ class TRTLLMWorker(Worker):
                 raise RuntimeError(
                     "Streaming requires an asynchronous request.")
             step_at_least = queue.qsize()
+        ranks_stable = has_stable_output_ranks(generate_result)
         step = 0
         while not generate_result.finished and (step_at_least is None
                                                 or step < step_at_least):
             await anext(generate_result)
             step += 1
-            # do not put the last token to the streaming_output_list
-            if streaming_output_list is not None and not generate_result.finished:
+            # Do not put the last token to streaming_output_list, and wait for
+            # completion when candidate ranking can change between steps.
+            if (streaming_output_list is not None and ranks_stable
+                    and not generate_result.finished):
                 streaming_output_list.append(
                     ScaffoldingOutput(
                         generate_result.outputs[0].text,
@@ -689,7 +712,9 @@ class TRTLLMWorker(Worker):
             task.request_handle, task.streaming_step,
             task.streaming_output_list if task.streaming_output_flag else None)
 
-        self.fill_task_with_result(task, task.request_handle)
+        if (has_stable_output_ranks(task.request_handle)
+                or task.request_handle.finished):
+            self.fill_task_with_result(task, task.request_handle)
 
         if task.request_handle.finished:
             task.end_flag = True

@@ -11,6 +11,7 @@ import asyncio
 
 import pytest
 
+from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.scaffolding import TaskStatus
 from tensorrt_llm.scaffolding.contrib.AsyncGeneration.stream_generation import (
     StreamGenerationTask as ContribStreamGenerationTask,
@@ -166,3 +167,111 @@ def test_cancel_running_stream_ignores_invalid_sampling_fields(task_cls, handler
     assert status == TaskStatus.SUCCESS
     assert task.request_handle.aborted
     assert task.end_flag
+
+
+class _FakeRerankingHandle:
+    """A streaming handle where candidate 1 overtakes candidate 0 mid-stream."""
+
+    def __init__(self, sampling_params):
+        self.sampling_params = sampling_params
+        self.steps_taken = 0
+        self._outputs = [_FakeOutput(), _FakeOutput()]
+        self.context_logits = None
+
+    @property
+    def finished(self) -> bool:
+        return self.steps_taken >= 3
+
+    @property
+    def outputs(self):
+        ranked = sorted(
+            self._outputs,
+            key=lambda out: (
+                out.cumulative_logprob if out.cumulative_logprob is not None else float("-inf")
+            ),
+            reverse=True,
+        )
+        return ranked[: self.sampling_params.n]
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.finished:
+            raise StopAsyncIteration
+        await asyncio.sleep(0)
+        self.steps_taken += 1
+        if self.steps_taken == 1:
+            self._outputs[0].text, self._outputs[0].token_ids = "A", [1]
+            self._outputs[0].cumulative_logprob, self._outputs[0].logprobs = -0.1, [{1: -0.1}]
+            self._outputs[1].text, self._outputs[1].token_ids = "B", [2]
+            self._outputs[1].cumulative_logprob, self._outputs[1].logprobs = -0.5, [{2: -0.5}]
+        elif self.steps_taken == 2:
+            self._outputs[0].text, self._outputs[0].token_ids = "AA", [1, 3]
+            self._outputs[0].cumulative_logprob, self._outputs[0].logprobs = (
+                -2.0,
+                [{1: -0.1}, {3: -1.9}],
+            )
+            self._outputs[1].text, self._outputs[1].token_ids = "BB", [2, 4]
+            self._outputs[1].cumulative_logprob, self._outputs[1].logprobs = (
+                -0.9,
+                [{2: -0.5}, {4: -0.4}],
+            )
+        else:
+            self._outputs[0].text, self._outputs[0].token_ids = "AAA", [1, 3, 5]
+            self._outputs[0].cumulative_logprob, self._outputs[0].logprobs = (
+                -3.0,
+                [{1: -0.1}, {3: -1.9}, {5: -1.0}],
+            )
+            self._outputs[1].text, self._outputs[1].token_ids = "BBB", [2, 4, 6]
+            self._outputs[1].cumulative_logprob, self._outputs[1].logprobs = (
+                -1.2,
+                [{2: -0.5}, {4: -0.4}, {6: -0.3}],
+            )
+        return self
+
+
+def test_streaming_generate_helper_defers_outputs_when_best_of_gt_n():
+    """Verify helper does not emit candidate-jumping chunks while best_of > n."""
+    worker = TRTLLMWorker(llm=None, tokenizer=None)
+    sp = SamplingParams(temperature=0.8, n=1, best_of=2, logprobs=1)
+    handle = _FakeRerankingHandle(sp)
+    collected = []
+
+    asyncio.run(worker.streaming_generate_helper(handle, None, collected))
+
+    assert handle.finished
+    assert collected == []
+    assert handle.outputs[0].text == "BBB"
+
+
+@pytest.mark.parametrize(
+    ("task_cls", "handler"),
+    [
+        (StreamGenerationTask, TRTLLMWorker.stream_generation_handler),
+        (ContribStreamGenerationTask, stream_generation_handler),
+    ],
+    ids=["worker", "contrib"],
+)
+def test_stream_handlers_defer_outputs_when_best_of_gt_n(task_cls, handler):
+    """Verify stream handlers wait for completion instead of jumping candidates."""
+    worker = TRTLLMWorker(llm=None, tokenizer=None)
+    sp = SamplingParams(temperature=0.8, n=1, best_of=2, logprobs=1)
+    task = task_cls(input_str="hello", temperature=0.8, n=1, best_of=2, num_logprobs=1)
+    task.streaming_step = 1
+    task.request_handle = _FakeRerankingHandle(sp)
+
+    asyncio.run(handler(worker, task))
+    assert not task.end_flag
+    assert task.output_str is None
+    assert task.output_tokens is None
+
+    asyncio.run(handler(worker, task))
+    assert not task.end_flag
+    assert task.output_str is None
+    assert task.output_tokens is None
+
+    asyncio.run(handler(worker, task))
+    assert task.end_flag
+    assert task.output_str == "BBB"
+    assert task.output_tokens == [2, 4, 6]

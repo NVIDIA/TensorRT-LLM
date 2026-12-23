@@ -20,6 +20,7 @@ import pytest
 
 from tensorrt_llm.scaffolding.contrib.TreeInference import TOTController
 from tensorrt_llm.scaffolding.controller import NativeGenerationController
+from tensorrt_llm.scaffolding.scaffolding_llm import ScaffoldingLlm
 from tensorrt_llm.scaffolding.task import GenerationTask, StreamGenerationTask
 from tensorrt_llm.scaffolding.worker import TRTLLMWorker
 
@@ -120,8 +121,9 @@ def test_convert_task_params_stop_normalization(task_stop, expected_stop):
         {"stop": ""},
         {"stop": [""]},
         {"temperature": 0.8, "n": 2, "best_of": 1},
+        {"n": 2},
     ],
-    ids=["empty-stop-str", "empty-stop-list-item", "best-of-lt-n"],
+    ids=["empty-stop-str", "empty-stop-list-item", "best-of-lt-n", "greedy-n-gt-1"],
 )
 def test_convert_task_params_rejects_invalid_values(task_kwargs):
     """Verify invalid sampling settings reach SamplingParams validation."""
@@ -130,6 +132,19 @@ def test_convert_task_params_rejects_invalid_values(task_kwargs):
 
     with pytest.raises(ValueError):
         worker.convert_task_params(task)
+
+
+def test_scaffolding_llm_propagates_greedy_n_gt_1_error(monkeypatch):
+    """Verify greedy n>1 raises instead of returning an empty ScaffoldingOutput."""
+    monkeypatch.delenv("TLLM_ALLOW_N_GREEDY_DECODING", raising=False)
+    worker = _make_worker()
+    controller = NativeGenerationController(sampling_params={"n": 2})
+    llm = ScaffoldingLlm(controller, {NativeGenerationController.WorkerTag.GENERATION: worker})
+    try:
+        with pytest.raises(ValueError, match="Greedy decoding"):
+            llm.generate("hello")
+    finally:
+        llm.shutdown()
 
 
 def test_convert_task_params_warns_when_n_gt_1():
@@ -141,6 +156,34 @@ def test_convert_task_params_warns_when_n_gt_1():
         mock_warning.assert_not_called()
 
         worker.convert_task_params(GenerationTask(input_str="hello", temperature=0.8, n=2))
+        mock_warning.assert_called_once()
+
+
+def test_convert_task_params_warns_for_streaming_best_of_gt_n():
+    """Verify TRTLLMWorker warns when streaming must wait for best_of > n ranking."""
+    worker = _make_worker()
+
+    with patch("tensorrt_llm.scaffolding.worker.logger.warning") as mock_warning:
+        worker.convert_task_params(
+            GenerationTask(input_str="hello", temperature=0.8, n=1, best_of=4)
+        )
+        mock_warning.assert_not_called()
+
+        worker.convert_task_params(
+            GenerationTask(
+                input_str="hello",
+                temperature=0.8,
+                n=1,
+                best_of=4,
+                streaming_output_flag=True,
+            )
+        )
+        mock_warning.assert_called_once()
+
+        mock_warning.reset_mock()
+        worker.convert_task_params(
+            StreamGenerationTask(input_str="hello", temperature=0.8, n=1, best_of=4)
+        )
         mock_warning.assert_called_once()
 
 
