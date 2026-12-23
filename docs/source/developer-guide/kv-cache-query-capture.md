@@ -32,7 +32,8 @@ query_window_spec = QueryWindowSpec(
 Use `CONTEXT` to assemble one prompt window across chunks.
 Use `CONTEXT_CHUNK` to read the last `width` rows of each chunk.
 A short chunk supplies only its own rows.
-Select one of these two modes. Combine `CONTEXT_CHUNK | GENERATION` to start the rolling window with the final chunk.
+Select one of these two modes.
+Use `QueryPhase.CONTEXT_CHUNK | QueryPhase.GENERATION` to start a rolling window with the last chunk.
 
 A query belongs to the request's phase even when a decode graph runs its last prompt token.
 A generated token has a query only after its own forward pass.
@@ -57,8 +58,8 @@ query_window_spec = QueryWindowSpec(
 
 ## Handle prefix reuse
 
-A cache hit restores KV only. The default `QueryReusePolicy.SKIP_IF_INCOMPLETE` keeps the full hit.
-A policy that needs a complete window must skip scoring when the view is `None`.
+A cache hit restores KV only. The default `QueryReusePolicy.SKIP_IF_INCOMPLETE` preserves the normal reuse limit.
+If the window has missing rows, `query_window` yields `None`. Skip scoring for that window.
 Use `RECOMPUTE_WINDOW` to reserve a suffix for local prefill.
 
 ```python
@@ -73,8 +74,9 @@ query_window_spec = QueryWindowSpec(
 KVCM caps the prefix before scheduling. It rounds down to a block boundary and honors stricter existing limits.
 For 321 prompt tokens and 32-token blocks, the example allows reuse of at most 256 tokens.
 The model then computes at least 65 rows. Capture retains the last 64.
-A custom endpoint must be deterministic and available before request initialization.
-KVCM can evaluate it more than once. The later `should_capture` decision cannot change the claim.
+KVCM can evaluate a custom endpoint several times before `on_request_init`.
+Use request data that is already available and gives the same endpoint on each call.
+The later `should_capture` decision cannot change the claim.
 
 Declare the same window on all ranks that share the request, including pipeline stages without a local source.
 Every stage uses the same cap. Only stages that own a requested layer store its local Q.
@@ -91,6 +93,9 @@ KVCC calls the method once per request and step before the forward.
 All subscribed layers and fields share this decision.
 
 ```python
+from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
+
+
 class Probes(KVCacheCompressionManager):
     query_window_spec = QueryWindowSpec(
         layers=(3, 7), width=64,
@@ -103,13 +108,15 @@ class Probes(KVCacheCompressionManager):
         return step % 8 == 0
 ```
 
-Each request numbers chunks and decode forwards separately from one. Recompute restarts these counts.
+For each request, chunk and decode step numbers start at 1 and advance independently.
+Recompute restarts both counts.
 For `CONTEXT`, the policy decides once at the first chunk. The step number is one.
 A policy can use its own session state to select every Nth user turn.
 The executor does not infer turns from request IDs.
 
 A skipped step writes no window rows. The read for that step returns `None`.
 The generation window retains the last selected rows. A decode graph can still copy its batch snapshot.
+The example reads each chunk's tail, then samples every eighth decode forward.
 To score the last 256 consecutive queries every eight steps, capture every step.
 Apply the interval in the scoring hook.
 
@@ -209,3 +216,5 @@ Wrapped reads share a reorder buffer per layer and field.
 Decode graphs signal when each subscribed generation field has a stable batch snapshot.
 The replay hook routes packed rows on a side stream while later layers run.
 The execution stream waits for these writes before it can reuse a snapshot.
+When a replay hook is installed, the runner replays one step at a time.
+This lets the hook consume each snapshot before the next replay.

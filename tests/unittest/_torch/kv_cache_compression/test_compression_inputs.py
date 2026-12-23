@@ -1384,7 +1384,8 @@ def test_linear_verification_commits_only_confirmed_rows_across_overlap_and_stop
     w.close()
 
 
-def test_verified_graph_replay_preserves_samples_and_shortens_a_final_step():
+@pytest.mark.parametrize("row_count", [8, 5], ids=["full", "incomplete-second-request"])
+def test_verified_graph_replay_preserves_samples_and_shortens_a_final_step(row_count):
     engine = _linear_engine(SpeculativeDecodingMode.EAGLE3_ONE_MODEL)
     hooks = []
     engine.cuda_graph_runner = SimpleNamespace(
@@ -1402,8 +1403,10 @@ def test_verified_graph_replay_preserves_samples_and_shortens_a_final_step():
     q = torch.zeros(8, 6, device="cuda")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph), _forward(md):
-        w.record(1, q)
+        # The second request needs rows 4..7. The allocation can hold all eight rows.
+        w.record(1, q[:row_count])
     total = 4
+    retained = None
     for step, count in enumerate((2, 3, 1, 1), 1):
         batch = ScheduledRequests()
         batch.generation_requests = [req]
@@ -1415,13 +1418,16 @@ def test_verified_graph_replay_preserves_samples_and_shortens_a_final_step():
         req.py_decoding_iter, req.max_beam_num_tokens = step + 1, total
         if step == 4:
             req.is_finished, req.py_num_accepted_draft_tokens = True, 3
-            policy.on_request_finish = lambda r: _check(w, r, torch.cat([last, q[4:5]]))
+            expected = torch.cat([retained, q[4:5]]) if retained is not None else None
+            policy.on_request_finish = lambda r: _check(w, r, expected)
             policy.free_resources(req)
         else:
             policy.update_resources(batch)
-            _check(w, req, q[5:7] if step == 2 else None)
-            if step == 2:
-                last = q[6:7].clone()
+            if step == 2 and row_count == len(q):
+                _check(w, req, q[5:7])
+                retained = q[6:7].clone()
+            else:
+                _check(w, req, None)
     w.close()
     assert not hooks
 

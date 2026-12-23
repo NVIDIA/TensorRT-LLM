@@ -1275,7 +1275,6 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
     runner._step_input_prologue_keys = {key: captured}
     runner._prologue_copiers = {}
     runner._pre_replay_hooks = []
-    runner._post_replay_hooks = []
     runner._hostfunc_graph_keys = set()
 
     def replay():

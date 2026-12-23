@@ -516,8 +516,9 @@ class QueryWindows:
                     torch.cuda.current_stream(snapshot.device),
                 )
                 count = len(query) if self._verify_width else md.num_generations
-                if count <= len(snapshot) and copy is not None and copy(0, 0, count):
-                    entry[1][key] = snapshot
+                if 0 < count <= len(snapshot) and copy is not None and copy(0, 0, count):
+                    # Other graph sizes share this storage. Only these rows belong to this replay.
+                    entry[1][key] = snapshot[:count]
                     # Signal from inside the graph as soon as this field is stable.
                     if self._scatter_stream is not None:
                         self._ready[key].record()
