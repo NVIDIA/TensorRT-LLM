@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import torch
 
 from ..distributed.communicator import Distributed, ReduceOp, TorchDist
@@ -45,7 +47,9 @@ def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
     raise NotImplementedError("KV compression can release pages published to the KV connector")
 
 
-def bind_compression_manager(manager, mapping, target, draft) -> None:
+def bind_compression_manager(
+    manager, mapping, target, draft, *, model_engine=None, max_num_sequences=None, role=None
+) -> None:
     """Bind the registered instance. Publish history ownership after all ranks succeed."""
     if not isinstance(manager, KVCacheCompressionManager):
         manager.bind_kv_cache_managers(target, draft)
@@ -60,6 +64,26 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
                 manager.unbind_kv_cache_managers()
             manager._binding_state = "binding"
             manager.bind_kv_cache_managers(target, draft)
+            if manager.query_window_spec is not None:
+                from .inputs import QueryWindows
+
+                spec = manager.query_window_spec
+                # Some models keep modules for all stages. KVCM owns the local layer list.
+                local = spec.layers
+                if mapping.pp_size > 1:
+                    local = tuple(i for i in local if i in target.pp_layers)
+                if local:
+                    manager.query_windows = QueryWindows.bind(
+                        replace(spec, layers=local),
+                        model_engine,
+                        capacity=max_num_sequences,
+                        role=role,
+                    )
+                if role != "generation" and spec.requires_recompute:
+                    # Limit every stage, even those without a local subscription.
+                    if local and manager.query_windows is None:
+                        raise ValueError("Cannot recompute a query window without a local source")
+                    target.kv_compression_recompute_tail = spec.recompute_tail
             failed = False
         finally:
             if group is not None:

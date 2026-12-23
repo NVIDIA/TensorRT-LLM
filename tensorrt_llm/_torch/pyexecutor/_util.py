@@ -6401,8 +6401,13 @@ def create_py_executor_resources(
     if compression_manager is not None:
         from ..kv_cache_compression.runtime import bind_compression_manager
         bind_compression_manager(
-            compression_manager, mapping, kv_cache_manager,
-            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER))
+            compression_manager,
+            mapping,
+            kv_cache_manager,
+            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
+            model_engine=model_engine,
+            max_num_sequences=max_num_sequences,
+            role=_disagg_role(llm_args) if is_disagg else None)
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the

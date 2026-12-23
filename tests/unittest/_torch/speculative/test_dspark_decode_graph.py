@@ -533,6 +533,7 @@ def graph_runner():
         reset_padding_dummies=Mock(),
         _adp_replay_key=None,
         _pre_replay_hooks=[],
+        _post_replay_hooks=(),
         _hostfunc_graph_keys=set(),
         _step_input_prologue_keys={},
         _prologue_copiers={},
@@ -543,6 +544,15 @@ def graph_runner():
     )
     runner._close_multistep_chain = MethodType(CUDAGraphRunner._close_multistep_chain, runner)
     return runner
+
+
+@pytest.mark.cpu_only
+def test_multistep_skips_child_with_post_replay_hook(graph_runner):
+    hook = Mock()
+    CUDAGraphRunner.register_post_replay_hook(graph_runner, hook)
+    assert CUDAGraphRunner.prepare_multistep_chain(graph_runner, None, None, (), 7) is None
+    hook.assert_not_called()
+    assert graph_runner._multistep_chain is None
 
 
 @pytest.mark.cpu_only

@@ -383,6 +383,9 @@ class CUDAGraphRunnerConfig:
     static_position_ids: Optional[torch.Tensor] = None
 
 
+_ReplayHook = Callable[[KeyType, int, Dict[str, Any], Dict[str, Any]], None]
+
+
 class CUDAGraphRunner:
     """
     Manages the lifecycle and execution of CUDA graphs for the decoder runner.
@@ -407,6 +410,7 @@ class CUDAGraphRunner:
     # Set for a capture pass whose shapes were all warmed by the warmup-only
     # pass: capture() then starts without an eager forward.
     skip_capture_warmup: bool = False
+    _post_replay_hooks: tuple[_ReplayHook, ...] = ()
     multistep_enabled = False
     last_multistep_replay_key: KeyType | None = None
     _multistep_chain: "MultistepDecodeGraph | None" = None
@@ -443,8 +447,7 @@ class CUDAGraphRunner:
         # filled. For state a model computes inside its own forward and a graph
         # therefore captures the address of: a replay runs no Python, so nothing
         # else refreshes it. Registered by the model.
-        self._pre_replay_hooks: List[Callable[
-            [KeyType, int, Dict[str, Any], Dict[str, Any]], None]] = []
+        self._pre_replay_hooks: List[_ReplayHook] = []
         self._pre_replay_position_ids: Optional[torch.Tensor] = None
         # What the MRoPE delta read-slot buffer is known to hold: (buffer address, the dummy seq
         # slot, leading rows). Only replay() writes the buffer; it skips refilling rows that
@@ -844,10 +847,7 @@ class CUDAGraphRunner:
         """Register how a runtime batch maps to its sampling tier."""
         self._sample_type_resolver = resolver
 
-    def register_pre_replay_hook(
-        self, hook: Callable[[KeyType, int, Dict[str, Any], Dict[str, Any]],
-                             None]
-    ) -> None:
+    def register_pre_replay_hook(self, hook: _ReplayHook) -> None:
         """Register a callback to run immediately before every graph replay.
 
         The hook receives ``(key, num_tokens, static_tensors, current_inputs)``. It runs
@@ -859,14 +859,20 @@ class CUDAGraphRunner:
         """
         self._pre_replay_hooks.append(hook)
 
-    def unregister_pre_replay_hook(
-        self, hook: Callable[[KeyType, int, Dict[str, Any], Dict[str, Any]],
-                             None]
-    ) -> None:
+    def unregister_pre_replay_hook(self, hook: _ReplayHook) -> None:
         """Remove this observer without mutating an in-progress hook iteration."""
         self._pre_replay_hooks = [
             other for other in self._pre_replay_hooks if other != hook
         ]
+
+    def register_post_replay_hook(self, hook: _ReplayHook) -> None:
+        """Observe replay outputs before returning. Enqueue device work on the current stream."""
+        self._post_replay_hooks += (hook, )
+
+    def unregister_post_replay_hook(self, hook: _ReplayHook) -> None:
+        """Remove this observer without changing an active hook iteration."""
+        self._post_replay_hooks = tuple(h for h in self._post_replay_hooks
+                                        if h != hook)
 
     @property
     def fusible_engram_hook(self) -> "EngramPreReplayHook | None":
@@ -1785,6 +1791,8 @@ class CUDAGraphRunner:
             prologue_copier.on_graph_replay()
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
+        for hook in self._post_replay_hooks:
+            hook(key, seqlen, static_tensors, current_inputs)
         output_ref = self.graph_outputs[key]
         if self.multistep_enabled:
             self.last_multistep_replay_key = key if self._multistep_key_eligible(
@@ -1806,8 +1814,9 @@ class CUDAGraphRunner:
         from .multistep_decode_graph import MultistepDecodeGraph
 
         key = self.last_multistep_replay_key
+        # A parent graph cannot run Python hooks between its child replays.
         if (key is None or key not in self.graphs or self._pre_replay_hooks
-                or key in self._hostfunc_graph_keys
+                or self._post_replay_hooks or key in self._hostfunc_graph_keys
                 or key in self._step_input_prologue_keys
                 or key in self._prologue_copiers):
             logger.info_once(
