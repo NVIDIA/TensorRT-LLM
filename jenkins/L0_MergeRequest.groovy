@@ -468,7 +468,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '1'
-                        memory: 2Gi
+                        memory: 5Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"

@@ -274,7 +274,7 @@ def globalVars = [
 BUILD_CORES_REQUEST = "8"
 BUILD_CORES_LIMIT = "8"
 BUILD_MEMORY_REQUEST = "24Gi"
-BUILD_MEMORY_LIMIT = "64Gi"
+BUILD_MEMORY_LIMIT = "96Gi"
 BUILD_JOBS = "8"
 
 // FailureClassifier catalog ids that make a failed wheel build worth retrying.
@@ -342,12 +342,12 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                     tty: true
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 2Gi
                         ephemeral-storage: 25Gi
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
@@ -399,7 +399,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
                         memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '1'
+                        cpu: '2'
                         memory: 4Gi
                         ephemeral-storage: 25Gi
                 qosClass: Guaranteed

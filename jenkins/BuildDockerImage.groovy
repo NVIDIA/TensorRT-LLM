@@ -175,7 +175,7 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
         break
     case "build":
         // The release images can build the wheel from source, which needs more CPU and memory.
-        def buildCores = build_wheel ? 16 : 12
+        def buildCoresRequest = build_wheel ? 16 : 12
         def buildMemoryRequest = build_wheel ? "72Gi" : "24Gi"
         // Use a customized docker:dind image with essential dependencies
         containerConfig = """
@@ -186,11 +186,11 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                     tty: true
                     resources:
                       requests:
-                        cpu: ${buildCores}
+                        cpu: ${buildCoresRequest}
                         memory: ${buildMemoryRequest}
                         ephemeral-storage: 200Gi
                       limits:
-                        cpu: ${buildCores}
+                        cpu: 16
                         memory: 256Gi
                         ephemeral-storage: 200Gi
                     imagePullPolicy: Always
@@ -232,7 +232,7 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                         memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
-                        cpu: '1'
+                        cpu: '2'
                         memory: 4Gi
                         ephemeral-storage: 25Gi
                 volumeMounts:
