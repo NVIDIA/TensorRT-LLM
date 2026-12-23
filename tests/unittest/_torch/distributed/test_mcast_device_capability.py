@@ -941,6 +941,9 @@ def test_sibling_kimi_helix16_mnnvl_serves_gates_multicast(monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1 import (
         modeling as kimi_h16,
     )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.comm import (
+        sm107_allreduce as kimi_sm107_ar,
+    )
     from tensorrt_llm.functional import AllReduceStrategy
 
     parent16 = FullWorldMpiParent(16)
@@ -992,97 +995,195 @@ def test_sibling_kimi_helix16_mnnvl_serves_gates_multicast(monkeypatch):
     # DSpark worker's K3VocabParallelHead binding) fall back to NCCL when multicast is
     # unsupported or when an optional capability probe errors on one rank, while propagating
     # eligibility-vote collective transport aborts.
-    monkeypatch.setattr(dist_ops.MNNVLAllReduce, "__init__", lambda self, *a, **kw: None)
-    monkeypatch.setattr(kimi_dspark_worker.TpAllReduce, "__init__", lambda self, *a, **kw: None)
-
-    def _helix8_head_backend(m: Mapping) -> str:
-        lm_head = SimpleNamespace(mapping=m, out_features=16384)
-        return kimi_dspark_worker.K3VocabParallelHead(lm_head, 16384 * m.tp_size).exchange.backend
-
-    for tp, gpn, get_backend in (
-        (2, 1, lambda m: kimi_vp._PairExchange(m).backend),
-        (2, 1, lambda m: kimi_h16._PairExchange(m).backend),
-        (8, 4, _helix8_head_backend),
-    ):
-        parent_ex = FullWorldMpiParent(tp)
-        monkeypatch.setattr(dist_ops, "mpi_comm", lambda p=parent_ex: p)
-        tp_maps = [Mapping(world_size=tp, rank=r, gpus_per_node=gpn, tp_size=tp) for r in range(tp)]
-
-        monkeypatch.setattr(
-            dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: False
-        )
-        assert (
-            run_ranks(
-                [
-                    lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[
-                        1
-                    ]
-                    for r in range(tp)
-                ],
-                on_error=parent_ex.abort,
-            )
-            == ["nccl"] * tp
-        )
-
-        monkeypatch.setattr(
-            dist_ops,
-            "mcast_device_supported",
-            lambda device_idx, use_fabric_handle=False, p=parent_ex: (
-                (_ for _ in ()).throw(RuntimeError("rank 0 CUDA query error"))
-                if p.Get_rank() == 0
-                else True
-            ),
-        )
-        assert (
-            run_ranks(
-                [
-                    lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[
-                        1
-                    ]
-                    for r in range(tp)
-                ],
-                on_error=parent_ex.abort,
-            )
-            == ["nccl"] * tp
-        )
-
-        monkeypatch.setattr(
-            dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: True
-        )
-        assert (
-            run_ranks(
-                [
-                    lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[
-                        1
-                    ]
-                    for r in range(tp)
-                ],
-                on_error=parent_ex.abort,
-            )
-            == ["mnnvl"] * tp
-        )
-
-        orig_allreduce = parent_ex.allreduce
-
-        def _abort_r0(value: int, p=parent_ex, orig=orig_allreduce) -> int:
-            if p.Get_rank() == 0:
-                p.abort()
-                raise RuntimeError("MPI transport failed")
-            return orig(value)
-
-        monkeypatch.setattr(parent_ex, "allreduce", _abort_r0)
-        _, transport_errs = run_ranks(
+    def _run_on(parent: FullWorldMpiParent, maps: list[Mapping], fn, *, allow_errors: bool = False):
+        return run_ranks(
             [
-                lambda r=r, p=parent_ex, fn=get_backend, ms=tp_maps: (p.set_rank(r), fn(ms[r]))[1]
-                for r in range(tp)
+                lambda r=r, p=parent, ms=maps: (p.set_rank(r), fn(ms[r]))[1]
+                for r in range(len(maps))
             ],
-            on_error=parent_ex.abort,
-            allow_errors=True,
+            on_error=parent.abort,
+            allow_errors=allow_errors,
         )
-        assert isinstance(transport_errs[0], RuntimeError) and "MPI transport failed" in str(
-            transport_errs[0]
+
+    with monkeypatch.context() as mp_pair:
+        mp_pair.setattr(dist_ops.MNNVLAllReduce, "__init__", lambda self, *a, **kw: None)
+        helix8_ws_allocs: list[int] = []
+        mp_pair.setattr(
+            kimi_sm107_ar,
+            "get_or_scale_allreduce_mnnvl_workspace",
+            lambda m, dtype: (helix8_ws_allocs.append(m.rank), {"comm": None})[1],
         )
-        assert all(isinstance(err, Exception) for err in transport_errs), transport_errs
+        mp_pair.setattr(kimi_sm107_ar, "get_allreduce_workspace", lambda *a, **kw: None)
+
+        def _helix8_head_backend(m: Mapping) -> str:
+            lm_head = SimpleNamespace(mapping=m, out_features=16384)
+            head = kimi_dspark_worker.K3VocabParallelHead(lm_head, 16384 * m.tp_size)
+            if head.exchange.backend == "nccl":
+                assert head.exchange._mnnvl is None
+            else:
+                assert head.exchange._mnnvl is not None
+                assert head.exchange._mnnvl.transport == "mnnvl"
+            return head.exchange.backend
+
+        for tp, gpn, get_backend in (
+            (2, 1, lambda m: kimi_vp._PairExchange(m).backend),
+            (2, 1, lambda m: kimi_h16._PairExchange(m).backend),
+            (8, 4, _helix8_head_backend),
+        ):
+            parent_ex = FullWorldMpiParent(tp)
+            mp_pair.setattr(dist_ops, "mpi_comm", lambda p=parent_ex: p)
+            tp_maps = [
+                Mapping(world_size=tp, rank=r, gpus_per_node=gpn, tp_size=tp) for r in range(tp)
+            ]
+
+            mp_pair.setattr(
+                dist_ops,
+                "mcast_device_supported",
+                lambda device_idx, use_fabric_handle=False: False,
+            )
+            assert _run_on(parent_ex, tp_maps, get_backend) == ["nccl"] * tp
+
+            mp_pair.setattr(
+                dist_ops,
+                "mcast_device_supported",
+                lambda device_idx, use_fabric_handle=False, p=parent_ex: (
+                    (_ for _ in ()).throw(RuntimeError("rank 0 CUDA query error"))
+                    if p.Get_rank() == 0
+                    else True
+                ),
+            )
+            assert _run_on(parent_ex, tp_maps, get_backend) == ["nccl"] * tp
+
+            mp_pair.setattr(
+                dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: True
+            )
+            helix8_ws_allocs.clear()
+            assert _run_on(parent_ex, tp_maps, get_backend) == ["mnnvl"] * tp
+            if tp == 8:
+                assert len(helix8_ws_allocs) == 8
+                # Second-vote probe error inside real TpAllReduce(AUTO) selects "op" and must
+                # keep _PairExchange on "nccl" (with _mnnvl=None and 0 MNNVL workspace allocs).
+                helix8_ws_allocs.clear()
+                r0_probes = 0
+
+                def _fail_second_r0(device_idx, use_fabric_handle=False, p=parent_ex):
+                    nonlocal r0_probes
+                    if p.Get_rank() == 0:
+                        r0_probes += 1
+                        if r0_probes == 2:
+                            raise RuntimeError("rank 0 second CUDA query error")
+                    return True
+
+                mp_pair.setattr(dist_ops, "mcast_device_supported", _fail_second_r0)
+                assert _run_on(parent_ex, tp_maps, get_backend) == ["nccl"] * tp
+                assert helix8_ws_allocs == []
+                mp_pair.setattr(
+                    dist_ops,
+                    "mcast_device_supported",
+                    lambda device_idx, use_fabric_handle=False: True,
+                )
+
+            orig_allreduce = parent_ex.allreduce
+
+            def _abort_r0(value: int, p=parent_ex, orig=orig_allreduce) -> int:
+                if p.Get_rank() == 0:
+                    p.abort()
+                    raise RuntimeError("MPI transport failed")
+                return orig(value)
+
+            mp_pair.setattr(parent_ex, "allreduce", _abort_r0)
+            _, transport_errs = _run_on(parent_ex, tp_maps, get_backend, allow_errors=True)
+            assert isinstance(transport_errs[0], RuntimeError) and "MPI transport failed" in str(
+                transport_errs[0]
+            )
+            assert all(isinstance(err, Exception) for err in transport_errs), transport_errs
+
+    # Both Kimi-K3 model-side TpAllReduce constructors (Helix16 and shared sm107_allreduce)
+    # fall back to non-MNNVL ("op") under AUTO on a rank-0 capability-probe error while
+    # propagating explicit MNNVL probe errors and eligibility-vote transport aborts.
+    for mod, tp, gpn in ((kimi_h16, 16, 4), (kimi_sm107_ar, 8, 4)):
+        with monkeypatch.context() as mp_ar:
+            parent_ar = FullWorldMpiParent(tp)
+            mp_ar.setattr(dist_ops, "mpi_comm", lambda p=parent_ar: p)
+            mp_ar.setattr(
+                mod, "get_or_scale_allreduce_mnnvl_workspace", lambda *a, **kw: {"comm": parent_ar}
+            )
+            mp_ar.setattr(mod, "get_allreduce_workspace", lambda *a, **kw: None)
+            ar_maps = [
+                Mapping(world_size=tp, rank=r, gpus_per_node=gpn, tp_size=tp) for r in range(tp)
+            ]
+
+            mp_ar.setattr(
+                dist_ops,
+                "mcast_device_supported",
+                lambda device_idx, use_fabric_handle=False, p=parent_ar: (
+                    (_ for _ in ()).throw(RuntimeError("rank 0 CUDA query error"))
+                    if p.Get_rank() == 0
+                    else True
+                ),
+            )
+            assert (
+                _run_on(
+                    parent_ar,
+                    ar_maps,
+                    lambda m, mod=mod: mod.TpAllReduce(
+                        m, torch.bfloat16, AllReduceStrategy.AUTO
+                    ).transport,
+                )
+                == ["op"] * tp
+            )
+
+            _, explicit_errs = _run_on(
+                parent_ar,
+                ar_maps,
+                lambda m, mod=mod: mod.TpAllReduce(
+                    m, torch.bfloat16, AllReduceStrategy.MNNVL
+                ).transport,
+                allow_errors=True,
+            )
+            assert isinstance(explicit_errs[0], RuntimeError) and "rank 0 CUDA query error" in str(
+                explicit_errs[0]
+            )
+            assert all(
+                isinstance(err, RuntimeError) and "another TP rank" in str(err)
+                for err in explicit_errs[1:]
+            ), explicit_errs
+
+            mp_ar.setattr(
+                dist_ops, "mcast_device_supported", lambda device_idx, use_fabric_handle=False: True
+            )
+            assert (
+                _run_on(
+                    parent_ar,
+                    ar_maps,
+                    lambda m, mod=mod: mod.TpAllReduce(
+                        m, torch.bfloat16, AllReduceStrategy.AUTO
+                    ).transport,
+                )
+                == ["mnnvl"] * tp
+            )
+
+            orig_ar = parent_ar.allreduce
+
+            def _ar_abort_r0(value: int, p=parent_ar, orig=orig_ar) -> int:
+                if p.Get_rank() == 0:
+                    p.abort()
+                    raise RuntimeError("MPI transport failed")
+                return orig(value)
+
+            mp_ar.setattr(parent_ar, "allreduce", _ar_abort_r0)
+            _, ar_transport_errs = _run_on(
+                parent_ar,
+                ar_maps,
+                lambda m, mod=mod: mod.TpAllReduce(
+                    m, torch.bfloat16, AllReduceStrategy.AUTO
+                ).transport,
+                allow_errors=True,
+            )
+            assert isinstance(ar_transport_errs[0], RuntimeError) and "MPI transport failed" in str(
+                ar_transport_errs[0]
+            )
+            assert all(isinstance(err, Exception) for err in ar_transport_errs), ar_transport_errs
 
 
 def test_glm52_sm107_low_latency_gates_multicast_workspaces(monkeypatch):

@@ -97,9 +97,15 @@ def mnnvl_serves(mapping: Mapping, dtype: torch.dtype, strategy: AllReduceStrate
         return False
     # The engine's own decision (its single-node test bypass included) on the dtype and the
     # mapping checked above.
-    return MNNVLAllReduce.is_mnnvl(
-        mapping, dtype, explicitly_requested=strategy == AllReduceStrategy.MNNVL
-    )
+    if strategy == AllReduceStrategy.AUTO:
+        from tensorrt_llm._torch.distributed.ops import _AUTO_PROBE_ERROR_FALLBACK
+
+        token = _AUTO_PROBE_ERROR_FALLBACK.set(True)
+        try:
+            return MNNVLAllReduce.is_mnnvl(mapping, dtype, explicitly_requested=False)
+        finally:
+            _AUTO_PROBE_ERROR_FALLBACK.reset(token)
+    return MNNVLAllReduce.is_mnnvl(mapping, dtype, explicitly_requested=True)
 
 
 def mnnvl_workspace_bytes(num_tokens: int, hidden: int, world: int, dtype: torch.dtype) -> int:

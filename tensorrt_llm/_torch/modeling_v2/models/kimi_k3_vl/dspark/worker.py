@@ -244,21 +244,11 @@ class _PairExchange:
         self.tp_size = mapping.tp_size
         self.tp_rank = mapping.tp_rank
         self._mnnvl = None
-        if self.tp_size > 1:
-            from tensorrt_llm._torch.distributed.ops import _AUTO_PROBE_ERROR_FALLBACK
-
-            token = _AUTO_PROBE_ERROR_FALLBACK.set(True)
+        if self.tp_size > 1 and mnnvl_serves(mapping, torch.float32, AllReduceStrategy.AUTO):
             try:
-                use_mnnvl = mnnvl_serves(mapping, torch.float32, AllReduceStrategy.AUTO)
-            finally:
-                _AUTO_PROBE_ERROR_FALLBACK.reset(token)
-            if use_mnnvl:
-                try:
-                    self._mnnvl = TpAllReduce(mapping, torch.float32)
-                except (RuntimeError, ValueError) as e:
-                    logger.info(
-                        f"Vocab-parallel pair exchange: MNNVL unavailable ({e}); using NCCL."
-                    )
+                self._mnnvl = TpAllReduce(mapping, torch.float32).mnnvl_allreduce
+            except (RuntimeError, ValueError) as e:
+                logger.info(f"Vocab-parallel pair exchange: MNNVL unavailable ({e}); using NCCL.")
         self.backend = "mnnvl" if self._mnnvl is not None else "nccl"
 
     def chain_buffers(self, device):
