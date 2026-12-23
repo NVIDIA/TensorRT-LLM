@@ -61,8 +61,8 @@ for larger inputs.
 Under attention DP each rank owns its requests, including all their KV heads. The dense
 block and the shared expert run on that rank. An eight-rank context worker can distribute
 global attention by KV head when the histories are uneven. The owner collects the heads
-before the output projection. For routed experts, `comm/allgather` gathers all tokens.
-Each rank runs its experts. `comm/reducescatter` returns the sum to each token's owner.
+before the output projection. The routed experts use all-gather and reduce-scatter by default.
+On one NVLink fabric, DEP16 can exchange the routed rows of a uniform verification step.
 
 Speculative decoding is the engine's standalone DSpark: a drafter checkpoint of its own and
 the engine's worker, which verifies, accepts and drafts after this forward (the shell is a
@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.models.modeling_dspark import GQADSparkForCausalLM
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
     from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, TorchLlmArgs
@@ -481,6 +482,8 @@ class ErgoDecoder(DecoderModel):
             m.tp_group_pg.boxed() if mpi_disabled() and self.attention_dp else None
         )
 
+        # The executor finds checkpointable communication on model modules.
+        self.comm: NVLinkOneSided | None = None
         self._prefill: "LayerTarget | None" = None
         self._decode: "LayerTarget | None" = None
 
@@ -1098,9 +1101,12 @@ class LayerTarget:
             else:
                 up = self._activate(up, pdl)
             shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
-        # The rows the routed experts run over: this rank's, or under attention DP every
-        # rank's, gathered so that the routing is the same on every rank.
-        if core.attention_dp:
+        # The DP exchange routes local rows and sends each row to its expert owners.
+        # Other DP steps route the gathered rows on every rank.
+        exchange = (
+            side is not None and self._dp_verify_experts is not None and core.comm is not None
+        )
+        if core.attention_dp and not exchange:
             x_route = allgather(x, dp_sizes, core.dp_group, core.dp_process_group)
         else:
             x_route = x
@@ -1160,7 +1166,8 @@ class LayerTarget:
             if side is not None and append is not None
             else ergo_mxfp4_experts
         )
-        # In DEP16, the shared stream and the expert plan require the same uniform batch.
+        # With an exchange, this op dispatches local rows, runs the experts and combines the results.
+        # Otherwise, the same plan processes the rows from all-gather.
         if side is not None and self._dp_verify_experts is not None:
             run_experts = self._dp_verify_experts
         elif plan is not None:
@@ -1197,11 +1204,10 @@ class LayerTarget:
                 )
             )
         if core.attention_dp:
-            # The attention, the dense block and the shared expert are complete on the rank
-            # that holds the token. Each route falls in one rank's expert window: the
-            # reduce-scatter sums each contribution once and hands every rank its own rows.
+            # The exchange returns complete sums. Gathered inputs still need reduce-scatter.
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
-            routed = reducescatter(routed, dp_sizes, core.dp_group, core.dp_process_group)
+            if not exchange:
+                routed = reducescatter(routed, dp_sizes, core.dp_group, core.dp_process_group)
             if side is not None:
                 torch.cuda.current_stream(x.device).wait_stream(side)
         else:
