@@ -45,6 +45,7 @@ from .small_projection_ptx import tma_load_2d
 PAGES_PER_TILE = 4
 TILE = PAGE * PAGES_PER_TILE  # 128
 MAX_QT = 10
+CONTEXT_TILE_ROWS = 16
 MAX_REQUESTS = 32  # One lane per request in the partition scan.
 K_STAGES = 2
 V_STAGES = 2
@@ -860,20 +861,50 @@ class PagedVerifyPlan:
     @classmethod
     def for_dp_generation(cls, device: torch.device, *, enable_pdl: bool) -> "PagedVerifyPlan":
         """Share one fixed-width program and its partials across all generation batch sizes."""
-        kv_heads = 8
+        return cls._for_dp(device, QUERY_ROWS, 8, enable_pdl=enable_pdl)
+
+    @classmethod
+    def for_context_tiles(cls, values: torch.Tensor) -> "PagedVerifyPlan | None":
+        """Reuse the idle BF16 value scratch for one head and 128 causal tiles."""
+        if (
+            not values.is_cuda
+            or values.dtype != torch.bfloat16
+            or not values.is_contiguous()
+            or values.data_ptr() % 16
+        ):
+            raise ValueError("Shared context attention needs contiguous CUDA BF16 scratch")
+        ctas = torch.cuda.get_device_properties(values.device).multi_processor_count
+        rows = CONTEXT_TILE_ROWS
+        words = (ctas + MAX_UNITS - 1) * rows * HEADS * PARTIAL_WORDS
+        if values.nbytes < 4 * words:
+            return None
+        partials = values.view(-1)[: 2 * words].view(torch.float32)
+        return cls._for_dp(values.device, rows, 1, enable_pdl=False, partials=partials)
+
+    @classmethod
+    def _for_dp(
+        cls,
+        device: torch.device,
+        rows: int,
+        kv_heads: int,
+        *,
+        enable_pdl: bool,
+        partials: torch.Tensor | None = None,
+    ) -> "PagedVerifyPlan":
         if device.type != "cuda":
-            raise ValueError("Attention-DP generation requires a CUDA device")
+            raise ValueError("Attention DP requires a CUDA device")
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(
                 device
             ) != (10, 3):
-                raise RuntimeError("Prepare transposed verification on SM103 before capture")
+                raise RuntimeError("Prepare paged attention on SM103 before capture")
             ctas = torch.cuda.get_device_properties(device).multi_processor_count
             stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-            read = compile_paged_read(QUERY_ROWS, ctas, stream, kv_heads=kv_heads, pdl=enable_pdl)
-            partials = torch.empty(
-                workspace_shape(ctas, MAX_UNITS), dtype=torch.float32, device=device
-            )
+            read = compile_paged_read(rows, ctas, stream, kv_heads=kv_heads, pdl=enable_pdl)
+            if partials is None:
+                partials = torch.empty(
+                    workspace_shape(ctas, MAX_UNITS), dtype=torch.float32, device=device
+                )
             counters = torch.zeros(2 * MAX_UNITS, dtype=torch.int32, device=device)
 
         def launch(
@@ -897,7 +928,7 @@ class PagedVerifyPlan:
             args = paged_read_args(q, pages, out, table, lengths, workspace, counters, scale_log2)
             read(*args, cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream))
 
-        return cls(QUERY_ROWS, kv_heads, HEADS, partials, launch, launch)
+        return cls(rows, kv_heads, HEADS, partials, launch, launch)
 
     @classmethod
     def build(
@@ -954,10 +985,12 @@ class PagedVerifyPlan:
         lengths: torch.Tensor,
         out: torch.Tensor,
     ) -> torch.Tensor:
-        # Chunk on the request axis: the warp scan and its metadata each have exactly 32 lanes.
+        # Warp-scan programs take 32 requests. A shared context chunk uses all 128
+        # units in a single launch, with each unit reading one 16-row tile.
+        chunk = MAX_UNITS if self.rows == CONTEXT_TILE_ROWS else MAX_REQUESTS
         raw = kv.view(torch.uint8)
-        for i in range(0, lengths.numel(), MAX_REQUESTS):
-            end = min(i + MAX_REQUESTS, lengths.numel())
+        for i in range(0, lengths.numel(), chunk):
+            end = min(i + chunk, lengths.numel())
             tokens = slice(i * self.rows, end * self.rows)
             launch = self.single if end == i + 1 else self.batched
             launch(

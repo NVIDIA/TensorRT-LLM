@@ -189,6 +189,21 @@ def append_kv(
     )
 
 
+@triton.jit(do_not_specialize=["ts", "vs", "hs"])
+def _stage_heads_kernel(pool, table, ts, vs, requests, pages, first, keys, values, hs):
+    """Copy whole E4M3 pages into contiguous runs for each peer head."""
+    page, head, group = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if page < tl.load(pages + group):
+        row = table + tl.load(requests + group).to(tl.int64) * ts
+        kb = tl.load(row + page).to(tl.int64)
+        vb = tl.load(row + vs + page).to(tl.int64)
+        lane = tl.arange(0, 4096)
+        src = head * 4096 + lane
+        dst = head.to(tl.int64) * hs + (tl.load(first + group).to(tl.int64) + page) * 4096 + lane
+        tl.store(keys + dst, tl.load(pool + kb * (8 * 4096) + src))
+        tl.store(values + dst, tl.load(pool + vb * (8 * 4096) + src))
+
+
 def stage_kv(
     pool: torch.Tensor,
     tab: torch.Tensor,
@@ -203,6 +218,21 @@ def stage_kv(
     dim: int,
     compact: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> None:
+    if k.dtype == torch.float8_e4m3fn:
+        _stage_heads_kernel[(max_pages, 8, groups)](
+            pool.view(torch.uint8),
+            tab,
+            tab.stride(0),
+            tab.stride(1),
+            req,
+            npg,
+            fst,
+            k.view(torch.uint8),
+            v.view(torch.uint8),
+            k.stride(1),
+            num_warps=4,
+        )
+        return
     starts, lengths = compact if compact is not None else (fst, npg)
     _dequant_kernel[(groups, triton.cdiv(max_pages, 8))](
         pool,

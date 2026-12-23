@@ -84,7 +84,7 @@ class PagedGlobalAttentionKernel:
     ) -> None:
         if ctas < 1 or kv_heads not in self.supported_kv_heads or not 1 <= query_rows <= MAX_QT:
             raise ValueError("Unsupported attention geometry")
-        if kv_heads == 1 and query_rows not in (1, QUERY_ROWS):
+        if kv_heads == 1 and query_rows not in (1, QUERY_ROWS, MAX_QT):
             raise ValueError("Unsupported E4M3 grouped attention geometry")
         if heads_per_kv != HEADS and (heads_per_kv, kv_heads, query_rows) != (4, 1, QUERY_ROWS):
             raise ValueError("Four query heads require a single KV head and nine verification rows")

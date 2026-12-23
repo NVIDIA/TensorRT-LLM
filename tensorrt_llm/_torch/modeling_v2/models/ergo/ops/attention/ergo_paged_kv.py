@@ -151,13 +151,17 @@ class ErgoAppendKV(OpWrapper):
 
 
 class ErgoStageKV(OpWrapper):
-    """Read K and V by their independent page tables into compact BF16 staging pages."""
+    """Stage K and V as BF16 pages or contiguous FP8 page runs for peer heads."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
         Cell(
             why="all eight KV heads and independent page tables",
             spec=dict(pages=(4, 5), kv_heads=8),
+        ),
+        Cell(
+            why="packed FP8 page runs for separate peer heads",
+            spec=dict(pages=(3, 5), kv_heads=8, packed=True),
         ),
         Cell(why="one short history without a shared K/V index", spec=dict(pages=(1,))),
         Cell(
@@ -223,12 +227,15 @@ class ErgoStageKV(OpWrapper):
             for t in (requests, pages, first)
         )
         assert k.shape == v.shape and k.ndim == 4 and k.shape[1:] == pool.shape[1:]
-        assert all(
-            t.device == pool.device and t.dtype == torch.bfloat16 and t.is_contiguous()
-            for t in (k, v)
-        )
+        assert k.device == v.device == pool.device and k.dtype == v.dtype
+        if k.dtype == pool.dtype:
+            assert compact is None and pool.size(1) == 8
+            assert k.stride() == v.stride() == (4096, k.stride(1), 128, 1)
+            assert k.size(0) * 4096 <= v.data_ptr() - k.data_ptr() <= k.stride(1) - k.size(0) * 4096
+        else:
+            assert k.dtype == torch.bfloat16 and k.is_contiguous() and v.is_contiguous()
+            assert k.untyped_storage().data_ptr() != v.untyped_storage().data_ptr()
         assert 0 < max_pages <= table.size(2) and k.size(0) >= max_pages
-        assert k.untyped_storage().data_ptr() != v.untyped_storage().data_ptr()
         if compact is not None:
             assert pool.size(1) == 1
             assert all(
@@ -273,7 +280,7 @@ class ErgoStageKV(OpWrapper):
         ):
             for side, dst in enumerate((keys, values)):
                 indices = table[r, side, :n].long()
-                src = pool.view(torch.uint8)[indices].view(pool.dtype).to(torch.bfloat16)
+                src = pool.view(torch.uint8)[indices].view(pool.dtype).to(k.dtype)
                 if compact is None:
                     dst[start // 32 : start // 32 + n] = src
                 else:

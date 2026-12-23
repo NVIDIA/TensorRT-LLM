@@ -208,11 +208,13 @@ prefix. Cache pressure can still evict these windows.
 
 On a two-tray DP8 context worker with MPI and multi-node NVLink,
 `max_num_tokens` up to 8,192 permits shared global attention.
-When the expected compute savings justify the transfer, each rank processes
-one KV head of a selected group of requests. If a batch needs multiple
-staging passes, the owner shares at most one group and processes it last.
-It gathers the results before the output projection. Other groups use local
-attention.
+When the estimated savings justify the transfer, each rank processes
+one KV head from a selected group of requests. A worker can share one
+complete staging group. If no complete group benefits, a batch of at least
+32,768 tokens can share individual 2,048-token chunks with long histories.
+The owner handles its other requests locally, then packs the selected
+global KV pages by head in E4M3. Queries and returned outputs stay BF16.
+The owner reassembles the heads before the output projection.
 
 With programmatic dependent launch (PDL) on one NVLink fabric, DP8 context
 workers can send MXFP8 rows directly to expert owners. This requires
@@ -353,8 +355,11 @@ Aggregate decode selects a copy of each expert for steps of up to 36 rows.
 On paged TP8 generation workers, replicas apply to captured verification
 batches of five to ten requests with PDL enabled. Each rank uses the same
 route counts to choose between the owner and its neighbor's existing copy.
-The router changes the assignment only when it reduces the maximum tile
-count across ranks. Other steps, including prefill, use the original owners.
+The router counts 16-row tiles and changes the assignment only when it reduces
+the maximum tile count across ranks. Other steps, including prefill, use the
+original owners. On the 152-SM, eight-rank MPI layout, each verification row
+can use one thread block to combine the projection sum with its residual update.
+This reserves about 11.6 MiB per rank for the two exchange buffers.
 
 With `FORCE_DETERMINISTIC=1`, repeat the same batch for
 reproducibility. Changing the batch can change kernel selection, replica
@@ -365,7 +370,8 @@ requests in the batch.
 
 The default cache uses BF16. Set `TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8` at
 load time to store global target K/V in unit-scale E4M3. Queries, sliding-window
-K/V, draft K/V and draft weights stay BF16. Prefill stages cached K/V as BF16.
+K/V, draft K/V and draft weights stay BF16. Local prefill stages cached K/V as BF16.
+The shared-head path can transfer global pages in E4M3 and expand them inside attention.
 Decode reduces split outputs and log-normalizers in FP32.
 
 Use standalone eight-token DSpark with breakable prefill, the TRTLLM attention
