@@ -73,7 +73,10 @@ environment variable `TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` schedules a request
 estimated above that many tokens after the other context requests of each
 iteration, and `TLLM_V2_CTX_DEMOTE_MAX_ITERS` bounds how many consecutive
 iterations a request is demoted before it keeps its arrival order (0, the
-default, means no limit). Both default to off. On a disaggregated context server
+default, means no limit). This bounds reordering, not admission under KV pressure.
+An older request may still wait for partially computed prompts to finish. While
+it waits for space, younger first chunks in the same locality domain cannot
+keep replacing those prompts. Both settings default to off. On a disaggregated context server
 without attention DP, a request without the router's estimate is measured by the
 scheduler's prefix-reuse probe once while it waits and demoted when more than
 the threshold is uncached. `scheduler_config.context_demote_no_walk: true` skips

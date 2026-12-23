@@ -7392,15 +7392,18 @@ class TestLongContextDemotionExact:
         # The deferral released the first-chunk admission before the retry.
         mgr.free_resources.assert_called_once_with(lost)
 
-    def test_starved_requests_found_long_run_on_their_shares(self):
+    @pytest.mark.parametrize("max_iters,tiered", [(0, False), (4, False), (4, True)])
+    def test_starved_requests_found_long_run_on_their_shares(self, max_iters, tiered):
         """Starved requests ordered as short are not deferred when their first
         prepare shows a long remainder: a deferral would not move them, and
         every iteration would order and defer them again."""
-        sched, _ = self._make(
+        sched, mgr = self._make(
             prepared_remaining={0: 10_000, 1: 10_000},
+            context_demote_max_iters=max_iters,
             context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
             context_starvation_iterations=8,
         )
+        mgr.can_evict = tiered
         sched._sched_iter = 100
         first, second = self._req(0, 10_000, 256), self._req(1, 10_000, 256)
         for req in (first, second):
@@ -7409,6 +7412,12 @@ class TestLongContextDemotionExact:
             for req in (first, second):
                 req.py_uncached_prefill_tokens = 256
             out = sched.schedule_request([first, second], set())
+            if tiered:
+                # Preserve the existing holder and roll back the second claim.
+                assert ids(out.context_requests) == [0]
+                mgr.free_resources.assert_called_once_with(second)
+                assert ids(sched.schedule_request([second], set()).context_requests) == [1]
+                return
             assert sorted(ids(out.context_requests)) == [0, 1]
             # Each holds 1024 // 4 = 256 tokens; the oldest takes the leftover.
             assert first.context_chunk_size + second.context_chunk_size == 1024
@@ -7548,6 +7557,24 @@ class TestLongContextDemotionExact:
         # budget its last chunk leaves.
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
+
+    def test_capped_arrivals_cannot_replace_holders_ahead_of_expired_prefill(self):
+        cap = ContextChunkCapConfig(max_tokens_per_request=256, min_waiting_requests=2)
+        sched, _ = self._make(exact=False, context_demote_max_iters=1, context_chunk_cap=cap)
+        waiting = self._req(0, 4096, 4096)
+        active = [waiting]
+        for rid in range(1, 5):
+            active.append(self._req(rid, 1024, 1024))
+            batch = sched.schedule_request(active, set()).context_requests
+            if rid < 4:
+                assert ids(batch) == [1]
+            else:
+                assert ids(batch)[:2] == [1, 0]
+            holder = batch[0]
+            assert holder.context_chunk_size == 256
+            holder.context_remaining_length -= holder.context_chunk_size
+            holder.context_current_position += holder.context_chunk_size
+            holder.is_first_context_chunk = False
 
     def test_expired_prefill_precedes_next_short_first_chunk(self):
         sched, _ = self._make(
@@ -7870,6 +7897,17 @@ class TestLongContextDemotion:
         assert ids(sched.schedule_request([waiting, short], set()).context_requests) == [1]
         assert ids(sched.schedule_request([waiting, holder], set()).context_requests) == [2]
         assert ids(sched.schedule_request([waiting, short], set()).context_requests) == [0]
+        # The connector parks the same request for an async load or save.
+        for state in (
+            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS,
+        ):
+            waiting.state = state
+            waiting.state_value = state.value
+            sched.schedule_request([waiting], {waiting.request_id})
+            waiting.state = LlmRequestState.CONTEXT_INIT
+            waiting.state_value = waiting.state.value
+            assert ids(sched.schedule_request([waiting, short], set()).context_requests) == [0]
         replacement = self._req(0, 4096, estimate=4096)
         sched.schedule_request([replacement], {replacement.request_id})
         assert ids(sched.schedule_request([replacement, short], set()).context_requests) == [1]

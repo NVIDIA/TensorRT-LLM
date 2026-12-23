@@ -274,6 +274,7 @@ class _ContextDemotionPass:
         self.busy: Counter[int | None] = Counter()
         self.starters: set[int] = set()
         self.expired: set[int] = set()
+        self.draining: set[int | None] = set()
         self.checked_headroom = False
 
     @staticmethod
@@ -2129,14 +2130,26 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ):
                     uncount(req)
                     continue
-                if (
-                    demotion
-                    and demotion.waits(req)
-                    and not self._can_share_prefill(demotion, req, requests_list, pending_ctx_index)
-                ):
-                    demoted_ids.add(req.py_request_id)
-                    uncount(req)
-                    continue
+                if demotion and (not starved_pass or self.kv_cache_manager.can_evict):
+                    rid = req.py_request_id
+                    # Once an expired starter has to wait, let the current holders
+                    # finish without a stream of younger capped prompts replacing them.
+                    if (
+                        demotion.draining
+                        and req.state_value == self._context_init_state_value
+                        and rid not in demotion.holders
+                        and demotion.domain(req) in demotion.draining
+                    ):
+                        uncount(req)
+                        continue
+                    if demotion.waits(req) and not self._can_share_prefill(
+                        demotion, req, requests_list, pending_ctx_index
+                    ):
+                        if rid in demotion.expired:
+                            demotion.draining.add(demotion.domain(req))
+                        demoted_ids.add(rid)
+                        uncount(req)
+                        continue
                 if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
                     uncount(req)
                     continue
@@ -2440,9 +2453,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Check ownership before filtering, once across internal retries.
         owners = {}
         for req in active_requests:
-            if req.state_value != self._context_init_state_value:
-                continue
             rid = req.py_request_id
+            # Async connector transfers temporarily park a live prefill outside
+            # CONTEXT_INIT. Preserve its place, but never inherit it on ID reuse.
+            if (
+                req.state_value != self._context_init_state_value
+                and rid not in self._ctx_demote_released
+            ):
+                continue
             owners[rid] = request_lifetime(req)
             if self._ctx_demote_owners.get(rid) is not owners[rid]:
                 self._ctx_demote_skips.pop(rid, None)
@@ -3670,7 +3688,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 demotion = self._ctx_demote_pass
                 if self._ctx_demote_max_iters:
                     demotion.starters.add(rid)
-                if demotion.waits(req) or (token_cap is None and not self._demote_expired(rid)):
+                if token_cap is not None:
+                    # The starved pass has one fixed share per request. It cannot
+                    # reinsert a request. With a lower tier, a new holder could
+                    # strand an existing one, so retry next pass after rollback.
+                    if self.kv_cache_manager.can_evict and demotion.waits(req):
+                        return ScheduleAction.SKIP, 0, False
+                elif demotion.waits(req) or not self._demote_expired(rid):
                     req.py_uncached_prefill_tokens = req.context_remaining_length
                     req.py_uncached_prefill_probed = True
                     return ScheduleAction.DEFER, 0, False
