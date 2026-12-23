@@ -216,14 +216,8 @@ _CALL_CONSTANTS = dict(
     skip_correction_threshold=0.0,
 )
 
-# The routed experts run over at most this many rows a call: one prefill chunk at a
-# `max_num_tokens` of 16384. Every token is independent through routing, quantization and the
-# expert GEMMs, so the calls re-joined are the whole step. The bound caps the kernel's per-route
-# output rows (about top_k / ep_size rows of width H per token). It is not smaller because the
-# expert GEMM pads each expert's rows to a 128-row tile: at 2048 rows an EP4 rank's 64 experts
-# get about 64 rows each and half of every tile is padding, at 16384 they get 512. Measured on a
-# GB300 rank, a 16384-row step in one call instead of eight needs 3.9 GiB more and its forward
-# is 1.4 times faster.
+# Bound the gathered path's per-route workspace while keeping the expert GEMMs large
+# enough to fill a 128-row tile. Direct dispatch uses the exchange's per-source capacity.
 _MOE_MAX_ROWS = 16384
 _PREFILL_PDL_MAX_ROWS = 512
 
@@ -613,7 +607,7 @@ class ErgoDecoder(DecoderModel):
         return nullcontext()
 
     def _context_exchange_chunks(
-        self, md: AttentionMetadata, rows: int, sizes: list[int] | None
+        self, rows: int, sizes: list[int] | None
     ) -> list[list[int]] | None:
         """The context worker can select a common exchange schedule across both step targets."""
         return None
@@ -1001,9 +995,7 @@ class LayerTarget:
         attn_out = torch.empty([num_tokens, d.q_width], dtype=dtype, device=h.device)
         dp_sizes = core._dp_sizes(attn_metadata, num_tokens)
         context_chunks = (
-            core._context_exchange_chunks(attn_metadata, num_tokens, dp_sizes)
-            if core.comm is not None
-            else None
+            core._context_exchange_chunks(num_tokens, dp_sizes) if core.comm is not None else None
         )
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
