@@ -60,8 +60,6 @@ from .limits import MAX_NUM_TOKENS
 
 #: Logical decoder layers, all executed by every call.
 NUM_LAYERS = SUPPORTED_CONFIG["num_hidden_layers"]
-#: KV cache page size of the supported deployment.
-TOKENS_PER_BLOCK = 32
 
 LogitRows = Literal["all", "verification"] | None
 
@@ -354,6 +352,5 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
 __all__ = [
     "MAX_NUM_TOKENS",
     "NUM_LAYERS",
-    "TOKENS_PER_BLOCK",
     "BeamFullModelNvfp4Sm103Tp4",
 ]
