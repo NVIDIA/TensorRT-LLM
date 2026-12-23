@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -195,6 +196,49 @@ struct DiskFileHandle
     bool emergencyOverflow = false;
     bool emergencyCountedInCore = true;
 
+    // Per-file in-flight operation lease guarded by opMutex (leaf lock, never nested with core/pool locks).
+    // Retirement sets retired=true under opMutex so tryAcquireOp() and markRetired() serialize atomically.
+    mutable std::mutex opMutex;
+    mutable std::condition_variable opCv;
+    size_t activeOps = 0;
+
+    [[nodiscard]] bool tryAcquireOp() noexcept
+    {
+        std::lock_guard<std::mutex> lock(opMutex);
+        if (retired.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        ++activeOps;
+        return true;
+    }
+
+    void releaseOp() noexcept
+    {
+        bool idle = false;
+        {
+            std::lock_guard<std::mutex> lock(opMutex);
+            assert(activeOps > 0);
+            idle = (--activeOps == 0);
+        }
+        if (idle)
+        {
+            opCv.notify_all();
+        }
+    }
+
+    void markRetired() noexcept
+    {
+        std::lock_guard<std::mutex> lock(opMutex);
+        retired.store(true, std::memory_order_release);
+    }
+
+    void waitOpsIdle() const noexcept
+    {
+        std::unique_lock<std::mutex> lock(opMutex);
+        opCv.wait(lock, [this]() { return activeOps == 0; });
+    }
+
     DiskFileHandle(int fdIn, uint64_t genIn, std::shared_ptr<DiskWriteBehindInstance> instIn, bool ownsFdIn) noexcept
         : fd(fdIn)
         , fileGeneration(genIn)
@@ -207,6 +251,71 @@ struct DiskFileHandle
 
     DiskFileHandle(DiskFileHandle const&) = delete;
     DiskFileHandle& operator=(DiskFileHandle const&) = delete;
+};
+
+//! Move-only RAII lease keeping DiskFileHandle::activeOps > 0 across one in-flight callback, worker piece, or syscall.
+class DiskFileOpLease
+{
+public:
+    DiskFileOpLease() noexcept = default;
+
+    ~DiskFileOpLease() noexcept
+    {
+        reset();
+    }
+
+    DiskFileOpLease(DiskFileOpLease&& other) noexcept
+        : mHandle(std::move(other.mHandle))
+    {
+    }
+
+    DiskFileOpLease& operator=(DiskFileOpLease&& other) noexcept
+    {
+        if (this != &other)
+        {
+            reset();
+            mHandle = std::move(other.mHandle);
+        }
+        return *this;
+    }
+
+    DiskFileOpLease(DiskFileOpLease const&) = delete;
+    DiskFileOpLease& operator=(DiskFileOpLease const&) = delete;
+
+    [[nodiscard]] static DiskFileOpLease tryAcquire(std::shared_ptr<DiskFileHandle> handle) noexcept
+    {
+        if (handle != nullptr && handle->tryAcquireOp())
+        {
+            return DiskFileOpLease(std::move(handle));
+        }
+        return {};
+    }
+
+    void reset() noexcept
+    {
+        if (auto handle = std::move(mHandle))
+        {
+            handle->releaseOp();
+        }
+    }
+
+    [[nodiscard]] DiskFileHandle const* handle() const noexcept
+    {
+        return mHandle.get();
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept
+    {
+        return mHandle != nullptr;
+    }
+
+private:
+    explicit DiskFileOpLease(std::shared_ptr<DiskFileHandle> handle) noexcept
+        : mHandle(std::move(handle))
+    {
+    }
+
+    std::shared_ptr<DiskFileHandle> mHandle;
 };
 
 //! Key identifying one page slot within a specific open file generation.
@@ -779,9 +888,13 @@ struct DiskIoTransfer
     CompleteCallback onComplete;
     DestroyCallback onDestroy;
     DiskInFlightUntrackedNodeSet inFlightUntrackedNodes;
+    std::vector<DiskFileOpLease> fileOpLeases;
+    bool fileOpsAcquired = false;
 
     [[nodiscard]] size_t numTasks() const noexcept;
     void unlinkInFlightUntracked(bool notifyWaiters = true) noexcept;
+    [[nodiscard]] bool acquireFileOps() noexcept;
+    void releaseFileOps() noexcept;
     void finish() noexcept;
     void wait() const noexcept;
 };
@@ -816,6 +929,7 @@ public:
     size_t setMaxWriters(size_t maxWriters) noexcept;
     [[nodiscard]] DiskIoWriteCapStats writeCapStats(bool reset) noexcept;
     void waitIdle() noexcept;
+    void waitFileIdle(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
 
     //! Testing only: make the next \p count queue push operations throw std::bad_alloc to exercise inline fallback.
     void injectQueuePushFailuresForTesting(uint64_t count) noexcept;
@@ -856,6 +970,9 @@ private:
         std::chrono::steady_clock::duration minDelay{0};
 
         // Flush-piece payload (only populated when kind == QueueKind::kFlush).
+        // Declare flushOpLease before flushSlot/flushPage so destruction releases StagedDiskPage
+        // before decrementing DiskFileHandle::activeOps.
+        DiskFileOpLease flushOpLease;
         std::shared_ptr<DiskPageSlotState> flushSlot;
         std::shared_ptr<StagedDiskPage> flushPage;
         uint64_t flushSeq = 0;

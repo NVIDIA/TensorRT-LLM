@@ -672,10 +672,12 @@ void DiskWriteBehindCore::retireFile(std::shared_ptr<DiskFileHandle> const& hand
     {
         return;
     }
+    // Atomically mark retired under handle->opMutex so tryAcquireOp() cannot start a new lease
+    // after retireFile() returns, while never nesting opMutex with mPageMutex.
+    handle->markRetired();
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(mPageMutex);
-        handle->retired.store(true, std::memory_order_release);
         DiskPageKey const startKey{handle->fd, handle->fileGeneration, std::numeric_limits<ssize_t>::min()};
         for (auto it = mPages.lower_bound(startKey);
              it != mPages.end() && it->first.fd == handle->fd && it->first.fileGeneration == handle->fileGeneration;
@@ -2706,9 +2708,14 @@ void DiskWriteBehindCore::waitSlotReadable(int fd, ssize_t pos) noexcept
 bool DiskWriteBehindCore::readPageSync(int fd, ssize_t pos, void* dst, ssize_t numBytes) noexcept
 {
     auto handle = resolveFileHandle(fd);
-    if (handle != nullptr && handle->retired.load(std::memory_order_acquire))
+    DiskFileOpLease opLease;
+    if (handle != nullptr)
     {
-        return false;
+        opLease = DiskFileOpLease::tryAcquire(handle);
+        if (!opLease)
+        {
+            return false;
+        }
     }
     if (!hasTrackedState())
     {
@@ -2829,6 +2836,24 @@ bool DiskWriteBehindCore::readPageSync(int fd, ssize_t pos, void* dst, ssize_t n
 bool DiskWriteBehindCore::writePageSync(std::shared_ptr<DiskPageSlotState> const& slot, int fd, uint64_t fileGeneration,
     ssize_t pos, void const* src, ssize_t numBytes, uint64_t submitOrder) noexcept
 {
+    auto opHandle = (slot != nullptr && slot->fileHandle != nullptr) ? slot->fileHandle : resolveFileHandle(fd);
+    if (opHandle != nullptr && fileGeneration != 0 && opHandle->fileGeneration != fileGeneration)
+    {
+        opHandle.reset();
+    }
+    DiskFileOpLease opLease;
+    if (opHandle != nullptr)
+    {
+        opLease = DiskFileOpLease::tryAcquire(opHandle);
+        if (!opLease)
+        {
+            if (slot != nullptr)
+            {
+                cancelPreparedWrite(slot, /*markFailed=*/false, submitOrder);
+            }
+            return false;
+        }
+    }
     if (slot == nullptr && !hasTrackedState())
     {
         bool const ok = !takeInjectedDiskWriteFailure() && diskWriteAll(fd, pos, src, numBytes);
@@ -3186,9 +3211,85 @@ void DiskIoTransfer::unlinkInFlightUntracked(bool notifyWaiters) noexcept
     inFlightUntrackedNodes.unlinkAll(notifyWaiters);
 }
 
+bool DiskIoTransfer::acquireFileOps() noexcept
+{
+    if (fileOpsAcquired)
+    {
+        return true;
+    }
+    auto addUnique = [this](std::shared_ptr<DiskFileHandle> const& handle) noexcept -> bool
+    {
+        if (handle == nullptr)
+        {
+            return true;
+        }
+        for (auto const& existing : fileOpLeases)
+        {
+            if (existing.handle() == handle.get())
+            {
+                return true;
+            }
+        }
+        auto lease = DiskFileOpLease::tryAcquire(handle);
+        if (!lease)
+        {
+            return false;
+        }
+        try
+        {
+            fileOpLeases.push_back(std::move(lease));
+        }
+        catch (std::exception const&)
+        {
+            return false;
+        }
+        return true;
+    };
+
+    bool okAcquire = true;
+    if (isRead)
+    {
+        for (auto const& r : reads)
+        {
+            if (!addUnique(r.fileHandle))
+            {
+                okAcquire = false;
+                break;
+            }
+        }
+    }
+    else
+    {
+        for (auto const& w : writes)
+        {
+            auto const& handle
+                = w.fileHandle != nullptr ? w.fileHandle : (w.slot != nullptr ? w.slot->fileHandle : w.fileHandle);
+            if (!addUnique(handle))
+            {
+                okAcquire = false;
+                break;
+            }
+        }
+    }
+    if (!okAcquire)
+    {
+        fileOpLeases.clear();
+        return false;
+    }
+    fileOpsAcquired = true;
+    return true;
+}
+
+void DiskIoTransfer::releaseFileOps() noexcept
+{
+    fileOpLeases.clear();
+    fileOpsAcquired = false;
+}
+
 DiskIoTransfer::~DiskIoTransfer()
 {
     unlinkInFlightUntracked(/*notifyWaiters=*/true);
+    releaseFileOps();
     if (writeBehind != nullptr)
     {
         size_t const unconsumed = unconsumedStagingBytes.exchange(0, std::memory_order_acq_rel);
@@ -3210,6 +3311,9 @@ size_t DiskIoTransfer::numTasks() const noexcept
 
 void DiskIoTransfer::finish() noexcept
 {
+    // Release per-file operation leases once all worker pieces have finished touching caller buffers and fds,
+    // before invoking onComplete or waking waiters so external holders of completed transfers never pin activeOps.
+    releaseFileOps();
     if (!ok.load(std::memory_order_acquire))
     {
         TLLM_LOG_ERROR(isRead ? "[kvCacheManagerV2Utils] async disk-to-host copy failed.\n"
@@ -3416,6 +3520,17 @@ void DiskIoPoolCore::waitIdle() noexcept
     mIdleCv.wait(lock, [this] { return mInFlight == 0; });
 }
 
+void DiskIoPoolCore::waitFileIdle(std::shared_ptr<DiskFileHandle> const& handle) noexcept
+{
+    if (handle == nullptr)
+    {
+        waitIdle();
+        return;
+    }
+    purgeRetiredFlushes();
+    handle->waitOpsIdle();
+}
+
 void DiskIoPoolCore::injectQueuePushFailuresForTesting(uint64_t count) noexcept
 {
     mInjectedQueuePushFailures.store(count, std::memory_order_relaxed);
@@ -3478,6 +3593,30 @@ void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noe
     size_t const tasks = transfer->numTasks();
     if (tasks == 0 || transfer->numBytes <= 0)
     {
+        transfer->remaining.store(0, std::memory_order_release);
+        transfer->finish();
+        return;
+    }
+
+    if (!transfer->acquireFileOps())
+    {
+        if (!transfer->isRead && mWriteBehind != nullptr)
+        {
+            size_t const unconsumed = transfer->unconsumedStagingBytes.exchange(0, std::memory_order_acq_rel);
+            if (unconsumed > 0)
+            {
+                mWriteBehind->unreserveStaging(transfer->stagedInstance, unconsumed);
+            }
+            for (auto const& w : transfer->writes)
+            {
+                if (w.slot != nullptr)
+                {
+                    mWriteBehind->cancelPreparedWrite(w.slot, /*markFailed=*/false, transfer->submitOrder);
+                }
+            }
+        }
+        transfer->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+        transfer->ok.store(false, std::memory_order_release);
         transfer->remaining.store(0, std::memory_order_release);
         transfer->finish();
         return;
@@ -4260,11 +4399,20 @@ void DiskIoPoolCore::runStageTaskWorker(std::list<Piece>& node) noexcept
             if (published)
             {
                 auto flushSlot = w.slot;
+                auto flushFileHandle = flushSlot->fileHandle != nullptr ? flushSlot->fileHandle : w.fileHandle;
+                DiskFileOpLease flushLease;
+                bool fileRetired = false;
+                if (flushFileHandle != nullptr)
+                {
+                    flushLease = DiskFileOpLease::tryAcquire(flushFileHandle);
+                    fileRetired = !flushLease;
+                }
                 // Repurpose the existing list node into kFlush and splice it (or drop if retiring) BEFORE running
                 // transfer->finish() so an onComplete callback that calls discardPages()+purgeRetiredFlushes() sees
                 // the queued flush immediately and never deadlocks waiting on pendingFlushQueueOps.
                 auto& p = node.front();
                 p.kind = QueueKind::kFlush;
+                p.flushOpLease = std::move(flushLease);
                 p.flushSlot = flushSlot;
                 p.flushPage = std::move(page);
                 p.flushSeq = w.writeSeq;
@@ -4276,6 +4424,7 @@ void DiskIoPoolCore::runStageTaskWorker(std::list<Piece>& node) noexcept
                 p.minDelay = std::chrono::steady_clock::duration{0};
                 p.transfer.reset();
                 bool spliced = false;
+                if (!fileRetired)
                 {
                     std::lock_guard<std::mutex> lock(mMutex);
                     if (!isFlushSlotRetired(flushSlot.get()))
@@ -4379,8 +4528,16 @@ void DiskIoPoolCore::runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& t
                 = mWriteBehind->publishStagedPage(w.slot, w.writeSeq, page, /*reserveFlushQueueOp=*/true);
             if (published)
             {
-                bool flushQueued = false;
+                auto flushFileHandle = w.slot->fileHandle != nullptr ? w.slot->fileHandle : w.fileHandle;
+                DiskFileOpLease flushLease;
                 bool retired = false;
+                if (flushFileHandle != nullptr)
+                {
+                    flushLease = DiskFileOpLease::tryAcquire(flushFileHandle);
+                    retired = !flushLease;
+                }
+                bool flushQueued = false;
+                if (!retired)
                 {
                     std::lock_guard<std::mutex> lock(mMutex);
                     if (isFlushSlotRetired(w.slot.get()))
@@ -4395,6 +4552,7 @@ void DiskIoPoolCore::runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& t
                             Piece fp;
                             fp.kind = QueueKind::kFlush;
                             fp.queued = std::chrono::steady_clock::now();
+                            fp.flushOpLease = std::move(flushLease);
                             fp.flushSlot = w.slot;
                             fp.flushPage = page;
                             fp.flushSeq = w.writeSeq;
@@ -4412,6 +4570,7 @@ void DiskIoPoolCore::runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& t
                 if (retired)
                 {
                     page.reset();
+                    flushLease.reset();
                     mWriteBehind->releasePendingFlushQueueOp(w.slot);
                 }
                 else if (flushQueued)
@@ -4422,12 +4581,21 @@ void DiskIoPoolCore::runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& t
                 }
                 else
                 {
+                    // Re-acquire lease if it had been moved into temporary fp before push_back threw.
+                    if (flushFileHandle != nullptr && !flushLease)
+                    {
+                        flushLease = DiskFileOpLease::tryAcquire(flushFileHandle);
+                    }
                     mWriteBehind->releasePendingFlushQueueOp(w.slot);
                     // Runs on the caller thread (not a pool worker), so pool workers remain free to drain reads.
                     // Keep the published staged copy alive while attempting an inline flush so a double failure
                     // (flush queue OOM + pwrite error) never drops the valid new copy or exposes stale disk bytes.
-                    runFlushInline(w.slot, w.writeSeq, page);
+                    if (flushFileHandle == nullptr || flushLease)
+                    {
+                        runFlushInline(w.slot, w.writeSeq, page);
+                    }
                     page.reset();
+                    flushLease.reset();
                 }
             }
             page.reset();

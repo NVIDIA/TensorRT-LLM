@@ -149,6 +149,11 @@ void promoteBackgroundDiskWrites(BackgroundDiskWrites const& writes) noexcept;
 //! The pool is process-wide, so this also waits for other managers' pieces.
 void waitForDiskIo() noexcept;
 
+//! Drain only the retired file \p handle: purges queued retired flushes and waits until all callbacks, worker pieces,
+//! and synchronous operations referencing \p handle have finished, without blocking on unrelated files' I/O.
+//! Falls back to waitForDiskIo() when \p handle is null.
+void waitForDiskFileIo(std::shared_ptr<DiskFileHandle> const& handle) noexcept;
+
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
 CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;

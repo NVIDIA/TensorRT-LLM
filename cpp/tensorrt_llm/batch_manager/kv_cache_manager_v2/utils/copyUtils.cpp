@@ -83,6 +83,7 @@ struct SyncHostToDiskData
     ssize_t numBytes = 0;
     uint64_t submitOrder = 0;
     DiskInFlightUntrackedNodeSet inFlightUntrackedNodes;
+    std::vector<DiskFileOpLease> fileOpLeases;
 
     void unlinkInFlightUntracked(bool notifyWaiters = true) noexcept
     {
@@ -114,6 +115,7 @@ struct SyncDiskToHostData
 {
     std::vector<SyncDiskToHostTask> tasks;
     ssize_t numBytes = 0;
+    std::vector<DiskFileOpLease> fileOpLeases;
 };
 
 struct SyncDiskToDiskTask
@@ -133,6 +135,7 @@ struct SyncDiskToDiskData
     ssize_t numBytes = 0;
     uint64_t submitOrder = 0;
     DiskInFlightUntrackedNodeSet inFlightUntrackedNodes;
+    std::vector<DiskFileOpLease> fileOpLeases;
 
     void unlinkInFlightUntracked(bool notifyWaiters = true) noexcept
     {
@@ -308,6 +311,7 @@ bool cancelDiskTransfer(
         }
     }
     transfer->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+    transfer->releaseFileOps();
     transfer->ok.store(false, std::memory_order_release);
     if (transfer->ticket != 0 && flags != nullptr)
     {
@@ -839,6 +843,21 @@ void waitForDiskIo() noexcept
     }
 }
 
+void waitForDiskFileIo(std::shared_ptr<DiskFileHandle> const& handle) noexcept
+{
+    if (handle == nullptr)
+    {
+        waitForDiskIo();
+        return;
+    }
+    if (asyncDiskIo())
+    {
+        diskIoPool().waitFileIdle(handle);
+        return;
+    }
+    handle->waitOpsIdle();
+}
+
 void configureAsyncDiskIo(size_t numThreads) noexcept
 {
     static std::mutex mutex;
@@ -921,6 +940,28 @@ void appendDistinctHandle(std::vector<std::pair<int, std::shared_ptr<DiskFileHan
         }
     }
     list.emplace_back(key, handle);
+}
+
+bool acquireUniqueFileOpLease(std::vector<DiskFileOpLease>& leases, std::shared_ptr<DiskFileHandle> const& handle)
+{
+    if (handle == nullptr)
+    {
+        return true;
+    }
+    for (auto const& existing : leases)
+    {
+        if (existing.handle() == handle.get())
+        {
+            return true;
+        }
+    }
+    auto lease = DiskFileOpLease::tryAcquire(handle);
+    if (!lease)
+    {
+        return false;
+    }
+    leases.push_back(std::move(lease));
+    return true;
 }
 } // namespace
 
@@ -1014,6 +1055,16 @@ CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize
             }
         }
         registerUntrackedNodesForBatch(wb, *data, data->submitOrder, &matchSyncDiskToDiskPos, untrackedDstHandles);
+        for (auto const& t : data->tasks)
+        {
+            if (!acquireUniqueFileOpLease(data->fileOpLeases, t.srcFileHandle)
+                || !acquireUniqueFileOpLease(data->fileOpLeases, t.dstFileHandle))
+            {
+                data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+                rollbackPrepared();
+                return CUDA_ERROR_UNKNOWN;
+            }
+        }
 
         CUresult const result = cuStreamAddCallback(stream, hostFnDiskToDiskCopy, data.get(), 0);
         if (result == CUDA_SUCCESS)
@@ -1081,8 +1132,18 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
                         task.src.pos, std::move(pin), srcCache.lastGen, srcCache.lastHandle});
                 }
             }
+            if (!transfer->acquireFileOps())
+            {
+                return CUDA_ERROR_UNKNOWN;
+            }
             transfer->numBytes = numBytes;
-            return launchDiskTransfer(std::move(transfer), stream);
+            bool submitted = false;
+            CUresult const result = launchDiskTransfer(transfer, stream, &submitted);
+            if (result != CUDA_SUCCESS && !submitted)
+            {
+                transfer->releaseFileOps();
+            }
+            return result;
         }
 
         ResolvedFileCache srcCache;
@@ -1104,6 +1165,10 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
         for (auto const& task : tasks)
         {
             srcCache.resolve(wb, task.src.fd);
+            if (!acquireUniqueFileOpLease(data->fileOpLeases, srcCache.lastHandle))
+            {
+                return CUDA_ERROR_UNKNOWN;
+            }
             data->tasks.push_back(SyncDiskToHostTask{task.dst, task.src, srcCache.lastHandle});
         }
         CUresult const result = cuStreamAddCallback(stream, hostFnDiskToHostCopy, data.get(), 0);
@@ -1307,6 +1372,18 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
 
             registerUntrackedNodesForBatch(
                 wb, *transfer, transfer->submitOrder, &matchTransferWritePos, untrackedHandles);
+            if (!transfer->acquireFileOps())
+            {
+                size_t const unconsumed = transfer->unconsumedStagingBytes.exchange(0, std::memory_order_acq_rel);
+                if (unconsumed > 0)
+                {
+                    wb.unreserveStaging(transfer->stagedInstance, unconsumed);
+                }
+                transfer->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+                transfer->releaseFileOps();
+                rollbackPrepared();
+                return CUDA_ERROR_UNKNOWN;
+            }
 
             if (isBackground)
             {
@@ -1336,6 +1413,7 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                     wb.unreserveStaging(transfer->stagedInstance, unconsumed);
                 }
                 transfer->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+                transfer->releaseFileOps();
                 rollbackPrepared();
             }
             return result;
@@ -1388,6 +1466,15 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
             }
         }
         registerUntrackedNodesForBatch(wb, *data, data->submitOrder, &matchSyncHostToDiskPos, untrackedHandles);
+        for (auto const& t : data->tasks)
+        {
+            if (!acquireUniqueFileOpLease(data->fileOpLeases, t.fileHandle))
+            {
+                data->unlinkInFlightUntracked(/*notifyWaiters=*/true);
+                rollbackPrepared();
+                return CUDA_ERROR_UNKNOWN;
+            }
+        }
 
         CUresult const result = cuStreamAddCallback(stream, hostFnHostToDiskCopy, data.get(), 0);
         if (result == CUDA_SUCCESS)

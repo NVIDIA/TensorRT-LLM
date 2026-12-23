@@ -661,7 +661,7 @@ void DiskSlotPool::destroy()
         // registration can insert zombie slots and any blocked waiters wake immediately, while
         // keeping the fd open via shared ownership until every callback/worker drops its ref.
         retireDiskWriteBehindFile(mFileHandle);
-        waitForDiskIo();
+        waitForDiskFileIo(mFileHandle);
         discardDiskWriteBehindPages(mFd, 0, mFileGeneration);
         unregisterDiskWriteBehindFile(mFd, mFileGeneration);
         mFileHandle.reset();
