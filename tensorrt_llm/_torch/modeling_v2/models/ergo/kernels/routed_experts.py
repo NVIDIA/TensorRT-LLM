@@ -44,6 +44,7 @@ _GATHER_WARP = 6
 _THREADS = 32 * 7
 #: Named barrier of the epilogue warps (0 is the CTA barrier).
 _EPI_BAR = 1
+_RANK_BAR = 2
 #: L2 eviction hint for the streamed expert weights (CacheHintSm90::EVICT_FIRST).
 _EVICT_FIRST = 0x12F0000000000000
 #: Spin iterations before a waiting FC2 gather traps (a hang would otherwise be silent).
@@ -425,6 +426,7 @@ class ErgoRoutedExpertsKernel:
         max_stages: bound of the shared-memory ring (the stage count is what fits, at most this).
         smem_capacity: shared memory per SM in bytes (default: the SM100 family's).
         enable_pdl: enable programmatic dependent launch and its grid synchronization.
+        early_tma: let the weight warp start loading as soon as the tile table is complete.
     """
 
     def __init__(
@@ -438,6 +440,7 @@ class ErgoRoutedExpertsKernel:
         smem_capacity: int | None = None,
         *,
         enable_pdl: bool,
+        early_tma: bool = False,
     ) -> None:
         assert n_tile in SUPPORTED_N_TILES, n_tile
         assert 2 <= local_experts <= 64 and local_experts % 2 == 0, local_experts
@@ -446,6 +449,8 @@ class ErgoRoutedExpertsKernel:
         )
         assert max_rows * TOP_K < (1 << 16), "a packed tile keeps the first route row in 16 bits"
         self.enable_pdl = enable_pdl
+        self.early_tma = early_tma
+        self.rank_warps = _THREADS // 32 - int(early_tma)
         self.n_tile = n_tile
         self.local = local_experts
         self.max_rows = max_rows
@@ -711,7 +716,7 @@ class ErgoRoutedExpertsKernel:
         """The tile tables of this launch in shared memory, the same in every CTA (deterministic). Route
         positions are expert-major; within an expert, slot-major (k) and token order within a slot. A
         tile is ``n_tile`` consecutive positions of one expert. CTA 0 also writes ``e2p[t * 8 + k]`` (the
-        route's position, -1 for another rank's expert). Ends with a CTA barrier."""
+        route's position, -1 for another rank's expert)."""
         L = self.local
         lay = self.route
         cnt = rbase + lay["cnt"]
@@ -791,10 +796,37 @@ class ErgoRoutedExpertsKernel:
                 )
                 j += 1
         _bar_sync(0, _THREADS)
-        # 4. ranks: warp w takes slots w and w + 7; tokens in groups of 32 lanes, in order
+        # Weight TMA only reads the tile table. The remaining warps rank the eight slots.
+        if const_expr(self.early_tma):
+            if warp != _TMA_WARP:
+                worker = cutlass.select_(warp > _TMA_WARP, warp - Int32(1), warp)
+                self._rank(
+                    cnt,
+                    estart,
+                    toks,
+                    ids_addr,
+                    e2p_addr,
+                    num_tokens,
+                    local_offset,
+                    bid,
+                    lane,
+                    worker,
+                )
+                _bar_sync(_RANK_BAR, _THREADS - 32)
+        else:
+            self._rank(
+                cnt, estart, toks, ids_addr, e2p_addr, num_tokens, local_offset, bid, lane, warp
+            )
+            _bar_sync(0, _THREADS)
+
+    @cute.jit
+    def _rank(
+        self, cnt, estart, toks, ids_addr, e2p_addr, num_tokens, local_offset, bid, lane, warp
+    ):
+        L = self.local
         lt = _lanemask_lt()
         for kk in cutlass.range_constexpr(2):
-            k = warp + 7 * kk
+            k = warp + self.rank_warps * kk
             if k < TOP_K:
                 g0 = Int32(0)
                 while g0 < num_tokens:
@@ -825,7 +857,6 @@ class ErgoRoutedExpertsKernel:
                         if valid & (bid == 0):
                             _stg_b32(e2p_addr + (Int64(t) * TOP_K + Int64(k)) * 4, Int32(-1))
                     g0 += 32
-        _bar_sync(0, _THREADS)
 
     @cute.jit
     def _tile(self, rbase: Int32, c: Int32):
@@ -1235,12 +1266,14 @@ ErgoRoutedExpertsKernel.kernel.set_name_prefix(
 
 
 def _compile_routed_experts(
-    n_tile: int, local_experts: int, max_rows: int, enable_pdl: bool
+    n_tile: int, local_experts: int, max_rows: int, enable_pdl: bool, *, early_tma: bool = False
 ) -> Callable:
     """Compile the launcher for one load-time shape bucket."""
     from cutlass.cute.runtime import make_fake_stream
 
-    kernel = ErgoRoutedExpertsKernel(n_tile, local_experts, max_rows, enable_pdl=enable_pdl)
+    kernel = ErgoRoutedExpertsKernel(
+        n_tile, local_experts, max_rows, enable_pdl=enable_pdl, early_tma=early_tma
+    )
     a = Int64(1 << 20)
     return cute.compile(
         kernel,
@@ -1273,27 +1306,43 @@ class DecodeExpertPlan:
     arrival on each active tile resets both of its counters for the next launch.
     """
 
-    small: Callable
+    small: Callable | None
     large: Callable
     num_sms: int
     local_experts: int
     counters: torch.Tensor
     prefill: bool = False
+    max_rows: int = _LARGE_ROWS
 
     @classmethod
     def build(
-        cls, device: torch.device, local_experts: int, *, enable_pdl: bool, prefill: bool = False
+        cls,
+        device: torch.device,
+        local_experts: int,
+        *,
+        enable_pdl: bool,
+        prefill: bool = False,
+        balanced_rows: int | None = None,
     ) -> DecodeExpertPlan:
-        """Compile both row buckets and reserve their shared tile counters before capture."""
+        """Balanced verification always uses the same 16-row tile as its slot assignment."""
+        balanced = balanced_rows is not None
+        max_rows = balanced_rows if balanced_rows is not None else _LARGE_ROWS
+        if not 0 < max_rows <= _LARGE_ROWS or (balanced and prefill):
+            raise ValueError("Invalid balanced verification plan")
         with torch.cuda.device(device):
-            tiles = max_tiles_for(_LARGE_ROWS, local_experts, _LARGE_TILE)
+            tiles = max_tiles_for(max_rows, local_experts, _LARGE_TILE)
             return cls(
-                _compile_routed_experts(_SMALL_TILE, local_experts, _SMALL_ROWS, enable_pdl),
-                _compile_routed_experts(_LARGE_TILE, local_experts, _LARGE_ROWS, enable_pdl),
+                None
+                if balanced
+                else _compile_routed_experts(_SMALL_TILE, local_experts, _SMALL_ROWS, enable_pdl),
+                _compile_routed_experts(
+                    _LARGE_TILE, local_experts, max_rows, enable_pdl, early_tma=balanced
+                ),
                 torch.cuda.get_device_properties(device).multi_processor_count,
                 local_experts,
                 torch.zeros((2, tiles), dtype=torch.int32, device=device),
                 prefill,
+                max_rows,
             )
 
     def routed_rows(
@@ -1311,10 +1360,12 @@ class DecodeExpertPlan:
         tokens, hidden = xq.shape
         routes = ids.numel()
         device = xq.device
-        if not 0 < tokens <= _LARGE_ROWS:
-            raise ValueError(f"Expected 1 to {_LARGE_ROWS} expert input rows, got {tokens}")
+        if not 0 < tokens <= self.max_rows:
+            raise ValueError(f"Expected 1 to {self.max_rows} expert input rows, got {tokens}")
         launcher, tile = (
-            (self.small, _SMALL_TILE) if tokens <= _SMALL_ROWS else (self.large, _LARGE_TILE)
+            (self.small, _SMALL_TILE)
+            if self.small is not None and tokens <= _SMALL_ROWS
+            else (self.large, _LARGE_TILE)
         )
         tiles = max_tiles_for(tokens, self.local_experts, tile)
         counters = self.counters

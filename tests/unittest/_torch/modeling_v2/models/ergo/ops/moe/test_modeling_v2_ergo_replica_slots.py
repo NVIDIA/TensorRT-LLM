@@ -77,7 +77,7 @@ def test_balanced_slots(
     if tokens == 45:
         ids[:] = torch.arange(248, 256, device=device)
     elif tokens == 63:
-        # Rank seven can hand off seven tiles. Expert 255 needs eight, 225 needs four.
+        # Rank seven can hand off three tiles. Expert 255 needs four, 225 needs two.
         ids[:] = torch.tensor([0, 32, 64, 96, 128, 160, 192, 255], device=device)
         t = torch.arange(tokens, device=device)
         ids[t, t % 7] = (224 + t % 2).int()

@@ -902,7 +902,7 @@ class BalancedSlotPlan:
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
             return cls(
                 cute.compile(
-                    _BalancedSlots(), Int64(0), Int64(0), Int32(1), Int32(0), Int32(8), stream
+                    _BalancedSlots(), Int64(0), Int64(0), Int32(1), Int32(0), Int32(16), stream
                 )
             )
 
@@ -913,7 +913,7 @@ class BalancedSlotPlan:
             Int64(slots.data_ptr()),
             Int32(ids.numel()),
             Int32(rank),
-            Int32(8 if ids.shape[0] <= 64 else 16),
+            Int32(16),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
         return slots
