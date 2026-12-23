@@ -98,8 +98,10 @@ class ErgoDSparkWorker(DSparkWorker):
         spec_config = cast("DSparkDecodingConfig", self.spec_config)
         return (
             self.mapping is not None
-            and self.mapping.tp_size == 16
-            and self._tp_sample_mapping is None
+            and (
+                (self.mapping.tp_size == 16 and self._tp_sample_mapping is None)
+                or (self.mapping.tp_size == 8 and self._tp_sample_mapping is self.mapping)
+            )
             and spec_config is not None
             and spec_config.use_ancestral_draft_sampling
             and spec_config.max_draft_len == 8
@@ -295,6 +297,7 @@ class ErgoDSparkWorker(DSparkWorker):
         logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
         sampler = self._ancestral_sampler
+        proposals = None
         if (
             sampler is not None
             and not self._ancestral_override_enabled
@@ -307,7 +310,7 @@ class ErgoDSparkWorker(DSparkWorker):
             and self._samples_block_ancestrally(draft_model, spec_metadata)
         ):
             gen_logits = self.maybe_gather_sharded_draft_logits(gen_logits, spec_metadata)
-            tokens = sampler.sample(
+            proposals = sampler.sample(
                 gen_logits,
                 inputs["first_prev_tokens"],
                 draft_model.markov_w1,
@@ -315,19 +318,20 @@ class ErgoDSparkWorker(DSparkWorker):
                 spec_metadata,
                 self._draft_sampling_params(spec_metadata, 0, batch_size),
             )
-            if tokens is not None:
-                spec_metadata.draft_probs_last_dim = gen_logits.shape[-1]
-                return tokens, gen_logits.shape[-1]
-        proposals, vocab = super()._sample_block_draft_tokens(
-            draft_model,
-            gen_logits,
-            gen_hidden_states,
-            inputs,
-            spec_metadata,
-            num_contexts,
-            batch_size,
-            logits_refined=logits_refined,
-        )
+        if proposals is None:
+            proposals, vocab = super()._sample_block_draft_tokens(
+                draft_model,
+                gen_logits,
+                gen_hidden_states,
+                inputs,
+                spec_metadata,
+                num_contexts,
+                batch_size,
+                logits_refined=logits_refined,
+            )
+        else:
+            vocab = gen_logits.shape[-1]
+            spec_metadata.draft_probs_last_dim = vocab
         if (
             self._tp_sample_mapping is not None
             and self.spec_config.use_ancestral_draft_sampling
@@ -349,14 +353,13 @@ class ErgoDSparkWorker(DSparkWorker):
         self.enable_int32_accept_counts("Ergo")
         draft_model._dflash_block_store = ergo_ctxkv.block_store
 
-    def enable_ergo_draft(self, draft_model: nn.Module) -> bool:
-        """Bind the single-request TP16 Ergo drafter's generation operations at load time."""
-        bind = getattr(draft_model, "set_draft_projection_binder", None)
-        if bind is None:
+    @staticmethod
+    def _supports_ergo_draft(draft_model: nn.Module, tp_size: int) -> bool:
+        if not callable(getattr(draft_model, "set_draft_projection_binder", None)):
             return False
         mapping = draft_model.model_config.mapping
         if (
-            mapping.tp_size != 16
+            mapping.tp_size != tp_size
             or mapping.enable_attention_dp
             or draft_model.model_config.torch_dtype != torch.bfloat16
             or draft_model.dflash_attention_backend != "TRTLLM"
@@ -369,13 +372,33 @@ class ErgoDSparkWorker(DSparkWorker):
             or getattr(draft_model, "fc", None) is not None
         ):
             return False
-        from . import ergo_ctxkv, ergo_draft_book
+        return True
+
+    def prepare_tp8_draft(self, draft_model: nn.Module) -> bool:
+        """Check the TP8 shape and provision the reversible fused reductions before voting."""
+        return (
+            not torch.are_deterministic_algorithms_enabled()
+            and os.environ.get("FORCE_DETERMINISTIC") != "1"
+            and self._supports_ergo_draft(draft_model, 8)
+            and self.enable_fused_ar_norm(draft_model)
+        )
+
+    def bind_tp_draft(self, draft_model: nn.Module) -> None:
+        """Shard the drafter's input projection before loading its weights."""
         from .ergo_draft_projections import bind_projections
 
-        bind(bind_projections)
+        draft_model.set_draft_projection_binder(bind_projections)
+        self.enable_attention_pdl(draft_model, get_env_enable_pdl())
+
+    def enable_ergo_draft(self, draft_model: nn.Module) -> bool:
+        """Bind the single-request TP16 Ergo drafter's generation operations at load time."""
+        if not self._supports_ergo_draft(draft_model, 16):
+            return False
+        from . import ergo_ctxkv, ergo_draft_book
+
+        self.bind_tp_draft(draft_model)
         draft_model._dflash_decode_table = ergo_ctxkv.decode_table
         self.enable_fused_ar_norm(draft_model)
-        self.enable_attention_pdl(draft_model, get_env_enable_pdl())
         self.enable_lean_glue(draft_model)
         self.enable_fused_drafter_inputs(ergo_draft_book.gen_prepare_a)
         self.enable_ergo_kv(draft_model)

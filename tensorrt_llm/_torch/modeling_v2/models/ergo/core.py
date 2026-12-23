@@ -1099,7 +1099,7 @@ class LayerTarget:
                         L.norm2,
                         eps,
                         expert_join_sms,
-                        **join_options,
+                        **attn_opts,
                     )
                     expert_input = (data, scales)
                 else:

@@ -40,7 +40,7 @@ _VOCAB = 262144
 _DIM = 256
 _STEPS = 8
 _TP = 16
-_MAX_DP_ROWS = 12
+_MAX_BATCH_ROWS = 12
 _TIMEOUT = CommTimeout("ErgoFilteredMarkov", 20)
 
 
@@ -92,7 +92,7 @@ class FilteredMarkovSampler:
         self.device = device
         self.pdl = pdl
         self.distributed = buffers is not None
-        if not 1 <= max_rows <= (1 if self.distributed else _MAX_DP_ROWS):
+        if not 1 <= max_rows <= (1 if self.distributed else _MAX_BATCH_ROWS):
             raise ValueError("Unsupported batch limit for the Markov sampler")
         self.max_rows = max_rows
         self.buffers = buffers
@@ -122,16 +122,20 @@ class FilteredMarkovSampler:
         from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
         from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
-        if mapping.tp_size != _TP or mapping.world_size != _TP:
+        tp8 = (
+            mapping.tp_size == 8
+            and not mapping.enable_attention_dp
+            and mapping.tp_group_shares_requests
+        )
+        if mapping.world_size != mapping.tp_size or not (tp8 or mapping.tp_size == _TP):
             return None
+        replicated = tp8 or mapping.enable_attention_dp
         comm = TpMnnvlMemory.get_comm(mapping)
         vote = None
         try:
             usable = (
                 IS_CUTLASS_DSL_AVAILABLE
-                and not (
-                    mapping.enable_attention_dp and torch.are_deterministic_algorithms_enabled()
-                )
+                and not (replicated and torch.are_deterministic_algorithms_enabled())
                 and _supported_weights(w1, w2)
                 and torch.cuda.get_device_capability(w1.device) == (10, 3)
             )
@@ -145,8 +149,8 @@ class FilteredMarkovSampler:
                     usable = False
             capable = (
                 usable
-                # Attention-DP ranks own different requests. Each rank must project its own full rows.
-                and not mapping.enable_attention_dp
+                # The sharded bias kernel requires 16 ranks serving the same requests.
+                and not replicated
                 and not mpi_disabled()
                 and mapping.is_multi_node()
                 and MnnvlMemory.supports_mnnvl()
@@ -157,7 +161,7 @@ class FilteredMarkovSampler:
             ranks = comm.allgather(vote)
         if None in ranks:
             raise RuntimeError("Unexpected error preparing the Markov sampler on a peer")
-        if [r[0] for r in ranks] != list(range(_TP)) or not all(r[1] for r in ranks):
+        if [r[0] for r in ranks] != list(range(mapping.tp_size)) or not all(r[1] for r in ranks):
             return None
 
         pdl = all(r[3] for r in ranks)
@@ -174,7 +178,7 @@ class FilteredMarkovSampler:
                     pdl,
                     buffers,
                     mapping.tp_rank if buffers else 0,
-                    max_rows=_MAX_DP_ROWS if mapping.enable_attention_dp else 1,
+                    max_rows=10 if tp8 else (_MAX_BATCH_ROWS if replicated else 1),
                 )
                 compiled = True
             except (
