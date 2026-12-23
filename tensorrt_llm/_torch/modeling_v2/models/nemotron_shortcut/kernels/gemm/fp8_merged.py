@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..rubin_tcgen05 import is_sm107, tuned_fp8_gemm_sm107
+
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 from ..dense.ptx_math import ENABLE_PDL
@@ -165,16 +167,19 @@ def _cublas_rescale_split(
     rows = packed.shape[0]
     n_tot = weight.shape[0]
     unit = _unit_scale_f32(packed.device)
-    raw = torch.ops.trtllm.cublas_scaled_mm(
-        packed,
-        weight.t(),
-        scale_a=unit,
-        scale_b=unit,
-        bias=None,
-        out_dtype=torch.float32,
-        output_buffer_kind=0,
-        group=None,
-    )
+    if is_sm107(packed.device):
+        raw = tuned_fp8_gemm_sm107(packed, weight, unit, unit, torch.float32)
+    else:
+        raw = torch.ops.trtllm.cublas_scaled_mm(
+            packed,
+            weight.t(),
+            scale_a=unit,
+            scale_b=unit,
+            bias=None,
+            out_dtype=torch.float32,
+            output_buffer_kind=0,
+            group=None,
+        )
     out0 = torch.empty((rows, split_out), dtype=out_dtype, device=packed.device)
     out1 = torch.empty((rows, n_tot - split_out), dtype=out_dtype, device=packed.device)
     pdl = ENABLE_PDL
@@ -741,7 +746,8 @@ def run_merged_fp8(
     ):
         return None
     if x_fp8 is not None:
-        if rows <= CUBLAS_RESCALE_MAX_ROWS:
+        max_rescale_rows = 2048 if is_sm107(x.device) else CUBLAS_RESCALE_MAX_ROWS
+        if rows <= max_rescale_rows:
             return _cublas_rescale_split(
                 x_fp8, weight, input_scale, ws0, scales_rel, split_out, x.dtype
             )

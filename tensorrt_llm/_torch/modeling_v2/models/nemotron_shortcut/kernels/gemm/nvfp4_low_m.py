@@ -16,12 +16,13 @@ send their partial sums of those rows into its shared memory (``st.async`` count
 barrier), and it adds the cluster's partials in rank order; ``alpha`` multiplies the sum and one
 rounding to BF16 follows.
 
-Warp 0 streams weight tiles and scales by TMA before ``griddepcontrol.wait`` and prefetches later
-tiles into L2. Warp 1 allocates tensor memory and issues the MMA instructions. Warps 2-7 load the
-projection scalars, zero activation stages, wait on ``griddepcontrol``, quantize BF16 rows, and
-store swizzled E2M1 codes and E4M3 scales. Warps 4-7 then drain the accumulator and store the
-output. Only ``x`` is read after the wait; weights, weight scales, activation scale, and ``alpha``
-must not change in the prior kernel.
+Warps: 0 streams the CTA's weight tiles and scales by TMA before ``griddepcontrol.wait`` (tiles past
+the shared-memory ring are prefetched into L2 and copied as stages free up); 1 allocates tensor
+memory and issues the MMAs; 2-7 read the projection's two scalars, zero the activation stages,
+then after the dependency wait load the BF16 rows, quantize each 16-value block and store the E2M1
+codes in the 128-byte swizzle the MMA reads and the E4M3 scales in the 128x4 scale atom; 4-7 then
+drain the accumulator and store the output. Only ``x`` is read after the wait: the weights, their
+scales, the activation scale and ``alpha`` must not be written by the kernel launched just before.
 """
 
 from __future__ import annotations
@@ -41,10 +42,20 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr
-from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import s2t_copy
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm.logger import logger
 
-from ..dense.act_quant import padded_rows, padded_scale_cols, sf_offset
-from ..dense.ptx_math import ENABLE_PDL
+from ..dense.act_quant import padded_rows, padded_scale_cols
+from ..rubin_tcgen05 import (
+    blockscaled_gemm,
+    is_sm107,
+    make_blockscaled_tiled_mma,
+    nvfp4_gemm_fast,
+    s2t_copy_arch,
+    sm107_cute_dsl_fp4_enabled,
+    tmem_alloc_cols,
+    tmem_sf_cols,
+)
 
 TILE_M = 128  # weight rows per CTA (the MMA's M)
 TILE_K = 256  # K per stage: one 128-byte row of E2M1 codes per weight or activation row
@@ -58,10 +69,14 @@ QUANT_WARP0 = 2
 EPI_WARP0 = 4
 QUANT_THREADS = THREADS - 32 * QUANT_WARP0
 EPI_THREADS = 128
+TMEM_COLS = 64
+SFA_COL = 32  # tensor-memory columns: accumulator 0..tile_n-1, then the two scale operands
+SFB_COL = 48
 TILE_NS = (8, 16, 32, 64)
 KSPLITS = (1, 2, 4, 8)
 MAX_STAGES = 12
 DEFAULT_STAGES = 6  # the untuned ring of a single-wave split; deeper rings are AutoTuner candidates
+LOAD_ROUND = 4  # activation blocks each quantizer thread has in flight at once
 
 
 # ------------------------------------------------------------------------------------------------
@@ -274,33 +289,13 @@ def _st_shared_v4_f32(addr, a, b, c, d):
 
 
 def _st_async_v4(addr, a, b, c, d, bar):
-    """Store four FP32 values into a peer CTA's shared memory and count on ``bar``."""
+    """Four FP32 values into a peer CTA's shared memory, counted on the peer's barrier ``bar``
+    (both cluster addresses)."""
     cute.arch.inline_ptx(
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32"
         " [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}}, [{$r5}];",
         read_only_args=[Int32(addr), Float32(a), Float32(b), Float32(c), Float32(d), Int32(bar)],
     )
-
-
-@dsl_user_op
-def _try_wait_cluster(mbar, parity, *, loc=None, ip=None):
-    """Try-wait on a local mbarrier completed by peer CTAs' st.async with cluster acquire scope."""
-    done = Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [mbar.toint(loc=loc, ip=ip).ir_value(), Int32(parity).ir_value(loc=loc, ip=ip)],
-            "{\n\t.reg .pred p;\n\t"
-            "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], $2;\n\t"
-            "selp.u32 $0, 1, 0, p;\n\t}",
-            "=r,r,r,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-    return done != Int32(0)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -309,7 +304,8 @@ def _try_wait_cluster(mbar, parity, *, loc=None, ip=None):
 
 
 class Nvfp4LowMKernel:
-    """Block-scaled NVFP4 low-M GEMM kernel specialized by tile, K-split, and ring depth."""
+    """One specialization: ``n_pad`` weight rows (a multiple of 128), K, ``tile_n``, ``ksplit``
+    and the ring's stages."""
 
     def __init__(
         self,
@@ -323,19 +319,32 @@ class Nvfp4LowMKernel:
         debug,
         act=False,
         prequant=False,
+        tile_k=None,
     ):
-        if n_pad % TILE_M or k % 64 or tile_n not in TILE_NS or ksplit not in KSPLITS:
+        tk = tile_k_for(k) if tile_k is None else int(tile_k)
+        if (
+            n_pad % TILE_M
+            or k % 64
+            or tk not in (128, 256)
+            or tile_n not in TILE_NS
+            or ksplit not in KSPLITS
+        ):
             raise ValueError(
-                f"unsupported NVFP4 low-M shape {n_pad}x{k} tile {tile_n} split {ksplit}"
+                f"unsupported NVFP4 low-M shape {n_pad}x{k} tile {tile_n} split {ksplit} tk {tk}"
             )
         self.n_pad = n_pad
         self.k = k
         self.tile_n = tile_n
+        self.tile_k = tk
+        self.k_blocks = tk // SF_VEC
+        self.k_row_bytes = tk // 2
+        self.sf_stage_bytes = SFB_ROWS * self.k_blocks
+        self.sm107 = is_sm107()
         self.tmem_cols = 128 if tile_n > 32 else 64
         self.sfa_col = 64 if tile_n > 32 else 32
         self.sfb_col = 80 if tile_n > 32 else 48
         self.ksplit = ksplit
-        self.k_tiles = -(-k // TILE_K)
+        self.k_tiles = -(-k // tk)
         if ksplit > self.k_tiles:
             raise ValueError("every rank of the K split needs at least one K tile")
         self.base, self.extra = divmod(self.k_tiles, ksplit)
@@ -348,11 +357,11 @@ class Nvfp4LowMKernel:
         self.act = act
         self.prequant = prequant
         self.cta_group = tcgen05.CtaGroup.ONE
-        self.b_stage_bytes = tile_n * ROW_BYTES
+        self.b_stage_bytes = tile_n * self.k_row_bytes
 
     def _setup(self):
-        tiler = (TILE_M, self.tile_n, TILE_K)
-        self.tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+        tiler = (TILE_M, self.tile_n, self.tile_k)
+        self.tiled_mma = make_blockscaled_tiled_mma(
             self.ab_dtype,
             self.ab_dtype,
             self.major,
@@ -361,9 +370,10 @@ class Nvfp4LowMKernel:
             SF_VEC,
             self.cta_group,
             (TILE_M, self.tile_n),
+            sm107=self.sm107,
         )
         # The MMA warp sets fields of its TiledMma; the epilogue reads its own, unmodified copy.
-        self.tiled_mma_epi = sm100_utils.make_blockscaled_trivial_tiled_mma(
+        self.tiled_mma_epi = make_blockscaled_tiled_mma(
             self.ab_dtype,
             self.ab_dtype,
             self.major,
@@ -372,8 +382,9 @@ class Nvfp4LowMKernel:
             SF_VEC,
             self.cta_group,
             (TILE_M, self.tile_n),
+            sm107=self.sm107,
         )
-        self.tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
+        self.tiled_mma_sfb = make_blockscaled_tiled_mma(
             self.ab_dtype,
             self.ab_dtype,
             self.major,
@@ -382,6 +393,7 @@ class Nvfp4LowMKernel:
             SF_VEC,
             self.cta_group,
             (TILE_M, SFB_ROWS),
+            sm107=self.sm107,
         )
         self.cluster_layout_vmnk = cute.tiled_divide(
             cute.make_layout((1, 1, 1)), (self.tiled_mma.thr_id.shape,)
@@ -396,8 +408,27 @@ class Nvfp4LowMKernel:
             self.tiled_mma, tiler, SF_VEC, self.stages
         )
         self.sfb_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
-            self.tiled_mma_sfb, (TILE_M, SFB_ROWS, TILE_K), SF_VEC, self.stages
+            self.tiled_mma_sfb, (TILE_M, SFB_ROWS, self.tile_k), SF_VEC, self.stages
         )
+        sfa_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
+            self.tiled_mma,
+            tiler,
+            SF_VEC,
+            cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0)),
+        )
+        sfb_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
+            self.tiled_mma,
+            tiler,
+            SF_VEC,
+            cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0)),
+        )
+        sfa_cols = tmem_sf_cols(sfa_tmem_layout, self.sf_dtype)
+        sfb_cols = tmem_sf_cols(sfb_tmem_layout, self.sf_dtype)
+        acc_cols = 64 if self.tile_n > 32 else 32
+        self.sfa_col = acc_cols
+        self.sfb_col = acc_cols + sfa_cols
+        total_cols = self.sfb_col + sfb_cols
+        self.tmem_cols = tmem_alloc_cols(total_cols, sm107=self.sm107)
 
     @cute.jit
     def __call__(
@@ -408,7 +439,7 @@ class Nvfp4LowMKernel:
         y_addr: Int64,
         scale_addr: Int64,
         alpha_addr: Int64,
-        x_sf_or_dq_addr: Int64,
+        dq_addr: Int64,
         ds_addr: Int64,
         table_addr: Int64,
         rows: Int32,
@@ -429,7 +460,7 @@ class Nvfp4LowMKernel:
             a_op,
             a,
             a_smem_layout,
-            (TILE_M, self.tile_n, TILE_K),
+            (TILE_M, self.tile_n, self.tile_k),
             self.tiled_mma,
             self.cluster_layout_vmnk.shape,
         )
@@ -438,7 +469,7 @@ class Nvfp4LowMKernel:
             a_op,
             sfa,
             sfa_smem_layout,
-            (TILE_M, self.tile_n, TILE_K),
+            (TILE_M, self.tile_n, self.tile_k),
             self.tiled_mma,
             self.cluster_layout_vmnk.shape,
             internal_type=cutlass.Int16,
@@ -465,7 +496,7 @@ class Nvfp4LowMKernel:
             y_addr,
             scale_addr,
             alpha_addr,
-            x_sf_or_dq_addr,
+            dq_addr,
             ds_addr,
             table_addr,
             rows,
@@ -498,7 +529,7 @@ class Nvfp4LowMKernel:
         y_addr: Int64,
         scale_addr: Int64,
         alpha_addr: Int64,
-        x_sf_or_dq_addr: Int64,
+        dq_addr: Int64,
         ds_addr: Int64,
         table_addr: Int64,
         rows: Int32,
@@ -630,7 +661,7 @@ class Nvfp4LowMKernel:
                     t0,
                     n_local,
                     x_addr,
-                    x_sf_or_dq_addr,
+                    dq_addr,
                     rows,
                 )
             else:
@@ -645,7 +676,7 @@ class Nvfp4LowMKernel:
                     n_local,
                     x_addr,
                     sf_scale,
-                    x_sf_or_dq_addr,
+                    dq_addr,
                     ds_addr,
                     rows,
                     x_stride,
@@ -693,10 +724,11 @@ class Nvfp4LowMKernel:
         w_base: Int64,
         sfw_base: Int64,
     ):
-        """Stream weight tiles and scales into SMEM and prefetch remaining tiles into L2."""
+        """Weights and scales do not depend on the previous kernel: the first ring's worth goes to
+        shared memory and the rest of the CTA's slice into L2 before any wait."""
         thr_mma = tiled_mma.get_slice(0)
         a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
-        gA = cute.local_tile(mA_mkl, (TILE_M, TILE_K), (None, None, None))
+        gA = cute.local_tile(mA_mkl, (TILE_M, self.tile_k), (None, None, None))
         tAsA, tAgA = cpasync.tma_partition(
             tma_atom_a,
             0,
@@ -704,7 +736,7 @@ class Nvfp4LowMKernel:
             cute.group_modes(sA, 0, 3),
             cute.group_modes(thr_mma.partition_A(gA), 0, 3),
         )
-        gSFA = cute.local_tile(mSFA_mkl, (TILE_M, TILE_K), (None, None, None))
+        gSFA = cute.local_tile(mSFA_mkl, (TILE_M, self.tile_k), (None, None, None))
         tAsSFA, tAgSFA = cpasync.tma_partition(
             tma_atom_sfa,
             0,
@@ -729,18 +761,18 @@ class Nvfp4LowMKernel:
             # The tiles past the ring: one bulk prefetch per weight row and one for their scales.
             lane = cute.arch.lane_idx()
             row_bytes = Int64(self.k // 2)
-            start = Int64(t0 + Stages) * ROW_BYTES
-            nbytes = cutlass.min(Int64(n_local - Stages) * ROW_BYTES, row_bytes - start)
+            start = Int64(t0 + Stages) * self.k_row_bytes
+            nbytes = cutlass.min(Int64(n_local - Stages) * self.k_row_bytes, row_bytes - start)
             for r in cutlass.range(lane, TILE_M, 32, unroll=1):
                 _prefetch_l2(w_base + (Int64(mt) * TILE_M + r) * row_bytes + start, Int32(nbytes))
             if lane == 0:
                 sf_row_block = Int64(TILE_M) * Int64(self.k // SF_VEC)
-                sf_start = Int64(t0 + Stages) * (TILE_M * BLOCKS)
+                sf_start = Int64(t0 + Stages) * (TILE_M * self.k_blocks)
                 sf_bytes = cutlass.min(
-                    Int64(n_local - Stages) * (TILE_M * BLOCKS), sf_row_block - sf_start
+                    Int64(n_local - Stages) * (TILE_M * self.k_blocks), sf_row_block - sf_start
                 )
                 _prefetch_l2(sfw_base + Int64(mt) * sf_row_block + sf_start, Int32(sf_bytes))
-        if cutlass.const_expr(self.use_pdl and self.early_trigger):
+        if cutlass.const_expr(self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
         for i in cutlass.range(Stages, n_local, unroll=1):
             s = i % Stages
@@ -780,15 +812,16 @@ class Nvfp4LowMKernel:
         cute.arch.mbarrier_arrive(tmem_bar)
         cute.arch.relinquish_tmem_alloc_permit()
         tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, tmem_base_smem_ptr)
+        tiler = (TILE_M, self.tile_n, self.tile_k)
         tCtSFA_layout = blockscaled_utils.make_tmem_layout_sfa(
             tiled_mma,
-            tiled_mma.shape_mnk,
+            tiler,
             SF_VEC,
             cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
         )
         tCtSFB_layout = blockscaled_utils.make_tmem_layout_sfb(
             tiled_mma,
-            tiled_mma.shape_mnk,
+            tiler,
             SF_VEC,
             cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
         )
@@ -798,8 +831,12 @@ class Nvfp4LowMKernel:
         tCtSFB = cute.make_tensor(
             cute.recast_ptr(tmem_ptr + self.sfb_col, dtype=self.sf_dtype), tCtSFB_layout
         )
-        copy_sfa, tCsSFA_s2t, tCtSFA_s2t = s2t_copy(sSFA, tCtSFA, self.cta_group, self.sf_dtype)
-        copy_sfb, tCsSFB_s2t, tCtSFB_s2t = s2t_copy(sSFB, tCtSFB, self.cta_group, self.sf_dtype)
+        copy_sfa, tCsSFA_s2t, tCtSFA_s2t = s2t_copy_arch(
+            sSFA, tCtSFA, self.cta_group, self.sf_dtype, sm107=self.sm107
+        )
+        copy_sfb, tCsSFB_s2t, tCtSFB_s2t = s2t_copy_arch(
+            sSFB, tCtSFB, self.cta_group, self.sf_dtype, sm107=self.sm107
+        )
         num_kphases = cute.size(tCrA, mode=[2])
         tCtAcc = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
         Stages = self.stages
@@ -812,14 +849,14 @@ class Nvfp4LowMKernel:
             cute.copy(copy_sfa, tCsSFA_s2t[(None, None, None, None, s)], tCtSFA_s2t)
             cute.copy(copy_sfb, tCsSFB_s2t[(None, None, None, None, s)], tCtSFB_s2t)
             for kp in cutlass.range(num_kphases, unroll_full=True):
-                tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
-                tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
-                cute.gemm(
+                blockscaled_gemm(
                     tiled_mma,
                     tCtAcc,
                     tCrA[(None, None, kp, s)],
+                    tCtSFA[(None, None, kp)],
                     tCrB[(None, None, kp, s)],
-                    tCtAcc,
+                    tCtSFB[(None, None, kp)],
+                    sm107=self.sm107,
                 )
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
             with cute.arch.elect_one():
@@ -847,18 +884,20 @@ class Nvfp4LowMKernel:
         """Zero the activation ring stages, wait for x, then pipeline stage-by-stage quantization."""
         Stages = self.stages
         b_bytes = Stages * self.b_stage_bytes
-        if rows < self.tile_n or cutlass.const_expr(self.k % TILE_K != 0):
+        k_blocks = self.k_blocks
+        if rows < self.tile_n or cutlass.const_expr(self.k % self.tile_k != 0):
             for off in cutlass.range(qt * 16, b_bytes, QUANT_THREADS * 16, unroll=1):
                 _st_shared_v4_zero(sb_base + off)
-        for off in cutlass.range(qt * 16, Stages * SF_STAGE_BYTES, QUANT_THREADS * 16, unroll=1):
+        for off in cutlass.range(
+            qt * 16, Stages * self.sf_stage_bytes, QUANT_THREADS * 16, unroll=1
+        ):
             _st_shared_v4_zero(sfb_base + off)
         _bar_sync(1, QUANT_THREADS)
         rcp_sf_scale = _rcp_approx_ftz(sf_scale)
         rcp_six = _rcp_approx_ftz(Float32(6.0))
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-        stage_total = rows * BLOCKS
-        stage_rounds = (self.tile_n * BLOCKS + QUANT_THREADS - 1) // QUANT_THREADS
+        cute.arch.griddepcontrol_wait()
+        stage_total = rows * k_blocks
+        stage_rounds = (self.tile_n * k_blocks + QUANT_THREADS - 1) // QUANT_THREADS
         vals = cute.make_rmem_tensor(cute.make_layout((stage_rounds, 8), stride=(8, 1)), Int32)
         for i in cutlass.range(n_local, unroll=1):
             s = i % Stages
@@ -867,9 +906,9 @@ class Nvfp4LowMKernel:
             for r in cutlass.range_constexpr(stage_rounds):
                 f = qt + r * QUANT_THREADS
                 if f < stage_total:
-                    m = f // BLOCKS
-                    jb = f % BLOCKS
-                    k0 = (t0 + i) * TILE_K + jb * SF_VEC
+                    m = f // k_blocks
+                    jb = f % k_blocks
+                    k0 = (t0 + i) * self.tile_k + jb * SF_VEC
                     if k0 < self.k:
                         src = x_addr + (Int64(m) * Int64(x_stride) + Int64(k0)) * 2
                         v0, v1, v2, v3 = _ld_global_v4(src)
@@ -885,19 +924,28 @@ class Nvfp4LowMKernel:
             for r in cutlass.range_constexpr(stage_rounds):
                 f = qt + r * QUANT_THREADS
                 if f < stage_total:
-                    m = f // BLOCKS
-                    jb = f % BLOCKS
-                    k0 = (t0 + i) * TILE_K + jb * SF_VEC
-                    chunk = (jb // 2) ^ (m % 8)
+                    m = f // k_blocks
+                    jb = f % k_blocks
+                    k0 = (t0 + i) * self.tile_k + jb * SF_VEC
+                    if cutlass.const_expr(self.tile_k == 128):
+                        chunk = (jb // 2) ^ ((m // 2) % 4)
+                    else:
+                        chunk = (jb // 2) ^ (m % 8)
                     dst = (
                         sb_base
                         + s * self.b_stage_bytes
-                        + (m // 8) * 1024
-                        + (m % 8) * ROW_BYTES
+                        + m * self.k_row_bytes
                         + chunk * 16
                         + (jb % 2) * 8
                     )
-                    sf_dst = sfb_base + s * SF_STAGE_BYTES + sf_offset(m, jb, BLOCKS)
+                    sf_dst = (
+                        sfb_base
+                        + s * self.sf_stage_bytes
+                        + (jb // 4) * 512
+                        + (m % 32) * 16
+                        + (m // 32) * 4
+                        + (jb % 4)
+                    )
                     if k0 < self.k:
                         lo, hi, sf = _quantize_block(
                             vals[r, 0],
@@ -921,7 +969,7 @@ class Nvfp4LowMKernel:
                             _st_global_u8(
                                 ds_addr + Int64(m) * (self.k // SF_VEC) + Int64(k0 // SF_VEC), sf
                             )
-                    elif cutlass.const_expr(self.k % TILE_K != 0):
+                    elif cutlass.const_expr(self.k % self.tile_k != 0):
                         _st_shared_v2(dst, Int32(0), Int32(0))
                         _st_shared_u8(sf_dst, Int32(0))
             _fence_proxy_async_smem()
@@ -948,9 +996,9 @@ class Nvfp4LowMKernel:
             for off in cutlass.range(qt * 16, b_bytes, QUANT_THREADS * 16, unroll=1):
                 _st_shared_v4_zero(sb_base + off)
             _bar_sync(1, QUANT_THREADS)
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-        chunks_per_row = ROW_BYTES // 16  # 8 16-byte chunks per 256-K row
+        cute.arch.griddepcontrol_wait()
+        chunks_per_row = self.k_row_bytes // 16
+        sf_vecs = self.sf_stage_bytes // 16
         stage_chunks = rows * chunks_per_row
         stage_rounds = (self.tile_n * chunks_per_row + QUANT_THREADS - 1) // QUANT_THREADS
         vals = cute.make_rmem_tensor(cute.make_layout((stage_rounds, 4), stride=(4, 1)), Int32)
@@ -965,35 +1013,35 @@ class Nvfp4LowMKernel:
                 if f < stage_chunks:
                     m = f // chunks_per_row
                     c = f % chunks_per_row
-                    src = xq_addr + Int64(m) * row_bytes_total + Int64(t * ROW_BYTES + c * 16)
+                    src = (
+                        xq_addr + Int64(m) * row_bytes_total + Int64(t * self.k_row_bytes + c * 16)
+                    )
                     v0, v1, v2, v3 = _ld_global_v4(src)
                     vals[r, 0] = v0
                     vals[r, 1] = v1
                     vals[r, 2] = v2
                     vals[r, 3] = v3
-            # 128x4 swizzled scales for rows < 128 occupy 2048 contiguous bytes per 256-K stage.
             sf0 = Int32(0)
             sf1 = Int32(0)
             sf2 = Int32(0)
             sf3 = Int32(0)
-            if qt < (SF_STAGE_BYTES // 16):
-                sf0, sf1, sf2, sf3 = _ld_global_v4(xsf_addr + Int64(t * SF_STAGE_BYTES + qt * 16))
+            if qt < sf_vecs:
+                sf0, sf1, sf2, sf3 = _ld_global_v4(
+                    xsf_addr + Int64(t * self.sf_stage_bytes + qt * 16)
+                )
             for r in cutlass.range_constexpr(stage_rounds):
                 f = qt + r * QUANT_THREADS
                 if f < stage_chunks:
                     m = f // chunks_per_row
                     c = f % chunks_per_row
-                    swiz_c = c ^ (m % 8)
-                    dst = (
-                        sb_base
-                        + s * self.b_stage_bytes
-                        + (m // 8) * 1024
-                        + (m % 8) * ROW_BYTES
-                        + swiz_c * 16
-                    )
+                    if cutlass.const_expr(self.tile_k == 128):
+                        swiz_c = c ^ ((m // 2) % 4)
+                    else:
+                        swiz_c = c ^ (m % 8)
+                    dst = sb_base + s * self.b_stage_bytes + m * self.k_row_bytes + swiz_c * 16
                     _st_shared_v4(dst, vals[r, 0], vals[r, 1], vals[r, 2], vals[r, 3])
-            if qt < (SF_STAGE_BYTES // 16):
-                _st_shared_v4(sfb_base + s * SF_STAGE_BYTES + qt * 16, sf0, sf1, sf2, sf3)
+            if qt < sf_vecs:
+                _st_shared_v4(sfb_base + s * self.sf_stage_bytes + qt * 16, sf0, sf1, sf2, sf3)
             _fence_proxy_async_smem()
             cute.arch.mbarrier_arrive(b_full + s)
 
@@ -1014,7 +1062,11 @@ class Nvfp4LowMKernel:
         table_addr: Int64,
         rows: Int32,
     ):
-        """Drain the accumulator, reduce cluster partials if split, and store BF16 outputs."""
+        """The accumulator, one weight row per thread, stored scaled. With a K split, rank ``r``
+        finishes rows ``[r R, r R + R)`` (``R = 128 / ksplit``): every other rank sends its partial
+        sums of those rows into ``r``'s mailbox (one slot per sender rank), ``r`` puts its own in
+        its slot, and ``r``'s epilogue threads add the slots in rank order, times alpha, one BF16
+        rounding."""
         share = TILE_M // self.ksplit
         if cutlass.const_expr(self.ksplit > 1):
             if epi_tid == 0:
@@ -1069,8 +1121,7 @@ class Nvfp4LowMKernel:
                     _st_shared_v4_f32(slot + j * 4, rAcc[j], rAcc[j + 1], rAcc[j + 2], rAcc[j + 3])
             # This rank's own partials are in its slot, the peers' have landed.
             _bar_sync(2, EPI_THREADS)
-            while not _try_wait_cluster(mail, 0):
-                pass
+            cute.arch.mbarrier_wait(mail, 0)
             rank_stride = share * self.tile_n * 4
             for idx in cutlass.range(epi_tid, rows * share, EPI_THREADS, unroll=1):
                 j = idx // share
@@ -1095,7 +1146,9 @@ class Nvfp4LowMKernel:
 
 
 Nvfp4LowMKernel.kernel.set_name_prefix(
-    Nvfp4LowMKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    Nvfp4LowMKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
 )
 
 
@@ -1109,6 +1162,24 @@ def _num_sms():
     return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
+@functools.lru_cache(maxsize=None)
+def _smem_per_block():
+    return int(
+        torch.cuda.get_device_properties(torch.cuda.current_device()).shared_memory_per_block_optin
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _smem_per_sm():
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return int(getattr(props, "shared_memory_per_multiprocessor", _smem_per_block()))
+
+
+@functools.lru_cache(maxsize=None)
+def _tmem_cols_per_sm():
+    return 576 if is_sm107() else 512
+
+
 #: Shared memory one CTA may take, what one SM holds, and the CTAs an SM can hold at most (threads
 #: and tensor-memory columns); every resident CTA also reserves 1 KB of the SM's shared memory.
 SMEM_PER_CTA = 227 << 10
@@ -1116,66 +1187,87 @@ SMEM_PER_SM = 228 << 10
 MAX_CTAS_PER_SM = 8
 
 
-def _smem_bytes(tile_n, local, stages, ksplit=2):
-    """Return total shared memory bytes required by one CTA."""
-    stage_bytes = TILE_M * ROW_BYTES + TILE_M * BLOCKS + tile_n * ROW_BYTES + SF_STAGE_BYTES
+def tile_k_for(k: int) -> int:
+    return 128 if (k % TILE_K != 0 and k % 128 == 0) else TILE_K
+
+
+def _smem_bytes(tile_n, local, stages, ksplit=2, tile_k=TILE_K):
+    """Shared memory of one CTA: the barriers (padded to the weight ring's 1 KB alignment), the
+    staged weight/scale/activation ring, and the cluster reduction partials (when ksplit > 1)."""
+    row_bytes = tile_k // 2
+    blocks = tile_k // SF_VEC
+    sf_stage = SFB_ROWS * blocks
+    stage_bytes = TILE_M * row_bytes + TILE_M * blocks + tile_n * row_bytes + sf_stage
     part_bytes = tile_n * TILE_M * 4 if ksplit > 1 else 16
     return 1024 + stages * stage_bytes + part_bytes
 
 
-def _fits(tile_n, local, stages, ksplit=2):
-    return _smem_bytes(tile_n, local, stages, ksplit) <= SMEM_PER_CTA
+def _fits(tile_n, local, stages, ksplit=2, tile_k=TILE_K):
+    return _smem_bytes(tile_n, local, stages, ksplit, tile_k) <= (_smem_per_block() - 1024)
 
 
-def _ctas_per_sm(tile_n, local, stages, ksplit=2):
-    tmem_cap = 512 // (128 if tile_n > 32 else 64)
+def _ctas_per_sm(tile_n, local, stages, ksplit=2, tile_k=TILE_K):
+    tmem_cap = _tmem_cols_per_sm() // (128 if tile_n > 32 else 64)
     return min(
         MAX_CTAS_PER_SM,
         tmem_cap,
-        SMEM_PER_SM // (_smem_bytes(tile_n, local, stages, ksplit) + 1024),
+        _smem_per_sm() // (_smem_bytes(tile_n, local, stages, ksplit, tile_k) + 1024),
     )
 
 
-def _local_tiles(k, ksplit):
-    """Return the maximum K tiles assigned to one K-split rank."""
-    k_tiles = -(-k // TILE_K)
+def _local_tiles(k, ksplit, tile_k=None):
+    """The most K tiles one rank of the split takes."""
+    tk = tile_k_for(k) if tile_k is None else int(tile_k)
+    k_tiles = -(-k // tk)
     return -(-k_tiles // ksplit)
 
 
-def _deepest(tile_n, local, ksplit=2):
-    """Return the deepest ring stage count that fits a CTA's shared memory, or 0."""
+def _deepest(tile_n, local, ksplit=2, tile_k=TILE_K):
+    """The deepest weight ring of a CTA with ``local`` K tiles that fits its shared memory (0:
+    none)."""
     return next(
-        (s for s in range(min(local, MAX_STAGES), 0, -1) if _fits(tile_n, local, s, ksplit)), 0
+        (
+            s
+            for s in range(min(local, MAX_STAGES), 0, -1)
+            if _fits(tile_n, local, s, ksplit, tile_k)
+        ),
+        0,
     )
 
 
-def supported(n_pad: int, k: int, rows: int) -> bool:
-    """Return True when shape ``(n_pad, k, rows)`` fits the low-M kernel constraints."""
-    if n_pad <= 0 or k <= 0 or n_pad % TILE_M or k % 64 or not 1 <= rows <= TILE_NS[-1]:
+def supported(n_pad, k, rows, tile_k=None):
+    """Whole weight tiles, K in steps of 64, at most 64 rows, and a K split whose activation stages
+    fit one CTA's shared memory."""
+    if n_pad % TILE_M or k % 64 or not 1 <= rows <= TILE_NS[-1]:
         return False
+    tk = tile_k_for(k) if tile_k is None else int(tile_k)
     tile_n = next(t for t in TILE_NS if t >= rows)
-    k_tiles = -(-k // TILE_K)
+    k_tiles = -(-k // tk)
     widest = max(s for s in KSPLITS if s <= k_tiles)
-    return _fits(tile_n, _local_tiles(k, widest), 1, widest)
+    return _fits(tile_n, _local_tiles(k, widest, tk), 1, widest, tk)
 
 
-def default_tactic(n_pad: int, k: int, rows: int, max_ctas: int = 0) -> tuple[int, int, int]:
-    """Select default ``(tile_n, ksplit, stages)`` tactic respecting ``max_ctas`` for K-split."""
+def default_tactic(n_pad, k, rows, tile_k=None):
+    """(tile_n, ksplit, stages) before tuning: the smallest activation tile that holds the rows; a
+    short K stays on one CTA per weight tile (the cluster reduction would cost more than it
+    spreads); otherwise the K split whose CTAs all fit in one wave with a ring of up to
+    DEFAULT_STAGES, preferring every stage of a CTA resident in shared memory, then more CTAs. When
+    no K split fits one wave: the fewest waves, each CTA's K tiles plus a fixed cost of a few tiles
+    per wave, then the deeper ring; a ring of one stage only when no deeper one fits."""
+    tk = tile_k_for(k) if tile_k is None else int(tile_k)
     tile_n = next(t for t in TILE_NS if t >= rows)
     m_tiles = n_pad // TILE_M
-    k_tiles = -(-k // TILE_K)
+    k_tiles = -(-k // tk)
     if k_tiles <= 4:
         return tile_n, 1, k_tiles
     best = None
     for ksplit in KSPLITS:
         if ksplit > k_tiles:
             continue
+        local = _local_tiles(k, ksplit, tk)
+        stages = min(_deepest(tile_n, local, ksplit, tk), DEFAULT_STAGES)
         ctas = m_tiles * ksplit
-        if max_ctas > 0 and ksplit > 1 and ctas > max_ctas:
-            continue
-        local = _local_tiles(k, ksplit)
-        stages = min(_deepest(tile_n, local, ksplit), DEFAULT_STAGES)
-        if stages == 0 or ctas > _ctas_per_sm(tile_n, local, stages, ksplit) * _num_sms():
+        if stages == 0 or ctas > _ctas_per_sm(tile_n, local, stages, ksplit, tk) * _num_sms():
             continue
         key = (stages == local, ctas)
         if best is None or key > best[0]:
@@ -1186,30 +1278,27 @@ def default_tactic(n_pad: int, k: int, rows: int, max_ctas: int = 0) -> tuple[in
         for ksplit in KSPLITS:
             if ksplit > k_tiles:
                 continue
-            ctas = m_tiles * ksplit
-            if max_ctas > 0 and ksplit > 1 and ctas > max_ctas:
-                continue
-            local = _local_tiles(k, ksplit)
+            local = _local_tiles(k, ksplit, tk)
             for stages in dict.fromkeys(min(s, local) for s in rings):
-                if not _fits(tile_n, local, stages, ksplit):
+                if not _fits(tile_n, local, stages, ksplit, tk):
                     continue
-                slots = _ctas_per_sm(tile_n, local, stages, ksplit) * _num_sms()
-                waves = -(-ctas // slots)
+                slots = _ctas_per_sm(tile_n, local, stages, ksplit, tk) * _num_sms()
+                waves = -(-(m_tiles * ksplit) // slots)
                 key = (-waves * (local + 4), stages)
                 if best is None or key > best[0]:
                     best = (key, (tile_n, ksplit, stages))
     return best[1]
 
 
-def candidate_tactics(
-    n_pad: int, k: int, rows: int, max_ctas: int = 0
-) -> list[tuple[int, int, int]]:
-    """Return AutoTuner candidate tactics ``(tile_n, ksplit, stages)`` for this shape."""
+def candidate_tactics(n_pad, k, rows, max_ctas=0, tile_k=None):
+    """The tactics the AutoTuner times: the heuristic's, then every K split with rings of three
+    and six stages and the deepest ring that fits a CTA's shared memory."""
+    tk = tile_k_for(k) if tile_k is None else int(tile_k)
     tile_n = next(t for t in TILE_NS if t >= rows)
     m_tiles = n_pad // TILE_M
-    k_tiles = -(-k // TILE_K)
-    out: dict[tuple[int, int, int], None] = {}
-    d_t = default_tactic(n_pad, k, rows, max_ctas=max_ctas)
+    k_tiles = -(-k // tk)
+    out = {}
+    d_t = default_tactic(n_pad, k, rows, tk)
     if max_ctas <= 0 or m_tiles * d_t[1] <= max_ctas or d_t[1] == 1:
         out[d_t] = None
     for ksplit in KSPLITS:
@@ -1217,15 +1306,15 @@ def candidate_tactics(
             continue
         if max_ctas > 0 and ksplit > 1 and m_tiles * ksplit > max_ctas:
             continue
-        local = _local_tiles(k, ksplit)
+        local = _local_tiles(k, ksplit, tk)
         for stages in (
             min(2, local),
             min(3, local),
             min(4, local),
             min(6, local),
-            _deepest(tile_n, local, ksplit),
+            _deepest(tile_n, local, ksplit, tk),
         ):
-            if stages and _fits(tile_n, local, stages, ksplit):
+            if stages and _fits(tile_n, local, stages, ksplit, tk):
                 out[(tile_n, ksplit, stages)] = None
     return list(out) if out else [d_t]
 
@@ -1233,15 +1322,601 @@ def candidate_tactics(
 _COMPILED = {}
 
 
-def _key(
-    n_pad: int,
-    k: int,
-    tactic: tuple[int, int, int],
-    debug: bool,
-    act: bool = False,
-    prequant: bool = False,
+def _key(n_pad, k, tactic, debug, act=False, prequant=False, tile_k=None):
+    tk = tile_k_for(k) if tile_k is None else int(tile_k)
+    return (n_pad, k, tk, *tactic, get_env_enable_pdl(), debug, act, prequant)
+
+
+_ACT_TABLES = {}
+
+
+def activation_table(fn, name, device):
+    """``fn`` of every BF16 value, indexed by its bit pattern (int16 [65536]): an elementwise
+    activation the epilogue applies exactly as ``fn`` does. ``name`` identifies ``fn``."""
+    key = (name, device)
+    if key not in _ACT_TABLES:
+        bits = torch.arange(1 << 16, dtype=torch.int32, device=device).to(torch.int16)
+        table = fn(bits.view(torch.bfloat16))
+        assert table.dtype == torch.bfloat16 and table.shape == bits.shape
+        _ACT_TABLES[key] = table.contiguous().view(torch.int16)
+    return _ACT_TABLES[key]
+
+
+def nvfp4_low_m(
+    x,
+    weight,
+    weight_scale,
+    inverse_input_scale,
+    alpha,
+    *,
+    tactic=None,
+    debug=None,
+    act_table=None,
+    tile_k=None,
 ):
-    return (n_pad, k, *tactic, ENABLE_PDL, debug, act, prequant)
+    """``bf16(alpha * (fp4_quantize(x) @ weight.T))`` for BF16 ``x`` [M <= 32, K]: [M, N_pad].
+
+    ``weight`` [N_pad, K/2] uint8 (E2M1 pairs, element 0 in the low nibble), ``weight_scale``
+    the weight's 128x4-swizzled E4M3 bytes, ``inverse_input_scale`` and ``alpha`` one-element FP32
+    tensors. ``debug``: (codes [M, K/2] uint8, scales [M, K/16] uint8) tensors that receive the
+    kernel's quantized activation in the linear layout. ``act_table``: an ``activation_table``; the
+    output is then that activation of the BF16 projection.
+    """
+    assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16
+    rows, k = x.shape
+    n_pad = weight.shape[0]
+    tk = tile_k_for(k) if tile_k is None else int(tile_k)
+    assert x.stride(1) == 1 and x.stride(0) >= 0 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0
+    validate_weight_and_scales(
+        weight, weight_scale, alpha, x.device, k, inverse_input_scale=inverse_input_scale
+    )
+    validate_act_table(act_table, x.device)
+    assert supported(n_pad, k, rows, tk)
+    tactic = tuple(tactic) if tactic is not None else default_tactic(n_pad, k, rows, tk)
+    tile_n, ksplit, stages = tactic
+    assert rows <= tile_n
+    local = _local_tiles(k, ksplit, tk)
+    if not _fits(tile_n, local, max(1, min(stages, local, MAX_STAGES)), ksplit, tk):
+        raise ValueError("the NVFP4 low-M tactic needs more shared memory than a CTA has")
+    use_pdl = get_env_enable_pdl()
+    key = _key(n_pad, k, tactic, debug is not None, act_table is not None, False, tk)
+    out = torch.empty((rows, n_pad), dtype=torch.bfloat16, device=x.device)
+    dq, ds = debug if debug is not None else (out, out)
+    table = act_table if act_table is not None else out
+    args = (
+        gmem_ptr(weight, cutlass.Float4E2M1FN, 32),
+        gmem_ptr(weight_scale, cutlass.Float8E4M3FN, 16),
+        Int64(x.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(inverse_input_scale.data_ptr()),
+        Int64(alpha.data_ptr()),
+        Int64(dq.data_ptr()),
+        Int64(ds.data_ptr()),
+        Int64(table.data_ptr()),
+        Int32(rows),
+        Int32(x.stride(0)),
+        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+    fn = _COMPILED.get(key)
+    if fn is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("compile the NVFP4 low-M projection before CUDA graph capture")
+        kernel = Nvfp4LowMKernel(
+            n_pad,
+            k,
+            tile_n,
+            ksplit,
+            stages,
+            use_pdl,
+            True,
+            debug is not None,
+            act_table is not None,
+            False,
+            tile_k=tk,
+        )
+        fn = cute.compile(kernel, *args)
+        _COMPILED[key] = fn
+    fn(*args)
+    return out
+
+
+def nvfp4_preq_low_m(
+    x_q,
+    x_sf,
+    weight,
+    weight_scale,
+    alpha,
+    *,
+    tactic=None,
+    act_table=None,
+    tile_k=None,
+):
+    """``bf16(alpha * (x_q @ weight.T))`` for pre-quantized NVFP4 ``x_q`` [M <= 64, K/2] and
+    128x4-swizzled E4M3 ``x_sf`` (from ``act_quant`` / ``fp4_quantize``): [M, N_pad]."""
+    assert x_q.ndim == 2 and x_q.is_cuda and x_q.dtype == torch.uint8
+    rows = x_q.shape[0]
+    k = x_q.shape[1] * 2
+    n_pad = weight.shape[0]
+    tk = tile_k_for(k) if tile_k is None else int(tile_k)
+    validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
+    validate_act_table(act_table, x_q.device)
+    assert k % tk == 0 and x_q.is_contiguous() and x_sf.is_contiguous()
+    assert (
+        x_sf.is_cuda
+        and x_sf.device == x_q.device
+        and x_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and x_sf.numel() >= padded_rows(rows) * padded_scale_cols(k)
+    ), "x_sf is smaller than the required 128x4 swizzled scale buffer"
+    assert x_q.data_ptr() % 16 == 0 and x_sf.data_ptr() % 16 == 0 and supported(n_pad, k, rows, tk)
+    tactic = tuple(tactic) if tactic is not None else default_tactic(n_pad, k, rows, tk)
+    tile_n, ksplit, stages = tactic
+    assert rows <= tile_n
+    local = _local_tiles(k, ksplit, tk)
+    if not _fits(tile_n, local, max(1, min(stages, local, MAX_STAGES)), ksplit, tk):
+        raise ValueError("the NVFP4 prequant low-M tactic needs more shared memory than a CTA has")
+    use_pdl = get_env_enable_pdl()
+    key = _key(n_pad, k, tactic, False, act_table is not None, True, tk)
+    out = torch.empty((rows, n_pad), dtype=torch.bfloat16, device=x_q.device)
+    table = act_table if act_table is not None else out
+    args = (
+        gmem_ptr(weight, cutlass.Float4E2M1FN, 32),
+        gmem_ptr(weight_scale, cutlass.Float8E4M3FN, 16),
+        Int64(x_q.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(alpha.data_ptr()),
+        Int64(alpha.data_ptr()),
+        Int64(x_sf.data_ptr()),
+        Int64(out.data_ptr()),
+        Int64(table.data_ptr()),
+        Int32(rows),
+        Int32(k),
+        cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+    fn = _COMPILED.get(key)
+    if fn is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "compile the NVFP4 prequant low-M projection before CUDA graph capture"
+            )
+        kernel = Nvfp4LowMKernel(
+            n_pad,
+            k,
+            tile_n,
+            ksplit,
+            stages,
+            use_pdl,
+            True,
+            False,
+            act_table is not None,
+            True,
+            tile_k=tk,
+        )
+        fn = cute.compile(kernel, *args)
+        _COMPILED[key] = fn
+    fn(*args)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------
+# Tactic choice by the AutoTuner
+# ------------------------------------------------------------------------------------------------
+
+#: The most rows the inline-quant projections run here; past it prequant or separate GEMM runs.
+MAX_ROWS = 32
+#: The most rows the pre-quantized low-M projection runs here (M=33..64 is gated strictly to
+#: non-overlapped large-K dense_dn K>=16384, 1.35-1.38x vs cuBLASLt with zero dual-stream contention).
+MAX_PREQ_ROWS = 64
+#: Cap CTAs for rows > 16 so dual-stream MoE kernels on moe_stream are never starved.
+_HIGH_M_MAX_CTAS = 112
+_TUNED_OP = "trtllm::shortcut_nvfp4_low_m"
+_TUNED_PREQ_OP = "trtllm::shortcut_nvfp4_preq_low_m"
+_TUNED_PREQ_ACT_OP = "trtllm::shortcut_nvfp4_preq_act_low_m"
+_ROW_BUCKETS = (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32)
+_PREQ_ROW_BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
+_PREQ_ACT_ROW_BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16)
+
+
+def _row_bucket(rows):
+    return rows if rows <= 8 else next((b for b in _ROW_BUCKETS if b >= rows), -1)
+
+
+def _preq_row_bucket(rows):
+    return next((b for b in _PREQ_ROW_BUCKETS if b >= rows), -1)
+
+
+def _preq_act_row_bucket(rows):
+    return next((b for b in _PREQ_ACT_ROW_BUCKETS if b >= rows), -1)
+
+
+@functools.lru_cache(maxsize=None)
+def _tuning():
+    from tensorrt_llm._torch.autotuner import (
+        DistributedTuningStrategy,
+        DynamicTensorSpec,
+        TunableRunner,
+        TuningConfig,
+    )
+
+    class Nvfp4LowMRunner(TunableRunner):
+        def unique_id(self):
+            return ("shortcut_nvfp4_low_m",)
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            x, weight = inputs[0], inputs[1]
+            cap = int(_num_sms() * 0.75) if x.shape[0] > 16 else 0
+            return candidate_tactics(weight.shape[0], x.shape[1], x.shape[0], max_ctas=cap)
+
+        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
+            x, weight, weight_scale, inverse_input_scale, alpha = inputs
+            return nvfp4_low_m(
+                x,
+                weight,
+                weight_scale,
+                inverse_input_scale,
+                alpha,
+                tactic=None if tactic == -1 else tactic,
+            )
+
+    class SeparateFp4Runner(TunableRunner):
+        def unique_id(self):
+            return ("shortcut_nvfp4_separate",)
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            return [0]
+
+        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
+            from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
+                fp4_quantize,
+            )
+
+            x, weight, weight_scale, inverse_input_scale, alpha = inputs
+            packed, scales = fp4_quantize(x, inverse_input_scale, 16)
+            return nvfp4_gemm_fast(
+                packed,
+                weight,
+                scales,
+                weight_scale,
+                alpha,
+                x.dtype,
+                do_preparation=do_preparation,
+            )
+
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=0,
+                dim_idx=0,
+                gen_tuning_buckets=_ROW_BUCKETS,
+                map_to_tuning_buckets=_row_bucket,
+            ),
+        ),
+        # Time the kernels as the decode CUDA graphs replay them, the weights cold in L2.
+        use_cold_l2_cache=True,
+        use_cuda_graph=True,
+        # Each rank holds its own weight shard and tunes it alone.
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+    )
+    return Nvfp4LowMRunner(), SeparateFp4Runner(), config
+
+
+#: (N_pad, K, row bucket, activation) of the calls whose compile or launch failed once: today's
+#: path serves them from then on.
+_FAILED = set()
+
+
+def tuned_nvfp4_low_m(
+    x,
+    weight,
+    weight_scale,
+    inverse_input_scale,
+    alpha,
+    act_table=None,
+    *,
+    out_features=None,
+    enable_pdl=None,
+    use_fi_gemm=True,
+):
+    del out_features, enable_pdl, use_fi_gemm
+    """:func:`nvfp4_low_m` with the AutoTuner's tactic for the shape and row bucket, or None for
+    calls it does not take: more than ``MAX_ROWS`` rows, an unsupported shape, a CUDA graph
+    capture that would need a kernel not compiled yet, or a shape and row bucket whose compile or
+    launch failed before (logged once). The tactic is tuned without the activation table, whose
+    epilogue lookups cost next to nothing."""
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    rows, k = x.shape
+    n_pad = weight.shape[0]
+    act = act_table is not None
+    validate_weight_and_scales(
+        weight, weight_scale, alpha, x.device, k, inverse_input_scale=inverse_input_scale
+    )
+    validate_act_table(act_table, x.device)
+    tuner = AutoTuner.get()
+    if (
+        rows > MAX_ROWS
+        and tuner.is_tuning_mode
+        and not tuner.skip_dynamic_tuning_buckets
+        and not act
+        and supported(n_pad, k, MAX_ROWS)
+    ):
+        try:
+            low_m_runner, sep_runner, config = _tuning()
+            tuner.choose_one(
+                _TUNED_OP,
+                [low_m_runner, sep_runner],
+                config,
+                [x[:MAX_ROWS].contiguous(), weight, weight_scale, inverse_input_scale, alpha],
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    if (
+        sm107_cute_dsl_fp4_enabled(x.device)
+        and not act
+        and (rows > 24 or n_pad > 8192 or k > 8192 or (rows > 16 and k > 2048))
+    ):
+        return None
+    failure = (n_pad, k, _row_bucket(rows), act)
+    if rows > MAX_ROWS or not supported(n_pad, k, rows) or failure in _FAILED:
+        return None
+    capturing = torch.cuda.is_current_stream_capturing()
+    try:
+        low_m_runner, sep_runner, config = _tuning()
+        inputs = [x, weight, weight_scale, inverse_input_scale, alpha]
+        runner, tactic = AutoTuner.get().choose_one(
+            _TUNED_OP, [low_m_runner, sep_runner], config, inputs
+        )
+        if runner is sep_runner:
+            return None
+        tactic = default_tactic(n_pad, k, rows) if tactic == -1 else tuple(tactic)
+        if capturing and _key(n_pad, k, tactic, False, act) not in _COMPILED:
+            return None
+        return nvfp4_low_m(
+            x, weight, weight_scale, inverse_input_scale, alpha, tactic=tactic, act_table=act_table
+        )
+    except Exception as error:  # noqa: BLE001 (any compile or launch failure: today's path)
+        if capturing:
+            raise
+        _FAILED.add(failure)
+        logger.warning(
+            "Nemotron Shortcut decode-row NVFP4 projection: today's quantize + GEMM path serves "
+            f"this shape and row bucket from now on, after {type(error).__name__}: {error}"
+        )
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def _preq_tuning():
+    from tensorrt_llm._torch.autotuner import (
+        DistributedTuningStrategy,
+        DynamicTensorSpec,
+        TunableRunner,
+        TuningConfig,
+    )
+
+    class Nvfp4PreQRunner(TunableRunner):
+        def unique_id(self):
+            return ("shortcut_nvfp4_preq_low_m",)
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            x_q, _, weight = inputs[0], inputs[1], inputs[2]
+            rows, k = x_q.shape[0], x_q.shape[1] * 2
+            # Non-overlapped large-K dense_dn (K>=16384) gets full ksplit; M=17..32 caps CTAs for dual-stream.
+            cap = 0 if (rows > 32 or rows <= 16) else int(_num_sms() * 0.75)
+            return candidate_tactics(weight.shape[0], k, rows, max_ctas=cap)
+
+        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
+            x_q, x_sf, weight, weight_scale, alpha = inputs
+            return nvfp4_preq_low_m(
+                x_q,
+                x_sf,
+                weight,
+                weight_scale,
+                alpha,
+                tactic=None if tactic == -1 else tactic,
+            )
+
+    class CublasPreQRunner(TunableRunner):
+        def unique_id(self):
+            return ("shortcut_nvfp4_preq_cublas",)
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            return [0]
+
+        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
+            x_q, x_sf, weight, weight_scale, alpha = inputs
+            k = x_q.shape[1] * 2
+            sf_need = 128 * (-(-(k // SF_VEC) // 4) * 4)
+            return nvfp4_gemm_fast(
+                x_q,
+                weight,
+                x_sf.reshape(-1)[:sf_need],
+                weight_scale,
+                alpha,
+                torch.bfloat16,
+                do_preparation=do_preparation,
+            )
+
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=0,
+                dim_idx=0,
+                gen_tuning_buckets=_PREQ_ROW_BUCKETS,
+                map_to_tuning_buckets=_preq_row_bucket,
+            ),
+        ),
+        use_cold_l2_cache=True,
+        use_cuda_graph=True,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+    )
+    return Nvfp4PreQRunner(), CublasPreQRunner(), config
+
+
+@functools.lru_cache(maxsize=None)
+def _preq_act_tuning():
+    from tensorrt_llm._torch.autotuner import (
+        DistributedTuningStrategy,
+        DynamicTensorSpec,
+        TunableRunner,
+        TuningConfig,
+    )
+
+    class Nvfp4PreQActRunner(TunableRunner):
+        def unique_id(self):
+            return ("shortcut_nvfp4_preq_act_low_m",)
+
+        def get_valid_tactics(self, inputs, profile, **kwargs):
+            x_q, _, weight = inputs[0], inputs[1], inputs[2]
+            rows, k = x_q.shape[0], x_q.shape[1] * 2
+            return candidate_tactics(weight.shape[0], k, rows, max_ctas=0)
+
+        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
+            x_q, x_sf, weight, weight_scale, alpha, act_table = inputs
+            return nvfp4_preq_low_m(
+                x_q,
+                x_sf,
+                weight,
+                weight_scale,
+                alpha,
+                tactic=None if tactic == -1 else tactic,
+                act_table=act_table,
+            )
+
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=0,
+                dim_idx=0,
+                gen_tuning_buckets=_PREQ_ACT_ROW_BUCKETS,
+                map_to_tuning_buckets=_preq_act_row_bucket,
+            ),
+        ),
+        use_cold_l2_cache=True,
+        use_cuda_graph=True,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+    )
+    return Nvfp4PreQActRunner(), config
+
+
+_PREQ_FAILED = set()
+
+
+def tuned_nvfp4_preq_low_m(
+    x_q,
+    x_sf,
+    weight,
+    weight_scale,
+    alpha,
+    act_table=None,
+    *,
+    allow_high_m: bool = False,
+    out_features=None,
+    enable_pdl=None,
+    use_fi_gemm=True,
+):
+    """AutoTuned :func:`nvfp4_preq_low_m` racing against ``nvfp4_gemm`` for M <= 64, or None."""
+    del out_features, enable_pdl, use_fi_gemm
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    rows = x_q.shape[0]
+    k = x_q.shape[1] * 2
+    n_pad = weight.shape[0]
+    act = act_table is not None
+    validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
+    validate_act_table(act_table, x_q.device)
+    if x_sf.numel() < padded_rows(rows) * padded_scale_cols(k):
+        return None
+    sm107_fi = sm107_cute_dsl_fp4_enabled(x_q.device)
+    max_rows = 16 if sm107_fi else MAX_PREQ_ROWS
+    tuner = AutoTuner.get()
+    tk = tile_k_for(k)
+    if (
+        rows > max_rows
+        and tuner.is_tuning_mode
+        and not tuner.skip_dynamic_tuning_buckets
+        and k % tk == 0
+        and supported(n_pad, k, max_rows, tk)
+    ):
+        sf_128 = 128 * (-(-(k // SF_VEC) // 4) * 4)
+        if x_sf.numel() >= sf_128:
+            try:
+                if act and sm107_fi:
+                    act_runner, act_config = _preq_act_tuning()
+                    tuner.choose_one(
+                        _TUNED_PREQ_ACT_OP,
+                        [act_runner],
+                        act_config,
+                        [
+                            x_q[:max_rows].contiguous(),
+                            x_sf.reshape(-1)[:sf_128].contiguous(),
+                            weight,
+                            weight_scale,
+                            alpha,
+                            act_table,
+                        ],
+                    )
+                elif not act:
+                    preq_runner, cublas_runner, config = _preq_tuning()
+                    tuner.choose_one(
+                        _TUNED_PREQ_OP,
+                        [preq_runner, cublas_runner],
+                        config,
+                        [
+                            x_q[:max_rows].contiguous(),
+                            x_sf.reshape(-1)[:sf_128].contiguous(),
+                            weight,
+                            weight_scale,
+                            alpha,
+                        ],
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+    if sm107_fi and act and rows > 16:
+        return None
+    if sm107_fi and not act and (rows > 16 or n_pad > 4096 or k < 4096):
+        return None
+    failure = (n_pad, k, _preq_row_bucket(rows), act)
+    if (
+        rows > MAX_PREQ_ROWS
+        or (rows > 32 and not allow_high_m and k < 16384)
+        or k % tk != 0
+        or not (x_q.is_contiguous() and x_sf.is_contiguous())
+        or (x_q.data_ptr() | x_sf.data_ptr()) % 16 != 0
+        or not supported(n_pad, k, rows, tk)
+        or failure in _PREQ_FAILED
+    ):
+        return None
+    capturing = torch.cuda.is_current_stream_capturing()
+    try:
+        if act and sm107_fi:
+            act_runner, act_config = _preq_act_tuning()
+            inputs = [x_q, x_sf, weight, weight_scale, alpha, act_table]
+            _, tactic = tuner.choose_one(_TUNED_PREQ_ACT_OP, [act_runner], act_config, inputs)
+        else:
+            preq_runner, cublas_runner, config = _preq_tuning()
+            inputs = [x_q, x_sf, weight, weight_scale, alpha]
+            runner, tactic = tuner.choose_one(
+                _TUNED_PREQ_OP, [preq_runner, cublas_runner], config, inputs
+            )
+            if runner is cublas_runner:
+                return None
+        tactic = default_tactic(n_pad, k, rows) if tactic == -1 else tuple(tactic)
+        if capturing and _key(n_pad, k, tactic, False, act, True) not in _COMPILED:
+            return None
+        return nvfp4_preq_low_m(
+            x_q, x_sf, weight, weight_scale, alpha, tactic=tactic, act_table=act_table
+        )
+    except Exception as error:  # noqa: BLE001
+        if capturing:
+            raise
+        _PREQ_FAILED.add(failure)
+        logger.warning(
+            "Nemotron Shortcut prequant low-M NVFP4 projection fallback to nvfp4_gemm "
+            f"after {type(error).__name__}: {error}"
+        )
+        return None
 
 
 def validate_act_table(act_table: torch.Tensor | None, device: torch.device) -> None:
@@ -1314,525 +1989,3 @@ def build_activation_table(
             f"activation fn must preserve shape {tuple(bits.shape)} and dtype bfloat16"
         )
     return table.contiguous().view(torch.int16)
-
-
-def nvfp4_low_m(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    inverse_input_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    *,
-    tactic: tuple[int, int, int] | None = None,
-    debug: tuple[torch.Tensor, torch.Tensor] | None = None,
-    act_table: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Compute ``bf16(alpha * (fp4_quantize(x) @ weight.T))`` for BF16 ``x`` [M <= 64, K]."""
-    assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16
-    rows, k = x.shape
-    n_pad = weight.shape[0]
-    assert x.stride(1) == 1 and x.stride(0) >= 0 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0
-    validate_weight_and_scales(
-        weight,
-        weight_scale,
-        alpha,
-        x.device,
-        k,
-        inverse_input_scale=inverse_input_scale,
-    )
-    validate_act_table(act_table, x.device)
-    assert supported(n_pad, k, rows)
-    tactic = (
-        tuple(tactic)
-        if tactic is not None
-        else default_tactic(n_pad, k, rows, max_ctas=_inline_cta_cap(rows))
-    )
-    tile_n, ksplit, stages = tactic
-    assert rows <= tile_n
-    local = _local_tiles(k, ksplit)
-    if not _fits(tile_n, local, max(1, min(stages, local, MAX_STAGES)), ksplit):
-        raise ValueError("the NVFP4 low-M tactic needs more shared memory than a CTA has")
-    use_pdl = ENABLE_PDL
-    key = _key(n_pad, k, tactic, debug is not None, act_table is not None)
-    out = torch.empty((rows, n_pad), dtype=torch.bfloat16, device=x.device)
-    dq, ds = debug if debug is not None else (out, out)
-    table = act_table if act_table is not None else out
-    args = (
-        gmem_ptr(weight, cutlass.Float4E2M1FN, 32),
-        gmem_ptr(weight_scale, cutlass.Float8E4M3FN, 16),
-        Int64(x.data_ptr()),
-        Int64(out.data_ptr()),
-        Int64(inverse_input_scale.data_ptr()),
-        Int64(alpha.data_ptr()),
-        Int64(dq.data_ptr()),
-        Int64(ds.data_ptr()),
-        Int64(table.data_ptr()),
-        Int32(rows),
-        Int32(x.stride(0)),
-        cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream),
-    )
-    fn = _COMPILED.get(key)
-    if fn is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("compile the NVFP4 low-M projection before CUDA graph capture")
-        kernel = Nvfp4LowMKernel(
-            n_pad,
-            k,
-            tile_n,
-            ksplit,
-            stages,
-            use_pdl,
-            True,
-            debug is not None,
-            act_table is not None,
-        )
-        fn = cute.compile(kernel, *args)
-        _COMPILED[key] = fn
-    fn(*args)
-    return out
-
-
-def nvfp4_preq_low_m(
-    x_q: torch.Tensor,
-    x_sf: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    *,
-    tactic: tuple[int, int, int] | None = None,
-    act_table: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Compute ``bf16(alpha * (x_q @ weight.T))`` for pre-quantized NVFP4 ``x_q`` [M <= 64, K/2]."""
-    assert x_q.ndim == 2 and x_q.is_cuda and x_q.dtype == torch.uint8 and x_q.is_contiguous()
-    rows = x_q.shape[0]
-    k = x_q.shape[1] * 2
-    n_pad = weight.shape[0]
-    assert k % TILE_K == 0
-    assert (
-        x_sf.is_cuda
-        and x_sf.device == x_q.device
-        and x_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
-        and x_sf.is_contiguous()
-        and x_sf.numel() >= 128 * padded_scale_cols(k)
-    )
-    assert x_q.data_ptr() % 16 == 0 and x_sf.data_ptr() % 16 == 0
-    validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
-    validate_act_table(act_table, x_q.device)
-    assert supported(n_pad, k, rows)
-    tactic = (
-        tuple(tactic)
-        if tactic is not None
-        else default_tactic(n_pad, k, rows, max_ctas=_preq_cta_cap(rows))
-    )
-    tile_n, ksplit, stages = tactic
-    assert rows <= tile_n
-    local = _local_tiles(k, ksplit)
-    if not _fits(tile_n, local, max(1, min(stages, local, MAX_STAGES)), ksplit):
-        raise ValueError("the NVFP4 prequant low-M tactic needs more shared memory than a CTA has")
-    use_pdl = ENABLE_PDL
-    key = _key(n_pad, k, tactic, False, act_table is not None, True)
-    out = torch.empty((rows, n_pad), dtype=torch.bfloat16, device=x_q.device)
-    table = act_table if act_table is not None else out
-    args = (
-        gmem_ptr(weight, cutlass.Float4E2M1FN, 32),
-        gmem_ptr(weight_scale, cutlass.Float8E4M3FN, 16),
-        Int64(x_q.data_ptr()),
-        Int64(out.data_ptr()),
-        Int64(alpha.data_ptr()),
-        Int64(alpha.data_ptr()),
-        Int64(x_sf.data_ptr()),
-        Int64(out.data_ptr()),
-        Int64(table.data_ptr()),
-        Int32(rows),
-        Int32(k),
-        cuda.CUstream(torch.cuda.current_stream(x_q.device).cuda_stream),
-    )
-    fn = _COMPILED.get(key)
-    if fn is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "compile the NVFP4 prequant low-M projection before CUDA graph capture"
-            )
-        kernel = Nvfp4LowMKernel(
-            n_pad,
-            k,
-            tile_n,
-            ksplit,
-            stages,
-            use_pdl,
-            True,
-            False,
-            act_table is not None,
-            True,
-        )
-        fn = cute.compile(kernel, *args)
-        _COMPILED[key] = fn
-    fn(*args)
-    return out
-
-
-# ------------------------------------------------------------------------------------------------
-# Tactic choice by the AutoTuner
-# ------------------------------------------------------------------------------------------------
-
-#: Maximum rows for inline-quantized low-M NVFP4 projections.
-MAX_ROWS = 32
-#: Maximum rows for pre-quantized low-M NVFP4 projections.
-#: For Nemotron shortcut dual-stream schedules, M=33..64 runs uncapped for non-overlapped large-K
-#: projections (K >= 16384 or allow_high_m=True).
-MAX_PREQ_ROWS = 64
-#: CTA cap for M=17..32 to preserve SM headroom for concurrent MoE kernels on ``moe_stream``.
-_HIGH_M_MAX_CTAS = 112
-_TUNED_OP = "trtllm::shortcut_nvfp4_low_m"
-_TUNED_PREQ_OP = "trtllm::shortcut_nvfp4_preq_low_m"
-_ROW_BUCKETS = (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32)
-# Serving routes M <= 16 (NVFP4_IN_GEMM_ROWS) to inline quantization, so prequant omits smaller
-# buckets to avoid extra warmup overhead.
-_PREQ_ROW_BUCKETS = (24, 32, 48, 64)
-
-
-def _inline_cta_cap(rows: int) -> int:
-    return _HIGH_M_MAX_CTAS if rows > 16 else 0
-
-
-def _preq_cta_cap(rows: int) -> int:
-    # Nemotron shortcut dual-stream policy: M=17..32 caps CTAs for concurrent MoE; M <= 16 and
-    # non-overlapped M=33..64 projections run uncapped.
-    return 0 if (rows > 32 or rows <= 16) else _HIGH_M_MAX_CTAS
-
-
-def _row_bucket(rows: int) -> int:
-    return rows if rows <= 8 else next((b for b in _ROW_BUCKETS if b >= rows), -1)
-
-
-def _preq_row_bucket(rows: int) -> int:
-    return next((b for b in _PREQ_ROW_BUCKETS if b >= rows), -1)
-
-
-def _direct_cublaslt_nvfp4_gemm(
-    act_fp4: torch.Tensor,
-    weight: torch.Tensor,
-    act_sf: torch.Tensor,
-    weight_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    output_dtype: torch.dtype,
-) -> torch.Tensor:
-    """Run rank-local cuBLASLt NVFP4 GEMM directly without nested collective AutoTuner dispatch."""
-    from tensorrt_llm._torch.custom_ops.torch_custom_ops import CublasLtFP4GemmRunner
-
-    return CublasLtFP4GemmRunner(0, output_dtype)(
-        [act_fp4, weight, act_sf, weight_scale, alpha.reshape(1)], tactic=-1
-    )
-
-
-def _apply_act_lut(out: torch.Tensor, act_table: torch.Tensor) -> torch.Tensor:
-    idx = out.view(torch.int16).to(torch.int32) & 0xFFFF
-    return act_table[idx].view(torch.bfloat16)
-
-
-def _fallback_nvfp4_gemm(
-    act_fp4: torch.Tensor,
-    weight: torch.Tensor,
-    act_sf: torch.Tensor,
-    weight_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    output_dtype: torch.dtype,
-    *,
-    use_fi_gemm: bool = True,
-    enable_pdl: bool | None = None,
-) -> torch.Tensor:
-    """Run the actual fallback backend without nested collective AutoTuner dispatch."""
-    if use_fi_gemm:
-        from ...ops.gemm.nvfp4_fi_gemm import nvfp4_fi_gemm, nvfp4_fi_gemm_supported
-
-        if nvfp4_fi_gemm_supported(act_fp4, weight, act_sf, weight_scale, output_dtype):
-            return nvfp4_fi_gemm(
-                act_fp4, weight, act_sf, weight_scale, alpha, output_dtype, enable_pdl=enable_pdl
-            )
-    return _direct_cublaslt_nvfp4_gemm(act_fp4, weight, act_sf, weight_scale, alpha, output_dtype)
-
-
-@functools.lru_cache(maxsize=None)
-def _tuning(
-    use_fi_gemm: bool = True,
-    enable_pdl: bool | None = None,
-    has_act: bool = False,
-    logical_out: int | None = None,
-):
-    from tensorrt_llm._torch.autotuner import (
-        DistributedTuningStrategy,
-        DynamicTensorSpec,
-        TunableRunner,
-        TuningConfig,
-    )
-
-    class Nvfp4LowMRunner(TunableRunner):
-        def unique_id(self):
-            return ("shortcut_nvfp4_low_m", has_act, logical_out)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            x, weight = inputs[0], inputs[1]
-            rows = x.shape[0]
-            return candidate_tactics(
-                weight.shape[0], x.shape[1], rows, max_ctas=_inline_cta_cap(rows)
-            )
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x, weight, weight_scale, inverse_input_scale, alpha = inputs[:5]
-            act_table = inputs[5] if has_act else None
-            return nvfp4_low_m(
-                x,
-                weight,
-                weight_scale,
-                inverse_input_scale,
-                alpha,
-                tactic=None if tactic == -1 else tactic,
-                act_table=act_table,
-            )
-
-    class SeparateFallbackRunner(TunableRunner):
-        def unique_id(self):
-            return (
-                "shortcut_nvfp4_separate_fallback",
-                use_fi_gemm,
-                enable_pdl,
-                has_act,
-                logical_out,
-            )
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            return [0]
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
-                fp4_quantize,
-            )
-
-            x, weight, weight_scale, inverse_input_scale, alpha = inputs[:5]
-            packed, scales = fp4_quantize(x.contiguous(), inverse_input_scale.reshape(1), 16)
-            out = _fallback_nvfp4_gemm(
-                packed,
-                weight,
-                scales,
-                weight_scale,
-                alpha,
-                x.dtype,
-                use_fi_gemm=use_fi_gemm,
-                enable_pdl=enable_pdl,
-            )
-            if has_act:
-                if logical_out is not None and logical_out < out.shape[1]:
-                    out = out[:, :logical_out]
-                out = _apply_act_lut(out, inputs[5])
-            return out
-
-    config = TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                input_idx=0,
-                dim_idx=0,
-                gen_tuning_buckets=_ROW_BUCKETS,
-                map_to_tuning_buckets=_row_bucket,
-            ),
-        ),
-        # Time the kernels as the decode CUDA graphs replay them, the weights cold in L2.
-        use_cold_l2_cache=True,
-        use_cuda_graph=True,
-        # Keep winner selection consistent across TP ranks so fallback dispatch never diverges.
-        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
-    )
-    return Nvfp4LowMRunner(), SeparateFallbackRunner(), config
-
-
-def tuned_nvfp4_low_m(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    inverse_input_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    act_table: torch.Tensor | None = None,
-    *,
-    out_features: int | None = None,
-    enable_pdl: bool | None = None,
-    use_fi_gemm: bool = True,
-) -> torch.Tensor | None:
-    """Run :func:`nvfp4_low_m` with AutoTuner selection, or return ``None`` on fallback."""
-    from tensorrt_llm._torch.autotuner import AutoTuner
-
-    rows, k = x.shape
-    n_pad = weight.shape[0]
-    act = act_table is not None
-    logical_out = out_features if (out_features is not None and 0 < out_features < n_pad) else None
-    validate_weight_and_scales(
-        weight,
-        weight_scale,
-        alpha,
-        x.device,
-        k,
-        inverse_input_scale=inverse_input_scale,
-    )
-    validate_act_table(act_table, x.device)
-    if rows > MAX_ROWS or not supported(n_pad, k, rows):
-        return None
-    capturing = torch.cuda.is_current_stream_capturing()
-    low_m_runner, sep_runner, config = _tuning(use_fi_gemm, enable_pdl, act, logical_out)
-    inputs = [x, weight, weight_scale, inverse_input_scale, alpha]
-    if act:
-        inputs.append(act_table)
-    op_name = _TUNED_OP
-    if act:
-        op_name = f"{op_name}:act:{logical_out if logical_out is not None else n_pad}"
-    if not use_fi_gemm:
-        op_name = f"{op_name}:cublas"
-    runner, tactic = AutoTuner.get().choose_one(op_name, [low_m_runner, sep_runner], config, inputs)
-    if runner is sep_runner:
-        return None
-    tactic = (
-        default_tactic(n_pad, k, rows, max_ctas=_inline_cta_cap(rows))
-        if tactic == -1
-        else tuple(tactic)
-    )
-    if capturing and _key(n_pad, k, tactic, False, act) not in _COMPILED:
-        return None
-    return nvfp4_low_m(
-        x, weight, weight_scale, inverse_input_scale, alpha, tactic=tactic, act_table=act_table
-    )
-
-
-@functools.lru_cache(maxsize=None)
-def _preq_tuning(
-    use_fi_gemm: bool = True,
-    enable_pdl: bool | None = None,
-    has_act: bool = False,
-    logical_out: int | None = None,
-):
-    from tensorrt_llm._torch.autotuner import (
-        DistributedTuningStrategy,
-        DynamicTensorSpec,
-        TunableRunner,
-        TuningConfig,
-    )
-
-    class Nvfp4PreQRunner(TunableRunner):
-        def unique_id(self):
-            return ("shortcut_nvfp4_preq_low_m", has_act, logical_out)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            x_q, _, weight = inputs[0], inputs[1], inputs[2]
-            rows, k = x_q.shape[0], x_q.shape[1] * 2
-            return candidate_tactics(weight.shape[0], k, rows, max_ctas=_preq_cta_cap(rows))
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x_q, x_sf, weight, weight_scale, alpha = inputs[:5]
-            act_table = inputs[5] if has_act else None
-            return nvfp4_preq_low_m(
-                x_q,
-                x_sf,
-                weight,
-                weight_scale,
-                alpha,
-                tactic=None if tactic == -1 else tactic,
-                act_table=act_table,
-            )
-
-    class FallbackPreQRunner(TunableRunner):
-        def unique_id(self):
-            return ("shortcut_nvfp4_preq_fallback", use_fi_gemm, enable_pdl, has_act, logical_out)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            return [0]
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x_q, x_sf, weight, weight_scale, alpha = inputs[:5]
-            k = x_q.shape[1] * 2
-            sf_need = 128 * padded_scale_cols(k)
-            out = _fallback_nvfp4_gemm(
-                x_q,
-                weight,
-                x_sf.reshape(-1)[:sf_need],
-                weight_scale,
-                alpha,
-                torch.bfloat16,
-                use_fi_gemm=use_fi_gemm,
-                enable_pdl=enable_pdl,
-            )
-            if has_act:
-                if logical_out is not None and logical_out < out.shape[1]:
-                    out = out[:, :logical_out]
-                out = _apply_act_lut(out, inputs[5])
-            return out
-
-    config = TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                input_idx=0,
-                dim_idx=0,
-                gen_tuning_buckets=_PREQ_ROW_BUCKETS,
-                map_to_tuning_buckets=_preq_row_bucket,
-            ),
-        ),
-        use_cold_l2_cache=True,
-        use_cuda_graph=True,
-        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
-    )
-    return Nvfp4PreQRunner(), FallbackPreQRunner(), config
-
-
-def tuned_nvfp4_preq_low_m(
-    x_q: torch.Tensor,
-    x_sf: torch.Tensor,
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    alpha: torch.Tensor,
-    act_table: torch.Tensor | None = None,
-    *,
-    allow_high_m: bool = False,
-    out_features: int | None = None,
-    enable_pdl: bool | None = None,
-    use_fi_gemm: bool = True,
-) -> torch.Tensor | None:
-    """Run :func:`nvfp4_preq_low_m` with AutoTuner selection for M <= 64, or return ``None``."""
-    from tensorrt_llm._torch.autotuner import AutoTuner
-
-    rows = x_q.shape[0]
-    k = x_q.shape[1] * 2
-    n_pad = weight.shape[0]
-    act = act_table is not None
-    logical_out = out_features if (out_features is not None and 0 < out_features < n_pad) else None
-    validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
-    validate_act_table(act_table, x_q.device)
-    if (
-        rows > MAX_PREQ_ROWS
-        or (rows > 32 and not allow_high_m and k < 16384)
-        or k % TILE_K != 0
-        or not (x_q.is_contiguous() and x_sf.is_contiguous())
-        or (x_q.data_ptr() | x_sf.data_ptr()) % 16 != 0
-        or x_sf.numel() < 128 * padded_scale_cols(k)
-        or not supported(n_pad, k, rows)
-    ):
-        return None
-    capturing = torch.cuda.is_current_stream_capturing()
-    preq_runner, fallback_runner, config = _preq_tuning(use_fi_gemm, enable_pdl, act, logical_out)
-    inputs = [x_q, x_sf, weight, weight_scale, alpha]
-    if act:
-        inputs.append(act_table)
-    op_name = _TUNED_PREQ_OP
-    if act:
-        op_name = f"{op_name}:act:{logical_out if logical_out is not None else n_pad}"
-    if not use_fi_gemm:
-        op_name = f"{op_name}:cublas"
-    runner, tactic = AutoTuner.get().choose_one(
-        op_name, [preq_runner, fallback_runner], config, inputs
-    )
-    if runner is fallback_runner:
-        return None
-    tactic = (
-        default_tactic(n_pad, k, rows, max_ctas=_preq_cta_cap(rows))
-        if tactic == -1
-        else tuple(tactic)
-    )
-    if capturing and _key(n_pad, k, tactic, False, act, True) not in _COMPILED:
-        return None
-    return nvfp4_preq_low_m(
-        x_q, x_sf, weight, weight_scale, alpha, tactic=tactic, act_table=act_table
-    )

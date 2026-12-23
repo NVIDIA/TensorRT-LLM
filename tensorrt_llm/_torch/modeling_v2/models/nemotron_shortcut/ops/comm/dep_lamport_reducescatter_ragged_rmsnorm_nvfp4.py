@@ -17,7 +17,7 @@ from .dep_lamport_reducescatter_ragged_rmsnorm import dep_lamport_reducescatter_
 
 
 class DepLamportReducescatterRaggedRmsnormNvfp4(OpWrapper):
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="ragged DEP RS+RMSNorm+NVFP4", spec=dict(sizes=[3, 1], latent=128)),
         Cell(why="ragged DEP RS+RMSNorm+NVFP4 empty rank", spec=dict(sizes=[4, 0], latent=128)),

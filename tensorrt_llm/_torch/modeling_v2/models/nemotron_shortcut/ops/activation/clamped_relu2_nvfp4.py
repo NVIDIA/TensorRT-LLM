@@ -21,7 +21,7 @@ class ClampedRelu2Nvfp4(OpWrapper):
     its block maximum by ``nvfp4_scale / 6`` (``block_scale = e4m3(nvfp4_scale * amax / 6)``).
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="decode batch with padding rows in 128-row scale swizzle",
