@@ -40,6 +40,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils 
 from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ModelingV2Mode,
     disable_v2_by_default,
@@ -62,7 +63,10 @@ from tensorrt_llm._torch.modules.linear import (
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
-from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     MsaRuntimePolicy,
     RuntimeHooks,
@@ -71,9 +75,10 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.speculative import interface as _spec_interface
-from tensorrt_llm._torch.utils import ActType_TrtllmGen
+from tensorrt_llm._torch.utils import ActType_TrtllmGen, get_model_extra_attrs
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 
 from ..msa import engine as _msa_engine
@@ -2032,13 +2037,76 @@ def _swiglu_act(core, gu: torch.Tensor) -> torch.Tensor:
     return m3_silu_and_mul(gu, core.swiglu_limit, core.swiglu_alpha, core.swiglu_beta)
 
 
+PREFILL_BCG_PATH = "m3_prefill_bcg_attention"
+#: The prefill targets the eager attention boundary of a breakable prefill CUDA graph looks up by key: an
+#: `eager_on_graph` callable replays with weak references to its arguments, so they may be tensors or scalars only.
+_BCG_TARGETS: Dict[str, "PrefillTarget"] = {}
+
+
+def _prefill_attention_boundary(packed, position_ids, output, target_key: str, i: int) -> None:
+    """The attention of prefill layer `i` over the step's live rows, into `output[:live]` (the pad rows of a padded
+    step are left as allocated): the horizontal producer over `packed[:live]` (K / V / index-K into the paged caches,
+    Q / index-Q out), then the MSA backend (`PrefillTarget._attention_core`). Under a breakable prefill CUDA graph it
+    runs eagerly between the captured segments at every replay (`_prefill_attention_eager`), reading the live row
+    count from the step's attention metadata then.
+    """
+    target = _BCG_TARGETS[target_key]
+    step = target.step_args(get_model_extra_attrs()["attention_metadata"]())
+    live = int(step["num_tokens"])
+    if live > output.shape[0]:
+        raise RuntimeError(
+            f"MiniMax-M3 prefill layer {i}: {live} live tokens exceed the {output.shape[0]}-row step"
+        )
+    horizontal = _sparse_qkv_producer(
+        target.core,
+        i,
+        packed[:live],
+        position_ids[..., :live] if position_ids is not None else None,
+        step["kv_cache_manager"],
+        step["msa_idx_k_cache"],
+        step["msa_out_cache_loc"],
+        early_trigger=_producer_early_trigger(step),
+    )
+    if horizontal is None:
+        raise RuntimeError(
+            (
+                "MiniMax-M3 sparse layer "
+                f"{i}"
+                ": no horizontal producer takes this step's caches (an NVFP4 HND pool "
+                "with an NVFP4 index-K cache)"
+            )
+        )
+    q, idx_q = horizontal
+    target._attention_core(i, q, None, None, idx_q, step, output)
+
+
+_prefill_attention_eager = eager_on_graph(_prefill_attention_boundary)
+
+
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """A breakable prefill CUDA graph (`PrefillTarget`); this target does not run under torch.compile."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """A prefill CUDA graph that leaves the generation steps uncompiled."""
+    return not feature.compiles_decode
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph)
 class PrefillTarget:
     """A step with context rows: prefill chunks, and the mixed steps that carry generation rows beside them. Every
     layer runs in its generic form; the attention core is the MSA backend's for every row.
+
+    Under a breakable prefill CUDA graph the projections, norms, all-reduce boundaries and MoE are captured per padded
+    token bucket, and each layer's attention (the producer and the MSA backend, which read the step's live row count)
+    runs eagerly between the captured segments at every replay (`_prefill_attention_eager`).
     """
 
     def __init__(self, core: MiniMaxM3Tp8ModelingV2) -> None:
         self.core = core
+        self._bcg_key = f"m31_tp8_prefill_{id(self)}"
+        _BCG_TARGETS[self._bcg_key] = self
         self._contract_pending = step_contract_enabled()
 
     def _check_step_contract(self, md) -> None:
@@ -2075,8 +2143,12 @@ class PrefillTarget:
     ):
         core = self.core
         if is_in_breakable_cuda_graph():
-            raise RuntimeError(
-                "this MiniMax-M3 target does not run under piecewise (breakable) prefill CUDA graphs"
+            _log_once(
+                logger.info,
+                PREFILL_BCG_PATH,
+                "breakable prefill CUDA graph",
+                f"[M3 dispatch] {PREFILL_BCG_PATH}: breakable prefill CUDA graph, each layer's attention "
+                "eager at every replay (logged once)",
             )
         self._check_step_contract(attn_metadata)
         step = self.step_args(attn_metadata)
@@ -2239,6 +2311,15 @@ class PrefillTarget:
         arms no boundary push, so pushed is always False.
         """
         core = self.core
+        if is_in_breakable_cuda_graph():
+            # The producer and the MSA backend read the step's live row count: eager at every replay, between the
+            # captured QKV and o_proj projections, which take the boundary's tensors only.
+            packed, _ = _linear(core, hidden, f"l{i}_qkv_w", f"l{i}_qkv_s")
+            output = packed.new_empty(
+                (packed.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16
+            )
+            _prefill_attention_eager(packed, position_ids, output, self._bcg_key, i)
+            return _linear(core, output, f"l{i}_o_w", f"l{i}_o_s")
         packed, _ = _linear(
             core,
             hidden,
@@ -2273,13 +2354,17 @@ class PrefillTarget:
         o = self._attention_core(i, q, None, None, idx_q, step)
         return _linear(core, o, f"l{i}_o_w", f"l{i}_o_s")
 
-    def _attention_core(self, i: int, q, k, v, idx_q, step) -> torch.Tensor:
+    def _attention_core(
+        self, i: int, q, k, v, idx_q, step, output: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """The attention core over the step's live tokens (a padded step's pad rows are left as allocated): the MSA
         backend (`m3_msa_attention`: the KV write unless a producer wrote the caches, the sparse layers' top-k block
-        selection, the FMHA over the context rows and any generation rows beside them).
+        selection, the FMHA over the context rows and any generation rows beside them). `output`: the buffer to write
+        (the breakable prefill graph's eager attention boundary passes the one its o_proj reads), else a new one.
         """
         core = self.core
-        output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
+        if output is None:
+            output = q.new_empty((q.shape[0], core.heads * core.head_dim), dtype=torch.bfloat16)
         live = int(step["num_tokens"])
         q_live, out_live = (q[:live], output[:live])
         k_live = k[:live] if k is not None else None
@@ -2302,6 +2387,7 @@ class PrefillTarget:
         return output
 
 
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled)
 class DecodeTarget:
     """A pure generation step (no context rows), of any width.
 
