@@ -9795,6 +9795,35 @@ def generation_prompt_readers(
     return [name for name, on in full_prompt_readers.items() if on]
 
 
+class ExecutorRuntimeConfig(StrictBaseModel):
+    """Configure executor I/O scheduling and streaming response delivery."""
+
+    stagger_stream_interval: bool = Field(
+        default=False,
+        description="Spread periodic stream responses across decoding iterations "
+        "by request ID. Keep the first content and final emission rules.")
+    stage_responses: bool = Field(
+        default=False,
+        description=
+        "With overlap and pipeline parallel size 1, publish responses "
+        "at the next GPU wait without changing request intake. This can add "
+        "one iteration. Early first tokens bypass staging.")
+    rank0_io_gate_ms: int = Field(
+        default=0,
+        ge=0,
+        le=30,
+        description="Maximum delay in milliseconds for rank-zero MPI worker I/O "
+        "during a forward or sampling launch. Requires overlap and pipeline "
+        "parallel size 1. Zero disables the gate. A positive value replaces "
+        "the intake wait of enable_client_io_during_gpu_wait but preserves "
+        "its response staging.")
+    packed_postproc: bool = Field(
+        default=False,
+        description="Forward packed stream updates from attention DP peers to "
+        "MPI worker-side IPC postprocessing workers. Requires the engine "
+        "protocol mode to be off and num_postprocess_workers above zero.")
+
+
 class TorchLlmArgs(BaseLlmArgs):
     # PyTorch backend specific configurations
     generation_config: Literal["auto", "trtllm"] = Field(
@@ -10173,15 +10202,20 @@ class TorchLlmArgs(BaseLlmArgs):
         "iter_perf_stats_interval iterations while enable_iter_perf_stats is true.",
         status="beta")
 
+    executor_runtime_config: Optional[ExecutorRuntimeConfig] = Field(
+        default=None,
+        description=
+        "Optional executor I/O scheduling and response delivery settings.",
+        status="prototype")
+
     enable_client_io_during_gpu_wait: bool = Field(
         default=False,
         description=
-        "With the overlap scheduler, publish the iteration's responses and "
-        "parse newly received requests while the executor waits on the GPU, "
-        "so the response and request threads do not compete with the "
-        "executor's own host work. Responses reach clients up to one "
-        "iteration later, and a new request is scheduled up to one iteration "
-        "later.",
+        "With overlap and pipeline parallel size 1, publish responses and "
+        "parse new requests during GPU waits. Either can take one extra "
+        "iteration. Early first tokens bypass staging. A positive "
+        "executor_runtime_config.rank0_io_gate_ms replaces the intake wait "
+        "but preserves response staging.",
         status="prototype")
 
     gen_prompt_tail_tokens: Optional[int] = Field(
@@ -11640,6 +11674,26 @@ class TorchLlmArgs(BaseLlmArgs):
                 "attention DP or relaxed acceptance, or an embedded DSpark draft without "
                 "pipeline parallelism, and no rejection sampling, penalties or watermark_config"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_executor_runtime_config(self) -> 'TorchLlmArgs':
+        config = self.executor_runtime_config
+        if config is None:
+            return self
+        if ((config.stage_responses or config.rank0_io_gate_ms)
+                and (self.disable_overlap_scheduler
+                     or self.pipeline_parallel_size > 1)):
+            logger.warning("stage_responses and rank0_io_gate_ms require the "
+                           "overlap scheduler and pipeline_parallel_size=1.")
+        if config.packed_postproc and (not self.enable_attention_dp
+                                       or not self.num_postprocess_workers):
+            logger.warning("packed_postproc requires attention DP and IPC "
+                           "postprocessing workers on the MPI worker.")
+        if self.orchestrator_type == "ray" and (config.rank0_io_gate_ms
+                                                or config.packed_postproc):
+            logger.warning(
+                "rank0_io_gate_ms and packed_postproc require an MPI worker.")
         return self
 
     @model_validator(mode="after")
