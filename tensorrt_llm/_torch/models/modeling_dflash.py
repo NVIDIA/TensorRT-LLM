@@ -33,6 +33,7 @@ from ..pyexecutor.config_utils import (
 from ..speculative.dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
     DFlashTrtllmGenOps,
+    dflash_kv_for_pool,
     dflash_trtllm_gen_unavailability_reason,
     get_dflash_fa4_fwd,
     get_dflash_flash_attention,
@@ -171,8 +172,8 @@ def dflash_trtllm_windowed_block_attention(
         multi_ctas_kv_counter_buffer=counters,
     )
     if merge_future:
-        block_key = block_key.to(layer_cache.dtype)
-        block_value = block_value.to(layer_cache.dtype)
+        block_key = dflash_kv_for_pool(block_key, layer_cache.dtype)
+        block_value = dflash_kv_for_pool(block_value, layer_cache.dtype)
         if merge_future_op is not None and merge_future_op(
             out, decoded[1], query, block_key, block_value, head_dim**-0.5, window_right
         ):
@@ -1008,6 +1009,9 @@ class DFlashForCausalLM(nn.Module):
         self._validate_gqa_shape()
         self._warn_inferred_attention_windows()
 
+    # DFlashWorker.enable_residual_clone's hook.
+    _dflash_residual_clone = None
+
     def _validate_gqa_shape(self):
         """Reject a backbone the block decode cannot express.
 
@@ -1060,6 +1064,9 @@ class DFlashForCausalLM(nn.Module):
                 attn.pos_embd_params.is_neox,
             )
         return None
+
+    # DFlashWorker.enable_drafter_mlp's hook.
+    _dflash_mlp = None
 
     def _validate_uniform_rope(self):
         """Check that all draft layers can safely share one RoPE cache."""
@@ -1713,6 +1720,10 @@ class DFlashForCausalLM(nn.Module):
         self._fused_rope_inplace(k.view(N * L, nkv * hd), positions, N, L)
         return k, v
 
+    # DFlashWorker.enable_block_attention's and DFlashWorker.enable_decode_merge's hooks.
+    _dflash_block_attention = None
+    _dflash_decode_merge = None
+
     def _decode_max_seq_len(
         self, capacity: int, window_left: int, block_size: int, page_size: int, batch: int
     ) -> int:
@@ -1724,6 +1735,13 @@ class DFlashForCausalLM(nn.Module):
             return capacity
         capped = -(-(window_left + 1 + 64) // page_size) * page_size
         return min(capacity, capped)
+
+    # Draft KV pool dtype (None: the activation dtype), set by a model before the KV cache creator allocates the
+    # pool. Only torch.float8_e4m3fn on the TRTLLM backend's K/V pool is supported; the block's K/V are converted on
+    # append (dflash_kv_for_pool).
+    draft_kv_dtype: Optional[torch.dtype] = None
+    # Set by DFlashWorker.enable_pool_dtype_writers.
+    _dflash_qk_append_writes_pool_dtype = False
 
     def _get_cos_sin_cache(self) -> torch.Tensor:
         """Return the flashinfer-style cos/sin cache for the drafter.
@@ -1741,6 +1759,9 @@ class DFlashForCausalLM(nn.Module):
             self._rotary_cos_sin.view(max_pos, -1).to(torch.float32).contiguous()
         )
         return self._cos_sin_cache_fp32
+
+    # DFlashWorker.enable_fused_qkv_norm_rope_append's hook.
+    _dflash_fused_qkv_norm_rope_append = None
 
     def _fused_rope_inplace(
         self,
@@ -1897,6 +1918,9 @@ class DFlashForCausalLM(nn.Module):
             f"DFlash: fused KV weights built for {self._num_attn_layers} layers "
             f"(fused_kv_weight shape={tuple(self._fused_kv_weight.shape)})"
         )
+
+    # DFlashWorker.enable_fused_norm_mxfp8's hook.
+    _dflash_norm_mxfp8 = None
 
     def _get_rope_cos_sin(self, positions, dtype=None):
         """Get cos/sin for given positions, suitable for apply_rotary_pos_emb.
@@ -2182,16 +2206,27 @@ class DFlashForCausalLM(nn.Module):
                 noise_embedding.to(self.input_adapter.weight.dtype)
             )
         is_paged = self.dflash_attention_backend in ("TRTLLM", "FA4")
+        pool_dtype = noise_embedding.dtype
+        kv_converts = False
         if is_paged:
             if ctx_kv_cache is None or ctx_page_table is None:
                 raise RuntimeError(
                     f"DFlash {self.dflash_attention_backend} requires a paged "
                     "context cache and page table."
                 )
-            if any(cache.dtype != noise_embedding.dtype for cache in ctx_kv_cache):
+            # A pool in another dtype must be the declared draft_kv_dtype.
+            pool_dtype = ctx_kv_cache[0].dtype
+            kv_converts = pool_dtype != noise_embedding.dtype
+            if any(cache.dtype != pool_dtype for cache in ctx_kv_cache) or (
+                kv_converts
+                and not (
+                    pool_dtype == self.draft_kv_dtype == torch.float8_e4m3fn
+                    and self.dflash_attention_backend == "TRTLLM"
+                )
+            ):
                 raise ValueError(
-                    "DFlash paged KV cache must use the draft activation dtype; "
-                    "quantized context-cache writes are not supported."
+                    "DFlash paged KV cache must use the draft activation dtype, or the FP8 E4M3 pool the drafter "
+                    "declares (draft_kv_dtype) on the TRTLLM backend."
                 )
         elif self.dflash_attention_backend != "VANILLA":
             raise ValueError(
@@ -2338,7 +2373,14 @@ class DFlashForCausalLM(nn.Module):
                     residual = hidden_states
                     self._dflash_owned_noise_taken = True
                 else:
-                    residual = hidden_states.clone()
+                    residual = (
+                        self._dflash_residual_clone(hidden_states)
+                        if self._dflash_residual_clone is not None
+                        and torch.cuda.is_current_stream_capturing()
+                        else None
+                    )
+                    if residual is None:
+                        residual = hidden_states.clone()
                 hs_normed_flat = layer.input_layernorm(hs_flat)
             else:
                 res_flat = residual.reshape(-1, residual.shape[-1])
@@ -2352,7 +2394,17 @@ class DFlashForCausalLM(nn.Module):
                     )
                     pending_ar = None
                 else:
-                    hs_normed_flat, res_flat = layer.input_layernorm(hs_flat, res_flat)
+                    fused_norm = (
+                        self._dflash_norm_mxfp8(
+                            layer.input_layernorm, attn_mod.qkv_proj, hs_flat, res_flat
+                        )
+                        if self._dflash_norm_mxfp8 is not None and not has_block_conv
+                        else None
+                    )
+                    if fused_norm is not None:
+                        hs_normed_flat, res_flat = fused_norm
+                    else:
+                        hs_normed_flat, res_flat = layer.input_layernorm(hs_flat, res_flat)
                 residual = res_flat.reshape(B, block_size, -1)
 
             # DFlash 2 wraps each sublayer in a block-local convolution; both
@@ -2364,12 +2416,51 @@ class DFlashForCausalLM(nn.Module):
                     hs_normed_flat, block_size
                 )
 
-            # QKV projection on normed query tokens (2D)
-            qkv_query = attn_mod.qkv_proj(hs_normed_flat)  # [B*blk, qkv_size]
+            # QKV projection on normed query tokens (2D). On the flashinfer-RoPE TRTLLM branch, an installed
+            # enable_fused_qkv_norm_rope_append hook also does the q / k norm + RoPE and the K / V append.
+            fused_qkv = None
+            if (
+                self._dflash_fused_qkv_norm_rope_append is not None
+                and use_fused_rope
+                and self.dflash_attention_backend == "TRTLLM"
+                and not kv_converts
+            ):
+                assert paged_layout is not None
+                _, _, _, kv_indices, kv_indptr, _ = paged_layout
+                fused_qkv = self._dflash_fused_qkv_norm_rope_append(
+                    attn_mod.qkv_proj,
+                    hs_normed_flat,
+                    q_size,
+                    kv_size,
+                    head_dim,
+                    attn_mod.q_norm,
+                    attn_mod.k_norm,
+                    query_positions_flat_i32,
+                    self._get_cos_sin_cache(),
+                    self._is_neox,
+                    ctx_kv_cache[layer_idx],
+                    append_batch_indices,
+                    append_positions,
+                    kv_indices,
+                    kv_indptr,
+                )
+            if fused_qkv is not None:
+                qkv_query = fused_qkv[0]
+            else:
+                qkv_query = attn_mod.qkv_proj(hs_normed_flat)  # [B*blk, qkv_size]
 
             # Whether the fused q / k norm + RoPE also wrote this layer's K / V pages (see below).
             kv_appended = False
-            if use_fused_qk_norm_rope:
+            if fused_qkv is not None:
+                # The fused hook already normed, rotated and appended q / k / v.
+                _, q, k = fused_qkv
+                kv_appended = True
+                Q_bshd = q.view(B, block_size, num_heads_per_rank, head_dim)
+                k_noise_bshd = k.view(B, block_size, num_kv_heads_per_rank, head_dim)
+                v_noise_bshd = qkv_query[:, q_size + kv_size :].reshape(
+                    B, block_size, num_kv_heads_per_rank, head_dim
+                )
+            elif use_fused_qk_norm_rope:
                 # One kernel does q_norm + k_norm + RoPE in-place on qkv.
                 # Only safe when the drafter's rope params don't use YaRN /
                 # long-rope / partial-rotary — otherwise fall back to the
@@ -2386,6 +2477,7 @@ class DFlashForCausalLM(nn.Module):
                 if (
                     self._dflash_fused_qk_norm_rope_append is not None
                     and self.dflash_attention_backend == "TRTLLM"
+                    and (not kv_converts or self._dflash_qk_append_writes_pool_dtype)
                 ):
                     assert paged_layout is not None
                     _, _, _, kv_indices, kv_indptr, _ = paged_layout
@@ -2484,12 +2576,19 @@ class DFlashForCausalLM(nn.Module):
                     paged_layout
                 )
                 layer_cache = ctx_kv_cache[layer_idx]
+                # The block's K / V the stock merge takes: converted to the pool dtype there unless the append
+                # below already converted them.
+                merge_key, merge_value = k_noise_bshd, v_noise_bshd
                 if not kv_appended:
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
+                    append_key = k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
+                    if kv_converts:
+                        append_key = dflash_kv_for_pool(append_key, pool_dtype)
+                        v_rows = dflash_kv_for_pool(v_rows, pool_dtype)
+                        merge_key = append_key.view(k_noise_bshd.shape)
+                        merge_value = v_rows.view(v_noise_bshd.shape)
                     trtllm_gen_ops.append_paged_kv_cache(
-                        append_key=k_noise_bshd.reshape(
-                            -1, num_kv_heads_per_rank, head_dim
-                        ).contiguous(),
+                        append_key=append_key.contiguous(),
                         append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
                         batch_indices=append_batch_indices,
                         positions=append_positions,
@@ -2503,12 +2602,49 @@ class DFlashForCausalLM(nn.Module):
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
-                if causal or window_left >= 0:
-                    dflash_trtllm_windowed_block_attention(
-                        trtllm_gen_ops,
+                attended = (
+                    self._dflash_block_attention is not None
+                    and self._dflash_block_attention(
+                        q_flat,
+                        layer_cache,
+                        block_tables,
+                        seq_lens_after,
+                        out_flat,
+                        block_size,
+                        num_heads_per_rank,
+                        head_dim**-0.5,
+                        window_size,
+                        causal,
+                    )
+                )
+                if (
+                    not attended
+                    and self._dflash_decode_merge is not None
+                    and not causal
+                    and window_left >= 0
+                ):
+                    attended = self._dflash_decode_merge(
                         q_flat.view_as(Q_bshd),
                         k_noise_bshd,
                         v_noise_bshd,
+                        layer_cache,
+                        block_tables,
+                        seq_lens_after,
+                        self._decode_max_seq_len(
+                            pages_per_slot * page_size, window_left, block_size, page_size, B
+                        ),
+                        window_size,
+                        out_flat,
+                    )
+                if attended:
+                    # A target's block attention or decode + merge wrote out_flat.
+                    pass
+                elif causal or window_left >= 0:
+                    dflash_trtllm_windowed_block_attention(
+                        trtllm_gen_ops,
+                        q_flat.view_as(Q_bshd),
+                        merge_key,
+                        merge_value,
                         layer_cache,
                         block_tables,
                         seq_lens_after,
@@ -2653,18 +2789,40 @@ class DFlashForCausalLM(nn.Module):
                     self._dflash_fused_ar_norm_op,
                 )
             else:
-                hidden_out, res_flat = layer.post_attention_layernorm(hidden_out, res_flat)
+                fused_norm = (
+                    self._dflash_norm_mxfp8(
+                        layer.post_attention_layernorm,
+                        getattr(layer.mlp, "gate_up_proj", None),
+                        hidden_out,
+                        res_flat,
+                    )
+                    if self._dflash_norm_mxfp8 is not None and not has_block_conv
+                    else None
+                )
+                if fused_norm is not None:
+                    hidden_out, res_flat = fused_norm
+                else:
+                    hidden_out, res_flat = layer.post_attention_layernorm(hidden_out, res_flat)
             mlp_conv_coefficients = None
             if has_block_conv:
                 hidden_out, mlp_conv_coefficients = self.mlp_convs[layer_idx].prepare(
                     hidden_out, block_size
                 )
+            mlp_out = (
+                self._dflash_mlp(layer.mlp, hidden_out, _NO_ALLREDUCE if fuse_ar_norm else None)
+                if self._dflash_mlp is not None
+                else None
+            )
             if fuse_ar_norm:
                 # down_proj's partial sum is reduced into the next norm (next layer or the final norm).
-                hidden_out = layer.mlp(hidden_out, final_all_reduce_params=_NO_ALLREDUCE)
+                hidden_out = (
+                    mlp_out
+                    if mlp_out is not None
+                    else layer.mlp(hidden_out, final_all_reduce_params=_NO_ALLREDUCE)
+                )
                 pending_ar = layer.mlp.down_proj
             else:
-                hidden_out = layer.mlp(hidden_out)
+                hidden_out = mlp_out if mlp_out is not None else layer.mlp(hidden_out)
             if has_block_conv:
                 hidden_out = self.mlp_convs[layer_idx].finish(
                     hidden_out, mlp_conv_coefficients, block_size

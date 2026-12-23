@@ -1696,6 +1696,7 @@ def _register_fake():
             routed_scaling_factor: Optional[float],
             tile_tokens_dim: int,
             routing_method_type: int,
+            return_permuted_idx_to_token_idx: bool = False,
         ) -> List[torch.Tensor]:
             helper = GroupedGemmInputsHelper(
                 num_experts=num_experts,
@@ -1737,12 +1738,19 @@ def _register_fake():
             new_token_final_scales = torch.empty((num_tokens, top_k),
                                                  dtype=token_final_scales_dtype,
                                                  device=device)
-            return [
+            outs = [
                 tile_idx_to_expert_idx, tile_idx_to_mn_limit,
                 expanded_idx_to_permuted_idx, permuted_idx_to_expanded_idx,
                 total_num_padded_tokens, num_non_exiting_tiles,
                 new_token_final_scales
             ]
+            if return_permuted_idx_to_token_idx:
+                # Routing::getRouteMapAllocCount: one element past the padded rows.
+                outs.append(
+                    torch.empty((max_num_permuted_tokens + 1, ),
+                                dtype=torch.int32,
+                                device=device))
+            return outs
 
         @torch.library.register_fake("trtllm::moe_sort")
         def _(

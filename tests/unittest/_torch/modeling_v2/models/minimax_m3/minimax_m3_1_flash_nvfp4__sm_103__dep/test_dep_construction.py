@@ -5,12 +5,15 @@ refusal or in a later area's `install`) gives every process-wide value its areas
 raises the original error; one that succeeds keeps them. The attention, layers and spec areas run for real on stub
 ops and a stub model; the MegaMoE area, whose kernel imports need a GPU build, is a stand-in. CPU only."""
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.models.modeling_dspark import MiniMaxDSparkForCausalLM
+from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep import (  # noqa: E501
@@ -33,8 +36,10 @@ try:
         solopt_mxfp8_pins,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.spec import (  # noqa: E501
+        block_verify,
         lmhead_tp,
         markov,
+        markov_vp,
         sampler,
         tail,
         worker,
@@ -49,6 +54,7 @@ from tensorrt_llm._torch.speculative import interface as spec_interface
 pytestmark = pytest.mark.cpu_only
 
 _WORLD_SIZE = 32
+_DRAFT_LEN = 7
 
 
 class _ConstructionFailed(Exception):
@@ -60,6 +66,7 @@ class _ConstructionFailed(Exception):
 _SHARED_SLOTS = (
     (sampler_flashinfer, "_TOP_P_RENORM_OVERRIDE"),
     (sampler_flashinfer, "_SOFTMAX_OVERRIDE"),
+    (sampler_flashinfer, "_COMPUTE_PROBS_OVERRIDE"),
     (spec_interface, "_PADDING_FILL_OVERRIDE"),
     (spec_interface, "_CHEAP_PADDING_ROWS"),
     (spec_dspark, "_ANCESTRAL_BLOCK_OVERRIDE"),
@@ -72,12 +79,16 @@ _OWN_SLOTS = (
     (markov._Ops, "pick"),
     (markov._Ops, "draw"),
     (markov._Ops, "proposal"),
+    (block_verify._Ops, "residual"),
+    (block_verify._Ops, "emit"),
+    (block_verify._Ops, "assemble"),
     (handoff, "_GEMM_OVERRIDE"),
     (m31_router_chain, "_LANE_WEIGHTS"),
 )
 _CONTAINER_SLOTS = (
     (q8kv4_decode, "_configured", list),
     (lmhead_tp, "_WIDE", list),
+    (markov_vp, "_NUM_POS", list),
     (solopt_mxfp8_pins, "_WF_EPILOGUE", list),
     (m31_router_chain, "_CLUSTER_OK", dict),
 )
@@ -105,6 +116,29 @@ class _MegaMoeArea:
 
     def install(self, model, plan):
         return {}
+
+
+def _drafter_backbone():
+    """The drafter's backbone norms as the shared loader builds them, Gemma; the spec area builds them plain."""
+
+    def norm():
+        return RMSNorm(hidden_size=8, eps=1e-6, dtype=torch.bfloat16, use_gemma=True)
+
+    return SimpleNamespace(
+        norm=norm(),
+        layers=[SimpleNamespace(input_layernorm=norm(), post_attention_layernorm=norm())],
+    )
+
+
+class _Drafter(MiniMaxDSparkForCausalLM):
+    """The MiniMax DSpark drafter as its constructor leaves it, for what the construction reads: its backbone norms
+    and, with ``markov_head``, its head set, whose config declares the Markov head that `load_weights` loads later."""
+
+    def __init__(self, markov_head: bool = False):
+        torch.nn.Module.__init__(self)
+        if markov_head:
+            self._init_dspark_heads(SimpleNamespace(dspark_markov_rank=256))
+        self.model = _drafter_backbone()
 
 
 class _Ops:
@@ -145,10 +179,27 @@ def _changed(values, contents):
 
 
 @pytest.fixture
-def construct(monkeypatch):
+def prepared_sums(monkeypatch):
+    """Block verification's `install` makes its look-ahead sums' streams on the current device, which needs a GPU:
+    records each call's (device, positions) instead, the current device being 1."""
+    prepared = []
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(
+        block_verify,
+        "prepare_look_ahead_sums",
+        lambda device, positions: prepared.append((device, positions)),
+    )
+    return prepared
+
+
+@pytest.fixture
+def construct(monkeypatch, prepared_sums):
     """Construct the ModelCore with the base model, the deployment checks and the device-only steps stubbed. Returns
     (run(fail), the MegaMoE op stand-in, what was set when the failing step ran); `fail` is the step that raises:
-    "base", "refusal", "install" (the spec area's, the last) or "none"."""
+    "base", "refusal", "install" (the spec area's, the last) or "none". `run(..., dspark=True)` builds the model with
+    an in-tree `DSparkWorker` and a drafter whose Markov head is declared but not loaded, and installs the real DSpark
+    worker on them."""
+    install_dspark_worker = worker.install
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 3))
     monkeypatch.setattr(modeling, "deployment_mismatch", lambda *args: None)
     monkeypatch.setattr(modeling, "megamoe_cap_refusal", lambda *args: None)
@@ -172,14 +223,22 @@ def construct(monkeypatch):
     # own modules left as they are.
     monkeypatch.setattr(producer, "layer_decline_reason", lambda attn: None)
     monkeypatch.setattr(attention_backend, "use_dep_backend", lambda attn: False)
-    monkeypatch.setattr(handoff, "install", lambda linear: False)
     monkeypatch.setattr(decoder, "install", lambda layers: {"layers": len(layers)})
     monkeypatch.setattr(worker, "install", lambda model: True)
     monkeypatch.setattr(tail, "install", lambda spec_worker: True)
+    # Block verification binds the ModelCore's ops (stand-ins here) and installs on the stub worker below.
+    monkeypatch.setattr(
+        block_verify,
+        "bind",
+        lambda ops: [
+            setattr(block_verify._Ops, name, _sentinel(f"bound {name}"))
+            for name in ("residual", "emit", "assemble")
+        ],
+    )
 
     at_failure = {}
 
-    def run(fail: str, values=None, contents=None):
+    def run(fail: str, values=None, contents=None, dspark=False):
         def record():
             if values is not None:
                 at_failure["changed"] = _changed(values, contents)
@@ -194,7 +253,19 @@ def construct(monkeypatch):
                 self_attn=SimpleNamespace(is_sparse_attention_layer=True, layer_idx=0, o_proj=None)
             )
             self.model = SimpleNamespace(layers=[layer])
-            self.spec_worker = None
+            self.spec_worker = SimpleNamespace(
+                max_draft_len=_DRAFT_LEN,
+                # Installed only if it takes the fixed-proposal lengths (the count the construction records).
+                enable_block_verify_override=lambda verify: (
+                    "prob_lens" in inspect.signature(verify).parameters
+                ),
+                enable_batch_slot_writes=lambda enabled: True,
+            )
+            self.draft_model = _Drafter()
+            if dspark:
+                self.spec_worker = spec_dspark.DSparkWorker.__new__(spec_dspark.DSparkWorker)
+                self.spec_worker.spec_config = SimpleNamespace(max_draft_len=_DRAFT_LEN)
+                self.draft_model = _Drafter(markov_head=True)
 
         def refusals(*args):
             if fail == "refusal":
@@ -216,6 +287,8 @@ def construct(monkeypatch):
         monkeypatch.setattr(modeling, "moe_identity_refusals", refusals)
         if fail == "install":
             monkeypatch.setattr(worker, "install", failing_install)
+        elif dspark:
+            monkeypatch.setattr(worker, "install", install_dspark_worker)
         model_config = SimpleNamespace(
             mapping=None,
             moe_backend=None,
@@ -259,18 +332,42 @@ def test_failed_construction_keeps_a_kernel_class_set_earlier(construct, previou
     assert op.BlackwellInferenceMegaMoE is _DepKernel
 
 
-def test_successful_construction_keeps_its_process_wide_values(construct, previous):
+def test_successful_construction_keeps_its_process_wide_values(construct, previous, prepared_sums):
     run, op, _ = construct
     model = run("none")
     assert model._dep_plan.world_size == _WORLD_SIZE
     assert sampler_flashinfer._TOP_P_RENORM_OVERRIDE is sampler.top_p_renorm
     assert sampler_flashinfer._SOFTMAX_OVERRIDE is sampler.softmax
+    assert sampler_flashinfer._COMPUTE_PROBS_OVERRIDE is sampler.compute_probs
     assert spec_interface._PADDING_FILL_OVERRIDE is sampler.pad_rows_fill
     assert spec_interface._CHEAP_PADDING_ROWS is True
     assert spec_dspark._ANCESTRAL_BLOCK_OVERRIDE is markov.draw_block
     assert handoff._GEMM_OVERRIDE is solopt_mxfp8_pins.handoff_gemm
     assert lmhead_tp._WIDE == [lmhead_tp.WIDE_GROUP[_WORLD_SIZE]]
+    assert markov_vp._NUM_POS == [_DRAFT_LEN]
+    assert block_verify._Ops.residual.sentinel == "bound residual"
+    assert model._dep_installed["spec"]["block verification"] == 1
+    assert prepared_sums == [(1, _DRAFT_LEN - 1)]
+    assert model.draft_model.draft_kv_dtype is torch.float8_e4m3fn
+    assert model._dep_installed["spec"]["FP8 draft KV pool"] == 1
+    assert model._dep_installed["spec"]["plain drafter backbone norms"] == 3
+    backbone = model.draft_model.model
+    for norm in (backbone.norm, *vars(backbone.layers[0]).values()):
+        assert not norm.use_gemma
+        assert torch.equal(norm.weight, torch.ones_like(norm.weight))
     assert op.BlackwellInferenceMegaMoE is _DepKernel
+
+
+def test_construction_installs_the_dspark_worker_before_the_drafter_loads(construct, previous):
+    # The drafter's Markov head weights arrive with load_weights, after the construction installs the worker.
+    run, _, _ = construct
+    model = run("none", dspark=True)
+    assert type(model.spec_worker) is worker.DepDSparkWorker
+    assert model.draft_model.declares_markov_head and not model.draft_model.has_markov_head
+    assert model._dep_installed["spec"]["DSpark worker"] == 1
+    assert markov_vp._NUM_POS == [_DRAFT_LEN]
+    with pytest.raises(RuntimeError, match="declared a Markov head but loaded none"):
+        worker.check_loaded(model.draft_model)
 
 
 def test_areas_declare_the_values_their_construction_sets():

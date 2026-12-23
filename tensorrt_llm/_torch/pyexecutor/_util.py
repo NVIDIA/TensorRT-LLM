@@ -1349,6 +1349,9 @@ class KvCacheCreator:
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
     _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
+    # RuntimeHooks.kv_estimation_without_host_tier, passed by the executor
+    # creator.
+    _kv_estimation_without_host_tier: bool = False
 
     # This rank's donation (remote_cache_config.donor), started before the
     # estimation so that clients do not wait out the warmup; the final target
@@ -1379,8 +1382,10 @@ class KvCacheCreator:
         draft_config: Optional[ModelConfig] = None,
         skip_est: bool = False,
         gen_preemption_headroom: int = 0,
+        kv_estimation_without_host_tier: bool = False,
     ):
         self._model_engine = model_engine
+        self._kv_estimation_without_host_tier = kv_estimation_without_host_tier
         # Per-creator, applied to the draft manager it builds only; only a
         # speculative engine builds one.
         if speculative_config is not None:
@@ -4992,6 +4997,15 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
+        # RuntimeHooks.kv_estimation_without_host_tier: the probes get no host
+        # tier.
+        if estimating_kv_cache and self._kv_estimation_without_host_tier:
+            self_kv_cache_config = self_kv_cache_config.model_copy(
+                update={"host_cache_size": 0})
+            if draft_kv_cache_config is not None:
+                draft_kv_cache_config = draft_kv_cache_config.model_copy(
+                    update={"host_cache_size": 0})
+
         # Estimation managers are throwaway probes; the real build or in-place
         # expansion that follows runs the check against the same engine and
         # scheduler settings.
@@ -5200,6 +5214,13 @@ class KvCacheCreator:
                 "avg_seq_len": self._avg_seq_len_in,
                 "max_tokens": self._max_kv_tokens_in,
             })
+        if self._kv_estimation_without_host_tier and (
+                final_cfg.host_cache_size is None
+                or final_cfg.host_cache_size < 0):
+            # The probe has no host tier and the final manager gets the
+            # automatic one (None or a negative size), which an in-place resize
+            # cannot add.
+            return False
         model_config = self._model_engine.model.model_config
         if _derive_v2_layer_type_attention_windows(
                 final_cfg, type(kv_cache_manager), model_config,
@@ -6539,6 +6560,8 @@ def create_py_executor_resources(
             preempt_least_prefill_progress=model_hooks.ctx_only_preemption
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
+            srpt_max_wait_passes=model_hooks.ctx_srpt_max_wait_passes,
+            srpt_aging_from_progress=model_hooks.ctx_srpt_aging_from_progress,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
             native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap

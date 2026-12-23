@@ -10,7 +10,6 @@ sm_103 GPU. The ModelCore takes each of these paths unconditionally, on the stre
 * the family's `minimax_m31_fc_shard_gemm` with the configs the ModelCore takes on this device (`shard_cfgs`: the
   full fc's top cuBLASLt heuristic config per row count) against the matching columns of `F.linear` over the full
   fc, at every row count the drafter fc's column shards serve;
-* the ModelCore's four-launch block verification against the stock `block_verify`;
 * the drafter context store's k_norm read in place on the fused K / V GEMM's output against `F.rms_norm` on the
   contiguous K rows, at every row count the store serves;
 * `minimax_m31_tp8_router_tc_rows` against the shared `trtllm::minimax_m3_router_tc`;
@@ -57,7 +56,6 @@ def ops():
         tp8=tp8,
         fc_shard_gemm=family_ops().minimax_m31_fc_shard_gemm,
         fc_shard=fc_shard,
-        block_verify=importlib.import_module(f"{_TP8}.ops.sampling.m31_block_verify_fast"),
         ctx_store=importlib.import_module(f"{_TP8}.ops.spec_decode.dspark_ctx_store"),
         router_tc=torch.ops.trtllm.minimax_m3_router_tc,
         sparse_decode_lc8_ref=torch.ops.trtllm.minimax_m3_tp8_sparse_decode_lc8,
@@ -132,49 +130,6 @@ def test_fc_shard_matches_the_full_fc(ops):
                 want = F.linear(probe, w)[:, rank * cols : (rank + 1) * cols]
                 got = ops.fc_shard_gemm(probe, shard, cfgs[rows])
                 assert _same(got, want), f"rank {rank}, {rows} rows"
-
-
-@pytest.mark.parametrize("batch,num_drafts,by_slot", [(1, 7, True), (3, 4, False)])
-def test_block_verify_matches_the_stock_block_verify(ops, batch, num_drafts, by_slot):
-    from tensorrt_llm._torch.speculative.block_verification import block_verify, counter_uniforms
-
-    vocab = 20000
-    g = torch.Generator(device="cuda").manual_seed(batch * 100 + num_drafts)
-    target = torch.softmax(
-        torch.randn(batch, num_drafts + 1, vocab, generator=g, device="cuda") * 4, -1
-    )
-    draft = torch.softmax(torch.randn(batch, num_drafts, vocab, generator=g, device="cuda") * 4, -1)
-    # drafts that are the target's likely tokens, so the accepted lengths spread over 0..K
-    tokens = target[:, :num_drafts].argmax(-1).to(torch.int32)
-    tokens[:, ::3] = torch.randint(0, vocab, tokens[:, ::3].shape, generator=g, device="cuda").to(
-        torch.int32
-    )
-    seed = torch.randint(0, 2**40, (batch,), generator=g, device="cuda")
-    offset = torch.randint(0, 2**20, (batch,), generator=g, device="cuda")
-    slot_ids = None
-    rows = draft
-    if by_slot:
-        # the sampler's per-slot store: more slots and positions than the step uses, read in place
-        slot_ids = torch.arange(batch, device="cuda", dtype=torch.int64) * 2 + 1
-        rows = torch.zeros(2 * batch + 2, num_drafts + 1, vocab, device="cuda")
-        rows[slot_ids, :num_drafts] = draft
-
-    def sample_emitted(weights):
-        return weights.log().argmax(-1)
-
-    got = ops.block_verify.block_verify_override(
-        rows, slot_ids, tokens, target, seed, offset, sample_emitted
-    )
-    assert got is not None
-    want = block_verify(
-        tokens,
-        draft,
-        target,
-        counter_uniforms(seed, offset, num_drafts),
-        sample_emitted=sample_emitted,
-    )
-    for a, b in zip(got, want):
-        assert torch.equal(a, b)
 
 
 def test_in_place_k_norm_matches_rms_norm(ops):

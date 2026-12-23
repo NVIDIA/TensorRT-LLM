@@ -86,3 +86,21 @@ def _sparse_decode_lc_fake(
 @torch.library.register_fake(f"{_NS}::minimax_m31_tp4_select_token_major")
 def _select_token_major_fake(scores, row_n, out, rows_per_head, heads, release_dependents):
     return None
+
+
+@torch.library.register_fake(f"{_NS}::minimax_m31_tp4_topp_renorm_resident")
+def _topp_renorm_resident_fake(probs, top_p, workspace, out, ctas_per_row):
+    return None
+
+
+def _host_query(name: str) -> None:
+    """Ops that answer a host-side question at setup (workspace size, CTAs per row); tracing never runs them."""
+
+    def fake(*args, **kwargs):
+        raise NotImplementedError(f"{_NS}::{name} is a setup-time query; call it outside tracing")
+
+    torch.library.register_fake(f"{_NS}::{name}")(fake)
+
+
+_host_query("minimax_m31_tp4_topp_renorm_resident_ctas")
+_host_query("minimax_m31_tp4_topp_renorm_resident_ws_bytes")

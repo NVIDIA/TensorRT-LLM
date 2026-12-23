@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The host-side planning of the MiniMax-M3.1 sm_103 DEP ModelCore's LM heads and speculative decoding: the wide head
 group's vocab-slice layout, the top-p renorm's launch plan, the DSpark worker's preconditions and failed-step cleanup,
-the sampler's workspace reservation and the vocab-parallel Markov block's setup after a failure, and the drafter
-merge hooks' operand checks. CPU only."""
+the sampler's workspace reservation and the vocab-parallel Markov block's setup after a failure, and the drafter merge
+hooks' operand checks. CPU only."""
 
 from types import SimpleNamespace
 
@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.models.modeling_dspark import _DSparkHeadMixin
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.spec import (  # noqa: E501
@@ -58,17 +59,42 @@ def test_dspark_worker_preconditions():
     class _Worker:
         pass
 
-    drafter = SimpleNamespace(has_markov_head=True, logit_multiplier=1.0, logit_softcap=None)
+    drafter = SimpleNamespace(declares_markov_head=True, logit_multiplier=1.0, logit_softcap=None)
     assert "not the in-tree DSparkWorker" in worker.declines(_Worker(), drafter)
     assert "logit transform" in worker.declines(
         worker.DSparkWorker.__new__(worker.DSparkWorker),
-        SimpleNamespace(has_markov_head=True, logit_multiplier=2.0, logit_softcap=None),
+        SimpleNamespace(declares_markov_head=True, logit_multiplier=2.0, logit_softcap=None),
     )
     assert "Markov head" in worker.declines(
         worker.DSparkWorker.__new__(worker.DSparkWorker),
-        SimpleNamespace(has_markov_head=False),
+        SimpleNamespace(declares_markov_head=False),
     )
     assert worker.declines(worker.DSparkWorker.__new__(worker.DSparkWorker), drafter) == ""
+
+
+class _DSparkHeads(_DSparkHeadMixin):
+    """A DSpark drafter's head set as the drafter's constructor leaves it: declared by its config, loaded later."""
+
+    def __init__(self, markov_rank: int):
+        self._init_dspark_heads(SimpleNamespace(dspark_markov_rank=markov_rank))
+
+
+def test_dspark_worker_takes_a_declared_markov_head_before_it_loads():
+    # The ModelCore installs the worker at construction, before load_weights loads the head's weights.
+    dspark = worker.DSparkWorker.__new__(worker.DSparkWorker)
+    drafter = _DSparkHeads(markov_rank=256)
+    assert drafter.declares_markov_head and not drafter.has_markov_head
+    assert worker.declines(dspark, drafter) == ""
+    assert worker.install(SimpleNamespace(spec_worker=dspark, draft_model=drafter))
+    assert type(dspark) is worker.DepDSparkWorker
+    with pytest.raises(RuntimeError, match="declared a Markov head but loaded none"):
+        worker.check_loaded(drafter)
+    drafter.markov_w1 = drafter.markov_w2 = torch.zeros(4, 256, dtype=torch.bfloat16)
+    assert worker.check_loaded(drafter)
+
+    assert "declares no Markov head" in worker.declines(
+        worker.DSparkWorker.__new__(worker.DSparkWorker), _DSparkHeads(markov_rank=0)
+    )
 
 
 @pytest.mark.parametrize("rows", [1, 80, 1100])
@@ -85,15 +111,25 @@ def test_renorm_launches_cover_every_row_once(rows):
         assert ctas == 1 or ctas * (end - start) <= sms
 
 
-def _merge_operands(batch):
-    query = torch.zeros(batch, 8, 64, 128, dtype=torch.bfloat16)
-    key = torch.zeros(batch, 8, 4, 128, dtype=torch.bfloat16)
-    value = torch.zeros(batch, 8, 4, 128, dtype=torch.bfloat16)
+def _merge_operands(batch, blk=8):
+    query = torch.zeros(batch, blk, 64, 128, dtype=torch.bfloat16)
+    key = torch.zeros(batch, blk, 4, 128, dtype=torch.bfloat16)
+    value = torch.zeros(batch, blk, 4, 128, dtype=torch.bfloat16)
     cache = torch.zeros(2 * batch, 2, 4, 32, 128, dtype=torch.bfloat16)
     tables = torch.arange(2 * batch, dtype=torch.int32).view(batch, 2)
     seq_lens = torch.full((batch,), 40, dtype=torch.int32)
-    out = torch.full((batch * 8, 64, 128), 7.0, dtype=torch.bfloat16)
+    out = torch.full((batch * blk, 64, 128), 7.0, dtype=torch.bfloat16)
     return query, key, value, cache, tables, seq_lens, out
+
+
+@pytest.mark.parametrize("blk, taken", [(1, False), (6, False), (7, True), (8, True), (9, False)])
+def test_merge_hooks_take_only_the_tested_blocks(blk, taken):
+    """Both merges take the blocks their GPU tests cover, DSpark's 7 (its max_draft_len in every recipe) and 8, and
+    decline the others."""
+    query, key, value, cache, tables, seq_lens, out = _merge_operands(3, blk)
+    assert later_key_merge.takes(out, query, key, value) is taken
+    window = (4095, 4095)
+    assert decode_merge.takes(query, key, value, cache, tables, seq_lens, window, out) is taken
 
 
 @pytest.mark.parametrize("batch", [24, 25])
@@ -155,6 +191,9 @@ def test_dspark_worker_drops_the_head_handoff_of_a_failed_step(monkeypatch, fail
         assert handoff_key in lmhead_tp._SHARDS
 
 
+_FUSED_WORKSPACE = torch.zeros(16, dtype=torch.uint8)
+
+
 def _stub_sampler_state(monkeypatch):
     for name, value in (("topp_ws_bytes", 8), ("workspace", None), ("partials", None), ("sms", 0)):
         monkeypatch.setattr(sampler._State, name, value)
@@ -163,6 +202,8 @@ def _stub_sampler_state(monkeypatch):
         "get_device_properties",
         lambda device: SimpleNamespace(multi_processor_count=148),
     )
+    # The fused softmax + top-p launch's workspace, which `reserve` prebuilds on the device.
+    monkeypatch.setattr(sampler._fused, "prebuild", lambda device: _FUSED_WORKSPACE)
 
 
 def _sampler_overrides_decline() -> bool:
@@ -190,6 +231,7 @@ def test_a_failed_sampler_reservation_keeps_the_overrides_off_until_a_retry_comp
     assert reserved == (
         sampler._State.workspace.numel()
         + sampler._State.partials.numel() * sampler._State.partials.element_size()
+        + _FUSED_WORKSPACE.numel()
     )
 
 

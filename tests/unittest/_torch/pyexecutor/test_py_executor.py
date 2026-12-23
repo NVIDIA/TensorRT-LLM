@@ -8156,7 +8156,7 @@ def _make_gen_only_stream_request(request_id, decoding_iter):
     return request
 
 
-def _make_stream_executor(requests):
+def _make_stream_executor(requests, gen_first_emit_at_stream_interval=False):
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
@@ -8165,6 +8165,7 @@ def _make_stream_executor(requests):
     executor.iter_counter = 1
     executor.stream_interval = 20
     executor.first_content_emit_iters = 1
+    executor.gen_first_emit_at_stream_interval = gen_first_emit_at_stream_interval
     executor.disable_overlap_scheduler = False
     executor.dist = types.SimpleNamespace(rank=0, world_size=1)
     executor.kv_cache_transceiver = None
@@ -8188,6 +8189,25 @@ def test_disagg_gen_first_step_is_streamed_once():
     executor.active_requests = [request]
     PyExecutor._handle_responses(executor)
     assert request.create_response.call_count == 1
+
+
+def test_disagg_gen_first_step_waits_for_stream_interval_with_the_opt_in():
+    # RuntimeHooks.gen_first_emit_at_stream_interval: the first GEN step is not
+    # streamed on its own; the first response goes out at stream_interval.
+    request = _make_gen_only_stream_request(1, decoding_iter=2)
+    executor = _make_stream_executor([request], gen_first_emit_at_stream_interval=True)
+
+    for decoding_iter in range(2, 20):
+        request.py_decoding_iter = decoding_iter
+        executor.active_requests = [request]
+        PyExecutor._handle_responses(executor)
+    assert request.create_response.call_count == 0
+
+    request.py_decoding_iter = 20
+    executor.active_requests = [request]
+    PyExecutor._handle_responses(executor)
+    assert request.create_response.call_count == 1
+    assert request.py_gen_first_emitted is False
 
 
 def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():

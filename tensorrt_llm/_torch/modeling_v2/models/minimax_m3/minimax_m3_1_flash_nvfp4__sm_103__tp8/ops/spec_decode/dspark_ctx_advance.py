@@ -390,15 +390,15 @@ def advance_ctx_fold(
     seq_lens: torch.Tensor,
     seq_len_value: int,
     query_positions: torch.Tensor,
-    side: Optional[torch.cuda.Stream] = None,
+    side: torch.cuda.Stream,
 ):
     """`advance_ctx_and_read_view` (its wide launch) that also stores `seq_lens[:] = seq_len_value` (int32, one
     entry per request) and computes the paged forward's index prelude (`forward_indices` with num_ctx = the
     advertised lengths, batch_idx = `rows`, `query_positions` [n, block_size], pages_per_slot = the read view's
     width, page `page_size`) in the same launch. Returns (advertised lengths [n] int64, the seven int32 index
-    tensors), or None (nothing written) for operands the wide launch does not take. With `side` the launch runs on
-    that stream, after everything issued so far on the current one (the outputs are allocated on the current stream,
-    which reads them); the caller orders the current stream after `side` before it reads them."""
+    tensors), or None (nothing written) for operands the wide launch does not take. The launch runs on `side`, after
+    everything issued so far on the current stream (the outputs are allocated on the current stream, which reads
+    them); the caller orders the current stream after `side` before it reads them."""
     n = slots.shape[0]
     width = tables.shape[1] if tables.dim() == 2 else 0
     if not (
@@ -446,9 +446,8 @@ def advance_ctx_fold(
         torch.empty(n * block_size, **i32),
     )
     chunks = triton.cdiv(width, _WIDE_BLOCK)
-    if side is not None:
-        side.wait_stream(torch.cuda.current_stream(dev))
-    with torch.cuda.stream(side if side is not None else torch.cuda.current_stream(dev)):
+    side.wait_stream(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(side):
         _advance_wide_fold_kernel[(n, chunks)](
             slots.to(torch.int64).contiguous(),
             rows.to(torch.int64).contiguous(),

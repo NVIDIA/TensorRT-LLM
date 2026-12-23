@@ -639,7 +639,8 @@ def run_minimax2_engine(
 ) -> List[torch.Tensor]:
     """An un-finalized MiniMax2-routed NVFP4 MoE call with the SwiGLU-OAI activation, every expert local, where
     :func:`minimax2_engine_serves` holds: `moe_topk_sort`'s MiniMax2 routing at token tile :data:`TILE_N`, then
-    `ENGINE` with `act_oai` (`moe_nvfp4_engine`) on its tables. It stands in for the FP4 runner's tactic of token
+    `ENGINE` with `act_oai` (`moe_nvfp4_engine`) on its tables, the routing's own permuted index -> token map
+    included, so the engine's launch follows the routing's directly. It stands in for the FP4 runner's tactic of token
     tile 8, whose FC1 cubin is the tile-8 clamped SwiGLU E2m1 cubin and whose FC2 cubin has tile K
     `fc2_cubin_tile_k` (:func:`fc2_cubin_tile_k`): FC2 re-applies that cubin's zero-filled K tail where the tile K
     does not divide the intermediate size.
@@ -658,14 +659,13 @@ def run_minimax2_engine(
 
     x = hidden_states
     m = x.shape[0]
-    e2p, p2e, cta_batch, cta_limit, nct, weights = minimax2_route(
+    e2p, p2t, cta_batch, cta_limit, nct, weights = minimax2_route(
         routing_logits,
         routing_bias,
         num_experts=num_experts,
         top_k=top_k,
         routed_scaling_factor=routed_scaling_factor,
     )
-    p2t = p2e // top_k
     w13, w2 = gemm1_weights, gemm2_weights
     hidden, inter = w2.shape[1], w13.shape[1] // 2
     cap = cta_batch.numel() * TILE_N
@@ -715,9 +715,10 @@ def minimax2_route(
     routed_scaling_factor: float,
 ) -> Tuple[torch.Tensor, ...]:
     """`moe_topk_sort`'s MiniMax2 routing of every expert at token tile :data:`TILE_N` as the engine's tables:
-    (expanded -> permuted index [M, top_k], permuted index -> expanded index, CTA -> local expert, CTA -> row limit,
-    CTA count [1], expert weights [M, top_k] bf16). The engine reads the permuted -> expanded index only below each
-    CTA's row limit, the rows the routing writes."""
+    (expanded -> permuted index [M, top_k], permuted index -> token, CTA -> local expert, CTA -> row limit,
+    CTA count [1], expert weights [M, top_k] bf16). The routing writes each permuted row's token (its expanded index
+    divided by top_k) in the same pass; the engine reads the map only below each CTA's row limit, the rows the
+    routing writes."""
     from ..routing import RoutingMethodType
 
     outs = torch.ops.trtllm.moe_topk_sort(
@@ -732,9 +733,10 @@ def minimax2_route(
         routed_scaling_factor,
         TILE_N,
         int(RoutingMethodType.MiniMax2),
+        return_permuted_idx_to_token_idx=True,
     )
-    cta_batch, cta_limit, e2p, p2e, _, nct, weights = outs
-    return e2p, p2e, cta_batch, cta_limit, nct, weights
+    cta_batch, cta_limit, e2p, _, _, nct, weights, p2t = outs
+    return e2p, p2t, cta_batch, cta_limit, nct, weights
 
 
 #: Positions of ``gemm2_bias``, ``do_finalize`` and ``output`` in the runner's ``run_moe`` / ``run_moe_prerouted``

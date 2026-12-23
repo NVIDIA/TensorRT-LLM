@@ -1700,9 +1700,39 @@ def _derive_request_windows_from_layer_types(
     return normalized
 
 
+# Exponent of the largest GPU physical piece (2 MiB << exponent) this process's managers map, or None for the native
+# default (32 MiB). Set by the executor creator from the model's RuntimeHooks.kv_gpu_phys_piece_max_mib before any
+# sizing (set_gpu_phys_piece_max_mib).
+_GPU_PHYS_PIECE_MAX_EXPONENT: Optional[int] = None
+
+
+def set_gpu_phys_piece_max_mib(mib: Optional[int]) -> None:
+    """Cap this process's GPU physical pieces at `mib` (a power of two from 2 to 512), or restore the native
+    default with None."""
+    global _GPU_PHYS_PIECE_MAX_EXPONENT
+    if mib is None:
+        _GPU_PHYS_PIECE_MAX_EXPONENT = None
+        return
+    if not (2 <= mib <= 512 and mib & (mib - 1) == 0):
+        raise ValueError(
+            f"kv_gpu_phys_piece_max_mib must be a power of two from 2 to 512, got {mib}"
+        )
+    _GPU_PHYS_PIECE_MAX_EXPONENT = mib.bit_length() - 2
+
+
+def _gpu_tier_config(quota: int, **kwargs) -> GpuCacheTierConfig:
+    """`GpuCacheTierConfig(quota, **kwargs)` with this process's piece cap when one is set."""
+    if _GPU_PHYS_PIECE_MAX_EXPONENT is not None:
+        kwargs["max_phys_piece_exponent"] = _GPU_PHYS_PIECE_MAX_EXPONENT
+    return GpuCacheTierConfig(quota=quota, **kwargs)
+
+
 def _gpu_alloc_granularity(quota: int) -> int:
-    """Return the native GPU pool allocation unit for ``quota`` bytes."""
-    return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
+    """Return the native GPU pool allocation unit for `quota` bytes, under this process's piece cap
+    (`set_gpu_phys_piece_max_mib`) when one is set."""
+    return _introspection.tier_allocation_granularity(
+        CacheTier.GPU_MEM, quota, _GPU_PHYS_PIECE_MAX_EXPONENT
+    )
 
 
 def _get_static_cache_size_layer_components(
@@ -3957,7 +3987,7 @@ class KVCacheManagerV2(BaseResourceManager):
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
         cache_tiers: List[CacheTierConfig] = [
-            GpuCacheTierConfig(quota=int(quota), enable_locality_domains=enable_locality_domains)
+            _gpu_tier_config(int(quota), enable_locality_domains=enable_locality_domains)
         ]
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
@@ -4274,7 +4304,7 @@ class KVCacheManagerV2(BaseResourceManager):
             config = replace(
                 config,
                 cache_tiers=[
-                    GpuCacheTierConfig(quota=candidate.get_quota(GPU_LEVEL)),
+                    _gpu_tier_config(candidate.get_quota(GPU_LEVEL)),
                     *config.cache_tiers[1:],
                 ],
             )
@@ -6448,8 +6478,8 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         tiers = list(self.kv_cache_manager_py_config.cache_tiers)
-        tiers[0] = GpuCacheTierConfig(
-            quota=final_gpu_quota,
+        tiers[0] = _gpu_tier_config(
+            final_gpu_quota,
             enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
         )
 
@@ -6818,7 +6848,7 @@ class KVCacheManagerV2(BaseResourceManager):
             config = self._build_manager_config(
                 kv_cache_config,
                 tokens_per_block=tokens_per_block,
-                cache_tiers=[GpuCacheTierConfig(quota=sys.maxsize)],
+                cache_tiers=[_gpu_tier_config(sys.maxsize)],
             )
             error: Optional[ValueError] = None
             try:

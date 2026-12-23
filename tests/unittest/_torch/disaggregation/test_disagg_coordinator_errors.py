@@ -402,6 +402,7 @@ def _executor_with_real_error_path(
     executor.iter_counter = 0
     executor.disable_overlap_scheduler = True
     executor.stream_interval = 1
+    executor.gen_first_emit_at_stream_interval = False
     executor.force_terminate_ctx_for_partial_reuse = False
     transceiver = FakeKvCacheTransceiver()
     executor.kv_cache_transceiver = transceiver
@@ -709,6 +710,7 @@ def test_idle_legacy_gen_timeout_defers_adp_failure_to_existing_error_vote(monke
     executor.iter_counter = 0
     executor.stream_interval = 1
     executor.first_content_emit_iters = 1
+    executor.gen_first_emit_at_stream_interval = False
     executor.gather_all_responses = False
     executor.enable_attention_dp = True
     executor.dist = ranks[0].dist

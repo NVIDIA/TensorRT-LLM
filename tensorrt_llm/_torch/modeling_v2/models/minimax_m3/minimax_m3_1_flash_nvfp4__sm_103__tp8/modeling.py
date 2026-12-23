@@ -123,6 +123,7 @@ from .ops.moe.m3_router_tc import m3_router_tc
 from .ops.mx_gemv import op as mx_gemv
 from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm
 from .ops.sampling import m31_chain_spec_mc as _chain_spec_mc
+from .ops.sampling import m31_fused_probs as _fused_probs
 from .ops.sampling import m31_softmax_mc as _softmax_mc
 from .ops.sampling import m31_topp_det as _topp_det
 
@@ -615,7 +616,7 @@ def _mx_mode(state: _Mxfp8GemmState) -> MxMode:
     return MxMode(
         decode_graph=decode_graph,
         autotune=autotune,
-        tuned_quantize_gemm=method.tune_decode_graph_backends and decode_graph,
+        tuned_quantize_gemm=method.tune_mxfp8_backends and decode_graph,
         flashinfer=method.backend == "flashinfer"
         or (
             method.backend == "auto"
@@ -3490,6 +3491,9 @@ def _runtime_hooks(spec_fold: M3DSparkStepFold) -> RuntimeHooks:
     * `dspark_ancestral_override`: the drafts are drawn ancestrally through this worker's sharded draw.
     * `iteration_timing_one_event` / `perf_metrics_timing_side_stream`: the executor's timing events recorded on
       side streams, none on the stream the decode graphs run on.
+    * `kv_send_reap`: in-flight KV sends count as live work and are reaped before the transfer timeout check.
+    * `gen_first_emit_at_stream_interval`: a generation-only request's first response waits for stream_interval like
+      the later ones.
     * MSA: identity selections for short sequences, the one-launch KV-length update, unchanged block-table copies
       skipped, pool views built once.
     """
@@ -3530,6 +3534,8 @@ def _runtime_hooks(spec_fold: M3DSparkStepFold) -> RuntimeHooks:
         draft_kv_reserve_guard=True,
         iteration_timing_one_event=True,
         perf_metrics_timing_side_stream=True,
+        kv_send_reap=True,
+        gen_first_emit_at_stream_interval=True,
         msa=MsaRuntimePolicy(
             short_sequence_identity=True,
             kv_update=_msa_kv_update_kernel.msa_kv_update,
@@ -3581,6 +3587,9 @@ def _install_sampler_overrides() -> None:
     if _softmax_mc.softmax_mc_op() is not None:
         _sampler_flashinfer.set_softmax_override(_softmax_mc.softmax_mc)
         engaged.append("softmax")
+    fused_probs = _fused_probs.install()
+    if fused_probs:
+        engaged.append("fused softmax + top-p")
     if _chain_spec_mc.chain_spec_mc_op() is not None:
         _spec_interface.set_chain_speculative_sampling_override(_chain_spec_mc.chain_spec_mc)
         engaged.append("rejection")
@@ -3594,6 +3603,7 @@ def _install_sampler_overrides() -> None:
     _SAMPLER_STATE.update(
         topp=_topp_det.topp_det_op() is not None,
         softmax=_softmax_mc.softmax_mc_op() is not None,
+        fused_probs=fused_probs,
         rejection=_chain_spec_mc.chain_spec_mc_op() is not None,
     )
     logger.info(f"[M3 dispatch] spec sampler overrides: {', '.join(engaged) or 'none built'}")
@@ -3605,6 +3615,8 @@ def _prebuild_sampler_overrides() -> None:
         _topp_det.prebuild()
     if _SAMPLER_STATE.get("softmax"):
         _softmax_mc.prebuild()
+    if _SAMPLER_STATE.get("fused_probs"):
+        _fused_probs.prebuild()
     if _SAMPLER_STATE.get("rejection"):
         _chain_spec_mc.prebuild()
 

@@ -2886,8 +2886,6 @@ def test_minimax_m3_1_route_takes_an_fp8_or_nvfp4_kv_cache(_m31_route, kv_dtype)
 @pytest.mark.parametrize(
     "capability, topology, kv_dtype, reason",
     [
-        ((10, 3), "tp4", "nvfp4", r"not sm107 \(Rubin\)"),
-        ((10, 3), "tp8", "nvfp4", r"not sm107 \(Rubin\)"),
         ((10, 0), "tp8", "nvfp4", r"not sm107 \(Rubin\)"),
         ((10, 7), "tp2", "auto", "a KV cache other than FP8 or NVFP4"),
         (
@@ -2903,7 +2901,7 @@ def test_minimax_m3_1_route_takes_an_fp8_or_nvfp4_kv_cache(_m31_route, kv_dtype)
             "a parallel layout no target runs",
         ),
     ],
-    ids=["sm103_tp4", "sm103_tp8", "sm100", "bf16_kv_cache", "tp4_ep4", "dep8_tp_experts"],
+    ids=["sm100", "bf16_kv_cache", "tp4_ep4", "dep8_tp_experts"],
 )
 def test_minimax_m3_1_route_declines_with_the_reason(
     _m31_route, capability, topology, kv_dtype, reason
@@ -2912,6 +2910,19 @@ def test_minimax_m3_1_route_declines_with_the_reason(
 
     with pytest.raises(NoTarget, match=f"^MiniMax-M3.1-Flash: .*{reason}"):
         _m31_route.route(_m31_model_config(topology), _m3_llm_args("auto", kv_dtype), capability)
+
+
+@pytest.mark.parametrize("topology, worker", [("tp4", "TP4"), ("tp8", "TP8")])
+def test_minimax_m3_1_route_names_what_the_sm103_decode_worker_lacks(_m31_route, topology, worker):
+    """On sm103 a TP4 or TP8 layout is the decode worker's: a deployment it does not serve is refused with what it
+    lacks (here the stock MoE backend first), not with the sm107 targets' reason."""
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    with pytest.raises(
+        NoTarget,
+        match=f"^MiniMax-M3.1-Flash sm103 {worker} decode worker: MoE backend AUTO, not TRTLLM",
+    ):
+        _m31_route.route(_m31_model_config(topology), _m3_llm_args("auto", "nvfp4"), (10, 3))
 
 
 @pytest.mark.parametrize(

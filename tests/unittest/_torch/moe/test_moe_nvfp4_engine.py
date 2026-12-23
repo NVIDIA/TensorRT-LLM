@@ -1736,17 +1736,21 @@ def _mm2_experts(inter, seed=20261215):
     )
 
 
+@pytest.mark.parametrize("m", [9, 16, 32, 33, 48])
 @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
-def test_minimax2_engine_matches_the_runner(bias_dtype, state):
+def test_minimax2_engine_matches_the_runner(bias_dtype, m, state):
     """`run_minimax2_engine` (MiniMax2 routing, then the engine with `act_oai` and the FC2 cubin's zero tail)
-    returns the runner's un-finalized triple on a tile-8 tactic: gemm2 rows bit for bit at the expanded -> permuted
-    index, the same bf16 weights and index."""
+    returns the runner's un-finalized triple on a tile-8 tactic: each (token, k)'s gemm2 row bit for bit at its
+    expanded -> permuted index, and the same bf16 weights. The single-CTA routing (fp32 bias, 9..32 rows) and the
+    one-block routingCustom kernels (up to 16 rows) place an expert's rows in a fixed order, so there the index is
+    the runner's too; the multi-CTA routingCustom kernels place them with atomics, in an order that can differ from
+    call to call."""
     import tensorrt_llm  # noqa: F401
     from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops as G
     from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe as dm
 
-    m, inter = 16, MM2_INTER
+    inter = MM2_INTER
     ex = _mm2_experts(inter)
     w = ex.module
     gen = torch.Generator(device="cuda").manual_seed(31)
@@ -1814,7 +1818,8 @@ def test_minimax2_engine_matches_the_runner(bias_dtype, state):
         release_after_wait=False,
     )
     torch.cuda.synchronize()
-    assert torch.equal(e2p, ref_e2p.view(m, MM2_TOPK))
+    if m <= 16 or (bias_dtype == torch.float32 and m <= 32):
+        assert torch.equal(e2p, ref_e2p.view(m, MM2_TOPK))
     assert wts.dtype == ref_wts.dtype == torch.bfloat16 and torch.equal(wts, ref_wts)
-    idx = e2p.flatten().long()
-    assert torch.equal(rows[idx].view(torch.int16), ref_rows[idx].view(torch.int16))
+    idx, ref_idx = e2p.flatten().long(), ref_e2p.flatten().long()
+    assert torch.equal(rows[idx].view(torch.int16), ref_rows[ref_idx].view(torch.int16))

@@ -23,6 +23,13 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/nemotron_shortcut -m "not gpu2 and not gpu4"
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
+  # MiniMax-M3.1-Flash sm_103: the family's four-launch block verification (the TP4 and TP8 ModelCores install it)
+  # against the stock one (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_block_verify_fast_gpu.py
+  # MiniMax-M3.1-Flash sm_103: the DSpark drafter's backbone norms, built plain and folded by the ModelCores, against
+  # a reference fold in the shared loader: RMSNorm's own outputs on the GPU at the TP8 batch-1 and TP4 batch-2 draft
+  # rows, and the gates by which the fused norm paths take them (not the fused kernels).
+  - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_dspark_norms.py
   # MiniMax-M3.1-Flash sm_103 DEP4 context target: single-GPU kernel checks (LM head row rule, k2q, prefill scorer,
   # QKV + index producer, MoE tail, sparse prefill).
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_kernels_gpu.py
@@ -35,9 +42,12 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_pinned_gemms.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_drafter_hooks.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_fused_probs.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_topp_resident.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_forced_acceptance.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_indexer_score.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_native_ops.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_fused_probs.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_fused_softmax_topp_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_forced_acceptance.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_drafter_qkv_epilogue.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_drafter_block_attention.py
@@ -51,6 +61,8 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_layers_gpu.py
   # The same ModelCore's sparse-attention select ids and the cost plan's device schedule against the host (single GPU).
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_attention_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_q8kv4_decode_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_q8kv4_indexer_gpu.py
   # The same ModelCore's speculative step: block verification, the step tail's verify / post / forced-acceptance / KV
   # launches, the FP8 draft-pool append and the drafter's later-key merge and windowed decode against the stock lines
   # (single GPU).
@@ -103,6 +115,9 @@ l0_gb300:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_unpadded_ignore_steps_cuda
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py::test_h3_deco_padded_ignore_steps_cuda
   - unittest/_torch/moe/test_moe_sorted_routing.py
+  # MiniMax2 routing on SM103: the single-CTA kernel (9..32 rows) against routingCustom bit for bit, the tie order
+  # and the permuted -> token map. The rest of the file runs after merge (l0_b300, l0_gb300_multi_gpus).
+  - unittest/_torch/moe/test_moe_routing.py -k "minimax2"
   # Qwen3.5 decode kernels: low-M warp-MMA GEMM, TRTLLM-gen NVFP4 MoE decode / route fronts, draft experts,
   # GDN fused target verify.
   - unittest/_torch/modules/test_low_m_mma_gemm.py

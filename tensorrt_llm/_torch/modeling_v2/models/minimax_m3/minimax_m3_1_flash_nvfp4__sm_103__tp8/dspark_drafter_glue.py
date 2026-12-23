@@ -11,10 +11,11 @@ dtypes and host state only, to the stock path for operands it does not take.
     second copy is the first drafter layer's residual (`residual_clone`), so no clone launch;
   - the context advance (`fold`) also stores the step's seq_lens and computes the drafter forward's index prelude
     in its launch (`dspark_ctx_advance.advance_ctx_fold`); `forward_indices` hands that prelude to the forward
-    when the forward asks for exactly the operands it was computed from. When the fused context store will take the
-    step, that launch starts right after the step inputs on a side stream, beside the projection and the store (it
-    reads and writes none of their tensors; the fused store derives its columns from the positions and never reads
-    the context lengths the advance moves), and the main stream waits for it where the advance runs otherwise;
+    when the forward asks for exactly the operands it was computed from. It is taken only when the fused context
+    store will take the step: that launch starts right after the step inputs on a side stream, beside the projection
+    and the store (it reads and writes none of their tensors; the fused store derives its columns from the positions
+    and never reads the context lengths the advance moves), and the main stream waits for it where the advance runs;
+    otherwise the engine's fused advance runs there;
   - the fused context store and advance take the accepted counts as int32 (no widening launch);
   - a residual clone the step inputs did not write runs as one PDL copy kernel (the family's
     `ops/step_copy.pdl_clone`).
@@ -112,19 +113,24 @@ class DrafterPrep:
         )
         self._side: Optional[torch.cuda.Stream] = None  # the early advance's stream (install)
 
-    def install(self, worker, draft_model) -> None:
-        """Install the step inputs, the forward index prelude and the int32 accepted counts on `worker` /
-        `draft_model` (at load, after the fused context store and advance are installed and before any capture)."""
+    def install(self, worker, draft_model) -> bool:
+        """Install every piece on `worker` / `draft_model` (at load, after the fused context store and advance
+        are installed and before any capture). Returns whether the folded advance is installed."""
         inputs = worker.enable_fused_drafter_inputs(self.drafter_inputs)
         self._side = torch.cuda.Stream(device=torch.cuda.current_device())
+        fold = worker.enable_fused_prep_fold(self.fold)
         indices = worker.enable_fused_forward_indices(draft_model, self.forward_indices)
         counts = worker.enable_int32_accept_counts("MiniMax-M3.1 sm_103 tp8")
+        clone = worker.enable_residual_clone(draft_model, self.residual_clone)
         rank = getattr(getattr(worker, "mapping", None), "tp_rank", None)
         logger.info(
-            f"M3.1 DSpark drafter prep: step inputs with the residual copy {'on' if inputs else 'off'}, forward "
-            f"index prelude {'on' if indices else 'off'}, int32 accepted counts {'on' if counts else 'off'} on "
-            f"rank {rank}"
+            f"M3.1 DSpark drafter prep: step inputs with the residual copy {'on' if inputs else 'off'}, context "
+            f"advance with the seq_lens store and the forward index prelude {'on' if fold and indices else 'off'} "
+            f"(on a side stream beside the projection and the store when that store takes the step), "
+            f"int32 accepted counts {'on' if counts else 'off'}, residual clone (else a PDL copy) "
+            f"{'on' if clone else 'off'} on rank {rank}"
         )
+        return fold
 
     def drafter_inputs(
         self,
@@ -203,25 +209,29 @@ class DrafterPrep:
         seq_lens,
         seq_len_value,
         query_positions,
-        early=None,
+        early,
     ):
-        """`DFlashWorker.enable_fused_prep_fold`'s op: the fused advance with the seq_lens store and the forward's
-        index prelude in its launch; (context lengths, True), or None (nothing written). With `early`
-        (draft_model, ctx kv buffer): the same launch on the side stream, taken only when the fused context store
-        takes the step (shapes, dtypes and host state); (context lengths, True, join), or None (nothing launched)."""
+        """`DFlashWorker.enable_fused_prep_fold`'s op, called right after the step's drafter inputs with `early`
+        (draft_model, ctx kv buffer): the fused advance with the seq_lens store and the forward's index prelude in its
+        launch, on the side stream, taken only when the fused context store takes the step (shapes, dtypes and host
+        state); (context lengths, True, join), or None (nothing launched)."""
         self._idx = None
-        side = None
-        if early is not None:
-            draft_model, kv_buf = early
-            if (
-                self._side is None
-                or kv_buf is None
-                or block_counts.dtype != torch.int64
-                or not _ctx_store.ctx_store_supported(draft_model, kv_buf)
-                or _ctx_store._cache_arg(kv_buf) is None
-            ):
-                return None
-            side = self._side
+        draft_model, kv_buf = early
+        if self._side is None:
+            return None
+        why = (
+            "no draft pool"
+            if kv_buf is None
+            else "the block-table capacities are not int64"
+            if block_counts.dtype != torch.int64
+            else _ctx_store.ctx_store_decline(draft_model, kv_buf)
+        )
+        if why is None and _ctx_store._cache_arg(kv_buf) is None:
+            why = "the draft pool's layer address array is first seen inside a CUDA graph capture"
+        if why is not None:
+            _ctx_store.log_decline("drafter context advance on a side stream", why)
+            return None
+        side = self._side
         main = torch.cuda.current_stream()
         res = advance_ctx_fold(
             slots, rows, num_accepted, ctx_len, max_ctx, dummy_slot, block_counts, base_pages, tables, tables_read,
@@ -242,16 +252,11 @@ class DrafterPrep:
             int(page_size),
             idx,
         )
-        if side is not None:
-            _log_once(
-                "fold-side",
-                "drafter context advance on a side stream beside the projection and the store",
-            )
-            return out, True, (lambda: main.wait_stream(side))
         _log_once(
-            "fold", "drafter context advance + seq_lens store + forward index prelude in one launch"
+            "fold-side",
+            "drafter context advance on a side stream beside the projection and the store",
         )
-        return out, True
+        return out, True, (lambda: main.wait_stream(side))
 
     def forward_indices(
         self, num_ctx, batch_idx, query_positions, block_size, pages_per_slot, page_size
@@ -365,9 +370,10 @@ class _StepOverlap:
 
 
 class PrepOverlap:
-    """One worker's drafter prep beside the verify (see the module docstring). The worker calls `begin` at its step's
-    start, `finish` after the verify, `join` at the end of its drafter inputs and `end` at the end of its step; the
-    projection hook (`project`) and the context store (`ctx_store`) take its results."""
+    """The drafter prep beside the verify (see the module docstring) for one worker. `build` decides at load; the
+    worker then calls `begin` at its step's start, `finish` after the verify, `join` at the end of its drafter
+    inputs and `end` at the end of its step; the projection hook (`project`) and the context store
+    (`ctx_store`) take its results."""
 
     def __init__(self, side, kv: bool, split) -> None:
         self._side = side
@@ -375,6 +381,63 @@ class PrepOverlap:
         self._split = split
         self._step: Optional[_StepOverlap] = None
         self._kv_rec = None  # (projected, (kv_flat, k)) of the joined step, for the store that reads that projected
+
+    @classmethod
+    def build(cls, worker, draft_model, store: bool) -> Optional["PrepOverlap"]:
+        """At load, after the drafter fc's column shards (whose every-rank agreement it rests on) and the fused context
+        store: the side stream, the store that takes the precomputed K / V (`store`: the fused store is installed),
+        and the push + collect split of the fc gather. Collective over the drafter's group when the shard gathers on
+        the tagged-word kernel (every rank reaches it). None when the drafter's projection is not the sharded fc +
+        hidden_norm."""
+        from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
+
+        rank = getattr(getattr(worker, "mapping", None), "tp_rank", None)
+        shard = getattr(draft_model, "_dflash_fc_shard", None)
+        ll = getattr(shard, "_ll", None) if shard is not None else None
+        why = None
+        if ll is None:
+            why = "needs the drafter fc column shards with the tagged-word gather"
+        elif (
+            getattr(draft_model, "_dflash_fc_split", None) is not None
+            or getattr(draft_model, "_fc_input_slice", None) is not None
+        ):
+            why = "the fc is split over the ranks"
+        elif (
+            getattr(type(draft_model), "project_target_hidden", None)
+            is not DFlashForCausalLM.project_target_hidden
+        ):
+            why = "the drafter projects its target rows its own way"
+        elif getattr(draft_model, "hidden_norm", None) is None:
+            why = "the drafter has no hidden_norm"
+        split = None
+        if ll is not None:
+            from tensorrt_llm._torch.distributed.ops import (
+                _get_mnnvl_workspace_comm,
+                _mnnvl_workspace_all_succeeded,
+            )
+
+            comm = _get_mnnvl_workspace_comm(shard.mapping)
+            agree = lambda local: _mnnvl_workspace_all_succeeded(comm, local)  # noqa: E731
+            if agree(why is None) and _ll_split.precompile(
+                ll, int(shard.w_shard.shape[0]), (_fc_shard.MAX_ROWS,), shard.w_shard.device, agree
+            ):
+                split = ll
+            logger.info(
+                f"M3.1 DSpark: drafter fc columns pushed at the step's start, the gather after the verify only "
+                f"collects: {'on' if split is not None else 'off'} on rank {rank}"
+            )
+        if why is not None:
+            logger.info(f"M3.1 DSpark: drafter prep beside the verify off ({why}) on rank {rank}")
+            return None
+        side = torch.cuda.Stream(device=torch.cuda.current_device())
+        ov = cls(side, False, split)
+        ov._kv = bool(store) and worker.enable_fused_ctx_store(ov.ctx_store)
+        worker.enable_target_rows_projection(ov.project)
+        logger.info(
+            f"M3.1 DSpark: drafter fc / gather / hidden_norm{' / context K / V GEMM / k_norm' if ov._kv else ''} "
+            f"on a side stream beside the verify on rank {rank}"
+        )
+        return ov
 
     def begin(self, worker, input_ids, attn_metadata, spec_metadata, draft_model) -> None:
         """At the step's start: stage 1, when the step is decode-only and the drafter inputs will project exactly
@@ -412,13 +475,21 @@ class PrepOverlap:
             return
         buf = getattr(worker, "_ctx_kv_buf", None)
         kv = (
-            self._kv
-            and bool(getattr(worker, "_ctx_paged", False))
-            and buf is not None
-            and buf[0].dtype == fc.weight.dtype
-            and getattr(draft_model, "_fused_kv_weight", None) is not None
-            and _ctx_store.ctx_store_supported(draft_model, buf)
-        )
+            self._kv and buf is not None
+        )  # the draft pool binds at the drafter's first forward, after this
+        if kv:
+            why = (
+                "the drafter context cache is not paged"
+                if not getattr(worker, "_ctx_paged", False)
+                else f"a {buf[0].dtype} draft pool under a {fc.weight.dtype} fc"
+                if buf[0].dtype != fc.weight.dtype
+                else "the drafter's fused K / V weight is not built"
+                if getattr(draft_model, "_fused_kv_weight", None) is None
+                else _ctx_store.ctx_store_decline(draft_model, buf)
+            )
+            if why is not None:
+                _ctx_store.log_decline("context K / V GEMM + k_norm on the side stream", why)
+                kv = False
         self._step = _StepOverlap(self._side, draft_model, shard, rows, kv, self._split).start()
         _log_once("overlap", "drafter prep on a side stream beside the verify")
 
@@ -487,10 +558,28 @@ def _plain_bf16_swiglu(mlp) -> bool:
 
 
 class DrafterMlp:
-    """The drafter MLP op for this target's drafter (see the module docstring): the PDL SwiGLU on `mlps`."""
+    """`DFlashWorker.enable_drafter_mlp`'s op for this target's drafter (see the module docstring)."""
 
     def __init__(self, mlps) -> None:
         self._pdl = frozenset(id(m) for m in mlps)
+
+    @classmethod
+    def install(cls, worker, draft_model) -> bool:
+        """At load, after `route_mx_swiglu`: the MLPs whose stock forward is the plain bf16 SwiGLU take the PDL
+        activation; the kernel is compiled now (outside capture)."""
+        layers = getattr(getattr(draft_model, "model", None), "layers", []) or []
+        mlps = [layer.mlp for layer in layers if _plain_bf16_swiglu(getattr(layer, "mlp", None))]
+        for mlp in mlps[:1]:
+            width = int(mlp.gate_up_proj.weight.shape[0])
+            x = torch.zeros(1, width, dtype=torch.bfloat16, device=mlp.gate_up_proj.weight.device)
+            silu_and_mul_pdl(x, mlp.swiglu_limit, mlp.swiglu_alpha, mlp.swiglu_beta)
+        on = worker.enable_drafter_mlp(draft_model, cls(mlps))
+        rank = getattr(getattr(worker, "mapping", None), "tp_rank", None)
+        logger.info(
+            f"M3.1 DSpark: drafter MLP (MXFP8 SwiGLU epilogue where routed, else a PDL silu_and_mul on "
+            f"{len(mlps)} layers) {'on' if on else 'off'} on rank {rank}"
+        )
+        return on
 
     def __call__(self, mlp, x, final_all_reduce_params=None) -> Optional[torch.Tensor]:
         out = mx_swiglu_mlp(mlp, x, final_all_reduce_params)

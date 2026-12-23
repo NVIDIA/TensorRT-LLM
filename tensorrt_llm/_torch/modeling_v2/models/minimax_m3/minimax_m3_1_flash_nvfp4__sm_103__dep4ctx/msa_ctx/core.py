@@ -14,6 +14,9 @@ The copy stores the same O/LSE partial bytes as the packaged launch, with these 
 Anchored edits raise if an anchor count is wrong. The source is written to a private directory keyed by its hash and
 imported as a package module, leaving the packaged sources and AOT cache untouched. Only BF16 partials, 16 query heads
 per KV head and head_dim 128 are supported.
+
+The kernel symbol keeps CuTe DSL's default ``cutlass`` component
+(``SparseAttentionForwardNvfp4KvSm100M31Epi_cutlass_0``); the naming options are part of the compile / AOT key.
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ __all__ = ["EPI_REGS", "epilogue_core_source", "launch"]
 # Registers for (softmax, epilogue warpgroup, other warps); 2 * softmax + the rest = 512.
 EPI_REGS = (192, 96, 32)
 _EPI_Q_STAGES = 3
+# Kernel symbol: the class name, then CuTe DSL's "cutlass" component (see the module docstring), then the trace index.
+_NAME_OPTIONS = {"remove_cutlass_symbol": False, "keep_mangled_name": False}
 
 _CLASS_LINE = "class SparseAttentionForwardNvfp4KvSm100:\n"
 _WORK_ANCHOR = "        cta_valid_work = work_idx < mWorkCount[Int32(0)]\n"
@@ -460,7 +465,7 @@ def _core_class():
     name = f"{package}._msa_ctx_atten_fwd_nvfp4_kv_epi_{digest}"
     module = load_private_module(name, path)
     cls = module.SparseAttentionForwardNvfp4KvSm100M31Epi
-    cls.kernel.set_name_prefix(cls.__name__, remove_cutlass_symbol=True, keep_mangled_name=False)
+    cls.kernel.set_name_prefix(cls.__name__, **_NAME_OPTIONS)
     return cls, digest
 
 
@@ -539,6 +544,7 @@ def launch(
         digest,
         EPI_REGS,
         _EPI_Q_STAGES,
+        tuple(sorted(_NAME_OPTIONS.items())),
     )
     compiled = _COMPILED.get(key)
     if compiled is None:
@@ -610,9 +616,11 @@ def launch(
             )
             aot_cache.save_aot(key, compiled)
         _COMPILED[key] = compiled
+        # A compile names its kernels' symbols; an object loaded from the AOT cache (a TVM FFI function) does not.
+        symbols = ", ".join(getattr(compiled, "kernel_info", ())) or "loaded from the AOT cache"
         logger.info(
             "MiniMax-M3.1 sparse prefill core ready: registers "
-            f"{'/'.join(map(str, EPI_REGS))}, early exit, epilogue warpgroup ({digest})"
+            f"{'/'.join(map(str, EPI_REGS))}, early exit, epilogue warpgroup, kernel {symbols} ({digest})"
         )
     with torch.cuda.nvtx.range("Fwd_SparseAttn_Sm100_CsrVarlen_KVFP4_msa_ctx"):
         compiled(

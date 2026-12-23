@@ -108,6 +108,7 @@ from .graphs import DecoderCudaGraphs, compute_dynamic_draft_len_mapping
 from .inputs import DecoderInputBuffers, DecoderInputPreparer
 from .metadata import (
     DecoderMetadata,
+    check_adp_group_sampling_agreement,
     get_spec_managers,
     samples_from_adp_head_shards,
     sync_group_all_greedy_sample,
@@ -287,6 +288,10 @@ class DecoderRunner(ScheduledModelRunner):
 
         self._config = config
         self.runtime_hooks = runtime_hooks_of(model)
+        if self.runtime_hooks.adp_group_sampling_agreement:
+            check_adp_group_sampling_agreement(
+                self.runtime_hooks.adp_group_sampling_agreement, mapping, config.spec_config
+            )
         self._h2d_cache = (
             H2DSkipCache(changed_span=self.runtime_hooks.h2d_changed_span)
             if self.runtime_hooks.skip_unchanged_h2d
@@ -555,6 +560,10 @@ class DecoderRunner(ScheduledModelRunner):
             except BaseException:
                 # A failed step issues none of its packed copies, so forget the shadows recorded for them too.
                 step_inputs.discard()
+                # Likewise the slot ids such a pack staged (spec_slot_ids_changed_only).
+                spec_metadata = getattr(getattr(self, "_metadata", None), "spec_metadata", None)
+                if isinstance(spec_metadata, SpecMetadata):
+                    spec_metadata.forget_batch_slot_ids_upload()
                 if self._h2d_cache is not None:
                     self._h2d_cache.clear()
                 # The copy plan's pack likewise: discarding it runs the staged copies' on_drop callbacks, so the
@@ -908,6 +917,7 @@ class DecoderRunner(ScheduledModelRunner):
                     cuda_graph_runner=self.cuda_graph_runner,
                     batch=padded_graph_requests,
                     confidence_enabled=self._dspark_confidence_enabled,
+                    model_requires_agreement=self.runtime_hooks.adp_group_sampling_agreement,
                 )
                 validate_dspark_draft_sampling(
                     spec_metadata,

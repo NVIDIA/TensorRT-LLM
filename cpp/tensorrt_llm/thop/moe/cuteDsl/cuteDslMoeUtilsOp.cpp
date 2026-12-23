@@ -35,7 +35,7 @@ std::vector<torch::Tensor> moe_topk_sort_impl(torch::optional<torch::Tensor> con
     torch::optional<torch::Tensor> const& token_final_scales, int64_t const num_experts, int64_t const top_k,
     std::optional<int64_t> const n_group, std::optional<int64_t> const topk_group, int64_t const local_expert_offset,
     int64_t const local_num_experts, std::optional<double> const routed_scaling_factor, int64_t const tile_tokens_dim,
-    RoutingMethodType const routing_method_type)
+    RoutingMethodType const routing_method_type, bool const return_permuted_idx_to_token_idx = false)
 {
     int64_t const num_tokens
         = token_selected_experts.has_value() ? token_selected_experts->size(0) : routing_logits->size(0);
@@ -74,6 +74,14 @@ std::vector<torch::Tensor> moe_topk_sort_impl(torch::optional<torch::Tensor> con
     // guard the padding region, so these tensors do not require initialization.
     auto permuted_idx_to_expanded_idx
         = torch::empty({max_num_padded_tokens}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+    // Each permuted row's token, written by the routing in the same pass, for consumers that read the token itself.
+    torch::optional<torch::Tensor> permuted_idx_to_token_idx;
+    if (return_permuted_idx_to_token_idx)
+    {
+        permuted_idx_to_token_idx = torch::empty(
+            {tensorrt_llm::kernels::trtllmGenFp8BlockScaleMoe::Routing::getRouteMapAllocCount(max_num_padded_tokens)},
+            torch::dtype(torch::kInt32).device(torch::kCUDA));
+    }
     auto num_tokens_per_expert = torch::empty({num_experts}, torch::dtype(torch::kInt32).device(torch::kCUDA));
     auto tile_idx_to_expert_idx = torch::empty({max_num_ctas}, torch::dtype(torch::kInt32).device(torch::kCUDA));
     auto tile_idx_to_mn_limit = torch::empty({max_num_ctas}, torch::dtype(torch::kInt32).device(torch::kCUDA));
@@ -90,18 +98,22 @@ std::vector<torch::Tensor> moe_topk_sort_impl(torch::optional<torch::Tensor> con
         local_num_experts, routed_scaling_factor.value_or(1.0), expert_indexes.data_ptr<int>(),
         expert_count_histogram.data_ptr<int>(), total_num_padded_tokens.data_ptr<int>(),
         expanded_idx_to_permuted_idx.data_ptr<int>(), permuted_idx_to_expanded_idx.data_ptr<int>(),
-        nullptr /*permuted_idx_to_token_idx.data_ptr<int>()*/, token_final_scales_ptr, token_selected_experts_ptr,
-        num_tokens_per_expert.data_ptr<int>(), tile_idx_to_expert_idx.data_ptr<int>(),
-        tile_idx_to_mn_limit.data_ptr<int>(), num_non_exiting_tiles.data_ptr<int>(),
-        batchedGemm::trtllm::gen::Dtype::Void /* dtypeElt */, false /* use_routing_scales_on_input */,
-        false /* use_deep_seek_fp8 */, routing_method_type, stream, dtypeRoutingLogits,
-        routing_bias_dtype == at::ScalarType::Float ? btg::Dtype::Fp32 : btg::Dtype::Bfloat16);
+        permuted_idx_to_token_idx.has_value() ? permuted_idx_to_token_idx->data_ptr<int>() : nullptr,
+        token_final_scales_ptr, token_selected_experts_ptr, num_tokens_per_expert.data_ptr<int>(),
+        tile_idx_to_expert_idx.data_ptr<int>(), tile_idx_to_mn_limit.data_ptr<int>(),
+        num_non_exiting_tiles.data_ptr<int>(), batchedGemm::trtllm::gen::Dtype::Void /* dtypeElt */,
+        false /* use_routing_scales_on_input */, false /* use_deep_seek_fp8 */, routing_method_type, stream,
+        dtypeRoutingLogits, routing_bias_dtype == at::ScalarType::Float ? btg::Dtype::Fp32 : btg::Dtype::Bfloat16);
 
     std::vector<torch::Tensor> results{tile_idx_to_expert_idx, tile_idx_to_mn_limit, expanded_idx_to_permuted_idx,
         permuted_idx_to_expanded_idx, total_num_padded_tokens, num_non_exiting_tiles};
     if (new_token_final_scales.has_value())
     {
         results.push_back(new_token_final_scales.value());
+    }
+    if (permuted_idx_to_token_idx.has_value())
+    {
+        results.push_back(permuted_idx_to_token_idx.value());
     }
     return results;
 }
@@ -110,7 +122,7 @@ std::vector<torch::Tensor> moe_topk_sort(torch::Tensor const& routing_logits,
     torch::optional<torch::Tensor> const& routing_bias, int64_t const num_experts, int64_t const top_k,
     std::optional<int64_t> const n_group, std::optional<int64_t> const topk_group, int64_t const local_expert_offset,
     int64_t const local_num_experts, std::optional<double> const routed_scaling_factor, int64_t const tile_tokens_dim,
-    int64_t const routing_method_type)
+    int64_t const routing_method_type, bool const return_permuted_idx_to_token_idx)
 {
     TORCH_CHECK(routing_logits.dim() == 2, "routing_logits must be 2D.");
     TORCH_CHECK(routing_logits.size(1) == num_experts, "routing_logits.size(1) must be num_experts.");
@@ -121,7 +133,7 @@ std::vector<torch::Tensor> moe_topk_sort(torch::Tensor const& routing_logits,
     }
     return moe_topk_sort_impl(routing_logits, routing_bias, std::nullopt, std::nullopt, num_experts, top_k, n_group,
         topk_group, local_expert_offset, local_num_experts, routed_scaling_factor, tile_tokens_dim,
-        static_cast<RoutingMethodType>(routing_method_type));
+        static_cast<RoutingMethodType>(routing_method_type), return_permuted_idx_to_token_idx);
 }
 
 std::vector<torch::Tensor> moe_sort(torch::Tensor const& token_selected_experts,
@@ -623,7 +635,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "moe_topk_sort(Tensor routing_logits, Tensor? routing_bias, int num_experts, int top_k, int? n_group, "
         "int? topk_group, int local_expert_offset, int local_num_experts, float? routed_scaling_factor, int "
-        "tile_tokens_dim, int routing_method_type) -> Tensor[]");
+        "tile_tokens_dim, int routing_method_type, bool return_permuted_idx_to_token_idx=False) -> Tensor[]");
     m.def(
         "moe_sort(Tensor token_selected_experts, Tensor token_final_scales, int num_experts, int top_k, "
         "int local_expert_offset, int local_num_experts, int tile_tokens_dim) -> Tensor[]");

@@ -12,13 +12,15 @@ order) arms the worker's drafter hooks and sets up:
   drafter attention and these kernels launch with PDL;
 * the drafter's qkv / o / gate_up / down projections on this target's MXFP8 GEMV (`mxdraft`; drafter-only
   precision) and each boundary's all-reduce + add + RMSNorm in one launch (`ops/comm/m31_draft_ar_norm`);
-* the drafter fc as column shards + a tagged-word all-gather (`ops/gemm/m31_fc_shard`);
+* the drafter fc as column shards + a tagged-word all-gather (`ops/gemm/m31_fc_shard`), run on a side stream beside
+  the verify together with hidden_norm and the context K / V GEMM (`PrepOverlap`);
 * the greedy draft's one-launch Markov chain (`dspark_s4`); sampled drafts are drawn ancestrally, temperature only,
   through the engine's ancestral block override (`_draw_block`): on the vocab shard (`dspark_sharded_draw`), else
   by the family's replicated block draw;
 * the verify: both LM heads on pinned cuBLASLt configs (`ops/gemm/m31_head_pin`), the verify logits' all-gather +
-  cast in one multicast launch, the strict acceptance and the next-step input tokens in one launch each, and the
-  post-verify bookkeeping (the forced acceptance and the draft-forward KV rewind) in one launch
+  cast in one multicast launch, the strict acceptance and the next-step input tokens in one launch each, the block
+  verification in four launches (the family's `ops/m31_block_verify_fast`, which the TP8 target installs too), and
+  the post-verify bookkeeping (the forced acceptance and the draft-forward KV rewind) in one launch
   (`ops/m3_verify_bookkeep`);
 * in a captured step, the layer captures as a copy kernel.
 
@@ -42,12 +44,19 @@ from torch import nn
 
 from tensorrt_llm._torch.distributed import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import m31_dspark_norms as _dspark_norms
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import gumbel_draft
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import (
+    m31_block_verify_fast as _fast_block_verify,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm import (
     allgather_cast as _allgather_cast,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dspark_ctx_store as _ctx_store,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
+    dspark_qkv_epilogue as _qkv_epilogue,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     strict_accept as _strict_accept,
@@ -66,7 +75,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_qk_norm
     qk_norm_rope,
     qk_norm_rope_append,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.step_copy import rows_copy
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.step_copy import pdl_clone, rows_copy
 from tensorrt_llm._torch.models.modeling_speculative import (
     external_drafter_config_kwargs,
     get_draft_model,
@@ -88,11 +97,13 @@ from .dspark_sharded_draw import KMAX, ShardedMarkovDraw
 from .mxdraft import route_mx_linears
 from .ops import m3_step_nodes as _step_nodes
 from .ops import m3_verify_bookkeep as _vbk
+from .ops.activation.m31_drafter_mlp import drafter_mlp
 from .ops.comm.m31_draft_ar_norm import DraftArNorm, stock_norm_applies
 from .ops.dspark.dspark_ctx_advance import advance_ctx_and_read_view
 from .ops.embedding.m3_embedding import m3_embedding
 from .ops.gemm import m31_head_pin
 from .ops.gemm.m31_fc_shard import FcShard
+from .ops.mx_gemv import op as _mx_gemv
 
 # capacity: fixed: allgather_cast.MAX_ROWS, the verify rows of 8 requests at draft length 7.
 A1_MAX_ROWS = 64
@@ -113,6 +124,11 @@ _WORKER_HOOKS = (
     "enable_fused_kv_rewind",
     "enable_fused_ctx_store",
     "enable_ancestral_override",
+    "enable_target_rows_projection",
+    "enable_fused_qkv_norm_rope_append",
+    "enable_residual_clone",
+    "enable_drafter_mlp",
+    "enable_block_verify_override",
 )
 
 
@@ -412,8 +428,15 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         if self.enable_fused_qk_norm_rope(draft_model, qk_norm_rope):
             self.enable_fused_qk_norm_rope_append(draft_model, qk_norm_rope_append)
         self.enable_attention_pdl(draft_model, True)
+        # The first draft layer's residual clone in a captured step as a PDL copy kernel, and each drafter MLP's
+        # silu_and_mul launched with PDL.
+        self.enable_residual_clone(draft_model, pdl_clone)
+        self.enable_drafter_mlp(draft_model, drafter_mlp)
         _allgather_cast.LAUNCH_PDL = True
         route_mx_linears(draft_model, [b * k for b in range(1, MAX_FAST_BATCH + 1)])
+        # The drafter qkv GEMV with the q / k norm + RoPE + K / V append in its epilogue, where it reproduces the GEMV.
+        if _qkv_epilogue.route_mx_qk_norm_rope(draft_model, _mx_gemv):
+            self.enable_fused_qkv_norm_rope_append(draft_model, _qkv_epilogue.qkv_norm_rope_append)
         self._prebuild_ar_norm_fold(draft_model)
         self.prebuild_s4(lm_head, draft_model)
         # The verify.
@@ -427,9 +450,17 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         self.enable_fused_kv_rewind(self._n3a_kv_rewind)
         _vbk.warm_up(device)
         self._vbk_ready = True
+        verify = _fast_block_verify.install(self)
+        logger.info(
+            f"M3.1 DSpark: four-launch block verification {'on' if verify else 'off'} on rank "
+            f"{self.mapping.tp_rank}"
+        )
         m31_head_pin.install(m31_head_pin.HeadPin.build(lm_head, self.mapping.tp_rank))
-        # The drafter prep: the fc shard and its gather; the context store.
+        # The drafter prep: the fc shard, its gather and the side stream; the context store that takes the K / V the
+        # side stream computed.
         self._prebuild_fc_shard(draft_model)
+        self._prebuild_prep_overlap(draft_model)
+        self.enable_target_rows_projection(self._project_target_rows)
         self.enable_fused_ctx_store(self._ctx_store)
         # Sampled drafts: drawn ancestrally through the block override.
         set_ancestral_block_override(_draw_block)
@@ -439,18 +470,28 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         """Each drafter boundary's all-reduce + add + RMSNorm in one launch (`DraftArNorm`) as the drafter's fused AR
         + norm op. Eligibility is decided by the model and the mapping alone (the same on every rank); then the
         collective build. `DraftArNorm` runs the stock pair for any call it does not serve, so the fused AR + norm's
-        own fallback (the Linear's fused all-reduce) never runs."""
+        own fallback (the Linear's fused all-reduce) never runs. The outcome is logged once, with the reason when
+        off."""
+        on, why = self._build_ar_norm_fold(draft_model)
+        logger.info(
+            "M3.1 DSpark: drafter all-reduce + add + RMSNorm in one launch "
+            f"{'on' if on else f'off ({why})'} on rank {self.mapping.tp_rank}"
+        )
+        return on
+
+    def _build_ar_norm_fold(self, draft_model) -> Tuple[bool, str]:
+        """`_prebuild_ar_norm_fold`'s work: (installed, why not)."""
         model = getattr(draft_model, "model", None)
         layers = list(getattr(model, "layers", []) or [])
         if not layers or getattr(draft_model, "has_block_conv", False):
-            return False
+            return False, "the drafter has no plain decoder layers"
         norms = [getattr(model, "norm", None)] + [
             n for layer in layers for n in (layer.input_layernorm, layer.post_attention_layernorm)
         ]
         linears = [m for layer in layers for m in (layer.self_attn.o_proj, layer.mlp.down_proj)]
         ars = [getattr(m, "all_reduce", None) for m in linears]
         if not all(stock_norm_applies(n) for n in norms):
-            return False
+            return False, "a drafter norm is not flashinfer's plain bf16 add + RMSNorm"
         if not (
             ars[0] is not None
             and all(
@@ -463,14 +504,16 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             )
             and all(getattr(m, "reduce_output", False) for m in linears)
         ):
-            return False
+            return False, "the drafter's row-parallel projections do not share one all-reduce"
         if not self.enable_fused_ar_norm(draft_model):
-            return False
+            return False, "the DSpark worker declined the fused all-reduce + norm"
         fold = DraftArNorm.build(self.mapping, ars[0], True)
         if fold is None:
             self.enable_fused_ar_norm(draft_model, False)
-            return False
-        return self.enable_fused_ar_norm_op(draft_model, fold)
+            return False, "no TP4 group"
+        return self.enable_fused_ar_norm_op(
+            draft_model, fold
+        ), "the draft model takes no fused AR + norm op"
 
     def _prebuild_a1(self, lm_head: nn.Module):
         """The verify logits' multicast all-gather workspace and its verify-row compiles, or None on every rank: without
@@ -560,6 +603,23 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         if shard is not None:
             shard.set_ll_gather()
         draft_model._dflash_fc_shard = shard
+
+    def _prebuild_prep_overlap(self, draft_model) -> None:
+        """PrepOverlap's stream, where its prep is exactly the drafter's projection: the fc shard with the tagged-word
+        gather, the engine's `project_target_hidden` with the unsplit fc. Decided by the set-ups above (agreed across
+        ranks), so no collective here."""
+        from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
+
+        shard = getattr(draft_model, "_dflash_fc_shard", None)
+        if (
+            shard is not None
+            and shard._ll is not None
+            and getattr(draft_model, "_dflash_fc_split", None) is None
+            and getattr(draft_model, "_fc_input_slice", None) is None
+            and type(draft_model).project_target_hidden is DFlashForCausalLM.project_target_hidden
+            and getattr(draft_model, "hidden_norm", None) is not None
+        ):
+            self._overlap_side = torch.cuda.Stream(device=torch.cuda.current_device())
 
     # ----------------------------------------------------------------------------------------- per-step hooks
 
@@ -932,6 +992,8 @@ def build_dspark(
     draft_config.extra_attrs = model_config.extra_attrs
     use_separate = should_use_separate_draft_kv_cache(spec)
     draft = get_draft_model(model_config, draft_config, shell.lm_head, shell.model)
+    # The drafter's backbone norms run plain, their checkpoint weights folded at load (`load_dspark_draft_weights`).
+    _dspark_norms.build_backbone_norms_plain(draft)
     # A parallel drafter (DSpark) projects its block rows through the target's logits processor, as the one-engine
     # construction sets it.
     draft.logits_processor = shell.logits_processor
@@ -955,7 +1017,9 @@ def load_dspark_draft_weights(shell, weights, weight_mapper=None) -> None:
         raise ValueError(
             f"the DSpark drafter checkpoint ships tensors this target lends it (embedding / head): {borrowed[:4]}"
         )
-    shell.draft_model.load_weights(weights=weights, weight_mapper=weight_mapper)
+    shell.draft_model.load_weights(
+        weights=_dspark_norms.fold_backbone_norm_weights(weights), weight_mapper=weight_mapper
+    )
     shell.draft_model.load_weights_from_target_model(shell)
     if shell.draft_model.lm_head is not shell.lm_head or (
         shell.draft_model.draft_model_full.model.embed_tokens is not shell.model.embed_tokens

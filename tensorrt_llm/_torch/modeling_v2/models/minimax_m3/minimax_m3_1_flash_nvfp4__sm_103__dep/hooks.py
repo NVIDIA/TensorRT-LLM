@@ -25,6 +25,12 @@
   new request goes to the rank where it raises the lockstep step cost least (`admission.DepStepCostPlanner`).
 * Sampler and drafter pool: the sampler tail skips its no-op bookkeeping launches; the standalone drafter pool is
   sized at its per-rank cost, resized history first, and keeps a reserve guard page.
+* Request path: the next iteration's request fetch runs right after the forward launch; rank 0 sends each prompt only
+  to the rank that owns it; admission checks a prompt's token range in one pass; the speculative metadata re-uploads
+  its slot-id table only when the batch's slot ids change.
+* Disaggregated generation: in-flight KV sends count as live work and are reaped before the transfer timeout check;
+  each admitted request's completion headroom is reserved; a generation-only request's first response waits for
+  stream_interval like the later ones.
 """
 
 from __future__ import annotations
@@ -66,9 +72,18 @@ def dep_runtime_hooks() -> RuntimeHooks:
         # drawn by `spec.markov`) and writes the context one-hot draft-probability rows without a host sync; both are
         # engine paths a model can only declare.
         dspark_ancestral_override=True,
+        # The vocab-parallel Markov draws need every attention-DP rank to take the same greedy or sampled graph.
+        adp_group_sampling_agreement=True,
         context_onehot_index_fill=True,
         draft_pool_fixes=True,
         draft_kv_reserve_guard=True,
         kv_balanced_admission_planner=DepStepCostPlanner(),
+        adp_fetch_after_launch=True,
+        prompts_to_owners=True,
+        lean_request_admission=True,
+        spec_slot_ids_changed_only=True,
+        kv_send_reap=True,
+        disagg_gen_completion_reservation=True,
+        gen_first_emit_at_stream_interval=True,
         **_attention.runtime_hooks_fields(),
     )

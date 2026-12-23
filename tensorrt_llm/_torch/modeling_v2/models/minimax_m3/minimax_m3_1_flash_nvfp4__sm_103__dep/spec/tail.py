@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The DSpark generation step's tail as single launches (`DepSpecTail`). `install` engages its draft-forward KV
-bookkeeping through `DFlashWorker.enable_fused_kv_rewind`.
+"""The DSpark generation step's tail as single launches, through `SpecWorkerBase.enable_spec_tail`,
+`SpecWorkerBase.enable_force_accept_override` and `DFlashWorker.enable_fused_kv_rewind`.
 
 * Verify (`sample_and_accept_draft_tokens`): a decode-only, uniform, all-greedy step without logits edits or
   watermarking samples its target tokens as the stock path does, then one launch writes the strict acceptance with the
@@ -350,7 +350,7 @@ def kv_bookkeep(num_accepted, kv_lens, nc: int, bs: int) -> torch.Tensor:
 
 
 class DepSpecTail:
-    """This ModelCore's step tail and fused KV rewind (module docstring). One per worker."""
+    """This ModelCore's `SpecTail` and fused KV rewind (module docstring). One per worker."""
 
     def __init__(self):
         # (num_accepted, kv_lens, amount, n) of a verify that also did the draft forward's KV bookkeeping.
@@ -423,8 +423,8 @@ class DepSpecTail:
         return kv_bookkeep(num_accepted, kv_lens, nc, bs)
 
     def force_accept(self, worker, num_accepted_tokens, num_contexts: int, runtime_draft_len: int):
-        """`_apply_force_accepted_tokens`' result in one launch (`force_counts`), or None for operands it does
-        not take."""
+        """`SpecWorkerBase.enable_force_accept_override`'s hook: `_apply_force_accepted_tokens`' result in one
+        launch (`force_counts`), or None for operands it does not take."""
         if not (
             _int_vector(num_accepted_tokens, num_contexts + 1)
             and 0 <= num_contexts < num_accepted_tokens.numel()
@@ -493,5 +493,8 @@ class DepSpecTail:
 
 
 def install(worker) -> bool:
-    """Install the step tail's draft-forward KV bookkeeping on the DSpark `worker`; once, at load."""
-    return worker.enable_fused_kv_rewind(DepSpecTail().kv_rewind)
+    """Install the step tail, its KV bookkeeping and its forced acceptance on the DSpark `worker`; once, at load."""
+    tail = DepSpecTail()
+    on = worker.enable_spec_tail(tail)
+    on = worker.enable_fused_kv_rewind(tail.kv_rewind) and on
+    return worker.enable_force_accept_override(tail.force_accept) and on

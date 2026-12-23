@@ -31,8 +31,10 @@ from tensorrt_llm._torch.speculative.interface import (
 )
 from tensorrt_llm.logger import logger
 
+from .. import m31_dspark_norms as _dspark_norms
+from ..ops import m31_block_verify_fast as _fast_block_verify
 from ..ops.step_copy import rows_copy
-from .dspark_drafter_glue import DrafterPrep, merge_later_keys_
+from .dspark_drafter_glue import DrafterMlp, DrafterPrep, PrepOverlap, merge_later_keys_
 from .dspark_s4 import MAX_FAST_BATCH, S4WorkerMixin
 from .mxdraft import route_mx_linears
 from .ops import m3_step_nodes as _step_nodes
@@ -66,8 +68,19 @@ _WORKER_HOOKS = (
     "enable_fused_kv_rewind",
     # Armed by `DrafterPrep.install`.
     "enable_fused_drafter_inputs",
+    "enable_fused_prep_fold",
     "enable_fused_forward_indices",
     "enable_int32_accept_counts",
+    "enable_residual_clone",
+    # Armed by `DrafterMlp.install`.
+    "enable_drafter_mlp",
+    # Armed by `dspark_drafter_attn.install`.
+    "enable_fused_qkv_norm_rope_append",
+    "enable_block_attention",
+    # Armed by `PrepOverlap.build`.
+    "enable_target_rows_projection",
+    # Armed by `m31_block_verify_fast.install`.
+    "enable_block_verify_override",
 )
 
 _CAPTURE_COPY_LOGGED = [False]
@@ -379,9 +392,14 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         logger.info(
             f"M3.1 DSpark: gate_up GEMV + activation in one launch on {n_sw} layers on rank {rank}"
         )
+        DrafterMlp.install(self, draft_model)
         draft_model._dflash_merge_future_op = merge_later_keys_
+        from .dspark_drafter_attn import install as _install_drafter_attn
+
+        _install_drafter_attn(self, draft_model, k)
         self._prebuild_drafter_ar_norm(draft_model)
         self._prebuild_fc_shard(draft_model)
+        self._prep_overlap = PrepOverlap.build(self, draft_model, bool(fused_store))
         self.prebuild_s4(lm_head, draft_model)
         if lm_head is not None:
             _strict_accept.precompile((self.max_draft_len,), lm_head.weight.device)
@@ -399,6 +417,10 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         self._sharded_draw = self._prebuild_sharded_draw(lm_head, draft_model)
         if self._sharded_draw is not None:
             _spec_dspark.set_ancestral_block_override(_sharded_block_draw)
+        verify = _fast_block_verify.install(self)
+        logger.info(
+            f"M3.1 DSpark: four-launch block verification {'on' if verify else 'off'} on rank {rank}"
+        )
         fused_kv_rewind = False
         if lm_head is not None:
             _strict_accept.precompile_kv_rewind(lm_head.weight.device)
@@ -670,6 +692,11 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
 
             n_od = _od_route(draft_model, self.mapping, True, True)
             od = f", o_proj / down_proj GEMV pushing into it on {n_od} projections"
+        else:
+            od = (
+                " (the DSpark worker declined it: it needs a TP group, no block convolutions, plain RMSNorms "
+                "and Linears that own their all-reduce)"
+            )
         logger.info(
             f"M3.1 DSpark: drafter multicast all-reduce + norm {'on' if ar else 'off'}{od} on rank {rank}"
         )
@@ -1392,6 +1419,8 @@ def build_dspark(
     draft_config.extra_attrs = model_config.extra_attrs
     use_separate = should_use_separate_draft_kv_cache(spec)
     draft = get_draft_model(model_config, draft_config, shell.lm_head, shell.model)
+    # The drafter's backbone norms run plain, their checkpoint weights folded at load (`load_dspark_draft_weights`).
+    _dspark_norms.build_backbone_norms_plain(draft)
     draft.logits_processor = shell.logits_processor
     worker = M3DSparkWorker(spec, model_config.mapping, use_separate_draft_kv_cache=use_separate)
     worker.set_draft_model(draft)
@@ -1426,7 +1455,9 @@ def load_dspark_draft_weights(shell, weights, weight_mapper=None) -> None:
         raise ValueError(
             f"the DSpark drafter checkpoint ships tensors this target lends it (embedding / head): {borrowed[:4]}"
         )
-    shell.draft_model.load_weights(weights=weights, weight_mapper=weight_mapper)
+    shell.draft_model.load_weights(
+        weights=_dspark_norms.fold_backbone_norm_weights(weights), weight_mapper=weight_mapper
+    )
     shell.draft_model.load_weights_from_target_model(shell)
     if (
         shell.draft_model.lm_head is not shell.lm_head

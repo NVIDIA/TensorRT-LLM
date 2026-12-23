@@ -34,8 +34,8 @@ add_modeling_v2_shared(
   REQUIRES MULTI_DEVICE)
 
 # The sampling kernels match FlashInfer's compilation of the same math; the
-# Markov-block sampler is bit for bit the Triton kernels it replaces only
-# without FMA contraction.
+# Markov-block sampler and the block verifications are bit for bit the Triton
+# kernels and torch operations they replace only without FMA contraction.
 set_source_files_properties(
   m31/chainSpecSamplingMcFiSm107.cu
   m31/toppRenormDetSm103.cu
@@ -44,9 +44,11 @@ set_source_files_properties(
   m31/fusedSoftmaxToppSm103.cu
   m31/softmaxPathBSm107.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_107__dep/csrc/samplingFromProbsMcFiSm107.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_103__tp4/csrc/toppRenormResidentSm103.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 set_source_files_properties(
   m31/markovSamplingSm107.cu
+  m31/blockVerifyFastSm103.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_103__dep/csrc/specBlockVerify.cu
   PROPERTIES COMPILE_OPTIONS "-fmad=false")
 
@@ -151,10 +153,6 @@ add_modeling_v2_target(
   ARCHS 100f
   SOURCES *.cu *.cpp
   REQUIRES MULTI_DEVICE)
-# The block verification is compiled without FMA contraction.
-set_source_files_properties(
-  ${CMAKE_CURRENT_SOURCE_DIR}/../minimax_m3_1_flash_nvfp4__sm_103__tp8/csrc/blockVerifyFastSm103.cu
-  PROPERTIES COMPILE_OPTIONS "-fmad=false")
 
 # The MiniMax-M3 targets call the shared kernels in m3/ (family_ops()), so a
 # build that selects only them still builds the family library.

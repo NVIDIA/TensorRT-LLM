@@ -5253,6 +5253,15 @@ class _DSparkHeadMixin:
             )
 
     @property
+    def declares_markov_head(self) -> bool:
+        """Whether the drafter's config declares the vanilla Markov head (a positive ``markov_rank``).
+
+        Known from construction on, unlike ``has_markov_head``, which holds only once ``load_weights`` has loaded
+        the head's weights.
+        """
+        return self._dspark_markov_rank > 0
+
+    @property
     def has_markov_head(self) -> bool:
         return self._dspark_markov_rank > 0 and self.markov_w1 is not None
 

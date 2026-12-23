@@ -1061,6 +1061,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             return None
         return live_rows.current_word(device)
 
+    def routes_handed_out(self, topk_idx: torch.Tensor) -> bool:
+        """Whether ``topk_idx`` is the route staging view handed out to the next ``run_moe``, which
+        launches on it where it is (:meth:`_routes_staged`), so a caller passes it on unconverted."""
+        handed_out = self._handed_out_route_staging
+        return handed_out is not None and topk_idx is handed_out[0]
+
     def _routes_staged(
         self,
         bufs: "_MegaMoeBuffers",
@@ -1942,8 +1948,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         static = isinstance(balancer, SingleLayerMoeLoadBalancer) and balancer.is_static_routing()
         top_k = self.routing_method.experts_per_token
         full_T = self._maxt_buckets[-1]
-        # ConfigurableMoE attaches the balancer after construction. Keep its calibration ladder.
-        if self.layer_load_balancer is None and get_sm_version() == 103 and full_T <= 4096:
+        # ConfigurableMoE attaches the balancer after construction. Keep its calibration ladder, and a
+        # ladder a model set after construction: only the construction-time ladder is re-resolved.
+        if (
+            self.layer_load_balancer is None
+            and get_sm_version() == 103
+            and full_T <= 4096
+            and list(self._maxt_buckets) == self._resolve_maxt_buckets(full_T)
+        ):
             probe = self._bind_kernel(self._maxt_buckets[0], self.compute_slot_count).properties
             self._maxt_buckets = self._resolve_maxt_buckets(full_T, flash_decode=probe.sm103_flash)
         has_helpers = self.compute_slot_count > self.expert_size_per_partition

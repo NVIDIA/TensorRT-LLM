@@ -53,18 +53,20 @@ def process_state():
 
 
 def install(model: torch.nn.Module, plan: "DepPlan") -> Dict[str, int]:
-    """Set the producer, the family-derived MSA backend and the o_proj MXFP8 hand-off on every sparse layer."""
+    """Set the producer and the family-derived MSA backend on every sparse layer."""
     del plan
-    layers, rebuilt, handoffs = _producer.install(model.model.layers)
-    return {"sparse layers": layers, "MSA backends": rebuilt, "o_proj MXFP8 hand-offs": handoffs}
+    layers, rebuilt = _producer.install(model.model.layers)
+    return {"sparse layers": layers, "MSA backends": rebuilt}
 
 
 def finalize(model: torch.nn.Module, plan: "DepPlan") -> Dict[str, int]:
-    """Load the producer's kernels on the model's device, outside any graph capture."""
+    """Once the o_projs carry their quant methods: the o_proj MXFP8 hand-off on every sparse layer. Then load the
+    producer's kernels on the model's device, outside any graph capture."""
     del plan
+    counts = {"o_proj MXFP8 hand-offs": _producer.install_handoffs(model.model.layers)}
     device = next(model.parameters()).device
-    if device.type != "cuda":
-        return {"producer kernels loaded": 0}
-    with torch.cuda.device(device):
-        _producer.warm(device)
-    return {"producer kernels loaded": 1}
+    counts["producer kernels loaded"] = int(device.type == "cuda")
+    if counts["producer kernels loaded"]:
+        with torch.cuda.device(device):
+            _producer.warm(device)
+    return counts

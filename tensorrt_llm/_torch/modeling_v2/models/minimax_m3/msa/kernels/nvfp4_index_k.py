@@ -182,6 +182,17 @@ def decode_history_workspace(seq_lens: torch.Tensor, cols: int) -> torch.Tensor:
     return workspace
 
 
+# The index head counts the Q8KV4 decode reader scores: two or four heads run the package's CuTe DSL kernel
+# (fmha_sm100_q8kv8 Q8KV4DecodeIndexerSm100.supported_num_heads). One head runs the package's csrc indexer module,
+# which the wheel does not vendor (fmha_sm100_q8kv8 binds no loader for it), so the reader cannot take it.
+READER_NUM_HEADS = (2, 4)
+
+
+def reader_takes_heads(num_heads: int) -> bool:
+    """Whether score_decode_rows serves a layer of `num_heads` index heads (per rank)."""
+    return int(num_heads) in READER_NUM_HEADS
+
+
 _READERS = {}
 
 
@@ -248,6 +259,7 @@ __all__ = [
     "gather_fp8",
     "is_nvfp4_index_cache",
     "page_view",
+    "reader_takes_heads",
     "score_decode_rows",
     "set_decode_prewait_prefetch",
     "write",

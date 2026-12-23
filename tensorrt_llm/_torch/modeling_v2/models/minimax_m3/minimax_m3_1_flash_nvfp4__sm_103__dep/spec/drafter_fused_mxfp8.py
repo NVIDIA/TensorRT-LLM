@@ -11,6 +11,7 @@
   (`m31_swiglu_mxfp8.swiglu_mxfp8`), which writes the BF16 output of `torch.ops.trtllm.silu_and_mul` and its MXFP8
   form; the MXFP8 form is offered to down_proj.
 
+`install` hands them to the in-tree `DFlashWorker` hooks (`enable_fused_norm_mxfp8` and `enable_drafter_mlp`).
 `sites` fixes, once the drafter projections are MXFP8, which norms and MLPs the hooks take: those whose stock
 forward runs FlashInfer's fused add + RMSNorm or GatedMLP's unfused SwiGLU into an MXFP8 projection. Per call a hook
 decides on shapes, dtypes and layouts only, and returns None, having written nothing, for operands it does not take;
@@ -182,3 +183,15 @@ def sites(draft_model) -> DrafterFusedMxfp8:
         if _unfused_swiglu_mlp(layer.mlp):
             mlps.append(layer.mlp)
     return DrafterFusedMxfp8(consumers, mlps)
+
+
+def install(worker, draft_model) -> int:
+    """Install both hooks on `worker` for `draft_model` (after `drafter_mxfp8.install`); returns how many norm and
+    MLP sites they take."""
+    hooks = sites(draft_model)
+    taken = 0
+    if hooks._consumers and worker.enable_fused_norm_mxfp8(draft_model, hooks.norm):
+        taken += len(hooks._consumers)
+    if hooks._mlps and worker.enable_drafter_mlp(draft_model, hooks.mlp):
+        taken += len(hooks._mlps)
+    return taken

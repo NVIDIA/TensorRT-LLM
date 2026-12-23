@@ -21,6 +21,12 @@
 // the LSE request: the stats buffer is carved from the workspace exactly as for an LSE, but no LSE pointer is set, so
 // the runner launches the attention (and its reduction kernel, where the kernel has one) and not the LSE kernel.
 
+// TRT-LLM defines EXCLUDE_SM_100 in every build whose CUDA architectures leave out sm_100 (an sm_103-only build, for
+// one). FlashInfer reads the same macro as "no sm_100-family trtllm-gen kernels" and compiles its kernel registry out:
+// getTllmFmhaKernels returns nullptr and the runner's first call dereferences it. This unit runs FlashInfer's sm_100
+// family cubins on the sm_100 family this target is built for, so it always keeps the registry.
+#undef EXCLUDE_SM_100
+
 #include <flashinfer/allocator.h>
 #include <flashinfer/trtllm/fmha/fmhaRunner.cuh>
 #include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>

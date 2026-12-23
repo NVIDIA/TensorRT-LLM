@@ -1,21 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The host-side planning of the sm_103 DEP ModelCore's sparse attention, CPU only: the Q8KV4 decode indexer's
-cost-aware page partition, the decode producer's cache-layout check and the Q8KV4 decode's layout gate, also through
-its entry points."""
+cost-aware page partition, the decode producer's cache-layout check, the Q8KV4 decode's layout gate, also through
+its entry points, and when the o_proj takes its MXFP8 hand-off."""
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 
 try:
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep import (  # noqa: E501
+        attention,
+        handoff,
+    )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.attention import (  # noqa: E501
+        backend as attention_backend,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.attention import (
         cost_partition,
         producer,
         q8kv4_decode,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.layers.kernels import (  # noqa: E501
+        solopt_mxfp8_pins,
     )
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
@@ -192,3 +204,32 @@ def test_decode_entry_point_declines_a_misaligned_q_before_planning(
         # The same operands with an aligned q pass the gate, so the misaligned case declines on q alone.
         with pytest.raises(_Planned):
             call()
+
+
+def test_o_proj_takes_its_hand_off_once_its_method_exists(monkeypatch):
+    """The served model creates its projections' quant methods with the weights, after construction: the attention
+    area's install leaves the o_proj alone, and its finalize gives a sparse layer's o_proj the hand-off method."""
+    monkeypatch.setattr(producer, "layer_decline_reason", lambda attn: None)
+    monkeypatch.setattr(attention_backend, "use_dep_backend", lambda attn: False)
+    monkeypatch.setattr(solopt_mxfp8_pins, "_WF_EPILOGUE", [])
+    o_proj = SimpleNamespace()
+    sparse = SimpleNamespace(
+        self_attn=SimpleNamespace(is_sparse_attention_layer=True, layer_idx=0, o_proj=o_proj)
+    )
+    dense_o_proj = SimpleNamespace(quant_method=MXFP8LinearMethod())
+    dense = SimpleNamespace(
+        self_attn=SimpleNamespace(is_sparse_attention_layer=False, o_proj=dense_o_proj)
+    )
+    model = torch.nn.Linear(1, 1)
+    model.model = SimpleNamespace(layers=[sparse, dense])
+
+    assert attention.install(model, None) == {"sparse layers": 1, "MSA backends": 0}
+    assert not hasattr(o_proj, "quant_method")
+
+    o_proj.quant_method = MXFP8LinearMethod()
+    assert attention.finalize(model, None) == {
+        "o_proj MXFP8 hand-offs": 1,
+        "producer kernels loaded": 0,
+    }
+    assert type(o_proj.quant_method) is handoff.HandoffMxfp8LinearMethod
+    assert type(dense_o_proj.quant_method) is MXFP8LinearMethod

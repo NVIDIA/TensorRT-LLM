@@ -33,11 +33,10 @@ namespace routingMiniMax2SingleCta
 namespace
 {
 
-// The routingCustom policy and kernel parameters the runner dispatches for MiniMax2 at this size: the
-// <128 experts, top-8> tier of SigmoidBias + ScaledSumNormalize with fp32 logits and bf16 weights.
+// The routingCustom kernel parameters of MiniMax2 (SigmoidBias + ScaledSumNormalize) with fp32 logits and bf16
+// weights, at this kernel's expert count and top-K.
 using ExpertSelect = TopKExpertSelect<SigmoidBiasPreprocess, ScaledSumNormalizePostprocess>;
-static constexpr int kTierMaxNumTopExperts = 8;
-using Params = routingCustom::KernelParams<float, __nv_bfloat16, kNumExperts, kTierMaxNumTopExperts, ExpertSelect>;
+using Params = routingCustom::KernelParams<float, __nv_bfloat16, kNumExperts, kTopK, ExpertSelect>;
 
 static constexpr int kVecSize = kNumExperts / WarpSize; // candidates per lane, expert = i * 32 + lane
 static constexpr int kNumExpertWarps = kNumExperts / WarpSize;
@@ -45,7 +44,7 @@ static constexpr int kMaskWords = (kMaxNumTokens + 31) / 32;
 static constexpr int kMaxNumThreads = 1024;
 
 static_assert(kNumExperts % WarpSize == 0);
-static_assert(kTopK <= kTierMaxNumTopExperts);
+static_assert(kTopK <= WarpSize);
 static_assert(kNumExperts <= kMaxNumThreads);
 
 __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel(Params params)
@@ -59,6 +58,8 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
     __shared__ int32_t smemRowOffset[kNumExperts];
     __shared__ int32_t smemWarpNumCtas[kNumExpertWarps];
     __shared__ int32_t smemWarpNumRows[kNumExpertWarps];
+    // The fp32 routing bias of every expert.
+    __shared__ float smemBias[kNumExperts];
 
     int32_t const tid = threadIdx.x;
     int32_t const numThreads = blockDim.x;
@@ -68,10 +69,19 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
     int32_t const numTokens = params.mNumTokens;
     int32_t const numTokenWords = (numTokens + 31) >> 5;
     int32_t const paddingLog2 = params.mPaddingLog2;
+    auto const& preprocessParams = params.mExpertSelectParams.mPreprocessParams;
+    auto const& postprocessParams = params.mExpertSelectParams.mPostprocessParams;
 
+    // Before the PDL wait: the bias is a weight, not an output of the kernel this launch waits on, so its load
+    // overlaps the producer of the logits. routingIndicesSmallTokenKernel stages the same bias in shared memory
+    // before its wait for this policy pair (BiasCached), and the DeepSeek routing kernel loads its bias there too.
     for (int i = tid; i < kNumExperts * kMaskWords; i += numThreads)
     {
         smemTokenMask[i] = 0u;
+    }
+    if (tid < kNumExperts)
+    {
+        smemBias[tid] = static_cast<float const*>(preprocessParams.ptrRoutingBias)[tid];
     }
     __syncthreads();
 
@@ -80,22 +90,48 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
         cudaGridDependencySynchronize();
     }
 
-    // Top-K selection and weights: one warp per token, the routingCustom expert selection.
+    // Top-K selection and weights: one warp per token. The routingCustom expert selection (TopKExpertSelect with
+    // SigmoidBiasPreprocess and ScaledSumNormalizePostprocess) operation for operation, with the bias read from
+    // shared memory and the top-K reduction instantiated at kTopK: the same values in the same order, so the same
+    // experts, ties included (the lower expert index wins), and the same weight bits.
     auto block = cg::this_thread_block();
     auto warp = cg::tiled_partition<WarpSize>(block);
+    float const minScore = float{-INFINITY};
     for (int tokenIdx = warpIdx; tokenIdx < numTokens; tokenIdx += numWarps)
     {
-        float warpTopKScore[kTierMaxNumTopExperts];
-        int32_t warpTopKExpertIdx[kTierMaxNumTopExperts];
-        ExpertSelect::template apply<float, float, kVecSize, kTierMaxNumTopExperts>(warp, warpTopKScore,
-            warpTopKExpertIdx, laneIdx, kNumExperts, kTopK, params.mPtrScores + tokenIdx * kNumExperts, params);
+        float const* tokenScores = params.mPtrScores + tokenIdx * kNumExperts;
+        float score[kVecSize];
+        int32_t idx[kVecSize];
+#pragma unroll
+        for (int i = 0; i < kVecSize; ++i)
+        {
+            idx[i] = i * WarpSize + laneIdx;
+            score[i] = sigmoid_accurate(tokenScores[idx[i]]) + smemBias[idx[i]];
+        }
+        float topKScore[kTopK];
+        int32_t topKExpertIdx[kTopK];
+        topk::reduceTopK(warp, topKScore, topKExpertIdx, score, idx, minScore, kTopK);
 
+        // Lane k < kTopK holds the k-th selection; selecting it by compare keeps the arrays in registers.
+        float laneScore = 0.f;
+        int32_t expertIdx = 0;
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k)
+        {
+            if (laneIdx == k)
+            {
+                laneScore = topKScore[k];
+                expertIdx = topKExpertIdx[k];
+            }
+        }
+        float const sigmoidScore = laneIdx < kTopK ? laneScore - smemBias[expertIdx] : 0.f;
+        float const sum = cg::reduce(warp, sigmoidScore, cg::plus<float>());
         if (laneIdx < kTopK)
         {
-            int32_t const expertIdx = warpTopKExpertIdx[laneIdx];
             if (params.mPtrTopKWeights != nullptr)
             {
-                params.mPtrTopKWeights[tokenIdx * kTopK + laneIdx] = __nv_bfloat16{warpTopKScore[laneIdx]};
+                params.mPtrTopKWeights[tokenIdx * kTopK + laneIdx]
+                    = __nv_bfloat16{sigmoidScore * postprocessParams.routeScale / (sum + postprocessParams.sumEpsilon)};
             }
             smemExpertOfPair[tokenIdx * kTopK + laneIdx] = static_cast<uint8_t>(expertIdx);
             atomicOr(&smemTokenMask[expertIdx * kMaskWords + (tokenIdx >> 5)], 1u << (tokenIdx & 31));

@@ -20,6 +20,8 @@
 // the same rounding: __fmul_rn / __fsub_rn / __fadd_rn / __fdiv_rn (no contraction), logf / expf from the CUDA math
 // library (torch's log / exp kernels call them), torch's NaN handling in clamp / clamp_min / nan_to_num, and the
 // float64 comparison u <= h. The residual sums are the stock torch.sum on [batch, vocab] rows (the caller runs them).
+// With `probLens`, draft positions j >= probLens[r] are fixed proposals: their row is read as the one-hot of the
+// drafted token (1 at the token, 0 elsewhere), the rows the stock path builds with torch.where before it verifies.
 
 #include "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/csrc/specBlockVerify.h"
 
@@ -104,6 +106,24 @@ __device__ __forceinline__ bool notDistribution(float q)
     return !(q >= 0.0f && q <= 1.0f);
 }
 
+// Entry x of a fixed proposal's row: the one-hot of the drafted token (compared unclamped, as the stock
+// `tokens == arange(V)` compares it).
+__device__ __forceinline__ float oneHot(int64_t x, int32_t token)
+{
+    return x == static_cast<int64_t>(token) ? 1.0f : 0.0f;
+}
+
+__device__ __forceinline__ float4 oneHot4(int64_t x0, int32_t token)
+{
+    return make_float4(oneHot(x0, token), oneHot(x0 + 1, token), oneHot(x0 + 2, token), oneHot(x0 + 3, token));
+}
+
+// The first fixed draft position of row r: probLens[r], or past the drafts without probLens.
+__device__ __forceinline__ int firstFixed(BlockVerifyRows const& rows, int r)
+{
+    return rows.probLens != nullptr ? rows.probLens[r] : rows.numDrafts;
+}
+
 __device__ __forceinline__ float const* draftRow(BlockVerifyRows const& rows, int r)
 {
     int64_t const srow = rows.slotIds != nullptr ? rows.slotIds[r] : static_cast<int64_t>(r);
@@ -111,18 +131,21 @@ __device__ __forceinline__ float const* draftRow(BlockVerifyRows const& rows, in
 }
 
 // On a full warp: w_0..w_{n-1} of row r (w_i = exp(log_w_i)) into sW, by lane 0. Lanes i < n read the drafted token's
-// target and draft probs (the token clamped to [0, V - 1] as the stock gather's index is).
+// target and draft probs (the token clamped to [0, V - 1] as the stock gather's index is; at a fixed position, from
+// fixedFrom on, the draft prob is its one-hot's entry there).
 __device__ __forceinline__ void rowWeights(
-    BlockVerifyRows const& rows, float const* pRow0, float const* qRow0, int r, int n, float* sW)
+    BlockVerifyRows const& rows, float const* pRow0, float const* qRow0, int r, int n, int fixedFrom, float* sW)
 {
     int const lane = threadIdx.x & 31;
     float lr = 0.0f;
     if (lane < n)
     {
-        int64_t t = rows.tokens[static_cast<int64_t>(r) * rows.numDrafts + lane];
+        int32_t const raw = rows.tokens[static_cast<int64_t>(r) * rows.numDrafts + lane];
+        int64_t t = raw;
         t = t < 0 ? 0 : (t > rows.vocab - 1 ? rows.vocab - 1 : t);
-        lr = logRatio(pRow0[static_cast<int64_t>(lane) * rows.vocab + t],
-            qRow0[static_cast<int64_t>(lane) * rows.draftPosStride + t]);
+        float const q
+            = lane >= fixedFrom ? oneHot(t, raw) : qRow0[static_cast<int64_t>(lane) * rows.draftPosStride + t];
+        lr = logRatio(pRow0[static_cast<int64_t>(lane) * rows.vocab + t], q);
     }
     float running = 0.0f;
     for (int i = 0; i < n; ++i)
@@ -143,6 +166,9 @@ __global__ void __launch_bounds__(kThreads)
     int const j = blockIdx.y;
     int const r = blockIdx.z;
     int const K = rows.numDrafts;
+    int const fixedFrom = firstFixed(rows, r);
+    bool const fixed = j >= fixedFrom;
+    int32_t const token = rows.tokens[static_cast<int64_t>(r) * K + j];
     float const* pBase = rows.target + static_cast<int64_t>(r) * (K + 1) * rows.vocab;
     float const* qBase = draftRow(rows, r);
     float4 const* p4 = reinterpret_cast<float4 const*>(pBase + static_cast<int64_t>(j) * rows.vocab);
@@ -158,12 +184,12 @@ __global__ void __launch_bounds__(kThreads)
         if (i < n4)
         {
             pv[it] = p4[i];
-            qv[it] = q4[i];
+            qv[it] = fixed ? oneHot4(4 * i, token) : q4[i];
         }
     }
     if (threadIdx.x < 32 && j > 0)
     {
-        rowWeights(rows, pBase, qBase, r, j, sW);
+        rowWeights(rows, pBase, qBase, r, j, fixedFrom, sW);
     }
     __syncthreads();
     float const w = j > 0 ? sW[j - 1] : 1.0f;
@@ -217,10 +243,11 @@ __global__ void __launch_bounds__(kThreads) blockEmitKernel(BlockVerifyRows rows
     int const K = rows.numDrafts;
     float const* pBase = rows.target + static_cast<int64_t>(r) * (K + 1) * rows.vocab;
     float const* qBase = draftRow(rows, r);
+    int const fixedFrom = firstFixed(rows, r);
     if (threadIdx.x < 32)
     {
         int const lane = threadIdx.x;
-        rowWeights(rows, pBase, qBase, r, K, sW);
+        rowWeights(rows, pBase, qBase, r, K, fixedFrom, sW);
         // Per draft row j: the OR of its chunks' flags.
         uint8_t const* rowFlags = flags + static_cast<int64_t>(r) * K * chunks;
         int rowBits[kBlockVerifyMaxDrafts];
@@ -266,8 +293,10 @@ __global__ void __launch_bounds__(kThreads) blockEmitKernel(BlockVerifyRows rows
     bool const useResidual = sUseResidual != 0;
     float const wPrev = len == 0 ? 1.0f : sW[len - 1];
     float4 const* p4 = reinterpret_cast<float4 const*>(pBase + static_cast<int64_t>(len) * rows.vocab);
-    float4 const* q4
-        = reinterpret_cast<float4 const*>(qBase + static_cast<int64_t>(len < K ? len : K - 1) * rows.draftPosStride);
+    int const qPos = len < K ? len : K - 1;
+    bool const qFixed = qPos >= fixedFrom;
+    int32_t const qToken = rows.tokens[static_cast<int64_t>(r) * K + qPos];
+    float4 const* q4 = reinterpret_cast<float4 const*>(qBase + static_cast<int64_t>(qPos) * rows.draftPosStride);
     float4* o4 = reinterpret_cast<float4*>(weights + static_cast<int64_t>(r) * rows.vocab);
     int64_t const n4 = rows.vocab / 4;
     int64_t const base = static_cast<int64_t>(chunk) * (kBlockVerifyChunk / 4) + threadIdx.x;
@@ -280,7 +309,7 @@ __global__ void __launch_bounds__(kThreads) blockEmitKernel(BlockVerifyRows rows
             float4 x = p4[i];
             if (useResidual)
             {
-                float4 const q = q4[i];
+                float4 const q = qFixed ? oneHot4(4 * i, qToken) : q4[i];
                 x.x = residualEntry(wPrev, x.x, q.x);
                 x.y = residualEntry(wPrev, x.y, q.y);
                 x.z = residualEntry(wPrev, x.z, q.z);

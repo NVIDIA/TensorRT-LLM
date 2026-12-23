@@ -85,52 +85,13 @@ def _advance_case(n, width, page, block, seed):
     )
 
 
-@pytest.mark.parametrize("n", [1, 8])
-def test_prep_fold_matches_fused_advance(n):
-    adv = _mod("ops.spec_decode.dspark_ctx_advance")
-    fwd = _mod("ops.spec_decode.dspark_forward_indices")
-    glue = _mod("dspark_drafter_glue")
-    adv.enable_wide_advance(True)
-    width, page, block = 4096, 32, 7
-    a = _advance_case(n, width, page, block, seed=n)
-    b = _advance_case(n, width, page, block, seed=n)
-
-    # Stock: the fused advance, the seq_lens store, then the forward's index prelude on its result.
-    ref = adv.advance_ctx_and_read_view(
-        a.slots,
-        a.rows,
-        a.nacc,
-        a.ctx_len,
-        a.max_ctx,
-        a.dummy,
-        a.counts,
-        a.base,
-        a.tables,
-        a.read,
-        a.page,
-        a.block,
-    )
-    a.seq_lens[:] = block + 1
-    ref_idx = fwd.forward_indices(ref, a.rows, a.qpos, block, width, page)
-
-    prep = glue.DrafterPrep(embed_type=type(None))
-    got, written = prep.fold(
-        b.slots, b.rows, b.nacc, b.ctx_len, b.max_ctx, b.dummy, b.counts, b.base, b.tables, b.read, b.page, b.block,
-        seq_lens=b.seq_lens, seq_len_value=block + 1, query_positions=b.qpos,
-    )  # fmt: skip
-    got_idx = prep.forward_indices(got, b.rows, b.qpos, block, width, page)
-    torch.cuda.synchronize()
-
-    assert written
-    assert _equal(got, ref)
-    assert _equal(b.ctx_len, a.ctx_len)
-    assert _equal(b.read, a.read)
-    assert _equal(b.seq_lens, a.seq_lens)
-    assert len(got_idx) == len(ref_idx) == 7
-    for x, y in zip(got_idx, ref_idx):
-        assert _equal(x, y)
-    # The record is consumed by its one reader: the next call computes the prelude itself.
-    assert prep._idx is None
+def _v2_pool(page, layers=2, pages=4):
+    """A bound draft pool as KVCacheManagerV2 hands it out: one contiguous view per layer, from that layer's own base
+    to the pool's end, so the layers' page counts differ (the page ids in use are below every layer's count)."""
+    return [
+        torch.zeros(pages + layers - 1 - i, 2, 1, page, 128, dtype=torch.bfloat16, device="cuda")
+        for i in range(layers)
+    ]
 
 
 class _StoreDrafter:
@@ -170,26 +131,32 @@ def _fold_state(c, out, idx):
     return (out, c.ctx_len, c.read, c.seq_lens, *idx)
 
 
+def _stock_advance(c, width, page, block):
+    """The stock lines the fold replaces: the fused advance, the seq_lens store, then the forward's index prelude on
+    its result."""
+    adv = _mod("ops.spec_decode.dspark_ctx_advance")
+    fwd = _mod("ops.spec_decode.dspark_forward_indices")
+    out = adv.advance_ctx_and_read_view(*_fold_args(c))
+    c.seq_lens[:] = block + 1
+    return out, fwd.forward_indices(out, c.rows, c.qpos, block, width, page)
+
+
 @pytest.mark.parametrize("n", [1, 8])
-def test_early_prep_fold_matches_in_place(n):
-    """The early fold on the side stream + join against the in-place fold: the same context lengths, read view,
-    seq_lens and index prelude, eager and replayed from a CUDA graph captured with the side stream."""
+def test_prep_fold_matches_the_stock_advance(n):
+    """The fold on the side stream + join against the stock lines (the fused advance, the seq_lens store and
+    `forward_indices` on its result): the same context lengths, read view, seq_lens and index prelude, eager and
+    replayed from a CUDA graph captured with the side stream."""
     adv = _mod("ops.spec_decode.dspark_ctx_advance")
     glue = _mod("dspark_drafter_glue")
     adv.enable_wide_advance(True)
     width, page, block = 4096, 32, 7
     dm = _StoreDrafter()
-    kv_buf = [
-        torch.zeros(4, 2, 1, page, 128, dtype=torch.bfloat16, device="cuda") for _ in range(2)
-    ]
+    kv_buf = _v2_pool(page)
     kw = dict(seq_len_value=block + 1)
 
     a = _advance_case(n, width, page, block, seed=10 + n)
     b = _advance_case(n, width, page, block, seed=10 + n)
-    want = glue.DrafterPrep(embed_type=type(None))
-    want._side = torch.cuda.Stream()
-    ref, _ = want.fold(*_fold_args(a), seq_lens=a.seq_lens, query_positions=a.qpos, **kw)
-    ref_idx = want._idx[-1]
+    ref, ref_idx = _stock_advance(a, width, page, block)
 
     prep = glue.DrafterPrep(embed_type=type(None))
     prep._side = torch.cuda.Stream()
@@ -200,8 +167,11 @@ def test_early_prep_fold_matches_in_place(n):
     got_idx = prep.forward_indices(got, b.rows, b.qpos, block, width, page)
     torch.cuda.synchronize()
     assert written
+    assert len(got_idx) == len(ref_idx) == 7
     for x, y in zip(_fold_state(b, got, got_idx), _fold_state(a, ref, ref_idx)):
         assert _equal(x, y)
+    # The record is consumed by its one reader: the next call computes the prelude itself.
+    assert prep._idx is None
 
     # Captured: the graph replays the side-stream fold, joined before the main stream reads its outputs.
     c = _advance_case(n, width, page, block, seed=20 + n)
@@ -223,8 +193,7 @@ def test_early_prep_fold_matches_in_place(n):
             mirror = out_g.clone()  # a main-stream read of the joined output
     # Capture launches nothing: d still holds c's inputs.
     graph.replay()
-    ref_c, _ = want.fold(*_fold_args(c), seq_lens=c.seq_lens, query_positions=c.qpos, **kw)
-    ref_c_idx = want._idx[-1]
+    ref_c, ref_c_idx = _stock_advance(c, width, page, block)
     torch.cuda.synchronize()
     for x, y in zip(_fold_state(d, out_g, idx_g), _fold_state(c, ref_c, ref_c_idx)):
         assert _equal(x, y)
@@ -234,7 +203,7 @@ def test_early_prep_fold_matches_in_place(n):
 def test_early_prep_fold_declines_where_the_store_would():
     """The early start is taken only where the fused context store takes the step (the worker raises if a store
     declines after an early start): every operand the store declines makes the early call decline, having launched
-    nothing, and the in-place fold then runs at the advance's place."""
+    nothing, and the engine's fused advance then runs at its place."""
     adv = _mod("ops.spec_decode.dspark_ctx_advance")
     glue = _mod("dspark_drafter_glue")
     store = _mod("ops.spec_decode.dspark_ctx_store")
@@ -243,18 +212,28 @@ def test_early_prep_fold_declines_where_the_store_would():
     prep = glue.DrafterPrep(embed_type=type(None))
     prep._side = torch.cuda.Stream()
     good = [torch.zeros(4, 2, 1, page, 128, dtype=torch.bfloat16, device="cuda")]
+    assert store.ctx_store_decline(_StoreDrafter(), _v2_pool(page)) is None
     unsupported = _StoreDrafter()
     unsupported._is_neox = False
-    cases = [
-        (_StoreDrafter(), None),  # no draft pool
-        (unsupported, good),  # a drafter the store kernel does not reproduce
-        (_StoreDrafter(), [good[0].float()]),  # a pool dtype the store does not write
+    other_page = [
+        good[0],
+        torch.zeros(8, 2, 1, page // 2, 128, dtype=torch.bfloat16, device="cuda"),
     ]
-    for dm, kv_buf in cases:
+    cases = [
+        (_StoreDrafter(), None, None),  # no draft pool
+        (unsupported, good, "NeoX"),  # a drafter the store kernel does not reproduce
+        (
+            _StoreDrafter(),
+            [good[0].float()],
+            "torch.float32 cache",
+        ),  # a pool dtype the store does not write
+        (_StoreDrafter(), other_page, "page layout"),  # layers that differ in page layout
+    ]
+    for dm, kv_buf, why in cases:
         c = _advance_case(1, width, page, block, seed=5)
         before = (c.ctx_len.clone(), c.read.clone(), c.seq_lens.clone())
         if kv_buf is not None:
-            assert not store.ctx_store_supported(dm, kv_buf)
+            assert why in store.ctx_store_decline(dm, kv_buf)
         got = prep.fold(
             *_fold_args(c),
             seq_lens=c.seq_lens,
@@ -289,6 +268,54 @@ def test_early_prep_fold_declines_where_the_store_would():
                 early=(_StoreDrafter(), fresh),
             )  # fmt: skip
     assert got is None
+
+
+@pytest.mark.parametrize("columns", ["given", "from_counts"])
+def test_fused_ctx_store_on_a_v2_pool_is_the_stock_store(columns):
+    """The fused context store on a bound pool whose per-layer views differ in page count (KVCacheManagerV2's) writes
+    what the stock store writes, bit for bit, in every layer, and nothing past the pages in use; the stock path is
+    precompute_context_kv + the accept mask + DFlashWorker._store_context_kv_paged on the family test's tiny drafter
+    (MiniMax's partial RoPE)."""
+    from _torch.modeling_v2.models.minimax_m3.ops.dspark import (
+        test_modeling_v2_dspark_ctx_store as fam,
+    )
+
+    store = _mod("ops.spec_decode.dspark_ctx_store")
+    model = fam._drafter(0.5)
+    for seed in range(2):
+        c = fam._case(3, 8, seed, placeholder=True)
+
+        def pool():
+            return [
+                torch.full(
+                    (c["pages"] + fam.LAYERS - 1 - i, 2, fam.KV_HEADS, fam.PAGE, fam.HEAD_DIM),
+                    7.0,
+                    device="cuda",
+                ).bfloat16()
+                for i in range(fam.LAYERS)
+            ]
+
+        ref, got = pool(), pool()
+        assert store.ctx_store_decline(model, got) is None
+        fam._stock(model, c, ref)
+        kwargs = {}
+        if columns == "from_counts":
+            kwargs["capacity_counts"] = torch.full(
+                (c["rows_total"],), c["ppr"], dtype=torch.int64, device="cuda"
+            )
+        cols = c["cols"] if columns == "given" else None
+        assert store.fused_ctx_store(
+            model, c["proj"], c["pos"], c["nacc"], c["rows"], cols, c["table"], got, c["kp1"], **kwargs
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        keep = fam._single_writer(c)
+        for layer in range(fam.LAYERS):
+            used = slice(0, c["pages"])
+            a, b = ref[layer].view(torch.int16), got[layer].view(torch.int16)
+            assert torch.equal(a[used][keep[layer]], b[used][keep[layer]]), (
+                f"seed {seed} layer {layer}"
+            )
+            assert torch.equal(a[c["pages"] :], b[c["pages"] :])
 
 
 def test_step_inputs_residual_copy():
@@ -575,7 +602,13 @@ def test_drafter_mlp_hook():
     glue = _mod("dspark_drafter_glue")
     g = torch.Generator(device="cuda").manual_seed(0)
     mlp = _GatedMlp(1024, 2304, g, _stock_silu_and_mul())
-    hook = glue.DrafterMlp([mlp])
+    draft_model = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)]))
+    installed = {}
+    worker = SimpleNamespace(
+        enable_drafter_mlp=lambda dm, fn: installed.setdefault("mlp", fn) is not None
+    )
+    assert glue.DrafterMlp.install(worker, draft_model)
+    hook = installed["mlp"]
     x = torch.randn(7, 1024, generator=g, device="cuda").bfloat16()
     assert _equal(hook(mlp, x, None), mlp(x))
     # An MLP it was not installed for keeps the stock forward.

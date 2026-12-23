@@ -51,6 +51,7 @@ def env():
         fused_probs.prebuild()
         yield SimpleNamespace(sampler=sampler, fused_probs=fused_probs, softmax_mc=softmax_mc)
     finally:
+        sampler.set_compute_probs_override(None)
         sampler.set_softmax_override(None)
         sampler.set_top_p_renorm_override(None)
 
@@ -88,6 +89,7 @@ def _settings(rows, mix):
 
 
 def _stock(env, logits, temps, top_p, top_k=None):
+    env.sampler.set_compute_probs_override(None)
     return env.sampler.compute_probs_from_logits_op(logits, temps, top_k, top_p)
 
 
@@ -124,6 +126,11 @@ def test_fused_probs_matches_stock(env, rows, d, kind, mix):
     got = env.fused_probs.compute_probs(logits, temps, None, top_p)
     assert got is not None, "the override declined a call it takes"
     assert _same(got, ref)
+    # Through the sampler with the override installed.
+    env.sampler.set_compute_probs_override(env.fused_probs.compute_probs)
+    via = env.sampler.compute_probs_from_logits_op(logits, temps, None, top_p)
+    env.sampler.set_compute_probs_override(None)
+    assert _same(via, ref)
     # Rows with top_p < 1: FlashInfer's deterministic renorm of the softmax override's probs.
     cut = top_p < 1.0
     if bool(cut.any()):

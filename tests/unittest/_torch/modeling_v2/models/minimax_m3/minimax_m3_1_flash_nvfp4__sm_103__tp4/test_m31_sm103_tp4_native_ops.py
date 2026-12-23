@@ -146,7 +146,9 @@ def test_draft_ar_norm_matches_lamport_then_flashinfer(ops, rows, rank):
     parts[:, :, ::17] = 0.0
     parts[:, :, 1::23] = -0.0
     residual = (torch.randn(rows, hidden, generator=g, device="cuda") * 13.0).to(torch.bfloat16)
-    weight = (torch.randn(hidden, generator=g, device="cuda") * 0.2 + 1.0).to(torch.bfloat16)
+    # The drafter's norms are Gemma norms whose checkpoint weight `raw` is stored folded, bf16(1 + raw), at load.
+    raw = (torch.randn(hidden, generator=g, device="cuda") * 0.2).to(torch.bfloat16)
+    weight = raw + 1.0
     # Two parities of [max_rows, world, hidden / 2] words; the other ranks' pushes of parity 0 written in advance and
     # this rank's push landing through the same pointer.
     ws = torch.full((2, max_rows, world, hidden // 2), empty, dtype=torch.int32, device="cuda")
@@ -166,6 +168,12 @@ def test_draft_ar_norm_matches_lamport_then_flashinfer(ops, rows, rank):
     flashinfer.norm.fused_add_rmsnorm(want, want_residual, weight, 1e-6)
     assert _same(got, want)
     assert _same(got_residual, want_residual)
+    # Against flashinfer's Gemma norm of the raw weight: the same rows but for the one bf16 rounding of 1 + raw.
+    gemma = _lamport_sum(parts)
+    gemma_residual = residual.clone()
+    flashinfer.norm.gemma_fused_add_rmsnorm(gemma, gemma_residual, raw, 1e-6)
+    assert _same(got_residual, gemma_residual)
+    torch.testing.assert_close(got.float(), gemma.float(), rtol=2**-6, atol=1e-5)
     # The exchange is re-armed and the rows' call parity rotated.
     assert bool((ws == empty).all())
     assert bool((flags[:rows] == 1).all())

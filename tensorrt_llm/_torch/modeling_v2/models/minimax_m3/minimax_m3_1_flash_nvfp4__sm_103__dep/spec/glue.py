@@ -16,20 +16,24 @@ lines run:
   layer after the K / V GEMM in one launch;
 * `qk_norm_rope.qk_norm_rope` / `qk_norm_rope_append` (`enable_fused_qk_norm_rope` / `_append`): the drafter
   layers' q / k RMSNorm + RoPE, and the K / V paged append, in one launch;
+* the context store and the append write the FP8 E4M3 draft pool themselves (`enable_pool_dtype_writers`): the K / V
+  converted as `dflash_kv_for_pool` converts them, then written as the stock write would;
 * `forward_indices.forward_indices` (`enable_fused_forward_indices`, at 32 ranks): the drafter forward's integer
   index prelude in one launch;
 * the drafter's lean glue (`enable_lean_glue`): the copies whose consumer reads strided views go;
+* `decode_merge.decode_merge` (`enable_decode_merge`): the non-causal windowed layers' trtllm-gen decode and
+  later-key merge, the decode's log-sum-exp computed inside the merge (no LSE kernel), on the block K / V before the
+  draft pool's conversion;
 * `later_key_merge.merge_later_keys` (`DFlashForCausalLM._dflash_merge_future_op`): the later-key merge in one
   launch where the stock decode runs.
 
-The later-key merge (here and in `decode_merge`) is the exception to "exactly": it reproduces the inductor-compiled
-merge, not the stock eager merge. `later_key_merge` gives that compiled merge's bits at the shapes where one of its
-reduction configs does, and the nearest config at the other shapes.
+The two later-key merges are the exception to "exactly": they evaluate the inductor-compiled merge's expression, not the
+stock eager merge's, with one reduction layout for every shape (`later_key_merge`).
 
 Programmatic dependent launch of the drafter forward at 32 ranks: a drafter forward of at most
-`DRAFT_PDL_MAX_REQUESTS` requests launches its q / k norm + RoPE (+ append), its index prelude and its later-key merge
-with PDL; each of those hooks decides it per call from the call's own request count (rows / block size, or the
-batch), against that bound fixed at load.
+`DRAFT_PDL_MAX_REQUESTS` requests launches its q / k norm + RoPE (+ append), its index prelude, its windowed decode
+and its later-key merge with PDL; each of those hooks decides it per call from the call's own request count (rows /
+block size, or the batch), against that bound fixed at load.
 """
 
 import functools
@@ -41,10 +45,14 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modules.embedding import Embedding
 
-from . import ctx_store, forward_indices, later_key_merge, qk_norm_rope
+from . import ctx_store, decode_merge, forward_indices, later_key_merge, qk_norm_rope
 
 #: Requests per step the one-CTA advance and inputs kernels take.
 _BB = 256
+#: Entries per tile and warps of `_refresh_kernel`'s program. A row spans the draft pool's blocks per sequence
+#: (32772 at max_seq_len 1M and 32-token pages), one dependent tile load at a time: 9 loads of 4096, not 33 of 1024.
+_REFRESH_BLOCK = 4096
+_REFRESH_WARPS = 16
 #: The world sizes whose drafter forward runs the one-launch index prelude.
 FORWARD_INDICES_WORLDS = (32,)
 #: Per world size, the largest drafter forward (in requests) whose own launches take PDL (0: none).
@@ -232,8 +240,8 @@ def refresh_tables(offsets, pool_idx, num_seqs, divisor, tables, counts) -> bool
         counts,
         width,
         divisor,
-        BLOCK=1024,
-        num_warps=4,
+        BLOCK=_REFRESH_BLOCK,
+        num_warps=_REFRESH_WARPS,
     )
     return True
 
@@ -433,6 +441,10 @@ def install(worker, draft_model, world_size: int) -> Dict[str, bool]:
             ),
         ),
     }
+    # Both write an FP8 E4M3 draft pool (draft_kv_dtype) as the stock conversion and write would, so they keep running
+    # on it.
+    worker.enable_pool_dtype_writers(draft_model, ctx_store=True, qk_norm_rope_append=True)
+    on["FP8 pool writers"] = True
     if world_size in FORWARD_INDICES_WORLDS:
         on["forward indices"] = worker.enable_fused_forward_indices(
             draft_model,
@@ -443,4 +455,5 @@ def install(worker, draft_model, world_size: int) -> Dict[str, bool]:
             later_key_merge.merge_later_keys, pdl_max_requests=max_requests
         )
         on["later-key merge"] = True
+    on["decode + later-key merge"] = decode_merge.install(worker, draft_model, max_requests)
     return on

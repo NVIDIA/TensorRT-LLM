@@ -559,6 +559,71 @@ def test_fused_comm_dummy_allreduce_brackets_every_chunk(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["handed_out", "own_tensor", "load_balancer", "route_recorder"])
+def test_fused_comm_scheduler_passes_handed_out_routes_unconverted(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Routes the backend handed out of its launch staging (an int64 view it launches on where it
+    is) reach run_moe as that very view, with no int32 copy; any other int64 routes, and routes a
+    load balancer counts or a route recorder reads, are narrowed to int32 first."""
+    scheduler_module = importlib.import_module(FusedCommMoEScheduler.__module__)
+    monkeypatch.setattr(scheduler_module, "_record_routes", lambda moe, routes, slots: routes)
+    monkeypatch.setattr(scheduler_module, "get_active_route_capture", lambda: None)
+    # Expert statistics or the layer-wise calibrator record the routes (as int32).
+    monkeypatch.setattr(scheduler_module, "_routes_recorded", lambda: case == "route_recorder")
+    staging = torch.arange(8, dtype=torch.int64).reshape(8, 1)
+    handed_out = staging[:2]
+    routes = handed_out.clone() if case == "own_tensor" else handed_out
+    owner = SimpleNamespace(_handed_out_route_staging=(handed_out, staging))
+    launched = []
+    moe = _dummy_allreduce_moe(
+        0,
+        False,
+        [],
+        routes_handed_out=lambda t: TrtllmCutedslMegaMoeNvfp4Impl.routes_handed_out(owner, t),
+        run_moe=lambda ctx: launched.append(ctx.token_selected_experts) or ctx.x + 1,
+    )
+    moe.routing_method.apply = lambda logits, ids: (routes, torch.ones((logits.shape[0], 1)))
+    if case == "load_balancer":
+        moe.layer_load_balancer = SimpleNamespace()
+        moe._load_balancer_count_warmup = Mock()
+        moe._load_balancer_done_wait_gpu_stage = Mock()
+        moe._load_balancer_update_statistic = Mock()
+        moe._load_balancer_route = Mock(side_effect=lambda ids, use_dp, token_final_scales: ids)
+        moe._load_balancer_wait_for_statistic_allreduce = Mock()
+
+    _run_dummy_allreduce_scheduler(FusedCommMoEScheduler(moe), (2, 2))
+
+    (routes_launched,) = launched
+    if case == "handed_out":
+        assert routes_launched is handed_out
+    else:
+        assert routes_launched.dtype == torch.int32
+        assert torch.equal(routes_launched, routes.to(torch.int32))
+    if case == "load_balancer":
+        (counted, *_), _ = moe._load_balancer_update_statistic.call_args
+        assert counted.dtype == torch.int32
+
+
+@pytest.mark.cpu_only
+def test_cutedsl_megamoe_names_only_the_handed_out_route_view() -> None:
+    """``routes_handed_out`` holds for the very view the hand-out recorded, not for an equal copy,
+    another dtype or a hand-out of the staging alone (``route_staging``)."""
+    staging = torch.zeros((16, 4), dtype=torch.int64)
+    view = staging[:3]
+    owner = SimpleNamespace(_handed_out_route_staging=(view, staging))
+    handed_out = TrtllmCutedslMegaMoeNvfp4Impl.routes_handed_out
+    assert handed_out(owner, view)
+    assert not handed_out(owner, view.clone())
+    assert not handed_out(owner, view.to(torch.int32))
+    assert not handed_out(owner, staging[:3])
+    owner._handed_out_route_staging = (None, staging)
+    assert not handed_out(owner, view)
+    owner._handed_out_route_staging = None
+    assert not handed_out(owner, view)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("enabled", [False, True])
 def test_fused_comm_dummy_allreduce_covers_forward_chunk_override(
     monkeypatch: pytest.MonkeyPatch, enabled: bool

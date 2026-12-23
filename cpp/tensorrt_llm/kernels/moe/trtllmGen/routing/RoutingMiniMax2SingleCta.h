@@ -41,11 +41,13 @@ static constexpr int32_t kMaxNumTokens = 32;
 //! shared expert, nGroup <= 1, all experts local, logits as input (no precomputed expert ids), a power-of-two
 //! tile above 1, and kMinNumTokens <= numTokens <= kMaxNumTokens.
 //!
-//! One CTA runs the routingCustom expert selection (the same policy code, one warp per token) and writes the
-//! outputs the routingCustom kernels write for these calls: the bf16 top-K weights, the CTA -> expert map, the
-//! CTA mn limits, permutedIdxSize, numNonExitingCtas, expandedIdx -> permutedIdx, and permutedIdx -> tokenIdx /
-//! permutedIdx -> expandedIdx when given. Rows of one expert follow token order. It launches with the PDL
-//! setting in `data.mUsePdl`, as the routingCustom kernels do.
+//! One CTA runs the routingCustom expert selection (its SigmoidBias + ScaledSumNormalize arithmetic and top-K
+//! reduction, operation for operation, one warp per token) and writes the outputs the routingCustom kernels write
+//! for these calls: the bf16 top-K weights, the CTA -> expert map, the CTA mn limits, permutedIdxSize,
+//! numNonExitingCtas, expandedIdx -> permutedIdx, and permutedIdx -> tokenIdx / permutedIdx -> expandedIdx when
+//! given. Rows of one expert follow token order. It launches with the PDL setting in `data.mUsePdl`, as the
+//! routingCustom kernels do, and reads the routing bias before its PDL wait: the bias must be a weight, which
+//! nothing in the stream before this launch may write.
 //!
 //! Returns true when it launched; false leaves every output untouched for routingCustom::run.
 bool run(routingCustom::Data const& data, int32_t numFusedSharedExpert, int32_t nGroup, cudaStream_t stream);

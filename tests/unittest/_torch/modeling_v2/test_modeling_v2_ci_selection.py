@@ -247,10 +247,6 @@ _COMPONENT_ONLY_FAMILIES: set[str] = set()
 # Routed targets waived from having accuracy tests, as ``<family>/<target>``, with why no accuracy
 # test can run them. An entry is invalid once its target gains accuracy tests or is no longer routed.
 _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
-    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx": (
-        "the disaggregated context server of an attention-DP deployment on four GB300 GPUs with EP4 MegaMoE "
-        "experts and an NVFP4 index-K cache, which no CI stage or QA launcher starts"
-    ),
     "kimi_k31/kimi_k31_pro_nvfp4__sm_107__helix8": (
         "a disaggregated Helix CP8 generation server behind a DEP16 context server (24 Rubin GPUs "
         "on six trays), which no CI stage or QA launcher can start"
@@ -279,6 +275,18 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
         "a disaggregated Helix CP16 MoE TP16 generation server behind 12 DWDP context servers "
         "(28 Rubin GPUs on seven trays); no CI stage or QA functional launcher starts this "
         "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep": (
+        "a disaggregated DEP16 or DEP32 generation server (16 or 32 GB300 GPUs on four or eight trays) "
+        "behind attention-DP context servers; no CI stage or QA functional launcher starts this deployment"
+    ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4": (
+        "the 4-GPU GB300 decode worker of a disaggregated deployment with an NVFP4 index-K cache and the DSpark "
+        "drafter; no CI stage starts this deployment"
+    ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8": (
+        "the 8-GPU GB300 decode worker of a disaggregated deployment with an NVFP4 index-K cache and the DSpark "
+        "drafter; no CI stage starts this deployment"
     ),
 }
 

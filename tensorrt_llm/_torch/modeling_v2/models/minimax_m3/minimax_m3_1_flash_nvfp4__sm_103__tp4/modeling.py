@@ -114,7 +114,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..m31_engine_features import M31_ENGINE_FEATURES, M31_GEN_WORKER
+from ..m31_engine_features import M31_ENGINE_FEATURES
 from ..msa import engine as _msa_engine
 from ..msa.cache_manager import MiniMaxM31ZeroedKVCacheManagerV2
 from ..msa.kernels import nvfp4_index_k as _nvfp4_index_k
@@ -164,6 +164,7 @@ from .ops.moe.m3_router_tc import m3_router_tc
 from .ops.mx_gemv import d16p_qkvfold as _d16p_fold
 from .ops.mx_gemv import op as mx_gemv
 from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm
+from .ops.sampling import m31_fused_probs as _fused_probs
 from .ops.sampling import m31_softmax_mc as _softmax_mc
 from .ops.sampling import m31_topp_det as _topp_det
 
@@ -499,17 +500,21 @@ _SAMPLER_STATE: Dict[str, bool] = {}
 
 def _install_sampler_overrides() -> None:
     """Install the spec sampler's kernels on the engine's override points: the deterministic top-p renorm (up to
-    `m31_topp_det.MAX_ROWS` rows), the softmax with a multi-CTA write pass (up to `m31_softmax_mc.MAX_ROWS` rows) and
-    the in-place CUDA-graph padding-row fill. Each override hands every call outside its kernel's contract back to the
-    stock op."""
+    `m31_topp_det.MAX_ROWS` rows), the softmax with a multi-CTA write pass (up to `m31_softmax_mc.MAX_ROWS` rows), both
+    of them in one launch for one request's draft / verify rows (the compute-probs override, `m31_fused_probs`) and
+    the in-place CUDA-graph padding-row fill. Each override hands every call outside its
+    kernel's contract back to the stock op."""
     if _SAMPLER_STATE:
         return
     set_top_p_renorm_override(_topp_det.top_p_renorm_det)
     set_softmax_override(_softmax_mc.softmax_mc)
+    _fused_probs.install()
     padding_rows_fill = _row_ops.fill_padding_rows_op() is not None
     if padding_rows_fill:
         _spec_interface.set_padding_rows_fill_override(_padding_rows_fill)
-    _SAMPLER_STATE.update(topp_det=True, softmax_mc=True, padding_rows_fill=padding_rows_fill)
+    _SAMPLER_STATE.update(
+        topp_det=True, softmax_mc=True, fused_probs=True, padding_rows_fill=padding_rows_fill
+    )
     logger.info(f"[M3.1 sm103 tp4] spec sampler kernels installed: {_SAMPLER_STATE}")
 
 
@@ -517,6 +522,7 @@ def _prebuild_sampler_overrides() -> None:
     """The overrides' persistent workspaces on this rank's device, allocated before warmup and any graph capture."""
     _topp_det.prebuild()
     _softmax_mc.prebuild()
+    _fused_probs.prebuild()
 
 
 _PAD_FILL_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
@@ -641,7 +647,7 @@ def _mx_mode(state: _Mxfp8GemmState) -> MxMode:
     return MxMode(
         decode_graph=decode_graph,
         autotune=autotune,
-        tuned_quantize_gemm=method.tune_decode_graph_backends and decode_graph,
+        tuned_quantize_gemm=method.tune_mxfp8_backends and decode_graph,
         flashinfer=method.backend == "flashinfer"
         or (
             method.backend == "auto"
@@ -2810,7 +2816,14 @@ def _runtime_hooks(spec_fold: Optional[M3BoundaryPackStepFold]) -> RuntimeHooks:
     * The family's MSA attention backend, its step metadata and KV cache manager (NVFP4 index-K) and its MSA warmup
       steps (`msa.engine`); MSA metadata: identity selections for short sequences, the one-launch KV-length update,
       unchanged block-table copies skipped, pool views built once.
-    * The M3.1 engine features and the disaggregated generation worker's features (`m31_engine_features`).
+    * The M3.1 engine features (`m31_engine_features`) and, of its disaggregated generation worker's features, the
+      windowed draft pool's sizing and resize fixes with the drafter's reserve guard, the drafter's index_fill one-hot
+      rows and GPU timestamps. Not the generation-only prefetch, the post-launch admission, the completion reservation
+      or the NIXL bounce scatter on the order stream, which the TP4 decode worker serves without.
+    * KV transfer: in-flight KV sends count as live work and are reaped before the transfer timeout check. Received KV
+      is scattered on the transfer agent's private copy streams (the engine default), beside the forwards rather than
+      between them.
+    * Streaming: a generation-only request's first response waits for stream_interval like the later ones.
     * Step inputs, as the family's native step hooks serve them: a decode step's small input copies go out as one pack
       whose window is uploaded on a side copy stream while the previous graph runs and scattered by the decode graph's
       own prologue (one native launch, `step_hooks.step_prologue`); uploads whose values the device already holds are
@@ -2837,7 +2850,12 @@ def _runtime_hooks(spec_fold: Optional[M3BoundaryPackStepFold]) -> RuntimeHooks:
         attention_backend_cls=attention_backend_cls,
         kv_cache_manager_cls=kv_cache_manager_cls,
         **M31_ENGINE_FEATURES,
-        **M31_GEN_WORKER,
+        draft_pool_fixes=True,
+        draft_kv_reserve_guard=True,
+        context_onehot_index_fill=True,
+        gpu_timestamps=True,
+        kv_send_reap=True,
+        gen_first_emit_at_stream_interval=True,
         pack_step_inputs=True,
         pack_parallel_scatter=True,
         pack_in_graph=True,
