@@ -15,8 +15,10 @@ PAGE_TOKENS = 32
 QUERY_TILE = 256
 # Minimum causal query/key pairs per exchanged key token.
 HEAD_SHARE_MIN_ROWS = 1024
-# One 16-row tile for each of 128 attention units.
+# A full tile wave amortizes the exchange on busy ranks. A shorter query can
+# benefit when each rank has at most one long history to process.
 SHARED_QUERY_ROWS = 2048
+MIN_SHARED_QUERY_ROWS = 256
 # Express the cost of moving one BF16 K/V token across the two trays
 # in equivalent query rows on SM103. Charge for the entire last page.
 _HEAD_TRANSFER_ROWS = 768
@@ -132,19 +134,22 @@ def shared_head_owners(
 def shared_head_chunks(
     batches: Sequence[tuple[list[int], list[int]]], scratch_pages: int
 ) -> tuple[tuple[int, int], ...]:
-    """Offload whole 2,048-row requests until the remaining slowest rank and peer work balance."""
+    """Move requests off the slowest rank until local and exchanged causal work balance."""
     # Under light load the two barriers can outweigh a per-request split.
-    if sum(sum(q) for q, _ in batches) < 2 * SHARED_QUERY_ROWS * len(batches):
+    single = all(len(q) <= 1 for q, _ in batches)
+    if not single and sum(sum(q) for q, _ in batches) < 2 * SHARED_QUERY_ROWS * len(batches):
         return ()
     loads = []
     candidates = []
     for q, kv in batches:
-        loads.append(sum(n * (2 * k - n + 1) // 2 for n, k in zip(q, kv, strict=True)))
+        costs = [n * (2 * k - n + 1) // 2 for n, k in zip(q, kv, strict=True)]
+        loads.append(sum(costs))
         candidates.append(
             {
-                i: k
+                i: costs[i]
                 for i, (n, k) in enumerate(zip(q, kv, strict=True))
-                if n == SHARED_QUERY_ROWS and k >= 32768
+                if (n >= SHARED_QUERY_ROWS and k >= 32768)
+                or (single and n >= MIN_SHARED_QUERY_ROWS and k >= 65536)
             }
         )
     peak = best = max(loads)
@@ -158,17 +163,17 @@ def shared_head_chunks(
         if not options:
             break
         request = max(options, key=options.__getitem__)
-        k = options.pop(request)
+        load = options.pop(request)
+        q, kv = batches[rank]
+        n, k = q[request], kv[request]
         pages = ceildiv(k, PAGE_TOKENS)
         if used[rank] + pages > scratch_pages:
             continue
         used[rank] += pages
         chosen.append((rank, request))
-        n = SHARED_QUERY_ROWS
-        work = n * (2 * k - n + 1) // 2
-        loads[rank] -= work
+        loads[rank] -= load
         # FP8 halves the transfer cost. Both BF16 Q and O have eight heads per KV head.
-        shared += work + (pages * PAGE_TOKENS + 16 * n) * (_HEAD_TRANSFER_ROWS // 2)
+        shared += load + (pages * PAGE_TOKENS + 16 * n) * (_HEAD_TRANSFER_ROWS // 2)
         cost = max(loads) + ceildiv(shared, len(batches))
         if cost < best:
             best, count = cost, len(chosen)
