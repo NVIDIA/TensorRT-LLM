@@ -3061,8 +3061,10 @@ def test_gemma4_audio_blocked_local_mask_matches_4d_reference(
 
 
 @pytest.mark.cpu_only
-def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation(monkeypatch) -> None:
+def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation() -> None:
     """Direct 5D mask never allocates an O(B * T^2) dense matrix for long audio sequences."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
     from tensorrt_llm._torch.models.modeling_gemma4_audio import Gemma4AudioModel
 
     model = Gemma4AudioModel.__new__(Gemma4AudioModel)
@@ -3071,15 +3073,32 @@ def test_gemma4_audio_blocked_local_mask_avoids_quadratic_4d_allocation(monkeypa
         attention_context_left=13,
         attention_context_right=0,
     )
-    seq_len = 2048
+    seq_len = 512
     output_mask = torch.ones((2, seq_len), dtype=torch.bool)
-    mask_5d = model._build_blocked_local_mask(
-        output_mask, seq_len=seq_len, device=torch.device("cpu")
-    )
+    max_numel = 0
+
+    class _TrackMaxNumel(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            nonlocal max_numel
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor):
+                max_numel = max(max_numel, out.numel())
+            elif isinstance(out, (tuple, list)):
+                for item in out:
+                    if isinstance(item, torch.Tensor):
+                        max_numel = max(max_numel, item.numel())
+            return out
+
+    with _TrackMaxNumel():
+        mask_5d = model._build_blocked_local_mask(
+            output_mask, seq_len=seq_len, device=torch.device("cpu")
+        )
     num_blocks = (seq_len + 11) // 12
     assert mask_5d.shape == (2, 1, num_blocks, 12, 24)
-    # Dense 4D would require 2 * 2048 * 2048 = 8,388,608 elements; 5D is < 100K.
-    assert mask_5d.numel() < 120_000
+    # Dense 4D [2, 1, 512, 512] would allocate 524,288 elements; every intermediate
+    # stays strictly bounded by the 5D output size (~25K elements).
+    assert max_numel == mask_5d.numel()
+    assert max_numel < seq_len * seq_len
 
 
 @pytest.mark.cpu_only
