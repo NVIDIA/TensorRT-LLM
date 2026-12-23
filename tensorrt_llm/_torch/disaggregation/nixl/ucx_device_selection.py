@@ -37,10 +37,10 @@ def _host_gpu_addresses() -> list[str]:
 def _locate_host_gpu(cuda_ordinal: int) -> tuple[int, str]:
     """Return the host GPU index and the PCI address of a CUDA device."""
     properties = torch.cuda.get_device_properties(cuda_ordinal)
-    address = (
-        f"{properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}:"
-        f"{properties.pci_device_id:02x}.0"
-    )
+    domain = properties.pci_domain_id  # pyrefly: ignore[missing-attribute]
+    bus = properties.pci_bus_id  # pyrefly: ignore[missing-attribute]
+    device = properties.pci_device_id  # pyrefly: ignore[missing-attribute]
+    address = f"{domain:04x}:{bus:02x}:{device:02x}.0"
     addresses = _host_gpu_addresses()
     if address not in addresses:
         raise ValueError(

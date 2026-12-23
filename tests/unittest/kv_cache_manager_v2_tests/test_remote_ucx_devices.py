@@ -45,6 +45,11 @@ def test_ucx_device_list_follows_host_gpu_index_of_current_device(tmp_path):
         get_properties.assert_called_once_with(1)
         with pytest.raises(ValueError, match="host GPU index 3"):
             resolve_nixl_ucx_device_list({0: "mlx5_0"})
+        get_properties.return_value = types.SimpleNamespace(
+            pci_domain_id=0, pci_bus_id=0x29, pci_device_id=0
+        )
+        with pytest.raises(ValueError, match="0000:29:00.0 is not among the GPUs"):
+            resolve_nixl_ucx_device_list(devices)
     with pytest.raises(ValueError, match="ucx_devices"):
         resolve_nixl_ucx_device_list("rail{GPU}:1")
 
