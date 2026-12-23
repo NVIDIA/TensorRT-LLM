@@ -35,6 +35,7 @@ def _pool_counts(
 
 
 def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh: bool) -> str:
+    """Prefix each KV diagnostic with ``", "``. Return an empty string if all values are N/A."""
     fields = {"num_paused_requests": _format_count(snapshot.get("numPausedRequests"))}
     allocation = snapshot.get("kvCacheStats")
     for name, source in (
@@ -51,9 +52,6 @@ def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh
         if hot_pools is None and movements is None
         else tuple(sorted(set(hot_pools or ()) | set(movements or ())))
     )
-    if groups is None and all(value == "N/A" for value in fields.values()):
-        return ""
-
     fields["kv_pool_group_ids"] = (
         "N/A" if groups is None else "/".join(map(str, groups)) if groups else "[]"
     )
@@ -66,6 +64,8 @@ def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh
         fields[name], fields[f"{name}_by_pg"] = _pool_counts(
             movements if movement_fresh else None, groups, source
         )
+    if all(value == "N/A" for value in fields.values()):
+        return ""
     return "".join(f", {name} = {value}" for name, value in fields.items())
 
 
