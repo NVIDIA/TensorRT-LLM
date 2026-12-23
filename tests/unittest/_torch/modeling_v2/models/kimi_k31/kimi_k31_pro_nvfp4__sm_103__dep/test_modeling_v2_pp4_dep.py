@@ -3412,6 +3412,8 @@ def test_pp_runtime_normalizes_disagg_role(
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     if raw_role is not None:
         monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_role)
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    monkeypatch.setenv("TRTLLM_K31_PP_PREFIX_OWNER_PROMPTS", "1")
     pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
     assert pp_runtime._PP_RUNTIME_CFG["context_role"] is expected_context_role
 

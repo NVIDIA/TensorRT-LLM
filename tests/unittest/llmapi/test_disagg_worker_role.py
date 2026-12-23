@@ -82,8 +82,11 @@ def test_launch_without_role_leaves_worker_env_untouched(monkeypatch: pytest.Mon
     ],
 )
 def test_llm_forwards_known_worker_role(monkeypatch, ambient, explicit, expected):
+    monkeypatch.setenv(_ROLE_ENV, "")
     monkeypatch.delenv(_ROLE_ENV, raising=False)
     monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
     monkeypatch.setenv("KEEP_ME", "1")
     if ambient is not None:
         monkeypatch.setenv(_ROLE_ENV, ambient)
@@ -115,8 +118,11 @@ def test_llm_forwards_known_worker_role(monkeypatch, ambient, explicit, expected
     ],
 )
 def test_llm_forwards_known_worker_role_with_default_env_overrides(monkeypatch, ambient, expected):
+    monkeypatch.setenv(_ROLE_ENV, "")
     monkeypatch.delenv(_ROLE_ENV, raising=False)
     monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
     if ambient is not None:
         monkeypatch.setenv(_ROLE_ENV, ambient)
 

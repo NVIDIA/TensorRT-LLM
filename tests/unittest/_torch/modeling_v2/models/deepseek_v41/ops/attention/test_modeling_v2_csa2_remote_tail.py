@@ -113,6 +113,7 @@ def test_attention_dp_needs_an_explicit_role(monkeypatch):
         csa2_remote_tail_policy(_mc(), None)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "raw_role,expected_role",
     [

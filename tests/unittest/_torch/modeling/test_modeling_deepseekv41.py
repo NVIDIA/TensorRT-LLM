@@ -2143,6 +2143,7 @@ def _make_policy_case() -> tuple[DeepseekV41Model, SimpleNamespace]:
     return model, config
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("attention_dp", [False, True])
 @pytest.mark.parametrize("remote_tail", [False, True])
 @pytest.mark.parametrize(
@@ -2165,6 +2166,7 @@ def test_attention_dp_replay_policy_requires_uniform_layer_schedule(
     allowed: bool,
 ) -> None:
     monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "1")
+    monkeypatch.delenv("TRTLLM_V41_BOUNDED_REPLAY_TOKENS", raising=False)
     if role is None:
         monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     else:
@@ -2855,6 +2857,7 @@ def test_context_decoder_skipping_requires_bounded_replay(
     assert not v41_config.disagg_context_decoder_skipping_enabled(True)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "role,remote,bounded,expected",
     [
