@@ -276,6 +276,7 @@ class _ContextDemotionPass:
         self.starters: set[int] = set()
         self.priority: set[int] = set()
         self.draining: set[int | None] = set()
+        self.reserved_domains: set[int | None] = set()
         self.checked_headroom = False
 
     @staticmethod
@@ -2144,6 +2145,19 @@ class KVCacheV2Scheduler(RequestScheduler):
         # and request slots are held back while the others fill the budget.
         starved_shares = self._starved_ctx_shares(starved_ctx, budget)
         budget.hold(sum(starved_shares), len(starved_ctx))
+        if (
+            starved_ctx
+            and demotion
+            and self._ctx_demote_max_iters
+            and self.kv_cache_manager.can_evict
+        ):
+            # A token share is unusable if the fill pass creates a holder
+            # that the reserved request must then wait for.
+            demotion.reserved_domains.update(
+                demotion.domain(req)
+                for req, share in zip(starved_ctx, starved_shares, strict=True)
+                if share and prefix_waits.get(req.py_request_id, req.py_request_id) is not None
+            )
         held = 0
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
@@ -2182,6 +2196,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     break
                 held = sum(starved_shares)
                 budget.release(held, len(starved_ctx))
+                if demotion:
+                    demotion.reserved_domains.clear()
                 if ctx_stopped:
                     break
             # A DEFER reinserts its request later in this pass, so the pass
@@ -2603,11 +2619,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         for the same pages as a long starter, even before a waiter ages.
         """
         rid = req.py_request_id
-        if rid in demotion.holders or rid in demotion.starters:
-            # Continuations already own pages. Long starters passed admission.
+        if rid in demotion.holders:
             return False
         domain = demotion.domain(req)
-        if not demotion.busy[domain]:
+        if domain in demotion.reserved_domains:
+            return True
+        if rid in demotion.starters or not demotion.busy[domain]:
             return False
         if domain in demotion.draining:
             return True
@@ -4013,7 +4030,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, False
         if (
             demotion is not None
-            and demotion.holders
+            and (demotion.holders or demotion.reserved_domains)
             and (chunk_size < context_remaining or self._ctx_decoder_hold_window)
             and self._partial_prefill_waits(demotion, req)
         ):

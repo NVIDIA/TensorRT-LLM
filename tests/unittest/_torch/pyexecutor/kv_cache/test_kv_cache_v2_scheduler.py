@@ -7675,6 +7675,38 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
+    @pytest.mark.parametrize("new_domain", [0, 1])
+    def test_aged_share_cannot_be_blocked_by_a_new_partial_prefill(self, new_domain):
+        sched, mgr = self._make(
+            exact=False,
+            context_demote_uncached_tokens=2048,
+            context_demote_max_iters=24,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=8,
+            recover_lost_kv_per_rank=False,
+        )
+        mgr.can_evict = True
+        mgr.any_remote_level_failed = False
+        mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id)
+        sched._sched_iter = 100
+        waiting = self._req(0, 4096, 4096)
+        waiting.py_ctx_sched_since_iter = 0
+        complete = self._req(1, 128, 128)
+        partial = self._req(2, 1792, 1792)
+        waiting.py_locality_domain_id = complete.py_locality_domain_id = 0
+        partial.py_locality_domain_id = new_domain
+
+        # A partial first chunk must not consume the domain its older peer
+        # needs for its reserved share. Complete prompts can still backfill.
+        out = sched.schedule_request([waiting, complete, partial], set())
+        chunks = [(req.py_request_id, req.context_chunk_size) for req in out.context_requests]
+        if new_domain == 0:
+            assert chunks == [(1, 128), (0, 896)]
+            assert 2 not in mgr.kv_cache_map
+        else:
+            assert chunks == [(1, 128), (2, 640), (0, 256)]
+        mgr.can_fit_context_prompts.assert_not_called()
+
     @pytest.mark.parametrize("second_domain, started", [(0, False), (1, False), (1, True)])
     def test_aged_prefills_keep_their_shares_if_no_holder_needs_to_finish(
         self, second_domain, started
