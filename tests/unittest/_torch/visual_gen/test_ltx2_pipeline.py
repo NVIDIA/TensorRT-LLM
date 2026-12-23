@@ -2044,12 +2044,6 @@ class TestLTX2TwoStageLoRAHelpers:
         pipeline.model_config = pipeline.pipeline_config
         pipeline.transformer = TinyModule()
         pipeline._transformer_quant_dispatchers = {}
-        pipeline._cuda_graph_runners = {}
-        pipeline._profiler = SimpleNamespace(close_window=lambda: None)
-        pipeline.offloader = SimpleNamespace(cleanup=lambda: None)
-        pipeline._remove_nccl_window_tensor_scope_hooks = lambda: None
-        pipeline._clear_attention_metadata_caches = lambda: None
-        pipeline._release_async_ulysses_ops = lambda: None
 
         original_weight = pipeline.transformer.weight.detach().clone()
         delta = torch.full((2, 2), 0.5, dtype=torch.float32)
@@ -2127,11 +2121,12 @@ class TestLTX2TwoStageLoRAHelpers:
                 )
         gc.collect()
         assert built_refs and built_refs[0]() is None
-        assert exc_info.value is not None
+        del exc_info
         assert torch.equal(m1.weight, orig_m1) and torch.equal(m2.weight, orig_m2)
         assert "weight" in pipe_disp._distilled_lora_deltas
 
-        # Non-dispatcher fallback: OOM disables persistent cache and retains CPU deltas.
+        # Non-dispatcher fallback: OOM disables persistent cache, retains CPU deltas, and calls
+        # torch.cuda.empty_cache() only after exc.__traceback__ has released build()'s local tensors.
         m3 = TinyModule()
         pipe_fb = object.__new__(ltx2_two_stages.LTX2TwoStagesPipeline)
         torch.nn.Module.__init__(pipe_fb)
@@ -2141,25 +2136,36 @@ class TestLTX2TwoStageLoRAHelpers:
         pipe_fb._transformer_quant_dispatchers = {}
         fut_fb = Future()
         fut_fb.set_result({"weight": delta})
+        partial_ref: list[weakref.ref] = []
+        empty_cache_saw_released: list[bool] = []
+
+        def _oom_mid_build(_m, _d):
+            local_entries = [torch.ones((4, 4), dtype=torch.bfloat16)]
+            partial_ref.append(weakref.ref(local_entries[0]))
+            raise torch.cuda.OutOfMemoryError("oom")
+
+        def _spy_empty_cache():
+            gc.collect()
+            empty_cache_saw_released.append(bool(partial_ref) and partial_ref[0]() is None)
+
         with (
             patch.object(
                 ltx2_two_stages._PersistentLoRAWeightCache,
                 "build",
-                staticmethod(
-                    lambda m, d: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("oom"))
-                ),
+                staticmethod(_oom_mid_build),
             ),
-            patch.object(torch.cuda, "empty_cache", lambda: None),
+            patch.object(torch.cuda, "empty_cache", _spy_empty_cache),
         ):
             ltx2_two_stages.LTX2TwoStagesPipeline._load_two_stage_components(
                 pipe_fb, torch.device("cpu"), torch.bfloat16, "", "lora", fut_fb
             )
+        assert empty_cache_saw_released == [True]
         assert pipe_fb._distilled_lora_weight_cache is None
         assert "weight" in pipe_fb._distilled_lora_deltas
 
     @pytest.mark.cpu_only
-    def test_dequantize_fp4_weight_chunked_matches_reference_without_int64_index(self, monkeypatch):
-        """Row-chunked NVFP4 dequantization matches exact E2M1 math without int64 index allocation."""
+    def test_dequantize_fp4_weight_chunked_matches_reference(self, monkeypatch):
+        """Row-chunked NVFP4 dequantization matches exact E2M1 math with bounded per-chunk allocations."""
         out_features, in_features, block_size = 1040, 32, 16
         scale_cols = in_features // block_size
         padded_rows = ltx2_two_stages._pad_up(out_features, 128)
@@ -2189,9 +2195,12 @@ class TestLTX2TwoStageLoRAHelpers:
 
         orig_empty = torch.empty
 
-        def forbid_int64_full_index(shape, *args, **kwargs):
-            if kwargs.get("dtype") == torch.long:
-                raise AssertionError("_dequantize_fp4_weight must not allocate int64 index buffer")
+        def forbid_full_matrix_temp(shape, *args, **kwargs):
+            dtype = kwargs.get("dtype")
+            if dtype in (torch.long, torch.float32) and shape == (out_features, in_features):
+                raise AssertionError(
+                    f"_dequantize_fp4_weight must not allocate full-matrix {dtype} buffer"
+                )
             return orig_empty(shape, *args, **kwargs)
 
         monkeypatch.setattr(
@@ -2200,7 +2209,7 @@ class TestLTX2TwoStageLoRAHelpers:
             lambda t: t,
             raising=False,
         )
-        monkeypatch.setattr(torch, "empty", forbid_int64_full_index)
+        monkeypatch.setattr(torch, "empty", forbid_full_matrix_temp)
         actual = ltx2_two_stages._dequantize_fp4_weight(
             packed, linear_scale, weight_scale_2, out_features, in_features, block_size
         )
@@ -2248,12 +2257,26 @@ class TestLTX2TwoStagePipelineLoading:
             torch.cuda.empty_cache()
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_two_stage_lora_deltas_match_transformer(self, ltx2_two_stage_assets_exist):
+    def test_two_stage_lora_deltas_match_transformer(
+        self, ltx2_two_stage_assets_exist, monkeypatch
+    ):
         """Loaded LoRA deltas should match transformer parameter names."""
         from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2_two_stages import (
             _apply_lora_deltas,
             _subtract_dense_lora_deltas,
         )
+
+        # Capture the deltas loaded before persistent-cache build clears _distilled_lora_deltas
+        # (and before torch.compile wraps transformer_blocks in _orig_mod).
+        captured_deltas: dict[str, torch.Tensor] = {}
+        orig_load_lora_deltas = ltx2_two_stages._load_lora_deltas
+
+        def _capturing_load_lora_deltas(*load_args, **load_kwargs):
+            result = orig_load_lora_deltas(*load_args, **load_kwargs)
+            captured_deltas.update(result)
+            return result
+
+        monkeypatch.setattr(ltx2_two_stages, "_load_lora_deltas", _capturing_load_lora_deltas)
 
         args = VisualGenArgs(
             model=ltx2_two_stage_assets_exist.checkpoint,
@@ -2265,11 +2288,8 @@ class TestLTX2TwoStagePipelineLoading:
 
         pipeline = PipelineLoader(args).load(skip_warmup=True, skip_components=SKIP_COMPONENTS)
         try:
-            deltas = pipeline._distilled_lora_deltas or ltx2_two_stages._load_lora_deltas(
-                ltx2_two_stage_assets_exist.lora,
-                pipeline.transformer,
-                pipeline._TRANSFORMER_PREFIX,
-            )
+            deltas = pipeline._distilled_lora_deltas or captured_deltas
+            assert deltas, "Expected distilled LoRA deltas to be loaded"
             applied, saved_state, snapshot_required = _apply_lora_deltas(
                 pipeline.transformer,
                 deltas,

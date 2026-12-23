@@ -357,16 +357,16 @@ def _dequantize_fp4_weight(
     ).view(out_features, scale_cols, 1)
     e2m1_table = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=device)
 
-    # Dequantize in row chunks with int32 indices instead of materializing a
-    # full-matrix int64 index buffer (16x the packed FP4 weight size).
+    # Dequantize 1024 rows at a time so the index and FP32 temporaries stay
+    # bounded by the chunk size.
     out = torch.empty((out_features, in_features), dtype=torch.bfloat16, device=device)
     row_chunk = 1024
     for r0 in range(0, out_features, row_chunk):
         r1 = min(r0 + row_chunk, out_features)
         rows = r1 - r0
         packed_chunk = packed_weight[r0:r1]
-        low_idx = (packed_chunk & 0x0F).to(torch.int32)
-        high_idx = ((packed_chunk >> 4) & 0x0F).to(torch.int32)
+        low_idx = (packed_chunk & 0x0F).long()
+        high_idx = ((packed_chunk >> 4) & 0x0F).long()
         vals = torch.empty((rows, in_features), dtype=torch.float32, device=device)
         vals[:, 0::2] = e2m1_table[low_idx]
         vals[:, 1::2] = e2m1_table[high_idx]
@@ -1256,7 +1256,6 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                     "Persistent LTX-2 LoRA weights disabled after CUDA OOM "
                     f"during cache build: {exc}"
                 )
-                torch.cuda.empty_cache()
                 self._distilled_lora_weight_cache = None
             else:
                 self._distilled_lora_weight_cache.bind_original()
@@ -1269,6 +1268,10 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                     f"{self._distilled_lora_weight_cache.applied_count} params, "
                     f"precision_counts={self._distilled_lora_weight_cache.precision_counts()}"
                 )
+            if self._distilled_lora_weight_cache is None:
+                # Run after the except block exits so exc.__traceback__ no longer
+                # retains build()'s local partial entries.
+                torch.cuda.empty_cache()
         self._assert_cuda_graph_safe_lora_bindings()
 
     def cleanup(self) -> None:
