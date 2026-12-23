@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Qwen4-35B-A3B NVFP4 on GB300, AgentX agentic trace-replay benchmark: the
+# high-throughput end of the Pareto frontier.
+#   - 1P1D: 1 x TP1 ctx + 1 x TP1 gen = 2 serving GPUs (each worker takes one node in
+#     this lane), concurrency 352, max_seq_len 262144, MTP3 with forced acceptance
+#     1.32 (total acceptance length 2.32) on the gen worker only.
+#   - Both workers run the Modeling V2 ModelCore qwen4_35b_a3b_nvfp4__sm_10x__default
+#     (modeling_v2: require), so a server fails instead of falling back when the
+#     ModelCore stops claiming this deployment. The ModelCore writes KV to the gen
+#     pool with batched copy-engine copies (RuntimeHooks.kv_fabric_write), so no
+#     TRTLLM_KV_FABRIC_WRITE variable is set here.
+#   - NVFP4 KV cache on both workers. The ctx worker takes 16K-token steps with
+#     per-conversation block reuse and a 720 GiB host tier; the conversation router
+#     sends each turn back to it. The gen worker runs batches up to 160 with CUDA
+#     graphs and admits generation requests by the TTFT p90 target.
+metadata:
+  model_name: qwen4_35b_a3b_nvfp4
+  precision: fp4
+  model_dir_name: nvidia-Qwen4-35B-A3B-NVFP4
+  supported_gpus:
+  - GB300
+  script_file: disaggr_torch.slurm
+  benchmark_type: agentx
+slurm:
+  script_file: disaggr_torch.slurm
+  partition: <partition>
+  account: <account>
+  job_time: 04:00:00
+  job_name: unified-benchmark
+  extra_args: --gres=gpu:4
+  numa_bind: true
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  benchmark_client: agentx
+  multi_round: 1
+  benchmark_ratio: 0.8
+  streaming: true
+  concurrency_list: '352'
+  # Envelope metadata only; AgentX replays actual turn lengths from the corpus.
+  input_length: 253952
+  output_length: 8192
+  dataset_file: semianalysis_cc_traces_weka_062126_256k
+hardware:
+  gpus_per_node: 4
+  num_ctx_servers: 1
+  num_gen_servers: 1
+environment:
+  container_mount: <container_mount>
+  container_image: <container_image>
+  model_path: <model_path>
+  trtllm_repo: ''
+  build_wheel: false
+  work_dir: <full_path_to_work_dir>
+  client_env_var: AGENTX_MAX_CTX=262144 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=10 AGENTX_TIMEOUT_GRACE=5400 AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
+  worker_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1 ENROOT_ALLOW_DEV=yes UCX_TLS=cuda_copy,cuda_ipc,tcp,sm,self
+  gen_worker_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.32 TLLM_GEN_ADMISSION_TTFT_PERCENTILE=90
+  server_env_var: TRTLLM_SERVER_DISABLE_GC=1
+profiling:
+  nsys_on: false
+ctx_router_config:
+  type: conversation
+  tokens_per_block: 128
+  new_conversation_min_match_blocks: 32
+gen_router_config:
+  type: load_balancing
+server_config_extra:
+  num_workers: 4
+  gen_strip_message_history: true
+  gen_tokids_ctxbytes: true
+  server_keep_alive_timeout: 3600
+worker_config:
+  gen:
+    modeling_v2: require
+    trust_remote_code: true
+    tensor_parallel_size: 1
+    moe_expert_parallel_size: 1
+    pipeline_parallel_size: 1
+    enable_attention_dp: false
+    enable_chunked_prefill: true
+    disable_overlap_scheduler: false
+    max_batch_size: 160
+    max_num_tokens: 8192
+    max_seq_len: 262144
+    print_iter_log: false
+    gen_prompt_tail_tokens: 256
+    cuda_graph_config:
+      enable_padding: true
+      batch_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 80, 96, 104, 112, 120, 128, 136, 144, 152, 160]
+    prefill_cuda_graph_backend: breakable
+    prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192]
+    scheduler_config:
+      max_gen_init_admissions_per_pass: 1
+    moe_config:
+      backend: TRTLLM
+    sparse_attention_config:
+      algorithm: qsa
+      index_share_for_mtp_iteration: true
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: false
+      defer_generation_only_release: true
+      avg_seq_len: 65536
+      dtype: nvfp4
+      mamba_ssm_cache_dtype: bfloat16
+      free_gpu_memory_fraction: 0.92
+      host_cache_size: 8589934592
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+      kv_transfer_timeout_ms: 600000
+    speculative_config:
+      decoding_type: MTP
+      max_draft_len: 3
+      use_rejection_sampling: false
+      draft_moe_dtype: nvfp4
+      draft_lm_head_dtype: mxfp8
+  ctx:
+    modeling_v2: require
+    trust_remote_code: true
+    tensor_parallel_size: 1
+    moe_expert_parallel_size: 1
+    pipeline_parallel_size: 1
+    enable_attention_dp: false
+    enable_chunked_prefill: true
+    disable_overlap_scheduler: false
+    max_batch_size: 16
+    max_num_tokens: 16384
+    max_seq_len: 262144
+    print_iter_log: false
+    cuda_graph_config: null
+    prefill_cuda_graph_backend: breakable
+    prefill_capture_num_tokens: [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    moe_config:
+      backend: TRTLLM
+    sparse_attention_config:
+      algorithm: qsa
+      index_share_for_mtp_iteration: true
+    kv_cache_config:
+      use_kv_cache_manager_v2: true
+      enable_block_reuse: true
+      block_reuse_config:
+        policy: per_conversation
+        max_num_turns: 3
+      mamba_state_config:
+        additional_snapshot_offsets_from_end: [2]
+      avg_seq_len: 65536
+      dtype: nvfp4
+      mamba_ssm_cache_dtype: bfloat16
+      free_gpu_memory_fraction: 0.9
+      host_cache_size: 773094113280
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+    speculative_config:
+      decoding_type: MTP
+      max_draft_len: 3
+      use_rejection_sampling: false
