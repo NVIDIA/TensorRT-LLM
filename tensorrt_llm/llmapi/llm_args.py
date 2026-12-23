@@ -754,6 +754,27 @@ CudaGraphConfigType: TypeAlias = Annotated[
 ]
 
 
+def _infer_cuda_graph_config_mode(config: dict, *, encode_only: bool) -> dict:
+    """Infer the graph mode before strict validation of a serving config."""
+    if "mode" in config:
+        return config
+    encoder_keys = {
+        "num_tokens", "max_num_token", "seq_lens", "max_seq_len",
+        "extra_model_inputs"
+    }
+    if "multi_item_seq_lens" in config:
+        # A null layout alone must not switch a decoder to encoder graphs.
+        is_encoder = (config["multi_item_seq_lens"] is not None or encode_only
+                      or not encoder_keys.isdisjoint(config))
+        if not is_encoder:
+            config = config.copy()
+            del config["multi_item_seq_lens"]
+    else:
+        is_encoder = any(
+            config.get(key) not in (None, 0) for key in encoder_keys)
+    return dict(config, mode="encode" if is_encoder else "decode")
+
+
 class MultimodalEncoderCudaGraphConfig(StrictBaseModel):
     """CUDA graph capture for multimodal vision / audio encoders.
 
@@ -9857,23 +9878,9 @@ class TorchLlmArgs(BaseLlmArgs):
                      json_schema_input_type=Optional[CudaGraphConfigInput])
     @classmethod
     def infer_cuda_graph_config_mode(cls, v, info: ValidationInfo):
-        if isinstance(v, dict) and "mode" not in v:
-            encoder_keys = {
-                "num_tokens", "max_num_token", "seq_lens", "max_seq_len",
-                "extra_model_inputs"
-            }
-            if "multi_item_seq_lens" in v:
-                # A null layout alone must not switch a decoder to encoder graphs.
-                is_encoder = (v["multi_item_seq_lens"] is not None
-                              or info.data.get("encode_only")
-                              or not encoder_keys.isdisjoint(v))
-                if not is_encoder:
-                    v = v.copy()
-                    del v["multi_item_seq_lens"]
-            else:
-                is_encoder = any(
-                    v.get(key) not in (None, 0) for key in encoder_keys)
-            v = dict(v, mode="encode" if is_encoder else "decode")
+        if isinstance(v, dict):
+            return _infer_cuda_graph_config_mode(
+                v, encode_only=info.data.get("encode_only", False))
         return v
 
     multimodal_config: MultimodalConfig = Field(

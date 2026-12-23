@@ -86,9 +86,12 @@ def plan_grid(ladder, k: int, fractions) -> dict[int, list[int]]:
 def resolve_ladder(config: dict, override) -> list[int]:
     if override:
         return sorted(set(int(value) for value in override))
-    from tensorrt_llm.llmapi.llm_args import CudaGraphConfig
+    from tensorrt_llm.llmapi.llm_args import CudaGraphConfig, _infer_cuda_graph_config_mode
 
-    cuda_graph = CudaGraphConfig(**(config.get("cuda_graph_config") or {}))
+    graph = _infer_cuda_graph_config_mode(
+        config.get("cuda_graph_config") or {}, encode_only=config.get("encode_only", False)
+    )
+    cuda_graph = CudaGraphConfig(**graph)
     return sorted(set(cuda_graph.batch_sizes))
 
 
