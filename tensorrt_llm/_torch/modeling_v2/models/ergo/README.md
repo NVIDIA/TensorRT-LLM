@@ -100,9 +100,9 @@ The engine sets the warmup state automatically. In standalone tests, call
 Call `set_moe_comm_warmup(False)` before graph capture and timed execution.
 
 Under attention TP the dense block and the shared expert are split over the TP group along
-their intermediate dimension and every rank holds every token. Under attention DP they are
-whole on every rank, and the routed experts run as an all-gather of the ranks' tokens, the
-experts, and a reduce-scatter.
+their intermediate dimension and every rank holds every token. Under attention DP each rank
+holds the full dense block and shared expert. Routed experts normally gather tokens across
+ranks, compute local contributions and return their sums with reduce-scatter.
 
 * The routed experts use MXFP8 activations and squared ReLU. Each call handles up to
   16384 rows. Small steps can use a dedicated expert plan. Otherwise FlashInfer runs
@@ -139,7 +139,9 @@ The loader reads these controls at model selection. Use the same settings on all
 * `TRTLLM_ERGO_WINDOW_RECOVERY=1` enables recovery of target and draft sliding windows
   during serving on a mixed-storage TP4 context worker. Enable block reuse and
   partial reuse. Disable scheduler overlap and SWA scratch reuse. Leave this
-  control unset or `0` on all other workers.
+  control unset or `0` on all other workers. Each recovery reserves temporary
+  pages only in the target sliding-window group. The global and draft groups
+  keep their reusable pages.
 
 Disaggregated mixed storage requires SM103, TRTLLM attention, Python NIXL
 and fixed native V2 pools with 32-token pages. Use standalone DSpark with
@@ -195,6 +197,17 @@ On a two-tray DP8 context worker with MPI and multi-node NVLink,
 When the expected compute savings justify the transfer, each rank processes
 one KV head of the selected batches. The owner gathers the results before
 the output projection. Other batches use local attention.
+
+**Generation.** TP8 and DP16 share a transposed attention kernel for
+nine-row verification. It reads E4M3 pages, keeps queries in BF16 and
+accumulates in FP32. The order of the reductions can affect rounding.
+
+On a single NVLink fabric, DP16 can send MXFP8 rows directly to the ranks
+that own the selected experts. This path requires PDL and a captured batch
+of one to twelve requests per rank, with the same size on every rank.
+The owners return BF16 partial sums for an FP32 reduction. Local routing
+can change the order of nearly tied experts. Other batches use the
+gathered path.
 
 ### DSpark
 

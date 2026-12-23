@@ -18,6 +18,8 @@ from .window_pages import RecoveryWindowPages
 from .window_recovery import WindowAdmission
 
 if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
@@ -27,20 +29,11 @@ class _WindowCopySite(device_copy.CopySiteEnum):
 
 
 def _zero_target_window(
-    owner: KVCacheManagerV2, scratch: _KVCache, group: int, device: torch.device
+    owner: KVCacheManagerV2, slots: NDArray[np.int32], group: int, device: torch.device
 ) -> None:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
 
     native = owner.impl
-    slots = np.asarray(scratch.get_base_page_indices(group))
-    if (
-        slots.dtype != np.int32
-        or slots.shape != (scratch.num_blocks,)
-        or not slots.size
-        or slots.min() < 0
-        or np.unique(slots).size != slots.size
-    ):
-        raise ValueError("Expected distinct, materialized scratch slots")
     last_slot = int(slots.max())
     # Validate every plane before the first write; native slot IDs are not tensor row IDs.
     views: list[tuple[torch.Tensor, int]] = []
@@ -131,7 +124,7 @@ class WindowRing:
         stream: torch.cuda.Stream,
     ) -> WindowRing | None:
         """Reserve before first resume and zero before publication; denial retains no ring."""
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import LifeCycleId, OutOfPagesError
 
         claim = admission.claim
         cache, plan = claim.cache, claim.selection.recovery
@@ -159,14 +152,13 @@ class WindowRing:
         with torch.cuda.stream(stream):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Cannot admit window scratch inside graph capture")
-            scratch = owner.impl._create_scratch_cache()
+            group = LifeCycleId(claim.target_group)
+            scratch = owner.impl._create_scratch_cache(group, plan.ring_capacity)
             bound = False
             resumed = False
             try:
                 try:
-                    if not scratch.resume(stream.cuda_stream) or not scratch.resize(
-                        plan.ring_capacity * cache.tokens_per_block
-                    ):
+                    if not scratch.resume(stream.cuda_stream):
                         return None
                 except OutOfPagesError:
                     return None
@@ -174,8 +166,9 @@ class WindowRing:
                     return None
                 resumed = True
                 owner._restore_page_index_bufs(cache.id, cache)
-                pages = RecoveryWindowPages(admission, scratch)
-                _zero_target_window(owner, scratch, claim.target_group, stream.device)
+                slots = np.asarray(scratch.get_scratch_slots(group), dtype=np.int32)
+                pages = RecoveryWindowPages(admission, scratch, slots)
+                _zero_target_window(owner, slots, group, stream.device)
                 result = cls(scratch, pages, stream)
                 bound = True
                 return result
