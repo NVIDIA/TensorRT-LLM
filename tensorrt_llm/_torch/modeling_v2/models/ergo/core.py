@@ -1705,6 +1705,9 @@ class PagedModel(ErgoModel):
                 "Paged attention requires the loaded drafter to read managed context pages"
             )
 
+        if self.spec_worker is not None:
+            self.spec_worker.enable_paged_verification()
+
     @staticmethod
     def requires_kv_cache_manager_v2(pretrained_config: PretrainedConfig | None = None) -> bool:
         return True

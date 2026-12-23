@@ -132,6 +132,11 @@ def _emission(target, rows, count, use_residual, out, vocab: tl.constexpr, tile:
 
 @triton.jit
 def _place(tokens, emitted, count, accepted, vocab: tl.constexpr):
+    request = tl.program_id(0)
+    tokens += request * 8
+    emitted += request
+    count += request
+    accepted += request * 9
     i = tl.arange(0, 16)
     length = tl.load(count) - 1
     token = tl.minimum(tl.maximum(tl.load(emitted).to(tl.int64), 0), vocab - 1).to(tl.int32)

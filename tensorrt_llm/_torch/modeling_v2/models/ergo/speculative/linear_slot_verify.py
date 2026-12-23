@@ -12,10 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Verify a single request against a slot of the proposal buffer."""
+"""Verify request blocks against their proposal slots."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
@@ -36,7 +37,7 @@ from .linear_block_verify import (
 from .linear_target_probs import target_probs
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 _FLOAT_MAX = tl.constexpr(3.4028234663852886e38)
 
@@ -95,9 +96,16 @@ def _slot_masses(
     pdl: tl.constexpr,
 ):
     start_program(pdl)
-    q, length = _proposal_base(proposals, slots, lengths, capacity, vocab, has_lengths)
+    request = tl.program_id(1)
+    tokens += request * 8
+    target += request * 9 * vocab
+    q, length = _proposal_base(
+        proposals, slots + request, lengths + request, capacity, vocab, has_lengths
+    )
     w = _ratios(target, q, tokens, length, vocab)
     tile = tl.program_id(0)
+    masses += request * (vocab // 1024) * 8
+    invalid += request * (vocab // 1024) * 8
     cols = tile * 1024 + tl.arange(0, 1024)
     for row in tl.static_range(8):
         prev = 1.0
@@ -133,18 +141,25 @@ def _slot_decision(
     pdl: tl.constexpr,
 ):
     start_program(pdl)
-    q, length = _proposal_base(proposals, slots, lengths, capacity, vocab, has_lengths)
+    request = tl.program_id(1)
+    tokens += request * 8
+    target += request * 9 * vocab
+    q, length = _proposal_base(
+        proposals, slots + request, lengths + request, capacity, vocab, has_lengths
+    )
     w = _ratios(target, q, tokens, length, vocab)
     j = tl.arange(0, 8)
     tiles = tl.arange(0, vocab // 1024)
-    index = tiles[:, None] * 8 + j[None, :]
+    index = (request * (vocab // 1024) + tiles[:, None]) * 8 + j[None, :]
     mass = tl.sum(tl.load(masses + index), 0)
     bad = tl.max(tl.load(invalid + index), 0)
-    _, accepted, keep = _select_prefix(w, mass, bad, _accept_uniforms(seed_ptr, offset_ptr))
+    _, accepted, keep = _select_prefix(
+        w, mass, bad, _accept_uniforms(seed_ptr + request, offset_ptr + request)
+    )
     selected = tl.max(tl.where(j == accepted - 1, w, 0.0), 0)
-    tl.store(count, accepted + 1)
-    tl.store(selected_weight, tl.where(accepted == 0, 1.0, selected))
-    tl.store(use_residual, keep)
+    tl.store(count + request, accepted + 1)
+    tl.store(selected_weight + request, tl.where(accepted == 0, 1.0, selected))
+    tl.store(use_residual + request, keep)
 
 
 @triton.jit
@@ -164,17 +179,22 @@ def _slot_emission(
     pdl: tl.constexpr,
 ):
     start_program(pdl)
-    q, length = _proposal_base(proposals, slots, lengths, capacity, vocab, has_lengths)
-    row = tl.load(count) - 1
-    take = tl.load(use_residual) != 0
+    request = tl.program_id(1)
+    tokens += request * 8
+    target += request * 9 * vocab
+    q, length = _proposal_base(
+        proposals, slots + request, lengths + request, capacity, vocab, has_lengths
+    )
+    row = tl.load(count + request) - 1
+    take = tl.load(use_residual + request) != 0
     cols = tl.program_id(0) * 1024 + tl.arange(0, 1024)
     p = tl.load(target + row * vocab + cols)
     # The bonus token has no corresponding proposal row.
     src = tl.minimum(row, 7)
     proposal = tl.load(q + src * vocab + cols, mask=take & (row < length), other=0.0)
     proposal = tl.where(row < length, proposal, (cols == tl.load(tokens + src)).to(tl.float32))
-    residual = _positive_residual(p, proposal, tl.load(selected_weight))
-    tl.store(out + cols, tl.where(take, residual, p))
+    residual = _positive_residual(p, proposal, tl.load(selected_weight + request))
+    tl.store(out + request * vocab + cols, tl.where(take, residual, p))
 
 
 def _verify_slot(
@@ -186,18 +206,20 @@ def _verify_slot(
     seed: torch.Tensor,
     offset: torch.Tensor,
     *,
+    sample_emitted: Callable[[torch.Tensor], torch.Tensor] | None,
     pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Read the request slot directly and return the accepted token row and its length."""
+    """Read request slots directly and return accepted tokens and lengths."""
 
     vocab = target.shape[-1]
+    batch = tokens.shape[0]
     chunks = vocab // 1024
-    masses = target.new_empty((chunks, 8))
-    invalid = tokens.new_empty((chunks, 8))
-    count = tokens.new_empty((1,))
-    selected_weight = target.new_empty((1,))
-    use_residual = tokens.new_empty((1,))
-    weights = target.new_empty((1, vocab))
+    masses = target.new_empty((batch, chunks, 8))
+    invalid = tokens.new_empty((batch, chunks, 8))
+    count = tokens.new_empty((batch,))
+    selected_weight = target.new_empty((batch,))
+    use_residual = tokens.new_empty((batch,))
+    weights = target.new_empty((batch, vocab))
     options = dict(num_warps=4, launch_pdl=pdl, **VERIFICATION_FP_OPTIONS)
     common = (
         target,
@@ -208,8 +230,8 @@ def _verify_slot(
         proposals.shape[0],
     )
     args = (vocab, lengths is not None, pdl)
-    _slot_masses[(chunks,)](*common, masses, invalid, *args, **options)
-    _slot_decision[(1,)](
+    _slot_masses[(chunks, batch)](*common, masses, invalid, *args, **options)
+    _slot_decision[(1, batch)](
         *common,
         masses,
         invalid,
@@ -221,14 +243,18 @@ def _verify_slot(
         *args,
         **options,
     )
-    _slot_emission[(chunks,)](
+    _slot_emission[(chunks, batch)](
         *common, count, selected_weight, use_residual, weights, *args, **options
     )
-    emitted = sample_block_emission(weights, seed, offset, pdl=pdl)
+    emitted = (
+        sample_emitted(weights)
+        if sample_emitted is not None
+        else sample_block_emission(weights, seed, offset, pdl=pdl)
+    )
     if emitted is None:
         return None
-    accepted = tokens.new_empty((1, 9))
-    _place[(1,)](tokens, emitted, count, accepted, vocab, num_warps=1)
+    accepted = tokens.new_empty((batch, 9))
+    _place[(batch,)](tokens, emitted, count, accepted, vocab, num_warps=1)
     return accepted, count
 
 
@@ -240,17 +266,22 @@ def verify_linear_rejection(
     offset: torch.Tensor,
     *,
     pdl: bool,
+    worker: SpecWorkerBase | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Verify a single edited nine-row target block, or decline unsupported layouts.
+    """Verify each edited nine-row target block, or decline unsupported layouts.
 
     Args:
         logits: Private FP32 target logits with eight draft rows and one bonus row.
-        tokens: Draft IDs of shape [1, 8].
+        tokens: Draft IDs of shape [batch, 8].
         metadata: Stable slot IDs, proposal buffers and sampling parameters.
         seed: The request's int64 RNG seed.
         offset: The request's int64 acceptance offset.
         pdl: Use programmatic dependent launch for verification and emission.
+        worker: The engine sampler for batched generation, if enabled.
     """
+    if tokens.ndim != 2:
+        return None
+    batch = tokens.shape[0]
     proposals = metadata.draft_probs
     slots = metadata.batch_slot_ids
     lengths = metadata.draft_prob_lens
@@ -258,10 +289,11 @@ def verify_linear_rejection(
         proposals is None
         or slots is None
         or not logits.is_cuda
-        or logits.shape != (9, 262144)
+        or not 1 <= batch <= (12 if worker is not None else 1)
+        or logits.shape != (batch * 9, 262144)
         or logits.dtype != torch.float32
         or not logits.is_contiguous()
-        or tokens.shape != (1, 8)
+        or tokens.shape[1] != 8
         or tokens.dtype not in (torch.int32, torch.int64)
         or tokens.device != logits.device
         or proposals.ndim != 3
@@ -271,28 +303,47 @@ def verify_linear_rejection(
         or not proposals.is_contiguous()
         or not 0 < metadata.dummy_slot_row == proposals.shape[0] - 1
         or slots.ndim != 1
-        or not slots.numel()
+        or slots.numel() < batch
         or slots.dtype != torch.int64
         or slots.device != logits.device
         or not slots.is_contiguous()
     ):
         return None
     for buf in (seed, offset):
-        if buf.shape != (1,) or buf.dtype != torch.int64 or buf.device != logits.device:
+        if (
+            buf.shape != (batch,)
+            or not buf.is_contiguous()
+            or buf.dtype != torch.int64
+            or buf.device != logits.device
+        ):
             return None
     if lengths is not None and (
         lengths.ndim != 1
-        or not lengths.numel()
+        or lengths.numel() < batch
         or lengths.dtype != torch.int32
         or lengths.device != logits.device
         or not lengths.is_contiguous()
     ):
         return None
-    if zero_padding_rows_inplace(logits, slots[:1], metadata.dummy_slot_row, 9) is None:
+    if zero_padding_rows_inplace(logits, slots[:batch], metadata.dummy_slot_row, 9) is None:
         return None
-    target = target_probs(
-        logits, metadata.temperatures, metadata.top_ks, metadata.top_ps, metadata.min_ps
-    )
+    sample_emitted = None
+    if worker is None:
+        target = target_probs(
+            logits, metadata.temperatures, metadata.top_ks, metadata.top_ps, metadata.min_ps
+        )
+    else:
+        stop = batch * 9
+        # Batched targets use the same filters and emitted-token draw as the engine.
+        target = worker._compute_probs_from_logits(
+            metadata.advanced_sampling_mode,
+            logits,
+            metadata.temperatures[:stop],
+            metadata.top_ks[:stop],
+            metadata.top_ps[:stop],
+            metadata.min_ps[:stop],
+        )
+        sample_emitted = worker._block_emission_sampler(metadata, seed, offset)
     if target is None:
         return None
     return _verify_slot(
@@ -303,5 +354,6 @@ def verify_linear_rejection(
         target,
         seed,
         offset,
+        sample_emitted=sample_emitted,
         pdl=pdl,
     )
