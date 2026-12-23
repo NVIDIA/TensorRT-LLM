@@ -264,13 +264,13 @@ def _mpi_pool_worker_options(
 
 
 def create_mpi_pool_executor(
-    max_workers: Optional[int] = None,
-    initializer: Optional[Callable[..., object]] = None,
-    initargs: Iterable[object] = (),
-    *,
-    env: Optional[Mapping[str, str]] = None,
-    mpi_info: Optional[_MpiSpawnInfo] = None,
-    path: Iterable[str] = (),
+        max_workers: Optional[int] = None,
+        initializer: Optional[Callable[..., object]] = None,
+        initargs: Iterable[object] = (),
+        *,
+        env: Optional[Mapping[str, str]] = None,
+        mpi_info: Optional[_MpiSpawnInfo] = None,
+        path: Iterable[str] = (),
 ) -> MPIPoolExecutor:
     """Create an MPIPoolExecutor with MpiPoolSession worker options.
 
