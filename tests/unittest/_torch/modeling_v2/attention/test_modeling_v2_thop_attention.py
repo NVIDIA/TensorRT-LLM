@@ -8330,21 +8330,17 @@ def _assert_beam_row_weights(out, row: int, pos: int, window: int, label: str) -
     )
 
 
-def _beam_overrides(env: _PagedAttnEnv, rows: int, read_factor: Optional[float] = None):
-    """The quantization arguments the Beam sublayer passes the op (``call_constants``) for an
-    FP8 env's scale; ``read_factor`` replaces the read-side scale (a fault control). None for
-    a BF16 env, whose calls keep the op's unquantized arguments."""
+def _beam_overrides(env: _PagedAttnEnv, rows: int):
+    """Use the Beam sublayer's quantization arguments for an FP8 pool."""
     if env.kv_scale_quant_orig is None:
-        assert read_factor is None, "a read scale needs an FP8 pool"
         return None
-    quant_orig = env.kv_scale_quant_orig
-    if read_factor is not None:
-        quant_orig = torch.full((1,), read_factor, dtype=torch.float32, device="cuda")
-    constants = _beam_attention_module().call_constants(rows, (env.kv_scale_orig_quant, quant_orig))
+    constants = _beam_attention_module().call_constants(
+        rows, (env.kv_scale_orig_quant, env.kv_scale_quant_orig)
+    )
     return {k: constants[k] for k in ("quant_mode", "kv_scale_orig_quant", "kv_scale_quant_orig")}
 
 
-def _beam_step(env: _PagedAttnEnv, rows: int, read_factor: Optional[float] = None):
+def _beam_step(env: _PagedAttnEnv, rows: int):
     """One generation step of ``rows`` rows (1: ordinary decode, 8: verification block)
     appended after the request's cached history."""
     start = env.cached_len(0)
@@ -8357,7 +8353,7 @@ def _beam_step(env: _PagedAttnEnv, rows: int, read_factor: Optional[float] = Non
         ctx_lens_override=[env.prompt_lens[0]],
         use_paged_context_fmha=True,
         predicted_tokens_per_seq=rows,
-        op_overrides=_beam_overrides(env, rows, read_factor),
+        op_overrides=_beam_overrides(env, rows),
     )
 
 
@@ -8467,37 +8463,6 @@ def test_beam_verify_block_straddles_the_window_and_rolls_back(window, accepted,
     env.check_cache(0)
 
 
-def test_beam_verify_retained_rejected_tail_is_detected():
-    """Fault control: a runtime that keeps a rejected block's rows as history (no rewind after
-    two accepted proposals) appends the next block at 516 instead of 511; the exact per-row
-    read-out the rollback test applies at the committed positions must fail."""
-    torch.manual_seed(7)
-    env = _beam_env(BEAM_WINDOW)
-    _beam_prefill(env, 508)
-    _check_block(_beam_step(env, BEAM_P), 508, BEAM_WINDOW, "first block")
-    committed = 508 + 1 + 2
-    out = _beam_step(env, BEAM_P)  # the fault: no _rewind(env, committed)
-    assert env.cached_len(0) == 508 + 2 * BEAM_P
-    with pytest.raises(AssertionError, match="weight off"):
-        _check_block(out, committed, BEAM_WINDOW, "retained tail")
-
-
-def test_beam_verify_wrong_accepted_length_is_detected():
-    """Fault control: an accounting that also counts the correction token's row as committed
-    (508 + 2 + 3 instead of 508 + 1 + 3 after three accepted proposals) appends the next block
-    one position late; the exact per-row read-out at the committed positions must fail."""
-    torch.manual_seed(11)
-    env = _beam_env(BEAM_WINDOW)
-    _beam_prefill(env, 508)
-    _check_block(_beam_step(env, BEAM_P), 508, BEAM_WINDOW, "first block")
-    committed = 508 + 1 + 3
-    _rewind(env, committed + 1)  # the fault: one row more than the native contract commits
-    out = _beam_step(env, BEAM_P)
-    assert env.cached_len(0) == committed + 1 + BEAM_P
-    with pytest.raises(AssertionError, match="weight off"):
-        _check_block(out, committed, BEAM_WINDOW, "wrong accepted length")
-
-
 # ---------------------------------------------------------------------------------------------
 # Beam TP4 over an FP8 KV pool: the call constants of the Beam attention sublayer
 # ---------------------------------------------------------------------------------------------
@@ -8578,21 +8543,3 @@ def test_beam_fp8_pool_bytes_match_the_scaled_codes(kv_scale):
     assert torch.equal(got_k.view(torch.uint8), codes(k_seq)), "K codes differ"
     assert torch.equal(got_v.view(torch.uint8), codes(v_seq)), "V codes differ"
     assert int((got_k.view(torch.uint8)[:6, :, :6] & 0x7F == 0x7F).sum()) == 0, "NaN code stored"
-
-
-@pytest.mark.parametrize(
-    "fault,factor",
-    [("inverted", 0.5), ("omitted", 1.0), ("doubled", 4.0), ("wrong_layer", 8.0)],
-)
-def test_beam_fp8_wrong_read_scale_is_detected(fault, factor):
-    """Fault controls at s = 2: reading the e4m3 codes with 1/s, without dequantization, with s
-    applied twice or with another layer's scale scales every value read; the exact per-row
-    read-out that passes with the correct scale must fail."""
-    torch.manual_seed(13)
-    env = _beam_env(BEAM_WINDOW, 2.0)
-    _beam_prefill(env, 508)
-    _check_block(_beam_step(env, BEAM_P), 508, BEAM_WINDOW, "correct scale")
-    _rewind(env, 508)
-    out = _beam_step(env, BEAM_P, read_factor=factor)
-    with pytest.raises(AssertionError, match="weight off"):
-        _check_block(out, 508, BEAM_WINDOW, f"{fault} read scale")

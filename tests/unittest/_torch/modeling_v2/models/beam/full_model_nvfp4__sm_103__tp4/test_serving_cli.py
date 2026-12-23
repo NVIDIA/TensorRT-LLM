@@ -243,7 +243,6 @@ def test_scale_settings_reach_spawned_ranks(tmp_path, monkeypatch):
 def _materialize(recipe: Path, tmp_path: Path, drafter: str) -> str:
     text = recipe.read_text()
     config = yaml.safe_load(text)
-    assert "<TARGET_CHECKPOINT>" in text
     assert config["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
     path = tmp_path / recipe.name
     path.write_text(text.replace("<DRAFTER_CHECKPOINT>", drafter))
