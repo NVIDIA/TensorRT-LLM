@@ -819,6 +819,7 @@ private:
     //! changed and the slow path still sees the original state.
     [[nodiscard]] bool _canShortcutCapacity(int capacity) const;
     [[nodiscard]] bool _canShortcutHistoryLength(int historyLength) const;
+    bool _statsExcluded() const;
     bool _shouldRecordManagerStats() const;
     bool _shouldRecordRequestStats() const;
     bool _shouldRecordStats() const;
@@ -977,7 +978,8 @@ private:
     int mNumReusableTokensBeforePruning;
     int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
-    std::optional<bool> mStatsExcludedAtDetach; //!< Frozen before the executor can reuse the request ID.
+    //! Prefetch has no request. On detach, freeze the decision before the ID can be reused.
+    std::optional<bool> mStatsExclusionOverride;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
     //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.

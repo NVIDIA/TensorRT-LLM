@@ -762,6 +762,8 @@ private:
     static void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
         CUstream stream, std::unique_ptr<StagingBuffer>& staging, std::list<UnquiescedRemoteTransfer>& quarantine);
 
+    //! Withhold slots still used as RDMA sources from intermediate-tier eviction planning.
+    void excludePrefetchSources(CacheLevel level, std::vector<SharedPtr<Page>>& excluded);
     //! Reserve staging and retain the source pages under the API lock.
     void stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level, std::vector<SharedPtr<Page>> const& pages,
         std::optional<LocalityDomainId> domain);

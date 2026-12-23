@@ -1413,6 +1413,13 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailedAsyncRemoteToRemoteReadNeverSubmits
     src->commit(span);
     src->close();
 
+    auto const samples = KvCacheIntrospection::poolRebalanceSamples(*manager);
+    ASSERT_GT(samples.first, 0);
+    BackgroundPrefetch hit;
+    ASSERT_TRUE(manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &hit));
+    EXPECT_EQ(hit.submittedPages, 0U);
+    EXPECT_EQ(KvCacheIntrospection::poolRebalanceSamples(*manager), samples);
+
     // Evict GPU (level 0) -> Remote1 (level 1).
     TypedVec<PoolGroupIndex, SlotCount> goals0(storage.numPoolGroups(kHotLevel), SlotCount{0});
     for (PoolGroupIndex pg{0}; pg < goals0.size(); ++pg)
@@ -1423,16 +1430,33 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailedAsyncRemoteToRemoteReadNeverSubmits
     storage.waitRemoteIoIdle();
     ASSERT_EQ(dstWriteSubmits.load(std::memory_order_relaxed), 0);
 
-    // Fail Remote1 READ and pressure Remote1 -> Remote2: dstClient MUST NOT receive any WRITE.
-    // On failure, prepareFreeSlots retires Remote1 (dropping its 2 pages and zeroing its capacity) and retries
-    // the goal on Remote1, which then throws OutOfPagesError because Remote1 has 0 remaining slots.
-    failSrcRead.store(true, std::memory_order_release);
     CacheLevel const remoteLevel1{1};
     TypedVec<PoolGroupIndex, SlotCount> goals1(storage.numPoolGroups(remoteLevel1), SlotCount{0});
     for (PoolGroupIndex pg{0}; pg < goals1.size(); ++pg)
     {
         goals1[pg] = storage.getStatistics(remoteLevel1, pg).total;
     }
+    // Before publication, the read still owns its Remote1 slots. A request
+    // for every slot cannot be satisfied by migrating those pages to Remote2.
+    BackgroundPrefetch read;
+    bool checked = false;
+    read.cancelled = [&]()
+    {
+        checked = true;
+        EXPECT_THROW(storage.prepareFreeSlots(remoteLevel1, goals1), OutOfPagesError);
+        return true;
+    };
+    ASSERT_TRUE(manager->prefetchReuse({}, span, kHotLevel, false, std::nullopt, &read));
+    ASSERT_TRUE(checked);
+    EXPECT_EQ(read.submittedPages, 0U);
+    EXPECT_EQ(KvCacheIntrospection::poolRebalanceSamples(*manager), samples);
+    EXPECT_EQ(dstWriteSubmits.load(std::memory_order_relaxed), 0);
+    srcReadSubmits.store(0, std::memory_order_relaxed);
+
+    // Fail Remote1 READ and pressure Remote1 -> Remote2: dstClient MUST NOT receive any WRITE.
+    // On failure, prepareFreeSlots retires Remote1 (dropping its 2 pages and zeroing its capacity) and retries
+    // the goal on Remote1, which then throws OutOfPagesError because Remote1 has 0 remaining slots.
+    failSrcRead.store(true, std::memory_order_release);
     EXPECT_THROW(storage.prepareFreeSlots(remoteLevel1, goals1), OutOfPagesError);
     storage.waitRemoteIoIdle();
 

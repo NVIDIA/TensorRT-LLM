@@ -4078,6 +4078,23 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     }
 
+    // A displaced RDMA source keeps its slot until the read finishes. Exclude
+    // it from both the count and victim selection so incoming pages can fall
+    // through to a lower tier when there is no other slot.
+    std::vector<SharedPtr<Page>> excluded;
+    auto restoreSources = FuncGuard(
+        [&]()
+        {
+            for (auto const& page : excluded)
+            {
+                scheduleForEviction(*page);
+            }
+        });
+    if (mRemotePrefetch && !isLast && !isFailed)
+    {
+        excludePrefetchSources(lvlId, excluded);
+    }
+
     TypedVec<PoolGroupIndex, SlotCount> numToEvict(numPoolGroups(lvlId), 0);
     PagesByLifeCycle heldPages(numLifeCycles());
 
@@ -4125,6 +4142,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
 
     auto evicted = ctrl.evict(numToEvict, domainFilter);
     auto rescheduleEvictedPagesOnFailure = makeEvictionRollbackGuard(evicted);
+    restoreSources.run();
     TypedVec<LifeCycleId, std::vector<SharedPtr<Page>>> acceptedPages(numLifeCycles());
 
     auto acceptFallenPages = [&](PoolGroupIndex pgIdx, SlotCount count)
@@ -4396,6 +4414,24 @@ struct RemotePrefetchRead
         return true;
     }
 };
+
+void StorageManager::excludePrefetchSources(CacheLevel level, std::vector<SharedPtr<Page>>& excluded)
+{
+    auto const& read = *mRemotePrefetch;
+    if (read.level != level)
+    {
+        return;
+    }
+    excluded.reserve(read.pages.size());
+    for (auto const& page : read.pages)
+    {
+        if (page->cacheLevel == level && page->scheduledForEviction() && read.sources.count(page->slotId()))
+        {
+            excluded.push_back(page);
+            excludeFromEviction(*page);
+        }
+    }
+}
 
 void StorageManager::stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level,
     std::vector<SharedPtr<Page>> const& pages, std::optional<LocalityDomainId> domain)
