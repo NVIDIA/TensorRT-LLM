@@ -37,6 +37,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 import triton
 import triton.language as tl
 
@@ -44,6 +45,8 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+
     from ...kernels.routed_experts import DecodeExpertPlan
 
 # Warps per program. One program holds one output row of the model's width.
@@ -345,7 +348,8 @@ class ErgoMxfp4Experts(OpWrapper):
     (global expert ids), `topk_weights` `[T, top_k]` fp32, and this rank's kernel-layout weights
     produce the partial routed sum `[T, H]` in `out_dtype`. With `append`, the result has
     `[2 T, H]` rows: the sums followed by `append`. If `append_stream` produces those rows,
-    the op waits for it after computing the routed experts."""
+    the op waits for it after computing the routed experts. With an exchange, each rank
+    supplies its own tokens and receives the complete sum for those tokens."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -521,6 +525,7 @@ class ErgoMxfp4Experts(OpWrapper):
         *,
         decode_plan: DecodeExpertPlan | None = None,
         dep16_verify: bool = False,
+        exchange: NVLinkOneSided | None = None,
         append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         import flashinfer
@@ -530,6 +535,15 @@ class ErgoMxfp4Experts(OpWrapper):
             if isinstance(x, tuple)
             else flashinfer.mxfp8_quantize(x, False, enable_pdl=enable_pdl)
         )
+        if exchange is not None:
+            # Source-major slots keep the gathered shape. The receiver skips unaddressed rows
+            # because the transport fills their expert IDs with -1.
+            tokens = data.shape[0]
+            data, received_scales, topk_ids, received_weights = exchange.dispatch(
+                data, scales.view(tokens, -1), topk_ids, topk_weights, [tokens] * exchange.ep_size
+            )
+            assert received_scales is not None and received_weights is not None
+            scales, topk_weights = received_scales.view(-1), received_weights
         num_tokens, hidden = data.shape
         if decode_plan is not None and 0 < num_tokens <= 144:
             rows, expanded_to_permuted = decode_plan.routed_rows(
@@ -571,7 +585,7 @@ class ErgoMxfp4Experts(OpWrapper):
             torch.cuda.current_stream(data.device).wait_stream(append_stream)
         # `expanded_to_permuted[t * top_k + j]` is the row of `rows` that holds token t's j-th
         # route, or -1 when that expert is not this rank's.
-        return combine_routes(
+        partials = combine_routes(
             rows,
             expanded_to_permuted,
             topk_ids,
@@ -584,6 +598,8 @@ class ErgoMxfp4Experts(OpWrapper):
             out_dtype=out_dtype,
             append=append,
         )
+        # Combine widens BF16 owner sums to FP32 and rounds their pairwise sum to BF16.
+        return exchange.combine(partials) if exchange is not None else partials
 
     def reference(
         self,
@@ -608,6 +624,7 @@ class ErgoMxfp4Experts(OpWrapper):
         *,
         decode_plan: DecodeExpertPlan | None = None,
         dep16_verify: bool = False,
+        exchange: NVLinkOneSided | None = None,
         append_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         """fp32 products of the dequantized weights on the MXFP8-rounded input, rounded to
@@ -617,8 +634,23 @@ class ErgoMxfp4Experts(OpWrapper):
         `kernel_weights` / `kernel_scales`), which is what the dequantization reads; the test
         passes the kernel-layout copies to `__call__`. `scale_ones`, `num_experts`,
         `intermediate_size` and `enable_pdl` are not read.
+
+        For the exchange, the test initializes the default PyTorch process group in EP order.
+        Gather the inputs and reduce the partial sums independently of the NVLink exchange.
         """
         x_q, x_sf = x if isinstance(x, tuple) else mxfp8_quantize.reference(x, False, 32)
+        local_tokens = x_q.shape[0]
+        if exchange is not None:
+            ranks = exchange.ep_size
+            assert dist.get_world_size() == ranks and dist.get_rank() == exchange.ep_rank
+
+            def gather(t: torch.Tensor) -> torch.Tensor:
+                out = t.new_empty((ranks * t.shape[0], *t.shape[1:]))
+                dist.all_gather_into_tensor(out.view(torch.uint8), t.view(torch.uint8))
+                return out
+
+            x_q, x_sf = gather(x_q), gather(x_sf)
+            topk_ids, topk_weights = gather(topk_ids), gather(topk_weights)
         num_tokens, hidden = x_q.shape
         sf = x_sf.reshape(num_tokens, -1)[:, : hidden // 32].view(torch.uint8).float()
         x_dq = (
@@ -639,6 +671,10 @@ class ErgoMxfp4Experts(OpWrapper):
                 y = y * expert_norm_scale[local].float() * topk_weights[t, j, None].float()
                 out.index_add_(0, t, y)
         out = out.to(out_dtype)
+        if exchange is not None:
+            reduced = torch.empty((local_tokens, hidden), device=out.device, dtype=torch.float32)
+            dist.reduce_scatter_tensor(reduced, out.float())
+            return reduced.to(out_dtype)
         if append_stream is not None:
             torch.cuda.current_stream(out.device).wait_stream(append_stream)
         return out if append is None else torch.cat([out, append], 0)
@@ -666,6 +702,7 @@ class ErgoMxfp4Experts(OpWrapper):
         *,
         decode_plan: DecodeExpertPlan | None = None,
         dep16_verify: bool = False,
+        exchange: NVLinkOneSided | None = None,
         append_stream: torch.cuda.Stream | None = None,
     ) -> None:
         if isinstance(x, tuple):
@@ -673,6 +710,8 @@ class ErgoMxfp4Experts(OpWrapper):
             assert x.dtype == torch.float8_e4m3fn and x.ndim == 2 and x.shape[1] % 32 == 0
             assert x.is_contiguous() and scales.is_contiguous() and scales.dtype == torch.uint8
             assert scales.shape == (x.numel() // 32,) and scales.device == x.device
+            if exchange is not None:
+                assert scales.data_ptr() % 16 == 0
             if decode_plan is not None:
                 assert x.data_ptr() % 16 == 0 and scales.data_ptr() % 4 == 0, (
                     "the decode plan copies 16 activation bytes and four scale bytes at a time"
@@ -681,10 +720,18 @@ class ErgoMxfp4Experts(OpWrapper):
             assert x.dtype == torch.bfloat16, "unquantized expert input must be bf16"
         assert x.ndim == 2
         tokens, hidden = x.shape
+        if exchange is not None:
+            assert dep16_verify and enable_pdl and exchange.ep_size == 16
+            assert (exchange.num_experts, exchange.top_k) == (num_experts, top_k)
+            assert not exchange.use_low_precision_combine and not exchange.payload_in_workspace
+            assert all(t.data_ptr() % 16 == 0 for t in (topk_ids, topk_weights))
+            assert exchange.sentinel_max_tokens >= tokens and out_dtype == torch.bfloat16
+            assert exchange.ep_rank * local_num_experts == local_expert_offset
         if dep16_verify:
             assert decode_plan is not None and not decode_plan.prefill
             assert local_num_experts == 16 and num_experts == 256 and append is None
-            assert tokens in range(_DEP16_BLOCK_ROWS, 12 * _DEP16_BLOCK_ROWS + 1, _DEP16_BLOCK_ROWS)
+            rows = tokens if exchange is None else tokens * exchange.ep_size
+            assert rows in range(_DEP16_BLOCK_ROWS, 12 * _DEP16_BLOCK_ROWS + 1, _DEP16_BLOCK_ROWS)
         if append_stream is not None:
             assert append is not None and append.device == append_stream.device == x.device
         if decode_plan is not None:
