@@ -1962,8 +1962,251 @@ def test_update_requests_raises_corrupted_error_when_disk_kv_cache_poisoned(
     # When TP poison sync is disabled (TP1 or attention DP), no TP collective is invoked.
     allgather_mock.reset_mock()
     executor._sync_kv_cache_disk_poison_tp = False
+    executor._sync_kv_cache_disk_poison_cp = False
     executor._update_requests(state)
     allgather_mock.assert_not_called()
+
+    # CP>1 (including ADP + CP>1) coordinates disk poison on CPU transport across CP peers.
+    cp_allgather_mock = Mock(return_value=np.array([[0], [1]], dtype=np.int64))
+    executor._sync_kv_cache_disk_poison_cp = True
+    executor.dist = types.SimpleNamespace(
+        rank=0, tp_size=1, cp_size=2, pp_size=1, world_size=2, cp_allgather_int64=cp_allgather_mock
+    )
+    with pytest.raises(CorruptedError, match=r"CP peer rank\(s\) \[1\]"):
+        executor._update_requests(state)
+    cp_allgather_mock.assert_called_once_with([0], prefer_cpu=True)
+
+    # Non-ADP TP>1 + CP>1 coordinates disk poison across TP x CP peers.
+    tp_cp_allgather_mock = Mock(return_value=np.array([[0], [0], [0], [1]], dtype=np.int64))
+    executor._sync_kv_cache_disk_poison_tp = True
+    executor._sync_kv_cache_disk_poison_cp = True
+    executor.dist = types.SimpleNamespace(
+        rank=0,
+        tp_size=2,
+        cp_size=2,
+        pp_size=1,
+        world_size=4,
+        tp_cp_allgather_int64=tp_cp_allgather_mock,
+    )
+    with pytest.raises(CorruptedError, match=r"TP/CP peer rank\(s\) \[3\]"):
+        executor._update_requests(state)
+    tp_cp_allgather_mock.assert_called_once_with([0], prefer_cpu=True)
+
+    # Recoverable forward abort pairs the stage vote with bit 2 (forward_failed=True)
+    # and reports peer failure ranks to healthy peers without raising CorruptedError.
+    tp_cp_allgather_mock.reset_mock()
+    tp_cp_allgather_mock.return_value = np.array([[0], [2], [0], [0]], dtype=np.int64)
+    reason = executor._check_kv_cache_disk_poison_after_sample(forward_failed=True)
+    assert reason is None
+    tp_cp_allgather_mock.assert_called_once_with([2], prefer_cpu=True)
+    assert executor._last_peer_forward_failed_ranks == [1]
+
+    # ADP + CP>1 _can_queue sends sentinel -2 when poisoned or holding an abort-only
+    # BatchState so healthy CP peers do not defer previous_batch indefinitely.
+    executor.enable_attention_dp = True
+    executor._sync_kv_cache_disk_poison_tp = False
+    executor._sync_kv_cache_disk_poison_cp = True
+    executor.model_engine = types.SimpleNamespace(cuda_graph_runner=None)
+    executor.active_requests = []
+    executor.previous_batch = BatchState(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=None,
+        disk_poison_abort_only=True,
+        disk_poison_forward_failed=True,
+    )
+    sent_votes = []
+
+    def _fake_tp_cp_vote(vals):
+        sent_votes.append(list(vals))
+        return np.array([[1], [-2]], dtype=np.int64)
+
+    executor.dist = types.SimpleNamespace(
+        rank=1,
+        tp_rank=0,
+        tp_size=1,
+        cp_rank=1,
+        cp_size=2,
+        pp_size=1,
+        world_size=2,
+        tp_cp_allgather_int64=_fake_tp_cp_vote,
+    )
+    can_q, can_q_rank = executor._can_queue(ScheduledRequests())
+    assert sent_votes == [[-2]]
+    assert (can_q, can_q_rank) == (False, False)
+
+
+def test_communicator_tp_cp_allgather_preserves_one_arg_cp_mock() -> None:
+    """tp_cp_allgather_int64 must not pass prefer_cpu when False (1-arg mock compatibility)."""
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    calls: list[tuple[str, tuple, dict]] = []
+
+    class _FakeDist:
+        cp_size = 2
+        tp_size = 2
+        tp_cp_allgather_int64 = Distributed.tp_cp_allgather_int64
+
+        def cp_allgather_int64(self, values):
+            calls.append(("cp", (list(values),), {}))
+            return np.asarray([values, values], dtype=np.int64)
+
+        def tp_allgather_int64(self, values):
+            calls.append(("tp", (list(values),), {}))
+            return np.asarray([values, values], dtype=np.int64)
+
+    out = _FakeDist().tp_cp_allgather_int64([7])
+    assert out.shape == (4, 1)
+    assert [c[0] for c in calls] == ["cp", "tp"]
+
+
+def test_overlap_prev_batch_forward_fail_does_not_drop_healthy_next_batch(
+    monkeypatch,
+) -> None:
+    """Step-0 single-rank forward failure settled during healthy Step 1 keeps Step 1 paired."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+
+    monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+
+    # Rank 1 carries Step 0's abort-only placeholder (prev_failed=True, current_failed=False).
+    # Rank 0 settles Step 0 normally during healthy Step 1.
+    step0_req = types.SimpleNamespace(py_request_id=10)
+    step1_req = types.SimpleNamespace(py_request_id=20)
+    step0_sample = SampleState(requests=[step0_req])
+
+    def _make_rank(vote_rows):
+        ex = object.__new__(PyExecutor)
+        ex._check_kv_cache_disk_poison = True
+        ex._sync_kv_cache_disk_poison_tp = True
+        ex._sync_kv_cache_disk_poison_cp = False
+        ex.dist = types.SimpleNamespace(
+            tp_allgather_int64=Mock(return_value=np.asarray(vote_rows, dtype=np.int64))
+        )
+        ex.sampler = Mock(update_requests=Mock())
+        ex._handle_errors = Mock()
+        ex._accumulate_spec_dec_stats = Mock()
+        ex._nonfinite_failing_ids = lambda _s: set()
+        return ex
+
+    # Bit 2 only (settled batch failed on rank 1; current Step 1 is healthy on both ranks).
+    ex0 = _make_rank([[0], [2]])
+    ex1 = _make_rank([[0], [2]])
+    ex1.previous_batch = BatchState(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=None,
+        iter_id=0,
+        disk_poison_abort_only=True,
+        disk_poison_forward_failed=True,
+        disk_poison_current_forward_failed=False,
+    )
+
+    assert ex1._consume_aborted_previous_batch() is True
+    assert ex1.previous_batch is None
+    assert ex1._last_peer_current_forward_failed_ranks == []
+    ex1.dist.tp_allgather_int64.assert_called_once_with([2], prefer_cpu=True)
+
+    ex0._update_requests(step0_sample)
+    ex0.dist.tp_allgather_int64.assert_called_once_with([0], prefer_cpu=True)
+    # Rank 0 scopes _handle_errors to Step 0's requests only and does NOT mark Step 1 failed.
+    ex0._handle_errors.assert_called_once()
+    assert ex0._handle_errors.call_args.kwargs["requests"] == [step0_req]
+    assert step1_req not in ex0._handle_errors.call_args.kwargs["requests"]
+    assert ex0._last_peer_current_forward_failed_ranks == []
+
+    # Contrast: when bit 4 is set (current overlapped forward failed on peer rank 1),
+    # _last_peer_current_forward_failed_ranks reports [1] so rank 0 drops the current batch too.
+    ex0_cur = _make_rank([[0], [6]])
+    ex0_cur._update_requests(step0_sample)
+    assert ex0_cur._last_peer_current_forward_failed_ranks == [1]
+
+
+def test_pp_disk_poison_settles_across_all_stages_before_publish(monkeypatch) -> None:
+    """PP>1 aggregates disk KV poison 0 -> ... -> L-1 and returns it before pp_rank 0 publishes."""
+    from queue import Queue
+
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+    from tensorrt_llm._torch.pyexecutor.pp_utils import PPCommTag
+    from tensorrt_llm._torch.pyexecutor.py_executor import BatchStatePP, PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CorruptedError
+
+    for poisoned_stage in (0, 1, 2):
+        # 3-stage PP ring (stages 0, 1, 2) with in-memory point-to-point transport.
+        mailboxes: dict[tuple[int, int, int], list] = {}
+        executors: list[PyExecutor] = []
+        batches: list[BatchStatePP] = []
+
+        for stage in range(3):
+            ex = object.__new__(PyExecutor)
+            ex._check_kv_cache_disk_poison = True
+            ex._sync_kv_cache_disk_poison_tp = False
+            ex._sync_kv_cache_disk_poison_cp = False
+            ex._beam_relay_stream = None
+            ex.send_disk_poison_handles = [None, None, None]
+            ex.send_handles = [None, None, None]
+            ex.executed_batch_response_queue = Queue()
+            ex.wait_on_pp_send_handles = lambda _handles, _mb: None
+            ex._take_capturable_guided_failures = lambda _b: []
+            ex.sampler = Mock(prepare_pp_relay=Mock())
+
+            def _make_dist(rank: int):
+                def _isend(obj, dest, tag):
+                    mailboxes.setdefault((rank, dest, int(tag)), []).append(obj)
+                    return Mock()
+
+                def _recv(src, tag):
+                    return mailboxes[(src, rank, int(tag))].pop(0)
+
+                return types.SimpleNamespace(
+                    rank=rank,
+                    pp_rank=rank,
+                    pp_size=3,
+                    tp_size=1,
+                    cp_size=1,
+                    is_first_pp_rank=(rank == 0),
+                    is_last_pp_rank=(rank == 2),
+                    is_second_last_pp_rank=(rank == 1),
+                    prev_pp_rank=(rank - 1) % 3,
+                    next_pp_rank=(rank + 1) % 3,
+                    isend_object=_isend,
+                    recv_object=_recv,
+                )
+
+            ex.dist = _make_dist(stage)
+            req = types.SimpleNamespace(
+                py_result=Mock(get_diff=Mock(return_value={}), reset_diff=Mock(), apply_diff=Mock())
+            )
+            batch = BatchStatePP(
+                scheduled_requests=ScheduledRequests(),
+                sample_state=SampleState(requests=[req]),
+                iter_id=7,
+                microbatch_id=1,
+            )
+            executors.append(ex)
+            batches.append(batch)
+
+        # Stage 1.2: settle poison along 0 -> 1 -> 2.
+        for stage in range(3):
+            reason = f"disk read failed on stage {stage}" if stage == poisoned_stage else None
+            monkeypatch.setattr(py_executor_mod, "poison_reason", lambda r=reason: r)
+            executors[stage]._settle_pp_disk_poison(batches[stage])
+            assert batches[stage].disk_poison_settled is True
+
+        assert batches[2].disk_poison_error == f"disk read failed on stage {poisoned_stage}"
+
+        # Stage 2: return ring 2 -> 0 -> 1 carries disk_poison_error without calling prepare_pp_relay.
+        for stage in (2, 0, 1):
+            reason = f"disk read failed on stage {stage}" if stage == poisoned_stage else None
+            monkeypatch.setattr(py_executor_mod, "poison_reason", lambda r=reason: r)
+            executors[stage]._ring_broadcast_sample_state(batches[stage])
+        executors[2].sampler.prepare_pp_relay.assert_not_called()
+
+        # Stage 3: every stage (especially pp_rank == 0) aborts with CorruptedError before publishing.
+        for stage in range(3):
+            monkeypatch.setattr(py_executor_mod, "poison_reason", lambda: None)
+            delivered = executors[stage].executed_batch_response_queue.get_nowait()
+            with pytest.raises(CorruptedError, match=f"disk read failed on stage {poisoned_stage}"):
+                executors[stage]._handle_executed_batch(delivered)
+            assert int(PPCommTag.DISK_POISON) == 20004
 
 
 # Memory profiling gathers every response; serving does not.
@@ -7954,8 +8197,13 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     guided_batch_id=None,
                     guided_failures=None,
                     multistep_prefix=(),
+                    disk_poison_error=None,
+                    disk_poison_abort_only=False,
+                    disk_poison_forward_failed=False,
+                    disk_poison_current_forward_failed=False,
                     microbatch_id=-1,
                     relay_error=None,
+                    disk_poison_settled=False,
                     guided_decoder_failures=[],
                 ),
                 "tensorrt_llm._torch.pyexecutor.py_executor:BatchStatePP",

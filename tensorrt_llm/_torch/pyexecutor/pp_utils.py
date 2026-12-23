@@ -21,6 +21,7 @@ class PPCommTag(IntEnum):
     SCHEDULE_RESULT = 20001
     EXECUTED_BATCH_NUM = 20002
     SAMPLE_STATE = 20003
+    DISK_POISON = 20004
     # Reserved and never sent, so the MPI_Iprobe of the relay thread's MPI
     # progress pump and of PyExecutor's native MPI progress thread always
     # misses. Kept well apart from the tags above, which share their
