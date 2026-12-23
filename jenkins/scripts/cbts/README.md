@@ -143,8 +143,10 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
 │           │   └── explain.py  `coverage selection explain` — explain one commit's decision case by case (delegates to CoverageSelector)
 │           └── collection/
-│               ├── pystart_report.py    `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
-│               └── compact_touch_db.py  `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
+│               ├── pystart_report.py      `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
+│               ├── native_build_graph.py  `coverage collection native-build-graph` — extract CMake, Ninja, and ELF native build graph
+│               ├── toolchain_probe.py     `coverage collection toolchain-probe` — probe compiler/CUDA ABI and dynamic repo couplings
+│               └── compact_touch_db.py    `coverage collection compact-touch-db` — one-shot compact-schema sizing spike (dev only)
 └── cbts_injectors/        bare-importable guest hooks (NOT part of the `cbts` package)
     ├── sitecustomize.py   loaded automatically by Python's `site` machinery in every instrumented subprocess
     └── cbts_plugin.py     pytest plugin, loaded via `-p cbts_plugin`
