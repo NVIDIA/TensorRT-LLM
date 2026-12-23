@@ -2489,6 +2489,38 @@ def boltedTarArtifactPath(pipeline, String config, String tarName)
     return "${ARTIFACT_PATH}/bolted-${tarName}"
 }
 
+String submitSlurmAttempt(pipeline, remote, job, partition, jobUID, stageName, scriptSubmitPathNode, sbatchFailureMarker) {
+    String slurmJobId
+    try {
+        slurmJobId = slurmRecovery.submitOrRecover(job, {
+            registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID,
+                submittedAt: job.submittedAt, usedSbatch: true])
+            dispatcherSsh(pipeline, remote, scriptSubmitPathNode, timeout: false, retryOnFail: false)
+        }, { recoverSlurmJobId(pipeline, remote, job) })
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception submitEx) {
+        // Only the final sbatch output describes the submission failure.
+        def diagnosticEvidence = FailureEvidenceCollector.collectOriginatingStepEvidence(
+            pipeline,
+            submitEx,
+            [
+                [id: "slurm-sbatch-final-failure", anyOf: [sbatchFailureMarker]],
+            ]
+        )
+        if (diagnosticEvidence.collectionStatus != "MATCHED") throw submitEx
+        // An RPC error can occur after admission. Resume the allocation if it exists.
+        if (!slurmRecovery.rejected(diagnosticEvidence.matchedMessage)) {
+            slurmJobId = recoverSlurmJobId(pipeline, remote, job)
+        }
+        if (!slurmJobId) {
+            job.phase = 'REJECTED'
+            throw FailureClassifier.classify(submitEx, InfraFailure.SLURM, diagnosticEvidence)
+        }
+    }
+    return slurmJobId
+}
+
 def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null)
 {
     Map job = retryContext?.job ?: [phase: 'PREPARING']
@@ -3356,35 +3388,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             }
 
             runPytestStage(stageName) {
-                String slurmJobId
-                try {
-                    slurmJobId = slurmRecovery.submitOrRecover(job, {
-                        registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID,
-                            submittedAt: job.submittedAt, usedSbatch: true])
-                        dispatcherSsh(pipeline, remote, scriptSubmitPathNode, timeout: false, retryOnFail: false)
-                    }, { recoverSlurmJobId(pipeline, remote, job) })
-                } catch (InterruptedException e) {
-                    throw e
-                } catch (Exception submitEx) {
-                    // Only the final sbatch output describes the submission failure.
-                    def diagnosticEvidence = FailureEvidenceCollector.collectOriginatingStepEvidence(
-                        pipeline,
-                        submitEx,
-                        [
-                            [id: "slurm-sbatch-final-failure", anyOf: [sbatchFailureMarker]],
-                        ]
-                    )
-                    if (diagnosticEvidence.collectionStatus != "MATCHED") throw submitEx
-                    // An RPC error can occur after admission. Resume the allocation if it exists.
-                    if (!slurmRecovery.rejected(diagnosticEvidence.matchedMessage)) {
-                        slurmJobId = recoverSlurmJobId(pipeline, remote, job)
-                    }
-                    if (!slurmJobId) {
-                        job.phase = 'REJECTED'
-                        throw FailureClassifier.classify(submitEx, InfraFailure.SLURM, diagnosticEvidence)
-                    }
-                }
-
+                String slurmJobId = submitSlurmAttempt(pipeline, remote, job, partition, jobUID, stageName, scriptSubmitPathNode, sbatchFailureMarker)
                 job.slurmJobId = slurmJobId
                 job.phase = 'MONITORING'
                 recordSlurmPlacementContext(placementContext, slurmJobId, null, stageName)
