@@ -205,22 +205,34 @@ def test_sliding(
     certifying(ergo_sliding_attention)
     rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
     n = cell.spec["length"]
+    batch = cell.spec.get("batch", 1)
+    lengths = [n] * batch
+    if batch > 1:
+        sliding_plan = SlidingAttention(
+            sliding_plan.device, get_env_enable_pdl(), kv_heads=8, splits=6 if batch == 5 else 5
+        )
+        lengths[-1] = 0
     start, end = max(0, n - 512 - 8) // 32, (n + 31) // 32
     live = end - start
-    table = torch.full((1, 2, end + 3), -1, device="cuda", dtype=torch.int32)
-    table[0, :, start:end] = torch.randperm(
-        2 * live, device="cuda", generator=rng, dtype=torch.int32
-    ).view(2, live)
-    pool = torch.randn(2 * live + 2, 1, 32, 128, device="cuda", generator=rng).bfloat16()
+    table = torch.full((batch, 2, end + 3), -1, device="cuda", dtype=torch.int32)
+    pages = 2 * live * batch
+    table[:, :, start:end] = torch.randperm(
+        pages, device="cuda", generator=rng, dtype=torch.int32
+    ).view(batch, 2, live)
+    pool = torch.randn(
+        pages + 2, sliding_plan.kv_heads, 32, 128, device="cuda", generator=rng
+    ).bfloat16()
     if n % 32:
-        pool[table[0, 1, end - 1], 0, n % 32 :].fill_(torch.nan)
-    qkv = torch.randn(9, 776, device="cuda", generator=rng).bfloat16()[:, :768]
-    out = torch.full((9, 520), torch.nan, device="cuda", dtype=BF16)
-    args = sliding_plan, qkv, pool, table, _i32([n]), out[:, :512]
+        pool[table[0, 1, end - 1], :, n % 32 :].fill_(torch.nan)
+    width = sliding_plan.heads * 128
+    packed = width + 2 * sliding_plan.kv_heads * 128
+    qkv = torch.randn(9 * batch, packed + 8, device="cuda", generator=rng).bfloat16()[:, :packed]
+    out = torch.full((9 * batch, width + 8), torch.nan, device="cuda", dtype=BF16)
+    args = sliding_plan, qkv, pool, table, _i32(lengths), out[:, :width]
     expected, pages = ergo_sliding_attention.reference(*args)
     actual, written = ergo_sliding_attention(*args)
     assert torch.equal(written.view(torch.uint8), pages.view(torch.uint8))
-    assert out[:, 512:].isnan().all()
+    assert out[:, width:].isnan().all()
     torch.testing.assert_close(actual, expected, atol=0.012, rtol=0.017)
 
 

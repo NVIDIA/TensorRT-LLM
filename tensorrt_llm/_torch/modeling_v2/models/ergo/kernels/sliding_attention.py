@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16 sliding-window verification and KV append on SM103.
 
-A single cluster partitions the union of the nine causal windows. Each CTA stages its
+One cluster per request and KV head partitions the union of the nine causal windows. Each CTA stages its
 old pages with TMA. It overlays current K/V directly from the query block and writes
 only the new rows it owns to the pool. A warp computes 16 query rows with BF16 MMA
 and FP32 accumulation. The cluster merges FP32 partials before one BF16 rounding.
@@ -28,37 +28,38 @@ from . import sliding_attention_ptx as P
 from .paged_verify_launch import HEAD_DIM as D
 from .paged_verify_launch import PAGE, QUERY_ROWS
 
-HEADS = 4
 WINDOW = 512
-SPLITS = 7
-# Each split fits in one softmax pass. Round to the K dimension of the PV MMA.
-CHUNK = 16 * math.ceil((WINDOW + QUERY_ROWS - 1) / (16 * SPLITS))
-ROWS = HEADS * QUERY_ROWS
-WARPS = math.ceil(ROWS / 16)
-THREADS = 32 * WARPS
-MERGE_ROWS = math.ceil(ROWS / SPLITS)
-# A split can start at the last token of a page.
-PAGES = math.ceil((PAGE - 1 + CHUNK) / PAGE)
-TILE_ROWS = PAGE * PAGES
 RS = 272  # Q row stride in bytes. The padding avoids ldmatrix bank conflicts.
 PWB = 4 * (D + 4)  # FP32 output, maximum, sum and padding to a 16-byte bulk copy.
 NEG_INF = float("-inf")
 
 
 class ErgoSlidingAttentionKernel:
-    """One nine-token verification block with four query heads and one KV head."""
+    """One cluster covers all nine queries sharing a KV head in one request."""
 
-    def __init__(self, enable_pdl: bool) -> None:
+    def __init__(self, enable_pdl: bool, kv_heads: int, splits: int) -> None:
+        if (kv_heads, splits) not in ((1, 7), (8, 6), (8, 5)):
+            raise ValueError("Unsupported sliding-window geometry")
         self.pdl = enable_pdl
         self.scale = math.log2(math.e) / math.sqrt(D)
+        self.kv_heads = kv_heads
+        self.heads_per_kv = 4 if kv_heads == 1 else 8
+        self.splits = splits
+        # Each split fits in one softmax pass. Round to the PV MMA's K dimension.
+        self.chunk = 16 * math.ceil((WINDOW + QUERY_ROWS - 1) / (16 * splits))
+        self.rows = self.heads_per_kv * QUERY_ROWS
+        self.warps = math.ceil(self.rows / 16)
+        self.merge_rows = math.ceil(self.rows / splits)
+        self.pages = math.ceil((PAGE - 1 + self.chunk) / PAGE)
         # TMA swizzle atoms start on 1024-byte boundaries.
-        self.o_k = math.ceil(16 * WARPS * RS / 1024) * 1024
-        self.o_v = self.o_k + TILE_ROWS * 2 * D
-        self.o_bar = self.o_v + TILE_ROWS * 2 * D
+        self.o_k = math.ceil(16 * self.warps * RS / 1024) * 1024
+        tile_bytes = self.pages * PAGE * 2 * D
+        self.o_v = self.o_k + tile_bytes
+        self.o_bar = self.o_v + tile_bytes
         self.smem = self.o_bar + 16 + 1024
-        # After MMA, the Q and K region holds incoming partials. V holds outgoing rows.
-        assert SPLITS * MERGE_ROWS * PWB <= self.o_v
-        assert ROWS * PWB <= self.o_bar - self.o_v
+        # The Q and K region holds incoming partials. V only stages rows sent to peers.
+        assert splits * self.merge_rows * PWB <= self.o_v
+        assert (splits - 1) * self.merge_rows * PWB <= tile_bytes
 
     @cute.jit
     def __call__(
@@ -70,8 +71,10 @@ class ErgoSlidingAttentionKernel:
         pool: Int64,
         pool_rows: Int32,
         tab: Int64,
+        tab_s_req: Int32,
         tab_s_kv: Int32,
         seq: Int64,
+        units: Int32,
         stream: cuda.CUstream,
     ) -> None:
         tmap = create_tensor_map_tiled(
@@ -83,10 +86,10 @@ class ErgoSlidingAttentionKernel:
             swizzle=TensorMapSwizzle.s128b,
             oob_fill=TensorMapFloatOOBFill.none,
         )
-        self.kernel(tmap, qkv, qkv_s, out, out_s, pool, tab, tab_s_kv, seq).launch(
-            grid=[SPLITS, 1, 1],
-            block=[THREADS, 1, 1],
-            cluster=[SPLITS, 1, 1],
+        self.kernel(tmap, qkv, qkv_s, out, out_s, pool, tab, tab_s_req, tab_s_kv, seq).launch(
+            grid=[self.splits, units, 1],
+            block=[self.warps * 32, 1, 1],
+            cluster=[self.splits, 1, 1],
             smem=self.smem,
             stream=stream,
             use_pdl=self.pdl,
@@ -102,9 +105,26 @@ class ErgoSlidingAttentionKernel:
         out_s: Int32,
         pool: Int64,
         tab: Int64,
+        tab_s_req: Int32,
         tab_s_kv: Int32,
         seq: Int64,
     ) -> None:
+        HEADS = self.heads_per_kv
+        SPLITS = self.splits
+        CHUNK = self.chunk
+        ROWS = self.rows
+        WARPS = self.warps
+        THREADS = 32 * WARPS
+        MERGE_ROWS = self.merge_rows
+        PAGES = self.pages
+        TILE_ROWS = PAGE * PAGES
+        KV = self.kv_heads
+        if const_expr(KV == 1):
+            req, kv = Int32(0), Int32(0)
+        else:
+            _, unit, _ = cute.arch.block_idx()
+            req = Int32(unit) // KV
+            kv = Int32(unit) % KV
         tid, _, _ = cute.arch.thread_idx()
         tid = Int32(tid)
         s = P.cluster_ctarank()
@@ -124,7 +144,12 @@ class ErgoSlidingAttentionKernel:
         mbar = bar + 8
         inbox = base
         # The page table and old keys are independent of the preceding QKV projection.
-        length = P.ld_g_s32(seq)
+        length = P.ld_g_s32(seq + Int64(4) * Int64(req))
+        tab = tab + Int64(4) * Int64(req) * Int64(tab_s_req)
+        qkv = qkv + Int64(2 * QUERY_ROWS) * Int64(req) * Int64(qkv_s)
+        out = out + Int64(2 * QUERY_ROWS) * Int64(req) * Int64(out_s)
+        first_head = kv * HEADS
+        key_head = HEADS * KV + kv
         newlo = length - QUERY_ROWS  # first new token (this step's rows)
         k0 = cutlass.max(Int32(0), length - (WINDOW + QUERY_ROWS - 1))
         a = k0 + s * CHUNK  # this CTA's first key
@@ -153,8 +178,8 @@ class ErgoSlidingAttentionKernel:
                 tmap_addr = kv_tmap.get_ptr().toint()
                 bk = P.ld_g_s32(tab + Int64(4) * Int64(pg0 + lane))
                 bv = P.ld_g_s32(tab + Int64(4) * (Int64(tab_s_kv) + Int64(pg0 + lane)))
-                rk = bk * PAGE
-                rv = bv * PAGE
+                rk = (bk * KV + kv) * PAGE
+                rv = (bv * KV + kv) * PAGE
                 for hh in cutlass.range_constexpr(2):
                     P.tma_load_2d(
                         ks_ + hh * (TILE_ROWS * 128) + lane * (PAGE * 128),
@@ -184,7 +209,7 @@ class ErgoSlidingAttentionKernel:
             rq = P.sel_i32(okq, r, Int32(0))
             t = rq // HEADS
             hh = rq % HEADS
-            src = qkv + Int64(2) * (Int64(t) * Int64(qkv_s) + Int64(hh * D + ch * 8))
+            src = qkv + Int64(2) * (Int64(t) * Int64(qkv_s) + Int64((first_head + hh) * D + ch * 8))
             qv.append(P.ld_g_v4b32(src))
         for it in cutlass.range_constexpr(query_loads):
             e = tid + THREADS * it
@@ -223,16 +248,22 @@ class ErgoSlidingAttentionKernel:
                     pg = kp // PAGE
                     slot = kp % PAGE
                     v0w, v1w, v2w, v3w = P.ld_g_v4b32(
-                        rowp + Int64(2) * Int64((HEADS + 1) * D + fch * 8)
+                        rowp + Int64(2) * Int64((key_head + KV) * D + fch * 8)
                     )
                     P.st_s_v4b32(vs_ + soff, v0w, v1w, v2w, v3w)
                     bv2 = P.ld_g_s32(tab + Int64(4) * (Int64(tab_s_kv) + Int64(pg)))
-                    dv = pool + Int64(2) * ((Int64(bv2) * PAGE + Int64(slot)) * D + Int64(fch * 8))
+                    dv = pool + Int64(2) * (
+                        (Int64(bv2 * KV + kv) * PAGE + Int64(slot)) * D + Int64(fch * 8)
+                    )
                     P.st_g_v4b32(dv, v0w, v1w, v2w, v3w)
-                    k0w, k1w, k2w, k3w = P.ld_g_v4b32(rowp + Int64(2) * Int64(HEADS * D + fch * 8))
+                    k0w, k1w, k2w, k3w = P.ld_g_v4b32(
+                        rowp + Int64(2) * Int64(key_head * D + fch * 8)
+                    )
                     P.st_s_v4b32(ks_ + soff, k0w, k1w, k2w, k3w)
                     bk2 = P.ld_g_s32(tab + Int64(4) * Int64(pg))
-                    dk = pool + Int64(2) * ((Int64(bk2) * PAGE + Int64(slot)) * D + Int64(fch * 8))
+                    dk = pool + Int64(2) * (
+                        (Int64(bk2 * KV + kv) * PAGE + Int64(slot)) * D + Int64(fch * 8)
+                    )
                     P.st_g_v4b32(dk, k0w, k1w, k2w, k3w)
         P.cta_sync()
 
@@ -403,7 +434,7 @@ class ErgoSlidingAttentionKernel:
                     rinv = P.sel_f32(okd, A.div_rn(Float32(1.0), den), Float32(0.0))
                     y = [P.mul_rn(acc[k], rinv) for k in range(8)]
                     out_token = rr // HEADS
-                    out_head = rr % HEADS
+                    out_head = first_head + rr % HEADS
                     dsto = out + Int64(2) * (
                         Int64(out_token) * Int64(out_s) + Int64(out_head * D + 8 * q8)
                     )
