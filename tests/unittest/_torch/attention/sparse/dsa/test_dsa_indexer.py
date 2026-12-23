@@ -6135,17 +6135,24 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             (num_tokens, max_blocks_per_seq), dtype=torch.int32
         )
 
-        # Dedicated draft device + persistent pageable host workspaces.
+        # The CUDA fixture pins these workspaces so that an upload that skips its
+        # snapshot reads the rows that Step B writes. CPU fixtures and production
+        # allocations stay pageable.
+        pin = device.startswith("cuda")
         meta.draft_indexer_k_cache_block_offsets = torch.zeros(
             (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
         )
         meta.host_draft_indexer_k_cache_block_offsets = torch.full(
-            (num_seqs, max_blocks_per_seq), -7, dtype=torch.int32
+            (num_seqs, max_blocks_per_seq), -7, dtype=torch.int32, pin_memory=pin
         )
         meta.draft_slot_mapping_fp8 = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
-        meta.host_draft_slot_mapping_fp8 = torch.full((num_tokens,), -7, dtype=torch.int64)
+        meta.host_draft_slot_mapping_fp8 = torch.full(
+            (num_tokens,), -7, dtype=torch.int64, pin_memory=pin
+        )
         meta.draft_slot_mapping_scale = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
-        meta.host_draft_slot_mapping_scale = torch.full((num_tokens,), -7, dtype=torch.int64)
+        meta.host_draft_slot_mapping_scale = torch.full(
+            (num_tokens,), -7, dtype=torch.int64, pin_memory=pin
+        )
         meta.draft_block_table = torch.zeros(
             (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
         )
@@ -6153,7 +6160,7 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
             (num_tokens, max_blocks_per_seq), dtype=torch.int32, device=device
         )
         meta.host_draft_block_table_expanded = torch.full(
-            (num_tokens, max_blocks_per_seq), -7, dtype=torch.int32
+            (num_tokens, max_blocks_per_seq), -7, dtype=torch.int32, pin_memory=pin
         )
 
         draft_mgr = _FakeDraftManager()
