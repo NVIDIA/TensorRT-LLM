@@ -32,18 +32,19 @@ from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.quantization import QuantMode
 
 from .context_plan import (
-    HEAD_SHARE_MIN_ROWS,
+    MIN_SHARED_QUERY_ROWS,
     SHARED_QUERY_ROWS,
     Limits,
+    ceildiv,
     plan_context,
     shared_head_chunks,
     shared_head_owners,
 )
-from .kernels.paged_verify import PagedVerifyPlan
+from .kernels.paged_verify import CONTEXT_TILE_ROWS, PagedVerifyPlan
 from .kernels.paged_verify_launch import MAX_UNITS, QUERY_ROWS
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
 from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
-from .ops.attention.ergo_paged_verify import ergo_paged_verify
+from .ops.attention.ergo_paged_verify import MAX_CONTEXT_TILES, ergo_paged_verify
 from .ops.attention.ergo_ragged_prefill import RaggedOffsets, RaggedWorkspace, ergo_ragged_prefill
 from .ops.attention.ergo_split_context import (
     ContextWorkspace,
@@ -321,18 +322,19 @@ class _HeadExchange:
         if self.chunk_plan is not None:
             width = self.chunk_plan.rows
             self.ordinals = torch.arange(2 * pages, device=device, dtype=torch.int32)
-            self.table = self.ordinals.view(1, 2, pages).expand(MAX_UNITS, 2, pages)
+            self.table = self.ordinals.view(1, 2, pages).expand(MAX_CONTEXT_TILES, 2, pages)
             self.ends = torch.arange(
-                width, SHARED_QUERY_ROWS + 1, width, device=device, dtype=torch.int32
+                width, MAX_CONTEXT_TILES * width + 1, width, device=device, dtype=torch.int32
             )
 
     def plan(self, q: list[int], kv: list[int], ordinals: torch.Tensor) -> tuple[_HeadWork, ...]:
         batches = self.comm.allgather((q, kv))
         capacity = self.limits.scratch_pages
-        selected = shared_head_owners(batches, capacity)
-        chunks = self.chunk_plan is not None and not selected
+        chunks = shared_head_chunks(batches, capacity) if self.chunk_plan is not None else ()
         if chunks:
-            selected = tuple((r, slice(i, i + 1)) for r, i in shared_head_chunks(batches, capacity))
+            selected = tuple((r, slice(i, i + 1)) for r, i in chunks)
+        else:
+            selected = shared_head_owners(batches, capacity)
         work = []
         first = [0] * len(batches)
         for rank, requests in selected:
@@ -344,15 +346,20 @@ class _HeadExchange:
             span = slice(first[rank], first[rank] + pages)
             first[rank] = span.stop
             tile_lengths = None
-            if chunks:
-                # Treat each 16-row tile as one bottom-right causal query over the same
-                # page table. The tile's last query sees exactly prefix + tile_end keys.
-                # Single-request staging needs just [0], [page_count], [0].
+            tiles = ceildiv(rows, CONTEXT_TILE_ROWS)
+            padded = tiles * CONTEXT_TILE_ROWS
+            if (
+                chunks
+                and tiles <= MAX_CONTEXT_TILES
+                and padded <= min(self.query.size(0), kv_rows[0])
+            ):
+                # Left padding keeps the final query aligned to the final KV token.
+                # Each tile sees the same page table up to its own causal end.
                 zero = self.ordinals[:1]
                 group = PageGroup(
                     zero, self.ordinals[pages : pages + 1], zero, pages, (), (), (), None
                 )
-                tile_lengths = self.ends + (kv_rows[0] - rows)
+                tile_lengths = self.ends[:tiles] + (kv_rows[0] - padded)
             else:
                 ctx = _prepare_context(self.limits, q_rows, kv_rows, self.key.device, ordinals)
                 group = ctx.groups[0]
@@ -395,8 +402,16 @@ class _HeadExchange:
         for item in work:
             peer = self.peers[item.rank]
             rows = slice(item.start, item.start + item.rows)
+            padded = (
+                item.rows
+                if item.tile_lengths is None
+                else item.tile_lengths.numel() * CONTEXT_TILE_ROWS
+            )
+            pad = padded - item.rows
+            if pad:
+                self.query[:pad].zero_()
             device_copy.copy(
-                _CopySite.READ_QUERY, self.query[: item.rows], peer.query[self.rank, rows]
+                _CopySite.READ_QUERY, self.query[pad:padded], peer.query[self.rank, rows]
             )
             src = peer.packed[self.rank, :, item.pages]
             dst = self.received[item.rank, :, item.pages]
@@ -404,11 +419,11 @@ class _HeadExchange:
             device_copy.copy(_CopySite.READ_VALUE, dst[1], src[1])
             if item.tile_lengths is not None:
                 ergo_paged_verify(
-                    self.query[: item.rows],
+                    self.query[:padded],
                     self.received[item.rank].view(-1, 1, 32, 128),
-                    self.table[:, :, item.pages],
+                    self.table[: item.tile_lengths.numel(), :, item.pages],
                     item.tile_lengths,
-                    self.output[: item.rows],
+                    self.output[:padded],
                     self.chunk_plan,
                 )
             else:
@@ -425,7 +440,7 @@ class _HeadExchange:
                     counter,
                 )
             device_copy.copy(
-                _CopySite.RETURN_HEAD, peer.output[self.rank, rows], self.output[: item.rows]
+                _CopySite.RETURN_HEAD, peer.output[self.rank, rows], self.output[pad:padded]
             )
         allgather(self.sync, None, self.group)
         for item in owned:
@@ -612,7 +627,7 @@ class PagedGlobalAttention:
         if (
             self.exchange is not None
             and not md.is_cuda_graph
-            and max(md.all_rank_num_tokens) > HEAD_SHARE_MIN_ROWS
+            and max(md.all_rank_num_tokens) >= MIN_SHARED_QUERY_ROWS
         ):
             shared = self.exchange.plan(q, kv, self.ordinals)
             owned = frozenset(

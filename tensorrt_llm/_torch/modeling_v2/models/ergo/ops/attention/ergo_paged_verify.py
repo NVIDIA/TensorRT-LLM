@@ -8,6 +8,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.paged_verify import CONTEXT_TILE_ROWS, MAX_UNITS, PagedVerifyPlan
 
+# A full 128-tile launch and up to 64 more tiles for a long query chunk.
+MAX_CONTEXT_TILES = MAX_UNITS + MAX_UNITS // 2
+
 
 class ErgoPagedVerify(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
@@ -17,6 +20,10 @@ class ErgoPagedVerify(OpWrapper):
         Cell(
             why="one shared context head with 128 causal tiles",
             spec=dict(batch=128, rows=16, kv_heads=1),
+        ),
+        Cell(
+            why="a shared context head with a partial second launch",
+            spec=dict(batch=149, rows=16, kv_heads=1),
         ),
         Cell(why="one TP16 verify request", spec=dict(batch=1, rows=9, kv_heads=1, group=4)),
         Cell(
@@ -78,7 +85,7 @@ class ErgoPagedVerify(OpWrapper):
         assert q.stride(0) % 128 == 0 and q.stride()[1:] == (128, 1) and out.is_contiguous()
         assert all(t.data_ptr() % 32 == 0 for t in (q, out, pool))
         if plan.rows == CONTEXT_TILE_ROWS:
-            assert lengths.numel() == MAX_UNITS and table.size(2) <= 32768
+            assert 0 < lengths.numel() <= MAX_CONTEXT_TILES and table.size(2) <= 32768
         for i, size in enumerate(lengths.tolist()):
             assert size == 0 or plan.rows <= size <= table.size(-1) * 32
             if size:

@@ -208,10 +208,15 @@ prefix. Cache pressure can still evict these windows.
 
 On a two-tray DP8 context worker with MPI and multi-node NVLink,
 `max_num_tokens` up to 8,192 permits shared global attention.
-When the estimated savings justify the transfer, each rank processes
-one KV head from a selected group of requests. A worker can share one
-complete staging group. If no complete group benefits, a batch of at least
-32,768 tokens can share individual 2,048-token chunks with long histories.
+When the estimated savings justify the transfer, each rank processes one
+KV head for the selected requests. The scheduler first considers individual
+requests on the busiest ranks. It accounts for the number of causal
+query-key pairs, the pages to transfer and the available staging space.
+When every rank has at most one request, a long history can justify sharing
+a query as short as 256 tokens. Otherwise this path needs at least 32,768
+tokens across the batch and 2,048 query tokens in each selected request.
+If no individual request qualifies, the scheduler can share a whole staging
+group or leave all requests local.
 The owner handles its other requests locally, then packs the selected
 global KV pages by head in E4M3. Queries and returned outputs stay BF16.
 The owner reassembles the heads before the output projection.
