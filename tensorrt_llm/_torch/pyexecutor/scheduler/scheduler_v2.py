@@ -282,6 +282,34 @@ class _ContextDemotionPass:
         domain = getattr(req, "py_locality_domain_id", None)
         return domain if isinstance(domain, int) else None
 
+    def order_starved(
+        self, pending: RequestList, starved: RequestList
+    ) -> tuple[RequestList, RequestList, RequestList]:
+        """Give a waiting starter's turn to its prerequisites first.
+
+        A holder needs both tokens and a slot to finish. A new first chunk
+        in that domain can itself become the next holder, so it may fill
+        spare capacity only after the waiting starter has had its turn.
+        """
+        domains = {self.domain(r) for r in starved if r.py_request_id in self.starters}
+        if not domains:
+            return pending, starved, []
+
+        regular, holders, waiting, later = [], [], [], []
+        for req in starved:
+            if req.py_request_id in self.holders:
+                holders.append(req)
+            else:
+                waiting.append(req)
+        for req in pending:
+            if req.py_request_id in self.holders:
+                holders.append(req)
+            elif self.domain(req) in domains:
+                later.append(req)
+            else:
+                regular.append(req)
+        return regular, holders + waiting, later
+
     def waits(self, req: LlmRequest) -> bool:
         return req.py_request_id in self.starters and self.busy[self.domain(req)] > 0
 
@@ -2033,6 +2061,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
                 for reqs in (pending_ctx, starved_ctx)
             )
+        reserved_ctx = starved_ctx
+        if starved_ctx and demotion and demotion.starters and self.kv_cache_manager.can_evict:
+            pending_ctx, reserved_ctx, later = demotion.order_starved(pending_ctx, starved_ctx)
+            # Only the reserved prefix gets shares. Later arrivals can backfill
+            # in their original order after the reservations have been released.
+            starved_ctx = reserved_ctx + later
         # New requests that wait for a prefix another request prefills, planned
         # in scheduling order. Planned once per schedule_request, so a retry
         # below spends no wait budget.
@@ -2080,8 +2114,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
         # Starved requests are scheduled after the others, but their first shares
         # and request slots are held back while the others fill the budget.
-        starved_shares = self._starved_ctx_shares(starved_ctx, budget)
-        budget.hold(sum(starved_shares), len(starved_ctx))
+        starved_shares = self._starved_ctx_shares(reserved_ctx, budget)
+        budget.hold(sum(starved_shares), len(starved_shares))
         held = 0
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
@@ -2119,7 +2153,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if not starved_ctx:
                     break
                 held = sum(starved_shares)
-                budget.release(held, len(starved_ctx))
+                budget.release(held, len(starved_shares))
                 if ctx_stopped:
                     break
             # A DEFER reinserts its request later in this pass, so the pass
@@ -2127,7 +2161,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             ctx_requests = list(ctx_requests)
             for idx, req in enumerate(ctx_requests):
                 token_cap = None
-                if starved_pass:
+                if starved_pass and idx < len(starved_shares):
                     # Its own share plus what the shortest-first fill left,
                     # minus the shares still held for the starved requests after it.
                     held -= starved_shares[idx]
@@ -2554,9 +2588,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         continuations: list[LlmRequest] = []
         first_waiter = 0
         for req in pending_ctx:
-            if self._ctx_demote_before_start_only and self._started_context(req):
-                protected.append(req)
-                continue
             rid = req.py_request_id
             if (
                 req.py_uncached_prefill_from_probe
@@ -2574,6 +2605,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 and self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
             ):
                 demotion.holders[rid] = demotion.domain(req)
+            if self._ctx_demote_before_start_only and started:
+                protected.append(req)
+                continue
             if rid not in self._ctx_demote_released and self._is_long_context(req):
                 if not started and self._ctx_demote_max_iters:
                     demotion.starters.add(rid)

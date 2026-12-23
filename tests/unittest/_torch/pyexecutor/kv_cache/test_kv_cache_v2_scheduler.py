@@ -7606,6 +7606,60 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
+    @pytest.mark.parametrize("max_batch_size", [1, 8])
+    def test_starved_starters_cannot_reserve_their_holders_last_slot_or_tokens(
+        self, max_batch_size
+    ):
+        sched, mgr = self._make(
+            exact=False,
+            max_batch_size=max_batch_size,
+            context_demote_max_iters=2,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=8,
+            recover_lost_kv_per_rank=False,
+        )
+        mgr.can_evict = True
+        mgr.any_remote_level_failed = False
+        sched._sched_iter = 10
+        waiting = [self._req(i, 8192, 8192) for i in range(4)]
+        for req in waiting:
+            req.py_ctx_sched_since_iter = 0
+        holder = self._req(4, 1024, 2048, prompt_len=2048)
+        holder.context_current_position = 1024
+        holder.is_first_context_chunk = False
+        mgr.kv_cache_map[4].is_active = True
+        out = sched.schedule_request([*waiting, holder], set())
+        assert ids(out.context_requests)[0] == 4
+        assert holder.context_chunk_size > 0 and not out.failed_requests
+
+    def test_shortest_first_cannot_replace_a_holder_ahead_of_a_starved_starter(self):
+        sched, mgr = self._make(
+            exact=False,
+            context_demote_max_iters=1,
+            context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            context_starvation_iterations=1,
+            context_chunk_cap=ContextChunkCapConfig(
+                max_tokens_per_request=512, min_waiting_requests=2
+            ),
+            recover_lost_kv_per_rank=False,
+        )
+        mgr.can_evict = True
+        mgr.any_remote_level_failed = False
+        waiting = self._req(0, 4096, 4096)
+        active = [waiting]
+        for rid in range(1, 4):
+            active.append(self._req(rid, 768, 768))
+            batch = sched.schedule_request(active, set()).context_requests
+            for req in batch:
+                req.context_current_position += req.context_chunk_size
+                req.context_remaining_length -= req.context_chunk_size
+                req.is_first_context_chunk = False
+                if not req.context_remaining_length:
+                    active.remove(req)
+                    mgr.kv_cache_map.pop(req.py_request_id)
+        assert waiting.context_current_position > 0
+        mgr.can_fit_context_prompts.assert_not_called()
+
     def test_capped_arrivals_cannot_replace_holders_ahead_of_expired_prefill(self):
         cap = ContextChunkCapConfig(max_tokens_per_request=256, min_waiting_requests=2)
         sched, _ = self._make(exact=False, context_demote_max_iters=1, context_chunk_cap=cap)
