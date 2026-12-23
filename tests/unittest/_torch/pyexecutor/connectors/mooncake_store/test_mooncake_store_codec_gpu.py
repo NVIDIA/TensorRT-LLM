@@ -205,6 +205,7 @@ def make_llm_args():
                 run_dir=None,
                 host_tier_chain=False,
                 exclusive_pool=False,
+                host_drop_lossless=False,
                 local_reuse_backoff="off",
             ),
         ),

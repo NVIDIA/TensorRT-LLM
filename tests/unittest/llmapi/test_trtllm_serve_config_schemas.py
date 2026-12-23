@@ -2086,6 +2086,10 @@ def test_cross_field_rules_match_runtime(
         ({"exclusive_pool": False}, True),
         ({"exclusive_pool": True}, False),
         ({"host_tier_chain": False, "exclusive_pool": True}, False),
+        ({"host_tier_chain": True, "host_drop_lossless": True}, True),
+        ({"host_drop_lossless": False}, True),
+        ({"host_drop_lossless": True}, False),
+        ({"host_tier_chain": False, "host_drop_lossless": True}, False),
     ],
 )
 def test_mooncake_chain_options_need_the_chain(

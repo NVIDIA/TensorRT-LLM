@@ -2209,7 +2209,12 @@ class KVCacheManager:
     def get_aggregated_pages(self, buffers: Iterable[BufferId]) -> Iterator[AggregatedPageDesc]: ...
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
-    def host_drop_ring(self, ring_bytes: int) -> tuple[int, int, int, bool]:
+    def host_drop_ring(
+        self,
+        ring_bytes: int,
+        lossless: bool = False,
+        lossless_max_wait_s: float = 2.0,
+    ) -> tuple[int, int, int, bool]:
         """Set up the pinned ring the last host-memory level copies its drops into.
 
         Returns `(address, slot_bytes, num_slots, kernel_copy)`. The ring holds as many slots as
@@ -2219,10 +2224,22 @@ class KVCacheManager:
         from `drain_host_drops()`. A page that finds no free slot is dropped without a hand-off
         and counted in `ring_full`.
 
+        With `lossless`, capacity eviction stages as many drops as there are free slots, each set
+        queued as its own batch; when fewer slots are free than the smaller of 64 (at most half the
+        ring) and the pages still to stage, it waits for released slots to free that many before
+        staging the next batch. All waits share a budget: within any interval of twice
+        `lossless_max_wait_s` (finite, in (0, 60]), they total at most `lossless_max_wait_s`; while
+        it is spent, pages are dropped without waiting. The wait holds the manager's exclusive lock
+        and releases the GIL. Forced eviction's own host drops (forced eviction at the host tier,
+        and the best-effort tail shrink) and pages destroyed outside eviction never wait, and can
+        still count in `ring_full` with budget left. The capacity eviction a resize or
+        defragmentation then runs, including the host drops a GPU-tier forced eviction spills into,
+        waits like any capacity eviction.
+
         Copies use the batched page-copy kernel where the device offers it, and a host-callback
         copy otherwise; `kernel_copy` says which one runs. A repeated call must pass the same
-        `ring_bytes` and returns the same ring. Must not be called from inside a manager
-        callback.
+        `ring_bytes` and `lossless` (and, if lossless, the same `lossless_max_wait_s`) and returns
+        the same ring. Must not be called from inside a manager callback.
 
         At `shutdown()` the ring closes: `drain_host_drops()` returns nothing more, records not
         yet drained move from `handed` to `ring_full`, and shutdown waits up to 5 s for every
@@ -2238,6 +2255,13 @@ class KVCacheManager:
         `max_records` is a soft cap: a batch is never split, so one call may return more. Runs on
         any thread, without the manager's lock, and never waits for it. Empty once the ring is
         closed or the manager is poisoned.
+
+        Between this call and `release_host_drop_slots()` the consumer must not take the
+        manager's lock or call a manager method that does, since an evicting thread may hold it
+        while waiting for slots. That includes finalizers: dropping the last reference to an
+        open `KVCacheManager`-owned object such as an unclosed `_KVCache` or a
+        `PlannedDropHandle` takes the lock, and a garbage-collection pass on the consumer thread
+        can run one. Closed caches do not take it.
         """
         ...
     def release_host_drop_slots(self, slots: Sequence[int]) -> None:
@@ -2249,9 +2273,11 @@ class KVCacheManager:
         """
         ...
     def host_drop_stats(self) -> dict[str, int]:
-        """Cumulative hand-off counters, in pages. Lock-free.
+        """Cumulative hand-off counters. Lock-free.
 
-        Keys: `handed`, `ring_full` and `errors`.
+        Keys: `handed` and `ring_full` count pages, `errors` failed hand-off calls, `waits` waits
+        for ring slots, `timeouts` the waits that ran out of time, and `wait_ns` the waits' total
+        time in nanoseconds. The last three stay 0 unless the ring is lossless.
         """
         ...
     def cold_page_bytes(self, layer_group_id: int) -> int:

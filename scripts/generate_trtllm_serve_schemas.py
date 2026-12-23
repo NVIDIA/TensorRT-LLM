@@ -396,6 +396,7 @@ def _cross_field_rules(definitions: dict) -> None:
     definitions["MooncakeStoreConfig"].setdefault("allOf", []).extend(
         [
             when(_is_set_to("exclusive_pool", {"const": True}), chain),
+            when(_is_set_to("host_drop_lossless", {"const": True}), chain),
         ]
     )
     # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().

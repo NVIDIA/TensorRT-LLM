@@ -599,6 +599,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pool behind the host tier (see chain.py), and how it treats a pool hit and a full ring.
         self._host_tier_chain = pool is not None and pool.host_tier_chain
         self._exclusive_pool = pool is not None and pool.exclusive_pool
+        self._host_drop_lossless = pool is not None and pool.host_drop_lossless
         self._rank = mpi_rank()
         self._world_size = mpi_world_size()
         enable_attention_dp = getattr(llm_args, "enable_attention_dp", False) is True
@@ -1085,6 +1086,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 chain_manager,
                 layout,
                 exclusive=self._exclusive_pool,
+                lossless=self._host_drop_lossless,
             )
 
         logger.warning(

@@ -4126,7 +4126,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             })
         .def(
             "host_drop_ring",
-            [](kv::KvCacheManager& self, size_t ringBytes)
+            [](kv::KvCacheManager& self, size_t ringBytes, bool lossless, double losslessMaxWaitS)
             {
                 kv::HostDropRingInfo info{};
                 {
@@ -4139,11 +4139,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     auto const apiLock = self.lockExclusive();
                     TLLM_CHECK_WITH_INFO(
                         apiLock.owns(), "host_drop_ring cannot be called from inside a KVCacheManager callback");
-                    info = self.storage().setUpHostDropRing(ringBytes);
+                    info = self.storage().setUpHostDropRing(
+                        ringBytes, kv::HostDropLosslessConfig{.enabled = lossless, .maxWaitS = losslessMaxWaitS});
                 }
                 return nb::make_tuple(info.address, info.slotBytes, info.numSlots, info.kernelCopy);
             },
-            nb::arg("ring_bytes"))
+            nb::arg("ring_bytes"), nb::arg("lossless") = false, nb::arg("lossless_max_wait_s") = 2.0)
         .def(
             "drain_host_drops",
             [](kv::KvCacheManager& self, size_t maxRecords)
@@ -4188,6 +4189,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 out["handed"] = c.handed.load();
                 out["ring_full"] = c.ringFull.load();
                 out["errors"] = c.errors.load();
+                out["waits"] = c.waits.load();
+                out["wait_ns"] = c.waitNs.load();
+                out["timeouts"] = c.timeouts.load();
                 return out;
             })
         // The cold-page codec, run against caller-owned memory for a KV connector's store; see

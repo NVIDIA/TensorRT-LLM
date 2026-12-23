@@ -364,6 +364,7 @@ def make_llm_args(
                 run_dir=run_dir,
                 host_tier_chain=False,
                 exclusive_pool=False,
+                host_drop_lossless=False,
                 local_reuse_backoff=local_reuse_backoff,
             ),
             admission_query=admission_query,
@@ -1510,6 +1511,47 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
         worker.bind_connector_meta(MooncakeStoreMetadata(saves=saves, confirms=[4]))
         worker.wait_for_save(None)
         assert worker.take_submitted_saves() == {4, 7}
+
+
+@pytest.mark.parametrize("lossless", [False, True], ids=["off", "on"])
+def test_worker_takes_the_chain_from_the_mooncake_store_block(
+    store_config, fake_store, monkeypatch, lossless
+):
+    """The chain settings of the `mooncake_store` block reach the chain the worker builds.
+
+    Without `host_drop_lossless` the chain gets the ring that drops pages when full.
+    """
+    built = []
+
+    class RecordingChain:
+        def __init__(self, worker, manager, layout, **options):
+            built.append((manager, options))
+
+        @staticmethod
+        def pinned_bytes():
+            return 0
+
+        def shutdown(self):
+            return True
+
+    manager = object()
+    monkeypatch.setattr(worker_module, "HostChain", RecordingChain)
+    monkeypatch.setattr(
+        MooncakeStoreConnectorWorker, "_chain_manager", lambda self, layout: manager
+    )
+    llm_args = make_llm_args()
+    block = llm_args.kv_connector_config.mooncake_store
+    block.host_tier_chain, block.exclusive_pool, block.host_drop_lossless = True, True, lossless
+    # Chain mode keeps the host tier, which the node budget counts.
+    llm_args.kv_cache_config.host_cache_size = None
+    worker = MooncakeStoreConnectorWorker(llm_args)
+    fake_store.workers.append(worker)
+    try:
+        assert worker.accepts_cache_tiers_below_gpu
+        worker.register_kv_cache_layout(make_layout())
+    finally:
+        worker.shutdown()
+    assert built == [(manager, {"exclusive": True, "lossless": lossless})]
 
 
 # ---- soft-pinned and grouped puts ----

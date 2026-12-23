@@ -595,7 +595,9 @@ unlink their pages before matching.
 
 The host-drop ring adds a third: `StorageManager::mHostDropMutex` guards its
 state. `drain_host_drops`, `release_host_drop_slots` and `host_drop_stats` take
-only that mutex, so a consumer thread never waits for the API lock.
+only that mutex, since a lossless eviction holds the API lock while it waits
+for released slots, so a consumer must not take the API lock between a drain
+and its release.
 
 **What the lock does and does not cover.** It protects state *shared between*
 `KvCache`s, not the fields of an individual one, and it is a guarantee about the
@@ -776,7 +778,8 @@ then transfer ownership. Three requirements:
 
 Writer hold time is the latency cost of the coarse lock: a `resize()` that
 evicts holds the exclusive lock for milliseconds, and a concurrent reader waits
-that long. If low-latency reads matter more than that, chunk the writer or give
+that long. With a lossless host-drop ring, an eviction can hold it for up to the
+ring's `maxWaitS` while it waits for released slots. If low-latency reads matter more than that, chunk the writer or give
 readers a separate index rather than making the lock finer-grained.
 
 ## Nanobind
